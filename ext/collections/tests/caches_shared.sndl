@@ -1,0 +1,179 @@
+// ext/collections/tests/caches_shared.sndl
+// A cache that tasks share: on one thread, on
+// every order of a seed, and on four threads.
+
+import std/sync { giveWay }
+import std/test { Arbitrary, Draws }
+import std/time { sleep }
+import ext/collections.caches.shared { SharedLru }
+
+// a block that waits and counts its runs
+fn slow(runs: Shared<Int>, v: Int): Int
+    needs Async =
+  runs.update(n => n + 1)
+  sleep(1.ms)
+  giveWay()
+  v
+
+test "a handle is the same cache as its copy" {
+  let c = SharedLru.empty<Int, Str>(2)
+  let d = c
+  c.put(1, "a")
+  d.put(2, "b")
+  assert d.get(1) == "a"
+  c.put(3, "c")
+  assert c.snapshot.toList == [(3, "c"), (1, "a")]
+  d.remove(1)
+  assert c.snapshot.keys == [3]
+}
+
+test "branches of a par use one cache" {
+  let c = SharedLru.empty<Int, Int>(10)
+  par
+    a = c.getOrCompute(1) { giveWay(); 10 }
+    b = c.getOrCompute(1) { giveWay(); 20 }
+  // whoever stored first, both have its value
+  assert a == b
+  assert c.get(1) == a
+}
+
+test "a key is computed once, in any order" {
+  let seed = arbitrary<Int>()
+  let sched = deterministic(seed: seed)
+  with Async = sched
+  let c = SharedLru.empty<Int, Int>(4)
+  let runs = Shared(0)
+  let got = Shared([1])
+  scope s
+    for i in 0..12
+      s.spawn {
+        let k = i % 3
+        let v = c.getOrComputeOnce(k) {
+          slow(runs, k * 7)
+        }
+        if v != k * 7 then got.update(_ => [])
+      }
+  assert runs.value == 3
+  assert got.value == [1]
+}
+
+test "a dropped value reaches those who wait" {
+  let c = SharedLru.empty<Int, Int>(1)
+  let runs = Shared(0)
+  with Async = deterministic(seed: draw(1000))
+  par
+    a = c.getOrComputeOnce(1) { slow(runs, 5) }
+    b = c.getOrComputeOnce(1) { slow(runs, 6) }
+    _ = c.getOrComputeOnce(2) { slow(runs, 7) }
+  assert a == b
+}
+
+fn failing(runs: Shared<Int>): Int | bad
+    needs Async =
+  let n = runs.value
+  runs.update(m => m + 1)
+  giveWay()
+  if n == 0 then exit bad
+  n
+
+test "an exit hands the work to one who waits" {
+  let c = SharedLru.empty<Int, Int>(4)
+  let runs = Shared(0)
+  par
+    a = c.getOrComputeOnce(1) { failing(runs) }
+      on bad => -1
+    b = c.getOrComputeOnce(1) { failing(runs) }
+      on bad => -1
+    d = c.getOrComputeOnce(1) { failing(runs) }
+      on bad => -1
+  assert [a, b, d].sort == [-1, 1, 1]
+  assert runs.value == 2
+}
+
+test "a cancel hands the work on" {
+  let c = SharedLru.empty<Int, Int>(4)
+  with Async = deterministic(seed: draw(1000))
+  par
+    a = timeout(1.ms) {
+      c.getOrComputeOnce(1) { sleep(1.sec); 1 }
+    }
+      on late => -1
+    b = timeout(5.sec) {
+      sleep(100.micros)
+      c.getOrComputeOnce(1) { sleep(2.ms); 2 }
+    }
+      on late => -2
+  assert (a, b) == (-1, 2)
+}
+
+test "a bug hands the work on" {
+  let c = SharedLru.empty<Int, Int>(4)
+  par
+    a = supervise
+      on bug(_) => -1
+      c.getOrComputeOnce(1) {
+        giveWay()
+        bug("no value")
+      }
+    b = c.getOrComputeOnce(1) { giveWay(); 2 }
+  assert (a, b) == (-1, 2)
+}
+
+test "threads lose no entry" {
+  with Async = threadPool(4)
+  let c = SharedLru.empty<Int, Str>(4000)
+  scope s
+    for t in 0..4
+      s.spawn {
+        for i in 0..1000
+          c.put(t * 1000 + i, "{t}:{i}")
+      }
+  let now = c.snapshot
+  assert now.size == 4000
+  for t in 0..4
+    for i in 0..1000
+      assert now.peek(t * 1000 + i) == "{t}:{i}"
+}
+
+test "threads compute each key once" {
+  with Async = threadPool(4)
+  let c = SharedLru.empty<Int, List<Int>>(500)
+  let runs = Shared(0)
+  let wrong = Shared(0)
+  scope s
+    for t in 0..8
+      s.spawn {
+        for i in 0..300
+          let k = (i * 7 + t) % 300
+          let v = c.getOrComputeOnce(k) {
+            runs.update(n => n + 1)
+            giveWay()
+            List.repeat(k, 5)
+          }
+          if v != List.repeat(k, 5) then
+            wrong.update(n => n + 1)
+      }
+  assert wrong.value == 0
+  assert runs.value == 300
+}
+
+test "threads and a cache that is too small" {
+  with Async = threadPool(4)
+  let c = SharedLru.empty<Str, Str>(20)
+  let wrong = Shared(0)
+  scope s
+    for t in 0..8
+      s.spawn {
+        for i in 0..500
+          let k = "{(i * 13 + t * 5) % 60}"
+          let v =
+            if i % 2 == 0
+                then c.getOrCompute(k) { giveWay(); k + k }
+            else c.getOrComputeOnce(k) { giveWay(); k + k }
+          if v != k + k then
+            wrong.update(n => n + 1)
+          if i % 50 == 0 then c.remove(k)
+      }
+  assert wrong.value == 0
+  assert c.snapshot.size <= 20
+}
