@@ -1,0 +1,206 @@
+// T-200: A concurrent crawler against a fake network
+
+// Starts at one page and follows its links,
+// one level at a time. The pages of a level
+// are fetched at once, four at a time. Each
+// page is fetched once, however many pages
+// link to it.
+
+import std/net { NetError }
+import std/sync { parMap, giveWay }
+
+// the crawler reaches the network only here
+effect Web =
+  .fetch(link: Str): Str | net: NetError
+
+data Outcome =
+  | Loaded(link: Str, links: List<Str>)
+  | Failed(link: Str, error: NetError)
+
+data Report =
+  (fetched: Set<Str>, failed: Set<Str>)
+  derives Eq
+
+// --- the crawler ---
+
+// a page lists its links one per line, as
+// "link /b"; other lines are text
+fn links(page: Str): List<Str> =
+  toList {
+    for line in page.lines
+      let l = line.stripPrefix("link ")
+        orelse continue
+      yield(l.trim)
+  }
+
+// one failed page must not cancel the
+// others, so the exit is handled here
+fn visit(link: Str): Outcome =
+  let page = fetch(link)
+    on net(e) => return Failed(link, e)
+  Loaded(link, links(page))
+
+// depth is how many links are followed
+// from the start
+fn crawl(start: Str, depth: Int): Report =
+  var fetched: Set<Str> = Set.empty
+  var failed: Set<Str> = Set.empty
+  var level = [start]
+  for _ in 0..=depth
+    if level.isEmpty then break
+    var next: Set<Str> = Set.empty
+    for o in level.parMap(visit, limit: 4)
+      match o
+        Loaded(l, ls) =>
+          fetched .= add(l)
+          next .= union(Set(ls))
+        Failed(l, _) =>
+          failed .= add(l)
+    level = next
+      .minus(fetched)
+      .minus(failed)
+      .toList
+  Report(fetched, failed)
+
+// --- the fake network ---
+
+// serves pages from a map and notes every
+// request; an unknown link is unreachable
+fn site(pages: Map<Str, Str>,
+        hits: Shared<List<Str>>): Web =
+  .fetch(link) =>
+    hits.update(xs => xs.push(link))
+    pages.get(link) orelse exit net(Unreachable)
+
+// how many fetches run now, and the most
+// that ever ran at once
+data Load = (busy: Int, peak: Int)
+
+// gives the other tasks a turn in the middle
+// of each fetch, so that fetches overlap
+fn crowded(pages: Map<Str, Str>,
+           load: Shared<Load>): Web =
+  .fetch(link) =>
+    load.update(l =>
+      Load(l.busy + 1, larger(l.peak, l.busy + 1)))
+    giveWay()
+    load.update(l => l with (busy: l.busy - 1))
+    pages.get(link) orelse exit net(Unreachable)
+
+// /a and /b link to each other, and three
+// pages link to /c
+let pages = [
+  "/a": "home\nlink /b\nlink /c",
+  "/b": "link /a\nlink /c\nlink /d",
+  "/c": "link /a",
+  "/d": "link /e\nlink /c",
+  "/e": "the end"
+]
+
+// one page that links to six others
+let hub = [
+  "/": "link /1\nlink /2\nlink /3\nlink /4\nlink /5\nlink /6",
+  "/1": "", "/2": "", "/3": "",
+  "/4": "", "/5": "", "/6": ""
+]
+
+fn inSchedule(seed: Int, body: {Report needs Async})
+    : Report =
+  with Async = deterministic(seed: seed)
+  body()
+
+// --- tests ---
+
+test "every page in reach is fetched" {
+  let hits: Shared<List<Str>> = Shared([])
+  with Web = site(pages, hits)
+  with Async = deterministic(seed: 1)
+
+  let r = crawl("/a", 10)
+
+  assert r.fetched == Set(
+    ["/a", "/b", "/c", "/d", "/e"])
+  assert r.failed.isEmpty
+}
+
+test "each page is fetched once" {
+  let hits: Shared<List<Str>> = Shared([])
+  with Web = site(pages, hits)
+  with Async = deterministic(seed: 1)
+
+  let _ = crawl("/a", 10)
+
+  assert hits.value.sort == [
+    "/a", "/b", "/c", "/d", "/e"]
+}
+
+test "depth limits how far links are followed" {
+  let hits: Shared<List<Str>> = Shared([])
+  with Web = site(pages, hits)
+  with Async = deterministic(seed: 1)
+
+  let zero = crawl("/a", 0)
+  let one  = crawl("/a", 1)
+
+  assert zero.fetched == Set(["/a"])
+  assert one.fetched == Set(["/a", "/b", "/c"])
+}
+
+test "a dead link is reported, the rest go on" {
+  let hits: Shared<List<Str>> = Shared([])
+  let broken = pages with [
+    "/b": "link /c\nlink /gone\nlink /d"]
+  with Web = site(broken, hits)
+  with Async = deterministic(seed: 1)
+
+  let r = crawl("/a", 10)
+
+  assert r.failed == Set(["/gone"])
+  assert r.fetched == Set(
+    ["/a", "/b", "/c", "/d", "/e"])
+}
+
+test "the failure keeps its error" {
+  let hits: Shared<List<Str>> = Shared([])
+  with Web = site(pages, hits)
+
+  let o = visit("/nowhere")
+
+  assert o is Failed(_, Unreachable)
+}
+
+test "a start that fails ends the crawl" {
+  let hits: Shared<List<Str>> = Shared([])
+  with Web = site(pages, hits)
+  with Async = deterministic(seed: 1)
+
+  let r = crawl("/nowhere", 10)
+
+  assert r.fetched.isEmpty
+  assert r.failed == Set(["/nowhere"])
+  assert hits.value == ["/nowhere"]
+}
+
+test "at most four pages are fetched at once" {
+  let load = Shared(Load(0, 0))
+  // crowded pauses, and a provider takes
+  // its Async from where it is installed
+  with Async = deterministic(seed: 1)
+  with Web = crowded(hub, load)
+
+  let r = crawl("/", 1)
+
+  assert r.fetched.size == 7
+  assert 1 < load.value.peak <= 4
+  assert load.value.busy == 0
+}
+
+test "the report does not depend on the schedule" {
+  let hits: Shared<List<Str>> = Shared([])
+  with Web = site(pages, hits)
+
+  let a = inSchedule(1) { crawl("/a", 10) }
+  let b = inSchedule(7) { crawl("/a", 10) }
+
+  assert a == b
+}

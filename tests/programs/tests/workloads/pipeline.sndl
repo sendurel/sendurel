@@ -1,0 +1,230 @@
+// T-199: A pipeline that streams records and aggregates them
+
+// Sales arrive as CSV text. One stage reads
+// rows and yields items, another folds them
+// into a summary. No stage holds the whole
+// input: each item goes through and is gone.
+
+import std/csv
+import std/io { IoError, Reader, reader }
+import std/log {
+  Entry,
+  Level,
+  Log,
+  info,
+  warn,
+}
+
+data Sale =
+  (region: Str,
+   product: Str,
+   qty: Int,
+   price: Decimal)
+  derives Eq
+
+// row counts from 1, the header included
+data Reject = (row: Int, reason: Str)
+  derives Eq
+
+data Item =
+  | Good(Sale)
+  | Bad(Reject)
+  derives Eq
+
+data Summary =
+  (sales: Int,
+   byRegion: Map<Str, Decimal>,
+   units: Map<Str, Int>,
+   rejects: List<Reject>)
+  derives Eq
+
+// --- stage 1: fields to a sale ---
+
+fn sale(fields: List<Str>): Sale
+    | reject: Str =
+  match fields
+    [region, product, qty, price] =>
+      let q = parseInt(qty)
+        on bad(_) => exit reject("bad qty")
+      let p = parseDecimal(price)
+        on bad(_) => exit reject("bad price")
+      Sale(region, product, q, p)
+    _ => exit reject("{fields.size} fields")
+
+// --- stage 2: text to items ---
+
+// yields one item for each row after the
+// header
+fn items(r: &Reader) | bad: ParseError | io: IoError =
+  var row = 0
+  for fields in csv.rows(r)
+    row += 1
+    if row == 1 then continue
+    let s = sale(fields)
+      on reject(why) =>
+        yield(Bad(Reject(row, why)))
+        continue
+    yield(Good(s))
+
+// --- stage 3: items to a summary ---
+
+fn summarize(source: {() needs Yield<Item>})
+    : Summary =
+  var sales = 0
+  var byRegion: Map<Str, Decimal> = [:]
+  var units: Map<Str, Int> = [:]
+  var rejects: List<Reject> = []
+  for item in source()
+    match item
+      Good(s) =>
+        sales += 1
+        let amount = s.qty.toDecimal * s.price
+        byRegion .= update(s.region, 0.0, x => x + amount)
+        units .= update(s.product, 0, n => n + s.qty)
+      Bad(x) =>
+        warn("row {x.row}: {x.reason}")
+        rejects += [x]
+  info("{sales} sales, {rejects.size} rejected")
+  Summary(sales, byRegion, units, rejects)
+
+// the whole pipeline over CSV text
+fn report(csv: Str): Summary
+    | bad: ParseError | io: IoError =
+  let r = reader(csv.bytes)
+  summarize { items(&r) }
+
+// stops after the first n rejects; the
+// rest of the source is never read
+fn firstRejects(n: Int,
+                source: {() needs Yield<Item>})
+    : List<Reject> =
+  var found: List<Reject> = []
+  for item in source()
+    if item is Bad(x) then
+      found += [x]
+      if found.size == n then break
+  found
+
+// --- fake providers ---
+
+// keeps every log entry
+fn journal(seen: Shared<List<Entry>>): Log =
+  .write(e) => seen.update(xs => xs.push(e))
+
+fn warnings(seen: Shared<List<Entry>>)
+    : List<Str> =
+  seen.value
+    .filter(e => e.level is Warn)
+    .map(.message)
+
+fn infos(seen: Shared<List<Entry>>)
+    : List<Str> =
+  seen.value
+    .filter(e => e.level is Info)
+    .map(.message)
+
+// a source that never ends: every third
+// item is a reject
+fn endless() =
+  var i = 0
+  loop
+    i += 1
+    if i % 3 == 0 then
+      yield(Bad(Reject(i, "made up")))
+    else
+      yield(Good(Sale("north", "tea", 1, 1.00)))
+
+// --- test data ---
+
+// the line break before the closing quotes
+// is not part of the text, so there is none
+// after the last row
+let sample = """
+  region,product,qty,price
+  north,tea,3,2.50
+  south,tea,1,2.50
+  north,cake,2,4.00
+  south,cake,x,4.00
+  north,tea,1,2.50
+  east,cake
+  """
+
+// --- tests ---
+
+test "sales are summed by region" {
+  let seen: Shared<List<Entry>> = Shared([])
+  with Log = journal(seen)
+
+  let want: Map<Str, Decimal> =
+    ["north": 18.00, "south": 2.50]
+
+  let s = report(sample)
+
+  assert s.sales == 4
+  assert s.byRegion == want
+  assert s.units == ["cake": 2, "tea": 5]
+}
+
+test "bad rows are kept with their row" {
+  let seen: Shared<List<Entry>> = Shared([])
+  with Log = journal(seen)
+
+  let s = report(sample)
+
+  assert s.rejects == [
+    Reject(5, "bad qty"),
+    Reject(7, "2 fields")]
+  assert warnings(seen) == [
+    "row 5: bad qty", "row 7: 2 fields"]
+}
+
+test "the summary is logged once" {
+  let seen: Shared<List<Entry>> = Shared([])
+  with Log = journal(seen)
+
+  let _ = report(sample)
+
+  assert infos(seen) == ["4 sales, 2 rejected"]
+}
+
+test "a header alone gives an empty summary" {
+  let seen: Shared<List<Entry>> = Shared([])
+  with Log = journal(seen)
+
+  let s = report("region,product,qty,price")
+
+  assert s == Summary(0, [:], [:], [])
+}
+
+test "the last stage runs without the first" {
+  let seen: Shared<List<Entry>> = Shared([])
+  with Log = journal(seen)
+  let tea = Sale("east", "tea", 2, 1.25)
+  let want: Map<Str, Decimal> = ["east": 5.00]
+
+  let s = summarize {
+    yield(Good(tea))
+    yield(Bad(Reject(3, "late")))
+    yield(Good(tea))
+  }
+
+  assert s.byRegion == want
+  assert s.units == ["tea": 4]
+  assert s.rejects == [Reject(3, "late")]
+}
+
+test "a consumer can stop an endless source" {
+  let found = firstRejects(2) { endless() }
+
+  assert found == [
+    Reject(3, "made up"),
+    Reject(6, "made up")]
+}
+
+test "a consumer can stop the CSV stage" {
+  let r = reader(sample.bytes)
+
+  let found = firstRejects(1) { items(&r) }
+
+  assert found == [Reject(5, "bad qty")]
+}
