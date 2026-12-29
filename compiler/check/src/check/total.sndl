@@ -1,0 +1,833 @@
+// compiler/check/src/check/total.sndl
+// B40: a function marked `@total` ends (Functions
+// and exits). This file reads the bodies: what in
+// each may not end, and the calls between them,
+// with what each argument is a part of. The calls
+// that go round are judged in tround.sndl.
+//
+// A node is a body that is looked at: a function,
+// an operation of a given, the default of an
+// operation, the check of a refinement, the
+// defaults of a case, or a local function. A public
+// function of another file's package is not looked
+// at: its mark is believed.
+
+/// What a value is taken out of: a parameter
+/// of a node. `strict` when a pattern, a field
+/// or a `for` took it out, and it is not the
+/// parameter itself.
+pub data TPart = (node: Int, param: Int, strict: Bool)
+
+/// Something that may not end, and where.
+pub data TFault = (file: Int, at: Int, text: Str)
+
+/// A call from a node to another. `args` has
+/// what each parameter gets a part of, and
+/// `names` how a message writes it. `through`
+/// marks a given handed to other code, which
+/// calls it with parts of what it gets.
+pub data TEdge = (
+  to: Int,
+  file: Int,
+  at: Int,
+  args: List<Option<TPart>>,
+  names: List<Str>,
+  through: Bool,
+)
+
+/// A body that is looked at.
+pub data TNode = (
+  name: Str,
+  file: Int,
+  at: Int,
+  // -1, or the node a local function stands in
+  parent: Int,
+  params: List<Str>,
+  marked: Bool,
+  // the given it is an operation of, and the
+  // interface; -1 for none
+  given: Int = -1,
+  iface: Int = -1,
+  // the default the interface has, whose own
+  // operations are those of `given`
+  default: Bool = false,
+  faults: List<TFault> = [],
+  edges: List<TEdge> = [],
+)
+
+/// The nodes found so far, by their keys, and
+/// the bodies read.
+pub data TX = (
+  db: Db,
+  nodes: List<TNode> = [],
+  index: Map<Str, Int> = [:],
+  bodies: Map<Int, CBody> = [:],
+  read: Set<Int> = Set([]),
+)
+
+// What a local name is.
+data TName =
+  | TOf(part: TPart)
+  | TLocal(node: Int)
+
+// Where the walk is: the node, the names that
+// matter, and whether it is inside an object.
+data TAt = (node: Int, names: Map<Str, TName>, object: Bool = false)
+
+fn fault(tx: !TX, w: TAt, at: Int, text: Str) =
+  // of a local function: with the function around
+  // it, which the message is for
+  let n = topOf(tx, w.node)
+  let f = TFault(tx.nodes[w.node].file, at, text)
+  tx.nodes[n] = tx.nodes[n] with (faults: tx.nodes[n].faults.push(f))
+
+/// The function a node stands in.
+pub fn topOf(tx: TX, n: Int): Int =
+  var k = n
+  while tx.nodes[k].parent >= 0
+    k = tx.nodes[k].parent
+  k
+
+// ---- names and patterns ----
+
+fn without(w: !TAt, name: Str) =
+  if w.names.has(name) then w.names = w.names.remove(name)
+
+// What a name is, where it matters.
+fn known(w: TAt, n: Str): Option<TName> =
+  if w.names.has(n) then Some(w.names.get(n) orelse return None)
+  else None
+
+fn setName(w: !TAt, name: Str, part: Option<TPart>) =
+  match part
+    Some(p) => w.names = w.names with [name: TOf(p)]
+    None => without(!w, name)
+
+fn inner(part: Option<TPart>): Option<TPart> =
+  match part
+    Some(p) => Some(p with (strict: true))
+    None => None
+
+// Binds the names of a pattern that takes apart
+// `part`.
+fn bindParts(w: !TAt, p: CPat, part: Option<TPart>) =
+  match p.kind
+    PKName(n) => setName(!w, n, part)
+    PKCase(args) =>
+      for a in args
+        bindParts(!w, a, inner(part))
+    PKTuple(items) =>
+      for a in items
+        bindParts(!w, a, inner(part))
+    PKList(items) =>
+      for a in items
+        bindParts(!w, a, inner(part))
+    PKField(_, q) =>
+      bindParts(!w, q, if p.ref < 0 then inner(part) else None)
+    PKOther(word, parts) =>
+      if word.startsWith("as ") then
+        setName(!w, word[3..], part)
+        for a in parts
+          bindParts(!w, a, part)
+      else if word == "|" then bindEither(!w, parts, part)
+      else if word == "::" or word == "record" then
+        for a in parts
+          bindParts(!w, a, inner(part))
+      else if word.startsWith("..") and parts.isEmpty then
+        if word.byteSize > 2 then setName(!w, word[2..], inner(part))
+      else
+        for a in parts
+          bindParts(!w, a, None)
+    _ => ()
+
+// A name of `a or b` is a part only when each
+// alternative takes it out.
+fn bindEither(w: !TAt, parts: List<CPat>, part: Option<TPart>) =
+  var first = w
+  for (i, a) in parts.indexed
+    var one = w
+    bindParts(!one, a, part)
+    if i == 0 then first = one
+    else
+      for n in first.names.keys
+        if not strictIn(one, n) and strictIn(first, n) then
+          setName(!first, n, None)
+  w = first
+
+fn strictIn(w: TAt, n: Str): Bool =
+  match known(w, n)
+    Some(TOf(p)) => p.strict
+    _ => false
+
+// Binds a pattern to an expression: `match (a, b)`
+// takes each of the two apart.
+fn bindTo(tx: TX, w: !TAt, p: CPat, x: CExpr) =
+  match (p.kind, x.kind)
+    (PKTuple(ps), KTuple(xs)) =>
+      if ps.size == xs.size then
+        let was = w
+        for (i, q) in ps.indexed
+          bindParts(!w, q, partOf(tx, was, xs[i]))
+      else bindParts(!w, p, None)
+    (PKOther("|", ps), KTuple(_)) =>
+      // each alternative by itself, and a name only
+      // where all agree
+      var first = w
+      for (i, q) in ps.indexed
+        var one = w
+        bindTo(tx, !one, q, x)
+        if i == 0 then first = one
+        else
+          for n in first.names.keys
+            if not strictIn(one, n) and strictIn(first, n) then
+              setName(!first, n, None)
+      w = first
+    _ => bindParts(!w, p, partOf(tx, w, x))
+
+// The parameter an expression is, or is a part of.
+fn partOf(tx: TX, w: TAt, x: CExpr): Option<TPart> =
+  match x.kind
+    KLocal(n) =>
+      match known(w, n)
+        Some(TOf(p)) => Some(p)
+        _ => None
+    KField(recv, _) => if isData(tx, recv.ty) then inner(partOf(tx, w, recv))
+      else None
+    KOp(op, xs) =>
+      if xs.size == 1 and (op == "&" or op == "!") then
+        partOf(tx, w, xs[0])
+      else None
+    KOrElse(s, f) =>
+      if f.kind is KJump(_, _) then inner(partOf(tx, w, s)) else None
+    _ => None
+
+// Whether the fields of a type are held by its
+// values: those of an object are run.
+fn isData(tx: TX, t: Ty): Bool =
+  match expand(tx.db, stripMarks(t))
+    YTuple(_) => true
+    YNamed(ref, _, _, _) => ref >= 0 and tx.db.entries[ref].what == WData
+    _ => false
+
+// What an expression adds to the names where it is
+// true: `x is Some(v) and ...`.
+fn whenTrue(tx: TX, w: TAt, x: CExpr): TAt =
+  match x.kind
+    KIs(s, p) =>
+      var out = w
+      bindTo(tx, !out, p, s)
+      out
+    KOp("and", xs) =>
+      var out = w
+      for y in xs
+        out = whenTrue(tx, out, y)
+      out
+    _ => w
+
+// ---- the nodes ----
+
+fn addNode(tx: !TX, key: Str, n: TNode): Int =
+  let id = tx.nodes.size
+  tx.nodes .= push(n)
+  tx.index = tx.index with [key: id]
+  id
+
+// The bodies of the module of an entry.
+fn bodyOf(tx: !TX, id: Int): CBody | none =
+  let m = tx.db.entries[id].module
+  if not tx.read.has(m) then
+    tx.read = tx.read.add(m)
+    var db = tx.db
+    for fo in moduleBodies(!db, m)
+      for b in fo.bodies
+        if b.entry >= 0 then tx.bodies = tx.bodies with [b.entry: b]
+    tx.db = db
+  tx.bodies.get(id)
+
+fn hasMark(e: Entry): Bool = e.annots.has("total")
+
+fn paramNames(ps: List<CParam>): List<Str> = ps.map(p => p.name)
+
+// The names of the parameters of a node, and what
+// their patterns take apart.
+fn enter(tx: !TX, id: Int, names: Map<Str, TName>, ps: List<CParam>,
+         object: Bool): TAt =
+  var w = TAt(id, names, object: object)
+  for (i, p) in ps.indexed
+    let part = if p.ty is YInOut(_) then None
+      else Some(TPart(id, i, false))
+    if p.name != "" then setName(!w, p.name, part)
+    if p.pat is Some(q) then bindParts(!w, q, part)
+  for p in ps
+    if p.dflt is Some(d) then exprT(!tx, w, d)
+  w
+
+/// The node of a function, of the check of a
+/// refinement or of the defaults of a case;
+/// -1 when it has no body.
+pub fn fnNode(tx: !TX, id: Int): Int =
+  let key = "f{id}"
+  if tx.index.has(key) then return tx.index.get(key) orelse -1
+  let b = bodyOf(!tx, id) orelse return -1
+  let e = tx.db.entries[id]
+  let n = addNode(!tx, key, TNode(q(e.name), b.file, b.at, -1,
+    paramNames(b.params), hasMark(e)))
+  let w = enter(!tx, n, [:], b.params, false)
+  blockT(!tx, w, b.block)
+  n
+
+/// The node of an operation of a given: its
+/// clause, or else the default the interface
+/// has. With `gid` -1, the default itself.
+pub fn opNode(tx: !TX, gid: Int, op: Int): Int =
+  let key = "g{gid}:{op}"
+  if tx.index.has(key) then return tx.index.get(key) orelse -1
+  let iface = tx.db.entries[op].parent
+  if gid >= 0 then
+    let ge = tx.db.entries[gid]
+    let gname = "the given {q(tyText(tx.db, ge.target, false))}"
+    let node = TNode(gname, ge.file, ge.at, -1, [], hasMark(ge),
+      given: gid, iface: iface)
+    let gb = bodyOf(!tx, gid) orelse return -1
+    for s in gb.block.stmts
+      match s.kind
+        SKClause(c) =>
+          if c.op == op or c.op < 0 and c.name == tx.db.entries[op].name
+              then
+            let n = addNode(!tx, key, node with (
+              at: c.range.start, params: paramNames(c.params)))
+            let w = enter(!tx, n, [:], c.params, false)
+            blockT(!tx, w, c.body)
+            return n
+        _ =>
+          // `given Ord<T> = value`
+          let n = addNode(!tx, key, node)
+          fault(!tx, TAt(n, [:]), s.range.start, "its operations are "
+            + "those of a value, whose code is not known here")
+          return n
+  let b = bodyOf(!tx, op) orelse return -1
+  let e = tx.db.entries[op]
+  let marked = if gid >= 0 then hasMark(tx.db.entries[gid]) else hasMark(e)
+  let n = addNode(!tx, key, TNode(q(e.name), b.file, b.at, -1,
+    paramNames(b.params), marked, given: gid, iface: iface,
+    default: true))
+  let w = enter(!tx, n, [:], b.params, false)
+  blockT(!tx, w, b.block)
+  n
+
+// ---- calls ----
+
+fn argName(x: CExpr): Str =
+  match x.kind
+    KLocal(n) => if n == "." then "`.`" else q(writtenName(n))
+    _ => "this argument"
+
+// Adds a call of a node. A local function may be
+// called from inside another: the call is then one
+// of the function beside it, or of the function
+// around both.
+fn edge(tx: !TX, w: TAt, to: Int, at: Int, args: List<Option<TPart>>,
+        names: List<Str>, through: Bool) =
+  if to < 0 then return
+  let level = tx.nodes[to].parent
+  let file = tx.nodes[w.node].file
+  var from = w.node
+  while from >= 0 and tx.nodes[from].parent != level
+    from = tx.nodes[from].parent
+  // a function that calls one of its own local ones
+  if from < 0 then return
+  let e = TEdge(to, file, at, args, names, through)
+  tx.nodes[from] = tx.nodes[from] with (edges: tx.nodes[from].edges.push(e))
+
+// The arguments of a call, by the parameter each
+// goes to.
+fn argParts(tx: TX, w: TAt, args: List<CExpr>, places: List<Int>)
+    : (List<Option<TPart>>, List<Str>) =
+  var n = args.size
+  for p in places
+    if p >= n then n = p + 1
+  var out: List<Option<TPart>> = []
+  var names: List<Str> = []
+  for i in 0..n
+    out .= push(None)
+    names .= push("this argument")
+  for (i, a) in args.indexed
+    let k = if i < places.size then places[i] else i
+    if k < 0 then continue
+    out[k] = partOf(tx, w, a)
+    names[k] = argName(a)
+  (out, names)
+
+// A call of a function, or its name as a value.
+fn callFn(tx: !TX, w: TAt, id: Int, at: Int, args: List<Option<TPart>>,
+          names: List<Str>) =
+  let e = tx.db.entries[id]
+  if e.builtin then
+    if not hasMark(e) then notMarked(!tx, w, e, at)
+    return
+  if hasMark(e) then
+    // the mark of another package is believed
+    if tx.db.mods[e.module].own then
+      edge(!tx, w, fnNode(!tx, id), at, args, names, false)
+    return
+  if e.isPub or not e.hasBody then
+    notMarked(!tx, w, e, at)
+    return
+  edge(!tx, w, fnNode(!tx, id), at, args, names, false)
+
+fn notMarked(tx: !TX, w: TAt, e: Entry, at: Int) =
+  fault(!tx, w, at, "{q(e.name)} is not marked `@total`")
+
+// The operations of the interface of a goal.
+fn opsOf(tx: TX, g: CGiven): List<Int> =
+  match g.goal
+    YNamed(ref, _, _, _) => if ref >= 0 then tx.db.entries[ref].kids else []
+    _ => []
+
+fn ifaceOf(g: CGiven): Int =
+  match g.goal
+    YNamed(ref, _, _, _) => ref
+    _ => -1
+
+// The given of an interface for the type a given
+// is for: the `Eq` that an `Ord` asks. -1 when it
+// is one of core's own, or not found.
+fn beside(tx: TX, gid: Int, iface: Int): Int =
+  let e = tx.db.entries[gid]
+  let h = headOf(e)
+  if h.args.isEmpty then return -1
+  let t = outerRef(tx.db, h.args[0])
+  for (i, x) in tx.db.entries.indexed
+    if x.what != WGiven or x.gname != e.gname then continue
+    let k = headOf(x)
+    if k.iface != iface or k.args.isEmpty then continue
+    if outerRef(tx.db, k.args[0]) == t then return i
+  -1
+
+// The given that answers a goal, where it is one
+// of a program: the entry, or -1. In the default of
+// an operation, a goal on `Self` is the given the
+// default is for.
+fn givenAt(tx: TX, w: TAt, g: CGiven): Int =
+  if g.given >= 0 then return if isBuiltIn(tx, g) then -1 else g.given
+  let n = tx.nodes[topOf(tx, w.node)]
+  if not n.default or n.given < 0 then return -1
+  // the default is written for the interface: what
+  // it needs beside is what the interface needs
+  let i = ifaceOf(g)
+  if i == n.iface then n.given else beside(tx, n.given, i)
+
+// A given that `derives` made: its code is known,
+// and it is looked at as a private function is.
+fn isDerived(tx: TX, e: Entry): Bool =
+  e.derived or e.file >= 0 and tx.db.gens.has(e.file)
+
+// Whether a given may be used; its nodes are then
+// looked at when `look` is true.
+fn mayUse(tx: !TX, w: TAt, gid: Int, at: Int): Bool =
+  let e = tx.db.entries[gid]
+  if e.builtin then return false
+  if hasMark(e) or isDerived(tx, e) then return true
+  if tx.nodes[topOf(tx, w.node)].given == gid then return true
+  fault(!tx, w, at, "the given {q(tyText(tx.db, e.target, false))} is not "
+    + "marked `@total`")
+  false
+
+fn isLooked(tx: TX, gid: Int): Bool =
+  let e = tx.db.entries[gid]
+  not hasMark(e) or tx.db.mods[e.module].own
+
+// A call of an operation of a given.
+fn callOp(tx: !TX, w: TAt, g: CGiven, op: Int, at: Int,
+          args: List<Option<TPart>>, names: List<Str>) =
+  for s in g.subs
+    passGiven(!tx, w, s, at, args, names)
+  let gid = givenAt(tx, w, g)
+  if gid < 0 or op < 0 then return
+  if not mayUse(!tx, w, gid, at) then return
+  if isLooked(tx, gid) then
+    edge(!tx, w, opNode(!tx, gid, op), at, args, names, false)
+
+// A given handed to other code.
+fn passGiven(tx: !TX, w: TAt, g: CGiven, at: Int,
+             args: List<Option<TPart>>, names: List<Str>) =
+  for s in g.subs
+    passGiven(!tx, w, s, at, args, names)
+  let gid = givenAt(tx, w, g)
+  if gid < 0 then return
+  passAll(!tx, w, gid, opsOf(tx, g), at, args, names)
+  let iface = ifaceOf(g)
+  if iface < 0 then return
+  for n in tx.db.entries[iface].row.needs
+    match n
+      YNamed(ref, _, _, _) =>
+        let b = beside(tx, gid, ref)
+        if b >= 0 then
+          passAll(!tx, w, b, tx.db.entries[ref].kids, at, args, names)
+      _ => ()
+
+fn passAll(tx: !TX, w: TAt, gid: Int, ops: List<Int>, at: Int,
+           args: List<Option<TPart>>, names: List<Str>) =
+  let e = tx.db.entries[gid]
+  if suppliedGiven(e) then return
+  if e.file >= 0 and tx.db.files[e.file].path == "<builtin>" then return
+  if not mayUse(!tx, w, gid, at) then return
+  if not isLooked(tx, gid) then return
+  for op in ops
+    if tx.db.entries[op].what != WMember then continue
+    edge(!tx, w, opNode(!tx, gid, op), at, args, names, true)
+
+fn partsOf(tx: TX, w: TAt, xs: List<CExpr>)
+    : (List<Option<TPart>>, List<Str>) =
+  argParts(tx, w, xs, [])
+
+fn opNamed(tx: TX, g: CGiven, name: Str): Int =
+  let ks = opsOf(tx, g)
+  for k in ks
+    if tx.db.entries[k].name == name then return k
+  if ks.isEmpty then -1 else ks[0]
+
+// ---- expressions ----
+
+fn opName(op: Str): Str =
+  match op
+    "==" => "eq"
+    "!=" => "eq"
+    "<" => "less"
+    ">" => "greater"
+    "<=" => "atMost"
+    ">=" => "atLeast"
+    _ => ""
+
+fn all(tx: !TX, w: TAt, xs: List<CExpr>) =
+  for x in xs
+    exprT(!tx, w, x)
+
+// The givens of an expression, handed on with its
+// parts as what they work on.
+fn passAllOf(tx: !TX, w: TAt, x: CExpr, parts: List<CExpr>) =
+  if x.givens.isEmpty then return
+  let (as2, names) = partsOf(tx, w, parts)
+  for g in x.givens
+    passGiven(!tx, w, g, x.range.start, as2, names)
+
+fn exprT(tx: !TX, w: TAt, x: CExpr) =
+  let at = x.range.start
+  match x.kind
+    KText(_, ins, _, shows) =>
+      all(!tx, w, ins)
+      for (i, g) in shows.indexed
+        if i >= ins.size then break
+        let (as2, names) = partsOf(tx, w, [ins[i]])
+        callOp(!tx, w, g, opNamed(tx, g, "show"), at, as2, names)
+    KLocal(n) =>
+      if known(w, n) is Some(TLocal(k)) then
+        edge(!tx, w, k, at, [], [], false)
+    KEntry(name) => entryT(!tx, w, x, name)
+    KCall(callee, args, places) => callT(!tx, w, x, callee, args, places)
+    KIndex(recv, i) =>
+      exprT(!tx, w, recv)
+      // `xs[2..]`: the range is one of the list
+      if i.kind is KOp(_, ends) and isRange(tx, i.ty) then all(!tx, w, ends)
+      else exprT(!tx, w, i)
+      let (as2, names) = partsOf(tx, w, [recv, i])
+      for g in x.givens
+        callOp(!tx, w, g, opNamed(tx, g, ""), at, as2, names)
+    KOp(op, xs) =>
+      if op == "and" then
+        // the right side sees what `is` bound
+        var v = w
+        for y in xs
+          exprT(!tx, v, y)
+          v = whenTrue(tx, v, y)
+        return
+      all(!tx, w, xs)
+      let ops = op.split(" ")
+      for (i, g) in x.givens.indexed
+        let k = if i < ops.size then i else ops.size - 1
+        let two = if xs.size > k + 1 then [xs[k], xs[k + 1]] else xs
+        let (as2, names) = partsOf(tx, w, two)
+        callOp(!tx, w, g, opNamed(tx, g, opName(ops[k])), at, as2, names)
+    KLambda(ps, body, _) =>
+      var v = w
+      for p in ps
+        if p.name != "" then without(!v, p.name)
+        if p.pat is Some(q) then bindParts(!v, q, None)
+        if p.dflt is Some(d) then exprT(!tx, w, d)
+      blockT(!tx, v, body)
+    KIf(c, yes, els) =>
+      exprT(!tx, w, c)
+      blockT(!tx, whenTrue(tx, w, c), yes)
+      if els is Some(e) then exprT(!tx, w, e)
+    KMatch(subject, arms) =>
+      exprT(!tx, w, subject)
+      for a in arms
+        patT(!tx, w, a.pat, subject)
+        var v = w
+        bindTo(tx, !v, a.pat, subject)
+        if a.guard is Some(g) then
+          exprT(!tx, v, g)
+          v = whenTrue(tx, v, g)
+        blockT(!tx, v, a.body)
+    KIs(s, p) =>
+      exprT(!tx, w, s)
+      patT(!tx, w, p, s)
+    KFor(p, iter, body) =>
+      exprT(!tx, w, iter)
+      forT(!tx, w, x, iter)
+      patT(!tx, w, p, iter)
+      var v = w
+      bindParts(!v, p, inner(partOf(tx, w, iter)))
+      blockT(!tx, v, body)
+    KWhile(c, body) =>
+      fault(!tx, w, at, "a `while` may not end")
+      exprT(!tx, w, c)
+      blockT(!tx, w, body)
+    KLoop(body) =>
+      fault(!tx, w, at, "a `loop` may not end")
+      blockT(!tx, w, body)
+    KBlock(b) => blockT(!tx, w, b)
+    KSelect(_) => fault(!tx, w, at, "a `select` may wait for ever")
+    KHandle(_, _, _, _) =>
+      fault(!tx, w, at, "a `handle` is not followed")
+    KOn(s, clauses) =>
+      exprT(!tx, w, s)
+      for c in clauses
+        onT(!tx, w, c)
+    KForm(word, parts, blocks) => formT(!tx, w, word, x.ref, at, parts, blocks)
+    KUpdate(recv, _, values) =>
+      all(!tx, w, [recv] + values)
+      passAllOf(!tx, w, x, [recv] + values)
+    _ =>
+      let ps = exprParts(x)
+      all(!tx, w, ps.exprs)
+      for b in ps.blocks
+        blockT(!tx, w, b)
+      passAllOf(!tx, w, x, ps.exprs)
+
+fn onT(tx: !TX, w: TAt, c: COn) =
+  var v = w
+  if c.pat is Some(p) then bindParts(!v, p, None)
+  blockT(!tx, v, c.body)
+
+// What a pattern calls: a view, an equality, a
+// function in a record pattern.
+fn patT(tx: !TX, w: TAt, p: CPat, subject: CExpr) =
+  let at = p.range.start
+  let (as2, names) = partsOf(tx, w, [subject])
+  for g in p.givens
+    callOp(!tx, w, g, opNamed(tx, g, ""), at, as2, names)
+  match p.kind
+    PKField(_, q) =>
+      if p.ref >= 0 then callFn(!tx, w, p.ref, at, as2, names)
+      patT(!tx, w, q, subject)
+    PKCase(ps) => patsT(!tx, w, ps, subject)
+    PKTuple(ps) => patsT(!tx, w, ps, subject)
+    PKList(ps) => patsT(!tx, w, ps, subject)
+    PKOther(_, ps) => patsT(!tx, w, ps, subject)
+    _ => ()
+
+fn patsT(tx: !TX, w: TAt, ps: List<CPat>, subject: CExpr) =
+  for p in ps
+    patT(!tx, w, p, subject)
+
+// What a `for` walks: a collection of core, a range
+// with both ends as written. The `each` of another
+// type yields, and may do so for ever.
+fn forT(tx: !TX, w: TAt, x: CExpr, iter: CExpr) =
+  let at = iter.range.start
+  if hasEnds(tx, iter) then return
+  // the parser has refused a range with no end
+  if iter.kind is KOp("a..", _) then return
+  match expand(tx.db, stripMarks(iter.ty))
+    YUnit => fault(!tx, w, at, "a `for` over a generator may not end")
+    YNamed(ref, _, _, _) =>
+      let e = tx.db.entries[ref]
+      if e.module == 0 and e.name == "Range" then
+        fault(!tx, w, at, "a `for` over a range needs both ends written in it")
+      else if x.givens.isEmpty or not isBuiltIn(tx, x.givens[0]) then
+        fault(!tx, w, at, "a `for` over "
+          + "{q(tyText(tx.db, stripMarks(iter.ty), false))} may not end")
+    YVar(_, _) =>
+      // the given of `Seq` it is passed is one that
+      // ends, as a function it is passed is
+      if x.givens.isEmpty then
+        fault(!tx, w, at, "a `for` over "
+          + "{q(tyText(tx.db, stripMarks(iter.ty), false))} may not end")
+    _ => ()
+
+// Whether a given is one the compiler supplies.
+fn isBuiltIn(tx: TX, g: CGiven): Bool =
+  if g.given < 0 then return g.how == "built in"
+  let e = tx.db.entries[g.given]
+  suppliedGiven(e) or (e.file >= 0
+    and tx.db.files[e.file].path == "<builtin>")
+
+// Whether a range is written with both ends, also
+// with `by` or `reverse` after it.
+fn hasEnds(tx: TX, x: CExpr): Bool =
+  match x.kind
+    KOp(op, _) => op == "a..b" or op == "a..=b"
+    KCall(None, args, _) =>
+      if x.ref < 0 or args.isEmpty then return false
+      let e = tx.db.entries[x.ref]
+      e.module == 0 and e.builtin and (e.name == "by" or e.name == "reverse")
+        and hasEnds(tx, args[0])
+    _ => false
+
+fn isRange(tx: TX, t: Ty): Bool =
+  let r = outerRef(tx.db, t)
+  r >= 0 and tx.db.entries[r].module == 0 and tx.db.entries[r].name == "Range"
+
+// A range handed to a function that walks it needs
+// both ends too.
+fn walkedRanges(tx: !TX, w: TAt, x: CExpr, args: List<CExpr>) =
+  var walks = false
+  for g in x.givens
+    let i = ifaceOf(g)
+    if i >= 0 and tx.db.entries[i].name == "Seq" then
+      if headArg(g) is Some(t) and isRange(tx, t) then walks = true
+  if not walks then return
+  for a in args
+    if isRange(tx, a.ty) and not hasEnds(tx, a) then
+      fault(!tx, w, a.range.start, "a range that is walked needs both ends "
+        + "written in it")
+
+fn headArg(g: CGiven): Option<Ty> =
+  match g.goal
+    YNamed(_, args, _, _) => if args.isEmpty then None else Some(args[0])
+    _ => None
+
+fn entryT(tx: !TX, w: TAt, x: CExpr, name: Str) =
+  if x.ref < 0 then return
+  let at = x.range.start
+  let e = tx.db.entries[x.ref]
+  match e.what
+    WOp => fault(!tx, w, at, "{q(name)} is an operation of an effect")
+    WEffect => fault(!tx, w, at, "{q(name)} is an effect")
+    WFn => callFn(!tx, w, x.ref, at, [], [])
+    WTypeFn => callFn(!tx, w, x.ref, at, [], [])
+    WExtern => notMarked(!tx, w, e, at)
+    WValue =>
+      if isFnTy(tx, x.ty) then
+        fault(!tx, w, at, "{q(name)} is a module value that holds a function")
+    WVar => fault(!tx, w, at, "{q(name)} is a module variable")
+    _ => ()
+  for g in x.givens
+    passGiven(!tx, w, g, at, [], [])
+
+fn isFnTy(tx: TX, t: Ty): Bool =
+  match expand(tx.db, stripMarks(t))
+    YFn(_, _, _, _, _) => true
+    YBlock(_, _, _, _) => true
+    _ => false
+
+fn callT(tx: !TX, w: TAt, x: CExpr, callee: Option<CExpr>, args: List<CExpr>,
+         places: List<Int>) =
+  let at = x.range.start
+  all(!tx, w, args)
+  let (as2, names) = argParts(tx, w, args, places)
+  for d in x.defaults
+    for g in d.givens
+      passGiven(!tx, w, g, at, as2, names)
+  match callee
+    Some(f) =>
+      if f.kind is KLocal(n) then
+        // a function it is passed ends
+        if known(w, n) is Some(TLocal(k)) then
+          edge(!tx, w, k, at, as2, names, false)
+        return
+      exprT(!tx, w, f)
+      return
+    None => ()
+  if x.ref < 0 then return
+  let e = tx.db.entries[x.ref]
+  if e.what == WMember and isIfaceOp(tx.db, e) and not x.givens.isEmpty then
+    callOp(!tx, w, x.givens[0], x.ref, at, as2, names)
+    for g in x.givens.drop(1)
+      passGiven(!tx, w, g, at, as2, names)
+    return
+  walkedRanges(!tx, w, x, args)
+  for g in x.givens
+    passGiven(!tx, w, g, at, as2, names)
+  match e.what
+    WFn => callFn(!tx, w, x.ref, at, as2, names)
+    WTypeFn => callFn(!tx, w, x.ref, at, as2, names)
+    WExtern => notMarked(!tx, w, e, at)
+    WOp => fault(!tx, w, at, "{q(e.name)} is an operation of an effect")
+    WMember =>
+      // of an object: one it is passed ends, and one
+      // made here has its operations looked at
+      if w.object and (args.isEmpty or isSelf(args[0])) then
+        fault(!tx, w, at, "an object that calls itself is not followed")
+    WCase =>
+      if e.fields.any(f => f.hasDefault) and e.fields.size > args.size then
+        edge(!tx, w, fnNode(!tx, x.ref), at, as2, names, false)
+    WRefine => edge(!tx, w, fnNode(!tx, x.ref), at, as2, names, false)
+    _ => ()
+
+fn isSelf(x: CExpr): Bool =
+  match x.kind
+    KLocal(n) => n == "self"
+    _ => false
+
+// The forms that have no case of their own.
+fn formT(tx: !TX, w: TAt, word: Str, ref: Int, at: Int, parts: List<CExpr>,
+         blocks: List<CBlock>) =
+  // run by the compiler, not by the function
+  if word == "comptime" then return
+  let plain = ["..", "nameOf", "note", "keypath", "builtin", "capture",
+    "defer", "delegate", "call", "given"]
+  if word == "template" then
+    if ref >= 0 then callFn(!tx, w, ref, at, [], [])
+  else if not plain.has(word) and not word.startsWith("exit:") then
+    fault(!tx, w, at, "a {q(word.split(" ")[0])} is not followed")
+  all(!tx, w, parts)
+  for b in blocks
+    blockT(!tx, w, b)
+
+// ---- blocks ----
+
+fn blockT(tx: !TX, w0: TAt, b: CBlock) =
+  var w = w0
+  // a local function is known in the whole block
+  for s in b.stmts
+    if s.kind is SKFn(name, ps, _) then
+      let n = addNode(!tx, "l{tx.nodes.size}", TNode(q(name),
+        tx.nodes[w.node].file, s.range.start, w.node, paramNames(ps), false))
+      w.names = w.names with [name: TLocal(n)]
+  for s in b.stmts
+    stmtT(!tx, !w, s)
+
+fn stmtT(tx: !TX, w: !TAt, s: CStmt) =
+  let at = s.range.start
+  match s.kind
+    SKExpr(v) => exprT(!tx, w, v)
+    SKLet(p, v) =>
+      exprT(!tx, w, v)
+      patT(!tx, w, p, v)
+      bindTo(tx, !w, p, v)
+    SKVar(name, _, v) =>
+      exprT(!tx, w, v)
+      without(!w, name)
+    SKFn(name, ps, body) =>
+      if known(w, name) is Some(TLocal(n)) then
+        let v = enter(!tx, n, w.names, ps, w.object)
+        blockT(!tx, v, body)
+    SKClause(c) =>
+      var v = w with (object: true)
+      for p in c.params
+        if p.name != "" then without(!v, p.name)
+        if p.pat is Some(q) then bindParts(!v, q, None)
+      blockT(!tx, v, c.body)
+    SKUse(_, _) => fault(!tx, w, at, "a `use` is not followed")
+    SKWith(_, _, _) => fault(!tx, w, at, "a `with` of a provider is not "
+      + "followed")
+    SKForm(word, parts, blocks) =>
+      formT(!tx, w, word, -1, at, parts, blocks)
+    SKOn(c) => onT(!tx, w, c)
+    _ =>
+      let ps = stmtParts(s)
+      all(!tx, w, ps.exprs)
+      for b in ps.blocks
+        blockT(!tx, w, b)

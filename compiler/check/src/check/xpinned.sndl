@@ -1,0 +1,299 @@
+// compiler/check/src/check/xpinned.sndl
+// U17: a clause of a `handle` keeps `resume`, so
+// the rest of its block may be resumed in another
+// task, and so on another thread. The block holds
+// no pinned value across an operation of that
+// clause. The uniqueness walk says which uses run
+// while a pinned local is held; this file follows
+// them through calls, to the handlers that keep.
+
+/// A use that runs while a pinned local is
+/// held: the use, the local, its name, the
+/// pinned type it holds and where it is bound.
+/// Also one that runs while a local holds a
+/// continuation that waits (`root` is empty) or
+/// an array (`root` is `array`, or `maybe` for a type
+/// variable). A value with no name has a `local` below 0.
+pub data XPin = (step: Int, local: Int, name: Str, root: Str, at: Int = -1)
+
+/// A `handle` with a clause that keeps
+/// `resume`: its frame, the uses of its block
+/// (`u0` up to `u1`), the locals bound before
+/// it (`l0`), those its block uses, and the
+/// effects of the clauses that keep.
+pub data XKept = (
+  frame: Int,
+  u0: Int,
+  u1: Int,
+  l0: Int,
+  used: List<Int>,
+  effects: List<Int>,
+)
+
+// An effect that may be performed while a
+// pinned value is held: the need, and the
+// pinned type.
+data Held = (x: XEnt, root: Str, name: Str)
+
+data PState = (
+  st: XState,
+  // what each function performs while it holds
+  // a pinned value
+  fns: Map<Int, List<Held>>,
+  // the effects a kept block performs inside the
+  // function given for a parameter: by the
+  // function and the parameter's index
+  params: Map<(Int, Int), List<Int>>,
+)
+
+/// The messages of U17.
+pub fn pinnedKept(st: XState, out: !List<Diag>) =
+  var pins = false
+  for b in st.bodies
+    if not b.pins.isEmpty then pins = true
+  // `pull` keeps too, with no `handle` written
+  if not pins then return
+  var ps = PState(st, [:], [:])
+  summaries(!ps)
+  keptParams(!ps)
+  for (bi, b) in st.bodies.indexed
+    if b.fi < 0 then continue
+    var told: List<Int> = []
+    for k in b.kept
+      blockCheck(ps, bi, k, !told, !out)
+    argsCheck(ps, bi, !told, !out)
+
+// Whether effect `r` is among the needs of a
+// list.
+fn hasEffect(xs: List<Held>, r: Int): Bool =
+  xs.any(h => h.x.ref == r)
+
+fn addHeld(xs: !List<Held>, h: Held): Bool =
+  if h.x.rest or h.x.ref < 0 or hasEffect(xs, h.x.ref) then return false
+  xs .= push(h)
+  true
+
+// The needs of one use.
+fn needsOf(st: XState, bi: Int, j: Int): List<XEnt> =
+  let b = st.bodies[bi]
+  contribution(st, b, st.sets[bi], b.uses[j]).needs
+
+fn pinOf(b: XBody, j: Int): Option<XPin> =
+  for p in b.pins
+    if p.step == j then return Some(p)
+  None
+
+// What the function given for an argument, or
+// the function a use calls, performs while a
+// pinned value is held.
+fn calledHeld(ps: PState, bi: Int, j: Int, depth: Int): List<Held> =
+  let b = ps.st.bodies[bi]
+  let u = b.uses[j]
+  var found: List<Held> = []
+  if u.kind == 3 then found = frameHeld(ps, bi, u.ref, depth)
+  else if u.kind == 0 then
+    found = ps.fns.get(u.ref) orelse []
+    for a in u.args
+      var from: List<Held> = []
+      if a.src == 0 or a.src == 3 then
+        from = frameHeld(ps, bi, a.ref, depth)
+      else if a.src == 1 then
+        from = ps.fns.get(a.ref) orelse []
+      for h in from
+        let _ = addHeld(!found, h)
+  found
+
+// What the uses inside a lambda or a local
+// function perform while a pinned value is held.
+fn frameHeld(ps: PState, bi: Int, f: Int, depth: Int): List<Held> =
+  let b = ps.st.bodies[bi]
+  var out: List<Held> = []
+  if depth > 6 or f < 0 or f >= b.frames.size then return out
+  for (j, u) in b.uses.indexed
+    if u.frame < 0 or boundaryOf(b, u.frame) != f then continue
+    for h in usedHeld(ps, bi, j, depth + 1)
+      if survives(b, u.frame, b.frames[f].parent, h.x, false) then
+        let _ = addHeld(!out, h)
+  out
+
+// What use `j` performs while a pinned value is
+// held: by the body itself, or by what it calls.
+fn usedHeld(ps: PState, bi: Int, j: Int, depth: Int): List<Held> =
+  let b = ps.st.bodies[bi]
+  let needs = needsOf(ps.st, bi, j)
+  var out: List<Held> = []
+  if needs.isEmpty then return out
+  if pinOf(b, j) is Some(p) then
+    for x in needs
+      let _ = addHeld(!out, Held(x, p.root, p.name))
+  for h in calledHeld(ps, bi, j, depth)
+    for x in needs
+      if x.ref == h.x.ref then
+        let _ = addHeld(!out, Held(x, h.root, h.name))
+  out
+
+fn summaries(ps: !PState) =
+  var grew = true
+  while grew
+    grew = false
+    for (bi, b) in ps.st.bodies.indexed
+      if b.entry < 0 then continue
+      var mine: List<Held> = ps.fns.get(b.entry) orelse []
+      for (j, u) in b.uses.indexed
+        if u.frame < 0 or boundaryOf(b, u.frame) != 0 then continue
+        for h in usedHeld(ps, bi, j, 0)
+          if survives(b, u.frame, -1, h.x, false) then
+            if addHeld(!mine, h) then grew = true
+      if not mine.isEmpty then ps.fns = ps.fns with [b.entry: mine]
+
+fn addParam(ps: !PState, fnId: Int, param: Int, effects: List<Int>): Bool =
+  var have: List<Int> = ps.params.get((fnId, param)) orelse []
+  var grew = false
+  for e in effects
+    if not have.has(e) then
+      have .= push(e)
+      grew = true
+  if grew then ps.params = ps.params with [(fnId, param): have]
+  grew
+
+// The parameters of the body that the uses from
+// `u0` up to `u1` call, or pass on to be called,
+// take the effects of a kept block.
+fn paramsIn(ps: !PState, bi: Int, u0: Int, u1: Int, effects: List<Int>)
+    : Bool =
+  let b = ps.st.bodies[bi]
+  var grew = false
+  var j = u0
+  while j < u1 and j < b.uses.size
+    let u = b.uses[j]
+    j += 1
+    if b.entry < 0 then continue
+    if u.kind == 4 then
+      if addParam(!ps, b.entry, u.ref, effects) then grew = true
+    for a in u.args
+      if a.src == 2 then
+        if addParam(!ps, b.entry, a.ref, effects) then grew = true
+  grew
+
+// Core's `pull` holds its block in a value, and
+// `next` keeps the rest of it at each `yield`, so
+// the block given to it is checked as one a
+// parameter of a kept block would run.
+fn pulled(ps: !PState) =
+  let db = ps.st.db
+  var yields = -1
+  for (id, e) in db.entries.indexed
+    if e.what == WEffect and e.name == "Yield" and e.module == 0 then
+      yields = id
+  if yields < 0 then return
+  for (id, e) in db.entries.indexed
+    if e.what == WFn and e.name == "pull"
+        and db.mods[e.module].display == "std/core" then
+      let _ = addParam(!ps, id, 0, [yields])
+
+fn keptParams(ps: !PState) =
+  pulled(!ps)
+  for bi in 0..ps.st.bodies.size
+    for k in ps.st.bodies[bi].kept
+      let _ = paramsIn(!ps, bi, k.u0, k.u1, k.effects)
+  var grew = true
+  while grew
+    grew = false
+    for (bi, b) in ps.st.bodies.indexed
+      for u in b.uses
+        if u.kind != 0 then continue
+        for a in u.args
+          let effects = ps.params.get((u.ref, a.param)) orelse []
+          if not effects.isEmpty then
+            if a.src == 2 and b.entry >= 0 then
+              if addParam(!ps, b.entry, a.ref, effects) then grew = true
+            else if (a.src == 0 or a.src == 3) and a.ref >= 0
+                and a.ref < b.frames.size then
+              let f = b.frames[a.ref]
+              if paramsIn(!ps, bi, f.u0, f.u1, effects) then grew = true
+
+fn report(ps: PState, bi: Int, at: Int, h: Held, via: Str,
+          out: !List<Diag>) =
+  let db = ps.st.db
+  let held = if h.name == "" then "a value of the pinned type {q(h.root)}"
+    else "{q(h.name)}, which holds the pinned type {q(h.root)},"
+  xmsg(!out, ps.st.bodies[bi].fi, at, "U17", "{held} is held{via} across "
+    + "an operation of {q(db.entries[h.x.ref].name)}, and a clause that "
+    + "keeps `resume` takes it: the rest of the block may run on another "
+    + "thread. Make and use the value in a function that performs no such "
+    + "operation, as `let id = readWindow()`, then `yield(id)`")
+
+fn viaText(db: Db, u: XUse): Str =
+  if u.kind == 0 and u.ref >= 0 and db.entries[u.ref].what != WOp then
+    " inside {q(db.entries[u.ref].name)}"
+  else ""
+
+// The uses of the block of a `handle` that
+// keeps.
+fn blockCheck(ps: PState, bi: Int, k: XKept, told: !List<Int>,
+              out: !List<Diag>) =
+  let st = ps.st
+  let b = st.bodies[bi]
+  let top = boundaryOf(b, k.frame)
+  var j = k.u0
+  while j < k.u1 and j < b.uses.size
+    let u = b.uses[j]
+    let i = j
+    j += 1
+    if told.has(i) or u.frame < 0 or boundaryOf(b, u.frame) != top then
+      continue
+    let needs = needsOf(st, bi, i)
+    var found: Option<(Held, Str)> = None
+    if pinOf(b, i) is Some(p) then
+      // a value of outside that the block does
+      // not use stays outside
+      if p.local >= k.l0 or k.used.has(p.local) then
+        for x in needs
+          if k.effects.has(x.ref) and survives(b, u.frame, k.frame, x, false)
+              then
+            found = Some((Held(x, p.root, p.name), ""))
+            break
+    if found is None then
+      for h in calledHeld(ps, bi, i, 0)
+        if k.effects.has(h.x.ref)
+            and needs.any(x => x.ref == h.x.ref)
+            and survives(b, u.frame, k.frame, h.x, false) then
+          found = Some((h with (name: ""), viaText(st.db, u)))
+          break
+    if found is Some((h, via)) then
+      told .= push(i)
+      report(ps, bi, u.at, h, via, !out)
+
+// A function given for a parameter that a kept
+// block calls.
+fn argsCheck(ps: PState, bi: Int, told: !List<Int>, out: !List<Diag>) =
+  let st = ps.st
+  let b = st.bodies[bi]
+  for u in b.uses
+    if u.kind != 0 then continue
+    for a in u.args
+      let effects = ps.params.get((u.ref, a.param)) orelse []
+      if not effects.isEmpty then
+        if a.src == 0 or a.src == 3 then
+          if a.ref < 0 or a.ref >= b.frames.size then continue
+          let f = b.frames[a.ref]
+          var j = f.u0
+          while j < f.u1 and j < b.uses.size
+            let i = j
+            j += 1
+            if told.has(i) then continue
+            let inner = b.uses[i]
+            if inner.frame < 0 or boundaryOf(b, inner.frame) != a.ref then
+              continue
+            for h in usedHeld(ps, bi, i, 0)
+              if effects.has(h.x.ref)
+                  and survives(b, inner.frame, f.parent, h.x, false) then
+                told .= push(i)
+                report(ps, bi, inner.at, h, viaText(st.db, inner), !out)
+                break
+        else if a.src == 1 then
+          for h in ps.fns.get(a.ref) orelse []
+            if effects.has(h.x.ref) then
+              report(ps, bi, a.at, h with (name: ""),
+                " inside {q(st.db.entries[a.ref].name)}", !out)
+              break

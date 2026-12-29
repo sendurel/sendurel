@@ -1,0 +1,567 @@
+// compiler/check/src/check/bpat.sndl
+// Patterns: each binds its names with the types
+// the matched type gives them (B21, B22), and a
+// pattern that can fail is known (B08).
+
+import sndl/source { Range }
+import sndl/syntax { Expr, ExprKind, Ident, Pat, PatKind, TextPart }
+
+fn caseName(n: Str): Str =
+  let parts = n.split(".")
+  parts[parts.size - 1]
+
+fn caseOfType(bx: BX, ref: Int, name: Str): Int =
+  let e = bx.db.entries[ref]
+  if e.what != WData then return -1
+  for k in e.kids
+    if bx.db.entries[k].name == name then return k
+  -1
+
+fn plainNames(e: Entry): List<Str> =
+  var out: List<Str> = []
+  for v in e.tvars
+    if not v.rest then out .= push(v.name)
+  out
+
+fn viewFor(bx: BX, ev: !Env, t: Ty, name: Str, at: Int): Ty =
+  let iface = bx.ifaces.get("View") orelse -1
+  if iface < 0 then return YHole
+  var found: List<Ty> = []
+  for g in bx.givens.get(iface) orelse []
+    let ge = bx.db.entries[g]
+    let h = headOf(ge)
+    if h.args.size != 2 then continue
+    var bs: Map<Str, Ty> = [:]
+    if not matchPat(bx, h.args[0], zonk(ev, t), plainNames(ge), !bs) then
+      continue
+    let vt = applyBinds(h.args[1], bs)
+    let r = outerRef(bx.db, vt)
+    if r >= 0 and caseOfType(bx, r, name) >= 0 then found .= push(vt)
+  if found.size > 1 then
+    bmsg(!ev, at, "B21", "two views of {q(showTy(bx, ev, t))} have the "
+      + "case {q(name)}: the pattern cannot tell which is meant")
+    return YHole
+  if found.size == 1 then found[0] else YHole
+
+fn viewRefs(bx: BX, ev: Env, t: Ty, name: Str): List<Int> =
+  let iface = bx.ifaces.get("View") orelse -1
+  if iface < 0 then return []
+  var found: List<Int> = []
+  for g in bx.givens.get(iface) orelse []
+    let ge = bx.db.entries[g]
+    let h = headOf(ge)
+    if h.args.size != 2 then continue
+    var bs: Map<Str, Ty> = [:]
+    if not matchPat(bx, h.args[0], zonk(ev, t), plainNames(ge), !bs) then
+      continue
+    let r = outerRef(bx.db, applyBinds(h.args[1], bs))
+    if r >= 0 and caseOfType(bx, r, name) >= 0 then found .= push(r)
+  found
+
+fn topCases(p: Pat): List<Str> =
+  match p.kind
+    PCase(n, _, _) => [caseName(n.text)]
+    PName(n) => if isUpper(n.text) then [caseName(n.text)] else []
+    PAlt(alts) =>
+      var out: List<Str> = []
+      for a in alts
+        out = out + topCases(a)
+      out
+    PParen(inner) => topCases(inner)
+    PAs(inner, _) => topCases(inner)
+    _ => []
+
+/// B21: one match takes the cases of one
+/// view.
+pub fn oneView(bx: BX, ev: !Env, r: Range, st: Ty, pats: List<Pat>) =
+  var own = -1
+  match expand(bx.db, stripMarks(headOfTy(ev, zonk(ev, st))))
+    YNamed(ref, _, _, _) => own = ref
+    _ => return
+  var views: List<Int> = []
+  for p in pats
+    for n in topCases(p)
+      if caseOfType(bx, own, n) >= 0 then continue
+      let vs = viewRefs(bx, ev, st, n)
+      if vs.size == 1 and not views.has(vs[0]) then views .= push(vs[0])
+  if views.size > 1 then
+    bmsg(!ev, r.start, "B21", "this match takes the cases of two views, "
+      + "{q(bx.db.entries[views[0]].name)} and "
+      + "{q(bx.db.entries[views[1]].name)}: one match uses the cases of "
+      + "one view; write one match inside the other")
+
+fn pnode(p: Pat, t: Ty, k: CPatKind): CPat = CPat(p.range, t, k)
+
+/// Binds the names of a pattern matched with
+/// a value of type `t`; gives the checked
+/// pattern. A name stands once in it (B57).
+pub fn bindPat(bx: BX, ev: !Env, p: Pat, t: Ty, inMatch: Bool): CPat =
+  let mark = scopeMark(ev)
+  let c = patB(bx, !ev, p, t, inMatch)
+  var i = mark + 1
+  while i < ev.locals.size
+    let l = ev.locals[i]
+    if ev.locals.drop(mark).take(i - mark).any(o => o.name == l.name) then
+      bmsg(!ev, l.at, "B57", "the name {q(l.name)} stands twice in one "
+        + "pattern: a name binds once, and a guard compares two values")
+    i += 1
+  c
+
+/// `bindPat` for a pattern inside another.
+pub fn patB(bx: BX, ev: !Env, p: Pat, t: Ty, inMatch: Bool): CPat =
+  match p.kind
+    PWild => pnode(p, t, PKWild)
+    PName(name) =>
+      bind(!ev, name.text, t, 5, p.range.start)
+      pnode(p, t, PKName(name.text))
+    PLit(neg, lit) =>
+      if isHoleTy(ev, t) then return pnode(p, t, PKLit(""))
+      match lit.kind
+        EInt(text) =>
+          let _ = intLit(bx, !ev, lit.range, text, neg, Checked(t))
+          pnode(p, t, PKLit(if neg then "-" + text else text))
+        _ =>
+          if lit.kind is EText(_, parts) and parts.any(isInserted) then
+            bmsg(!ev, lit.range.start, "B21", "a string in a pattern has no "
+              + "insertion: write a guard, as in `s if s == x`")
+          let _ = exprB(bx, !ev, lit, Checked(t))
+          pnode(p, t, PKLit(litPatText(lit, neg)))
+    PRange(op, opAt, lo, hi) =>
+      let a = patB(bx, !ev, lo, t, inMatch)
+      let b = patB(bx, !ev, hi, t, inMatch)
+      pnode(p, t, PKOther(op, [a, b]))
+    PCase(name, args, hasParens) =>
+      casePat(bx, !ev, p, name, args, t, inMatch)
+    PTuple(items) =>
+      var parts: List<Ty> = []
+      match expand(bx.db, stripMarks(headOfTy(ev, t)))
+        YTuple(ts) =>
+          if ts.size != items.size then
+            bmsg(!ev, p.range.start, "B21", "a tuple of {items.size} parts "
+              + "does not fit {q(showTy(bx, ev, t))}")
+          else parts = ts
+        YHole => ()
+        YVar(n, _) =>
+          if isSlotName(n) then
+            for it in items
+              parts .= push(newSlot(!ev, p.range.start, "a part of a tuple"))
+            let _ = unifyB(bx, !ev, t, YTuple(parts))
+          else
+            bmsg(!ev, p.range.start, "B21", "a tuple pattern does not fit "
+              + "{q(showTy(bx, ev, t))}")
+        _ =>
+          bmsg(!ev, p.range.start, "B21", "a tuple pattern does not fit "
+            + "{q(showTy(bx, ev, t))}")
+      var cs: List<CPat> = []
+      for (i, it) in items.indexed
+        cs .= push(patB(bx, !ev, it, if i < parts.size then parts[i]
+          else YHole, inMatch))
+      pnode(p, t, PKTuple(cs))
+    PUnit => pnode(p, t, PKTuple([]))
+    PList(items) =>
+      let elem = listElemFor(bx, !ev, t, p.range.start)
+      var cs: List<CPat> = []
+      for (i, it) in items.indexed
+        match it.kind
+          PRest(name) =>
+            if items.take(i).any(o => o.kind is PRest(_)) then
+              bmsg(!ev, it.range.start, "B21", "a list pattern has one "
+                + "rest `..`")
+            if name is Some(n) then
+              bind(!ev, n.text, listOf(bx, elem), 5, it.range.start)
+            let rn = if name is Some(n) then n.text else ""
+            cs .= push(pnode(it, listOf(bx, elem), PKOther(".." + rn, [])))
+          _ => cs .= push(patB(bx, !ev, it, elem, inMatch))
+      pnode(p, t, PKList(cs))
+    PRecord(items) => pnode(p, t, PKOther("record", recordPat(bx, !ev,
+      items, t, inMatch)))
+    PRest(name) => pnode(p, t, PKOther("..", []))
+    PField(name, call, callAt, pat) =>
+      pnode(p, t, PKOther("record", recordPat(bx, !ev, [p], t, inMatch)))
+    PCons(head, tail) =>
+      let elem = listElemFor(bx, !ev, t, p.range.start)
+      let a = patB(bx, !ev, head, elem, inMatch)
+      let b = patB(bx, !ev, tail, listOf(bx, elem), inMatch)
+      pnode(p, t, PKOther("::", [a, b]))
+    PAlt(alts) =>
+      var cs: List<CPat> = []
+      var first: List<(Str, Ty)> = []
+      for (i, a) in alts.indexed
+        let mark = scopeMark(ev)
+        cs .= push(patB(bx, !ev, a, t, inMatch))
+        if i == 0 then first = boundSince(ev, mark)
+        else
+          let later = boundSince(ev, mark)
+          leaveScope(!ev, mark)
+          sameNames(bx, !ev, a, first, later)
+      pnode(p, t, PKOther("|", cs))
+    PAs(pat, name) =>
+      let c = patB(bx, !ev, pat, t, inMatch)
+      bind(!ev, name.text, t, 5, name.range.start)
+      pnode(p, t, PKOther("as " + name.text, [c]))
+    PParen(inner) => patB(bx, !ev, inner, t, inMatch)
+    PHole => pnode(p, t, PKWild)
+
+// The names bound since a mark, with their types.
+fn boundSince(ev: Env, mark: Int): List<(Str, Ty)> =
+  var out: List<(Str, Ty)> = []
+  var i = mark
+  while i < ev.locals.size
+    out .= push((ev.locals[i].name, ev.locals[i].ty))
+    i += 1
+  out
+
+// B21: an alternative binds the names of the
+// first one, each with the same type.
+fn sameNames(bx: BX, ev: !Env, a: Pat, first: List<(Str, Ty)>,
+             later: List<(Str, Ty)>) =
+  let at = a.range.start
+  for (n, t) in first
+    var known = false
+    for (m, u) in later
+      if m != n then continue
+      known = true
+      if not unifyB(bx, !ev, t, u) then
+        bmsg(!ev, at, "B21", "the alternatives give {q(n)} two types, "
+          + "{q(showTy(bx, ev, t))} and {q(showTy(bx, ev, u))}")
+    if not known then
+      bmsg(!ev, at, "B21", "this alternative does not bind {q(n)}, which "
+        + "the first one binds")
+  for (m, _) in later
+    var known = false
+    for (n, _) in first
+      if m == n then known = true
+    if not known then
+      bmsg(!ev, at, "B21", "this alternative binds {q(m)}, which the "
+        + "first one does not")
+
+// The text of a literal in a pattern, for core: a
+// text starts with `"` and holds its value.
+fn litPatText(lit: Expr, neg: Bool): Str =
+  let sign = if neg then "-" else ""
+  match lit.kind
+    EFloat(text) => sign + text
+    EChar(text, code) => text
+    EBytes(text, bytes) => text
+    EBool(v) => if v then "true" else "false"
+    EText(quoting, parts) =>
+      var v = "\""
+      for pt in parts
+        match pt
+          Piece(pr, raw, value) => v = v + value
+          _ => ()
+      v
+    _ => ""
+
+fn listElemFor(bx: BX, ev: !Env, t: Ty, at: Int): Ty =
+  match expand(bx.db, stripMarks(headOfTy(ev, t)))
+    YNamed(ref, args, arrow, row) =>
+      if ref == bx.listRef and args.size == 1 then return args[0]
+      if not hasHole(t) then
+        bmsg(!ev, at, "B21", "a list pattern does not fit "
+          + "{q(showTy(bx, ev, t))}")
+      YHole
+    YVar(n, _) =>
+      if isSlotName(n) then
+        let s = newSlot(!ev, at, "the element of a list")
+        let _ = unifyB(bx, !ev, t, listOf(bx, s))
+        return s
+      bmsg(!ev, at, "B21", "a list pattern does not fit "
+        + "{q(showTy(bx, ev, t))}")
+      YHole
+    _ =>
+      if not hasHole(t) then
+        bmsg(!ev, at, "B21", "a list pattern does not fit "
+          + "{q(showTy(bx, ev, t))}")
+      YHole
+
+fn recordPat(bx: BX, ev: !Env, items: List<Pat>, t: Ty,
+             inMatch: Bool): List<CPat> =
+  var out: List<CPat> = []
+  for it in items
+    match it.kind
+      PField(name, call, callAt, pat) =>
+        if call is Some(args) then
+          let id = findFn(bx, !ev, name.text, Some(t), name.range.start)
+          if id < 0 then
+            out .= push(patB(bx, !ev, pat, YHole, inMatch))
+            continue
+          out .= push(fnPat(bx, !ev, it, id, name, args, pat, t, inMatch))
+          continue
+        let (kind, ft) = fieldOf(bx, ev, t, name.text)
+        if kind == "ok" then
+          out .= push(pnode(it, ft, PKField(name.text, patB(bx, !ev, pat,
+            ft, inMatch))))
+          continue
+        if isHoleTy(ev, t) then
+          out .= push(patB(bx, !ev, pat, YHole, inMatch))
+          continue
+        let id = findFn(bx, !ev, name.text, Some(t), name.range.start)
+        if id < 0 then
+          out .= push(patB(bx, !ev, pat, YHole, inMatch))
+          continue
+        out .= push(fnPat(bx, !ev, it, id, name, [], pat, t, inMatch))
+      PRest(name) => ()
+      PName(name) =>
+        let (kind, ft) = fieldOf(bx, ev, t, name.text)
+        let ftt = if kind == "ok" then ft else YHole
+        bind(!ev, name.text, ftt, 5, it.range.start)
+        out .= push(pnode(it, ftt, PKField(name.text, pnode(it, ftt,
+          PKName(name.text)))))
+      _ => out .= push(patB(bx, !ev, it, YHole, inMatch))
+  out
+
+// A function in a record pattern: a call with the
+// matched value first, whose exits mean that the
+// value does not match. The frame around it keeps
+// them in, and finds an effect it needs (B21).
+fn fnPat(bx: BX, ev: !Env, it: Pat, id: Int, name: Ident,
+         args: List<Expr>, pat: Pat, t: Ty, inMatch: Bool): CPat =
+  let at = name.range.start
+  let sig = sigOf(bx, id)
+  let inst = instSig(bx, !ev, sig, at)
+  let self = node(it.range, t, KLocal("."))
+  var cargs = [CArg("", Expr(it.range, EHole), false, Some(self),
+    it.range.start, false)]
+  for a in args
+    cargs .= push(CArg("", a, false, None, a.range.start, false))
+  let (caps, outs) = (ev.capExits, ev.exitOut)
+  let xf = xOpen(!ev, 13, at)
+  xSet(!ev, xf, xFrame(ev, xf) with (allExits: true, name: name.text))
+  let c = callSig(bx, !ev, sig, inst, cargs, [], Found, it.range, at)
+  xClose(!ev, xf)
+  ev.capExits = caps
+  ev.exitOut = outs
+  let cp = patB(bx, !ev, pat, c.ty, inMatch)
+  let fails = not c.exits.exits.isEmpty or canFail(bx, ev, pat, c.ty)
+  ev.fnPats = ev.fnPats with [it.range.start: fails]
+  CPat(it.range, t, PKCall(c, cp), ref: id)
+
+/// A name with its first letter upper-case.
+pub fn capitalized(s: Str): Str = s.takeChars(1).upper + s.dropChars(1)
+
+// B21: what stands before a case in a pattern, as
+// `Level` or `log.Level` in `log.Level.Info`, is
+// its type or its module.
+fn casePath(bx: BX, ev: !Env, text: Str, id: Int, at: Int) =
+  let words = text.split(".")
+  if words.size < 2 then return
+  let ce = bx.db.entries[id]
+  let pre = words.take(words.size - 1).join(".")
+  let last = words[words.size - 2]
+  if not isUpper(last) then
+    let sc = bx.db.scopes.get(ev.fi) orelse FileScope([:], [:], [:], [:],
+      Set([]))
+    if (sc.prefixes.get(pre) orelse -1) != ce.module then
+      bmsg(!ev, at, "B21", "{q(pre)} is not the module of the case "
+        + "{q(ce.name)}")
+    return
+  let t = if words.size == 2 then typeNamed(bx, ev, last)
+    else pathType(bx, ev, pre)
+  if t < 0 then
+    bmsg(!ev, at, "B21", "no type {q(pre)} is known here")
+  else if t != ce.parent
+      and outerRef(bx.db, YNamed(t, [], -1, emptyRow())) != ce.parent then
+    bmsg(!ev, at, "B21", "{q(pre)} has no case {q(ce.name)}")
+
+fn casePat(bx: BX, ev: !Env, p: Pat, name: Ident, args: List<Pat>,
+           t: Ty, inMatch: Bool): CPat =
+  // `.find(id)`: a call of an effect, as data
+  if name.text.startsWith(".") then
+    return callPat(bx, !ev, p, name, args, t, inMatch)
+  let cname = caseName(name.text)
+  let at = name.range.start
+  var tt = zonk(ev, t)
+  var id = -1
+  var viewG: List<CGiven> = []
+  var viewOf: Ty = YHole
+  match expand(bx.db, stripMarks(headOfTy(ev, tt)))
+    YHole =>
+      // the type is not known here (an exit of a
+      // captured value that a rest filled): for
+      // core, the case of that name when only one
+      // is in scope
+      let cands = casesInScope(bx, ev, cname)
+      if cands.size == 1 and bx.db.entries[bx.db.entries[cands[0]].parent]
+          .tvars.isEmpty then
+        id = cands[0]
+        tt = YNamed(bx.db.entries[cands[0]].parent, [], -1, emptyRow())
+      else
+        return pnode(p, t, PKCase(argPats(bx, !ev, args, YHole, inMatch)))
+    YNamed(ref, targs, arrow, row) =>
+      if bx.db.entries[ref].name == "Captured"
+          and bx.db.entries[ref].module == 0 then
+        var xt: Ty = YHole
+        for x in row.exits
+          if capitalized(x.name) == cname then
+            if x.ty is Some(v) then xt = v
+        let at2 = if cname == "Done" and not targs.isEmpty then targs[0]
+          else xt
+        // a case of a captured value, by its name
+        return pnode(p, t, PKOther("captured " + cname, argPats(bx, !ev,
+          args, at2, inMatch)))
+      id = caseOfType(bx, ref, cname)
+      if id < 0 then
+        let vt = viewFor(bx, !ev, tt, cname, at)
+        let vr = outerRef(bx.db, vt)
+        if vr >= 0 then
+          // a case of a view: for core, the given of
+          // `View` that makes it
+          let iface = bx.ifaces.get("View") orelse -1
+          if iface >= 0 then
+            let g = syntaxGoal(bx, !ev, YNamed(iface, [tt, vt], -1,
+              emptyRow()), at, false, 0)
+            if g.how != "?" and g.how != "" then viewG = [g]
+          viewOf = tt
+          tt = vt
+          id = caseOfType(bx, vr, cname)
+    YVar(n, _) =>
+      if isSlotName(n) then
+        let cands = casesInScope(bx, ev, cname)
+        if cands.size == 1 then
+          id = cands[0]
+          let sig = sigOf(bx, id)
+          let inst = instSig(bx, !ev, sig, at)
+          let _ = unifyB(bx, !ev, tt, inst.result)
+          tt = zonk(ev, tt)
+    _ => ()
+  if id < 0 then
+    // `if find(k) is Some(v)`: the call leaves by the
+    // exit, and gives no `Option`
+    let more = if cname != "Some" and cname != "None" then ""
+      else ". A call that may take the exit `none` gives the value "
+      + "itself: `toOption \{ f(x) }` makes an `Option` of it"
+    bmsg(!ev, at, "B21", "{q(showTy(bx, ev, t))} has no case "
+      + "{q(cname)}" + more)
+    return pnode(p, t, PKCase(argPats(bx, !ev, args, YHole, inMatch)))
+  casePath(bx, !ev, name.text, id, at)
+  useEntry(bx, !ev, at, id)
+  let ce = bx.db.entries[id]
+  if not ce.isPub and not seesModule(bx, ev, ce.module) then
+    bmsg(!ev, at, "B22", "the type "
+      + "{q(bx.db.entries[ce.parent].name)} is opaque outside its "
+      + "module: its case {q(cname)} is not seen here")
+  let pe = bx.db.entries[ce.parent]
+  let names = varNames(pe)
+  let (targs, trow) = match expand(bx.db, stripMarks(tt))
+    YNamed(_, a, _, r) => (a, r)
+    _ => ([], emptyRow())
+  var fts: List<Ty> = []
+  for f in ce.fields
+    fts .= push(subst(fieldRow(f.ty, pe, trow), names, targs))
+  var hasRest = false
+  var hasField = false
+  var npos = 0
+  for a in args
+    match a.kind
+      PRest(_) => hasRest = true
+      PField(_, _, _, _) => hasField = true
+      _ => npos += 1
+  if npos > fts.size or (npos < fts.size and not hasRest
+      and not hasField and not args.isEmpty) then
+    bmsg(!ev, at, "B21", "the case {q(cname)} has {fts.size} fields, "
+      + "and the pattern has {npos}")
+  var i = 0
+  // the patterns of the fields, in their order; a
+  // field no pattern names takes anything
+  var cs: List<CPat> = []
+  if hasField then
+    for ft in fts
+      cs .= push(CPat(p.range, ft, PKWild))
+  for a in args
+    match a.kind
+      PRest(_) => ()
+      PField(fname, call, callAt, pat) =>
+        var ft: Ty = YHole
+        var at2 = -1
+        for (k, f) in ce.fields.indexed
+          if f.name == fname.text then
+            ft = fts[k]
+            at2 = k
+        if at2 < 0 then
+          bmsg(!ev, fname.range.start, "B21", "the case {q(cname)} has no "
+            + "field {q(fname.text)}")
+        let fp = patB(bx, !ev, pat, ft, inMatch)
+        if at2 >= 0 then cs = cs with [at2: fp]
+      _ =>
+        let ap = patB(bx, !ev, a, if i < fts.size then fts[i] else YHole,
+          inMatch)
+        if hasField and i < cs.size then cs = cs with [i: ap]
+        else cs .= push(ap)
+        i += 1
+  let cp = CPat(p.range, tt, PKCase(cs), ref: id)
+  if viewG.isEmpty then return cp
+  CPat(p.range, viewOf, PKOther("view", [cp]), givens: viewG)
+
+fn argPats(bx: BX, ev: !Env, args: List<Pat>, t: Ty, inMatch: Bool)
+    : List<CPat> =
+  var out: List<CPat> = []
+  for a in args
+    match a.kind
+      PField(name, call, callAt, pat) =>
+        out .= push(patB(bx, !ev, pat, t, inMatch))
+      _ => out .= push(patB(bx, !ev, a, t, inMatch))
+  out
+
+/// Whether a pattern can fail on a value of
+/// type `t`.
+pub fn canFail(bx: BX, ev: Env, p: Pat, t: Ty): Bool =
+  match p.kind
+    PWild => false
+    PName(_) => false
+    PUnit => false
+    PHole => false
+    PParen(inner) => canFail(bx, ev, inner, t)
+    PAs(inner, _) => canFail(bx, ev, inner, t)
+    PTuple(items) =>
+      match expand(bx.db, stripMarks(zonk(ev, t)))
+        YTuple(ts) =>
+          for (i, it) in items.indexed
+            let pt = if i < ts.size then ts[i] else YHole
+            if canFail(bx, ev, it, pt) then return true
+          false
+        _ => false
+    PRecord(items) =>
+      for it in items
+        match it.kind
+          PField(name, call, _, pat) =>
+            if ev.fnPats.has(it.range.start) then
+              if ev.fnPats.get(it.range.start) orelse false then return true
+              continue
+            if call is Some(_) then return true
+            let (kind, ft) = fieldOf(bx, ev, t, name.text)
+            if canFail(bx, ev, pat, ft) then return true
+          _ => ()
+      false
+    PCase(name, args, _) =>
+      match expand(bx.db, stripMarks(zonk(ev, t)))
+        YNamed(ref, targs, arrow, row) =>
+          let e = bx.db.entries[ref]
+          if e.what != WData or e.kids.size != 1 or mayGrow(bx, ev, e) then
+            return true
+          let ce = bx.db.entries[e.kids[0]]
+          let names = varNames(e)
+          var i = 0
+          for a in args
+            match a.kind
+              PRest(_) => ()
+              PField(fname, _, _, pat) =>
+                for f in ce.fields
+                  if f.name == fname.text then
+                    if canFail(bx, ev, pat, subst(f.ty, names, targs)) then
+                      return true
+              _ =>
+                var ft: Ty = YHole
+                if i < ce.fields.size then
+                  ft = subst(ce.fields[i].ty, names, targs)
+                if canFail(bx, ev, a, ft) then return true
+                i += 1
+          false
+        YHole => false
+        _ => true
+    _ => true
+
+fn isInserted(p: TextPart): Bool =
+  match p
+    Piece(_, _, _) => false
+    _ => true

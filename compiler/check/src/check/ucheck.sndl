@@ -1,0 +1,1092 @@
+// compiler/check/src/check/ucheck.sndl
+// The uniqueness pass: follows the events of
+// urec.sndl through one body, in the order it runs,
+// with the state of each local: owned, moved, or
+// moved on some ways. Every rule is checked inside
+// one function body, from the signatures of what it
+// calls. Nothing is worked out across functions.
+
+import sndl/source
+import sndl/source { Range }
+
+// The state of a local.
+// 0 not bound yet; 1 owned; 2 moved; 3 moved on
+// some of the ways that met.
+
+// A frame of the walk: alternatives (10), a loop
+// (20) or a function value (30).
+data UFrame = (
+  k: Int,
+  st0: List<Int>,
+  mat0: List<Int>,
+  dead0: Bool,
+  // alternatives: whether one started, and the
+  // states at the end of each that ended
+  seen: Bool = false,
+  arms: List<List<Int>> = [],
+  armMats: List<List<Int>> = [],
+  // a loop: the states at each `break`
+  // (in `arms`, as for alternatives)
+  // a function value
+  lam: Int = -1,
+  group: Int = -1,
+  ty: Ty = YHole,
+  what: Str = "",
+  at: Int = 0,
+  ev: Int = -1,
+  caps: List<Int> = [],
+  // the captured locals a use inside moves, and the
+  // operation of a clause of an object
+  capMoves: List<Int> = [],
+  // those it gives away: not closed, nor a `var` read
+  capGives: List<Int> = [],
+  name: Str = "",
+  // the groups when it opened
+  mgroup0: List<Int> = [],
+)
+
+data UWalk = (
+  st: List<Int>,
+  // the event that moved each local
+  mat: List<Int>,
+  dead: Bool,
+  depth: List<Int>,
+  // the object group that moved a local
+  mgroup: List<Int>,
+  frames: List<UFrame>,
+  msgs: List<Diag>,
+  // the groups U06 was given for
+  told: List<Int> = [],
+  // the resources each object group holds, and the
+  // `close` clause of each group with what it moved
+  held: List<(Int, Int)> = [],
+  closes: List<(Int, Int, List<Int>)> = [],
+  // where each use that moves a local stands
+  moves: List<Int> = [],
+  // the branches of `par` and `race` open: the
+  // locals bound before each, and its words
+  branches: List<(Int, Str, Int, Int)> = [],
+  // the state that is reached in a branch
+  shared: List<UShared> = [],
+  // the pinned locals U14 was given for, with the
+  // event that opened the branch
+  ptold: List<(Int, Int)> = [],
+  // the clauses of objects of an effect type:
+  // group, where, and what the group captured
+  // that keeps state
+  clauses: List<(Int, Int)> = [],
+  stateOf: List<(Int, Str)> = [],
+  // the locals whose scope has ended, and the
+  // uses that run while a pinned local is held
+  gone: List<Int> = [],
+  pins: List<XPin> = [],
+  waits: List<XPin> = [],
+  // the uses that run while a resource parameter is
+  // still owned
+  owned: List<XPin> = [],
+)
+
+// A state reached in a branch of `par` or `race`: how,
+// where the form starts, the branch, and by which local
+// at which place.
+data UShared = (root: URoot, form: Int, branch: Int, by: Int, at: Int)
+
+/// What the walk of a body gives: its
+/// messages, where each use that moves a
+/// local stands, and the clauses of a
+/// provider that keeps state, each with what
+/// its object captured.
+pub data UOut = (
+  msgs: List<Diag>,
+  moves: List<Int>,
+  stateful: List<(Int, Str)> = [],
+  pins: List<XPin> = [],
+  waits: List<XPin> = [],
+  owned: List<XPin> = [],
+)
+
+data UCtx = (
+  bx: BX,
+  fi: Int,
+  locals: List<ULocal>,
+  kinds: List<Int>,
+  evs: List<UEv>,
+  name: Str,
+  // the type variables marked `pinned`
+  pvars: List<Str> = [],
+  // `Resume`, and whether one can leave the function
+  resume: Int = -1,
+  leaves: Bool = false,
+  fns: List<LocalFn> = [],
+  // what each local reaches
+  roots: List<List<URoot>> = [],
+  state: UReach,
+  // whether a parameter is a resource owned here
+  owns: Bool = false,
+)
+
+/// Walks the record of a body and gives its
+/// messages, and where each use that moves a
+/// local stands.
+pub fn uniqueMoves(bx: BX, ev: !Env, name: Str): (List<Diag>, List<Int>) =
+  let o = uniqueOut(bx, !ev, name)
+  (o.msgs, o.moves)
+
+/// Walks the record of a body: its messages,
+/// its moves and the clauses of a provider
+/// with state.
+pub fn uniqueOut(bx: BX, ev: !Env, name: Str): UOut =
+  uZonk(!ev)
+  // a local with a borrowed function in it, as the one of
+  // a list, is a borrow
+  let ls = ev.ur.locals.map(l =>
+    if not l.borrowed and (holdsLentFn(l.ty) or isSlice(l.ty)) then l with (borrowed: true) else l)
+  if ls.isEmpty then return UOut([], [])
+  let ws = parWrites(ev) + storedBorrows(bx, ev, ls)
+  var kinds: List<Int> = []
+  var any = false
+  // a `T` marked `pinned` counts as a resource
+  let rvars = uResVars(ev)
+  for l in ls
+    let k0 = uKindTy(bx, l.ty, rvars)
+    let k = if l.inplace and k0 == 0 then 1 else k0
+    kinds .= push(k)
+    if k > 0 or l.how == 1 or l.how == 3 or l.borrowed then any = true
+  if not any then return UOut(ws, [])
+  let pvars = ev.tvs.filter(v => v.pinned).map(v => v.name)
+  let rr = bx.ifaces.get("Resume") orelse -1
+  let fns = localFns(ev.ur.evs)
+  let rc = reachOf(ls, kinds, ev.ur.evs, fns)
+  let split = ev.ur.evs.any(e => e.k == 70)
+  let cx = UCtx(bx, ev.fi, ls, kinds, ev.ur.evs, name, pvars: pvars,
+    fns: fns, state: rc,
+    roots: if split then ls.indexed.map(((u, l)) => rootsOf(rc, u)).toList()
+      else [],
+    resume: rr, leaves: resumeLeaves(bx.db, rr, ev.entry),
+    owns: ls.indexed.any(((u, l)) => l.how == 2 and kinds[u] == 2
+      and not l.borrowed))
+  var zero: List<Int> = []
+  var neg: List<Int> = []
+  for l in ls
+    zero .= push(0)
+    neg .= push(-1)
+  var w = UWalk(zero, neg, false, zero, neg, [], [])
+  for (i, e) in cx.evs.indexed
+    step(cx, !w, i, e)
+  if not w.dead and w.frames.isEmpty then
+    for u in 0..w.depth.size
+      if w.depth[u] == 0 then dropCheck(cx, !w, u, -1, q(cx.name))
+  closeCheck(cx, !w)
+  var stateful: List<(Int, Str)> = []
+  for (g, at) in w.clauses
+    for (sg, what) in w.stateOf
+      if sg == g then
+        stateful .= push((at, what))
+        break
+  UOut(ws + w.msgs, w.moves, stateful: stateful, pins: w.pins,
+    waits: w.waits, owned: w.owned)
+
+// U11: a local whose type has a borrow as a type
+// argument, as a list of slices.
+fn storedBorrows(bx: BX, ev: Env, ls: List<ULocal>): List<Diag> =
+  var out: List<Diag> = []
+  for l in ls
+    let args = match l.ty
+      YNamed(_, args, _, _) => args
+      _ => []
+    // R09 has the parameters
+    if l.how == 2 or l.how == 3 or not args.any(holdsBorrow) then continue
+    let at = if l.at < 0 then 0 else l.at
+    out .= push(Diag(ev.fi, source.error(Range(at, at), "{q(l.name)} is of the "
+      + "type {q(showTy(bx, ev, l.ty))}: a borrow fills no type variable, "
+      + "since it cannot be stored", "U11")))
+  out
+
+fn msg(cx: UCtx, w: !UWalk, at: Int, rule: Str, text: Str) =
+  let a = if at < 0 then 0 else at
+  w.msgs .= push(Diag(cx.fi, source.error(Range(a, a), text, rule)))
+
+fn lineOf(cx: UCtx, at: Int): Int =
+  if cx.fi < 0 or cx.fi >= cx.bx.db.files.size then return 0
+  source.lineCol(cx.bx.db.files[cx.fi].src, if at < 0 then 0 else at).line
+
+fn tracked(cx: UCtx, u: Int): Bool =
+  cx.kinds[u] > 0 or cx.locals[u].how == 1 or cx.locals[u].how == 3
+    or cx.locals[u].borrowed
+
+fn isFnTy(t: Ty): Bool =
+  match t
+    YFn(ps, r, row, keep, u) => true
+    YBlock(r, row, keep, u) => true
+    _ => false
+
+// A borrow whose move is an error: of a value that is
+// not plain, or a borrowed function. A `keep` function
+// that a `for` lends is plain.
+fn hardBorrow(cx: UCtx, u: Int): Bool =
+  let l = cx.locals[u]
+  l.borrowed and (cx.kinds[u] > 0 or isFnTy(l.ty) and isBorrowTy(l.ty))
+
+fn step(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
+  if e.k == 1 then
+    w.st = w.st with [e.a: 1]
+    w.mat = w.mat with [e.a: -1]
+    w.depth = w.depth with [e.a: w.frames.size]
+  else if e.k == 2 then useStep(cx, !w, i, e)
+  else if e.k == 3 then
+    if not w.dead and w.st[e.a] != 0 then w.st = w.st with [e.a: 1]
+  else if e.k == 10 or e.k == 20 then
+    w.frames .= push(UFrame(e.k, w.st, w.mat, w.dead, at: e.at))
+  else if e.k == 11 then armStep(!w)
+  else if e.k == 12 then joinStep(!w)
+  else if e.k == 21 then loopEnd(cx, !w)
+  else if e.k == 30 then
+    w.frames .= push(UFrame(30, w.st, w.mat, w.dead, lam: e.b,
+      group: e.a, ty: e.ty, what: e.what, at: e.at, ev: i, name: e.name,
+      mgroup0: w.mgroup))
+  else if e.k == 31 then lamEnd(cx, !w, i)
+  else if e.k == 40 then endStep(cx, !w, i, e)
+  else if e.k == 70 then w.branches .= push((e.a, e.what, i, e.b))
+  else if e.k == 71 and not w.branches.isEmpty then
+    w.branches = w.branches.take(w.branches.size - 1)
+  else if e.k == 73 then
+    // a local function is used: so is what it reaches
+    for u in reach(cx, e.c)
+      useStep(cx, !w, i, UEv(2, a: u, b: 1, at: e.at, name: e.name))
+  else if e.k == 72 then
+    let _ = captured(cx, !w, e.a, false)
+  else if e.k == 74 then fnValue(cx, !w, i, e)
+  else if e.k == 77 then callStep(cx, !w, e)
+  else if e.k == 80 then keptBlock(cx, !w, e)
+  else if e.k == 82 then resumeStep(cx, !w, i, e)
+  else if e.k == 83 then
+    heldStep(cx, !w, e)
+    ownedStep(cx, !w, e)
+    waitStep(cx, !w, e)
+  else if e.k == 84 then w.gone .= push(e.a)
+
+// The locals from outside that the local function whose
+// name stands at `place` reaches.
+fn reach(cx: UCtx, place: Int): List<Int> =
+  match localFnAt(cx.fns, place)
+    Some(f) => cx.fns[f].uses
+    None => []
+
+// A local function read as a value and not lent: it is
+// kept, and what it reaches moves in, as into a lambda
+// that stands there.
+fn fnValue(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
+  if w.dead or e.b != 0 then return
+  if isBorrowTy(e.ty) then return
+  let caps = reach(cx, e.c).filter(u => w.st[u] != 0 and tracked(cx, u))
+  if caps.isEmpty then return
+  w.frames .= push(UFrame(30, w.st, w.mat, w.dead, lam: 1, ty: e.ty,
+    what: "the local function {q(e.name)}", at: e.at, ev: i, caps: caps,
+    mgroup0: w.mgroup))
+  lamEnd(cx, !w, i)
+
+// X20: the locals that hold a continuation that
+// waits, or an array, while the use `e.a` runs. A
+// second `resume` of the block would need a copy
+// of it. The first one alone is told.
+// One that a lambda borrows stays outside.
+fn waitStep(cx: UCtx, w: !UWalk, e: UEv) =
+  if w.dead or cx.resume < 0 then return
+  var lam = -1
+  for (i, f) in w.frames.indexed
+    if f.k == 30 and f.lam != 4 then lam = i
+  for l in 0..w.st.size
+    if w.st[l] != 1 and w.st[l] != 3 then continue
+    // one that is lent belongs to the caller
+    if cx.kinds[l] == 0 or cx.locals[l].borrowed or cx.locals[l].how == 3
+        or w.gone.has(l) then continue
+    // the clause's own: the branch goes on by it
+    if cx.locals[l].name == "resume" then continue
+    if lam >= 0 and w.depth[l] <= lam and (w.frames[lam].lam != 1
+        or not usedFrom(cx, w.frames[lam].ev, l)) then continue
+    if holdsKept(cx.bx.db, cx.resume, cx.locals[l].ty, []) then
+      w.waits .= push(XPin(e.a, l, cx.locals[l].name, "", cx.locals[l].at))
+      return
+    if holdsArray(cx.bx.db, cx.locals[l].ty, []) then
+      let root = if cx.locals[l].ty is YVar(_, _) then "maybe" else "array"
+      w.waits .= push(XPin(e.a, l, cx.locals[l].name, root, cx.locals[l].at))
+      return
+
+// U17: the pinned local held while the use `e.a`
+// runs, if one is. Inside a lambda, one bound in it
+// or that it uses.
+fn heldStep(cx: UCtx, w: !UWalk, e: UEv) =
+  if w.dead then return
+  var lam = -1
+  for (i, f) in w.frames.indexed
+    if f.k == 30 and f.lam != 4 then lam = i
+  var u = 0
+  while u < w.st.size
+    let l = u
+    u += 1
+    if w.st[l] != 1 and w.st[l] != 3 then continue
+    if w.gone.has(l) or not pinnedLocal(cx, l) then continue
+    if lam >= 0 and w.depth[l] <= lam and not usedFrom(cx, w.frames[lam].ev, l)
+        then continue
+    let root = pinnedRoot(cx.bx.db, cx.locals[l].ty, cx.pvars)
+    w.pins .= push(XPin(e.a, l, cx.locals[l].name, root))
+    return
+
+// U09: the resource parameter that is still owned
+// while the use `e.a` runs, if one is. An exit of the
+// use would drop it.
+fn ownedStep(cx: UCtx, w: !UWalk, e: UEv) =
+  if w.dead or not cx.owns then return
+  let lam = innerLam(w)
+  for (u, l) in cx.locals.indexed
+    if not ownedParam(cx, w, u) or w.depth[u] <= lam then continue
+    w.owned .= push(XPin(e.a, u, l.name, pinnedWhy(cx.bx, l.ty, cx.pvars)))
+    return
+
+// Whether the lambda that starts at event `from`
+// uses local `u`.
+fn usedFrom(cx: UCtx, from: Int, u: Int): Bool =
+  var depth = 0
+  var i = from
+  while i >= 0 and i < cx.evs.size
+    let e = cx.evs[i]
+    if e.k == 30 then depth += 1
+    else if e.k == 31 then
+      depth -= 1
+      if depth == 0 then break
+    else if e.k == 2 and e.a == u then return true
+    i += 1
+  false
+
+// U16: a clause of a `handle` keeps `resume`, so the
+// rest of its block may run after the names around it
+// are gone. The block may borrow only what lives as
+// long as every continuation it can leave behind: a
+// name bound at the top of the function, when no
+// continuation can leave the function.
+fn keptBlock(cx: UCtx, w: !UWalk, e: UEv) =
+  var told: List<Int> = []
+  var uses: List<UEv> = []
+  for i in e.c..e.d
+    let x = cx.evs[i]
+    if x.k == 2 then uses .= push(x)
+    else if x.k == 73 then
+      for u in reach(cx, x.c)
+        uses .= push(UEv(2, a: u, b: 1, at: x.at))
+  for x in uses
+    if x.a >= e.a or told.has(x.a) then continue
+    if not cx.leaves and w.depth[x.a] == 0 then continue
+    let l = cx.locals[x.a]
+    let what = if l.borrowed and lentHard(cx, x.a) or l.how == 3
+      then "a borrow"
+      else if l.how == 1 then "a `var`"
+      else if x.b != 0 and lentOwned(cx, x.a) then "lent to it"
+      else continue
+    told .= push(x.a)
+    msg(cx, !w, x.at, "U16", "{q(l.name)} is {what}, and a clause of this "
+      + "`handle` keeps `resume`, so the block can go on after "
+      + "{q(l.name)} is gone: move what the block uses into it, as a "
+      + "`unique keep` parameter does")
+
+// A borrow of a value that is not plain, or a function
+// that is not kept.
+fn lentHard(cx: UCtx, u: Int): Bool =
+  let t = cx.locals[u].ty
+  cx.kinds[u] > 0 or (isFnTy(t) and isBorrowTy(t))
+
+// A value that is not plain, which a use lends. A
+// function moves in with its call, and `copy` is all
+// a `Resume` is lent to.
+fn lentOwned(cx: UCtx, u: Int): Bool =
+  if cx.kinds[u] == 0 then return false
+  match cx.locals[u].ty
+    YNamed(ref, args, arrow, row) => ref != cx.resume
+    YFn(ps, r, row, keep, u2) => false
+    YBlock(r, row, keep, u2) => false
+    _ => true
+
+fn top(w: UWalk): UFrame = w.frames[w.frames.size - 1]
+
+fn setTop(w: !UWalk, f: UFrame) =
+  w.frames = w.frames with [w.frames.size - 1: f]
+
+fn pop(w: !UWalk) =
+  w.frames = w.frames.take(w.frames.size - 1)
+
+// ---- uses ----
+
+// `resume(v)`: there `resume` is a borrowed function,
+// so nothing kept may hold the call. As a value,
+// `resume.resume(v)`, it is a `Resume` and moves in.
+// B35: the block of an operation that has no
+// `@multishot` goes on once, so the call moves
+// `resume`. In a lambda it is counted when it runs.
+fn resumeStep(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
+  if w.dead then return
+  for f in w.frames.drop(w.depth[e.a])
+    if f.k == 30 and [1, 2, 3].has(f.lam) then
+      let by = if f.lam == 3 then "a spawned task" else f.what
+      msg(cx, !w, e.at, "U05", "`resume(..)` calls a borrowed function, "
+        + "and cannot stand in {by}: `resume.resume(..)` moves the "
+        + "continuation in and goes on with it")
+      return
+  if e.name == "" or w.st[e.a] == 0 then return
+  if w.frames.drop(w.depth[e.a]).any(f => f.k == 30 and f.lam != 4) then return
+  w.st = w.st with [e.a: 2]
+  w.mat = w.mat with [e.a: i]
+
+// B35: `resume` once more, after event `me` resumed.
+fn resumedTwice(cx: UCtx, w: !UWalk, me: UEv, at: Int, how: Str) =
+  msg(cx, !w, at, "B35", "{q(me.name)} is not marked `@multishot`, so its "
+    + "block goes on once, and {how}: mark the operation, or resume once")
+
+fn useStep(cx: UCtx, w: !UWalk, i: Int, e0: UEv) =
+  if w.dead then return
+  let u = e0.a
+  let e = if cx.locals[u].inplace then inplaceUse(e0) else e0
+  if w.st[u] == 0 then return
+  if not tracked(cx, u) then return
+  pinnedBranch(cx, !w, u, e.at)
+  sharedBranch(cx, !w, u, e)
+  if e.b == 2 and cx.kinds[u] > 0 then
+    msg(cx, !w, e.at, "U02", "`&` lends {q(cx.locals[u].name)} to a call, and "
+      + "this one stands outside a call: a borrow is not bound to a name, "
+      + "stored or returned")
+  var mode = e.b
+  if mode == 3 then
+    mode = 1
+    var p = e.c
+    while p < e.d and p < cx.kinds.size
+      if cx.kinds[p] > 0 then mode = 0
+      p += 1
+    if mode == 1 then return
+  // the function values between the binding and
+  // the use: a kept one captures it, a borrowed one
+  // lends it
+  if captured(cx, !w, u, mode == 0,
+      gives: cx.kinds[u] > 0 and e.what != "into `close`") then return
+  var borrowedIn = false
+  var inDefer = false
+  var j = w.depth[u]
+  while j < w.frames.size
+    let f = w.frames[j]
+    if f.k == 30 then
+      if f.lam == 0 then borrowedIn = true
+      if f.lam == 7 then inDefer = true
+    j += 1
+  let l = cx.locals[u]
+  if w.st[u] == 2 or w.st[u] == 3 then
+    usedAfter(cx, !w, u, e.at, by: e.name)
+    // one message for one move
+    w.st = w.st with [u: 1]
+  if mode != 0 then return
+  if hardBorrow(cx, u) then
+    let to = if e.what == "" then "" else " " + e.what
+    msg(cx, !w, e.at, "U02", "{q(l.name)} is a borrow, and a borrow "
+      + "cannot be moved, stored or returned: it moves{to} here")
+    return
+  if cx.kinds[u] == 0 or l.borrowed then return
+  if borrowedIn and not l.inplace then
+    let to = if e.what == "" then "" else " " + e.what
+    msg(cx, !w, e.at, "U04", "{q(l.name)} moves{to} inside a borrowed "
+      + "block, which may run more than once: it may only lend a value of "
+      + "the function around it")
+    return
+  if inDefer then return
+  w.st = w.st with [u: 2]
+  w.mat = w.mat with [u: i]
+  w.moves .= push(e.at)
+
+// A use of a `var` marked `@inplace`, whose type is
+// plain. An argument of a function counts as a read:
+// how far the mark sees across calls is not decided.
+// A constructor keeps what it is given.
+fn inplaceUse(e: UEv): UEv =
+  if e.b == 2 then return e with (b: 1)
+  // `d with [k: v]` and `d + x` make a new value
+  if e.what == "into the update" or e.what == "into `+`" then
+    return e with (b: 1)
+  let call = "into the call of `"
+  if e.b != 0 or not e.what.startsWith(call) then return e
+  let name = e.what[call.byteSize..].split(".").last orelse ""
+  let c = name.chars.first orelse 'a'
+  if c >= 'A' and c <= 'Z' then e else e with (b: 1)
+
+// Local `u` is used or changed here, so each kept
+// function open since it was bound captures it, and one
+// that another stands in gives it up to that one.
+fn captured(cx: UCtx, w: !UWalk, u: Int, moves: Bool,
+            gives: Bool = true): Bool =
+  if w.dead or w.st[u] == 0 or not tracked(cx, u) then return false
+  let kept = keptSince(w, u)
+  for (n, j) in kept.indexed
+    var f = w.frames[j]
+    if not f.caps.has(u) then f = f with (caps: f.caps + [u])
+    let taken = n + 1 < kept.size
+    if (moves or taken) and not f.capMoves.has(u) then
+      f = f with (capMoves: f.capMoves + [u])
+    if (moves and gives or taken) and not f.capGives.has(u) then
+      f = f with (capGives: f.capGives + [u])
+    w.frames = w.frames with [j: f]
+  not kept.isEmpty
+
+// The kept functions open since local `u` was bound, the
+// outer one first.
+fn keptSince(w: UWalk, u: Int): List<Int> =
+  var kept: List<Int> = []
+  var j = w.depth[u]
+  while j < w.frames.size
+    let f = w.frames[j]
+    if f.k == 30 and (f.lam == 1 or f.lam == 2 or f.lam == 3) then
+      kept .= push(j)
+    j += 1
+  kept
+
+// Whether a local holds a pinned value.
+fn pinnedLocal(cx: UCtx, u: Int): Bool =
+  cx.kinds[u] > 0 and pinnedTy(cx.bx.db, cx.locals[u].ty, cx.pvars)
+
+fn pinnedText(cx: UCtx, u: Int): Str =
+  let l = cx.locals[u]
+  let root = pinnedRoot(cx.bx.db, l.ty, cx.pvars)
+  let t = tyText(cx.bx.db, stripBorrow(l.ty), false)
+  if t == root then "{q(l.name)} is of the pinned type {q(root)}"
+  else "{q(l.name)} holds the pinned type {q(root)}"
+
+fn stripBorrow(t: Ty): Ty =
+  match t
+    YBorrow(i) => i
+    YInOut(i) => i
+    _ => t
+
+// U14: a pinned value bound outside a branch of
+// `par` or `race` is used in it: moved or lent
+// into another task.
+fn pinnedBranch(cx: UCtx, w: !UWalk, u: Int, at: Int) =
+  if w.branches.isEmpty then return
+  let (count, what, bi, form) = w.branches[w.branches.size - 1]
+  if u >= count then return
+  if w.ptold.has((u, bi)) then return
+  if not pinnedLocal(cx, u) then return
+  w.ptold .= push((u, bi))
+  msg(cx, !w, at, "U14", "{pinnedText(cx, u)}, and a pinned value does "
+    + "not leave its task: it cannot be moved or lent into {what}")
+
+// U18: a state from outside a `par` or a `race` is
+// reached by one branch at most, by any name. A `Lazy`
+// has a lock, so any number may read one, and only a
+// move out of it counts.
+fn sharedBranch(cx: UCtx, w: !UWalk, u: Int, e: UEv) =
+  if w.branches.isEmpty or not holdsState(cx.state, u)
+      or pinnedLocal(cx, u) then return
+  // an earlier clause of the object took it in too
+  if w.st[u] != 1 and keptSince(w, u).isEmpty then return
+  let reads = isLazy(cx, cx.locals[u].ty) and e.b != 0
+  for (count, what, bi, form) in w.branches
+    for r in cx.roots[u]
+      if r.root >= count or w.shared.any(s => s.root == r
+          and s.form == form and s.branch == bi) then
+        continue
+      let before = w.shared.filter(s => s.root.root == r.root
+        and s.form == form)
+      w.shared .= push(UShared(r, form, bi, u, e.at))
+      if reads or before.any(s => s.branch == bi and oneState(s.root, r)) then continue
+      let other = before.filter(s => oneState(s.root, r))
+      if other.isEmpty then continue
+      let word = what.replace("a branch of ", "")
+      let o = other[0]
+      msg(cx, !w, e.at, "U18", "{reachText(cx, u, r.root, e.name)}, and "
+        + "another branch of this {word} uses "
+        + (if o.by == r.root then "it" else "it as {q(cx.locals[o.by].name)}")
+        + " (line {lineOf(cx, o.at)}): at most one branch may use such a "
+        + "value from outside, since they run at the same time")
+      return
+
+// How a local, or the function `by` that uses it,
+// comes to state `root`.
+fn reachText(cx: UCtx, u: Int, root: Int, by: Str): Str =
+  let state = q(cx.locals[root].name)
+  let own = if by == "" then q(cx.locals[u].name) else q(by)
+  if isSlice(cx.locals[u].ty) then
+    if u == root then "{own} is a slice that can be changed"
+    else "{own} may reach {state}, which can be changed"
+  else if u == root and by == "" then "{state} is not plain"
+  else "{own} may reach {state}, which is not plain"
+
+// U10: a state is lent once in one call, by any name.
+fn callStep(cx: UCtx, w: !UWalk, e: UEv) =
+  if w.dead or not e.lent.any(x => x.kind == 0) then return
+  if e.lent.size < 2 and e.c < 0 then return
+  if inOutTwice(cx, !w, e) then return
+  var sets: List<List<URoot>> = []
+  for (i, x) in e.lent.indexed
+    sets .= push(lentRoots(cx.state, x))
+  let own = if e.d == 4 then
+      reach(cx, e.c).filter(u => cx.kinds[u] > 0).map(u => URoot(u, 1))
+    else if e.c >= 0 and cx.locals[e.c].how != 2 then
+      rootsOf(cx.state, e.c).filter(r => r.how == 1)
+    else []
+  for (i, x) in e.lent.indexed
+    if x.kind != 0 then continue
+    let r = sameRoot(sets[i], own)
+    if r >= 0 then
+      msg(cx, !w, x.from, "U10", "this may be {q(cx.locals[r].name)}, which "
+        + "the function that is called uses too: a value is lent once in "
+        + "one call")
+      return
+    for (j, y) in e.lent.indexed
+      if j == i or (y.kind == 0 and j > i) then continue
+      // one name lent twice has its message already
+      if x.root >= 0 and x.root == y.root and cx.kinds[x.root] > 0
+          and not pathsPart(x.path, y.path) then
+        continue
+      // `copyFrom` takes two slices that overlap
+      if e.name == "builtin" and y.kind == 0 then continue
+      let s = sameRoot(sets[i], sets[j])
+      if s < 0 then continue
+      if y.kind != 0 then
+        msg(cx, !w, y.from, "U10", "the function given here uses "
+          + "{q(cx.locals[s].name)}, which this call of {q(e.what)} may lend "
+          + "to it as well: a value is lent once in one call")
+        return
+      if x.root >= 0 and x.root == y.root then
+        // `x == x` reads one value twice
+        if e.name == "operator" then return
+        msg(cx, !w, x.from, "U10", "{lentText(cx, x)} is lent twice in one "
+          + "call of {q(e.what)}: a value is lent once in one call")
+        return
+      msg(cx, !w, if j < i then x.from else y.from, "U10", "{lentText(cx, y)} "
+        + "and {lentText(cx, x)} may be one value, since both reach "
+        + "{q(cx.locals[s].name)}, and this call of {q(e.what)} is given "
+        + "both: a value is lent once in one call")
+      return
+
+// U10: a variable that is passed in-out is not lent to
+// another parameter of the call, and no lambda of the
+// call uses it, nor a function given by its name, nor the
+// function that is called: it would have two names for one
+// variable, and compiled code follows each alone. A number
+// may be used there. Two elements of one list may both be
+// passed, as in `swap(!xs[0], !xs[2])`. Whether there is a
+// message.
+fn inOutTwice(cx: UCtx, w: !UWalk, e: UEv): Bool =
+  for (i, x) in e.lent.indexed
+    if x.out == 0 or x.root < 0 then continue
+    let name = q(cx.locals[x.root].name)
+    if not isWord(cx.bx.db, x.ty)
+        and (if e.d == 4 then fnUses(cx.state, e.c, x.root)
+          else valueUses(cx.state, e.c, x.root)) then
+      let f = if e.d != 4 then cx.locals[e.c].name
+        else match localFnAt(cx.fns, e.c)
+          Some(i) => cx.fns[i].name
+          None => e.what
+      msg(cx, !w, x.from, "U10", "{q(f)} uses {name} itself, so {name} "
+        + "may not be passed in-out to it")
+      return true
+    for (j, y) in e.lent.indexed
+      if j == i or (y.out > 0 and j < i) then continue
+      if x.out == 2 and y.out == 2 then continue
+      if y.kind == 0 and y.root == x.root and not pathsPart(x.path, y.path) then
+        msg(cx, !w, y.from, "U10", "{name} is passed in-out to {q(e.what)}, "
+          + (if y.out > 0 then "and only once in one call"
+            else "and may not be lent to it as well"))
+        return true
+      if y.kind != 0 and usesLocal(cx.state, x.root, [], u =>
+        cx.evs[u].at >= y.from and cx.evs[u].at < y.to) then
+        msg(cx, !w, y.from, "U10", "this function uses {name}, which is "
+          + "passed in-out to {q(e.what)} in the same call: it may not use "
+          + "it meanwhile")
+        return true
+  false
+
+fn lentText(cx: UCtx, x: ULent): Str =
+  if x.root >= 0 then q(cx.locals[x.root].name)
+  else "the value given"
+
+fn isResume(cx: UCtx, t: Ty): Bool =
+  match expand(cx.bx.db, t)
+    YNamed(ref, _, _, _) => ref == cx.resume
+    _ => false
+
+fn isLazy(cx: UCtx, t: Ty): Bool =
+  match expand(cx.bx.db, stripBorrow(t))
+    YNamed(ref, _, _, _) =>
+      cx.bx.db.entries[ref].name == "Lazy" and cx.bx.db.entries[ref].module == 0
+    _ => false
+
+// What to write for a provider that owns something.
+fn ownedHint(cx: UCtx, lam: Int, t: Ty): Str =
+  let ty = expand(cx.bx.db, t)
+  if lam != 2 or not isEffectTy(cx.bx.db, ty) then ""
+  else ": a provider that owns one has the type "
+    + "`resource {tyText(cx.bx.db, ty, false)}`"
+
+fn usedAfter(cx: UCtx, w: !UWalk, u: Int, at: Int, by: Str = "") =
+  let l = cx.locals[u]
+  let m = w.mat[u]
+  let maybe = w.st[u] == 3
+  let here = if by == "" then "is used" else "{q(by)} uses it"
+  if l.inplace then
+    let me = if m >= 0 and m < cx.evs.size then cx.evs[m] else UEv(2)
+    let to = if me.what == "" then ""
+      else if me.k == 30 then " into " + me.what
+      else " " + me.what
+    msg(cx, !w, at, "U20", "{q(l.name)} is marked `@inplace`, and {here} "
+      + "after its value went{to} (line {lineOf(cx, me.at)}): two would hold "
+      + "the value, so a change would copy it")
+    return
+  if m < 0 or m >= cx.evs.size then
+    msg(cx, !w, at, "U01", "{q(l.name)} was moved, and {here} here")
+    return
+  let me = cx.evs[m]
+  let line = lineOf(cx, me.at)
+  if me.k == 82 then
+    resumedTwice(cx, !w, me, at, if maybe then "it may have been resumed "
+      + "on line {line} before" else "it was resumed on line {line} before")
+    return
+  if me.k == 30 then
+    let may = if maybe then " on some ways" else ""
+    msg(cx, !w, at, "U01", "{q(l.name)} moved into {me.what}{may}, and "
+      + "{here} after (line {line})")
+    return
+  let to = if me.what == "" then "" else " " + me.what
+  if maybe then
+    msg(cx, !w, at, "U01", "{q(l.name)} may have been moved{to} (line "
+      + "{line}), and {here} here")
+  else
+    let first = if by == "" then "{q(l.name)} is used after it"
+      else "{q(by)} uses {q(l.name)} after it"
+    msg(cx, !w, at, "U01", "{first} moved{to} (line {line})")
+
+// ---- alternatives ----
+
+fn armStep(w: !UWalk) =
+  if w.frames.isEmpty then return
+  var f = top(w)
+  if f.k != 10 then return
+  if f.seen then
+    if not w.dead then
+      f = f with (arms: f.arms + [w.st], armMats: f.armMats + [w.mat])
+    w.st = f.st0
+    w.mat = f.mat0
+    w.dead = f.dead0
+  f = f with (seen: true)
+  setTop(!w, f)
+
+fn joinStep(w: !UWalk) =
+  if w.frames.isEmpty then return
+  let f = top(w)
+  pop(!w)
+  if f.k != 10 or not f.seen then return
+  var arms = f.arms
+  var mats = f.armMats
+  if not w.dead then
+    arms .= push(w.st)
+    mats .= push(w.mat)
+  joinInto(!w, arms, mats)
+
+// The states of the ways that met: owned where all
+// are, moved where all moved, else moved on some.
+fn joinInto(w: !UWalk, arms: List<List<Int>>, mats: List<List<Int>>) =
+  if arms.isEmpty then
+    w.dead = true
+    return
+  var st = arms[0]
+  var mat = mats[0]
+  var k = 1
+  while k < arms.size
+    let a = arms[k]
+    var u = 0
+    while u < st.size and u < a.size
+      let x = st[u]
+      let y = a[u]
+      if x != y then
+        if x == 0 then st = st with [u: y]
+        else if y == 0 then ()
+        else st = st with [u: 3]
+        if mat[u] < 0 and mats[k][u] >= 0 then
+          mat = mat with [u: mats[k][u]]
+      u += 1
+    k += 1
+  w.st = st
+  w.mat = mat
+  w.dead = false
+
+// ---- loops ----
+
+fn innerLoop(w: UWalk): Int =
+  var j = w.frames.size - 1
+  while j >= 0
+    let f = w.frames[j]
+    if f.k == 20 then return j
+    if f.k == 30 and f.lam != 4 then return -1
+    j -= 1
+  -1
+
+// U03: a binding from outside the loop that was
+// owned when the round began is owned at its end
+// (Q 6: a `var` given a new value is).
+fn roundCheck(cx: UCtx, w: !UWalk, j: Int) =
+  let f = w.frames[j]
+  var u = 0
+  while u < w.st.size
+    if w.depth[u] <= j and u < f.st0.size and f.st0[u] == 1
+        and (w.st[u] == 2 or w.st[u] == 3) and tracked(cx, u) then
+      let m = w.mat[u]
+      let at = if m >= 0 then cx.evs[m].at else f.at
+      let l = cx.locals[u]
+      if m >= 0 and cx.evs[m].k == 82 then
+        resumedTwice(cx, !w, cx.evs[m], at, "a loop resumes it in each round")
+        w.st = w.st with [u: 1]
+        u += 1
+        continue
+      let how = if l.how == 1 then "give it a new value before the round "
+        + "ends" else "move it after the loop, or make it a `var` that gets "
+        + "a new value"
+      msg(cx, !w, at, "U03", "{q(l.name)} is moved inside a loop, and the "
+        + "next round would find it moved: {how}")
+      // one message for one move
+      w.st = w.st with [u: 1]
+    u += 1
+
+fn endStep(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
+  if w.dead then return
+  if e.b == 1 or e.b == 2 then
+    let j = innerLoop(w)
+    if j >= 0 then
+      if e.b == 2 then roundCheck(cx, !w, j)
+      else
+        let f = w.frames[j]
+        w.frames = w.frames with [j: f with (arms: f.arms + [w.st],
+          armMats: f.armMats + [w.mat])]
+    else
+      // out of blocks in braces, to a loop around them
+      let lam = lamInLoop(w)
+      if lam >= 0 then leftParams(cx, !w, lam, i, e.at)
+  else if e.b == 3 then leftParams(cx, !w, returnLam(w, e.c), i, e.at)
+  w.dead = true
+
+// The parameters of the function value at frame `lam`,
+// or of the function for -1, and of the blocks and the
+// clauses in it, where a jump at event `i` leaves it.
+fn leftParams(cx: UCtx, w: !UWalk, lam: Int, i: Int, at: Int) =
+  if not cx.owns then return
+  let from = if lam < 0 then 0 else w.frames[lam].ev
+  let of = if lam < 0 then q(cx.name) else valueName(w.frames[lam].what)
+  for x in cx.evs[from..i]
+    if x.k == 1 and w.depth[x.a] > lam then dropCheck(cx, !w, x.a, at, of)
+
+// The outermost function value inside the innermost
+// loop, or -1 when no loop is around.
+fn lamInLoop(w: UWalk): Int =
+  var lam = -1
+  var j = w.frames.size - 1
+  while j >= 0 and w.frames[j].k != 20
+    if w.frames[j].k == 30 and w.frames[j].lam != 4 then lam = j
+    j -= 1
+  if j < 0 then -1 else lam
+
+// The function value that a `return` leaves, past
+// `braces` blocks in braces, or -1.
+fn returnLam(w: UWalk, braces: Int): Int =
+  var left = braces
+  var j = w.frames.size - 1
+  while j >= 0
+    let f = w.frames[j]
+    j -= 1
+    if f.k != 30 then continue
+    if left > 0 then left -= 1
+    else if f.lam != 4 then return j + 1
+  -1
+
+// The innermost function value the walk is in, by its
+// frame, or -1. What runs where it stands is none.
+fn innerLam(w: UWalk): Int =
+  var i = w.frames.size - 1
+  while i >= 0
+    let f = w.frames[i]
+    if f.k == 30 and f.lam != 4 then return i
+    i -= 1
+  -1
+
+fn loopEnd(cx: UCtx, w: !UWalk) =
+  if w.frames.isEmpty then return
+  let j = w.frames.size - 1
+  let f = top(w)
+  if f.k != 20 then
+    pop(!w)
+    return
+  if not w.dead then roundCheck(cx, !w, j)
+  let f2 = top(w)
+  pop(!w)
+  var arms = f2.arms
+  var mats = f2.armMats
+  if not w.dead then
+    arms .= push(w.st)
+    mats .= push(w.mat)
+  joinInto(!w, arms, mats)
+
+// ---- function values ----
+
+fn lamEnd(cx: UCtx, w: !UWalk, end: Int) =
+  if w.frames.isEmpty then return
+  let f = top(w)
+  if f.k == 30 and not w.dead then
+    for x in cx.evs[f.ev..end]
+      if x.k == 1 and w.depth[x.a] == w.frames.size then
+        dropCheck(cx, !w, x.a, -1, valueName(f.what))
+  pop(!w)
+  if f.k != 30 then return
+  if f.lam != 4 then
+    w.st = f.st0
+    w.mat = f.mat0
+    w.dead = f.dead0
+    w.mgroup = f.mgroup0
+  if f.lam != 1 and f.lam != 2 and f.lam != 3 then return
+  if f.lam == 2 and f.name == "close" and f.group >= 0 then
+    w.closes .= push((f.group, f.at, f.capMoves))
+  if f.lam == 2 then providerState(cx, !w, f)
+  if w.dead then return
+  handedOut(cx, !w, f)
+  var mutable: List<Str> = []
+  for u in f.caps
+    let l = cx.locals[u]
+    // U14: a pinned value stays in its task
+    if f.lam == 3 and pinnedLocal(cx, u) then
+      msg(cx, !w, f.at, "U14", "{pinnedText(cx, u)}, and a pinned value "
+        + "does not leave its task: it cannot be captured by a spawned "
+        + "task")
+      continue
+    if l.borrowed or l.how == 3 then
+      if hardBorrow(cx, u) or isSlice(l.ty) or l.how == 2 or l.how == 3 then
+        let by = if f.lam == 3 then "a spawned task"
+          else if f.lam == 2 then "an object"
+          else "a kept function, here " + f.what
+        msg(cx, !w, f.at, "U05", "{q(l.name)} is a borrow, and a borrow "
+          + "cannot be captured by {by}")
+      continue
+    // an object of a resource type may capture a
+    // resource: it moves in, as into a field (F 47,
+    // decided 17 December 2026)
+    if cx.kinds[u] == 2 and f.lam == 2 and not isHole(f.ty)
+        and uKindTy(cx.bx, f.ty, cx.pvars) == 2 then
+      if f.group >= 0 and not w.held.has((f.group, u)) then
+        w.held .= push((f.group, u))
+      if f.group >= 0 and w.mgroup[u] == f.group then continue
+      if w.st[u] == 2 or w.st[u] == 3 then usedAfter(cx, !w, u, f.at)
+      w.st = w.st with [u: 2]
+      w.mat = w.mat with [u: f.ev]
+      w.mgroup = w.mgroup with [u: f.group]
+      continue
+    if cx.kinds[u] == 2 then
+      msg(cx, !w, f.at, "U07", "{q(l.name)} is a resource, and "
+        + "{f.what} may not capture a resource" + ownedHint(cx, f.lam, f.ty))
+      continue
+    if cx.kinds[u] == 0 and l.how != 1 then continue
+    if f.group >= 0 and w.mgroup[u] == f.group then continue
+    if (w.st[u] == 2 or w.st[u] == 3) and not heldOutside(w, u) then
+      usedAfter(cx, !w, u, f.at)
+    w.st = w.st with [u: 2]
+    w.mat = w.mat with [u: f.ev]
+    w.mgroup = w.mgroup with [u: f.group]
+    mutable .= push(if l.how == 1 then "the `var` {q(l.name)}"
+      else "{q(l.name)}, which is not plain")
+  if mutable.isEmpty then return
+  if isHole(f.ty) then return
+  if uKindTy(cx.bx, f.ty, cx.pvars) > 0 then return
+  // an object of an effect type that keeps state is
+  // unique (F 46, decided 17 December 2026)
+  if f.lam == 2 and isEffectTy(cx.bx.db, expand(cx.bx.db, f.ty)) then return
+  if f.group >= 0 then
+    if w.told.has(f.group) then return
+    w.told .= push(f.group)
+  let what = if f.lam == 2 then "the object" else f.what
+  msg(cx, !w, f.at, "U06", "{what} captures {mutable[0]}, so its type "
+    + "{q(tyText(cx.bx.db, f.ty, false))} must be marked `unique`")
+
+// Whether a kept function that is still open captured
+// the local: its own end asks whether it was moved.
+fn heldOutside(w: UWalk, u: Int): Bool =
+  w.frames.any(f => f.k == 30 and f.caps.has(u))
+
+// U04: a kept function may run twice, so it does not
+// give away what it captured.
+fn handedOut(cx: UCtx, w: !UWalk, f: UFrame) =
+  if f.lam == 3 or f.name == "close" then return
+  for u in f.capGives
+    let l = cx.locals[u]
+    if l.borrowed or l.how == 3 or cx.kinds[u] == 0 and l.how != 1 then continue
+    // a second `resume` of one is a bug at run time
+    if isResume(cx, l.ty) then continue
+    let by = if f.lam == 2 then "a clause of an object" else f.what
+    msg(cx, !w, f.at, "U04", "{q(l.name)} is captured, and moves out of {by}, "
+      + "which may run more than once: it may only lend what it captured")
+
+// ---- providers with state ----
+
+// The clauses of an object of an effect type, and
+// what it captured that keeps state: a `var` or a
+// value that is not plain. X18 checks them after
+// the exits pass.
+fn providerState(cx: UCtx, w: !UWalk, f: UFrame) =
+  if f.group < 0 or isHole(f.ty) then return
+  let ft = expand(cx.bx.db, f.ty)
+  if not isEffectTy(cx.bx.db, ownedInner(cx.bx.db, ft).get orelse ft) then return
+  w.clauses .= push((f.group, f.at))
+  if w.stateOf.any(s => s.0 == f.group) then return
+  for u in f.caps
+    let l = cx.locals[u]
+    if l.borrowed then continue
+    if l.how == 1 then
+      w.stateOf .= push((f.group, "the `var` {q(l.name)}"))
+      return
+    if cx.kinds[u] > 0 then
+      w.stateOf .= push((f.group, "{q(l.name)}, which is not plain"))
+      return
+
+// ---- resources ----
+
+// U13: an object of a resource type that captures
+// a resource holds it as a field, so its `close`
+// closes it: the `close` clause takes it over
+// (Resources). A clause that only lends it, or
+// does not name it, leaves it unclosed.
+fn closeCheck(cx: UCtx, w: !UWalk) =
+  for (g, at, moved) in w.closes
+    for (hg, u) in w.held
+      if hg != g or moved.has(u) then continue
+      let l = cx.locals[u]
+      msg(cx, !w, at, "U13", "the object holds the resource "
+        + "{q(l.name)}, and its `close` does not close it: close it "
+        + "there, or pass it to a call that takes it over")
+
+// Whether local `u` is a resource parameter that is
+// still owned here, on some way at least.
+fn ownedParam(cx: UCtx, w: UWalk, u: Int): Bool =
+  let l = cx.locals[u]
+  l.how == 2 and not l.borrowed and cx.kinds[u] == 2 and l.name != "resume"
+    and (w.st[u] == 1 or w.st[u] == 3)
+
+// A function value in a message that does not ask
+// whether it is kept.
+fn valueName(what: Str): Str =
+  what.replace("kept block", "block").replace("a kept function", "a lambda")
+
+// U09: a resource parameter that the function, or the
+// function value `of`, owns is closed, returned or
+// passed on before it ends.
+fn dropCheck(cx: UCtx, w: !UWalk, u: Int, at: Int, of: Str) =
+  if not ownedParam(cx, w, u) then return
+  let l = cx.locals[u]
+  let pos = if at < 0 then l.at else at
+  if w.st[u] == 3 then
+    let m = w.mat[u]
+    let line = if m >= 0 then " (line {lineOf(cx, cx.evs[m].at)})" else ""
+    msg(cx, !w, pos, "U09", "the resource {q(l.name)} is closed or passed "
+      + "on on some ways{line}, and dropped on the others at the end of "
+      + "{of}: bind it with `use`, or move it on every way"
+      + "{pinnedWhy(cx.bx, l.ty, cx.pvars)}")
+    return
+  msg(cx, !w, pos, "U09", "the resource {q(l.name)} is dropped at the "
+    + "end of {of}: close it, return it, or pass it to a "
+    + "parameter that takes it over{pinnedWhy(cx.bx, l.ty, cx.pvars)}")

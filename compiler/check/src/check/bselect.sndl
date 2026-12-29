@@ -1,0 +1,106 @@
+// compiler/check/src/check/bselect.sndl
+// `select`: it waits for one of several channel
+// operations and does exactly one (Concurrency).
+// An arm is checked as a `let` of its operation
+// and a body, and the arms are alternatives, as
+// those of a `match`.
+//
+// The guards and the operands of every arm run
+// when the `select` starts, before any arm is
+// chosen. So the uniqueness pass reads them first,
+// in the order of the arms, and then the rest of
+// each arm as a way of its own.
+
+import sndl/source { Range }
+import sndl/syntax { Expr, ExprKind, PatKind, SelectArm }
+
+// What an arm waits on: the word of the operation a
+// call names, or "" for any other call.
+fn waitWord(bx: BX, c: CExpr): Str =
+  match c.kind
+    KCall(None, _, _) =>
+      if c.ref < 0 then return ""
+      let e = bx.db.entries[c.ref]
+      if e.what != WFn then return ""
+      let home = bx.db.mods[e.module].display
+      if home == "std/sync" and ["receive", "send", "wait"].has(e.name) then
+        return e.name
+      if home == "std/time" and e.name == "sleep" then return "sleep"
+      ""
+    _ => ""
+
+// The operation of an arm as checked, and what its
+// `orelse` gives.
+fn armParts(c: CExpr): (CExpr, Option<CExpr>) =
+  match c.kind
+    KOrElse(s, f) => (s, Some(f))
+    _ => (c, None)
+
+// The first event since `from` of what follows the
+// operation: the `orelse` at `at`, or the end.
+fn opEnd(ev: Env, from: Int, op: Expr): Int =
+  let at = match op.kind
+    EOrElse(a, _, _) => a
+    _ => return ev.ur.evs.size
+  var i = from
+  while i < ev.ur.evs.size
+    if ev.ur.evs[i].k == 10 and ev.ur.evs[i].at == at then return i
+    i += 1
+  i
+
+/// `select`: the arms, each a wait of the
+/// scheduler (B38) whose pattern cannot fail
+/// (B08).
+pub fn selectB(bx: BX, ev: !Env, r: Range, arms: List<SelectArm>,
+               want: Want): CExpr =
+  var joined: Option<Ty> = None
+  var out: List<CSelectArm> = []
+  let start = uEvMark(ev)
+  // the events of the guards and operands, and
+  // those of the ways
+  var first: List<UEv> = []
+  var ways: List<UEv> = [UEv(10, at: r.start)]
+  for a in arms
+    let from = uEvMark(ev)
+    // the guard is worked out before the operation,
+    // so it does not see the name of the arm, and
+    // the arm sees no name the guard binds
+    let mark = scopeMark(ev)
+    var g: Option<CExpr> = None
+    if a.guard is Some(gx) then g = Some(condB(bx, !ev, gx))
+    leaveScope(!ev, mark)
+    // as after `let _ =`, a clause that handles an
+    // exit of `_ = operation` may be a statement
+    let wild = a.pat is Some(w) and w.kind is PWild
+    let c = exprB(bx, !ev, a.op, if a.pat is None or wild
+      and exprHasClauses(a.op) then Discard("B09") else Found)
+    if a.pat is None then dropped(bx, !ev, a.op, c.ty, "B09")
+    let (op, fb) = armParts(c)
+    let word = waitWord(bx, op)
+    if word == "" and not isHole(op.ty) then
+      bmsg(!ev, a.op.range.start, "B38", "an arm of `select` waits on "
+        + "`receive` or `send` of a channel, `sleep`, or `wait` of a "
+        + "latch: for other work use `race`, or a task that sends its "
+        + "result on a channel")
+    let split = opEnd(ev, from, a.op)
+    var cp: Option<CPat> = None
+    if a.pat is Some(p) then
+      cp = Some(bindPat(bx, !ev, p, c.ty, false))
+      if canFail(bx, ev, p, c.ty) then
+        bmsg(!ev, p.range.start, "B08", "this pattern can fail, so it "
+          + "cannot stand in an arm of `select`")
+    let b = blockB(bx, !ev, a.body, branchWant(want, joined))
+    joined = joinBranch(bx, ev, joined, b.ty)
+    leaveScope(!ev, mark)
+    first = first + ev.ur.evs[from..split]
+    ways .= push(UEv(11, at: a.range.start))
+    ways = ways + ev.ur.evs[split..ev.ur.evs.size]
+    out .= push(CSelectArm(a.range, word, op, fb, g, cp, b))
+  uTruncate(!ev, start)
+  ev.ur.evs = ev.ur.evs + first + ways
+  uOpen(!ev, 12, r.end)
+  let t = match want
+    Checked(w) => w
+    Discard(_) => YUnit
+    Found => if joined is Some(j) then j else neverTy(bx)
+  node(r, t, KSelect(out))

@@ -1,0 +1,722 @@
+// compiler/check/src/check/blookup.sndl
+// The indexes the bodies read, and how a call
+// finds its function: by its name and the type of
+// its first argument, in five places, in order:
+// 1. a function for exactly this type that the
+//    module defines or the file imports by name;
+// 2. when another package defines the type, a function
+//    of the file's own package in scope whose first
+//    parameter is a type variable, so that a name the
+//    other package adds takes no call away;
+// 3. one in the module that defines the type;
+// 4. a name in scope not tied to a type: a function
+//    whose first parameter is a type variable, an
+//    operation of an interface or of an effect;
+// 5. one in the module of an interface the type has
+//    a given of.
+// Nothing is ranked: the first place that has one
+// gives it.
+
+import sndl/syntax { ImportItem }
+
+// ---- the indexes ----
+
+fn coreRef(db: !Db, name: Str): Int = coreType(!db, name)
+
+fn addTo(m: Map<Int, Map<Str, List<Int>>>, mod: Int, name: Str, id: Int)
+    : Map<Int, Map<Str, List<Int>>> =
+  let inner = m.get(mod) orelse [:]
+  m with [mod: inner with [name: (inner.get(name) orelse []).push(id)]]
+
+/// An operation of an interface: an
+/// observation of a codata type chosen by a
+/// type variable of the type. Every
+/// operation of an effect is one too.
+pub fn isIfaceOp(db: Db, e: Entry): Bool =
+  if e.what != WMember or e.parent < 0 then return false
+  let p = db.entries[e.parent]
+  if p.what != WCodata then return false
+  if e.params.isEmpty then return e.hasFields and resultHasVar(p, e)
+  match stripMarks(e.params[0].ty)
+    YVar(n, _) => p.tvars.any(v => v.name == n)
+    YHole => e.hasFields and not e.params[0].hasType
+    _ =>
+      if e.hasFields and resultHasVar(p, e) then return true
+      e.hasFields and not p.tvars.isEmpty and not namesVar(p, e)
+
+fn namesVar(p: Entry, e: Entry): Bool =
+  var vs: List<Str> = []
+  for q in e.params
+    vs = vs + tyVars(q.ty)
+  if e.hasResult then vs = vs + tyVars(e.result)
+  p.tvars.any(v => vs.has(v.name))
+
+fn resultHasVar(p: Entry, e: Entry): Bool =
+  if not e.hasResult then return false
+  let vs = tyVars(e.result)
+  p.tvars.any(v => vs.has(v.name))
+
+/// The indexes over the table, made once all
+/// the tables a unit needs are built.
+pub fn makeBX(db: !Db): BX =
+  var cases: Map<Int, Map<Str, List<Int>>> = [:]
+  var ops: Map<Int, Map<Str, List<Int>>> = [:]
+  for (id, e) in db.entries.indexed
+    if e.what == WCase then cases = addTo(cases, e.module, e.name, id)
+    if e.what == WOp or isIfaceOp(db, e) then
+      ops = addTo(ops, e.module, e.name, id)
+  let givens = byIface(db)
+  needValGivens(!db)
+  var ifacesOf: Map<Int, List<Int>> = [:]
+  for iface in givens.keys
+    for g in givens.get(iface) orelse []
+      let hb = beforeArrow(headOf(db.entries[g]))
+      if hb.isEmpty then continue
+      let r = outerRef(db, hb[0])
+      if r < 0 then continue
+      let have = ifacesOf.get(r) orelse []
+      if not have.has(iface) then ifacesOf = ifacesOf with [r: have.push(iface)]
+  var ifaces: Map<Str, Int> = [:]
+  for n in ["Eq", "Ord", "Hash", "Show", "Add", "Sub", "Mul", "Div",
+      "Rem", "Pow", "Neg", "BitAnd", "BitOr", "BitXor", "BitNot",
+      "Shl", "Shr", "WrapAdd", "WrapSub", "WrapMul", "Index",
+      "IndexStore", "Seq", "View", "Yield", "Monoid", "Codec",
+      "IntLiteral", "FloatLiteral", "Each", "Resume"]
+    let r = coreRef(!db, n)
+    if r >= 0 then ifaces = ifaces with [n: r]
+  BX(db, cases, ops, givens, ifacesOf, [:], [:],
+    refTy(coreRef(!db, "Bool")), refTy(coreRef(!db, "Int")),
+    refTy(coreRef(!db, "Float")), refTy(coreRef(!db, "Str")),
+    refTy(coreRef(!db, "Char")), refTy(coreRef(!db, "Bytes")),
+    refTy(coreRef(!db, "U8")), coreRef(!db, "Never"),
+    coreRef(!db, "List"), coreRef(!db, "Map"), coreRef(!db, "Set"),
+    coreRef(!db, "Range"), coreRef(!db, "Bytes"),
+    coreRef(!db, "Option"), ifaces, discardable: discardableOf(db))
+
+fn discardableOf(db: Db): Set<Int> =
+  var out: Set<Int> = Set([])
+  for u in db.uses
+    if u.name == "discardable" and u.entry >= 0 then out = out.add(u.entry)
+  out
+
+/// The functions and values a file brings in
+/// with braces or `*`, by the name it uses.
+/// A type in braces brings the operations of
+/// an effect or an interface.
+pub fn fileValues(db: !Db, fi: Int): Map<Str, List<Int>> =
+  let f = db.files[fi]
+  let pkg = db.mods[f.module].pkg
+  var out: Map<Str, List<Int>> = [:]
+  // what `*` brings comes after the names in braces,
+  // which win over it
+  var stars: Map<Str, List<Int>> = [:]
+  for i in importsOf(f.tree)
+    let target = importTarget(db, fi, i)
+    if target < 0 or not db.mods[target].found then continue
+    let items: List<ImportItem> = if i.items is Some(xs) then xs else []
+    let names = namesOf(!db, target)
+    for it in items
+      match it
+        IName(r, name, rename) =>
+          let alias = if rename is Some(x) then x.text else name.text
+          for id in names.get(name.text) orelse []
+            let e = db.entries[id]
+            if e.isPub or e.module == f.module then
+              out = out with [alias: (out.get(alias) orelse []).push(id)]
+          for tid in typesOf(!db, target).get(name.text) orelse []
+            opsInto(db, tid, !out)
+        IAll(r) =>
+          let tm = db.mods[target]
+          var ns: List<Str> = []
+          if tm.pkg == pkg then ns = names.keys
+          else if preludeOf(db, target) is Some(xs) then ns = xs
+          for n in ns
+            for id in names.get(n) orelse []
+              if db.entries[id].isPub then
+                stars = stars with [n: (stars.get(n) orelse []).push(id)]
+          // the types `*` brings, with the operations
+          // of the effects among them
+          let types = typesOf(!db, target)
+          for n in if tm.pkg == pkg then types.keys else ns
+            for tid in types.get(n) orelse []
+              if db.entries[tid].isPub then opsInto(db, tid, !stars)
+  for n in stars.keys
+    for id in stars.get(n) orelse []
+      if not (out.get(n) orelse []).has(id) then
+        out = out with [n: (out.get(n) orelse []).push(id)]
+  // a file of added code sees every name of the
+  // module of a derive written elsewhere
+  if db.gens.has(fi) then
+    let g = db.gens.get(fi) orelse DvGen(-1, [])
+    for m in g.sees
+      let names = namesOf(!db, m)
+      for n in names.keys
+        for id in names.get(n) orelse []
+          if not (out.get(n) orelse []).has(id) then
+            out = out with [n: (out.get(n) orelse []).push(id)]
+    // an example sees what a user of the module does
+    if g.shows >= 0 then
+      let names = namesOf(!db, g.shows)
+      for n in names.keys
+        for id in names.get(n) orelse []
+          if db.entries[id].isPub and not (out.get(n) orelse []).has(id) then
+            out = out with [n: (out.get(n) orelse []).push(id)]
+      let types = typesOf(!db, g.shows)
+      for n in types.keys
+        for tid in types.get(n) orelse []
+          if db.entries[tid].isPub then opsInto(db, tid, !out)
+  out
+
+// The operations of an effect or an interface, which
+// its name brings.
+fn opsInto(db: Db, tid: Int, out: !Map<Str, List<Int>>) =
+  let te = db.entries[tid]
+  if te.what != WEffect and te.what != WCodata then return
+  for k in te.kids
+    let op = db.entries[k]
+    if op.what == WOp or isIfaceOp(db, op) then
+      let had = out.get(op.name) orelse []
+      if not had.has(k) then out = out with [op.name: had.push(k)]
+
+/// The cases of the types a file imports by
+/// name or with `*`.
+pub fn fileCases(db: !Db, fi: Int): Map<Str, List<Int>> =
+  let sc = scopeOf(!db, fi)
+  var types: List<Int> = []
+  for n in sc.named.keys
+    for id in sc.named.get(n) orelse []
+      if not types.has(id) then types .= push(id)
+  for n in sc.star.keys
+    for id in sc.star.get(n) orelse []
+      if not types.has(id) then types .= push(id)
+  var out: Map<Str, List<Int>> = [:]
+  for t in types
+    let te = db.entries[t]
+    if te.what != WData then continue
+    for k in te.kids
+      let c = db.entries[k]
+      out = out with [c.name: (out.get(c.name) orelse []).push(k)]
+  out
+
+// ---- signatures ----
+
+/// A signature ready for a call: the type
+/// variables (of the parent first, for an
+/// operation or a case), the parameters, the
+/// result, the needs and the exits. `kind`:
+/// 0 a function, 1 an operation of an
+/// interface, 2 an operation of an effect, 3
+/// a case, 4 an observation of a codata
+/// type.
+pub data Sig = (
+  entry: Int,
+  name: Str,
+  tvars: List<Str>,
+  params: List<PInfo>,
+  result: Ty,
+  needs: List<Ty>,
+  exits: List<YExit>,
+  kind: Int,
+)
+
+fn plainVars(tvs: List<TV>): List<Str> =
+  tvs.filter(v => not v.rest).map(v => v.name)
+
+fn selfOf(p: Entry, pid: Int): Ty =
+  YNamed(pid, plainVars(p.tvars).map(v => YVar(v, false)), p.arrow,
+    emptyRow())
+
+// The parameters of a foreign function as a call
+// gives them: a `CStr` takes a `Str`.
+fn foreignParams(bx: BX, ps: List<PInfo>): List<PInfo> =
+  let cstr = coreRefB(bx, "CStr")
+  let str = coreRefB(bx, "Str")
+  ps.map(p => match p.ty
+    YNamed(ref, _, _, _) => if ref == cstr and cstr >= 0
+      then p with (ty: YNamed(str, [], -1, emptyRow())) else p
+    _ => p)
+
+// What a call of a foreign function gives: with
+// `@lastError` or `@systemError` the pair of its
+// result and the error number, or the number alone
+// when it has none.
+fn foreignResult(bx: BX, e: Entry): Ty =
+  let t = if e.hasResult then e.result else YUnit
+  let system = e.annots.has("systemError")
+  if not system and not e.annots.has("lastError") then return t
+  let n = YNamed(coreRefB(bx, if system then "CUInt" else "CInt"), [], -1,
+    emptyRow())
+  match expand(bx.db, t)
+    YUnit => n
+    _ => YTuple([t, n])
+
+/// The signature of an entry.
+pub fn sigOf(bx: BX, id: Int): Sig =
+  let e = bx.db.entries[id]
+  match e.what
+    WCase =>
+      let p = bx.db.entries[e.parent]
+      var ps: List<PInfo> = []
+      for f in e.fields
+        ps .= push(PInfo(f.name, f.ty, true, false, f.hasDefault, f.at))
+      Sig(id, e.name, plainVars(p.tvars), ps, selfOf(p, e.parent), [], [], 3)
+    WMember =>
+      let p = bx.db.entries[e.parent]
+      let vs = plainVars(p.tvars) + plainVars(e.tvars)
+      var needs = e.row.needs
+      var kind = 4
+      if isIfaceOp(bx.db, e) then
+        kind = 1
+        needs = [selfOf(p, e.parent)] + needs
+      let res = if e.hasResult then e.result
+        else if e.hasBody then YHole else YUnit
+      Sig(id, e.name, vs, e.params, res, needs, e.row.exits, kind)
+    WOp =>
+      let p = bx.db.entries[e.parent]
+      Sig(id, e.name, plainVars(p.tvars) + plainVars(e.tvars), e.params,
+        e.result, e.row.needs, e.row.exits, 2)
+    WExtern =>
+      Sig(id, e.name, plainVars(e.tvars), foreignParams(bx, e.params),
+        foreignResult(bx, e), e.row.needs, e.row.exits, 0)
+    _ =>
+      let more = bx.worked.get(id) orelse []
+      Sig(id, e.name, plainVars(e.tvars), e.params,
+        if e.hasResult then e.result else YUnit, e.row.needs + more,
+        e.row.exits, 0)
+
+/// What the first parameter of a function is
+/// tied to: the entry of its outermost type;
+/// -1 a type variable; -2 no parameter; -4 a
+/// function or a block; -5 a tuple or
+/// another form; -7 a slice.
+pub fn firstTie(bx: BX, id: Int): Int =
+  let e = bx.db.entries[id]
+  if e.params.isEmpty then return -2
+  if e.what == WOp or isIfaceOp(bx.db, e) then return -1
+  firstType(bx, e)
+
+// The key of the first parameter's type.
+fn firstType(bx: BX, e: Entry): Int =
+  match expand(bx.db, stripMarks(e.params[0].ty))
+    YNamed(ref, args, arrow, row) =>
+      // `Code<T>`: tied as T is
+      if bx.db.entries[ref].name == "Code" and args.size == 1 then
+        match expand(bx.db, args[0])
+          YNamed(r2, _, _, _) => r2
+          _ => -1
+      // a foreign function takes a `Str` there
+      else if e.what == WExtern and ref == coreRefB(bx, "CStr") then
+        coreRefB(bx, "Str")
+      else ref
+    YVar(n, _) => -1
+    YFn(_, _, _, _, _) => -4
+    YBlock(_, _, _, _) => -4
+    YHole => -1
+    YSlice(_) => -7
+    _ => -5
+
+// The operations of effects that a call can mean,
+// where it is by the first argument: those that take a
+// value of this type, and otherwise those that take
+// any. `r` is the key of the argument, `k` that of a
+// number literal, and -2 stands for no argument.
+fn opsFor(bx: BX, ids: List<Int>, r: Int, k: Int): List<Int> =
+  let ops = ids.filter(id => bx.db.entries[id].what == WOp)
+  if r == -2 then
+    return ops.filter(id => bx.db.entries[id].params.all(p => p.hasDefault))
+  let taking = ops.filter(id => not bx.db.entries[id].params.isEmpty)
+  let near = taking.filter(id =>
+    let f = firstType(bx, bx.db.entries[id])
+    if k > 0 then f >= 0 and literalFitsRef(bx, k, f) else f == r)
+  if not near.isEmpty then near
+  else taking.filter(id => firstType(bx, bx.db.entries[id]) == -1)
+
+// Whether two operations fit a call as well (B54).
+fn twoFit(bx: BX, ev: !Env, name: Str, ops: List<Int>, at: Int): Bool =
+  if ops.size < 2 then return false
+  let a = opPath(bx, ops[0])
+  let b = opPath(bx, ops[1])
+  bmsg(!ev, at, "B54", "{q(name)} can mean {q(a)} or {q(b)}, and two fit "
+    + "here: write the one that is meant, with its effect")
+  true
+
+fn opPath(bx: BX, id: Int): Str =
+  let e = bx.db.entries[id]
+  "{bx.db.entries[e.parent].name}.{e.name}"
+
+fn isCallable(e: Entry): Bool = e.what == WFn or e.what == WExtern
+
+fn namesIn(bx: BX, m: Int): Map<Str, List<Int>> = bx.db.names.get(m) orelse [:]
+
+/// The functions of a name a module offers
+/// to another (`own` is the asking module).
+pub fn fnsIn(bx: BX, m: Int, name: Str, own: Int): List<Int> =
+  var out: List<Int> = []
+  for id in namesIn(bx, m).get(name) orelse []
+    let e = bx.db.entries[id]
+    if isCallable(e) and (e.isPub or m == own) then out .= push(id)
+  out
+
+/// The operations of a name a module offers.
+pub fn opsIn(bx: BX, m: Int, name: Str, own: Int): List<Int> =
+  var out: List<Int> = []
+  for id in (bx.opsOf.get(m) orelse [:]).get(name) orelse []
+    let e = bx.db.entries[id]
+    if e.isPub or m == own then out .= push(id)
+  out
+
+/// The module of the `derive` that made the given
+/// a body is in, when another module says
+/// `derives`; -1 for any other body.
+pub fn deriveMod(bx: BX, ev: Env): Int =
+  if ev.entry < 0 then return -1
+  let g = bx.db.gens.get(ev.fi) orelse return -1
+  let at = bx.db.entries[ev.entry].at
+  for s in g.segs
+    if s.start <= at and at < s.end then
+      return if s.from == ev.mod then -1 else s.from
+  -1
+
+fn importedFns(bx: BX, ev: Env, name: Str): List<Int> =
+  var out: List<Int> = []
+  for id in ev.values.get(name) orelse []
+    let e = bx.db.entries[id]
+    if isCallable(e) or e.what == WOp or e.what == WMember then out .= push(id)
+  out
+
+fn addNew(xs: List<Int>, more: List<Int>): List<Int> =
+  var out = xs
+  for x in more
+    if not out.has(x) then out .= push(x)
+  out
+
+// The functions and operations of a name where the
+// `derive` of a body is written. The names of the
+// module that says `derives` never get in; they are
+// asked only for a name the derive does not have.
+fn derivedFns(bx: BX, ev: Env, name: Str): List<Int> =
+  let m = deriveMod(bx, ev)
+  if m < 0 then return []
+  var out = addNew(fnsIn(bx, m, name, m), opsIn(bx, m, name, m))
+  if m != 0 then
+    out = addNew(out, fnsIn(bx, 0, name, m))
+    out = addNew(out, opsIn(bx, 0, name, m))
+  out
+
+/// The functions of a name that the module of a body
+/// has or imports.
+pub fn nearFns(bx: BX, ev: Env, name: Str): List<Int> =
+  let made = derivedFns(bx, ev, name)
+  if not made.isEmpty then return made
+  fnsIn(bx, ev.mod, name, ev.mod) + importedFns(bx, ev, name)
+
+/// Every function and operation of a name
+/// the file sees without a prefix.
+pub fn scopeFns(bx: BX, ev: Env, name: Str): List<Int> =
+  let own = entryNamed(name, "$f")
+  if own >= 0 then return [own]
+  let made = derivedFns(bx, ev, name)
+  if not made.isEmpty then return made
+  var out = fnsIn(bx, ev.mod, name, ev.mod)
+  out = addNew(out, opsIn(bx, ev.mod, name, ev.mod))
+  out = addNew(out, importedFns(bx, ev, name))
+  if ev.mod != 0 then
+    out = addNew(out, fnsIn(bx, 0, name, ev.mod))
+    out = addNew(out, opsIn(bx, 0, name, ev.mod))
+  out
+
+fn tiedTo(bx: BX, ids: List<Int>, r: Int): List<Int> =
+  ids.filter(id => firstTie(bx, id) == r)
+
+// The generic functions of the file's own package that
+// it sees by `name`.
+fn ownGeneric(bx: BX, ev: Env, name: Str): List<Int> =
+  // the code of a `derive` means what it names there
+  if deriveMod(bx, ev) >= 0 then return []
+  let pkg = bx.db.mods[ev.mod].pkg
+  (fnsIn(bx, ev.mod, name, ev.mod) + importedFns(bx, ev, name)).filter(id =>
+    let e = bx.db.entries[id]
+    isCallable(e) and bx.db.mods[e.module].pkg == pkg
+      and firstTie(bx, id) == -1)
+
+// Those for any type, then those for a tuple or
+// another form.
+fn untied(bx: BX, ids: List<Int>): List<Int> =
+  tiedTo(bx, ids, -1) + tiedTo(bx, ids, -5)
+
+// The functions for a tuple of as many items as `t`
+// has, or for `()` where `t` is that.
+fn shaped(bx: BX, ev: Env, ids: List<Int>, t: Ty): List<Int> =
+  let n = itemsIn(bx, headOfTy(ev, t))
+  if n < 0 then return []
+  ids.filter(id => firstTie(bx, id) == -5
+    and itemsIn(bx, bx.db.entries[id].params[0].ty) == n)
+
+// The number of items of a tuple, 0 for `()`, and -1
+// for another type.
+fn itemsIn(bx: BX, t: Ty): Int =
+  match expand(bx.db, stripMarks(t))
+    YTuple(xs) => xs.size
+    YUnit => 0
+    _ => -1
+
+/// The outermost type of a first argument,
+/// as a key: an entry, -1 a type variable,
+/// -3 not known, -4 a function or a block,
+/// -5 another form, -6 a hole.
+pub fn argKey(bx: BX, ev: Env, t: Ty): Int =
+  match headOfTy(ev, t)
+    YHole => -6
+    YVar(n, _) => if isSlotName(n) then -3 else -1
+    other =>
+      match expand(bx.db, stripMarks(other))
+        YNamed(ref, args, arrow, row) => ref
+        YVar(n, _) => if isSlotName(n) then -3 else -1
+        YFn(_, _, _, _, _) => -4
+        YBlock(_, _, _, _) => -4
+        YHole => -6
+        _ => -5
+
+fn passesSlice(bx: BX, ev: Env, t: Ty): Bool =
+  match expand(bx.db, stripMarks(headOfTy(ev, t)))
+    YSlice(_) => true
+    YNamed(ref, args, arrow, row) =>
+      let e = bx.db.entries[ref]
+      e.name == "Array" and e.module == 0
+    _ => false
+
+/// Whether a name a missing package would
+/// bring.
+pub fn isMissingName(bx: BX, ev: Env, name: Str): Bool =
+  let sc = bx.db.scopes.get(ev.fi) orelse FileScope([:], [:], [:], [:], Set([]))
+  sc.missing.has(name) or sc.missing.has("*")
+
+fn noModuleMissing(bx: BX, ev: Env): Bool =
+  let sc = bx.db.scopes.get(ev.fi) orelse FileScope([:], [:], [:], [:], Set([]))
+  sc.missing.isEmpty
+
+fn noneAnywhere(bx: BX, name: Str): Bool =
+  for m in bx.db.names.keys
+    if not (namesIn(bx, m).get(name) orelse []).isEmpty then return false
+  for m in bx.opsOf.keys
+    if not ((bx.opsOf.get(m) orelse [:]).get(name) orelse []).isEmpty then
+      return false
+  true
+
+fn everyFn(bx: BX, ev: Env, name: Str): List<Int> =
+  var out = scopeFns(bx, ev, name)
+  for m in bx.db.names.keys
+    out = addNew(out, fnsIn(bx, m, name, ev.mod))
+  out
+
+/// Finds the function a call means, by its
+/// name and the type of its first argument.
+/// Gives -1 with a message when none is
+/// found, and -1 with none when the argument
+/// is a hole.
+pub fn findFn(bx: BX, ev: !Env, name: Str, first: Option<Ty>, at: Int): Int =
+  let id = findFn0(bx, !ev, name, first, at)
+  // a call whose function is not known may take
+  // any exit: no `orelse` or `on` around it is
+  // refused
+  if id < 0 then xUse(!ev, XUse(6, 0, at, -1))
+  id
+
+fn findFn0(bx: BX, ev: !Env, name: Str, first: Option<Ty>, at: Int): Int =
+  // a function that the checker itself calls
+  let own = entryNamed(name, "$f")
+  if own >= 0 then return own
+  let inScope = scopeFns(bx, ev, name)
+  if inScope.isEmpty and isMissingName(bx, ev, name) then return -1
+  if inScope.isEmpty and noneAnywhere(bx, name) and not noModuleMissing(bx, ev)
+      then
+    return -1
+  let one = opChoice(bx, !ev, name, inScope, first, at)
+  if one is Some(id) then return id
+  if first is Some(t) then
+    let r = argKey(bx, ev, t)
+    var slices: List<Int> = []
+    if passesSlice(bx, ev, t) then
+      slices = inScope.filter(id => firstTie(bx, id) == -7)
+    if r == -5 and not slices.isEmpty then return slices[0]
+    if r >= 0 then
+      let s1 = tiedTo(bx, nearFns(bx, ev, name), r)
+      if not s1.isEmpty then return s1[0]
+      let tm = bx.db.entries[r].module
+      if bx.db.mods[tm].pkg != bx.db.mods[ev.mod].pkg then
+        let mine = ownGeneric(bx, ev, name)
+        if not mine.isEmpty then return mine[0]
+      let s2 = tiedTo(bx, fnsIn(bx, tm, name, ev.mod), r)
+      if not s2.isEmpty then return s2[0]
+      // a text is a sequence of characters, and has two
+      // sizes, so neither is meant without its name
+      if name == "size" and r == outerRef(bx.db, bx.strTy) then
+        bmsg(!ev, at, "B12", "a `Str` has no `size`: `charSize` counts its "
+          + "characters, and `byteSize` its bytes")
+        return -1
+      if not slices.isEmpty then return slices[0]
+      let s3 = untied(bx, inScope)
+      if not s3.isEmpty then return s3[0]
+      for iface in bx.ifacesOf.get(r) orelse []
+        let im = bx.db.entries[iface].module
+        let s4 = untied(bx, fnsIn(bx, im, name, ev.mod)
+          + opsIn(bx, im, name, ev.mod))
+        if not s4.isEmpty then return s4[0]
+      if inScope.isEmpty and noneAnywhere(bx, name) then
+        bmsg(!ev, at, "B03", "no function {q(name)} is known here")
+      else
+        bmsg(!ev, at, "B03", "no function {q(name)} takes a first argument "
+          + "of type {q(showTy(bx, ev, t))}")
+      return -1
+    if r == -5 then
+      let s0 = shaped(bx, ev, inScope, t)
+      if not s0.isEmpty then return s0[0]
+    if r == -1 or r == -5 then
+      let s3 = untied(bx, inScope)
+      if not s3.isEmpty then return s3[0]
+      if r == -5 then
+        let s5 = inScope.filter(id => firstTie(bx, id) == -5)
+        if not s5.isEmpty then return s5[0]
+      if inScope.isEmpty then
+        bmsg(!ev, at, "B03", "no function {q(name)} is known here")
+      else
+        bmsg(!ev, at, "B03", "no function {q(name)} takes a first argument "
+          + "of type {q(showTy(bx, ev, t))}: generic code calls a function "
+          + "whose first parameter is a type variable")
+      return -1
+    if r == -4 then
+      let s = inScope.filter(id => firstTie(bx, id) == -4)
+      if not s.isEmpty then return s[0]
+      let s3 = untied(bx, inScope)
+      if not s3.isEmpty then return s3[0]
+      if not inScope.isEmpty then return inScope[0]
+      bmsg(!ev, at, "B03", "no function {q(name)} is known here")
+      return -1
+    let k = numericOf(ev, t)
+    if k > 0 then return literalFirst(bx, !ev, name, inScope, k, at)
+    if inScope.size == 1 then return inScope[0]
+    if r == -6 then return -1
+    let all = everyFn(bx, ev, name)
+    if all.size == 1 then return all[0]
+    if all.isEmpty then
+      bmsg(!ev, at, "B03", "no function {q(name)} is known here")
+    else
+      bmsg(!ev, at, "B04", "the type of the first argument of {q(name)} is "
+        + "not known here, so the function cannot be chosen: give the "
+        + "argument a type")
+    return -1
+  let none = inScope.filter(id => firstTie(bx, id) == -2)
+  if not none.isEmpty then return none[0]
+  if not inScope.isEmpty then return inScope[0]
+  bmsg(!ev, at, "B03", "no function {q(name)} is known here")
+  -1
+
+// The operation a call means, when the scope has two or
+// more of the name; -1 when two fit. None when it has
+// not, or when a function of the name comes first.
+fn opChoice(bx: BX, ev: !Env, name: Str, ids: List<Int>,
+            first: Option<Ty>, at: Int): Option<Int> =
+  if ids.filter(id => bx.db.entries[id].what == WOp).size < 2 then
+    return None
+  let r = if first is Some(t) then argKey(bx, ev, t) else -2
+  if r == -6 or r == -3 and numericOf(ev, first.get orelse YHole) == 0 then
+    return None
+  let k = if first is Some(t) then numericOf(ev, t) else 0
+  let fns = ids.filter(id => bx.db.entries[id].what != WOp)
+    .map(id => firstTie(bx, id))
+  if fns.any(f => f == r or f == -1
+      or k > 0 and f >= 0 and literalFitsRef(bx, k, f)) then
+    return None
+  // the module's own come before core's and the imported
+  let mine = opsFor(bx, ids.filter(id =>
+    bx.db.entries[id].module == ev.mod), r, k)
+  let fit = if mine.isEmpty then opsFor(bx, ids, r, k) else mine
+  if fit.isEmpty then return None
+  if twoFit(bx, !ev, name, fit, at) then return Some(-1)
+  Some(fit[0])
+
+fn literalFitsRef(bx: BX, k: Int, r: Int): Bool =
+  let nk = numberKind(bx, refTy(r))
+  if nk == 0 then false else if k == 2 then nk == 2 else true
+
+// A number literal as the first argument takes the
+// type of the only candidate; when several fit, its
+// default type, `Int` or `Float`, is taken (F 24).
+fn literalFirst(bx: BX, ev: !Env, name: Str, inScope: List<Int>, k: Int,
+                at: Int): Int =
+  var near: List<Int> = []
+  for id in nearFns(bx, ev, name)
+    let r = firstTie(bx, id)
+    if r >= 0 and literalFitsRef(bx, k, r) then near .= push(id)
+  if near.size == 1 then return near[0]
+  let dr = outerRef(bx.db, if k == 2 then bx.floatTy else bx.intTy)
+  if near.size > 1 then
+    for id in near
+      if firstTie(bx, id) == dr then return id
+  if near.isEmpty and bx.db.mods[ev.mod].pkg != bx.db.mods[0].pkg then
+    let mine = ownGeneric(bx, ev, name)
+    if not mine.isEmpty then return mine[0]
+  var all = inScope
+  for m in bx.db.names.keys
+    all = addNew(all, fnsIn(bx, m, name, ev.mod))
+  var tied: List<Int> = []
+  for id in all
+    let r = firstTie(bx, id)
+    if r >= 0 and literalFitsRef(bx, k, r) then tied .= push(id)
+  if tied.size == 1 then return tied[0]
+  if tied.size > 1 then
+    for id in tied
+      if firstTie(bx, id) == dr then return id
+  let gen = untied(bx, inScope)
+  if tied.isEmpty and not gen.isEmpty then return gen[0]
+  if tied.isEmpty then
+    bmsg(!ev, at, "B03", "no function {q(name)} takes a number as its first "
+      + "argument")
+    return -1
+  bmsg(!ev, at, "B04", "a number literal is the first argument of {q(name)}, "
+    + "which is declared for several number types and not for the "
+    + "literal's default type: write the type")
+  -1
+
+/// The functions a module offers through a
+/// prefix, `fs.readBytes(p)`, chosen by the
+/// first argument.
+pub fn findInModule(bx: BX, ev: !Env, m: Int, name: Str, first: Option<Ty>,
+                    at: Int): Int =
+  let cands = fnsIn(bx, m, name, ev.mod) + opsIn(bx, m, name, ev.mod)
+  if cands.isEmpty then
+    bmsg(!ev, at, "B03", "the module {q(bx.db.mods[m].display)} has no "
+      + "public function {q(name)}")
+    return -1
+  if cands.size == 1 then return cands[0]
+  let one = opChoice(bx, !ev, name, cands, first, at)
+  if one is Some(id) then return id
+  if first is Some(t) then
+    let r = argKey(bx, ev, t)
+    if r >= 0 or r == -4 then
+      let s = tiedTo(bx, cands, r)
+      if not s.isEmpty then return s[0]
+    if r == -5 then
+      let s = shaped(bx, ev, cands, t)
+      if not s.isEmpty then return s[0]
+    // a number literal takes its default type
+    // when several number types are offered
+    let k = numericOf(ev, t)
+    if k > 0 then
+      var fit: List<Int> = []
+      for id in cands
+        let fr = firstTie(bx, id)
+        if fr >= 0 and literalFitsRef(bx, k, fr) then fit .= push(id)
+      if fit.size == 1 then return fit[0]
+      let dr = outerRef(bx.db, if k == 2 then bx.floatTy else bx.intTy)
+      for id in fit
+        if firstTie(bx, id) == dr then return id
+    let g = untied(bx, cands)
+    if not g.isEmpty then return g[0]
+    if r == -6 then return -1
+    bmsg(!ev, at, "B03", "the module {q(bx.db.mods[m].display)} has no "
+      + "function {q(name)} for a first argument of type "
+      + "{q(showTy(bx, ev, t))}")
+    return -1
+  let none = cands.filter(id => firstTie(bx, id) == -2)
+  if not none.isEmpty then none[0] else cands[0]

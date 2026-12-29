@@ -1,0 +1,2163 @@
+// compiler/check/src/check/bcall.sndl
+// Calls and names. A call is read in eight steps:
+// find the function by its name and the type of
+// its first argument, put slots for its type
+// variables, match the arguments to the
+// parameters, check each argument against its
+// parameter, check the result against what the
+// place wants, answer the goals of `needs`, see
+// every slot filled (B04), and give the node.
+
+import sndl/source { Range }
+import sndl/syntax { Arg, Expr, ExprKind, Type, TypeArg }
+
+/// An argument of a call: its name if named,
+/// the expression, whether it is spread, and
+/// its type when it was read already (the
+/// first argument).
+pub data CArg = (
+  name: Str,
+  e: Expr,
+  spread: Bool,
+  pre: Option<CExpr>,
+  at: Int,
+  // an argument the call wrote, not the
+  // receiver of a dot call or a made one
+  written: Bool,
+)
+
+/// A signature with a slot for each type
+/// variable.
+pub data Inst = (
+  params: List<PInfo>,
+  result: Ty,
+  needs: List<Ty>,
+  exits: List<YExit>,
+  slots: List<Ty>,
+  mark: Int,
+)
+
+/// Whether a name starts with a capital
+/// letter.
+pub fn isUpper(n: Str): Bool =
+  if n.byteSize == 0 then return false
+  let c = n.bytes[0].toInt
+  c >= 65 and c <= 90
+
+/// Whether an expression is a lambda, a
+/// block in braces, a dot function or a key
+/// path.
+pub fn isLambdaExpr(e: Expr): Bool =
+  match e.kind
+    ELambda(_, _, _) => true
+    EBraces(_, _, _) => true
+    EDotFn(_) => true
+    EKeyPath(_) => true
+    _ => false
+
+fn isFnName(bx: BX, ev: Env, e: Expr): Bool =
+  match e.kind
+    EName(n) =>
+      if isUpper(n.text) or findLocal(ev, n.text) is Some(_) then
+        return false
+      not scopeFns(bx, ev, n.text).isEmpty
+    _ => false
+
+// Whether an expression names a local whose type is a
+// function type.
+fn isLocalFn(bx: BX, ev: Env, e: Expr): Bool =
+  match e.kind
+    EName(n) =>
+      match findLocal(ev, n.text)
+        Some(l) => fnRowOf(bx, ev, l.ty) is Some(_)
+        None => false
+    _ => false
+
+/// A signature with the first type variables
+/// fixed and a slot for each other one.
+pub fn instWith(bx: BX, ev: !Env, sig: Sig, fixed: List<Ty>, at: Int)
+    : Inst =
+  let mark = ev.slots.size
+  var tys: List<Ty> = []
+  for (i, v) in sig.tvars.indexed
+    if i < fixed.size then tys .= push(fixed[i])
+    else tys .= push(newSlot(!ev, at, "{v} of {q(sig.name)}"))
+  var ps: List<PInfo> = []
+  for p in sig.params
+    ps .= push(p with (ty: subst(p.ty, sig.tvars, tys)))
+  var exits: List<YExit> = []
+  for x in sig.exits
+    let t: Option<Ty> =
+      if x.ty is Some(v) then Some(subst(v, sig.tvars, tys)) else None
+    exits .= push(YExit(x.name, t))
+  var needs: List<Ty> = []
+  for n in sig.needs
+    needs .= push(subst(n, sig.tvars, tys))
+  Inst(ps, subst(sig.result, sig.tvars, tys), needs, exits, tys, mark)
+
+/// A signature with a slot for each type
+/// variable.
+pub fn instSig(bx: BX, ev: !Env, sig: Sig, at: Int): Inst =
+  instWith(bx, !ev, sig, [], at)
+
+/// The type variables of a member's own, as its
+/// clause has them: each is a type the clause
+/// does not know. One with the name of a type
+/// variable around the clause takes another
+/// name, so that the two are not one type.
+/// A rest and a constant are left out.
+pub fn ownVars(ev: Env, own: List<TV>): List<TV> =
+  var out: List<TV> = []
+  for v in plainOf(own)
+    var name = v.name
+    while ev.tvs.any(o => o.name == name)
+      name = name + "'"
+    out .= push(v with (name: name))
+  out
+
+/// The type variables that are neither a rest nor
+/// a constant.
+pub fn plainOf(tvs: List<TV>): List<TV> =
+  tvs.filter(v => not v.rest and not v.isConst)
+
+/// The type arguments written at a call.
+pub fn writtenTargs(bx: BX, ev: !Env, targs: List<TypeArg>): List<Ty> =
+  var out: List<Ty> = []
+  for a in targs
+    var db = bx.db
+    db.diags = []
+    let v = callValueArg(!db, RC(ev.fi, ev.tvs), a)
+    if v is Some(x) then
+      for d in db.diags
+        ev.msgs .= push(d)
+      out .= push(x)
+      continue
+    if a is ArgType(t) then out .= push(resolveTy(bx, !ev, t))
+  out
+
+/// A type written in a body, with the type
+/// variables in scope.
+pub fn resolveTy(bx: BX, ev: !Env, t: Type): Ty =
+  var db = bx.db
+  db.diags = []
+  let from = db.byUses.size
+  let r = ty(!db, RC(ev.fi, ev.tvs), t)
+  for d in db.diags
+    ev.msgs .= push(d)
+  // R26 at once: the tables are built
+  var i = from
+  while i < db.byUses.size
+    let text = byUseText(db, db.byUses[i])
+    if text != "" then bmsg(!ev, db.byUses[i].at, "R26", text)
+    i += 1
+  openLent(bx.db, r)
+
+// R26 in a call: `power<Int by wrap>(3, 60)`, where
+// `power` needs givens of its `T` and none of them
+// comes from `wrap`. Where the name is part of another
+// type of the call, as in `Set<T>`, it says which type
+// that is.
+fn idleNames(bx: BX, ev: !Env, sig: Sig, inst: Inst, givens: List<CGiven>,
+             at: Int) =
+  for s in inst.slots
+    let (t, name) = match headKeep(ev, s)
+      YBy(x, n) => (zonkKeep(ev, x), n)
+      _ => continue
+    let needed = inst.needs.filter(n => holdsName(zonkKeep(ev, n), name))
+    if needed.isEmpty or givens.any(g => fromName(bx, g, name)) then continue
+    let shown = [inst.result] + inst.params.map(p => p.ty)
+    if shown.any(x => holdsName(zonkKeep(ev, x), name)) then continue
+    bmsg(!ev, at, "R26", "the name {q(bx.db.entries[name].name)} gives "
+      + "nothing to {q(sig.name)}: it has no given of "
+      + needed.map(n => q(goalName(bx, n))).join(" or ")
+      + " for {q(showTy(bx, ev, t))}")
+
+// Whether the name of a given stands inside a type, and
+// not only at its top.
+fn holdsName(t: Ty, name: Int): Bool =
+  match t
+    YNamed(_, args, _, _) => args.any(a => atName(a, name))
+    YTuple(items) => items.any(a => atName(a, name))
+    YFn(ps, r, _, _, _) =>
+      ps.any(a => holdsName(a, name)) or holdsName(r, name)
+    YBlock(r, _, _, _) => holdsName(r, name)
+    YBorrow(i) => holdsName(i, name)
+    YSlice(i) => atName(i, name)
+    YInOut(i) => holdsName(i, name)
+    YBy(i, _) => holdsName(i, name)
+    _ => false
+
+fn atName(t: Ty, name: Int): Bool =
+  match t
+    YBy(i, n) => n == name or holdsName(i, name)
+    _ => holdsName(t, name)
+
+// Whether an answer comes from a named given, or from a
+// need of the function, which may.
+fn fromName(bx: BX, g: CGiven, name: Int): Bool =
+  g.how.startsWith("needs #") or g.how.startsWith("clause ")
+    or bx.db.entries[name].kids.has(g.given)
+    or g.subs.any(s => fromName(bx, s, name))
+
+/// B17: positional arguments come before
+/// named ones.
+pub fn namedFirst(ev: !Env, args: List<Arg>) =
+  var named = false
+  for a in args
+    match a
+      Named(_, _, _) => named = true
+      Positional(e) =>
+        if named then
+          bmsg(!ev, e.range.start, "B17", "a positional argument after a "
+            + "named one: write the positional arguments first")
+          return
+      Spread(r, _) =>
+        if named then
+          bmsg(!ev, r.start, "B17", "a positional argument after a "
+            + "named one: write the positional arguments first")
+          return
+
+/// A lambda or a name without the parentheses
+/// around it, which change nothing.
+pub fn bareFn(e: Expr): Expr =
+  var x = e
+  while x.kind is EParen(inner)
+    x = inner
+  if isLambdaExpr(x) or x.kind is EName(_) then x else e
+
+/// The arguments of a call, the trailing
+/// blocks last.
+pub fn argsOf(args: List<Arg>, blocks: List<Expr>): List<CArg> =
+  var out: List<CArg> = []
+  for a in args
+    match a
+      Positional(e) =>
+        out .= push(CArg("", bareFn(e), false, None, e.range.start, true))
+      Named(r, name, e) =>
+        out .= push(CArg(name.text, bareFn(e), false, None, r.start, true))
+      Spread(r, e) => out .= push(CArg("", e, true, None, r.start, true))
+  for b in blocks
+    out .= push(CArg("", b, false, None, b.range.start, false))
+  out
+
+/// The type of the first argument, which
+/// chooses the function; it is read once,
+/// here. When the first argument is named,
+/// the argument that names the first
+/// parameter of a function of `cands` gives
+/// the type; when no argument names such a
+/// parameter, the call is looked up as one
+/// with no first argument; when
+/// more than one does, the call is refused
+/// (B36).
+pub fn firstOf(bx: BX, ev: !Env, cargs: List<CArg>, cands: List<Int>)
+    : (Option<Ty>, List<CArg>) =
+  if cargs.isEmpty then return (None, cargs)
+  if cargs[0].name == "" then return firstAt(bx, !ev, cargs, 0)
+  var names: List<Str> = []
+  for id in cands
+    let ps = bx.db.entries[id].params
+    if ps.isEmpty then continue
+    let n = ps[0].name
+    if names.any(x => x == n) then continue
+    if cargs.any(a => a.name == n) then names .= push(n)
+  // two functions of the name, each with its
+  // first parameter named here: no order of the
+  // names may choose one (B36)
+  if names.size > 1 then
+    bmsg(!ev, cargs[0].at, "B36", "the call names `{names[0]}` and "
+      + "`{names[1]}`, each the first parameter of a function of this "
+      + "name: write the first argument without its name")
+    return (Some(YHole), cargs)
+  if names.isEmpty then return (None, cargs)
+  for (k, a) in cargs.indexed
+    if a.name == names[0] then return firstAt(bx, !ev, cargs, k)
+  (None, cargs)
+
+// Whether a list, or one inside it, has a lambda or
+// the name of a function as an item.
+fn fnListBare(bx: BX, ev: Env, items: List<Expr>): Bool =
+  items.any(x => match x.kind
+    EList(ys) => fnListBare(bx, ev, ys)
+    _ => isLambdaExpr(x) or isFnName(bx, ev, x))
+
+// The type of a list of functions, or of such lists,
+// with a hole for what they do.
+fn fnListIn(bx: BX, ev: Env, items: List<Expr>, bare: Bool): Option<Ty> =
+  if not bare or items.isEmpty then return None
+  var elem: Option<Ty> = None
+  for x in items
+    let t = match x.kind
+      EList(ys) => if ys.isEmpty then None else fnListIn(bx, ev, ys, true)
+      _ =>
+        if isLambdaExpr(x) or isFnName(bx, ev, x) or isLocalFn(bx, ev, x) then
+          Some(YBlock(YHole, emptyRow(), false, false))
+        else None
+    if t is None then
+      // an empty list says nothing
+      if x.kind is EList([]) then continue
+      return None
+    if elem is None then elem = t
+  if elem is Some(t) then Some(listOf(bx, t)) else None
+
+/// The type of the argument `k`, for the
+/// lookup.
+fn firstAt(bx: BX, ev: !Env, cargs: List<CArg>, k: Int)
+    : (Option<Ty>, List<CArg>) =
+  let a = cargs[k]
+  if a.pre is Some(c) then return (Some(c.ty), cargs)
+  if isLambdaExpr(a.e) or isFnName(bx, ev, a.e) then
+    return (Some(YBlock(YHole, emptyRow(), false, false)), cargs)
+  match a.e.kind
+    EList(items) =>
+      if items.isEmpty then return (Some(listOf(bx, YHole)), cargs)
+      // a list of functions or lambdas is read
+      // against the parameter, as one alone is
+      if fnListIn(bx, ev, items, fnListBare(bx, ev, items)) is Some(t) then
+        return (Some(t), cargs)
+    EMap(items) =>
+      if items.isEmpty then
+        return (Some(YNamed(bx.mapRef, [YHole, YHole], -1, emptyRow())),
+          cargs)
+    _ => ()
+  let c = if opFirstB(bx, !ev, a.e) is Some(o) then o
+    else exprB(bx, !ev, a.e, Found)
+  let rest = cargs with [k: a with (pre: Some(c))]
+  if a.spread then
+    if listElemOf(bx, ev, c.ty) is Some(el) then return (Some(el), rest)
+    return (Some(YHole), rest)
+  (Some(c.ty), rest)
+
+// A list or map literal, which has no type of
+// its own before it is checked.
+fn isFreshLit(e: Expr): Bool =
+  match e.kind
+    EList(_) => true
+    EMap(_) => true
+    _ => false
+
+/// Whether an expression is the name `self`.
+pub fn isSelfName(e: Expr): Bool =
+  match e.kind
+    EName(n) => n.text == "self"
+    _ => false
+
+fn paramIndex(ps: List<PInfo>, name: Str): Int =
+  for (i, p) in ps.indexed
+    if p.name == name then return i
+  -1
+
+/// The type inside an in-out parameter.
+pub fn unInOut(t: Ty): Ty =
+  match t
+    YInOut(i) => i
+    _ => t
+
+fn unCode(bx: BX, t: Ty): Ty =
+  match expand(bx.db, t)
+    YNamed(ref, args, arrow, row) =>
+      if bx.db.entries[ref].name == "Code" and args.size == 1 then args[0]
+      else t
+    _ => t
+
+fn isTestExits(bx: BX, sig: Sig): Bool =
+  if sig.kind != 0 or sig.name != "exits" then return false
+  let e = bx.db.entries[sig.entry]
+  bx.db.mods[e.module].display == "std/test"
+
+// `replyExit(op, e)`: each exit of `e` is one of the
+// operation, with a value of its type.
+fn replyExitFits(bx: BX, ev: !Env, sig: Sig, op: CExpr, e: CExpr,
+                 at: Int) =
+  if bx.db.mods[bx.db.entries[sig.entry].module].pkg != "std/core" then return
+  let (_, _, own) = namedParts(bx, ev, op.ty).get orelse return
+  let (_, _, er) = namedParts(bx, ev, e.ty).get orelse return
+  if not own.rests.isEmpty then return
+  for x in er.exits
+    let known = own.exits.filter(y => y.name == x.name)
+    if known.isEmpty then
+      bmsg(!ev, at, "B11", "the operation has no exit {q(x.name)}, so no "
+        + "answer takes it")
+      continue
+    let (a, b) = (x.ty.get orelse YUnit, known[0].ty.get orelse YUnit)
+    if not tryUnify(bx, !ev, b, a) then
+      bmsg(!ev, at, "B01", "expected {q(showTy(bx, ev, b))} for the exit "
+        + "{q(x.name)} of the operation, found {q(showTy(bx, ev, a))}")
+
+// The declaration, the arguments and the row of a
+// type that has a name.
+fn namedParts(bx: BX, ev: Env, t: Ty): Option<(Int, List<Ty>, YRow)> =
+  match expand(bx.db, stripMarks(zonk(ev, t)))
+    YNamed(ref, args, _, row) => Some((ref, args, row))
+    _ => None
+
+/// The steps of a call after its function is
+/// found. Gives the node, whose `ref` is the
+/// function.
+pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
+               cargs: List<CArg>, targs: List<Ty>, want: Want,
+               r: Range, at: Int): CExpr =
+  // the mark of a call on a provider value is this
+  // call's, not one of the calls in its arguments
+  let onValue = ev.xr.onValue
+  ev.xr.onValue = false
+  yieldsOfCall(bx, !ev, sig, inst)
+  copyOneShot(bx, !ev, sig, cargs)
+  let pends = ev.pend.size
+  let said = ev.msgs.size
+  if ev.inValue and ev.valueCallAt < 0 and sig.kind != 3
+      and not isUpper(sig.name) and not allowedInValue(sig.name) then
+    ev.valueCallAt = at
+    ev.valueCallName = sig.name
+  if not targs.isEmpty then
+    // `p.cast<U8>()` writes the new type alone: the
+    // pointer has the other
+    let lone = targs.size == 1 and sig.name == "cast"
+      and bx.db.entries[sig.entry].module == 0
+    if targs.size != inst.slots.size and not lone then
+      bmsg(!ev, at, "B23", "{q(sig.name)} takes "
+        + "{inst.slots.size} type arguments, and {targs.size} are "
+        + "written: a call writes all of them or none")
+    else
+      let vs = sigTvs(bx, sig.entry)
+      for (i, s) in inst.slots.indexed
+        if i >= targs.size then break
+        let isConst = i < vs.size and vs[i].isConst
+        let _ = unifyArgB(bx, !ev, s, if isConst
+          then typeAsCase(bx.db, targs[i]) else targs[i])
+  let ps = inst.params
+  var target: List<Int> = []
+  var taken: List<Bool> = []
+  for p in ps
+    taken .= push(false)
+  var restAt = -1
+  for (i, p) in ps.indexed
+    if p.rest and restAt < 0 then restAt = i
+  // a function of C with `...`: its other arguments
+  // have the places after the parameters
+  let more = sig.entry >= 0 and bx.db.entries[sig.entry].variadic
+  var extra = 0
+  var pos = 0
+  var bad = false
+  for a in cargs
+    if a.name == "self" and sig.kind == 4 and paramIndex(ps, "self") < 0 then
+      target .= push(-3)
+      continue
+    if a.name != "" then
+      let k = paramIndex(ps, a.name)
+      if k < 0 then
+        bmsg(!ev, a.at, "B17", "{q(sig.name)} has no parameter named "
+          + "{q(a.name)}")
+        bad = true
+        target .= push(-1)
+      else if taken[k] and k != restAt then
+        bmsg(!ev, a.at, "B17", "the parameter {q(a.name)} of "
+          + "{q(sig.name)} is given twice")
+        bad = true
+        target .= push(-1)
+      else
+        taken = taken with [k: true]
+        target .= push(k)
+      continue
+    if a.spread then
+      if restAt < 0 then
+        bmsg(!ev, a.at, "B26", "a spread goes into a rest parameter, "
+          + "and {q(sig.name)} has none")
+        bad = true
+        target .= push(-1)
+      else
+        taken = taken with [restAt: true]
+        target .= push(restAt)
+      continue
+    while pos < ps.size and taken[pos] and pos != restAt
+      pos += 1
+    // a block in braces is the last argument: it goes past
+    // a parameter with a default that takes no function,
+    // where one after it is still to be given
+    if isLambdaExpr(a.e) and not a.written then
+      for k in pos..ps.size
+        if taken[k] or k == restAt then continue
+        if fnRowOf(bx, ev, unInOut(ps[k].ty)) is Some(_) then
+          if ps[pos].hasDefault and not ps[k].hasDefault then pos = k
+          break
+        if not ps[k].hasDefault then break
+    if pos >= ps.size and more then
+      target .= push(ps.size + extra)
+      extra += 1
+      continue
+    if pos >= ps.size then
+      if not bad then
+        bmsg(!ev, a.at, "B11", "too many arguments: {q(sig.name)} "
+          + "takes {ps.size}")
+      bad = true
+      target .= push(-1)
+      continue
+    target .= push(pos)
+    taken = taken with [pos: true]
+    if pos != restAt then pos += 1
+  for (i, p) in ps.indexed
+    if not taken[i] and not p.hasDefault and not p.rest then
+      if not bad then
+        bmsg(!ev, at, "B11", "the argument {q(p.name)} of "
+          + "{q(sig.name)} is missing")
+      bad = true
+  // the nodes of the arguments, by their place
+  var nodes: List<Option<CExpr>> = []
+  for a in cargs
+    nodes .= push(a.pre)
+  var xargs: List<XArg> = []
+  var uEs: List<Expr> = []
+  var uPts: List<Ty> = []
+  var argRows: List<(Int, YRow)> = []
+  // whether the type expected was there before the
+  // call, and is no guess from the call itself
+  let known = match want
+    Checked(w) => r.start != ev.xr.guess
+      and headOfTy(ev, w) is YNamed(_, _, _, _)
+    _ => false
+  for (i, a) in cargs.indexed
+    let k = target[i]
+    if k == -3 then
+      if not isSelfName(a.e) then
+        bmsg(!ev, a.at, "B17", "only `self` is passed as `self`, from "
+          + "inside a clause")
+      let pid = bx.db.entries[sig.entry].parent
+      let p = bx.db.entries[pid]
+      let st = if p.tvars.isEmpty then YNamed(pid, [], p.arrow,
+        emptyRow()) else YHole
+      nodes = nodes with [i: Some(exprB(bx, !ev, a.e, Checked(st)))]
+      uKeep(!ev, a.e, 1)
+      continue
+    if k == 1 and isTestExits(bx, sig) then
+      // an exit, as after `exit`
+      let recv = if cargs.isEmpty then None else cargs[0].pre
+      nodes = nodes with [i: Some(exitArgB(bx, !ev, a.e, ps[k].ty,
+        recv))]
+      continue
+    if k >= ps.size then
+      nodes = nodes with [i: Some(variadicArg(bx, !ev, sig, a))]
+      continue
+    if isLambdaExpr(a.e) and a.pre is None then continue
+    if isFnName(bx, ev, a.e) and a.pre is None and k >= 0 then continue
+    if k < 0 then
+      if a.pre is None then
+        nodes = nodes with [i: Some(exprB(bx, !ev, a.e, Checked(YHole)))]
+      continue
+    var pt = unCode(bx, unInOut(ps[k].ty))
+    if k == restAt and a.spread then pt = listOf(bx, pt)
+    if a.pre is Some(c) then
+      // a list or map literal carries no name: it
+      // takes the one its parameter has
+      var pw = pt
+      if isFreshLit(a.e) then
+        let z = zonk(ev, pt)
+        if hasBy(z) then pw = noBy(z)
+      fitTo(bx, !ev, c.ty, pw, a.at)
+      if ownedOf(bx, ev, pw) is Some(_) then
+        nodes = nodes with [i: Some(ownPlain(bx, ev, c, pw))]
+    else
+      // in code a derive adds, the name of a
+      // field's given reaches the argument
+      let wt = if keepsBy(bx, ev) then zonkKeep(ev, pt) else zonk(ev, pt)
+      nodes = nodes with [i: Some(exprB(bx, !ev, a.e, Checked(wt)))]
+    if a.written and ps[k].ty is YInOut(_) then
+      needMark(!ev, a.e, ps[k].name)
+    else if ps[k].ty is YInOut(_) and a.pre is Some(rc) then
+      if not isPlace(bx, ev, rc) then
+        bmsg(!ev, a.at, "B51", "{q(sig.name)} changes the value before the "
+          + "dot, so that is a `var` or an in-out parameter, or a field or "
+          + "an item of one: the change to this one is lost")
+    // a lend or a move into the call
+    if readsOnly(bx, ev, sig, ps[k].ty) then uKeep(!ev, a.e, 1)
+    else uArg(!ev, ps[k].ty, a.e, sig.name)
+    uEs .= push(a.e)
+    uPts .= push(ps[k].ty)
+    // what an in-out parameter stores comes back
+    if ps[k].ty is YInOut(_) then
+      if nodes[i] is Some(c) then rowsFit(bx, !ev, pt, c.ty, 0, a.at)
+    xargs = xargs + xArgsOf(bx, !ev, sig, k, pt, a.e, nodes[i], -1, a.at)
+    if nodes[i] is Some(c) then
+      if not noFnIn(bx, ev, c.ty) then
+        if fnRowOf(bx, ev, c.ty) is Some((row, _)) then
+          argRows .= push((k, row with (exits: row.exits
+            + localExits(ev, c))))
+  if sig.name == "replyExit" and nodes.size == 2 then
+    if nodes[0] is Some(op) and nodes[1] is Some(e) then
+      replyExitFits(bx, !ev, sig, op, e, cargs[1].at)
+  uLentTwice(bx, !ev, uEs, uPts, sig.name)
+  var cEs: List<Expr> = []
+  var cPts: List<Ty> = []
+  for (i, a) in cargs.indexed
+    // past the parameters: a number or a pointer
+    // for a C function's `...`
+    if target[i] >= 0 and target[i] < ps.size then
+      cEs .= push(a.e)
+      cPts .= push(ps[target[i]].ty)
+  uCall(!ev, cEs, cPts, sig.name, r,
+    mark: if sig.entry >= 0 and bx.db.entries[sig.entry].annots.has("builtin")
+      then "builtin" else "")
+  if want is Checked(w) then
+    // where nothing is known of the type expected, it is
+    // the result's once the rests in it are filled
+    let later = headOfTy(ev, w) is YVar(_, _) and (holdsRest(inst.result)
+      or sig.kind == 3 and restOf(bx, inst.result))
+    if not later then
+      let _ = tryUnify(bx, !ev, inst.result, w)
+  settleVals(bx, !ev, pends, at, false)
+  var done: List<Bool> = []
+  var early: List<CGiven> = []
+  for n in inst.needs
+    done .= push(false)
+    early .= push(CGiven(n, -1, ""))
+  for (i, n) in inst.needs.indexed
+    if fixesAfter(ev, n) then defaultBefore(bx, !ev, n)
+    let g = solveGoal(bx, !ev, n, at, false, 0)
+    if g.how != "" and g.how != "?" then
+      if g.given >= 0 then takeAfter(bx, !ev, n, g.given, g.tys)
+      // a need of the given with no answer is left
+      // for the last round, which reports it
+      if not answeredAll(g) then continue
+      done = done with [i: true]
+      early = early with [i: g]
+  // lambdas and function names last, when the slots
+  // they read are known
+  for (i, a) in cargs.indexed
+    let k = target[i]
+    let late = isLambdaExpr(a.e) or (isFnName(bx, ev, a.e) and k >= 0)
+    if not late or a.pre is Some(_) or k == -3 or k >= ps.size then continue
+    if k == 1 and isTestExits(bx, sig) then continue
+    if k < 0 then
+      nodes = nodes with [i: Some(exprB(bx, !ev, a.e, Checked(YHole)))]
+      continue
+    let pt = unInOut(ps[k].ty)
+    ev.xr.lastLam = -1
+    // the lambda knows whose argument it is
+    ev.ur.callee = sig.name
+    let cmark = ev.capExits.size
+    nodes = nodes with [i: Some(exprB(bx, !ev, a.e, Checked(zonk(ev,
+      pt))))]
+    ev.ur.callee = ""
+    if sig.kind == 2 then blockStays(bx, !ev, sig, k, nodes[i])
+    // what the argument can leave by: a lambda's
+    // exits, or a function's
+    if isLambdaExpr(a.e) then
+      let carries = not restsWithin(bx.db, sig.result).isEmpty
+        or sig.kind == 3 and restOf(bx, sig.result)
+      let needs = if ev.xr.lastLam >= 0 and carries
+        then needsOfFrame(bx, ev, ev.xr.lastLam) else []
+      argRows .= push((k, YRow(ev.capExits.drop(cmark), needs, [])))
+    else
+      let id = namedFn(bx, nodes[i])
+      if id >= 0 then
+        let row = bx.db.entries[id].row
+        argRows .= push((k, YRow(row.exits + (bx.exitsOf.get(id) orelse []),
+          opNeed(bx, nodes[i]) + effectsOf(bx.db, row.needs), [])))
+    let lam = if isLambdaExpr(a.e) then ev.xr.lastLam else -1
+    xargs = xargs + xArgsOf(bx, !ev, sig, k, pt, a.e, nodes[i], lam, a.at)
+  for n in inst.needs
+    if beforeHasHole(ev, n) then
+      for id in freeSlots(ev, n)
+        let _ = unifyB(bx, !ev, slotTy(id), YHole)
+  for (i, n) in inst.needs.indexed
+    if done[i] then continue
+    defaultBefore(bx, !ev, n)
+    let g = solveGoal(bx, !ev, n, at, false, 0)
+    if g.how != "" and g.how != "?" then
+      if g.given >= 0 then takeAfter(bx, !ev, n, g.given, g.tys)
+      // a need of the given with no answer is left
+      // for the last round, which reports it
+      if not answeredAll(g) then continue
+      done = done with [i: true]
+      early = early with [i: g]
+  settleVals(bx, !ev, pends, at, true)
+  // an unmarked type variable takes a plain type
+  uPlainVars(bx, !ev, sig, inst, at)
+  checkVals(bx, !ev, sig, inst, at)
+  // a size left open by an argument that was
+  // refused says nothing more
+  if ev.msgs.size > said then
+    for (i, v) in sigTvs(bx, sig.entry).indexed
+      if not v.isConst or i >= inst.slots.size then continue
+      for id in freeSlots(ev, inst.slots[i])
+        let _ = unifyB(bx, !ev, slotTy(id), YHole)
+  yieldsWritten(bx, !ev, sig, inst)
+  var reported = false
+  for (i, s) in inst.slots.indexed
+    let h = headOfTy(ev, s)
+    if numericOf(ev, h) > 0 then
+      // `Some(1)` before the parameter it is for is known:
+      // the number takes the type from there, as `[1]` does
+      if sig.kind == 3 and inst.needs.isEmpty and wantsOpen(ev, want) then
+        continue
+      match h
+        YVar(n, _) => defaultNumber(bx, !ev, slotId(n))
+        _ => ()
+      continue
+    var mine = false
+    for id in freeSlots(ev, s)
+      if id >= inst.mark and numericOf(ev, slotTy(id)) == 0 then
+        mine = true
+    // `Ok(2)` before the parameter it is for is known: the
+    // rest is asked at the end of the statement, as of
+    // `None`
+    if mine and sig.kind == 3 and inst.needs.isEmpty
+        and wantsOpen(ev, want) then
+      continue
+    if mine and not reported then
+      reported = true
+      var inGoal = ""
+      for n in inst.needs
+        if inGoal == "" and beforeHas(ev, n, slotId0(s, ev)) then
+          inGoal = goalName(bx, n)
+      if inGoal != "" then
+        let call = if cargs.isEmpty then sig.name + "()"
+          else sig.name + "(...)"
+        bmsg(!ev, at, "B04", "nothing fixes the type of {q(call)}, so no "
+          + "given of {q(inGoal)} is chosen: give the value a type")
+      else
+        bmsg(!ev, at, "B04", "cannot tell what "
+          + "{q(slotName(sig, i))} of {q(sig.name)} is: write "
+          + "{q(sig.name + "<...>")} or give the value a type")
+    if mine then
+      for id in freeSlots(ev, s)
+        if id >= inst.mark and numericOf(ev, slotTy(id)) == 0 then
+          let _ = unifyB(bx, !ev, slotTy(id), YHole)
+  var givens: List<CGiven> = []
+  for (i, n) in inst.needs.indexed
+    if done[i] then
+      givens .= push(early[i])
+      continue
+    if reported then continue
+    givens .= push(solveGoal(bx, !ev, n, at, true, 0))
+  if not reported then idleNames(bx, !ev, sig, inst, givens, at)
+  var dgivens: List<CDefault> = []
+  if sig.kind == 0 and not reported then
+    for dg in bx.defGoals.get(sig.entry) orelse []
+      if dg.param >= taken.size or taken[dg.param] then continue
+      var dg2: List<CGiven> = []
+      for gl in dg.goals
+        let n = subst(gl, sig.tvars, inst.slots)
+        let g = solveGoal(bx, !ev, n, at, true, 0)
+        givens .= push(g)
+        dg2 .= push(g)
+      dgivens .= push(CDefault(dg.param, dg2))
+  if ev.yields.isEmpty and sig.kind == 2 and sig.name == "yield"
+      and not inst.slots.isEmpty and sig.entry >= 0 then
+    let y = bx.ifaces.get("Yield") orelse -1
+    if bx.db.entries[sig.entry].parent == y then
+      ev.yieldOut .= push(zonk(ev, inst.slots[0]))
+  // the rests a need's row names, filled by the
+  // givens chosen: `needs Index<C, K => V ..R>`
+  let (needFilled, needRow) = xNeedRows(bx, givens)
+  let instX = if rowEmpty(needRow) then inst
+    else inst with (exits: inst.exits + needRow.exits,
+      needs: inst.needs + needRow.needs)
+  // the rests of the callee that the arguments
+  // fill: in its result, and at the call when its
+  // own row has them
+  let fills = restFills(bx, ev, sig, target, nodes, argRows)
+  var fillOut: List<YExit> = []
+  if not fills.isEmpty and sig.entry >= 0 then
+    let er = bx.db.entries[sig.entry].row
+    for (v, by) in fills
+      if (er.rests + er.exitRests).has(v) then
+        for x in by.exits
+          if not fillOut.any(y => y.name == x.name) then fillOut .= push(x)
+  let callExits = instX.exits + exitsOfWorked(bx, sig, inst)
+    + fillOut.filter(x => not instX.exits.any(y => y.name == x.name))
+  for x in callExits
+    addExitOut(!ev, x)
+    ev.capExits .= push(x)
+  ev.lastNeeds = inst.needs
+  ev.lastCall = sig.entry
+  if sig.entry >= 0 and isItemFn(bx.db.entries[sig.entry])
+      and not inst.slots.isEmpty
+      and bx.db.mods[ev.mod].pkg != "sndl/runtime" then
+    let why = itemWhy(bx.db, sig.name, zonk(ev, inst.slots[0]))
+    if why != "" then bmsg(!ev, at, "B49", why)
+  // B37: a function marked `@inline` calls itself
+  if sig.entry >= 0 and sig.entry == ev.entry
+      and bx.db.entries[sig.entry].annots.has("inline") then
+    bmsg(!ev, at, "B37", "{q(bx.db.entries[sig.entry].name)} is marked "
+      + "`@inline` and calls itself: a function that calls itself cannot "
+      + "be inlined")
+  ev.lastYield = if effectsWorkedOut(bx, sig.entry)
+    then yieldOfWorked(bx, sig, inst) else YHole
+  var left: List<Int> = []
+  for (i, p) in ps.indexed
+    if not taken[i] and p.hasDefault then left .= push(i)
+  let rowFilled = xRowArgs(bx, !ev, sig, cargs, target, nodes, at)
+    + needFilled
+  ev.xr.onValue = onValue
+  xCallUse(bx, !ev, sig, inst, xargs, left, at, rowFilled)
+  let nNeeds = effectsOf(bx.db, needRow.needs)
+  if not (needRow.exits.isEmpty and nNeeds.isEmpty) then
+    xUse(!ev, XUse(5, 0, at, -1, exits: needRow.exits, needs: nNeeds,
+      name: "given"))
+  let carry = xCarried(bx, sig, xargs)
+  ev.xr.carry = -1
+  if carry is Some(xa) then
+    ev.xr.carry = xa.frame
+    if known and want is Checked(w) then
+      ev.xr.carried .= push(XCarry(xa.frame, w, xa.row, at))
+  useEntry(bx, !ev, r.start, sig.entry)
+  zeroStep(bx, !ev, sig.entry, cargs)
+  var args: List<CExpr> = []
+  var places: List<Int> = []
+  for (i, n) in nodes.indexed
+    if n is Some(c) then
+      // a spread `..xs`, for core, as the form `..`
+      if cargs[i].spread then
+        args .= push(CExpr(c.range, c.ty, KForm("..", [c], [])))
+      else args .= push(c)
+      if target[i] >= 0 and target[i] < ps.size then
+        let why = condWhy(bx.db, ps[target[i]], c)
+        if why != "" then bmsg(!ev, c.range.start, "B52", why)
+      places .= push(target[i])
+  // the exits of the call, for core: the callee's,
+  // and its rests that are not effects only
+  var rests: List<Str> = []
+  if sig.entry >= 0 then
+    let er = bx.db.entries[sig.entry].row
+    for v in er.rests + er.exitRests
+      if not er.needRests.has(v) and not rests.has(v) then rests .= push(v)
+  // the givens of the defaults go apart, to the
+  // units of the defaults
+  var own = givens.size
+  for d in dgivens
+    own -= d.givens.size
+  var result = if fills.isEmpty then inst.result
+    else fillRests(zonk(ev, inst.result), fills)
+  // `Task(f)`: the value of a case carries what its
+  // fields brought
+  if sig.kind == 3 and not fills.isEmpty then
+    if result is YNamed(ref, targs2, arrow, _) then
+      var row = emptyRow()
+      for (_, by) in fills
+        row = joinRows(row, by)
+      result = YNamed(ref, targs2, arrow, row)
+  CExpr(r, result, KCall(None, args, places), ref: sig.entry,
+    tys: inst.slots, givens: givens.take(own), defaults: dgivens,
+    exits: YRow(callExits, [], rests))
+
+// An argument after the parameters of a function
+// of C with `...`: a number, a `Ptr`, or a `Str`
+// passed as a `CStr` is. No declaration says which
+// one C reads, so its own type decides (B48).
+fn variadicArg(bx: BX, ev: !Env, sig: Sig, a: CArg): CExpr =
+  let c = match a.pre
+    Some(c) => c
+    None => exprB(bx, !ev, a.e, Found)
+  let h = headOfTy(ev, c.ty)
+  if numericOf(ev, h) > 0 then
+    if h is YVar(n, _) then defaultNumber(bx, !ev, slotId(n))
+    return c
+  let t = stripMarks(zonk(ev, h))
+  let out = match a.e.kind
+    EUnary(op, _) => op == "!"
+    _ => false
+  let isStr = match expand(bx.db, t)
+    YNamed(ref, _, _, _) => ref == coreRefB(bx, "Str")
+    _ => false
+  if out then
+    markUnknown(!ev, a)
+    bmsg(!ev, a.at, "B48", "an argument after the parameters of "
+      + "{q(sig.name)} is no out-parameter: pass the address, a `Ptr<T>`")
+  else if not isStr and not fitsC(bx.db, t) then
+    bmsg(!ev, a.at, "B48", "{q(sig.name)} takes numbers, `Ptr<T>` and `Str` "
+      + "after its parameters, and this is {q(showTy(bx, ev, t))}")
+  c
+
+// Whether the declaration of a type has a rest.
+fn restOf(bx: BX, t: Ty): Bool =
+  match t
+    YNamed(ref, _, _, _) => bx.db.entries[ref].tvars.any(v => v.rest)
+    _ => false
+
+/// The rests `..R` of a callee that its
+/// arguments fill, each with the row it
+/// stands for: a function given for a
+/// parameter whose type names `R` brings the
+/// exits it can leave by beyond what that type
+/// names (its needs are followed through its
+/// frame); a value whose type, as
+/// `Resume<A, T ..R>`, names `R` brings the exits
+/// and the needs its own type spells. A rest not
+/// known stays open.
+fn restFills(bx: BX, ev: Env, sig: Sig, target: List<Int>,
+             nodes: List<Option<CExpr>>, argRows: List<(Int, YRow)>)
+    : List<(Str, YRow)> =
+  if sig.entry < 0 or sig.entry >= bx.db.entries.size then return []
+  let own = bx.db.entries[sig.entry]
+  // the rests of a case are those of its type
+  let e = if sig.kind == 3 then bx.db.entries[own.parent] else own
+  var out: List<(Str, YRow)> = []
+  for v in e.tvars
+    if not v.rest then continue
+    for (i, k) in target.indexed
+      if k < 0 or k >= sig.params.size or out.any(p => p.0 == v.name) then
+        continue
+      let pt = stripMarks(unInOut(sig.params[k].ty))
+      if holdsRest(bx, pt, [v.name]) and i < nodes.size then
+        if nodes[i] is Some(c) then
+          let more = heldRowOf(ev, heldFor(bx, ev, pt, c, [v.name]))
+          if not rowEmpty(more) then
+            out .= push((v.name, more))
+            continue
+      match fnRowOf(bx, ev, pt)
+        Some((prow, _)) =>
+          if not prow.rests.has(v.name) then continue
+          for (j, arow) in argRows
+            if j != k then continue
+            var mine: List<YExit> = []
+            for x in arow.exits
+              if prow.exits.any(y => y.name == x.name) then continue
+              if mine.any(y => y.name == x.name) then continue
+              let t = if x.ty is Some(u) then Some(zonk(ev, u)) else None
+              mine .= push(YExit(x.name, t))
+            let more = arow.needs.filter(n => isEffectTy(bx.db, n)
+              and not prow.needs.any(m => effectRef(m) == effectRef(n)))
+            out .= push((v.name, YRow(mine, more, [])))
+        None =>
+          if i >= nodes.size then continue
+          if nodes[i] is Some(c) then
+            if restIn(bx, pt, headOfTy(ev, zonk(ev, c.ty)), v.name)
+                is Some(row) then
+              out .= push((v.name, row))
+  out
+
+// The row that the type of a value gives for the
+// rest `v` of the type of a parameter, on its own
+// or inside, as in `List<Resume<A, T ..R>>`: what
+// the parameter does not name itself. None where
+// neither names `v` or the value leaves it open.
+fn restIn(bx: BX, param: Ty, value: Ty, v: Str): Option<YRow> =
+  match (expand(bx.db, stripMarks(param)), expand(bx.db, stripMarks(value)))
+    (YNamed(_, ps, _, prow), YNamed(_, vs, _, vrow)) =>
+      if prow.rests.has(v) then
+        if not vrow.rests.isEmpty then return None
+        let named = effectsOf(bx.db, prow.needs).map(effectRef)
+        return Some(YRow(
+          vrow.exits.filter(x => not prow.exits.any(y => y.name == x.name)),
+          effectsOf(bx.db, vrow.needs).filter(n =>
+            not named.has(effectRef(n))), []))
+      restInAll(bx, ps, vs, v)
+    (YTuple(ps), YTuple(vs)) => restInAll(bx, ps, vs, v)
+    _ => None
+
+fn restInAll(bx: BX, params: List<Ty>, values: List<Ty>, v: Str)
+    : Option<YRow> =
+  if params.size != values.size then return None
+  for (i, p) in params.indexed
+    let found = restIn(bx, p, values[i], v)
+    if found.isSome then return found
+  None
+
+/// A type with each filled rest put in: its
+/// exits and needs join the row that names it.
+fn fillRests(t: Ty, fills: List<(Str, YRow)>): Ty =
+  match t
+    YNamed(ref, args, arrow, row) =>
+      YNamed(ref, args.map(a => fillRests(a, fills)), arrow,
+        fillRow(row, fills))
+    YTuple(items) => YTuple(items.map(a => fillRests(a, fills)))
+    YFn(ps, res, row, k, u) =>
+      YFn(ps.map(a => fillRests(a, fills)),
+        fillRests(res, fills), fillRow(row, fills), k, u)
+    YBlock(res, row, k, u) =>
+      YBlock(fillRests(res, fills), fillRow(row, fills), k, u)
+    YBorrow(i) => YBorrow(fillRests(i, fills))
+    YSlice(i) => YSlice(fillRests(i, fills))
+    YInOut(i) => YInOut(fillRests(i, fills))
+    YBy(i, n) => YBy(fillRests(i, fills), n)
+    _ => t
+
+fn fillRow(row: YRow, fills: List<(Str, YRow)>): YRow =
+  var exits = row.exits
+  var needs = row.needs
+  var rests: List<Str> = []
+  for v in row.rests
+    var found = false
+    for (n, by) in fills
+      if n == v then
+        found = true
+        for x in by.exits
+          if not exits.any(y => y.name == x.name) then exits .= push(x)
+        for d in by.needs
+          if not needs.any(y => effectRef(y) == effectRef(d)) then
+            needs .= push(d)
+    if not found then rests .= push(v)
+  YRow(exits, needs, rests,
+    row.exitRests.filter(v => not fills.any(p => p.0 == v)),
+    row.needRests.filter(v => not fills.any(p => p.0 == v)))
+
+fn slotId0(s: Ty, ev: Env): Int =
+  match headOfTy(ev, s)
+    YVar(n, _) => if isSlotName(n) then slotId(n) else -1
+    _ => -1
+
+fn beforeHasHole(ev: Env, n: Ty): Bool =
+  match zonk(ev, n)
+    YNamed(ref, args, arrow, row) =>
+      let before = if arrow < 0 then args else args.take(arrow)
+      before.any(hasHole)
+    _ => false
+
+fn beforeHas(ev: Env, n: Ty, id: Int): Bool =
+  match n
+    YNamed(ref, args, arrow, row) =>
+      let before = if arrow < 0 then args else args.take(arrow)
+      for b in before
+        if freeSlots(ev, b).has(id) then return true
+      false
+    _ => false
+
+fn goalName(bx: BX, n: Ty): Str =
+  match n
+    YNamed(ref, _, _, _) => bx.db.entries[ref].name
+    _ => "?"
+
+fn slotName(sig: Sig, i: Int): Str =
+  if i < sig.tvars.size then sig.tvars[i] else "?"
+
+fn fixesAfter(ev: Env, n: Ty): Bool =
+  match n
+    YNamed(ref, args, arrow, row) =>
+      if arrow < 0 then return false
+      for a in args.drop(arrow)
+        if hasFreeSlot(ev, a) then return true
+      false
+    _ => false
+
+fn defaultBefore(bx: BX, ev: !Env, n: Ty) =
+  var allNum = true
+  var any = false
+  for id in freeSlots(ev, n)
+    if beforeHas(ev, n, id) then
+      any = true
+      if numericOf(ev, slotTy(id)) == 0 then allNum = false
+  if not any or not allNum then return
+  for id in freeSlots(ev, n)
+    if beforeHas(ev, n, id) then defaultNumber(bx, !ev, id)
+
+/// The nodes of arguments not matched to
+/// anything: read for their own messages.
+pub fn skipArgs(bx: BX, ev: !Env, cargs: List<CArg>): List<CExpr> =
+  var out: List<CExpr> = []
+  for a in cargs
+    if a.pre is Some(c) then out .= push(c)
+    else out .= push(exprB(bx, !ev, a.e, Checked(YHole)))
+    markUnknown(!ev, a)
+  out
+
+// The call has a message of its own, so the mark
+// `!` of its argument gets none.
+fn markUnknown(ev: !Env, a: CArg) =
+  if a.e.kind is EUnary(op, _) then
+    if op == "!" then uMarkTaken(!ev, a.e.range.start)
+
+fn foundArgs(bx: BX, ev: !Env, cargs: List<CArg>): List<CExpr> =
+  var out: List<CExpr> = []
+  for a in cargs
+    if a.pre is Some(c) then out .= push(c)
+    else out .= push(exprB(bx, !ev, a.e, Found))
+  out
+
+// X11: a block given to an operation leaves by no jump
+// where the type of the parameter has no rest of exits:
+// a clause runs it, and has no way to pass a jump on.
+fn blockStays(bx: BX, ev: !Env, sig: Sig, k: Int, c: Option<CExpr>) =
+  let (row, _) = fnRowOf(bx, ev, sig.params[k].ty).get orelse return
+  if realRests(row).any(r => hasExitRest(row, r)) then return
+  if c is Some(x) and x.kind is KLambda(_, body, true) then
+    if jumpOut(body) is Some((w, at)) then
+      bmsg(!ev, at, "X11", "{q(w)} can leave the function given for "
+        + "{q(sig.params[k].name)} of {q(sig.name)}, whose type does not "
+        + "name it")
+
+/// The exits a function type names, for the `on`
+/// and `capture` around its call: the type of the
+/// value each one carries, there and at a call of
+/// the function around it.
+pub fn noteExits(ev: !Env, row: YRow) =
+  for x in row.exits
+    addExitOut(!ev, x)
+    ev.capExits .= push(x)
+
+// The parameter of each argument of a call of a
+// value. Only a local function has names for its
+// parameters.
+fn valuePlaces(ev: !Env, local: Option<Local>, cargs: List<CArg>)
+    : List<Int> =
+  let names: List<Str> = if local is Some(l) then l.names else []
+  var out: List<Int> = []
+  for (i, a) in cargs.indexed
+    if a.name == "" then
+      if out.has(i) then
+        bmsg(!ev, a.at, "B17", "the parameter {q(names[i])} is given twice")
+      out .= push(i)
+      continue
+    let k = names.indexed.filter(((_, n)) => n == a.name).map(((j, _)) => j)
+      .first orelse i
+    if names.isEmpty then
+      bmsg(!ev, a.at, "B17", "the type of a function value names no "
+        + "parameter: write the argument without {q(a.name)}")
+    else if not names.has(a.name) then
+      bmsg(!ev, a.at, "B17", "the local function has no parameter named "
+        + "{q(a.name)}")
+    else if out.has(k) then
+      bmsg(!ev, a.at, "B17", "the parameter {q(a.name)} is given twice")
+    out .= push(k)
+  out
+
+// Whether a type has a rest in it that a call fills, as
+// `Lazy<T ..R>` has.
+fn holdsRest(t: Ty): Bool =
+  match t
+    YNamed(_, args, _, row) => not realRests(row).isEmpty or args.any(holdsRest)
+    YTuple(items) => items.any(holdsRest)
+    _ => false
+
+// The arguments of a call of a local function whose
+// parameter `name`, at `k`, takes those left over: they
+// are one list, given by the name.
+fn gathered(cargs: List<CArg>, name: Str, k: Int, at: Int): List<CArg> =
+  var out: List<CArg> = []
+  var items: List<Expr> = []
+  var from = at
+  var n = 0
+  for a in cargs
+    if a.name != "" then
+      out .= push(a)
+      continue
+    if n < k and not a.spread then out .= push(a)
+    else
+      if items.isEmpty then from = a.at
+      items .= push(if a.spread then Expr(a.e.range, EUnary("..", a.e))
+        else a.e)
+    n += 1
+  if out.any(a => a.name == name) then return cargs
+  let e = Expr(if items.isEmpty then Range(at, at)
+    else Range(from, items[items.size - 1].range.end), EList(items))
+  out .= push(CArg(name, e, false, None, from, false))
+  out
+
+fn packLocal(bx: BX, ev: Env, l: Local): Bool =
+  match expand(bx.db, stripMarks(headOfTy(ev, l.ty)))
+    YFn(ps, _, _, _, _) => packParams(ev, ps)
+    _ => false
+
+/// A call of a value: a local, a field, the
+/// result of a call.
+pub fn callValue(bx: BX, ev: !Env, callee: CExpr, cargs: List<CArg>,
+                 want: Want, r: Range): CExpr =
+  let ft = callee.ty
+  let local = ev.xr.callee
+  ev.xr.callee = None
+  let places = valuePlaces(!ev, local, cargs)
+  match expand(bx.db, stripMarks(headOfTy(ev, ft)))
+    YFn(ps, res, row, k, u) =>
+      let pack = packParams(ev, ps)
+      if pack and not (cargs.size == 1 and cargs[0].spread) then
+        bmsg(!ev, r.start, "B11", "the function takes a pack of types, whose "
+          + "value is passed on whole: `f(..args)`")
+      else if not pack and cargs.any(a => a.spread) then
+        bmsg(!ev, r.start, "B26", "a spread goes into a rest parameter, and a "
+          + "function value has none")
+      else if cargs.size != ps.size then
+        bmsg(!ev, r.start, "B11", "the function takes {ps.size} "
+          + "arguments, and {cargs.size} are given")
+      var args: List<CExpr> = []
+      var uEs: List<Expr> = []
+      // the types in the order of the arguments
+      var uPs: List<Ty> = []
+      for (i, a) in cargs.indexed
+        if i < ps.size then
+          let p = ps[if places[i] < ps.size then places[i] else i]
+          uEs .= push(a.e)
+          uPs .= push(p)
+          if a.pre is Some(c) then
+            fitTo(bx, !ev, c.ty, unInOut(p), a.at)
+            args .= push(ownPlain(bx, ev, c, p))
+          else args .= push(exprB(bx, !ev, a.e, Checked(zonk(ev,
+            unInOut(p)))))
+          if p is YInOut(_) then needMark(!ev, a.e, "")
+          uArg(!ev, p, a.e, "the function value")
+        else if a.pre is None then args .= push(exprB(bx, !ev, a.e, Found))
+      uLentTwice(bx, !ev, uEs, uPs, "the function value")
+      uCall(!ev, uEs, uPs, "the function value", r, by: local)
+      ev.lastNeeds = row.needs
+      if local is Some(l) then ev.lastNeeds = row.needs + l.needs
+      yieldsOfNeeds(bx, !ev, row.needs)
+      noteExits(!ev, row)
+      if local is Some(l) and l.frame >= 0 then
+        xLentToLocal(bx, !ev, l, ps, places, args, cargs, r.start)
+      xValueUse(bx, !ev, ft, local, r.start)
+      if local is None then xUnnamedUse(bx, !ev, callee, r.start)
+      let own = if local is Some(l)
+        then row.rests + l.rests + ranRests(ev, l.frame) else row.rests
+      for (i, a) in args.indexed
+        if i < uPs.size then xLocalArg(bx, !ev, a, unInOut(uPs[i]), own,
+          r.start)
+      node(r, fitW(bx, !ev, res, want, r.start), KCall(Some(callee), args,
+        places))
+    YBlock(res, row, k, u) =>
+      let args = foundArgs(bx, !ev, cargs)
+      ev.lastNeeds = row.needs
+      yieldsOfNeeds(bx, !ev, row.needs)
+      noteExits(!ev, row)
+      xValueUse(bx, !ev, ft, local, r.start)
+      node(r, fitW(bx, !ev, res, want, r.start), KCall(Some(callee), args,
+        []))
+    YHole =>
+      xUse(!ev, XUse(6, 0, r.start, -1))
+      for a in cargs
+        markUnknown(!ev, a)
+      node(r, YHole, KCall(Some(callee), foundArgs(bx, !ev, cargs), []))
+    other =>
+      let args = foundArgs(bx, !ev, cargs)
+      if not hasHole(other) then
+        bmsg(!ev, r.start, "B01", "a value of type "
+          + "{q(showTy(bx, ev, other))} is called, and it is no "
+          + "function")
+      node(r, YHole, KCall(Some(callee), args, []))
+
+fn callNamed(bx: BX, ev: !Env, r: Range, name: Str, nameAt: Int,
+             cargs0: List<CArg>, targs: List<Ty>, want: Want): CExpr =
+  var first: Option<Ty> = Some(YBlock(YHole, emptyRow(), false, false))
+  var cargs = cargs0
+  if not resumeAsFirst(bx, ev, name, cargs0) then
+    let (f0, c0) = firstOf(bx, !ev, cargs0, everyFn(bx, ev, name))
+    first = f0
+    cargs = c0
+  let id = findFn(bx, !ev, name, first, nameAt)
+  if id < 0 then
+    return node(r, YHole, KCall(None, skipArgs(bx, !ev, cargs), []))
+  let sig = sigOf(bx, id)
+  let inst = instSig(bx, !ev, sig, nameAt)
+  let c = callSig(bx, !ev, sig, inst, cargs, targs, want, r, nameAt)
+  c with (ty: fitW(bx, !ev, c.ty, want, r.start))
+
+/// A call: of a local, a case, a built-in
+/// form, or a function by name.
+pub fn callB(bx: BX, ev: !Env, r: Range, callee: Expr, args: List<Arg>,
+             hasArgs: Bool, blocks: List<Expr>, want: Want): CExpr =
+  namedFirst(!ev, args)
+  let cargs = argsOf(args, blocks)
+  match callee.kind
+    EName(name) =>
+      let nat = callee.range.start
+      // `resume(v)` in a clause uses the clause's
+      // `resume`, which a move may have taken
+      if name.text == "resume" and not ev.resumeArg.isEmpty then
+        if findLocal(ev, name.text) is Some(l) then
+          if isResumeTy(bx, ev, l.ty) then
+            localUse(!ev, l, nat)
+            uUseKeep(!ev, l, nat)
+            // the operation, when its block goes on once
+            if l.uid >= 0 then
+              uEv(!ev, UEv(82, l.uid, at: nat, name: oneShotOf(ev, l)))
+            return resumeB(bx, !ev, r, cargs, want)
+      if findLocal(ev, name.text) is Some(l0) then
+        let cargs = if l0.more < 0 or packLocal(bx, ev, l0) then cargs
+          else gathered(cargs, l0.names[l0.more], l0.more, nat)
+        // a call that uses defaults goes to the
+        // function that fills them in (localdef.sndl)
+        let out = leftOutOf(l0.names, l0.dflts, cargs.map(a => a.name))
+        let fits = cargs.size + out.size == l0.names.size
+        let l = if fits then
+            findLocal(ev, filledName(l0.name, out)).get orelse l0
+          else l0
+        localUse(!ev, l, nat)
+        uUseKeep(!ev, l, nat)
+        let cn = node(callee.range, l.ty, KLocal(l.name))
+        ev.xr.callee = Some(l)
+        return callValue(bx, !ev, cn, cargs, want, r)
+      if isUpper(name.text) then
+        return ctorB(bx, !ev, r, name.text, nat, cargs, [], want)
+      if name.text == "resume" then
+        return resumeB(bx, !ev, r, cargs, want)
+      if name.text == "nameOf" and args.size == 1
+          and not (bx.db.names.get(ev.mod) orelse [:]).has("nameOf") then
+        let fnName = nameOfFn(bx, ev, args[0])
+        if fnName != "" then
+          return node(r, simple(bx, !ev, r, bx.strTy, want),
+            KText([fnName], [], [], []))
+        if nameOfModule(bx, !ev, args[0]) then
+          return node(r, simple(bx, !ev, r, bx.strTy, want), KForm("nameOf",
+            [], []))
+      if name.text == "capture" and not declaresName(bx, ev, "capture") then
+        return captureB(bx, !ev, r, cargs, want)
+      if name.text == "scratch" and not declaresName(bx, ev, "scratch")
+          and cargs.size == 1 then
+        let res = newSlot(!ev, r.start, "the value of the block")
+        ev.xr.inline = true
+        let c = exprB(bx, !ev, cargs[0].e, Checked(YBlock(res, emptyRow(),
+          false, false)))
+        ev.xr.inline = false
+        return node(r, fitW(bx, !ev, res, want, r.start), KForm("scratch",
+          [c], []))
+      // `add5(1)`: a module value that holds a
+      // function; a function of the name goes first
+      let vid = valueEntry(bx, ev, name.text)
+      if vid >= 0 and scopeFns(bx, ev, name.text).isEmpty then
+        useEntry(bx, !ev, nat, vid)
+        return callValue(bx, !ev, CExpr(callee.range, valueTy(bx, vid),
+          KEntry(name.text), ref: vid), cargs, want, r)
+      callNamed(bx, !ev, r, name.text, nat, cargs, [], want)
+    ETypeApp(name, targs, targsAt) =>
+      let tys = writtenTargs(bx, !ev, targs)
+      if isUpper(name.text) then
+        return ctorB(bx, !ev, r, name.text, callee.range.start, cargs, tys,
+          want)
+      callNamed(bx, !ev, r, name.text, callee.range.start, cargs, tys, want)
+    EParen(inner) => callB(bx, !ev, r, inner, args, hasArgs, blocks, want)
+    _ =>
+      let c = exprB(bx, !ev, callee, Found)
+      callValue(bx, !ev, c, cargs, want, r)
+
+/// A module value in scope by name, or -1.
+pub fn valueEntry(bx: BX, ev: Env, name: Str): Int =
+  let own = entryNamed(name, "$v")
+  if own >= 0 then return own
+  let whole = entryNamed(name, "$w")
+  if whole >= 0 then return whole
+  for id in (bx.db.names.get(ev.mod) orelse [:]).get(name) orelse []
+    let e = bx.db.entries[id]
+    if e.what == WValue or e.what == WVar then return id
+  for id in ev.values.get(name) orelse []
+    let e = bx.db.entries[id]
+    if e.what == WValue or e.what == WVar then return id
+  if ev.mod != 0 then
+    for id in (bx.db.names.get(0) orelse [:]).get(name) orelse []
+      let e = bx.db.entries[id]
+      if (e.what == WValue or e.what == WVar) and e.isPub then return id
+  -1
+
+/// The type of a module value.
+pub fn valueTy(bx: BX, id: Int): Ty =
+  let e = bx.db.entries[id]
+  if e.hasTarget then e.target
+  else bx.valueTys.get(id) orelse YHole
+
+/// The cases of a name the file sees.
+pub fn casesInScope(bx: BX, ev: Env, name: Str): List<Int> =
+  var out: List<Int> = []
+  for id in (bx.casesOf.get(ev.mod) orelse [:]).get(name) orelse []
+    out .= push(id)
+  for id in ev.cases.get(name) orelse []
+    if not out.has(id) then out .= push(id)
+  if ev.mod != 0 then
+    for id in (bx.casesOf.get(0) orelse [:]).get(name) orelse []
+      if not out.has(id) then out .= push(id)
+  out
+
+fn visibleCase(bx: BX, ev: Env, id: Int): Bool =
+  let e = bx.db.entries[id]
+  e.isPub or seesModule(bx, ev, e.module)
+
+fn chooseCase(bx: BX, ev: !Env, name: Str, at: Int, want: Want): Int =
+  let all = casesInScope(bx, ev, name)
+  var cands: List<Int> = []
+  for id in all
+    if visibleCase(bx, ev, id) then cands .= push(id)
+  if cands.isEmpty then
+    if not all.isEmpty then
+      let p = bx.db.entries[bx.db.entries[all[0]].parent]
+      bmsg(!ev, at, "B22", "the type {q(p.name)} is opaque outside its "
+        + "module: its case {q(name)} is not seen here")
+    return -1
+  if cands.size == 1 then return cands[0]
+  if want is Checked(w) then
+    var r = outerRef(bx.db, zonk(ev, w))
+    match expand(bx.db, headOfTy(ev, w))
+      YFn(ps, res, row, k, u) => r = outerRef(bx.db, zonk(ev, res))
+      _ => ()
+    for id in cands
+      if bx.db.entries[id].parent == r then return id
+  var own: List<Int> = []
+  for id in cands
+    if bx.db.entries[id].module == ev.mod then own .= push(id)
+  if own.size == 1 then return own[0]
+  var types: List<Str> = []
+  for id in cands
+    types .= push(bx.db.entries[bx.db.entries[id].parent].name)
+  bmsg(!ev, at, "B20", "{q(name)} is a case of several types "
+    + "({types.join(", ")}): nothing expected says which; write "
+    + "{q(types[0] + "." + name)}")
+  -1
+
+/// A case as a value: itself, or its
+/// constructor when it has fields.
+pub fn caseValue(bx: BX, ev: !Env, r: Range, id: Int, want: Want)
+    : CExpr =
+  let sig = sigOf(bx, id)
+  let inst = instSig(bx, !ev, sig, r.start)
+  let e = bx.db.entries[id]
+  var t = inst.result
+  if e.hasFields and not e.fields.isEmpty then
+    var ps: List<Ty> = []
+    for p in inst.params
+      ps .= push(p.ty)
+    t = YFn(ps, inst.result, emptyRow(), true, false)
+  useEntry(bx, !ev, r.start, id)
+  CExpr(r, fitW(bx, !ev, t, want, r.start), KEntry(e.name), ref: id,
+    tys: inst.slots)
+
+/// A use of a local function at a line of
+/// its block, for B25.
+pub fn localUse(ev: !Env, l: Local, at: Int) =
+  if l.kind != 4 or l.blk < 1 then return
+  uEv(!ev, UEv(73, at: at, name: l.name, c: l.at))
+  let d = l.blk
+  var i = ev.fnStack.size - 1
+  while i >= 0
+    let f = ev.fnStack[i]
+    if f.blk == d then
+      let k = lfKey(f)
+      let old = ev.lfEdges.get(k) orelse []
+      ev.lfEdges = ev.lfEdges with [k: old + [lfKey(l)]]
+      return
+    if f.blk < d then break
+    i -= 1
+  if d - 1 < ev.line.size then
+    ev.lfUses .= push(LUse(d, ev.line[d - 1], lfKey(l), at))
+
+/// The key of a local function.
+pub fn lfKey(l: Local): Str = "{l.blk}:{l.name}"
+
+// Whether the code being read is given the values
+// of the `const` parameters in scope: a function or
+// a given, not the default of a field or of an
+// operation.
+fn carriesConst(bx: BX, ev: Env): Bool =
+  if ev.entry < 0 then return false
+  let w = bx.db.entries[ev.entry].what
+  w == WFn or w == WTypeFn or w == WGiven
+
+// A borrow of a plain value is the value, as
+// `&` only passes it (State and borrowing): a
+// name whose type lends a plain named type with
+// no arguments, as the parameter of a block
+// given `&Int`, reads as that type.
+fn readTy(bx: BX, ev: Env, t: Ty): Ty =
+  match zonk(ev, t)
+    YBorrow(YNamed(ref, [], ar, row)) =>
+      let inner = YNamed(ref, [], ar, row)
+      if uKindTy(bx, inner) == 0 then inner else t
+    _ => t
+
+/// A name: a local, `self`, a module value,
+/// a case, or a function as a value.
+pub fn nameB(bx: BX, ev: !Env, r: Range, name: Str, want: Want): CExpr =
+  if findLocal(ev, name) is Some(l) then
+    localUse(!ev, l, r.start)
+    // `resume` where a function is expected is lent
+    // as that function (Saved continuations)
+    if name == "resume" and isResumeTy(bx, ev, l.ty) then
+      if resumeAsFn(bx, ev, l.ty, want) is Some(ft) then
+        uUseKeep(!ev, l, r.start)
+        return node(r, fitW(bx, !ev, ft, want, r.start), KLocal(name))
+      // read as a value, it is kept
+      ev.xr.keptCount += 1
+    if l.kind == 4 then uFnValue(!ev, l, want, r.start)
+    uUse(!ev, l, r.start)
+    let given = (l.frame >= 0 or l.pidx >= 0)
+      and fnRowOf(bx, ev, l.ty) is Some(_)
+    if given then ev.xr.fitLocal = Some(l)
+    let t = fitW(bx, !ev, readTy(bx, ev, l.ty), want, r.start)
+    if given then
+      ev.xr.fitLocal = None
+      xLocalFit(bx, !ev, l, want, r.start)
+    return node(r, t, KLocal(name))
+  // a `const` parameter is a value too
+  for v in ev.tvs
+    if v.isConst and v.name == name then
+      if not carriesConst(bx, ev) then
+        bmsg(!ev, r.start, "V06", "{q(name)} is part of the type, and its "
+          + "value is not at hand here: a function or a given that names it "
+          + "reads it")
+        return holeNode(r)
+      return node(r, fitW(bx, !ev, constTy(bx.db, v), want, r.start),
+        KLocal(name))
+  if name == "self" and not ev.selfTy.isEmpty then
+    let t = ev.selfTy[ev.selfTy.size - 1]
+    if not ev.selfUid.isEmpty then
+      uEv(!ev, UEv(2, a: ev.selfUid[ev.selfUid.size - 1], at: r.start))
+    return node(r, fitW(bx, !ev, t, want, r.start), KLocal(name))
+  let v = valueEntry(bx, ev, name)
+  if v >= 0 then
+    useEntry(bx, !ev, r.start, v)
+    // a kept fixture is lent to a test: only the
+    // runner, which names it `$w12`, closes it
+    let vt = valueTy(bx, v)
+    let t = if name.startsWith("$v") then
+        ownedInner(bx.db, vt).get orelse vt
+      else vt
+    return CExpr(r, fitW(bx, !ev, t, want, r.start), KEntry(name), ref: v)
+  if isUpper(name) then
+    let id = chooseCase(bx, !ev, name, r.start, want)
+    if id >= 0 then return caseValue(bx, !ev, r, id, want)
+    if not casesInScope(bx, ev, name).isEmpty then return holeNode(r)
+    if isMissingName(bx, ev, name) then return holeNode(r)
+    let tn = typeNamed(bx, ev, name)
+    if tn >= 0 then
+      // an effect as a value: the provider in force
+      // (Effects and providers), so the effect is
+      // needed here; core reads `ref`
+      if bx.db.entries[tn].what == WEffect then
+        if bx.db.entries[tn].tvars.isEmpty then
+          xUse(!ev, XUse(5, 0, r.start, -1, needs: [YNamed(tn, [], -1,
+            emptyRow())], name: "provider"))
+        return CExpr(r, YNamed(tn, [], -1, emptyRow()), KEntry(name), ref: tn)
+      return holeNode(r)
+    bmsg(!ev, r.start, "B02", "no name {q(name)} is known here")
+    return holeNode(r)
+  let fns = scopeFns(bx, ev, name)
+  if fns.isEmpty then
+    if isMissingName(bx, ev, name) then return holeNode(r)
+    bmsg(!ev, r.start, "B02", "no name {q(name)} is known here")
+    return holeNode(r)
+  fnValue(bx, !ev, r, name, fns, want)
+
+// `f(resume)` where a function `f` in scope takes a
+// function first: `resume` is lent as one, so the
+// call is chosen as for a lambda.
+fn resumeAsFirst(bx: BX, ev: Env, name: Str, cargs: List<CArg>): Bool =
+  if cargs.isEmpty or cargs[0].name != "" or cargs[0].pre is Some(_) then
+    return false
+  match cargs[0].e.kind
+    EName(n) =>
+      if n.text != "resume" then return false
+      if findLocal(ev, "resume") is Some(l) then
+        if not isResumeTy(bx, ev, l.ty) then return false
+      else return false
+    _ => return false
+  for id in scopeFns(bx, ev, name)
+    let ps = bx.db.entries[id].params
+    if ps.isEmpty then continue
+    match expand(bx.db, stripMarks(ps[0].ty))
+      YFn(_, _, _, _, _) => return true
+      _ => ()
+  false
+
+// A `Resume<A, T ..R>` as the function `A -> T`
+// that the place expects, when it expects one.
+fn resumeAsFn(bx: BX, ev: Env, rt: Ty, want: Want): Option<Ty> =
+  let w = match want
+    Checked(t) => t
+    _ => return None
+  let (a, t) = match headOfTy(ev, rt)
+    YNamed(_, args, _, _) =>
+      if args.size < 2 then return None
+      (args[0], args[1])
+    _ => return None
+  match expand(bx.db, stripMarks(headOfTy(ev, w)))
+    YFn(ps, res, row, keep, u) =>
+      if ps.size != 1 then return None
+      Some(YFn([a], t, row, keep, u))
+    _ => None
+
+/// A type the file sees by name, or -1.
+pub fn typeNamed(bx: BX, ev: Env, name: Str): Int =
+  let own = (bx.db.types.get(ev.mod) orelse [:]).get(name) orelse []
+  if not own.isEmpty then return own[0]
+  let sc = bx.db.scopes.get(ev.fi) orelse FileScope([:], [:], [:], [:],
+    Set([]))
+  let named = sc.named.get(name) orelse []
+  if not named.isEmpty then return named[0]
+  let star = sc.star.get(name) orelse []
+  if not star.isEmpty then return star[0]
+  let core = (bx.db.types.get(0) orelse [:]).get(name) orelse []
+  if not core.isEmpty then return core[0]
+  -1
+
+fn fnValue(bx: BX, ev: !Env, r: Range, name: Str, fns: List<Int>,
+           want: Want): CExpr =
+  var first: Option<Ty> = None
+  var known = false
+  if want is Checked(w) then
+    let place = stripMarks(headOfTy(ev, w))
+    if fnOfPtr(bx, ev, place) is Some(ps) then
+      if not ps.isEmpty then first = Some(zonk(ev, ps[0]))
+      let id = findFn(bx, !ev, name, first, r.start)
+      if id < 0 then return holeNode(r)
+      return exportAsPtr(bx, !ev, r, id, want)
+    match expand(bx.db, place)
+      YFn(ps, res, row, k, u) =>
+        known = true
+        // a pack takes any parameters, so the name
+        // alone says which function is meant
+        if packParams(ev, ps) then
+          let own = fnsIn(bx, ev.mod, name, ev.mod)
+          let all = if own.isEmpty then fns else own
+          if all.size == 1 then return fnAsValue(bx, !ev, r, all[0], want)
+          bmsg(!ev, r.start, "B04", "several functions are called {q(name)}, "
+            + "and a pack of types takes any of them: give a lambda with "
+            + "its parameters' types")
+          return holeNode(r)
+        if not ps.isEmpty then first = Some(zonk(ev, ps[0]))
+        // the list of a function whose first
+        // parameter is its rest
+        if fns.size == 1 and first is Some(t) then
+          let fps = bx.db.entries[fns[0]].params
+          if not fps.isEmpty and fps[0].rest
+              and listElemOf(bx, ev, t) is Some(_) then
+            return fnAsValue(bx, !ev, r, fns[0], want)
+      YBlock(res, row, k, u) => known = true
+      YHole => return holeNode(r)
+      _ => ()
+  // C may call it: the name is its address
+  if not known and fns.size == 1 and bx.db.entries[fns[0]].exported then
+    return exportAsPtr(bx, !ev, r, fns[0], want)
+  // one function of one type needs none written
+  if not known and fns.size == 1 and want is Found
+      and hasOneType(bx.db.entries[fns[0]]) then
+    return fnAsValue(bx, !ev, r, fns[0], want)
+  if not known then
+    bmsg(!ev, r.start, "B19", "the function {q(name)} is used as a "
+      + "value with nothing expected: write the type, or a lambda")
+    return holeNode(r)
+  let id = findFn(bx, !ev, name, first, r.start)
+  if id < 0 then return holeNode(r)
+  fnAsValue(bx, !ev, r, id, want)
+
+// Whether a function has one type: no type variable
+// and no given that a call would find.
+fn hasOneType(e: Entry): Bool =
+  e.what == WFn and e.tvars.isEmpty and e.row.rests.isEmpty
+    and not e.params.any(p => p.rest)
+
+// The parameters of the function that a place of the
+// type `Ptr<(A) -> B>` points to.
+fn fnOfPtr(bx: BX, ev: Env, t: Ty): Option<List<Ty>> =
+  match expand(bx.db, t)
+    YNamed(ref, args, _, _) =>
+      if ref != coreRefB(bx, "Ptr") or args.size != 1 then return None
+      match expand(bx.db, stripMarks(headOfTy(ev, args[0])))
+        YFn(ps, _, _, _, _) => Some(ps)
+        _ => None
+    _ => None
+
+// The name of a function of `export "C"` where a
+// `Ptr` may stand: its address, which C calls. It
+// is safe to take, and Sendurel can't call it (B50).
+fn exportAsPtr(bx: BX, ev: !Env, r: Range, id: Int, want: Want): CExpr =
+  let e = bx.db.entries[id]
+  if not e.exported then
+    bmsg(!ev, r.start, "B50", "{q(e.name)} is given to C, which calls only a "
+      + "function of its own convention: write `export \"C\" fn {e.name}` "
+      + "at the top of the file")
+    return holeNode(r)
+  let f = YFn(e.params.map(p => p.ty), if e.hasResult then e.result
+    else YUnit, emptyRow(), false, false)
+  let t = YNamed(coreRefB(bx, "Ptr"), [f], -1, emptyRow())
+  if want is Checked(w) then fitTo(bx, !ev, t, w, r.start)
+  useEntry(bx, !ev, r.start, id)
+  CExpr(r, t, KEntry(e.name), ref: id)
+
+/// A function as a value: its type with
+/// slots.
+pub fn fnAsValue(bx: BX, ev: !Env, r: Range, id: Int, want: Want)
+    : CExpr =
+  let sig = sigOf(bx, id)
+  let fe = bx.db.entries[id]
+  if fe.what == WExtern and not fe.hasBody
+      and bx.db.mods[ev.mod].pkg != "sndl/runtime" then
+    bmsg(!ev, r.start, "B47", "{q(fe.name)} is a function of C, and is no "
+      + "value: write a function that calls it, as "
+      + "`x => unsafe {fe.name}(x)`")
+    return holeNode(r)
+  let inst = instSig(bx, !ev, sig, r.start)
+  var ps: List<Ty> = []
+  for p in inst.params
+    // a function value has no rest parameter: it
+    // takes the list
+    ps .= push(if p.rest then listOf(bx, p.ty) else p.ty)
+  let t = YFn(ps, inst.result, emptyRow(), true, false)
+  if want is Checked(w) then
+    ev.xr.fitNamed = true
+    fitTo(bx, !ev, t, w, r.start)
+    // what it yields fills the `T` of `needs Yield<T>`
+    if rowOfFn(bx, ev, w) is Some(wr) then
+      let y = bx.ifaces.get("Yield") orelse -1
+      let yt = yieldOfWorked(bx, sig, inst)
+      let out = if not effectsWorkedOut(bx, id) then inst.needs
+        else if bx.noYields.has(id) or yt is YHole then []
+        else [YNamed(y, [yt], -1, emptyRow())]
+      unifyNeeds(bx, !ev, YRow([], out, []), wr)
+  var givens: List<CGiven> = []
+  for n in inst.needs
+    givens .= push(solveGoal(bx, !ev, n, r.start, true, 0))
+  let w = match want
+    Checked(t) => t
+    _ => YHole
+  ev.xr.lastFn = xNamedFit(bx, !ev, sig, inst, givens, w, r.start)
+  useEntry(bx, !ev, r.start, id)
+  CExpr(r, t, KEntry(sig.name), ref: id, tys: inst.slots, givens: givens)
+
+fn builtinCtor(bx: BX, ev: !Env, r: Range, name: Str, at: Int,
+               cargs: List<CArg>, targs: List<Ty>, want: Want): CExpr =
+  let wrong = ctorFault(name, cargs)
+  if wrong != "" then
+    bmsg(!ev, at, "B46", wrong)
+    return node(r, YHole, KCall(None, skipArgs(bx, !ev, cargs), []))
+  var args: List<CExpr> = []
+  var t: Ty = YHole
+  var gs: List<CGiven> = []
+  match name
+    "Str" =>
+      if not cargs.isEmpty then
+        args .= push(exprB(bx, !ev, cargs[0].e, Checked(listOf(bx,
+          bx.charTy))))
+      t = fitW(bx, !ev, bx.strTy, want, r.start)
+    "Bytes" =>
+      if not cargs.isEmpty then
+        args .= push(exprB(bx, !ev, cargs[0].e, Checked(listOf(bx,
+          bx.u8Ty))))
+      t = fitW(bx, !ev, bx.bytesTy, want, r.start)
+    "Set" =>
+      let elem = if targs.size == 1 then targs[0]
+        else newSlot(!ev, at, "the element of a set")
+      if not cargs.isEmpty then
+        args .= push(exprB(bx, !ev, cargs[0].e, Checked(listOf(bx, elem))))
+      t = fitW(bx, !ev, YNamed(bx.setRef, [elem], -1, emptyRow()), want,
+        r.start)
+      gs = keyOrdGoal(bx, !ev, elem, r.start)
+    "List" =>
+      let elem = if targs.size == 1 then targs[0]
+        else newSlot(!ev, at, "the element of a list")
+      for a in cargs
+        args .= push(exprB(bx, !ev, a.e, Checked(bx.intTy)))
+      t = fitW(bx, !ev, listOf(bx, elem), want, r.start)
+    "Shared" =>
+      let sref = coreRefB(bx, "Shared")
+      let elem = if targs.size == 1 then targs[0]
+        else if fnInside(bx, ev, sref, want) is Some(x) then x
+        else newSlot(!ev, at, "the value of a shared cell")
+      if not cargs.isEmpty then
+        args .= push(exprB(bx, !ev, cargs[0].e, Checked(elem)))
+      sharedPinned(bx, !ev, zonk(ev, elem), at)
+      if sref >= 0 then
+        t = fitW(bx, !ev, YNamed(sref, [elem], -1, emptyRow()), want,
+          r.start)
+    _ => args = skipArgs(bx, !ev, cargs)
+  // the type whose value is built, for core
+  CExpr(r, t, KCall(None, args, []), givens: gs, ref: coreRefB(bx, name))
+
+// What a cell of the type expected holds, where that
+// is a function: a function given to the cell is read
+// against it, since its own type says nothing of what
+// it does.
+fn fnInside(bx: BX, ev: Env, sref: Int, want: Want): Option<Ty> =
+  match want
+    Checked(w) =>
+      match expand(bx.db, stripMarks(headOfTy(ev, w)))
+        YNamed(ref, [x], _, _) =>
+          if ref == sref and not noFnIn(bx, ev, x) then Some(x) else None
+        _ => None
+    _ => None
+
+// U14: a pinned value is not stored in a
+// `Shared`.
+fn sharedPinned(bx: BX, ev: !Env, t: Ty, at: Int) =
+  let pvars = ev.tvs.filter(v => v.pinned).map(v => v.name)
+  if not pinnedTy(bx.db, t, pvars) then return
+  let root = pinnedRoot(bx.db, t, pvars)
+  let shown = showTy(bx, ev, t)
+  let what = if shown == root then "{q(root)} is pinned"
+    else "{q(shown)} holds the pinned type {q(root)}"
+  bmsg(!ev, at, "U14", "`Shared` takes {q(shown)}, and {what}: a pinned "
+    + "value does not leave its task, so it is not stored in a `Shared`")
+
+/// A core type's entry by name, or -1.
+pub fn coreRefB(bx: BX, name: Str): Int =
+  let ids = (bx.db.types.get(0) orelse [:]).get(name) orelse []
+  if ids.isEmpty then -1 else ids[0]
+
+fn ctorB(bx: BX, ev: !Env, r: Range, name: Str, at: Int,
+         cargs: List<CArg>, targs: List<Ty>, want: Want): CExpr =
+  if not casesInScope(bx, ev, name).isEmpty then
+    let id = chooseCase(bx, !ev, name, at, want)
+    if id < 0 then
+      return node(r, YHole, KCall(None, skipArgs(bx, !ev, cargs), []))
+    return caseCall(bx, !ev, r, id, at, cargs, targs, want)
+  let tref = typeNamed(bx, ev, name)
+  if tref >= 0 then
+    let te = bx.db.entries[tref]
+    if te.what == WRefine then
+      if cargs.size != 1 then
+        bmsg(!ev, at, "B11", "{q(name)} takes the one value it is made from, "
+          + "and {cargs.size} are given")
+        return node(r, YHole, KCall(None, skipArgs(bx, !ev, cargs), []))
+      var args: List<CExpr> = []
+      for a in cargs
+        args .= push(exprB(bx, !ev, a.e, Checked(te.target)))
+      // a value known only at run time takes the
+      // exit `invalid`
+      var row = emptyRow()
+      if not cargs.all(a => isConst(bx, ev, a.e)) then
+        row = row with (exits: [YExit("invalid", None)])
+        xUse(!ev, XUse(5, 0, at, -1, exits: row.exits))
+      let t = YNamed(tref, [], -1, emptyRow())
+      useEntry(bx, !ev, r.start, tref)
+      return CExpr(r, fitW(bx, !ev, t, want, r.start), KCall(None, args,
+        []), ref: tref, exits: row)
+    if te.module == 0 and te.builtin then
+      if te.name == "Array" then
+        return arrayNew(bx, !ev, r, at, cargs, targs, want)
+      return builtinCtor(bx, !ev, r, name, at, cargs, targs, want)
+    if te.mods.has("opaque") and not seesModule(bx, ev, te.module) then
+      bmsg(!ev, at, "B22", "the type {q(name)} is opaque outside its "
+        + "module: it has no constructor here")
+      return node(r, YHole, KCall(None, skipArgs(bx, !ev, cargs), []))
+  if isMissingName(bx, ev, name) then
+    return node(r, YHole, KCall(None, skipArgs(bx, !ev, cargs), []))
+  let fns = scopeFns(bx, ev, name)
+  if not fns.isEmpty then
+    return callNamed(bx, !ev, r, name, at, cargs, targs, want)
+  bmsg(!ev, at, "B02", "no case or type {q(name)} is known here")
+  node(r, YHole, KCall(None, skipArgs(bx, !ev, cargs), []))
+
+/// A call of a case.
+pub fn caseCall(bx: BX, ev: !Env, r: Range, id: Int, at: Int,
+                cargs: List<CArg>, targs: List<Ty>, want: Want): CExpr =
+  let sig = sigOf(bx, id)
+  let inst = instSig(bx, !ev, sig, at)
+  let c = callSig(bx, !ev, sig, inst, cargs, targs, want, r, at)
+  c with (ty: fitW(bx, !ev, c.ty, want, r.start))
+
+fn declaresName(bx: BX, ev: Env, name: Str): Bool =
+  not ((bx.db.names.get(ev.mod) orelse [:]).get(name) orelse []).isEmpty
+    or not (ev.values.get(name) orelse []).isEmpty
+    or not ((bx.db.names.get(0) orelse [:]).get(name) orelse []).isEmpty
+
+fn captureB(bx: BX, ev: !Env, r: Range, cargs: List<CArg>, want: Want)
+    : CExpr =
+  let cref = coreRefB(bx, "Captured")
+  var body: Ty = YHole
+  var args: List<CExpr> = []
+  var caps: List<YExit> = []
+  if cargs.size != 1 then
+    bmsg(!ev, r.start, "B11", "`capture` takes one block, and "
+      + "{cargs.size} arguments are given")
+    args = skipArgs(bx, !ev, cargs)
+  else
+    let res = newSlot(!ev, r.start, "the value of the block")
+    // `capture` removes every exit of its block,
+    // which runs where it stands
+    let xf = xOpen(!ev, 3, r.start)
+    xSet(!ev, xf, xFrame(ev, xf) with (allExits: true))
+    ev.xr.inline = true
+    let cmark = ev.capExits.size
+    let c = exprB(bx, !ev, cargs[0].e, Checked(YBlock(res, emptyRow(),
+      false, false)))
+    ev.xr.inline = false
+    // the exits of the block, with their types
+    for x in ev.capExits.drop(cmark)
+      let t = if x.ty is Some(v) then Some(zonk(ev, v)) else None
+      var at = -1
+      for (i, y) in caps.indexed
+        if y.name == x.name then at = i
+      if at < 0 then caps .= push(x with (ty: t))
+      else if caps[at].ty is None and t is Some(_) then
+        caps = caps with [at: x with (ty: t)]
+    ev.capExits = ev.capExits.take(cmark)
+    xClose(!ev, xf)
+    // a `let` binds the frame to its name, for
+    // `.value`
+    ev.xr.lastLam = xf
+    args .= push(c)
+    body = zonk(ev, res)
+    if isHoleTy(ev, c.ty) then body = YHole
+  if cref < 0 then return node(r, YHole, KForm("capture", args, []))
+  let t = YNamed(cref, [body], -1, YRow(caps, [], []))
+  node(r, fitW(bx, !ev, t, want, r.start), KForm("capture", args, []))
+
+// The name of a function in `nameOf(helper)`, or "" when
+// the argument is anything else.
+fn nameOfFn(bx: BX, ev: Env, a: Arg): Str =
+  let Positional(x) = a orelse return ""
+  let EName(n) = x.kind orelse return ""
+  if findLocal(ev, n.text) is Some(_) or valueEntry(bx, ev, n.text) >= 0
+      or isUpper(n.text) or scopeFns(bx, ev, n.text).isEmpty then
+    return ""
+  n.text
+
+fn nameOfModule(bx: BX, ev: !Env, a: Arg): Bool =
+  match a
+    Positional(x) =>
+      match x.kind
+        EName(n) =>
+          let sc = bx.db.scopes.get(ev.fi) orelse FileScope([:], [:], [:],
+            [:], Set([]))
+          if findLocal(ev, n.text) is None
+              and valueEntry(bx, ev, n.text) < 0
+              and sc.prefixes.has(n.text) then
+            bmsg(!ev, x.range.start, "B34", "`nameOf` takes a type and not "
+              + "a module: {q(n.text)} is the prefix of an import")
+            return true
+        EDot(_, _, _, _, _) => ()
+        EParen(_) => ()
+        _ =>
+          bmsg(!ev, x.range.start, "B34", "`nameOf` takes a name: a "
+            + "variable, a field, a function or a type")
+    _ => ()
+  false
+
+/// Whether the effects of a function are
+/// worked out from its body: a private
+/// function that writes no needs.
+pub fn effectsWorkedOut(bx: BX, id: Int): Bool =
+  if id < 0 then return false
+  let e = bx.db.entries[id]
+  e.what == WFn and isInner(e) and e.row.needs.isEmpty
+
+// Inside a generator block, a call that needs
+// `Yield<T>` yields the block's element.
+fn yieldsOfNeeds(bx: BX, ev: !Env, needs: List<Ty>) =
+  if ev.yields.isEmpty then return
+  let top = ev.yields[ev.yields.size - 1]
+  let y = bx.ifaces.get("Yield") orelse -1
+  for n in needs
+    match n
+      YNamed(ref, nargs, _, _) =>
+        if ref == y and nargs.size == 1 then
+          let _ = tryUnify(bx, !ev, nargs[0], top)
+      _ => ()
+
+// Inside a generator block, what is yielded is the
+// block's element: `yield(x)` and a call that needs
+// `Yield<T>`.
+fn yieldsOfCall(bx: BX, ev: !Env, sig: Sig, inst: Inst) =
+  if ev.yields.isEmpty and sig.kind == 0 and effectsWorkedOut(bx, sig.entry)
+      then
+    ev.workedCalls += 1
+    // a body that calls a yielding function yields
+    // what it yields
+    let w = yieldOfWorked(bx, sig, inst)
+    if not (w is YHole) then ev.yieldOut .= push(zonk(ev, w))
+  if not ev.yields.isEmpty then
+    let top = ev.yields[ev.yields.size - 1]
+    let y = bx.ifaces.get("Yield") orelse -1
+    if sig.kind == 2 and sig.name == "yield" and not inst.slots.isEmpty
+        and bx.db.entries[sig.entry].parent == y then
+      let _ = tryUnify(bx, !ev, inst.slots[0], top)
+    yieldsOfNeeds(bx, !ev, inst.needs)
+    if sig.kind == 0 and effectsWorkedOut(bx, sig.entry) then
+      let t = yieldOfWorked(bx, sig, inst)
+      // a type that is not worked out says nothing
+      if not bx.noYields.has(sig.entry) and not (t is YHole) then
+        let _ = tryUnify(bx, !ev, top, t)
+
+// Whether a type expected leaves something open.
+fn wantsOpen(ev: Env, want: Want): Bool =
+  match want
+    Found => true
+    Checked(t) => hasFreeSlot(ev, t)
+    _ => false
+
+// `yield([])` in the body of a function that writes
+// `needs Yield<List<Int>>`: the need says the type.
+fn yieldsWritten(bx: BX, ev: !Env, sig: Sig, inst: Inst) =
+  if sig.kind != 2 or sig.name != "yield" or inst.slots.isEmpty then return
+  if not ev.yields.isEmpty or not ev.lambdaRes.isEmpty then return
+  if freeSlots(ev, inst.slots[0]).isEmpty then return
+  let y = bx.ifaces.get("Yield") orelse return
+  if sig.entry < 0 or bx.db.entries[sig.entry].parent != y then return
+  for n in ev.needs
+    if n is YNamed(ref, [t], _, _) then
+      if ref == y then
+        let _ = tryUnify(bx, !ev, inst.slots[0], t)
+
+/// What a private function that writes no
+/// needs yields, with the type arguments of
+/// this call.
+pub fn yieldOfWorked(bx: BX, sig: Sig, inst: Inst): Ty =
+  if not bx.yieldsOf.has(sig.entry) then return YHole
+  subst(bx.yieldsOf.get(sig.entry) orelse YHole, sig.tvars, inst.slots)
+
+/// One exit of each name for the exits
+/// worked out, the first with a type that is
+/// known.
+pub fn addExitOut(ev: !Env, x: YExit) =
+  for y in ev.exitOut
+    if y.name == x.name then
+      if y.ty is Some(t) then
+        if not hasHole(zonk(ev, t)) then return
+  ev.exitOut .= push(x)
+
+// The exits found in a private function whose
+// exits are worked out, with the type arguments of
+// this call, less those its signature writes.
+fn exitsOfWorked(bx: BX, sig: Sig, inst: Inst): List<YExit> =
+  if sig.kind != 0 or not bx.exitsOf.has(sig.entry) then return []
+  var out: List<YExit> = []
+  for x in bx.exitsOf.get(sig.entry) orelse []
+    if inst.exits.any(y => y.name == x.name) then continue
+    let t = if x.ty is Some(v) then Some(subst(v, sig.tvars, inst.slots))
+      else None
+    out .= push(x with (ty: t))
+  out
+
+// Whether an expression is a constant: a literal,
+// a module-level value, a `comptime` block, and
+// operators, insertions and `value` of constants.
+// It says how the expression is written, not what
+// its value is, so the exits need no compile time.
+fn isConst(bx: BX, ev: Env, e: Expr): Bool =
+  match e.kind
+    EInt(_) => true
+    EFloat(_) => true
+    EChar(_, _) => true
+    EBytes(_, _) => true
+    EBool(_) => true
+    EUnit => true
+    EComptime(_) => true
+    EText(_, parts) => parts.all(p => match p
+      Insert(_, x, _) => isConst(bx, ev, x)
+      _ => true)
+    EParen(x) => isConst(bx, ev, x)
+    ETuple(xs) => xs.all(x => isConst(bx, ev, x))
+    EList(xs) => xs.all(x => isConst(bx, ev, x))
+    EUnary(op, x) => op != "&" and op != "!" and isConst(bx, ev, x)
+    EBinary(_, _, a, b) => isConst(bx, ev, a) and isConst(bx, ev, b)
+    EChain(_, _, xs) => xs.all(x => isConst(bx, ev, x))
+    EName(n) => findLocal(ev, n.text) is None
+      and isLetEntry(bx, valueEntry(bx, ev, n.text))
+    EDot(_, recv, n, targs, _) =>
+      if targs is Some(_) then return false
+      match recv.kind
+        EName(m) =>
+          if findLocal(ev, m.text) is None and prefixOf(bx, ev, m.text) >= 0
+              then
+            return isLetOf(bx, prefixOf(bx, ev, m.text), n.text)
+        _ => ()
+      n.text == "value" and isConst(bx, ev, recv)
+    _ => false
+
+// The module an import's prefix names in the file
+// of `ev`, or -1.
+fn prefixOf(bx: BX, ev: Env, name: Str): Int =
+  let sc = bx.db.scopes.get(ev.fi) orelse return -1
+  sc.prefixes.get(name) orelse -1
+
+fn isLetEntry(bx: BX, id: Int): Bool =
+  id >= 0 and bx.db.entries[id].what == WValue
+
+// Whether module `m` has a public value `name`.
+fn isLetOf(bx: BX, m: Int, name: Str): Bool =
+  for id in (bx.db.names.get(m) orelse [:]).get(name) orelse []
+    if isLetEntry(bx, id) and bx.db.entries[id].isPub then return true
+  false
+
+// The argument of `exits` of std/test: an exit,
+// as after `exit`, as a captured value
+// (`Captured<Never ..X>`): a lower-case name
+// alone, or called with one value.
+fn exitArgB(bx: BX, ev: !Env, a: Expr, pt: Ty, recv: Option<CExpr>)
+    : CExpr =
+  var name = ""
+  var value: Option<Expr> = None
+  match a.kind
+    EName(n) => name = n.text
+    ECall(f, args, has, blocks) =>
+      match f.kind
+        EName(n) =>
+          if args.size == 1 then
+            match args[0]
+              Positional(x) =>
+                name = n.text
+                value = Some(x)
+              _ => ()
+        _ => ()
+    _ => ()
+  if name == "" or isUpper(name) then
+    bmsg(!ev, a.range.start, "B01", "the argument of `exits` is an "
+      + "exit: a name, as `missing`, or a name with its value, as "
+      + "`fail(e)`")
+    return holeNode(a.range)
+  // the exit's type, when the stub's exits are
+  // known: a rest inside a type argument is not
+  // filled (B 1), so they are read from the
+  // operation the stub was made with
+  var xt: Option<Ty> = None
+  var known = false
+  let rowTy = if recv is Some(rc) then opTyIn(bx, rc, 0) orelse pt else pt
+  match expand(bx.db, stripMarks(zonk(ev, rowTy)))
+    YNamed(_, _, _, row) =>
+      for x in row.exits
+        if x.name == name then
+          known = true
+          xt = x.ty
+      if not known and row.rests.isEmpty and row.exitRests.isEmpty then
+        bmsg(!ev, a.range.start, "B03", "the operation has no exit "
+          + "{q(name)}")
+        return holeNode(a.range)
+    _ => ()
+  var parts: List<CExpr> = []
+  match value
+    Some(v) =>
+      let w: Want = if xt is Some(t) then Checked(t) else Found
+      parts .= push(exprB(bx, !ev, v, w))
+    None => ()
+  if value is None and xt is Some(_) then
+    bmsg(!ev, a.range.start, "B11", "the exit {q(name)} has a value: "
+      + "write {q(name + "(v)")}")
+  if value is Some(_) and known and xt is None then
+    bmsg(!ev, a.range.start, "B11", "the exit {q(name)} has no value")
+  node(a.range, pt, KForm("exit:" + name, parts, []))
+
+// The type of an `Op` of core with its exits
+// known, found in a node or in the arguments of
+// the calls that made it: `db.on(.find(1))`.
+fn opTyIn(bx: BX, c: CExpr, depth: Int): Ty | none =
+  if depth > 6 then exit none
+  match c.ty
+    YNamed(ref, _, _, row) =>
+      if isPkgType(bx, ref, "std/core", "Op") and row.rests.isEmpty
+          and row.exitRests.isEmpty then
+        return c.ty
+    _ => ()
+  match c.kind
+    KCall(callee, args, params) =>
+      for x in args
+        let t = opTyIn(bx, x, depth + 1) orelse YHole
+        if not (t is YHole) then return t
+    _ => ()
+  exit none
+
+// An argument of an in-out parameter repeats
+// its mark, so a change to a variable is seen
+// where it happens.
+fn needMark(ev: !Env, e: Expr, param: Str) =
+  if e.kind is EUnary(op, _) then
+    if op == "!" then
+      uMarkTaken(!ev, e.range.start)
+      return
+  let what = if param == "" then "this argument"
+    else "the argument {q(param)}"
+  bmsg(!ev, e.range.start, "B51", "{what} is passed in-out, and the call "
+    + "repeats the mark: write `!` before a `var` or an in-out parameter")
+
+// `size` and `isEmpty` of a collection of core only
+// read it: a list of unique values stays its owner's,
+// and one that is lent has a size too.
+fn readsOnly(bx: BX, ev: Env, sig: Sig, t: Ty): Bool =
+  if sig.name != "size" and sig.name != "isEmpty" then return false
+  if bx.db.entries[sig.entry].module != 0 then return false
+  let r = outerRef(bx.db, stripMarks(zonk(ev, t)))
+  r >= 0 and bx.db.entries[r].module == 0
+
+// `(a..b).by(0)` never moves on.
+fn zeroStep(bx: BX, ev: !Env, id: Int, cargs: List<CArg>) =
+  if id < 0 or cargs.isEmpty then return
+  let e = bx.db.entries[id]
+  if e.module != 0 or e.name != "by" then return
+  let step = cargs[cargs.size - 1].e
+  match step.kind
+    EInt(t) =>
+      if litDigits(t) == "0" then
+        bmsg(!ev, step.range.start, "B56", "a step of 0 never moves on: "
+          + "write a step above zero, and `reverse` to go down")
+    _ => ()

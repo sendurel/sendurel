@@ -1,0 +1,1005 @@
+// compiler/check/src/check/dexpand.sndl
+// A `derive` worked out for one type: the code of
+// the given it makes, as text. The known parts are
+// worked out (dshape.sndl); the rest is copied from
+// the text of the derive, with each known part put
+// in as a constant:
+// - a `match` or an `if` on a known value keeps the
+//   branch it picks;
+// - a `for` over a known list is copied once for
+//   each element; `continue` ends the copy and
+//   `break` the copies;
+// - a `let` of a known value leaves no line;
+// - `f.of(x)`, `c.holds(x)`, `make(fs, f => e)` and
+//   `c.make(f => e)` become a field read, a test of
+//   the case, and a call of the constructor;
+// - `f.default` becomes a call of a function added
+//   for the default of the field (dvDefaultFn).
+// The text is checked as any code is, so each copy
+// is checked on its own.
+
+import sndl/syntax {
+  Arg, Arm, Block, Clause, Expr, ExprKind, HandlerClause, Param, Params, Pat,
+  Stmt, StmtKind, TextPart,
+}
+
+/// The state of the text being written: its
+/// lines, the first mistake, and whether a copy
+/// has a `continue` under a late condition.
+pub data DvSt = (
+  lines: List<Str>,
+  err: Str,
+  errAt: Int,
+  rule: Str,
+  lateCont: Bool,
+  // a `break` under a late condition in a copy
+  lateBreak: Bool = false,
+  // the known calls asked, with where each is
+  asks: List<(Str, Int)> = [],
+  // the defaults that the code calls, by the case
+  // and the field
+  defaults: List<(Int, Int)> = [],
+  // the fields of a `make` are being written, and a
+  // default among them reads an earlier field
+  making: Bool = false,
+  split: Bool = false,
+  // the lines that stand before the statement
+  before: List<Str> = [],
+)
+
+// Where a statement is written: its indent in
+// levels of two spaces, whether the loop around
+// it is a copy, and whether a late branch stands
+// between it and that copy.
+data DvLx = (indent: Int, copy: Bool, lateIn: Bool)
+
+// An expression under a node, with the names
+// bound between the two.
+data DvKid = (e: Expr, shadow: List<Str>)
+
+/// A new state.
+pub fn dvState(): DvSt = DvSt([], "", -1, "", false)
+
+fn dvFail(st: !DvSt, at: Int, text: Str, rule: Str) =
+  if rule == "ASK" then st.asks .= push((text, at))
+  if st.err != "" then return
+  st.err = text
+  st.errAt = at
+  st.rule = rule
+
+// The known names of an environment, as a
+// message lists them.
+fn dvWorked(cx: DvCx, env: Map<Str, Known>): Str =
+  var out: List<Str> = []
+  for k in env.keys.sort
+    if k.startsWith("$") then continue
+    let v = env.get(k) orelse KnownLate
+    if v is KnownLate then continue
+    out .= push("{k} = {dvDescribe(cx, v)}")
+  if out.isEmpty then "nothing" else out.join("; ")
+
+fn dvLeft(cx: DvCx, env: Map<Str, Known>, v: Known, at: Int, st: !DvSt) =
+  dvFail(!st, at, "{dvDescribe(cx, v)} is left in the code, and none "
+    + "exists at run time; worked out here: {dvWorked(cx, env)}", "D02")
+
+// ---- the parts of a node ----
+
+fn dvParamNames(ps: Params): List<Str> =
+  var out: List<Str> = []
+  for p in ps.items
+    match p
+      PlainParam(r, n, rest, t, tat, d, dat) => out .= push(n.text)
+      PatternParam(r, pat) => out = out + dvBinds(pat)
+  out
+
+fn dvArgExpr(a: Arg): Expr =
+  match a
+    Positional(x) => x
+    Named(r, n, x) => x
+    Spread(r, x) => x
+
+fn dvBlockKids(b: Block, shadow: List<Str>): List<DvKid> =
+  var out: List<DvKid> = []
+  var sh = shadow
+  for s in b.stmts
+    let (ks, binds) = dvStmtKids(s, sh)
+    out = out + ks
+    sh = sh + binds
+  out
+
+// The expressions of a statement, and the names
+// it binds for the statements after it.
+fn dvStmtKids(s: Stmt, sh: List<Str>): (List<DvKid>, List<Str>) =
+  match s.kind
+    SExpr(v) => ([DvKid(v, sh)], [])
+    SLet(pat, t, tat, v) => ([DvKid(v, sh)], dvBinds(pat))
+    SVar(n, t, tat, v) => ([DvKid(v, sh)], [n.text])
+    SUse(pat, v) => ([DvKid(v, sh)], dvBinds(pat))
+    SDefer(v) => ([DvKid(v, sh)], [])
+    SWith(eff, prov, body, _) =>
+      var ks = [DvKid(prov, sh)]
+      if body is Some(b) then ks = ks + dvBlockKids(b, sh)
+      (ks, [])
+    SFn(d) =>
+      let inner = sh + dvParamNames(d.params) + [d.name.text]
+      var ks: List<DvKid> = []
+      for p in d.params.items
+        match p
+          PlainParam(_, _, _, _, _, Some(x), _) => ks .= push(DvKid(x, inner))
+          _ => ()
+      if d.body is Some(b) then ks = ks + dvBlockKids(b, inner)
+      (ks, [d.name.text])
+    SClause(c) =>
+      let inner = if c.params is Some(ps) then sh + dvParamNames(ps)
+        else sh
+      (dvBlockKids(c.body, inner), [])
+    SDelegate(v) => ([DvKid(v, sh)], [])
+    SOnClause(c) =>
+      let inner = if c.pat is Some(p) then sh + dvBinds(p) else sh
+      (dvBlockKids(c.body, inner), [])
+    SScope(n, body) => (dvBlockKids(body, sh), [])
+    SStmtCall(n, arg) => ([DvKid(arg, sh)], [])
+    SAssign(op, target, value) =>
+      ([DvKid(target, sh), DvKid(value, sh)], [])
+    SAnnotated(a, inner) => dvStmtKids(inner, sh)
+    _ => ([], [])
+
+fn dvArmKids(arms: List<Arm>): List<DvKid> =
+  var out: List<DvKid> = []
+  for a in arms
+    let sh = dvBinds(a.pat)
+    if a.guard is Some(g) then out .= push(DvKid(g, sh))
+    out = out + dvBlockKids(a.body, sh)
+  out
+
+fn dvKidsOf(es: List<Expr>): List<DvKid> = es.map(x => DvKid(x, []))
+
+// The expressions directly under an expression,
+// in the order of the text.
+fn dvKids(e: Expr): List<DvKid> =
+  match e.kind
+    EParen(i) => [DvKid(i, [])]
+    ETuple(items) => dvKidsOf(items)
+    EList(items) => dvKidsOf(items)
+    EMap(items) => dvKidsOf(items)
+    EPair(k, v) => dvKidsOf([k, v])
+    ECall(callee, args, h, blocks) =>
+      dvKidsOf([callee] + args.map(dvArgExpr) + blocks)
+    EDotCall(d, recv, n, ta, tat, args, h, blocks) =>
+      dvKidsOf([recv] + args.map(dvArgExpr) + blocks)
+    EDot(d, recv, n, ta, tat) => [DvKid(recv, [])]
+    EIndex(at, recv, idx) => dvKidsOf([recv, idx])
+    EUpdate(at, recv, what) => dvKidsOf([recv, what])
+    EFieldSets(sets) => dvKidsOf(sets.map(s => s.value))
+    EBinary(op, at, l, r) => dvKidsOf([l, r])
+    EChain(ops, at, xs) => dvKidsOf(xs)
+    EUnary(op, x) => [DvKid(x, [])]
+    EIs(at, subject, pat) => [DvKid(subject, [])]
+    ERange(op, at, lo, hi, _) =>
+      var out: List<DvKid> = []
+      if lo is Some(x) then out .= push(DvKid(x, []))
+      if hi is Some(x) then out .= push(DvKid(x, []))
+      out
+    EDotFn(body) => [DvKid(body, [])]
+    EKeyPath(p) => [DvKid(p, [])]
+    EIf(cond, body, els, at) =>
+      var out = [DvKid(cond, [])] + dvBlockKids(body, [])
+      if els is Some(x) then out .= push(DvKid(x, []))
+      out
+    EMatch(subject, arms) => [DvKid(subject, [])] + dvArmKids(arms)
+    EFor(pat, iter, body) =>
+      [DvKid(iter, [])] + dvBlockKids(body, dvBinds(pat))
+    EWhile(cond, body) => [DvKid(cond, [])] + dvBlockKids(body, [])
+    ELoop(body) => dvBlockKids(body, [])
+    EReturn(v) => if v is Some(x) then [DvKid(x, [])] else []
+    EExit(n, arg, at) => if arg is Some(x) then [DvKid(x, [])] else []
+    EBecome(call) => [DvKid(call, [])]
+    EOrElse(at, s, fb) => dvKidsOf([s, fb])
+    EOn(subject, clauses) =>
+      var out = [DvKid(subject, [])]
+      for c in clauses
+        let sh = if c.pat is Some(p) then dvBinds(p) else []
+        out = out + dvBlockKids(c.body, sh)
+      out
+    ENote(at, s, t) => dvKidsOf([s, t])
+    EBlock(b) => dvBlockKids(b, [])
+    EStmt(s) => dvStmtKids(s, []).0
+    EUnsafe(i) => [DvKid(i, [])]
+    EComptime(b) => [DvKid(b, [])]
+    ELambda(ps, single, body) => dvBlockKids(body, dvParamNames(ps))
+    EBraces(ps, single, body) => dvBlockKids(body, dvParamNames(ps))
+    EHandle(subject, clauses) =>
+      var out = [DvKid(subject, [])]
+      for c in clauses
+        match c
+          HOp(cl) =>
+            let sh = if cl.params is Some(ps) then dvParamNames(ps) else []
+            out = out + dvBlockKids(cl.body, sh)
+          HDone(r, pat, at, body) =>
+            let sh = if pat is Some(p) then dvBinds(p) else []
+            out = out + dvBlockKids(body, sh)
+          HOn(oc) =>
+            let sh = if oc.pat is Some(p) then dvBinds(p) else []
+            out = out + dvBlockKids(oc.body, sh)
+          _ => ()
+      out
+    ESupervise(b) => dvBlockKids(b, [])
+    EPar(b) => dvBlockKids(b, [])
+    ERace(b) => dvBlockKids(b, [])
+    EEither(bs) => bs.flatMap(b => dvBlockKids(b, []))
+    ESelect(arms) =>
+      var out: List<DvKid> = []
+      for a in arms
+        let sh = if a.pat is Some(p) then dvBinds(p) else []
+        out .= push(DvKid(a.op, []))
+        if a.guard is Some(g) then out .= push(DvKid(g, []))
+        out = out + dvBlockKids(a.body, sh)
+      out
+    _ => []
+
+// ---- expressions ----
+
+// Whether a text of code is one name or a path
+// of names, which needs no parentheses.
+fn dvSimple(t: Str): Bool =
+  if t.byteSize == 0 then return false
+  for b in t.bytes
+    let c = b.toInt
+    let ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90)
+      or (c >= 97 and c <= 122) or c == 95 or c == 46
+    if not ok then return false
+  true
+
+fn dvWrap(t: Str): Str = if dvSimple(t) then t else "(" + t + ")"
+
+// The text of an expression with the
+// expressions under it put in again.
+fn dvSplice(cx: DvCx, env: Map<Str, Known>, start: Int, end: Int,
+            kids: List<DvKid>, st: !DvSt): Str =
+  var out = ""
+  var at = start
+  for k in kids
+    let r = k.e.range
+    if r.start < at or r.end <= r.start or r.end > end then continue
+    let t = dvExpr(cx, dvShadow(env, k.shadow), k.e, !st)
+    out = out + dvTyped(cx, cx.src[at..r.start]) + t
+    at = r.end
+  out + dvTyped(cx, cx.src[at..end])
+
+// The text of code between two expressions, with
+// the derive's type variable, as in
+// `(x: T) => ...`, written as the type.
+fn dvTyped(cx: DvCx, text: Str): Str =
+  if cx.tvar == "" or not text.contains(cx.tvar) then return text
+  let vars = if cx.ty.params.isEmpty then ""
+    else "<{cx.ty.params.join(", ")}>"
+  let head = if cx.ty.head != "" then cx.ty.head
+    else "{cx.ty.name}{vars}"
+  putWords(text, [cx.tvar], [head])
+
+// A text literal with its known insertions put
+// in.
+fn dvText(cx: DvCx, env: Map<Str, Known>, parts: List<TextPart>,
+          st: !DvSt): Str =
+  var out = "\""
+  for p in parts
+    match p
+      Piece(r, raw, value) =>
+        let q = dvQuote(value)
+        out = out + q[1..q.byteSize - 1]
+      Insert(r, code, spec) =>
+        var done = false
+        if not (spec is Some(_)) then
+          match dvEval(cx, dvAsk(env), code)
+            KrErr(a, t, "ASK") => st.asks .= push((t, a))
+            KrKnown(v) =>
+              match v
+                KnownStr(s) =>
+                  let q = dvQuote(s)
+                  out = out + q[1..q.byteSize - 1]
+                  done = true
+                KnownInt(n) =>
+                  out = out + "{n}"
+                  done = true
+                KnownBool(b) =>
+                  out = out + (if b then "true" else "false")
+                  done = true
+                KnownCode(_) => ()
+                _ =>
+                  dvLeft(cx, env, v, code.range.start, !st)
+                  return ""
+            KrErr(a, t, rule) =>
+              dvFail(!st, a, t, rule)
+              return ""
+            _ => ()
+        if not done then
+          let sp = if spec is Some(s) then ":" + s.text else ""
+          out = out + "\{" + dvExpr(cx, env, code, !st) + sp + "}"
+  out + "\""
+
+// The patterns of a case with `got` at one field.
+fn dvCasePat(c: DvCase, k: Int, bind: Str): Str =
+  if c.fields.isEmpty then return c.name
+  var ps: List<Str> = []
+  for i in 0..c.fields.size
+    ps .= push(if i == k then bind else "_")
+  "{c.name}({ps.join(", ")})"
+
+// A lambda `f => e` worked out for one known
+// value of `f`.
+fn dvLambda(cx: DvCx, env: Map<Str, Known>, lam: Expr, v: Known,
+            st: !DvSt): Str =
+  match lam.kind
+    ELambda(ps, single, body) =>
+      let names = dvParamNames(ps)
+      if names.size != 1 then
+        dvFail(!st, lam.range.start, "the lambda of `make` takes one "
+          + "field", "D02")
+        return ""
+      let x = dvBlockExpr(body) orelse
+        dvFail(!st, lam.range.start, "not built: a lambda of `make` "
+          + "with statements", "D02")
+        return ""
+      dvExpr(cx, env with [names[0]: v], x, !st)
+    _ =>
+      dvFail(!st, lam.range.start, "`make` takes a lambda `f => e`",
+        "D02")
+      ""
+
+// A value built field by field: the
+// constructor of the case, with the lambda
+// worked out for each field.
+fn dvMake(cx: DvCx, env: Map<Str, Known>, c: Int, fields: List<Known>,
+          lam: Expr, st: !DvSt): Str =
+  let cs = cx.ty.cases[c]
+  if fields.isEmpty then return cs.name
+  var args: List<Str> = []
+  let outer = st.making
+  st.making = true
+  st.split = false
+  for f in fields
+    args .= push(dvLambda(cx, env, lam, f, !st))
+  st.making = outer
+  if st.split then
+    // each field has a line of its own, so that a
+    // default sees the fields before it
+    for (k, f) in cs.fields.indexed
+      let t = if f.type is Some(x) then
+        ": " + cx.tsrc[x.range.start..x.range.end] else ""
+      st.before .= push("let {dvValueName(k)}{t} = {args[k]}")
+    args = cs.fields.indexed.map(f => dvValueName(f.0)).toList
+    st.split = false
+  // the type arguments are written, so each field's
+  // type is known where its value is made
+  let ps = cx.ty.params
+  let ta = if ps.isEmpty or cx.ty.rest or cs.name == "" then ""
+    else "<{ps.join(", ")}>"
+  "{cs.name}{ta}({args.join(", ")})"
+
+// The name of a field's value on its own line.
+fn dvValueName(k: Int): Str = "fieldValue{k}"
+
+// The fields before field `k` that its default names.
+fn dvDefaultReads(cx: DvCx, c: Int, k: Int): List<Int> =
+  let fs = cx.ty.cases[c].fields
+  var names: Set<Str> = Set([])
+  if fs[k].default is Some(e) then dvNamesIn(e, !names)
+  var out: List<Int> = []
+  for i in 0..k
+    if fs[i].named and names.has(fs[i].name) then out .= push(i)
+  out
+
+fn dvNamesIn(e: Expr, out: !Set<Str>) =
+  match e.kind
+    EName(n) => out .= add(n.text)
+    EText(_, parts) =>
+      for p in parts
+        if p is Insert(_, code, _) then dvNamesIn(code, !out)
+    _ => ()
+  for k in dvKids(e)
+    dvNamesIn(k.e, !out)
+
+fn dvDefaultName(cx: DvCx, c: Int, k: Int): Str =
+  "defaultOf_{cx.ty.name}_{c}_{k}"
+
+// `f.default`: a call of the function that holds the
+// default. A default that names an earlier field reads
+// the line `make` has for that field.
+fn dvDefaultCall(cx: DvCx, env: Map<Str, Known>, c: Int, k: Int, at: Int,
+                 st: !DvSt): Str =
+  if dvHere(env) then
+    dvFail(!st, at, "not built: `f.default` in a `comptime` block", "D02")
+    return ""
+  let reads = dvDefaultReads(cx, c, k)
+  if not reads.isEmpty then
+    if not st.making then
+      dvFail(!st, at, "not built: the default of "
+        + "`{cx.ty.cases[c].fields[k].name}` names an earlier field, so "
+        + "`f.default` stands in the lambda of `make` only", "D02")
+      return ""
+    st.split = true
+  if not st.defaults.has((c, k)) then st.defaults .= push((c, k))
+  let ps = cx.ty.params
+  let ta = if ps.isEmpty or cx.ty.rest then "" else "<{ps.join(", ")}>"
+  "{dvDefaultName(cx, c, k)}{ta}({reads.map(dvValueName).join(", ")})"
+
+/// The function that holds the default of a field: its
+/// names are looked up where the type is declared.
+pub fn dvDefaultFn(cx: DvCx, c: Int, k: Int): Str =
+  let fs = cx.ty.cases[c].fields
+  let typeText = (i: Int) => match fs[i].type
+    Some(t) => cx.tsrc[t.range.start..t.range.end]
+    None => "()"
+  let ps = dvDefaultReads(cx, c, k).map(i => "{fs[i].name}: {typeText(i)}")
+  var st = dvState()
+  dvEmit(!st, 0, "fn {dvDefaultName(cx, c, k)}{dvVars(cx)}"
+    + "({ps.join(", ")}): {typeText(k)} =", 0)
+  if fs[k].default is Some(e) then
+    dvEmit(!st, 1, cx.tsrc[e.range.start..e.range.end],
+      dvCol(cx.tsrc, e.range.start))
+  st.lines.join("\n") + "\n\n"
+
+// `f.of(x)`, `c.holds(x)` and `c.make(f => e)`
+// on a known field or case.
+fn dvSpecial(cx: DvCx, env: Map<Str, Known>, e: Expr, v: Known, name: Str,
+             args: List<Arg>, st: !DvSt): Str =
+  if args.size != 1 then
+    dvFail(!st, e.range.start, "`.{name}` takes one argument", "D02")
+    return ""
+  let a = dvArgExpr(args[0])
+  match (name, v)
+    ("of", KnownField(c, k)) =>
+      if cx.ty.kind == "Wrapper" then
+        dvFail(!st, e.range.start, "not built: `f.of(x)` on a wrapper "
+          + "type", "D02")
+        return ""
+      let xt = dvExpr(cx, env, a, !st)
+      let cs = cx.ty.cases[c]
+      let f = cs.fields[k]
+      if cx.ty.kind == "Record" and f.named then
+        return "{dvWrap(xt)}.{f.name}"
+      let bind = if xt.contains("got") then "got_" else "got"
+      "(if {dvWrap(xt)} is {dvCasePat(cs, k, bind)} then {bind} else "
+        + "bug(\"{f.name} of {cs.name}\"))"
+    ("holds", KnownCase(c)) =>
+      let xt = dvExpr(cx, env, a, !st)
+      "({dvWrap(xt)} is {dvCasePat(cx.ty.cases[c], -1, "_")})"
+    ("make", KnownCase(c)) =>
+      var fs: List<Known> = []
+      for k in 0..cx.ty.cases[c].fields.size
+        fs .= push(KnownField(c, k))
+      dvMake(cx, env, c, fs, a, !st)
+    _ =>
+      dvFail(!st, e.range.start, "`.{name}` of {dvDescribe(cx, v)} is "
+        + "not worked out", "D02")
+      ""
+
+/// The code of an expression: a known value
+/// as a constant, the rest as written with
+/// its known parts put in.
+pub fn dvExpr(cx: DvCx, env: Map<Str, Known>, e: Expr, st: !DvSt): Str =
+  if st.err != "" then return ""
+  match e.kind
+    EDot(_, recv, name, _, _) =>
+      if name.text == "default" then
+        if dvEval(cx, env, recv) is KrKnown(KnownField(c, k)) then
+          if cx.ty.cases[c].fields[k].default is Some(_) then
+            return dvDefaultCall(cx, env, c, k, e.range.start, !st)
+    EDotCall(d, recv, name, ta, tat, args, h, bl) =>
+      let n = name.text
+      if n == "of" or n == "holds" or n == "make" then
+        match dvEval(cx, env, recv)
+          KrKnown(v) => return dvSpecial(cx, env, e, v, n, args, !st)
+          _ => ()
+      if n == "map" and dvHere(env) and args.size == 1 and bl.isEmpty then
+        // the list of a lambda's value for each
+        // field or case
+        match dvEval(cx, env, recv)
+          KrKnown(KnownList(xs)) =>
+            if not dvPrintable(KnownList(xs)) then
+              let ps = xs.map(x => dvLambda(cx, env, dvArgExpr(args[0]), x,
+                !st))
+              return "[" + ps.join(", ") + "]"
+          _ => ()
+    ECall(callee, args, h, bl) =>
+      match callee.kind
+        EName(n) =>
+          if n.text == "make" and not env.has("make") and args.size == 2 then
+            match dvEval(cx, env, dvArgExpr(args[0]))
+              KrKnown(KnownList(fs)) =>
+                var c = 0
+                if not fs.isEmpty then
+                  match fs[0]
+                    KnownField(cc, _) => c = cc
+                    _ => ()
+                if cx.ty.cases.isEmpty then
+                  dvFail(!st, e.range.start, "`make` on a type with no "
+                    + "fields", "D02")
+                  return ""
+                return dvMake(cx, env, c, fs, dvArgExpr(args[1]), !st)
+              _ => ()
+        _ => ()
+    EOrElse(at, subject, fb) =>
+      match dvEval(cx, env, subject)
+        KrNone(_) => return dvExpr(cx, env, fb, !st)
+        _ => ()
+    EIf(cond, body, els, elseAt) =>
+      match dvEval(cx, env, cond)
+        KrKnown(KnownBool(b)) =>
+          if b then
+            let x = dvBlockExpr(body) orelse
+              dvFail(!st, e.range.start, "not built: a known `if` with "
+                + "statements inside an expression", "D02")
+              return ""
+            return dvExpr(cx, env, x, !st)
+          if els is Some(x) then return dvExpr(cx, env, x, !st)
+          return "()"
+        _ => ()
+    // a known subject picks its arm
+    EMatch(subject, arms) =>
+      match dvEval(cx, env, subject)
+        KrKnown(v) =>
+          for a in arms
+            var env2 = env
+            if not dvMatch(cx, a.pat, v, !env2) then continue
+            if a.guard is Some(g) then
+              match dvEval(cx, env2, g)
+                KrKnown(KnownBool(ok)) => if not ok then continue
+                _ =>
+                  dvFail(!st, g.range.start, "not built: a late guard on "
+                    + "a known `match`", "D02")
+                  return ""
+            let x = dvBlockExpr(a.body) orelse
+              dvFail(!st, a.body.range.start, "not built: a known `match` "
+                + "with statements inside an expression", "D02")
+              return ""
+            return dvExpr(cx, env2, x, !st)
+        _ => ()
+    EText(q, parts) => return dvText(cx, env, parts, !st)
+    EName(n) =>
+      // a name of the derive's module, through
+      // its prefix
+      if not env.has(n.text) then
+        let p = cx.quals.get(n.text) orelse ""
+        if p != "" then return "{p}.{n.text}"
+    _ => ()
+  match dvEval(cx, env, e)
+    KrKnown(v) =>
+      if dvPrintable(v) then return dvLit(v)
+      if dvNoteCode(cx, v) is Some(t) then return t
+      dvLeft(cx, env, v, e.range.start, !st)
+      ""
+    KrErr(at, t, rule) =>
+      dvFail(!st, at, t, rule)
+      ""
+    KrNone(why) =>
+      dvFail(!st, e.range.start, "{why}, and the exit `none` leaves "
+        + "the derive", "D02")
+      ""
+    KrCtl(w) =>
+      dvFail(!st, e.range.start, "not built: `{w}` inside an expression "
+        + "of a derive", "D02")
+      ""
+    KrLate => dvSplice(cx, env, e.range.start, e.range.end, dvKids(e), !st)
+
+// ---- statements ----
+
+// The column of an offset, from 0.
+fn dvCol(src: Str, at: Int): Int =
+  var i = at
+  while i > 0 and src.bytes[i - 1].toInt != 10
+    i -= 1
+  at - i
+
+fn dvLead(line: Str): Int =
+  var n = 0
+  for b in line.bytes
+    if b.toInt != 32 then break
+    n += 1
+  n
+
+// Writes a line of code at an indent; the lines
+// after its first keep their place against the
+// column where the code stood.
+fn dvEmit(st: !DvSt, indent: Int, text: Str, col: Int) =
+  let before = st.before
+  st.before = []
+  for l in before
+    dvEmit(!st, indent, l, col)
+  let pad = "  ".repeat(indent)
+  let ls = text.split("\n")
+  st.lines .= push(pad + ls[0])
+  for i in 1..ls.size
+    let l = ls[i]
+    if l.trim == "" then continue
+    var n = dvLead(l) - col + indent * 2
+    if n < indent * 2 + 2 then n = indent * 2 + 2
+    st.lines .= push(" ".repeat(n) + l[dvLead(l)..])
+
+fn dvEmitStmt(cx: DvCx, env: Map<Str, Known>, s: Stmt, lx: DvLx,
+              kids: List<DvKid>, st: !DvSt) =
+  let t = dvSplice(cx, env, s.range.start, s.range.end, kids, !st)
+  if st.err == "" then
+    dvEmit(!st, lx.indent, t, dvCol(cx.src, s.range.start))
+
+// A `continue` or a `break` reached: it ends the
+// copy or the copies when no late branch stands
+// between; else it stays code.
+fn dvCtl(w: Str, at: Int, lx: DvLx, st: !DvSt): Int =
+  if not lx.copy then
+    dvEmit(!st, lx.indent, w, 0)
+    return 0
+  if lx.lateIn then
+    if w == "continue" then
+      dvEmit(!st, lx.indent, w, 0)
+      st.lateCont = true
+      return 0
+    // the copies stand in a loop of one turn,
+    // which the `break` ends (dvCopies)
+    dvEmit(!st, lx.indent, w, 0)
+    st.lateBreak = true
+    return 0
+  if w == "continue" then 1 else 2
+
+fn dvStatus(st: DvSt, k: Int): Int = if st.err != "" then 3 else k
+
+// The statements of a block, written at an
+// indent. Gives 0, or 1 for a `continue` and 2
+// for a `break` that end a copy, or 3 for a
+// mistake.
+fn dvBlock(cx: DvCx, env0: Map<Str, Known>, stmts: List<Stmt>, lx: DvLx,
+           st: !DvSt): Int =
+  var env = env0
+  for s in stmts
+    let k = dvStmt(cx, !env, s, lx, !st)
+    if k != 0 then return k
+    if st.err != "" then return 3
+  0
+
+// A block of a late branch: `()` when it writes
+// nothing.
+fn dvLateBlock(cx: DvCx, env: Map<Str, Known>, stmts: List<Stmt>, lx: DvLx,
+               st: !DvSt): Int =
+  let before = st.lines.size
+  let k = dvBlock(cx, env, stmts, lx, !st)
+  if st.lines.size == before then
+    dvEmit(!st, lx.indent, "()", 0)
+  k
+
+fn dvStmt(cx: DvCx, env: !Map<Str, Known>, s: Stmt, lx: DvLx,
+          st: !DvSt): Int =
+  match s.kind
+    SLet(pat, t, tat, value) =>
+      if not (t is Some(_)) then
+        match pat.kind
+          PName(n) =>
+            match dvEval(cx, dvAsk(env), value)
+              KrKnown(v) =>
+                env = env with [n.text: v]
+                return 0
+              // asked: late until it is answered
+              KrErr(a, text, "ASK") => st.asks .= push((text, a))
+              KrCtl(w) => return dvCtl(w, s.range.start, lx, !st)
+              KrNone(why) =>
+                dvFail(!st, value.range.start, "{why}, and the exit "
+                  + "`none` leaves the derive", "D02")
+                return 3
+              KrErr(a, text, rule) =>
+                dvFail(!st, a, text, rule)
+                return 3
+              KrLate => ()
+          _ => ()
+      dvEmitStmt(cx, env, s, lx, [DvKid(value, [])], !st)
+      env = dvShadow(env, dvBinds(pat))
+      dvStatus(st, 0)
+    SVar(n, t, tat, value) =>
+      dvEmitStmt(cx, env, s, lx, [DvKid(value, [])], !st)
+      env = dvShadow(env, [n.text])
+      dvStatus(st, 0)
+    SExpr(e) => dvExprStmt(cx, !env, e, s, lx, !st)
+    SClause(c) =>
+      dvFail(!st, s.range.start, "an operation inside an operation of a "
+        + "derive", "D02")
+      3
+    _ =>
+      let (ks, binds) = dvStmtKids(s, [])
+      dvEmitStmt(cx, env, s, lx, ks, !st)
+      env = dvShadow(env, binds)
+      dvStatus(st, 0)
+
+fn dvPatText(cx: DvCx, p: Pat): Str = cx.src[p.range.start..p.range.end]
+
+fn dvExprStmt(cx: DvCx, env: !Map<Str, Known>, e: Expr, s: Stmt, lx: DvLx,
+              st: !DvSt): Int =
+  match e.kind
+    EFor(pat, iter, body) =>
+      match dvEval(cx, dvAsk(env), iter)
+        KrKnown(KnownList(items)) => return dvCopies(cx, env, pat, items,
+          body, lx, !st)
+        KrKnown(v) =>
+          dvFail(!st, iter.range.start, "a `for` over "
+            + "{dvDescribe(cx, v)}", "D02")
+          return 3
+        KrErr(a, t, rule) =>
+          dvFail(!st, a, t, rule)
+          return 3
+        _ =>
+          let it = dvExpr(cx, env, iter, !st)
+          dvEmit(!st, lx.indent, "for {dvPatText(cx, pat)} in {it}", 0)
+          let inner = dvShadow(env, dvBinds(pat))
+          let k = dvLateBlock(cx, inner, body.stmts,
+            DvLx(lx.indent + 1, false, false), !st)
+          return dvStatus(st, 0)
+    EIf(cond, body, els, elseAt) =>
+      match dvEval(cx, dvAsk(env), cond)
+        KrKnown(KnownBool(b)) =>
+          if b then return dvBlock(cx, env, body.stmts, lx, !st)
+          match els
+            Some(x) =>
+              match x.kind
+                EBlock(blk) => return dvBlock(cx, env, blk.stmts, lx, !st)
+                _ => return dvExprStmt(cx, !env, x, s, lx, !st)
+            None => return 0
+        KrKnown(v) =>
+          dvFail(!st, cond.range.start, "the condition is "
+            + "{dvDescribe(cx, v)}", "D02")
+          return 3
+        KrErr(a, t, rule) =>
+          dvFail(!st, a, t, rule)
+          return 3
+        KrNone(why) =>
+          dvFail(!st, cond.range.start, "{why}, and the exit `none` "
+            + "leaves the derive", "D02")
+          return 3
+        _ =>
+          let c = dvExpr(cx, env, cond, !st)
+          dvEmit(!st, lx.indent, "if {c} then", 0)
+          let inner = DvLx(lx.indent + 1, lx.copy, true)
+          let k = dvLateBlock(cx, env, body.stmts, inner, !st)
+          if k == 3 then return 3
+          if els is Some(x) then
+            dvEmit(!st, lx.indent, "else", 0)
+            match x.kind
+              EBlock(blk) =>
+                if dvLateBlock(cx, env, blk.stmts, inner, !st) == 3 then
+                  return 3
+              _ =>
+                let before = st.lines.size
+                var env2 = env
+                if dvExprStmt(cx, !env2, x, s, inner, !st) == 3 then
+                  return 3
+                if st.lines.size == before then
+                  dvEmit(!st, inner.indent, "()", 0)
+          return dvStatus(st, 0)
+    EMatch(subject, arms) =>
+      match dvEval(cx, dvAsk(env), subject)
+        KrKnown(v) =>
+          for a in arms
+            var env2 = env
+            if not dvMatch(cx, a.pat, v, !env2) then continue
+            if a.guard is Some(g) then
+              match dvEval(cx, env2, g)
+                KrKnown(KnownBool(ok)) => if not ok then continue
+                _ =>
+                  dvFail(!st, g.range.start, "not built: a late guard on "
+                    + "a known `match`", "D02")
+                  return 3
+            return dvBlock(cx, env2, a.body.stmts, lx, !st)
+          dvFail(!st, e.range.start, "no arm takes {dvDescribe(cx, v)}",
+            "D02")
+          return 3
+        KrErr(a, t, rule) =>
+          dvFail(!st, a, t, rule)
+          return 3
+        _ =>
+          let sub = dvExpr(cx, env, subject, !st)
+          dvEmit(!st, lx.indent, "match {sub}", 0)
+          for a in arms
+            let inner = dvShadow(env, dvBinds(a.pat))
+            var g = ""
+            if a.guard is Some(x) then
+              g = " if " + dvExpr(cx, inner, x, !st)
+            dvEmit(!st, lx.indent + 1, dvPatText(cx, a.pat) + g + " =>", 0)
+            let k = dvLateBlock(cx, inner, a.body.stmts,
+              DvLx(lx.indent + 2, lx.copy, true), !st)
+            if k == 3 then return 3
+          return dvStatus(st, 0)
+    EWhile(cond, body) =>
+      let c = dvExpr(cx, env, cond, !st)
+      dvEmit(!st, lx.indent, "while {c}", 0)
+      let k = dvLateBlock(cx, env, body.stmts,
+        DvLx(lx.indent + 1, false, false), !st)
+      return dvStatus(st, 0)
+    ELoop(body) =>
+      dvEmit(!st, lx.indent, "loop", 0)
+      let k = dvLateBlock(cx, env, body.stmts,
+        DvLx(lx.indent + 1, false, false), !st)
+      return dvStatus(st, 0)
+    EContinue => return dvCtl("continue", e.range.start, lx, !st)
+    EBreak => return dvCtl("break", e.range.start, lx, !st)
+    _ => ()
+  match dvEval(cx, env, e)
+    KrCtl(w) => dvCtl(w, e.range.start, lx, !st)
+    KrErr(a, t, rule) =>
+      dvFail(!st, a, t, rule)
+      3
+    KrNone(why) =>
+      dvFail(!st, e.range.start, "{why}, and the exit `none` leaves the "
+        + "derive", "D02")
+      3
+    _ =>
+      let t = dvExpr(cx, env, e, !st)
+      if st.err == "" then
+        dvEmit(!st, lx.indent, t, dvCol(cx.src, e.range.start))
+      dvStatus(st, 0)
+
+// A `for` over a known list: its body once for
+// each element. A copy with a `continue` under a
+// late condition is put in a loop of one turn,
+// which the `continue` ends.
+fn dvCopies(cx: DvCx, env: Map<Str, Known>, pat: Pat, items: List<Known>,
+            body: Block, lx: DvLx, st: !DvSt): Int =
+  var name = ""
+  match pat.kind
+    PName(n) => name = n.text
+    PWild => ()
+    _ =>
+      dvFail(!st, pat.range.start, "not built: a pattern in a copied "
+        + "`for`; write a name", "D02")
+      return 3
+  // each copy: its lines, and whether a late
+  // `continue` or `break` is in it
+  var copies: List<DvSt> = []
+  for item in items
+    let env2 = if name == "" then env else env with [name: item]
+    var sub = dvState()
+    let k = dvBlock(cx, env2, body.stmts,
+      DvLx(lx.indent + 1, true, false), !sub)
+    st.asks = st.asks + sub.asks
+    st.defaults = st.defaults
+      + sub.defaults.filter(d => not st.defaults.has(d))
+    if sub.err != "" then
+      dvFail(!st, sub.errAt, sub.err, sub.rule)
+      return 3
+    if sub.lateCont and sub.lateBreak then
+      dvFail(!st, body.range.start, "not built: a late `continue` and a "
+        + "late `break` in one copy of a `for`", "D02")
+      return 3
+    copies .= push(sub)
+    if k == 2 then break
+  // a late `break` ends the copies: they stand in
+  // a loop of one turn
+  let wrap = copies.any(c => c.lateBreak)
+  if wrap then dvEmit(!st, lx.indent, "for _ in 0..1", 0)
+  for sub in copies
+    if sub.lateCont then
+      let pad = if wrap then "  " else ""
+      dvEmit(!st, if wrap then lx.indent + 1 else lx.indent,
+        "for _ in 0..1", 0)
+      for l in sub.lines
+        st.lines .= push(pad + l)
+    else if wrap then st.lines = st.lines + sub.lines
+    else
+      for l in sub.lines
+        st.lines .= push(l[2..])
+  0
+
+// ---- the derive ----
+
+/// An operation of the given, with the known
+/// names where it stands.
+pub data DvOp = (clause: Clause, env: Map<Str, Known>)
+
+/// The known part of a derive: the operations
+/// it defines for this type.
+pub fn dvKnown(cx: DvCx, env0: Map<Str, Known>, stmts: List<Stmt>,
+               ops: !List<DvOp>, st: !DvSt) =
+  var env = env0
+  for s in stmts
+    if st.err != "" then return
+    match s.kind
+      SLet(pat, t, tat, value) =>
+        match dvEval(cx, dvAsk(env), value)
+          KrKnown(v) =>
+            var env2 = env
+            if not dvMatch(cx, pat, v, !env2) then
+              dvFail(!st, pat.range.start, "not built: this pattern on a "
+                + "known value", "D02")
+              return
+            env = env2
+          KrErr(a, text, rule) => dvFail(!st, a, text, rule)
+          _ => dvFail(!st, value.range.start, "a `let` outside an "
+            + "operation takes a known value", "D02")
+      SClause(c) => ops .= push(DvOp(c, env))
+      SExpr(e) =>
+        match e.kind
+          EMatch(subject, arms) =>
+            match dvEval(cx, env, subject)
+              KrKnown(v) =>
+                var found = false
+                for a in arms
+                  var env2 = env
+                  if not dvMatch(cx, a.pat, v, !env2) then continue
+                  if a.guard is Some(g) then
+                    match dvEval(cx, env2, g)
+                      KrKnown(KnownBool(ok)) => if not ok then continue
+                      _ => ()
+                  found = true
+                  dvKnown(cx, env2, a.body.stmts, !ops, !st)
+                  break
+                if not found then
+                  dvFail(!st, e.range.start, "no arm takes "
+                    + "{dvDescribe(cx, v)}", "D02")
+              KrErr(a, text, rule) => dvFail(!st, a, text, rule)
+              _ => dvFail(!st, subject.range.start, "a `match` outside "
+                + "an operation is on a known value", "D02")
+          EIf(cond, body, els, at) =>
+            match dvEval(cx, env, cond)
+              KrKnown(KnownBool(b)) =>
+                if b then dvKnown(cx, env, body.stmts, !ops, !st)
+                else if els is Some(x) then
+                  match x.kind
+                    EBlock(blk) => dvKnown(cx, env, blk.stmts, !ops, !st)
+                    _ => dvKnown(cx, env, [Stmt(x.range, SExpr(x))], !ops,
+                      !st)
+              KrErr(a, text, rule) => dvFail(!st, a, text, rule)
+              _ => dvFail(!st, cond.range.start, "an `if` outside an "
+                + "operation is on a known value", "D02")
+          _ =>
+            match dvEval(cx, env, e)
+              KrErr(a, text, rule) => dvFail(!st, a, text, rule)
+              _ => dvFail(!st, e.range.start, "a derive gives operations, "
+                + "as `.name(x) => ...`", "D02")
+      _ => dvFail(!st, s.range.start, "a derive gives operations, as "
+        + "`.name(x) => ...`", "D02")
+
+// The type parameters of the given: those of the
+// type, one that takes a value as it is written.
+fn dvVars(cx: DvCx): Str =
+  if cx.ty.params.isEmpty then return ""
+  var out: List<Str> = []
+  for p in cx.ty.params
+    var text = p
+    for (n, r) in cx.ty.consts
+      if n == p then text = cx.tsrc[r.start..r.end]
+    out .= push(text)
+  "<{out.join(", ")}>"
+
+/// The text of the given a derive makes for a
+/// type: its head, then each operation with
+/// its body worked out.
+pub fn dvGiven(cx: DvCx, iface: Str, body: Block, st: !DvSt): Str =
+  var ops: List<DvOp> = []
+  dvKnown(cx, [:], body.stmts, !ops, !st)
+  if st.err != "" then return ""
+  let t = cx.ty
+  let vars = if t.params.isEmpty then "" else "<{t.params.join(", ")}>"
+  // no `needs`: they are the goals of the copied
+  // body, worked out after the declarations
+  // (dneeds.sndl)
+  let head = if t.head != "" then t.head else "{t.name}{vars}"
+  var lines = ["given{dvVars(cx)} {iface}<{head}> ="]
+  for op in ops
+    let c = op.clause
+    var ps = ""
+    var env = op.env
+    if c.params is Some(p) then
+      ps = "(" + p.items.map(x => dvParamText(cx, x)).join(", ") + ")"
+      env = dvShadow(env, dvParamNames(p))
+    var sub = dvState()
+    dvEmit(!sub, 1, ".{c.name.text}{ps} =>", 0)
+    let k = dvLateBlock(cx, env, c.body.stmts, DvLx(2, false, false),
+      !sub)
+    st.asks = st.asks + sub.asks
+    st.defaults = st.defaults
+      + sub.defaults.filter(d => not st.defaults.has(d))
+    if sub.err != "" then
+      dvFail(!st, sub.errAt, sub.err, sub.rule)
+      return ""
+    lines = lines + sub.lines
+  lines.join("\n") + "\n"
+
+fn dvParamText(cx: DvCx, p: Param): Str =
+  match p
+    PlainParam(r, n, rest, t, tat, d, dat) => cx.src[r.start..r.end]
+    PatternParam(r, pat) => cx.src[r.start..r.end]

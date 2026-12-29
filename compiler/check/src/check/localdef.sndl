@@ -1,0 +1,262 @@
+// compiler/check/src/check/localdef.sndl
+// The defaults of a local function. A value of a
+// function type has no names and no defaults, so a
+// call that leaves arguments out calls a function
+// of its own, which stands beside the local one:
+//
+//   fn add(a: Int, b: Int = 3): Int = a + b
+//   add(1)
+//
+// gives
+//
+//   fn add$b(a: Int): Int = add(a, 3)
+//   add$b(1)
+//
+// With two left out there are two such functions,
+// each for one default: `f$a$b()` calls `f$b(..)`
+// with the default of `a`, which the one of `b` may
+// name as a parameter.
+//
+// The default then stands where the function does
+// and sees the parameters, it runs once for each
+// such call, and what it needs is needed only by the
+// callers that leave the argument out.
+//
+// Such a function is made for each set of arguments
+// that a call in the block leaves out, before the
+// block is checked. A default that no call uses gets
+// one too, so that it is checked.
+
+import sndl/source { Range }
+import sndl/syntax {
+  Arg, Block, Expr, ExprKind, FnDecl, Ident, Needs, Param, Params, Pat,
+  PatKind, Stmt, StmtKind, TextPart, TypeKind,
+}
+
+/// The name of the function that fills in the
+/// parameters `out` of the local function `name`.
+pub fn filledName(name: Str, out: List<Str>): Str =
+  name + out.map(p => "$" + p).join("")
+
+/// The name of a local function as the program
+/// writes it.
+pub fn writtenName(name: Str): Str =
+  match name.split("$")
+    [first, ..] => if first == "" then name else first
+    _ => name
+
+/// A block with the functions that fill in the
+/// defaults of its local functions, each after the
+/// function it calls. `bad` has the defaults that
+/// can't be built, each with its place.
+pub fn withFilled(b: Block, bad: !List<(Int, Str)>): Block =
+  if not b.stmts.any(s => declOf(s) is Some(f) and hasDefault(f)) then
+    return b
+  var stmts: List<Stmt> = []
+  for (i, s) in b.stmts.indexed
+    let f = declOf(s).get orelse
+      stmts .= push(s)
+      continue
+    if not hasDefault(f) or not sound(f, !bad) then
+      stmts .= push(s)
+      continue
+    // its own calls get theirs inside of it: two
+    // functions that hold each other are never freed
+    var own: List<List<Str>> = []
+    if f.body is Some(x) then callsOf(x, f, !own)
+    var sets: List<List<Str>> = []
+    for p in f.params.items
+      match p
+        PlainParam(_, _, _, _, _, Some(d), _) => callsIn(d, f, !sets)
+        _ => ()
+    callsOf(b with (stmts: b.stmts.take(i) + b.stmts.drop(i + 1)), f, !sets)
+    let all = defaultsOf(f)
+    if all.any(p => not (own + sets).any(x => x.has(p))) then
+      sets .= push(all)
+    own = withRests(own)
+    sets = withRests(sets)
+    let inner = own.indexed.map(((k, out)) =>
+      Stmt(s.range, SFn(filled(f, out, sets.size + k))))
+    stmts .= push(if inner.isEmpty then s else withInner(s, inner))
+    for (k, out) in sets.indexed
+      stmts .= push(Stmt(s.range, SFn(filled(f, out, k))))
+  b with (stmts: stmts)
+
+// The sets with what is left of each when its first
+// one is filled in, the small ones first.
+fn withRests(sets: List<List<Str>>): List<List<Str>> =
+  var out: List<List<Str>> = []
+  for s in sets
+    for k in 0..s.size
+      let rest = s.drop(k)
+      if not out.has(rest) then out .= push(rest)
+  out.sortBy(x => x.size)
+
+// A local function with `more` at the start of its
+// body.
+fn withInner(s: Stmt, more: List<Stmt>): Stmt =
+  match s.kind
+    SFn(f) =>
+      let b = f.body.get orelse return s
+      s with (kind: SFn(f with (body: Some(b with (stmts: more + b.stmts)))))
+    SAnnotated(a, inner) => s with (kind: SAnnotated(a, withInner(inner, more)))
+    _ => s
+
+fn callsOf(b: Block, f: FnDecl, sets: !List<List<Str>>) =
+  for k in dvBlockKids(b, [])
+    callsIn(k.e, f, !sets)
+
+/// The parameters of a local function that have a
+/// default, in order.
+pub fn defaultsOf(f: FnDecl): List<Str> =
+  var out: List<Str> = []
+  for p in f.params.items
+    match p
+      PlainParam(_, name, _, _, _, Some(_), _) => out .= push(name.text)
+      _ => ()
+  out
+
+fn hasDefault(f: FnDecl): Bool = not defaultsOf(f).isEmpty
+
+fn declOf(s: Stmt): Option<FnDecl> =
+  match s.kind
+    SFn(f) => Some(f)
+    SAnnotated(_, inner) => declOf(inner)
+    _ => None
+
+// The expressions under one, with those that stand
+// in a text.
+fn under(e: Expr): List<Expr> =
+  match e.kind
+    EText(_, parts) =>
+      var out: List<Expr> = []
+      for p in parts
+        match p
+          Insert(_, code, _) => out .= push(code)
+          _ => ()
+      out
+    ETemplate(_, text) => [text]
+    _ => dvKids(e).map(k => k.e)
+
+// The parameters that the calls of `f` under an
+// expression leave out, each set once.
+fn callsIn(e: Expr, f: FnDecl, sets: !List<List<Str>>) =
+  match e.kind
+    ECall(callee, args, _, blocks) =>
+      if callee.kind is EName(n) and n.text == f.name.text then
+        let given = argsOf(args, blocks).map(a => a.name)
+        let out = leftOut(f, given)
+        if not out.isEmpty and not sets.has(out) then sets .= push(out)
+    _ => ()
+  for x in under(e)
+    callsIn(x, f, !sets)
+
+/// The parameters with a default that a call leaves
+/// out; `given` has the name of each argument, ""
+/// for one by position.
+pub fn leftOut(f: FnDecl, given: List<Str>): List<Str> =
+  leftOutOf(paramNames(f), defaultsOf(f), given)
+
+/// The same from the names of the parameters and of
+/// those with a default.
+pub fn leftOutOf(names: List<Str>, dflts: List<Str>, given: List<Str>)
+    : List<Str> =
+  var out: List<Str> = []
+  for (i, n) in names.indexed
+    if not dflts.has(n) then continue
+    if i < given.size and given[i] == "" then continue
+    if not given.has(n) then out .= push(n)
+  out
+
+// Whether the defaults can be built this way.
+fn sound(f: FnDecl, bad: !List<(Int, Str)>): Bool =
+  let names = paramNames(f)
+  for (i, p) in f.params.items.indexed
+    match p
+      PlainParam(_, name, _, type, _, Some(d), _) =>
+        if type is Some(t) and t.kind is TInOut(_) then
+          bad .= push((d.range.start, "a parameter that is changed in place "
+            + "has no default"))
+          return false
+        if leaves(d) then
+          bad .= push((d.range.start, "not built: a default of a local "
+            + "function that leaves by `return`, `exit`, `break` or "
+            + "`continue`"))
+          return false
+        for later in names.drop(i)
+          if later != "" and namesIn(d, later) then
+            bad .= push((d.range.start, "a default sees the parameters "
+              + "before its own, and {q(later)} is not one of them"))
+            return false
+      _ => ()
+  true
+
+fn leaves(e: Expr): Bool =
+  match e.kind
+    EReturn(_) => true
+    EExit(_, _, _) => true
+    EBreak => true
+    EContinue => true
+    _ => under(e).any(leaves)
+
+fn namesIn(e: Expr, name: Str): Bool =
+  match e.kind
+    EName(n) => n.text == name
+    _ => under(e).any(x => namesIn(x, name))
+
+// The parameters that are changed in place.
+fn inOutsOf(f: FnDecl): List<Ident> =
+  var out: List<Ident> = []
+  for p in f.params.items
+    match p
+      PlainParam(_, name, _, Some(t), _, _, _) =>
+        if t.kind is TInOut(_) then out .= push(name)
+      _ => ()
+  out
+
+// A default that names a parameter that is changed in
+// place has its value before the call: a function in
+// it may not take the place itself.
+fn ownCopies(d: Expr, inOuts: List<Ident>): Expr =
+  let named = inOuts.filter(n => namesIn(d, n.text))
+  if named.isEmpty then return d
+  let lets = named.map(n =>
+    Stmt(d.range, SLet(Pat(n.range, PName(n)), None, -1,
+      Expr(n.range, EName(n)))))
+  Expr(d.range, EBlock(Block(d.range, lets + [Stmt(d.range, SExpr(d))])))
+
+// The function that fills in the first of the
+// parameters `out`, the `k`th one of `f`. It calls
+// the one that fills in the rest.
+fn filled(f: FnDecl, out: List<Str>, k: Int): FnDecl =
+  let r = f.name.range
+  // a place of its own, which names it where the
+  // checker keeps functions by place
+  let at = Range(r.end + k, r.end + k)
+  let rest = out.drop(1)
+  let inOuts = inOutsOf(f)
+  var ps: List<Param> = []
+  var args: List<Arg> = []
+  for p in f.params.items
+    match p
+      PlainParam(pr, name, more, type, typeAt, def, _) =>
+        if rest.has(name.text) then continue
+        if def is Some(d) and out.has(name.text) then
+          args .= push(Positional(ownCopies(d, inOuts)))
+          continue
+        ps .= push(PlainParam(pr, name, more, type, typeAt, None, -1))
+        let own = Expr(name.range, EName(name))
+        let isInOut = type is Some(t) and t.kind is TInOut(_)
+        if more then
+          args .= push(Spread(name.range, own))
+          continue
+        args .= push(Positional(if isInOut
+          then Expr(name.range, EUnary("!", own)) else own))
+      PatternParam(_, _) => ps .= push(p)
+  let to = Ident(filledName(f.name.text, rest), r)
+  let call = Expr(r, ECall(Expr(r, EName(to)), args, true, []))
+  f with (
+    name: Ident(filledName(f.name.text, out), at),
+    params: Params(f.params.at, ps),
+    needs: Needs(-1, []),
+    body: Some(Block(r, [Stmt(r, SExpr(call))])))

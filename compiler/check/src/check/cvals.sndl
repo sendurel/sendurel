@@ -1,0 +1,920 @@
+// compiler/check/src/check/cvals.sndl
+// Values in types: `Mat<2, 3>`, `Vec<A + B>`,
+// `Qty<m / s>`. A value in a type is a `Ty`:
+// - `YValue`: a whole number or a truth value;
+// - `YCon`: a value of a data type, its case with
+//   its fields;
+// - `YVar`: a `const` parameter;
+// - `YOp`: an expression that names a `const`
+//   parameter, kept as written.
+// An expression whose parts are all known is worked
+// out: a number at once (`mkOp`), a value of a data
+// type when two types are compared (`foldVal`), by
+// the given of the operator, since a given is known
+// only once every declaration is.
+//
+// The working out reads the syntax alone. It knows
+// what small data needs: literals, constructors,
+// fields, arithmetic, comparisons, `if`, a `let`,
+// and module values made of these. Anything else is
+// said to be no value a type can hold (V02).
+
+import sndl/source { Range }
+import sndl/syntax {
+  Arg, Block, DataBody, DataDecl, Decl, Expr, ExprKind, Field, Ident, ImportItem,
+  Param, PatKind, StmtKind, TypeArg,
+}
+
+/// The names an expression in a type sees, each
+/// with its value.
+pub data CvEnv = (file: Int, names: List<Str>, vals: List<Ty>,
+                  depth: Int = 0)
+
+/// Why an expression is no value of a type: the
+/// first reason, or "".
+pub data CvWhy = (text: Str = "", steps: Int = 0)
+
+fn cvNo(why: !CvWhy, text: Str): Ty =
+  if why.text == "" then why.text = text
+  YHole
+
+/// Whether a type stands for a value, but a
+/// `const` parameter, which is a `YVar`.
+pub fn isValueTy(t: Ty): Bool =
+  match t
+    YValue(s) => not s.startsWith("..")
+    YCon(_, _, _) => true
+    YOp(_, _) => true
+    _ => false
+
+/// Whether a value is known: no variable and
+/// nothing left to work out.
+pub fn isKnownVal(t: Ty): Bool =
+  match t
+    YValue(_) => true
+    YCon(_, _, args) => args.all(isKnownVal)
+    _ => false
+
+// ---- expressions that name a parameter ----
+
+fn cvIntOf(t: Ty): Option<Int> =
+  match t
+    YValue(s) =>
+      if s == "true" or s == "false" then return None
+      let n = s.parseInt orelse return None
+      Some(n)
+    _ => None
+
+/// The largest whole number a value in a type
+/// holds.
+fn cvMax(): Int = 9223372036854775807
+
+// `a op b` on known numbers; `None` when it does
+// not fit an `Int`, or divides by zero.
+fn cvArith(op: Str, a: Int, b: Int): Option<Int> =
+  let max = cvMax()
+  if a < 0 - max or b < 0 - max then return None
+  match op
+    "+" =>
+      if b > 0 and a > max - b then return None
+      if b < 0 and a < 0 - max - b then return None
+      Some(a + b)
+    "-" =>
+      if b < 0 and a > max + b then return None
+      if b > 0 and a < 0 - max + b then return None
+      Some(a - b)
+    "*" =>
+      if a == 0 or b == 0 then return Some(0)
+      let pa = if a < 0 then 0 - a else a
+      let pb = if b < 0 then 0 - b else b
+      if pa > max / pb then return None
+      Some(a * b)
+    "/" => if b == 0 then None else Some(a / b)
+    "%" => if b == 0 then None else Some(a % b)
+    _ => None
+
+/// An operator on two values: the number it
+/// gives when both are known numbers, else the
+/// expression.
+pub fn mkOp(op: Str, args: List<Ty>): Ty =
+  if args.size == 2 then
+    if cvIntOf(args[0]) is Some(a) then
+      if cvIntOf(args[1]) is Some(b) then
+        if cvArith(op, a, b) is Some(n) then return YValue("{n}")
+  for a in args
+    if a is YHole then return YHole
+  YOp(op, args)
+
+/// The interface and the operation of an
+/// operator that may stand in a type.
+pub fn cvIface(op: Str): (Str, Str) =
+  match op
+    "+" => ("Add", "add")
+    "-" => ("Sub", "sub")
+    "*" => ("Mul", "mul")
+    "/" => ("Div", "div")
+    "%" => ("Rem", "rem")
+    _ => ("", "")
+
+/// The value with each operator on known values
+/// of a data type worked out by its given.
+pub fn foldVal(db: Db, t: Ty): Ty =
+  match t
+    YOp(op, args) =>
+      let xs = args.map(a => foldVal(db, a))
+      let r = mkOp(op, xs)
+      match r
+        YOp(_, _) =>
+          if xs.size != 2 then return r
+          if xs[0] is YCon(ref, _, _) then
+            if not (isKnownVal(xs[0]) and isKnownVal(xs[1])) then return r
+            var why = CvWhy()
+            let v = cvByGiven(db, op, ref, xs, 0, !why)
+            return if v is YHole then r else v
+          r
+        _ => r
+    YCon(ref, name, args) => YCon(ref, name, args.map(a => foldVal(db, a)))
+    _ => t
+
+// The given of an operator for a data type.
+fn cvGivenOf(db: Db, op: Str, ref: Int): Int =
+  let (iface, _) = cvIface(op)
+  if db.valGivens is Some(m) then m.get("{iface}|{ref}") orelse -1 else -1
+
+/// The givens of the operators for a data type,
+/// by `Mul|<the type's entry>`: asked for once
+/// every declaration is known.
+pub fn valGivensOf(db: Db): Map<Str, Int> =
+  var out: Map<Str, Int> = [:]
+  for (id, e) in db.entries.indexed
+    if e.what != WGiven or e.gname >= 0 then continue
+    let h = headOf(e)
+    if h.iface < 0 or db.entries[h.iface].module != 0 then continue
+    let n = db.entries[h.iface].name
+    if not ["Add", "Sub", "Mul", "Div", "Rem"].has(n) then continue
+    let hb = beforeArrow(h)
+    if hb.isEmpty or not e.tvars.isEmpty then continue
+    if hb[0] is YNamed(ref, [], _, _) then
+      // both sides of the operator are of the type
+      if hb.size > 1 and not tyEq(db, hb[0], hb[1]) then continue
+      out = out with ["{n}|{ref}": id]
+  out
+
+fn cvByGiven(db: Db, op: Str, ref: Int, args: List<Ty>, depth: Int,
+             why: !CvWhy): Ty =
+  let id = cvGivenOf(db, op, ref)
+  let tn = db.entries[ref].name
+  if id < 0 then
+    return cvNo(!why, "no given {q("{cvIface(op).0}<{tn}, {tn} => {tn}>")} "
+      + "is known")
+  let e = db.entries[id]
+  let (_, word) = cvIface(op)
+  for d in db.files[e.file].tree.decls
+    match d
+      DGiven(g) =>
+        if g.iface.range.start != e.at then continue
+        for c in g.clauses
+          if c.name.text != word then continue
+          var names: List<Str> = []
+          if c.params is Some(ps) then
+            for p in ps.items
+              match p
+                PlainParam(r, n, rest, ty, tat, def, dat) =>
+                  names .= push(n.text)
+                PatternParam(r, pat) =>
+                  names .= push(match pat.kind
+                    PName(n) => n.text
+                    _ => "")
+          if names.size != args.size then continue
+          return cvBlock(db, CvEnv(e.file, names, args, depth: depth + 1),
+            c.body, !why)
+      _ => ()
+  cvNo(!why, "the given {q(e.name)} writes no clause {q(word)}")
+
+// ---- working out an expression ----
+
+fn cvBool(b: Bool): Ty = YValue(if b then "true" else "false")
+
+fn cvBlock(db: Db, cx: CvEnv, b: Block, why: !CvWhy): Ty =
+  var env = cx
+  for (i, s) in b.stmts.indexed
+    match s.kind
+      SExpr(v) => if i == b.stmts.size - 1 then return cvEval(db, env, v, !why)
+      SLet(pat, t, tat, v) =>
+        match pat.kind
+          PName(n) =>
+            let x = cvEval(db, env, v, !why)
+            env = env with (names: env.names.push(n.text),
+              vals: env.vals.push(x))
+            continue
+          _ => ()
+      _ => ()
+    return cvNo(!why, "a type works out only a `let` and an expression")
+  cvNo(!why, "the block gives no value")
+
+/// The value of an expression in a type; a hole,
+/// with the reason, when it is none.
+pub fn cvEval(db: Db, cx: CvEnv, e: Expr, why: !CvWhy): Ty =
+  why.steps += 1
+  if why.text != "" then return YHole
+  if cx.depth > 40 or why.steps > 10000 then
+    return cvNo(!why, "working it out takes too many steps")
+  match e.kind
+    EInt(text) =>
+      let d = litDigits(text)
+      let n = d.parseInt orelse
+        return cvNo(!why, "the number {text} does not fit an `Int`")
+      YValue("{n}")
+    EBool(b) => cvBool(b)
+    EParen(inner) => cvEval(db, cx, inner, !why)
+    EBlock(b) => cvBlock(db, cx, b, !why)
+    EUnary(op, x) =>
+      let v = cvEval(db, cx, x, !why)
+      if op == "-" then return mkOp("-", [YValue("0"), v])
+      if op == "not" then
+        if v is YValue(s) then return cvBool(s != "true")
+      cvNo(!why, "{q(op)} is not worked out in a type")
+    EBinary(op, opAt, lhs, rhs) =>
+      let a = cvEval(db, cx, lhs, !why)
+      if op == "and" or op == "or" then
+        if a is YValue(s) then
+          if (s == "true") == (op == "or") then return a
+          return cvEval(db, cx, rhs, !why)
+        return cvNo(!why, "{q(op)} takes known values only")
+      let b = cvEval(db, cx, rhs, !why)
+      if why.text != "" then return YHole
+      cvBinary(db, cx, op, a, b, !why)
+    EChain(ops, opAt, xs) =>
+      let vs = xs.map(x => cvEval(db, cx, x, !why))
+      if why.text != "" then return YHole
+      for (i, op) in ops.indexed
+        let r = cvBinary(db, cx, op, vs[i], vs[i + 1], !why)
+        if why.text != "" then return YHole
+        if not (r is YValue("true")) then return cvBool(false)
+      cvBool(true)
+    EIf(cond, body, els, elseAt) =>
+      let c = cvEval(db, cx, cond, !why)
+      if why.text != "" then return YHole
+      if c is YValue(s) then
+        if s == "true" then return cvBlock(db, cx, body, !why)
+        if els is Some(x) then return cvEval(db, cx, x, !why)
+      cvNo(!why, "an `if` in a type takes a known condition and an `else`")
+    EName(n) => cvName(db, cx, n.text, !why)
+    ECall(callee, args, h, blocks) =>
+      if callee.kind is EName(n) then
+        if isUpper(n.text) and blocks.isEmpty then
+          return cvCall(db, cx, cvCaseOf(db, cx.file, n.text), n.text,
+            args, !why)
+      cvNo(!why, "a call of a function is not worked out in a type")
+    EDotCall(dotAt, recv, name, ta, tat, args, h, blocks) =>
+      if recv.kind is EName(n) then
+        let ref = cvTypeOrPrefix(db, cx, n.text, name.text)
+        if ref >= 0 and blocks.isEmpty then
+          return cvCall(db, cx, ref, name.text, args, !why)
+      cvNo(!why, "a call of a function is not worked out in a type")
+    EDot(dotAt, recv, name, ta, tat) => cvDot(db, cx, recv, name.text, !why)
+    _ => cvNo(!why, "only a literal, a constructor, a field, arithmetic, a "
+      + "comparison, an `if` and a module value of these stand in a type")
+
+fn cvBinary(db: Db, cx: CvEnv, op: Str, a: Ty, b: Ty, why: !CvWhy): Ty =
+  if cvIface(op).0 != "" then
+    if (a is YValue("true") or a is YValue("false") or b is YValue("true")
+        or b is YValue("false")) then
+      return cvNo(!why, "{q(op)} takes no truth value")
+    let r = mkOp(op, [a, b])
+    if r is YOp(_, _) then
+      if cvIntOf(a) is Some(_) then
+        if cvIntOf(b) is Some(_) then
+          return cvNo(!why, "`{cvText(a)} {op} {cvText(b)}` has no value")
+      // inside a given, the operator of another type
+      if a is YCon(ref, _, _) then
+        if cx.depth > 0 and isKnownVal(a) and isKnownVal(b) then
+          return cvByGiven(db, op, ref, [a, b], cx.depth, !why)
+    return r
+  if not (isKnownVal(a) and isKnownVal(b)) then
+    return cvNo(!why, "{q(op)} takes known values only: a `const` "
+      + "parameter stands in `+`, `-`, `*`, `/` and `%`")
+  if op == "==" then return cvBool(tyEq(db, a, b))
+  if op == "!=" then return cvBool(not tyEq(db, a, b))
+  if cvIntOf(a) is Some(x) then
+    if cvIntOf(b) is Some(y) then
+      match op
+        "<" => return cvBool(x < y)
+        "<=" => return cvBool(x <= y)
+        ">" => return cvBool(x > y)
+        ">=" => return cvBool(x >= y)
+        _ => ()
+  cvNo(!why, "{q(op)} is not worked out in a type")
+
+// A value as a message in the middle of the work
+// names it.
+fn cvText(t: Ty): Str =
+  match t
+    YValue(s) => s
+    YVar(n, _) => n
+    YCon(_, n, _) => n
+    _ => "..."
+
+fn cvName(db: Db, cx: CvEnv, n: Str, why: !CvWhy): Ty =
+  // `units.m`, as a type argument reads a name
+  let dot = lastDot(n)
+  if dot > 0 then
+    let r = Range(0, 0)
+    return cvDot(db, cx, Expr(r, EName(Ident(n[0..dot], r))), n[dot + 1..],
+      !why)
+  var i = cx.names.size - 1
+  while i >= 0
+    if cx.names[i] == n then return cx.vals[i]
+    i -= 1
+  if isUpper(n) then
+    let ref = cvCaseOf(db, cx.file, n)
+    if ref < 0 then return cvNo(!why, "no value {q(n)} is known here")
+    return cvCall(db, cx, ref, n, [], !why)
+  if cvLet(db, cx.file, n) is Some((fi, v)) then
+    return cvEval(db, CvEnv(fi, [], [], depth: cx.depth + 1), v, !why)
+  cvNo(!why, "no module value {q(n)} is known here")
+
+fn cvDot(db: Db, cx: CvEnv, recv: Expr, name: Str, why: !CvWhy): Ty =
+  if recv.kind is EName(n) then
+    if not cx.names.has(n.text) then
+      if isUpper(name) then
+        let ref = cvTypeOrPrefix(db, cx, n.text, name)
+        if ref >= 0 then return cvCall(db, cx, ref, name, [], !why)
+      else
+        let m = cvPrefix(db, cx.file, n.text)
+        if m >= 0 then
+          if cvLetIn(db, m, name, false) is Some((fi, v)) then
+            return cvEval(db, CvEnv(fi, [], [], depth: cx.depth + 1), v,
+              !why)
+          return cvNo(!why, "the module {q(db.mods[m].display)} has no "
+            + "public value {q(name)}")
+  let v = cvEval(db, cx, recv, !why)
+  if why.text != "" then return YHole
+  if v is YCon(ref, cname, args) then
+    if cvCaseDecl(db, ref, cname) is Some((fi, fs)) then
+      for (i, f) in fs.indexed
+        if f.name is Some(fnm) then
+          if fnm.text == name and i < args.size then return args[i]
+  cvNo(!why, "{q(name)} is no field of it")
+
+// ---- what a name means, from the syntax ----
+
+fn cvPrefix(db: Db, fi: Int, n: Str): Int =
+  var d = db
+  scopeOf(!d, fi).prefixes.get(n) orelse -1
+
+// The type of a case written after a type's name or
+// a module's prefix, or -1.
+fn cvTypeOrPrefix(db: Db, cx: CvEnv, first: Str, name: Str): Int =
+  let m = cvPrefix(db, cx.file, first)
+  var d = db
+  if m >= 0 then
+    let types = typesOf(!d, m)
+    for n in types.keys
+      for id in types.get(n) orelse []
+        if db.entries[id].isPub and cvHasCase(db, id, name) then return id
+    return -1
+  let t = typeVisible(!d, cx.file, first)
+  if t >= 0 and cvHasCase(db, t, name) then t else -1
+
+/// The data type that has a case of a name, seen
+/// from a file, or -1.
+pub fn cvCaseOf(db: Db, fi: Int, name: Str): Int =
+  var d = db
+  let own = typesOf(!d, db.files[fi].module)
+  for n in own.keys
+    for id in own.get(n) orelse []
+      if cvHasCase(db, id, name) then return id
+  let sc = scopeOf(!d, fi)
+  for m in [sc.named, sc.star]
+    for n in m.keys
+      for id in m.get(n) orelse []
+        if cvHasCase(db, id, name) then return id
+  -1
+
+fn cvHasCase(db: Db, ref: Int, name: Str): Bool =
+  cvCaseDecl(db, ref, name) is Some(_)
+
+fn cvDataDecl(db: Db, ref: Int): Option<DataDecl> =
+  let e = db.entries[ref]
+  if e.what != WData or e.file < 0 then return None
+  for d in db.files[e.file].tree.decls
+    match d
+      DData(x) => if x.name.text == e.name then return Some(x)
+      _ => ()
+  None
+
+// The file and the fields of a case.
+fn cvCaseDecl(db: Db, ref: Int, name: Str): Option<(Int, List<Field>)> =
+  let e = db.entries[ref]
+  if cvDataDecl(db, ref) is Some(x) then
+    match x.body
+      DRecord(_, fs) => if x.name.text == name then return Some((e.file, fs))
+      DSingle(_, c) =>
+        if c.name.text == name then
+          return Some((e.file, if c.fields is Some(fs) then fs else []))
+      DCases(_, cs) =>
+        for c in cs
+          if c.name.text == name then
+            return Some((e.file, if c.fields is Some(fs) then fs else []))
+      _ => ()
+  None
+
+// The value of a constructor.
+fn cvCall(db: Db, cx: CvEnv, ref: Int, name: Str, args: List<Arg>,
+          why: !CvWhy): Ty =
+  if ref < 0 then return cvNo(!why, "no case {q(name)} is known here")
+  let e = db.entries[ref]
+  if e.mods.has("opaque") and e.module != db.files[cx.file].module then
+    return cvNo(!why, "the type {q(e.name)} is opaque outside its module")
+  let (fi, fs) = match cvCaseDecl(db, ref, name)
+    Some(x) => x
+    None => return cvNo(!why, "no case {q(name)} is known here")
+  var vals: List<Option<Ty>> = fs.map(f => None)
+  var pos = 0
+  for a in args
+    match a
+      Positional(x) =>
+        if pos >= fs.size then
+          return cvNo(!why, "{q(name)} takes {fs.size} fields")
+        vals = vals with [pos: Some(cvEval(db, cx, x, !why))]
+        pos += 1
+      Named(r, n, x) =>
+        var k = -1
+        for (i, f) in fs.indexed
+          if f.name is Some(m) then
+            if m.text == n.text then k = i
+        if k < 0 then
+          return cvNo(!why, "{q(name)} has no field {q(n.text)}")
+        vals = vals with [k: Some(cvEval(db, cx, x, !why))]
+      Spread(_, _) => return cvNo(!why, "a spread is not worked out here")
+  var out: List<Ty> = []
+  for (i, f) in fs.indexed
+    if vals[i] is Some(v) then out .= push(v)
+    else if f.default is Some(x) then
+      out .= push(cvEval(db, CvEnv(fi, [], [], depth: cx.depth + 1), x,
+        !why))
+    else
+      let fname = if f.name is Some(n) then n.text else "{i}"
+      return cvNo(!why, "the field {q(fname)} of {q(name)} is missing")
+  if why.text != "" then return YHole
+  if not out.all(isKnownVal) then
+    return cvNo(!why, "{q(name)} takes known values only: a `const` "
+      + "parameter stands in `+`, `-`, `*`, `/` and `%`")
+  YCon(ref, name, out)
+
+// The value of a `let` of a module, with its file.
+fn cvLetIn(db: Db, m: Int, name: Str, own: Bool): Option<(Int, Expr)> =
+  for fi in db.mods[m].files
+    for d in db.files[fi].tree.decls
+      match d
+        DLet(h, s) =>
+          let isPub = h.modifiers.any(w => w.text == "pub")
+          match s.kind
+            SLet(pat, t, tat, v) =>
+              match pat.kind
+                PName(n) =>
+                  if n.text == name and (own or isPub) then
+                    return Some((fi, v))
+                _ => ()
+            _ => ()
+        _ => ()
+  None
+
+// The module value a lone name means in a file.
+fn cvLet(db: Db, fi: Int, name: Str): Option<(Int, Expr)> =
+  let m = db.files[fi].module
+  if cvLetIn(db, m, name, true) is Some(x) then return Some(x)
+  for i in importsOf(db.files[fi].tree)
+    let target = importTarget(db, fi, i)
+    if target < 0 or not db.mods[target].found then continue
+    let own = db.mods[target].pkg == db.mods[m].pkg
+    let items: List<ImportItem> = if i.items is Some(xs) then xs else []
+    for it in items
+      match it
+        IName(r, n, rename) =>
+          let alias = if rename is Some(x) then x.text else n.text
+          if alias == name then
+            if cvLetIn(db, target, n.text, false) is Some(x) then
+              return Some(x)
+        IAll(r) =>
+          if own then
+            if cvLetIn(db, target, name, false) is Some(x) then
+              return Some(x)
+  None
+
+// ---- the type of a parameter ----
+
+/// The type a `const` parameter is declared
+/// with; `Int` when it writes none.
+pub fn constTy(db: Db, v: TV): Ty =
+  var d = db
+  match v.cty
+    Some(t) => ty(!d, RC(v.file, []), t)
+    None => refOf(coreType(!d, "Int"))
+
+fn refOf(id: Int): Ty =
+  if id < 0 then YHole else YNamed(id, [], -1, emptyRow())
+
+/// Why a value does not fit the type of a `const`
+/// parameter, or "".
+pub fn valMisfit(db: Db, v: Ty, want: Ty, tvs: List<TV>): Str =
+  misfit(db, foldVal(db, v), want, tvs, 0)
+
+fn misfit(db: Db, v: Ty, want0: Ty, tvs: List<TV>, depth: Int): Str =
+  if depth > 8 or v is YHole then return ""
+  let want = expand(db, want0)
+  let shown = q(tyText(db, v, false))
+  let wt = q(tyText(db, want0, false))
+  match want
+    YNamed(ref, _, _, _) =>
+      let e = db.entries[ref]
+      if e.what == WRefine then
+        match v
+          // a parameter of the same refinement passes
+          YVar(n, _) =>
+            for x in tvs
+              if x.name == n and x.isConst then
+                if tyEq(db, constTy(db, x), want) then return ""
+            return "{shown} is not known to be a {wt}"
+          YOp(_, _) => return "{shown} is not known to be a {wt}"
+          _ => ()
+        let why = misfit(db, v, e.target, tvs, depth + 1)
+        if why != "" then return why
+        return if cvHolds(db, ref, v) then "" else "{shown} is not a {wt}"
+      match v
+        YVar(n, _) =>
+          for x in tvs
+            if x.name != n or not x.isConst then continue
+            if baseEq(db, constTy(db, x), want) then return ""
+            return "{shown} is a {q(tyText(db, constTy(db, x), false))}, "
+              + "and a {wt} is expected"
+          return ""
+        YOp(op, args) =>
+          for a in args
+            let why = misfit(db, a, want, tvs, depth + 1)
+            if why != "" then return why
+          // the givens are not known yet: V02 asks again
+          if args.all(isKnownVal) and db.valGivens is Some(_) then
+            return "{shown} has no value: no given works it out, or the "
+              + "result does not fit"
+          return ""
+        YValue(s) =>
+          if s == "true" or s == "false" then
+            return if e.module == 0 and e.name == "Bool" then ""
+              else "{shown} is no {wt}"
+          let (hi, lo) = intBounds(if e.module == 0
+            then sizedOf(e.name, db.os) else "")
+          if hi == "" then return "{shown} is no {wt}"
+          let neg = s.startsWith("-")
+          let d = if neg then s[1..] else s
+          let fits = d == "0" or digitsAtMost(d, if neg then lo else hi)
+          if fits then "" else "{shown} does not fit {wt}"
+        YCon(r, _, args) => if r == ref then "" else "{shown} is no {wt}"
+        _ => "{shown} is a type, and a value of {wt} is expected"
+    _ => ""
+
+// Two types that are the same once each refinement
+// is replaced by its base.
+fn baseEq(db: Db, a: Ty, b: Ty): Bool = tyEq(db, baseOf(db, a), baseOf(db, b))
+
+/// The base of a refinement type, all the way
+/// down; another type is itself.
+pub fn baseOf(db: Db, t: Ty): Ty =
+  var cur = expand(db, t)
+  var n = 0
+  while n < 8
+    match cur
+      YNamed(ref, _, _, _) =>
+        let e = db.entries[ref]
+        if e.what != WRefine or not e.hasTarget then return cur
+        cur = expand(db, e.target)
+      _ => return cur
+    n += 1
+  cur
+
+// Whether a known value holds for the condition of
+// a refinement type.
+fn cvHolds(db: Db, ref: Int, v: Ty): Bool =
+  let e = db.entries[ref]
+  for d in db.files[e.file].tree.decls
+    match d
+      DData(x) =>
+        if x.name.text != e.name then continue
+        match x.body
+          DRefine(at, t, pred) =>
+            var why = CvWhy()
+            let r = cvEval(db, CvEnv(e.file, ["it"], [v]), pred, !why)
+            return r is YValue("true")
+          _ => ()
+      _ => ()
+  true
+
+/// Whether a known number holds for the condition
+/// of an alias; none when the condition is not one
+/// that can be worked out from the syntax.
+pub fn condHolds(db: Db, ref: Int, v: Ty): Option<Bool> =
+  let e = db.entries[ref]
+  let pred = condOf(db, ref).get orelse return None
+  var why = CvWhy()
+  match cvEval(db, CvEnv(e.file, ["it"], [v]), pred, !why)
+    YValue(s) => Some(s == "true")
+    _ => None
+
+/// The condition of an alias, as written.
+pub fn condOf(db: Db, ref: Int): Option<Expr> =
+  let e = db.entries[ref]
+  for d in db.files[e.file].tree.decls
+    match d
+      DAlias(a) => if a.name.range.start == e.at then return a.cond
+      _ => ()
+  None
+
+// ---- a type argument that is a value ----
+
+/// The `const` parameters among the type variables
+/// in scope, as an environment.
+pub fn cvEnvOf(fi: Int, tvs: List<TV>): CvEnv =
+  let cs = tvs.filter(v => v.isConst)
+  CvEnv(fi, cs.map(v => v.name), cs.map(v => YVar(v.name, false)))
+
+/// A type argument for a `const` parameter: its
+/// value, with a message when it is none (V01,
+/// V02) or does not fit (V03).
+pub fn valueArg(db: !Db, rc: RC, a: TypeArg, v: TV): Ty =
+  let env = cvEnvOf(rc.file, rc.tvs)
+  let e = match a
+    ArgValue(x) => x
+    ArgType(t) =>
+      match t.kind
+        TNum(text) => Expr(t.range, EInt(text))
+        TNamed(n, [], false) => Expr(t.range, EName(n))
+        THole => return YHole
+        _ =>
+          addMessage(!db, rc.file, t.range.start, "V01", "the parameter "
+            + "{q(v.name)} takes a value of "
+            + "{q(tyText(db, constTy(db, v), false))}, and a type is written")
+          return YHole
+    _ => return YHole
+  // the name of a type variable, or of a type that
+  // is no value
+  if e.kind is EName(n) then
+    var isType = rc.tvs.any(x => x.name == n.text and not x.isConst)
+    if (not isType and isUpper(n.text) and not env.names.has(n.text)
+        and cvCaseOf(db, rc.file, n.text) < 0) then
+      isType = typeVisible(!db, rc.file, n.text) >= 0
+    if isType then
+      addMessage(!db, rc.file, e.range.start, "V01", "the parameter {q(v.name)} "
+        + "takes a value of {q(tyText(db, constTy(db, v), false))}, and "
+        + "{q(n.text)} is a type")
+      return YHole
+  var why = CvWhy()
+  let r = cvEval(db, env, e, !why)
+  if r is YHole then
+    if why.text != "" then
+      let text = q(srcText(db, rc.file, e.range))
+      addMessage(!db, rc.file, e.range.start, "V02", "{text} is no value a type "
+        + "can hold: {why.text}")
+    return YHole
+  let bad = valMisfit(db, r, constTy(db, v), rc.tvs)
+  if bad != "" then
+    addMessage(!db, rc.file, e.range.start, "V03", "the parameter {q(v.name)}: "
+      + bad)
+    return YHole
+  if r is YOp(_, args) then
+    if args.all(isKnownVal) and db.valGivens is None then
+      db.valLate .= push(ValLate(rc.file, e.range.start, r, v))
+  r
+
+/// An expression on known values of a data type in
+/// a declaration, worked out once the givens are
+/// known.
+pub data ValLate = (file: Int, at: Int, ty: Ty, tv: TV)
+
+/// A type argument written at a call, before the
+/// function is known: a value where it can only be
+/// one, else a hole; `None` for a type.
+pub fn callValueArg(db: !Db, rc: RC, a: TypeArg): Option<Ty> =
+  let e = match a
+    ArgValue(x) => x
+    ArgType(t) =>
+      match t.kind
+        TNum(text) => Expr(t.range, EInt(text))
+        TNamed(n, [], false) =>
+          let last = n.text[lastDot(n.text) + 1..]
+          if isUpper(last) then
+            let isConst = rc.tvs.any(v => v.name == n.text and v.isConst)
+            if not isConst then
+              if rc.tvs.any(v => v.name == n.text) then return None
+              if lastDot(n.text) >= 0 then return None
+              if typeVisible(!db, rc.file, n.text) >= 0 then return None
+              if cvCaseOf(db, rc.file, n.text) < 0 then return None
+          Expr(t.range, EName(n))
+        _ => return None
+    _ => return None
+  var why = CvWhy()
+  let r = cvEval(db, cvEnvOf(rc.file, rc.tvs), e, !why)
+  if r is YHole and why.text != "" then
+    let text = q(srcText(db, rc.file, e.range))
+    addMessage(!db, rc.file, e.range.start, "V02", "{text} is no value a type can "
+      + "hold: {why.text}")
+  Some(r)
+
+/// A type read as the value of its one case, where
+/// a value is expected: `Eur` of `data Eur = Eur`.
+pub fn typeAsCase(db: Db, t: Ty): Ty =
+  if t is YNamed(ref, [], _, _) then
+    let n = db.entries[ref].name
+    if cvCaseDecl(db, ref, n) is Some((_, fs)) then
+      if fs.isEmpty then return YCon(ref, n, [])
+  t
+
+// ---- the rules of the declarations ----
+
+/// The givens of the operators that stand in types,
+/// worked out once every declaration is known.
+pub fn needValGivens(db: !Db) =
+  if db.valGivens is None then db.valGivens = Some(valGivensOf(db))
+
+/// V02: an expression on known values of a data
+/// type in a declaration, which waited for the
+/// givens.
+pub fn v02(db: !Db) =
+  needValGivens(!db)
+  for l in db.valLate
+    let bad = valMisfit(db, l.ty, constTy(db, l.tv), [])
+    if bad != "" then addMessage(!db, l.file, l.at, "V02", bad)
+  db.valLate = []
+
+// Why a type is not one a `const` parameter may
+// have, or "".
+fn notSmall(db: Db, t: Ty, depth: Int): Str =
+  if depth > 8 then return "it holds itself"
+  match expand(db, t)
+    YNamed(ref, args, _, _) =>
+      let e = db.entries[ref]
+      if e.what == WRefine and e.hasTarget then
+        return notSmall(db, e.target, depth + 1)
+      if e.module == 0 then
+        let sized = sizedOf(e.name, db.os)
+        if e.name == "Bool" or intBounds(sized).0 != "" then return ""
+      if e.what != WData or e.builtin or e.kids.isEmpty then
+        return "{q(e.name)} is no small data"
+      if not args.isEmpty then return "{q(e.name)} has type variables"
+      for k in e.kids
+        for f in db.entries[k].fields
+          let why = notSmall(db, f.ty, depth + 1)
+          if why != "" then return why
+      if not hasEq(db, ref) then return "{q(e.name)} has no `Eq` given"
+      ""
+    YHole => ""
+    other => "{q(tyText(db, other, false))} is no small data"
+
+fn hasEq(db: Db, ref: Int): Bool =
+  for e in db.entries
+    if e.what != WGiven then continue
+    let h = headOf(e)
+    if h.iface < 0 or db.entries[h.iface].name != "Eq" then continue
+    if h.args.isEmpty then continue
+    if h.args[0] is YNamed(r, _, _, _) then
+      if r == ref then return true
+  false
+
+/// V04: a `const` parameter is a whole number, a
+/// truth value or small data; and the head of a
+/// given names a `const` parameter by itself, not
+/// in an expression, which nothing could solve.
+pub fn v04(db: !Db) =
+  for (id, e) in db.entries.indexed
+    if not isOwn(db, e) then continue
+    for v in e.tvars
+      if not v.isConst or v.file < 0 then continue
+      let at = if v.cty is Some(t) then t.range.start else v.at
+      if v.cty is None then
+        addMessage(!db, e.file, at, "V04", "the `const` parameter {q(v.name)} "
+          + "writes no type: write `const {v.name}: Int`")
+        continue
+      // read again for the messages of its type
+      if v.cty is Some(t) then
+        let _ = ty(!db, RC(v.file, []), t)
+      let why = notSmall(db, constTy(db, v), 0)
+      if why != "" then
+        addMessage(!db, e.file, at, "V04", "the `const` parameter {q(v.name)} "
+          + "takes a whole number, a truth value or small data, a data type "
+          + "of these with a given of `Eq`: {why}")
+    if e.what == WMember or e.what == WOp then
+      for v in e.tvars
+        if v.isConst then
+          addMessage(!db, e.file, v.at, "V04", "{q(e.name)} has a `const` "
+            + "parameter of its own: a function, a type or a given has one, "
+            + "an operation does not")
+    if e.what == WGiven and beforeArrow(headOf(e)).any(hasOp) then
+      addMessage(!db, e.file, e.at, "V04", "the head of the given {q(e.name)} "
+        + "has an expression before `=>`: a `const` parameter stands there "
+        + "by itself, since nothing solves an expression")
+
+// Whether an expression that names a parameter
+// stands in a type.
+fn hasOp(t: Ty): Bool =
+  match t
+    YOp(_, args) => not args.all(isKnownVal)
+    YNamed(_, args, _, _) => args.any(hasOp)
+    YTuple(items) => items.any(hasOp)
+    YBorrow(i) => hasOp(i)
+    YSlice(i) => hasOp(i)
+    YFn(ps, r, _, _, _) => ps.any(hasOp) or hasOp(r)
+    _ => false
+
+/// What answers an operator in a type for a data
+/// type, as the goal of the operator on two of its
+/// values; `None` for numbers.
+pub fn valGoal(db: Db, op: Str, t: Ty): Option<CGiven> =
+  match expand(db, t)
+    YNamed(ref, _, _, _) =>
+      let id = cvGivenOf(db, op, ref)
+      if id < 0 then None
+      else Some(CGiven(db.entries[id].target, id, "given"))
+    _ => None
+
+// ---- in a body ----
+
+/// Checks the `const` parameters a call filled
+/// (V01, V03), and the values in the type it gives.
+pub fn checkVals(bx: BX, ev: !Env, sig: Sig, inst: Inst, at: Int) =
+  let tvs: List<TV> = if inst.slots.isEmpty then [] else sigTvs(bx, sig.entry)
+  if tvs.size != inst.slots.size then return
+  for (i, v) in tvs.indexed
+    let z = zonk(ev, inst.slots[i])
+    if z is YHole then continue
+    if not v.isConst then
+      if isValueTy(z) then
+        bmsg(!ev, at, "V01", "{q(v.name)} of {q(sig.name)} is a type, and "
+          + "{q(showTy(bx, ev, z))} is a value")
+        return
+      continue
+    let bad = valMisfit(bx.db, z, constTy(bx.db, v), ev.tvs)
+    if bad != "" then
+      bmsg(!ev, at, "V03", "{q(v.name)} of {q(sig.name)}: {bad}")
+      return
+  if noArgs(inst.result) then return
+  let bad = badVal(bx.db, zonk(ev, inst.result), ev.tvs)
+  if bad != "" then
+    bmsg(!ev, at, "V03", "{q(sig.name)} gives "
+      + "{q(showTy(bx, ev, inst.result))}: {bad}")
+
+// Whether a type is a plain name, as most results
+// are: there is no value in it to check.
+fn noArgs(t: Ty): Bool =
+  match t
+    YNamed(_, args, _, _) => args.isEmpty
+    _ => false
+
+/// The type variables an entry's signature takes, in
+/// the order of its slots: its parent's first.
+pub fn sigTvs(bx: BX, id: Int): List<TV> =
+  if id < 0 or id >= bx.db.entries.size then return []
+  let e = bx.db.entries[id]
+  var out: List<TV> = []
+  if e.parent >= 0 and (e.what == WCase or e.what == WMember
+      or e.what == WOp) then
+    out = bx.db.entries[e.parent].tvars
+  if e.what != WCase then out = out + e.tvars
+  out.filter(v => not v.rest)
+
+// The first value inside a type that does not fit
+// its parameter, or "".
+fn badVal(db: Db, t: Ty, tvs: List<TV>): Str =
+  match t
+    YNamed(ref, args, _, _) =>
+      if args.isEmpty then return ""
+      let e = db.entries[ref]
+      let vs = if e.tvars.any(v => v.isConst) then
+          e.tvars.filter(v => not v.rest)
+        else []
+      for (i, a) in args.indexed
+        let why = if i < vs.size and vs[i].isConst then
+            valMisfit(db, a, constTy(db, vs[i]), tvs)
+          else badVal(db, a, tvs)
+        if why != "" then return why
+      ""
+    YTuple(items) =>
+      for x in items
+        let why = badVal(db, x, tvs)
+        if why != "" then return why
+      ""
+    _ => ""
+
+/// The length of a list literal against the size of
+/// the array it builds (V05).
+pub fn arrayLit(bx: BX, ev: !Env, w: Ty, n: Int, spread: Bool, at: Int) =
+  match expand(bx.db, headOfTy(ev, w))
+    YNamed(ref, args, _, _) =>
+      let e = bx.db.entries[ref]
+      if e.module != 0 or e.name != "Array" or args.size != 2 then return
+      if spread then
+        bmsg(!ev, at, "V05", "a list with a spread has no known length, and "
+          + "{q(showTy(bx, ev, w))} holds its size in its type")
+      else if not tryUnify(bx, !ev, args[1], YValue("{n}")) then
+        bmsg(!ev, at, "V05", "{q(showTy(bx, ev, w))} is expected, and "
+          + "the list has {if n == 1 then "1 item" else "{n} items"}")
+    _ => ()

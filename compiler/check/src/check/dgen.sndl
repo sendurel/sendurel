@@ -1,0 +1,827 @@
+// compiler/check/src/check/dgen.sndl
+// The code that compile time adds before the
+// checker reads a unit: the given of each
+// `derives` whose interface has a `derive` written
+// in Sendurel, and the lists `package.functions(...)`
+// and `package.tests()` give. Each file that gets
+// some has a file beside it, `<path>#derived`, in
+// its module, with the imports of the file and the
+// code added. A declaration that reads `package`
+// moves there whole, with the list in place of the
+// call.
+//
+// A message of the checker in that file is shown
+// where its code came from: a message in a derived
+// given at the `derives` line, with the line of
+// the copy that failed; one in a moved declaration
+// where it stands in its own file.
+//
+// Eq, Ord, Hash and Show have their derives in
+// core, as any other interface may. A derive is
+// worked out in every file, the unit's own and
+// its dependencies'; `package` only in the unit's
+// own files. A type whose derive fails, or waits
+// for the answer of a known call (dask.sndl),
+// keeps a placeholder given, so that one mistake
+// gives one message; a unit with a message never
+// runs, so the placeholder is never built.
+
+import sndl/source
+import sndl/source { Range }
+import sndl/syntax {
+  Annotation, Arg, DataBody, DataDecl, Decl, DeriveDecl, Expr, ExprKind, FileTree,
+  FnDecl, Head, Need, Param, TextPart, Type, TypeArg, TypeKind,
+}
+
+/// A part of a file of added code: the range
+/// it covers there, and where its messages go.
+/// `shift` moves a message by the offset of the
+/// part; else it goes to `at`, with `label`.
+/// `from` is the module of the `derive` that made
+/// the part, whose names it reads; -1 for none.
+pub data DvSeg = (
+  start: Int,
+  end: Int,
+  file: Int,
+  at: Int,
+  shift: Bool,
+  label: Str,
+  from: Int = -1,
+)
+
+/// A file of added code: the file it stands
+/// beside and its parts.
+/// `sees` are the modules of the derives
+/// written elsewhere: their names, private ones
+/// too, resolve in the file. `shows` is the
+/// module whose exported names it sees, as if it
+/// imported them all; -1 for none.
+pub data DvGen = (file: Int, segs: List<DvSeg>, sees: List<Int> = [],
+                  shows: Int = -1)
+
+// The code added beside one file, as it grows,
+// and the modules it imports more.
+data DvAdd = (types: List<Str>, parts: List<(Str, DvSeg)>,
+              drop: List<Int>, imports: List<Str> = [],
+              sees: List<Int> = [])
+
+// Whether a head says `pub`.
+fn dvIsPub(h: Head): Bool =
+  for m in h.modifiers
+    if m.text == "pub" then return true
+  false
+
+// The import path and the prefix of a module.
+fn dvModPath(db: Db, m: Int, from: Int): (Str, Str) =
+  let md = db.mods[m]
+  let path =
+    if md.pkg == "" or md.pkg == db.mods[from].pkg then md.name
+    else md.pkg.split("/")[0] + "/" + md.name
+  let parts = path.split("/")
+  (path, parts[parts.size - 1])
+
+/// The names of the module of a derive, when it
+/// is not the module of the type nor core: each
+/// public name is written through the prefix of
+/// an import the added file has. Gives the path
+/// of that import ("" for none) and the names
+/// with their prefix.
+fn dvQuals(db: Db, fi: Int, dfi: Int): (Str, Map<Str, Str>) =
+  let m = db.files[dfi].module
+  if m == 0 or m == db.files[fi].module then return ("", [:])
+  let (path, prefix) = dvModPath(db, m, db.files[fi].module)
+  if path == "" then return ("", [:])
+  var out: Map<Str, Str> = [:]
+  for gi in db.mods[m].files
+    for d in db.files[gi].tree.decls
+      match d
+        DFn(f) =>
+          if dvIsPub(f.head) then out = out with [f.name.text: prefix]
+        DCodata(c) =>
+          if dvIsPub(c.head) then
+            for mb in c.members
+              out = out with [mb.name.text: prefix]
+        // a record built by name, as the type
+        // of a note
+        DData(x) =>
+          if dvIsPub(x.head) then out = out with [x.name.text: prefix]
+        _ => ()
+  (path, out)
+
+// ---- the derives ----
+
+fn dvIfaceName(t: Type): Str =
+  match t.kind
+    TNamed(n, args, h) => n.text
+    _ => ""
+
+fn dvTvar(src: Str, t: Type): Str =
+  match t.kind
+    TNamed(n, args, h) =>
+      if args.size != 1 then return ""
+      match args[0]
+        ArgType(x) => src[x.range.start..x.range.end]
+        _ => ""
+    _ => ""
+
+// The derives written in Sendurel, by the name of the
+// interface: the file and the declaration.
+fn dvDerives(db: Db): Map<Str, List<(Int, DeriveDecl)>> =
+  var out: Map<Str, List<(Int, DeriveDecl)>> = [:]
+  for (fi, f) in db.files.indexed
+    for d in f.tree.decls
+      match d
+        DDerive(x) =>
+          let n = dvIfaceName(x.iface)
+          if n == "" then continue
+          out = out with [n: (out.get(n) orelse []).push((fi, x))]
+        _ => ()
+  out
+
+// The functions that need an effect, and the
+// operations of effects, by name, for each file
+// with a derive: those its module sees. A name
+// that a function without one also has stays out.
+fn dvRunsOf(db: Db, ders: Map<Str, List<(Int, DeriveDecl)>>)
+    : Map<Int, Set<Str>> =
+  var out: Map<Int, Set<Str>> = [:]
+  if ders.isEmpty then return out
+  var effects: Set<Str> = Set([])
+  for f in db.files
+    for d in f.tree.decls
+      if d is DCodata(x) and x.isEffect then effects .= add(x.name.text)
+  for (n, cands) in ders
+    for (dfi, dd) in cands
+      if out.has(dfi) then continue
+      let ms = visibleModules(db, dfi)
+      var runs: Set<Str> = Set([])
+      var plain: Set<Str> = Set([])
+      for f in db.files
+        if not ms.has(f.module) then continue
+        for d in f.tree.decls
+          match d
+            DCodata(x) =>
+              if x.isEffect then
+                for m in x.members
+                  runs .= add(m.name.text)
+            DFn(x) =>
+              if x.needs.items.any(i => dvIsEffect(i, effects)) then
+                runs .= add(x.name.text)
+              else plain .= add(x.name.text)
+            _ => ()
+      out = out with [dfi: Set(runs.filter(r => not plain.has(r)))]
+  out
+
+fn dvIsEffect(n: Need, effects: Set<Str>): Bool =
+  match n
+    NeedType(t) => effects.has(dvIfaceName(t))
+    _ => false
+
+// The derive a `derives` line of a file reads:
+// one of its own module first. -1 for none.
+fn dvPick(db: Db, cands: List<(Int, DeriveDecl)>, fi: Int): Int =
+  let m = db.files[fi].module
+  var k = -1
+  for (i, c) in cands.indexed
+    if db.files[c.0].module == m then
+      k = i
+      break
+  if k < 0 and not cands.isEmpty then 0 else k
+
+fn dvAnns(db: Db): Map<Str, DvAnn> =
+  var out: Map<Str, DvAnn> = [:]
+  // the unit's own declarations first
+  for (fi, f) in db.files.indexed
+    if isOwnFile(db, fi) then
+      dvAnnsOf(fi, f.src.text, f.tree.decls, !out)
+  for (fi, f) in db.files.indexed
+    if not isOwnFile(db, fi) then
+      dvAnnsOf(fi, f.src.text, f.tree.decls, !out)
+  out
+
+// The annotations a file sees: those of its own module
+// come before others of the same name, as two test
+// files of a package may each declare a `route`.
+// `withAnns` are the files of `dvAnnFiles`.
+fn dvAnnsAt(db: Db, fi: Int, all: Map<Str, DvAnn>, withAnns: List<Int>)
+    : Map<Str, DvAnn> =
+  var mine: Map<Str, DvAnn> = [:]
+  for gi in withAnns
+    let g = db.files[gi]
+    if g.module == db.files[fi].module then
+      dvAnnsOf(gi, g.src.text, g.tree.decls, !mine)
+  var out = all
+  for (n, a) in mine
+    out = out with [n: a]
+  out
+
+// The files that declare an annotation.
+fn dvAnnFiles(db: Db): List<Int> =
+  var out: List<Int> = []
+  for (fi, f) in db.files.indexed
+    if f.tree.decls.any(d => d is DAnnotation(_)) then out .= push(fi)
+  out
+
+// Whether a module declares an annotation itself.
+fn dvDeclares(db: Db, m: Int, name: Str): Bool =
+  for f in db.files
+    if f.module != m then continue
+    for d in f.tree.decls
+      if d is DAnnotation(a) and a.name.text == name then return true
+  false
+
+// The derives of one data declaration: each one
+// worked out is added, and taken off the line.
+fn dvDataDerives(db: !Db, fi: Int, x: DataDecl,
+                 ders: Map<Str, List<(Int, DeriveDecl)>>,
+                 anns: Map<Str, DvAnn>, add: !DvAdd): DataDecl =
+  var kept: List<Type> = []
+  let src = db.files[fi].src.text
+  // the defaults that the code added calls
+  var defaults: List<(Int, Int)> = []
+  // a refinement derives nothing: it has the
+  // givens of its base type (R24)
+  match x.body
+    DRefine(at, base, p) =>
+      let bt = src[base.range.start..base.range.end]
+      addMessage(!db, fi, x.derives[0].range.start, "R24",
+        "a refinement derives nothing: `{x.name.text}` has the givens "
+        + "of its base type `{bt}`")
+      return x with (derives: [])
+    _ => ()
+  for t in x.derives
+    let n = dvIfaceName(t)
+    let cands = ders.get(n) orelse []
+    let k = if cands.isEmpty then -1 else dvPick(db, cands, fi)
+    if k < 0 then
+      kept .= push(t)
+      continue
+    // a note that names no declared annotation is
+    // R17's message; the derive is not worked out
+    if dvUndeclared(dvTypeOf(fi, x), anns) then
+      kept .= push(t)
+      continue
+    let (dfi, dd) = cands[k]
+    let dsrc = db.files[dfi].src.text
+    let (path, quals) = dvQuals(db, fi, dfi)
+    if path != "" and not add.imports.has(path) then
+      add.imports .= push(path)
+    let dmod = db.files[dfi].module
+    if dmod != 0 and dmod != db.files[fi].module and not add.sees.has(dmod)
+        then add.sees .= push(dmod)
+    let cx = DvCx(dvTypeOf(fi, x), dvTvar(dsrc, dd.iface), anns, dsrc, src,
+      quals: quals, known: db.dvKnown,
+      runs: db.dvRuns.get(dfi) orelse Set([]))
+    var st = dvState()
+    let iface = src[t.range.start..t.range.end]
+    let text = dvGiven(cx, iface, dd.body, !st)
+    let label = "`derives {n}` of `{x.name.text}`"
+    // known calls asked: the type keeps its place
+    // until the interpreter answers them
+    if not st.asks.isEmpty then
+      for (key, at) in st.asks
+        if not db.dvAsks.any(a => a.key == key and a.mod == dmod) then
+          db.dvAsks .= push(DvAsk(key, dmod, dfi, fi, t.range.start, label))
+      kept .= push(t)
+      continue
+    if st.err != "" then
+      let where = if st.errAt >= 0 then
+        " (in the derive, {posOf(db, dfi, st.errAt)})" else ""
+      addMessage(!db, fi, t.range.start, st.rule, "{label}: {st.err}{where}")
+      kept .= push(t)
+      continue
+    add.parts .= push((text, DvSeg(0, 0, fi, t.range.start, false, label,
+      from: dmod)))
+    for (c, k) in st.defaults
+      if defaults.has((c, k)) then continue
+      defaults .= push((c, k))
+      let f = cx.ty.cases[c].fields[k]
+      let at = if f.default is Some(e) then e.range.start else t.range.start
+      add.parts .= push(("\n" + dvDefaultFn(cx, c, k), DvSeg(0, 0, fi, at,
+        false, "the default of `{f.name}` of `{x.name.text}`")))
+  x with (derives: kept)
+
+// Whether a type, or a field or a case of it, has
+// an annotation that is not declared.
+fn dvUndeclared(t: DvType, anns: Map<Str, DvAnn>): Bool =
+  for a in t.notes
+    if not anns.has(a.name.text) then return true
+  for c in t.cases
+    for a in c.notes
+      if not anns.has(a.name.text) then return true
+    for f in c.fields
+      for a in f.notes
+        if not anns.has(a.name.text) then return true
+  false
+
+// ---- package ----
+
+// The calls of `package` under an expression;
+// one outside a `comptime` block goes to `bad`.
+fn dvCalls(e: Expr, inCt: Bool, out: !List<Expr>, bad: !List<Expr>) =
+  match e.kind
+    EDotCall(d, recv, name, ta, tat, args, h, bl) =>
+      match recv.kind
+        EName(n) =>
+          if n.text == "package" and (name.text == "functions"
+              or name.text == "tests") then
+            if inCt then out .= push(e) else bad .= push(recv)
+            return
+        _ => ()
+    _ => ()
+  let ct = inCt or e.kind is EComptime(_)
+  for k in dvKids(e)
+    dvCalls(k.e, ct, !out, !bad)
+
+fn dvDeclExprs(d: Decl): List<Expr> =
+  match d
+    DLet(h, s) => dvStmtKids(s, []).0.map(k => k.e)
+    DStmt(h, s) => dvStmtKids(s, []).0.map(k => k.e)
+    DFn(f) =>
+      if f.body is Some(b) then dvBlockKids(b, []).map(k => k.e) else []
+    DTest(t) => [t.body]
+    DGiven(g) =>
+      var out: List<Expr> = []
+      for c in g.clauses
+        out = out + dvBlockKids(c.body, []).map(k => k.e)
+      if g.value is Some(v) then out .= push(v)
+      out
+    _ => []
+
+fn dvDeclStart(d: Decl): Int =
+  match d
+    DLet(h, s) =>
+      if h.range.start >= 0 and h.range.start < s.range.start
+          and h.range.end > h.range.start then h.range.start
+      else s.range.start
+    DStmt(h, s) => s.range.start
+    DFn(f) => f.range.start
+    DTest(t) => t.range.start
+    DGiven(g) => g.range.start
+    _ => 0
+
+fn dvDeclEnd(d: Decl): Int =
+  match d
+    DLet(h, s) => s.range.end
+    DStmt(h, s) => s.range.end
+    DFn(f) => f.range.end
+    DTest(t) => t.range.end
+    DGiven(g) => g.range.end
+    _ => 0
+
+// The offset of the word `fn` before a name.
+fn dvFnWord(src: Str, at: Int): Int =
+  var i = at - 1
+  let bs = src.bytes
+  while i > 0 and bs[i].toInt == 32
+    i -= 1
+  if i >= 1 and bs[i].toInt == 110 and bs[i - 1].toInt == 102 then i - 1
+  else at
+
+fn dvTypeText(src: Str, t: Option<Type>): Str =
+  if t is Some(x) then src[x.range.start..x.range.end] else ""
+
+// The type of a function as a value, as `(Int)
+// -> Str`; "" when it is not one type for all.
+fn dvSig(src: Str, f: FnDecl): Str =
+  if not f.typeParams.items.isEmpty then return ""
+  if not f.exits.items.isEmpty or not f.needs.items.isEmpty then return ""
+  var ps: List<Str> = []
+  for p in f.params.items
+    match p
+      PlainParam(r, n, rest, t, tat, d, dat) =>
+        let tt = dvTypeText(src, t)
+        if tt == "" or rest then return ""
+        ps .= push(tt)
+      _ => return ""
+  let res = if f.result is Some(r) then src[r.range.start..r.range.end]
+    else "()"
+  "({ps.join(", ")}) -> {res}"
+
+// One annotated function, as the list has it.
+data DvFn = (module: Str, file: Str, at: Int, line: Int, col: Int,
+             name: Str, note: Str, sig: Str, sameModule: Bool)
+
+fn dvNoteText(db: Db, fi: Int, a: Annotation, d: DvAnn, ty: Str): Str =
+  let src = db.files[fi].src.text
+  let asrc = db.files[d.file].src.text
+  var vals: List<Str> = []
+  for p in d.params
+    vals .= push("")
+  var pos = 0
+  for x in a.args
+    match x
+      Positional(v) =>
+        if pos < vals.size then
+          vals = vals with [pos: src[v.range.start..v.range.end]]
+        pos += 1
+      Named(r, n, v) =>
+        for (i, p) in d.params.indexed
+          if p == n.text then
+            vals = vals with [i: src[v.range.start..v.range.end]]
+      _ => ()
+  if d.params.isEmpty then return ty
+  var parts: List<Str> = []
+  for (i, p) in d.params.indexed
+    var v = vals[i]
+    if v == "" then
+      match d.defaults[i]
+        KnownLate => v = "bug(\"no argument\")"
+        other => v = dvLit(other)
+    parts .= push("{p}: {v}")
+  "{ty}({parts.join(", ")})"
+
+// The name of the note's type in the added file
+// of `fi`: the type `as` names, through the
+// prefix of an import when it stands in another
+// module; else `Note_<a>`, which the caller adds.
+fn dvNoteType(db: Db, fi: Int, an: Str, d: DvAnn, add: !DvAdd): Str =
+  if d.note == "" then return "Note_{an}"
+  let am = db.files[d.file].module
+  let m = db.files[fi].module
+  if am == m then return d.note
+  let (path, prefix) = dvModPath(db, am, m)
+  if path == "" then return d.note
+  // a record is not built through a prefix of
+  // more than one part (`app.web.Route(...)` is
+  // B02), so such a module gets one: `app_web`
+  if not prefix.contains(".") then
+    if not add.imports.has(path) then add.imports .= push(path)
+    return "{prefix}.{d.note}"
+  let alias = prefix.replace(".", "_")
+  let line = "{path} as {alias}"
+  if not add.imports.has(line) then add.imports .= push(line)
+  "{alias}.{d.note}"
+
+fn dvPos(db: Db, fi: Int, at: Int): (Int, Int) =
+  let lc = source.lineCol(db.files[fi].src, at)
+  (lc.line, lc.col)
+
+// The text of `package.functions(annotated: a)`,
+// and the types it needs.
+fn dvFunctions(db: !Db, fi: Int, call: Expr, anns: Map<Str, DvAnn>,
+               add: !DvAdd): Str =
+  let args = match call.kind
+    EDotCall(d, recv, name, ta, tat, args, h, bl) => args
+    _ => []
+  if args.size != 1 then
+    addMessage(!db, fi, call.range.start, "R17",
+      "`package.functions` takes one annotation, as `annotated: route`")
+    return "[]"
+  let ae = dvArgExpr(args[0])
+  let an = match ae.kind
+    EName(n) => n.text
+    EDot(d, recv, n, ta, tat) => n.text
+    _ => ""
+  let d = anns.get(an) orelse
+    addMessage(!db, fi, ae.range.start, "R17",
+      "no annotation `{an}` is declared, which `package.functions` reads")
+    return "[]"
+  let m = db.files[fi].module
+  let nt = dvNoteType(db, fi, an, d, !add)
+  var fns: List<DvFn> = []
+  for (gi, g) in db.files.indexed
+    if not isOwnFile(db, gi) then continue
+    let src = g.src.text
+    // another annotation of this name, of that module
+    if g.module != db.files[d.file].module
+        and dvDeclares(db, g.module, an) then
+      continue
+    for decl in g.tree.decls
+      match decl
+        DFn(f) =>
+          for a in f.head.annotations
+            if a.name.text != an then continue
+            let at = dvFnWord(src, f.name.range.start)
+            let (line, col) = dvPos(db, gi, at)
+            fns .= push(DvFn(db.mods[g.module].name, g.path, at, line, col,
+              f.name.text, dvNoteText(db, gi, a, d, nt), dvSig(src, f),
+              g.module == m))
+        _ => ()
+  fns = fns.sortBy(f => (f.module, f.file, f.at))
+  var sig = if fns.isEmpty then "" else fns[0].sig
+  for f in fns
+    if f.sig != sig or not f.sameModule then sig = ""
+  // the record of a function is core's
+  // `Annotated<N, F>`, with `()` as `call` when
+  // the functions do not share one type; with no
+  // `as`, the record of the note is made once for
+  // each module that reads it (dvNoteNames shows
+  // it by the annotation's name)
+  if d.note == "" and not add.types.has(nt) then
+    add.types .= push(nt)
+    var fields: List<Str> = []
+    for (i, p) in d.params.indexed
+      fields .= push("{p}: {d.types[i]}")
+    if fields.isEmpty then
+      add.parts .= push(("data {nt} = | {nt}\n",
+        DvSeg(0, 0, fi, call.range.start, false, "`{an}`")))
+    else
+      add.parts .= push(("data {nt} = ({fields.join(", ")})\n",
+        DvSeg(0, 0, fi, call.range.start, false, "`{an}`")))
+  // the type arguments are written, so that a
+  // function name has its type where it is used
+  let targs = "<{nt}, {if sig != "" then sig else "()"}>"
+  var items: List<Str> = []
+  for f in fns
+    let callText = if sig != "" then f.name else "()"
+    items .= push("Annotated{targs}(name: {dvQuote(f.name)}, "
+      + "module: {dvQuote(f.module)}, "
+      + "position: Position({dvQuote(f.file)}, {f.line}, {f.col}), "
+      + "note: {f.note}, call: {callText})")
+  "[" + items.join(", ") + "]"
+
+fn dvTestName(src: Str, e: Expr): Str =
+  match e.kind
+    EText(q, parts) =>
+      var out = ""
+      for p in parts
+        match p
+          Piece(r, raw, value) => out = out + value
+          _ => out = out + "\{}"
+      out
+    _ => src[e.range.start..e.range.end]
+
+// The text of `package.tests()`.
+fn dvTests(db: !Db, fi: Int, call: Expr, add: !DvAdd): Str =
+  let tt = "TestInfo"
+  var ts: List<(Str, Str, Int, Str)> = []
+  for (gi, g) in db.files.indexed
+    if not isOwnFile(db, gi) then continue
+    for decl in g.tree.decls
+      match decl
+        DTest(t) =>
+          let (line, col) = dvPos(db, gi, t.range.start)
+          let it = "{tt}(name: {dvQuote(dvTestName(g.src.text, t.name))}, "
+            + "module: {dvQuote(db.mods[g.module].name)}, "
+            + "position: Position({dvQuote(g.path)}, {line}, {col}))"
+          ts .= push((db.mods[g.module].name, g.path, t.range.start, it))
+        _ => ()
+  ts = ts.sortBy(t => (t.0, t.1, t.2))
+  "[" + ts.map(t => t.3).join(", ") + "]"
+
+// A declaration that reads `package`, or a shape
+// in a `comptime` block: its text with each list
+// in place of its call, and each such block worked
+// out. Gives false when a block has a mistake: its
+// message is added, and the declaration stays.
+fn dvPackageDecl(db: !Db, fi: Int, k: Int, d: Decl, calls: List<Expr>,
+                 blocks: List<Expr>, anns: Map<Str, DvAnn>,
+                 add: !DvAdd): Bool =
+  var done: Map<Int, Str> = [:]
+  for b in blocks
+    var st = dvState()
+    let t = dvShapeText(db, fi, b, anns, !st)
+    if st.err != "" then
+      let at = if st.errAt >= 0 then st.errAt else b.range.start
+      addMessage(!db, fi, at, st.rule, st.err)
+      return false
+    done = done with [b.range.start: t]
+  let src = db.files[fi].src.text
+  let start = dvDeclStart(d)
+  let end = dvDeclEnd(d)
+  var at = start
+  // a list read inside such a block is not worked
+  // out: the call stays, and is refused there
+  let apart = calls.filter(c => not blocks.any(b =>
+    b.range.start <= c.range.start and c.range.start < b.range.end))
+  for c in (apart + blocks).sortBy(c => c.range.start)
+    if done.has(c.range.start) then
+      add.parts .= push((src[at..c.range.start],
+        DvSeg(0, 0, fi, at, true, "")))
+      add.parts .= push((done.get(c.range.start) orelse "",
+        DvSeg(0, 0, fi, c.range.start, false, "`comptime` with a shape")))
+      at = c.range.end
+      continue
+    let isFns = match c.kind
+      EDotCall(dd, recv, name, ta, tat, args, h, bl) =>
+        name.text == "functions"
+      _ => false
+    let text = if isFns then dvFunctions(!db, fi, c, anns, !add)
+      else dvTests(!db, fi, c, !add)
+    add.parts .= push((src[at..c.range.start],
+      DvSeg(0, 0, fi, at, true, "")))
+    add.parts .= push((text, DvSeg(0, 0, fi, c.range.start, false,
+      "`package.{if isFns then "functions" else "tests"}`")))
+    at = c.range.end
+  add.parts .= push((src[at..end] + "\n", DvSeg(0, 0, fi, at, true, "")))
+  add.drop .= push(k)
+  true
+
+// ---- the pass ----
+
+fn dvImports(src: Str, tree: FileTree): Str =
+  var out = ""
+  for d in tree.decls
+    match d
+      DImport(i) => out = out + src[i.range.start..i.range.end] + "\n"
+      _ => ()
+  out
+
+/// Adds the code of compile time to a unit
+/// before it is checked: derived givens and
+/// the lists of `package`.
+pub fn dvExpandAll(db: !Db) =
+  let ders = dvDerives(db)
+  db.dvRuns = dvRunsOf(db, ders)
+  let all = dvAnns(db)
+  let withAnns = dvAnnFiles(db)
+  let tupleFile = dvTupleFile(db, ders)
+  let n = db.files.size
+  for fi in 0..n
+    // a derive is worked out in every file, so a
+    // type of a dependency has its given too;
+    // `package` only in the unit's own files
+    let own = isOwnFile(db, fi)
+    let f = db.files[fi]
+    if f.path.endsWith("#derived") then continue
+    let shapes = f.src.text.contains("shape<")
+    let laws = own or (db.run.laws != NoLaws
+      and f.src.text.contains("law "))
+    if not laws and not f.src.text.contains("derives") and fi != tupleFile
+        and not shapes then continue
+    let anns = dvAnnsAt(db, fi, all, withAnns)
+    var add = DvAdd([], [], [])
+    if fi == tupleFile then dvTupleGivens(!db, fi, ders, anns, !add)
+    let asks = own and f.src.text.contains("package.")
+    var decls: List<Decl> = []
+    for (k, d) in f.tree.decls.indexed
+      match d
+        DData(x) =>
+          if not x.derives.isEmpty and not ders.isEmpty then
+            decls .= push(DData(dvDataDerives(!db, fi, x, ders, anns,
+              !add)))
+            continue
+        DCodata(x) => if laws then lawFns(db, fi, x, !add)
+        _ => ()
+      var calls: List<Expr> = []
+      var blocks: List<Expr> = []
+      if asks then
+        var bad: List<Expr> = []
+        for e in dvDeclExprs(d)
+          dvCalls(e, false, !calls, !bad)
+        for b in bad
+          addMessage(!db, fi, b.range.start, "B02",
+            "`package` is read in a `comptime` block only")
+      if shapes then
+        var bad: List<Expr> = []
+        for e in dvDeclExprs(d)
+          dvShapeBlocks(e, !blocks, !bad)
+        for b in bad
+          addMessage(!db, fi, b.range.start, "B02",
+            "`shape` is read in a `derive` or a `comptime` block only")
+      if not calls.isEmpty or not blocks.isEmpty then
+        if dvPackageDecl(!db, fi, k, d, calls, blocks, anns, !add) then
+          continue
+      decls .= push(d)
+    if add.parts.isEmpty then continue
+    // the file beside it
+    var head = dvImports(f.src.text, f.tree)
+    for p in add.imports
+      head = head + "import {p}\n"
+    head = head + "\n"
+    var text = head
+    var segs: List<DvSeg> = []
+    for (t, s) in add.parts
+      let start = text.byteSize
+      text = text + t
+      segs .= push(s with (start: start, end: text.byteSize))
+      if not s.shift and t.endsWith("\n") and t.startsWith("given") then
+        text = text + "\n"
+    db.files = db.files with [fi: f with (tree: f.tree with (decls: decls))]
+    let id = db.files.size
+    addFile(!db, f.path + "#derived", text, f.module)
+    if db.files.size > id then
+      db.gens = db.gens with [id: DvGen(fi, segs, sees: add.sees)]
+      for p in db.files[id].parsed
+        db.diags .= push(Diag(id, p with (rule: "parse")))
+  dvKnownFiles(!db)
+
+// ---- tuples ----
+
+/// The largest tuple whose `Eq`, `Ord`, `Hash`
+/// and `Show` are derived.
+let dvTupleMax = 8
+
+let dvTupleIfaces: List<Str> = ["Eq", "Ord", "Hash", "Show"]
+
+// The file of core with the derive of `Eq`, where
+// the givens of tuples are added; -1 for none.
+fn dvTupleFile(db: Db, ders: Map<Str, List<(Int, DeriveDecl)>>): Int =
+  for (dfi, dd) in ders.get("Eq") orelse []
+    if db.files[dfi].module == 0 then return dfi
+  -1
+
+// Core says that every tuple derives the four:
+// a tuple's shape is a record with the fields
+// `0`, `1`, ..., and no name. Their givens are
+// worked out from core's derives, for tuples of
+// 2 to dvTupleMax parts.
+fn dvTupleGivens(db: !Db, fi: Int, ders: Map<Str, List<(Int, DeriveDecl)>>,
+                 anns: Map<Str, DvAnn>, add: !DvAdd) =
+  for iface in dvTupleIfaces
+    var dfi = -1
+    var k = -1
+    let cands = ders.get(iface) orelse []
+    for (i, c) in cands.indexed
+      if db.files[c.0].module == 0 and dfi < 0 then
+        dfi = c.0
+        k = i
+    if dfi < 0 then continue
+    let dd = cands[k].1
+    let b = dd.body
+    let tvar = dvTvar(db.files[dfi].src.text, dd.iface)
+    let dsrc = db.files[dfi].src.text
+    for size in 2..=dvTupleMax
+      var ps: List<Str> = []
+      var fs: List<DvField> = []
+      for i in 0..size
+        ps .= push("T{i}")
+        fs .= push(DvField("{i}", true, []))
+      let head = "(" + ps.join(", ") + ")"
+      let t = DvType("", ps, "Record", [DvCase("", fs, "", [])], dfi,
+        head: head)
+      let cx = DvCx(t, tvar, anns, dsrc, dsrc, known: db.dvKnown,
+        runs: db.dvRuns.get(dfi) orelse Set([]))
+      var st = dvState()
+      let text = dvGiven(cx, iface, b, !st)
+      let label = "`derives {iface}` of `{head}`"
+      if st.err != "" then
+        addMessage(!db, fi, 0, "D02", "{label}: {st.err}")
+        continue
+      add.parts .= push((text, DvSeg(0, 0, fi, 0, false, label)))
+
+/// The texts of the files of added code, by
+/// the file each stands beside, as the
+/// tooling prints them.
+pub fn dvAddedTexts(db: Db): List<(Str, Str)> =
+  var out: List<(Str, Str)> = []
+  for id in db.gens.keys.sort
+    let g = db.gens.get(id) orelse continue
+    if not isOwnFile(db, g.file) then continue
+    out .= push((db.files[g.file].path, db.files[id].src.text))
+  out
+
+/// Moves each message of a file of added code
+/// to where its code came from. A warning there
+/// is dropped, and so is a message on the
+/// imports.
+pub fn dvRemap(db: !Db) =
+  dvOnePackageMessage(!db)
+  if db.gens.isEmpty then return
+  var out: List<Diag> = []
+  for d in db.diags
+    let g = db.gens.get(d.file) orelse
+      out .= push(d)
+      continue
+    if d.message.rule.startsWith("W") then continue
+    let at = d.message.range.start
+    var seg = -1
+    for (i, s) in g.segs.indexed
+      if s.start <= at and at < s.end then seg = i
+    if seg < 0 then continue
+    let s = g.segs[seg]
+    let m = d.message
+    if s.shift then
+      let delta = s.at - s.start
+      out .= push(Diag(s.file, m with (range: Range(m.range.start + delta,
+        m.range.end + delta))))
+    else
+      // a goal with no given: B29, naming the field
+      let b29 = dvB29(db, s.file, s.at, s.label, m.rule, m.text) orelse ""
+      if b29 != "" then
+        out .= push(Diag(s.file, m with (range: Range(s.at, s.at),
+          rule: "B29", text: b29)))
+        continue
+      let src = db.files[d.file].src
+      let line = source.lineText(src, source.lineOf(src, at)).trim
+      let lines = m.text.split("\n")
+      let text = "{s.label}, in the code it makes `{line}`: {lines[0]}"
+      out .= push(Diag(s.file, m with (range: Range(s.at, s.at),
+        text: ([text] + lines.drop(1)).join("\n"))))
+  db.diags = out
+
+// `package` outside a `comptime` block has one
+// message: the bodies pass's "no name" goes.
+fn dvOnePackageMessage(db: !Db) =
+  var at: Set<Str> = Set([])
+  for d in db.diags
+    if d.message.text.startsWith("`package` is read in") then
+      at = at.add("{d.file}:{d.message.range.start}")
+  if at.isEmpty then return
+  db.diags = db.diags.filter(d => not (at.has(
+    "{d.file}:{d.message.range.start}")
+    and d.message.text.startsWith("no name `package`")))
+
+/// Shows the record of an annotation's note by
+/// the annotation's name: `route`, not the
+/// `Note_route` of the added code. The type is
+/// the annotation's own, so no name is added.
+pub fn dvNoteNames(db: !Db) =
+  if db.gens.isEmpty then return
+  var es = db.entries
+  for (id, e) in db.entries.indexed
+    if e.what != WData or not db.gens.has(e.file) then continue
+    if e.name.startsWith("Note_") then
+      es = es with [id: e with (name: e.name[5..])]
+  db.entries = es

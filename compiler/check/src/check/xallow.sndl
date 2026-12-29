@@ -1,0 +1,556 @@
+// compiler/check/src/check/xallow.sndl
+// X17 (SEC 7): a dependency uses no effect that the
+// `allow` of its line in [dependencies] or
+// [dev-dependencies] does not name. Only host effects count: an effect that a
+// `@builtin` value or function of its type
+// provides, an effect with a default provider in a
+// package of std/ other than core, and `Console`
+// and `Clock` of core, which the entry point
+// installs. A package uses an
+// effect when a declaration of its loaded modules
+// needs it, written or worked out, or when its code
+// names a provider of it, itself or through the
+// functions it names. What a dependency's own
+// dependencies use counts as used by it. A package
+// of std/ is never checked.
+
+import std/fs { Fs }
+import sndl/source
+import sndl/source { Range }
+import sndl/syntax
+
+// An entry a body names, and where.
+data NamedAt = (ref: Int, at: Int)
+
+// A provider an entry reaches: the effect and the
+// provider's entry.
+data Reach = (eff: Int, prov: Int)
+
+// A use of a host effect by a package, with its
+// witness: the words of the message, the words of
+// its second line, and where they point.
+data HostUse = (eff: Int, says: Str, line: Str, file: Int, at: Int)
+
+// ---- the entries a checked body names ----
+
+fn walkAll(xs: List<CExpr>, out: !List<NamedAt>) =
+  for x in xs
+    walkExpr(x, !out)
+
+fn walkOpt(x: Option<CExpr>, out: !List<NamedAt>) =
+  if x is Some(v) then walkExpr(v, !out)
+
+fn walkParams(ps: List<CParam>, out: !List<NamedAt>) =
+  for p in ps
+    walkOpt(p.dflt, !out)
+
+fn walkBlock(b: CBlock, out: !List<NamedAt>) =
+  for s in b.stmts
+    walkStmt(s, !out)
+
+fn walkClause(c: CClause, out: !List<NamedAt>) =
+  walkParams(c.params, !out)
+  walkBlock(c.body, !out)
+
+fn walkStmt(s: CStmt, out: !List<NamedAt>) =
+  match s.kind
+    SKExpr(v) => walkExpr(v, !out)
+    SKLet(_, v) => walkExpr(v, !out)
+    SKVar(_, _, v) => walkExpr(v, !out)
+    SKAssign(_, t, v) =>
+      walkExpr(t, !out)
+      walkExpr(v, !out)
+    SKFn(_, ps, body) =>
+      walkParams(ps, !out)
+      walkBlock(body, !out)
+    SKUse(_, v) => walkExpr(v, !out)
+    SKWith(_, p, body) =>
+      walkExpr(p, !out)
+      if body is Some(bb) then walkBlock(bb, !out)
+    SKClause(c) => walkClause(c, !out)
+    SKOn(c) => walkBlock(c.body, !out)
+    SKForm(_, parts, blocks) =>
+      walkAll(parts, !out)
+      for bb in blocks
+        walkBlock(bb, !out)
+    SKHole => ()
+
+fn walkExpr(x: CExpr, out: !List<NamedAt>) =
+  if x.ref >= 0 then out .= push(NamedAt(x.ref, x.range.start))
+  match x.kind
+    KText(_, ins, _, _) => walkAll(ins, !out)
+    KTuple(items) => walkAll(items, !out)
+    KList(items) => walkAll(items, !out)
+    KMap(pairs) => walkAll(pairs, !out)
+    KPair(k, v) =>
+      walkExpr(k, !out)
+      walkExpr(v, !out)
+    KCall(callee, args, _) =>
+      walkOpt(callee, !out)
+      walkAll(args, !out)
+    KField(recv, _) => walkExpr(recv, !out)
+    KIndex(recv, i) =>
+      walkExpr(recv, !out)
+      walkExpr(i, !out)
+    KOp(_, ops) => walkAll(ops, !out)
+    KLambda(ps, body, _) =>
+      walkParams(ps, !out)
+      walkBlock(body, !out)
+    KIf(c, yes, els) =>
+      walkExpr(c, !out)
+      walkBlock(yes, !out)
+      walkOpt(els, !out)
+    KMatch(subject, arms) =>
+      walkExpr(subject, !out)
+      for a in arms
+        walkOpt(a.guard, !out)
+        walkBlock(a.body, !out)
+    KFor(_, iter, body) =>
+      walkExpr(iter, !out)
+      walkBlock(body, !out)
+    KWhile(c, body) =>
+      walkExpr(c, !out)
+      walkBlock(body, !out)
+    KLoop(body) => walkBlock(body, !out)
+    KJump(_, v) => walkOpt(v, !out)
+    KBlock(b) => walkBlock(b, !out)
+    KIs(subject, _) => walkExpr(subject, !out)
+    KOrElse(subject, fallback) =>
+      walkExpr(subject, !out)
+      walkExpr(fallback, !out)
+    KSelect(arms) =>
+      for a in arms
+        walkExpr(a.op, !out)
+        walkOpt(a.fallback, !out)
+        walkOpt(a.guard, !out)
+        walkBlock(a.body, !out)
+    KOn(subject, clauses) =>
+      walkExpr(subject, !out)
+      for c in clauses
+        walkBlock(c.body, !out)
+    KHandle(subject, ops, done, ons) =>
+      walkExpr(subject, !out)
+      for c in ops
+        walkClause(c, !out)
+      if done is Some(d) then walkBlock(d.body, !out)
+      for c in ons
+        walkBlock(c.body, !out)
+    KUpdate(recv, _, values) =>
+      walkExpr(recv, !out)
+      walkAll(values, !out)
+    KForm(_, parts, blocks) =>
+      walkAll(parts, !out)
+      for bb in blocks
+        walkBlock(bb, !out)
+    _ => ()
+
+// The entries a body names, in the order of the
+// text.
+fn namedIn(b: CBody): List<NamedAt> =
+  var out: List<NamedAt> = []
+  walkParams(b.params, !out)
+  walkBlock(b.block, !out)
+  out
+
+// ---- the host effects and their providers ----
+
+// The effect a value or a function gives, or -1.
+fn givesEffect(db: Db, e: Entry): Int =
+  var t: Ty = YUnit
+  if e.what == WFn or e.what == WTypeFn then t = e.result
+  else if e.what == WValue or e.what == WVar then t = e.target
+  else return -1
+  let r = effectRef(expand(db, t))
+  if r >= 0 and db.entries[r].what == WEffect then r else -1
+
+// Whether an entry stands in a package of std/
+// other than core.
+fn inStd(db: Db, e: Entry): Bool =
+  e.module != 0 and db.mods[e.module].pkg.startsWith("std/")
+
+// The `@builtin` providers: entry to effect.
+fn builtinProviders(db: Db): Map<Int, Int> =
+  var out: Map<Int, Int> = [:]
+  for (id, e) in db.entries.indexed
+    if not e.builtin then continue
+    let r = givesEffect(db, e)
+    if r >= 0 then out = out with [id: r]
+  out
+
+// The host effects: those of the `@builtin`
+// providers, those with a default provider in
+// std/, and `Console` and `Clock` of core.
+fn hostEffects(db: Db, prov: Map<Int, Int>): List<Int> =
+  var out: List<Int> = []
+  for k in prov.keys
+    let r = prov.get(k) orelse -1
+    if r >= 0 and not out.has(r) then out .= push(r)
+  for (id, e) in db.entries.indexed
+    if e.what == WProvider and inStd(db, e) then
+      let r = effectRef(expand(db, e.target))
+      if r >= 0 and not out.has(r) then out .= push(r)
+    if e.what == WEffect and e.module == 0
+        and (e.name == "Console" or e.name == "Clock") then
+      if not out.has(id) then out .= push(id)
+  out
+
+// The modules each module imports.
+fn importGraph(db: Db): List<List<Int>> =
+  var out: List<List<Int>> = []
+  for m in db.mods
+    out .= push([])
+  for f in db.files
+    let pkg = db.mods[f.module].pkg
+    for imp in importsOf(f.tree)
+      let t = db.index.get(importKey(pkg, imp.path.text)) orelse -1
+      if t >= 0 and t != f.module and not out[f.module].has(t) then
+        out = out with [f.module: out[f.module].push(t)]
+  out
+
+// The modules whose bodies can name a provider:
+// those that hold one, and those that import one of
+// these, reached from the modules of the
+// dependencies. Core is left out.
+fn bodyModules(db: Db, prov: Map<Int, Int>, mods: List<Int>): List<Int> =
+  let g = importGraph(db)
+  var hot: List<Bool> = []
+  for m in db.mods
+    hot .= push(false)
+  for k in prov.keys
+    let m = db.entries[k].module
+    hot = hot with [m: true]
+  for e in db.entries
+    if e.what == WProvider and inStd(db, e) then
+      hot = hot with [e.module: true]
+  var changed = true
+  while changed
+    changed = false
+    for (m, ts) in g.indexed
+      if not hot[m] and ts.any(t => hot[t]) then
+        hot = hot with [m: true]
+        changed = true
+  var seen: List<Int> = []
+  var todo = mods
+  while not todo.isEmpty
+    let m = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    if seen.has(m) then continue
+    seen .= push(m)
+    todo = todo + g[m]
+  seen.filter(m => m != 0 and hot[m] and not db.mods[m].own)
+
+// ---- the modules an effect cannot reach ----
+
+// What touches a host effect, so that a body can
+// need the effect or reach a provider of it only
+// by naming the thing, itself or through what it
+// names: by module, the effects its entries touch,
+// and by word, those of the entries of core, which
+// every module sees with no import.
+data Touch = (byModule: List<List<Int>>, byWord: Map<Str, List<Int>>)
+
+// The host effects an entry touches: it is one, it
+// needs one, or it gives or provides one.
+fn touches(db: Db, host: List<Int>, id: Int, e: Entry): List<Int> =
+  var out: List<Int> = []
+  if e.what == WEffect and host.has(id) then out .= push(id)
+  for n in e.row.needs
+    let r = effectRef(n)
+    if host.has(r) and not out.has(r) then out .= push(r)
+  let g = if e.what == WProvider then effectRef(expand(db, e.target))
+    else givesEffect(db, e)
+  if host.has(g) and not out.has(g) then out .= push(g)
+  out
+
+fn touchOf(db: Db, host: List<Int>): Touch =
+  var byModule: List<List<Int>> = db.mods.map(m => [])
+  var byWord: Map<Str, List<Int>> = [:]
+  for (id, e) in db.entries.indexed
+    let ts = touches(db, host, id, e)
+    if ts.isEmpty then continue
+    if e.module != 0 then
+      byModule[e.module] = union(byModule[e.module], ts)
+      continue
+    // a given of core is used with no name: by the
+    // names in its type
+    let ws = if e.what == WGiven then wordsOf(tyText(db, e.target, false))
+      else [e.name]
+    for w in ws
+      byWord = byWord with [w: union(byWord.get(w) orelse [], ts)]
+    // `supervise` needs `Async` and names nothing
+    if e.what == WEffect and e.name == "Async" then
+      byWord = byWord with ["supervise": ts]
+  Touch(byModule, byWord)
+
+fn union(a: List<Int>, b: List<Int>): List<Int> =
+  var out = a
+  for x in b
+    if not out.has(x) then out .= push(x)
+  out
+
+// The words of a text of code, comments and the
+// text of literals left out.
+fn wordsOf(text: Str): List<Str> =
+  var out: List<Str> = []
+  for t in syntax.lex(text).tokens
+    if t.kind == syntax.Word or t.kind == syntax.Reserved then
+      out .= push(text[t.start..t.end])
+  out
+
+// By module, the host effects it can reach: those
+// it touches, those of the words of core its files
+// name, and those of the modules it imports.
+fn reachable(db: Db, host: List<Int>, mods: List<Int>): List<List<Int>> =
+  let t = touchOf(db, host)
+  var out = t.byModule
+  let words = t.byWord.keys
+  for f in db.files
+    if not mods.has(f.module) then continue
+    // the words are looked for in the text first: few
+    // files have one
+    let near = words.filter(w => f.src.text.contains(w))
+    if near.isEmpty then continue
+    var seen: Set<Str> = Set([])
+    for w in wordsOf(f.src.text)
+      if seen.has(w) or not near.has(w) then continue
+      seen .= add(w)
+      out[f.module] = union(out[f.module], t.byWord.get(w) orelse [])
+  let g = importGraph(db)
+  var changed = true
+  while changed
+    changed = false
+    for (m, ts) in g.indexed
+      var have = out[m]
+      for i in ts
+        have = union(have, out[i])
+      if have.size > out[m].size then
+        out[m] = have
+        changed = true
+  out
+
+// The modules reached from those of a package by
+// imports, itself too.
+fn importedFrom(g: List<List<Int>>, from: List<Int>): List<Int> =
+  var seen: Set<Int> = Set([])
+  var out: List<Int> = []
+  var todo = from
+  while not todo.isEmpty
+    let m = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    if seen.has(m) then continue
+    seen .= add(m)
+    out .= push(m)
+    todo = todo + g[m]
+  out
+
+// The modules of `bmods` whose bodies can change
+// what the rule says: a package is reached from
+// lines of [dependencies], and only an effect that
+// one of these does not allow gives a message. A
+// body that cannot reach such an effect is not
+// checked again.
+fn askedModules(db: Db, lines: List<DepLine>, under: Map<Str, List<Str>>,
+                host: List<Int>, mods: List<Int>, bmods: List<Int>)
+    : List<Int> =
+  // by package, the effects a line does not allow
+  var asked: Map<Str, List<Int>> = [:]
+  for d in lines
+    let lacks = host.filter(h => not d.allow.has(db.entries[h].name))
+    for p in packagesOf(under, d.name)
+      asked = asked with [p: union(asked.get(p) orelse [], lacks)]
+  let can = reachable(db, host, bmods)
+  let g = importGraph(db)
+  var keep: Set<Int> = Set([])
+  for p in asked.keys
+    let own = mods.filter(m => db.mods[m].pkg == p)
+    let want = asked.get(p) orelse []
+    for m in importedFrom(g, own)
+      if can[m].any(x => want.has(x)) then keep .= add(m)
+  bmods.filter(m => keep.has(m))
+
+// The package of a line, then each it depends on.
+fn packagesOf(under: Map<Str, List<Str>>, name: Str): List<Str> =
+  var order: List<Str> = []
+  var todo = [name]
+  while not todo.isEmpty
+    let p = todo[0]
+    todo = todo.drop(1)
+    if order.has(p) then continue
+    order .= push(p)
+    todo = todo + (under.get(p) orelse [])
+  order
+
+// ---- the rule ----
+
+// The dependencies of each package from the lines
+// of the target, by their manifests, std/ left
+// out.
+fn depGraph(db: Db, lines: List<DepLine>): Map<Str, List<Str>> needs Fs =
+  var under: Map<Str, List<Str>> = [:]
+  var todo = lines.map(d => d.name)
+  while not todo.isEmpty
+    let p = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    if under.has(p) then continue
+    var ds: List<Str> = []
+    let dir = db.deps.get(p) orelse ""
+    if dir != "" then
+      let text = readText("{dir}/package.toml") orelse ""
+      for d in dependencyLines(text)
+        if d.name != "" and not d.name.startsWith("std/") then
+          ds .= push(d.name)
+    under = under with [p: ds]
+    todo = todo + ds
+  under
+
+fn addUse(uses: !Map<Str, List<HostUse>>, pkg: Str, u: HostUse) =
+  let old = uses.get(pkg) orelse []
+  if old.any(x => x.eff == u.eff) then return
+  uses = uses with [pkg: old.push(u)]
+
+// The provider of each reach of an entry: itself,
+// and what its body reaches.
+fn reachOf(prov: Map<Int, Int>, reach: Map<Int, List<Reach>>, r: Int)
+    : List<Reach> =
+  var out = reach.get(r) orelse []
+  let eff = prov.get(r) orelse -1
+  if eff >= 0 then out = [Reach(eff, r)] + out
+  out
+
+/// X17: each effect a dependency uses that
+/// the `allow` of its line in
+/// `[dependencies]` or `[dev-dependencies]`
+/// does not name. The
+/// message points at the line in the
+/// manifest of the unit's package.
+pub fn allowCheck(db: Db): List<Diag> needs Fs =
+  if db.manifest == "" then return []
+  let text = readText(db.manifest) orelse return []
+  let main = dependencyLines(text)
+  let lines = (main + devDependencyLines(text)).filter(d => d.name != ""
+    and not d.name.startsWith("std/"))
+  if lines.isEmpty then return []
+  let under = depGraph(db, lines)
+  var mods: List<Int> = []
+  for (m, md) in db.mods.indexed
+    if under.has(md.pkg) and md.found and not md.own then mods .= push(m)
+  if mods.isEmpty then return []
+  var prov = builtinProviders(db)
+  let host = hostEffects(db, prov)
+  if host.isEmpty then return []
+  // the bodies that can name a provider, checked on
+  // a copy of the table
+  let bmods = askedModules(db, lines, under, host, mods,
+    bodyModules(db, prov, mods))
+  var files: List<Int> = []
+  for (fi, f) in db.files.indexed
+    if bmods.has(f.module) then files .= push(fi)
+  var work = db
+  var cbodies: List<CBody> = []
+  var xbodies: List<XBody> = []
+  var sets: List<List<XSet>> = []
+  if not files.isEmpty then
+    let (copy, bo) = bodiesOf(db, files)
+    work = copy
+    for fo in bo.files
+      cbodies = cbodies + fo.bodies
+    xbodies = bo.xbodies
+    sets = solve(work, xbodies).sets
+  var named: List<List<NamedAt>> = []
+  for b in cbodies
+    named .= push(namedIn(b))
+  // a default provider in std/ provides with what
+  // its value names of the effect's type
+  for (i, b) in cbodies.indexed
+    if b.entry < 0 then continue
+    let e = work.entries[b.entry]
+    if e.what != WProvider or not inStd(work, e) then continue
+    let r = effectRef(expand(work, e.target))
+    for n in named[i]
+      if givesEffect(work, work.entries[n.ref]) == r then
+        prov = prov with [n.ref: r]
+  // what each body reaches, to a fixed point
+  var reach: Map<Int, List<Reach>> = [:]
+  var changed = true
+  var round = 0
+  while changed and round < 40
+    changed = false
+    round += 1
+    for (i, b) in cbodies.indexed
+      if b.entry < 0 then continue
+      var have = reach.get(b.entry) orelse []
+      var grew = false
+      for n in named[i]
+        for x in reachOf(prov, reach, n.ref)
+          if not have.any(y => y.eff == x.eff) then
+            have .= push(x)
+            grew = true
+      if grew then
+        reach = reach with [b.entry: have]
+        changed = true
+  // the uses of each package
+  var uses: Map<Str, List<HostUse>> = [:]
+  for e in work.entries
+    if not mods.has(e.module) or e.what == WOp then continue
+    let pkg = work.mods[e.module].pkg
+    for n in e.row.needs
+      let r = effectRef(n)
+      if not host.has(r) then continue
+      let en = q(work.entries[r].name)
+      addUse(!uses, pkg, HostUse(r, "{q(e.name)} needs it",
+        "{q(e.name)} needs {en}", e.file, e.at))
+  for (bi, xb) in xbodies.indexed
+    if xb.fi < 0 or sets[bi].isEmpty then continue
+    let m = work.files[xb.fi].module
+    if not mods.has(m) then continue
+    let who = q(bodyName(work, xb))
+    for x in sets[bi][0].needs
+      if x.rest or not host.has(x.ref) then continue
+      let en = q(work.entries[x.ref].name)
+      addUse(!uses, work.mods[m].pkg, HostUse(x.ref, "{who} needs it",
+        "{who} needs {en}", x.file, x.at))
+  for (i, b) in cbodies.indexed
+    let m = work.files[b.file].module
+    if not mods.has(m) then continue
+    let who = if b.entry >= 0 then q(work.entries[b.entry].name)
+      else "a clause"
+    for n in named[i]
+      let rn = q(work.entries[n.ref].name)
+      for x in reachOf(prov, reach, n.ref)
+        let en = q(work.entries[x.eff].name)
+        let pn = q(work.entries[x.prov].name)
+        let says = if x.prov == n.ref then "{who} names {rn}"
+          else "{who} names {rn}, which reaches {pn}"
+        let line = if x.prov == n.ref then
+            "{who} names {rn}, a provider of {en}"
+          else "{who} names {rn}, which reaches {pn}, a provider of {en}"
+        addUse(!uses, work.mods[m].pkg, HostUse(x.eff, says, line, b.file,
+          n.at))
+  var out: List<Diag> = []
+  for d in lines
+    var found: List<(Str, HostUse)> = []
+    for p in packagesOf(under, d.name)
+      for u in uses.get(p) orelse []
+        if not found.any(f => f.1.eff == u.eff) then found .= push((p, u))
+    var missing: List<(Str, HostUse)> = []
+    for f in found
+      if not d.allow.has(work.entries[f.1.eff].name) then missing .= push(f)
+    if missing.isEmpty then continue
+    var names = d.allow
+    for f in missing
+      let n = work.entries[f.1.eff].name
+      if not names.has(n) then names .= push(n)
+    let list = names.map(n => "\"{n}\"").join(", ")
+    let place = "{db.manifest}:{d.line}:{d.col}"
+    let table = if main.any(l => l.at == d.at) then "[dependencies]"
+      else "[dev-dependencies]"
+    for (p, u) in missing
+      let en = q(work.entries[u.eff].name)
+      let says = if p == d.name then u.says
+        else "it depends on {q(p)}, where {u.says}"
+      let second = if p == d.name then u.line else "{u.line} in {q(p)}"
+      let text = "{place}: the package {q(d.name)} uses the effect {en}, "
+        + "and its line in {table} does not allow it: {says}; "
+        + "write allow = [{list}]\n  {second}  {posOf(work, u.file, u.at)}"
+      out .= push(Diag(-1, source.error(Range(d.at, d.at), text, "X17")))
+  out

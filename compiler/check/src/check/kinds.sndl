@@ -1,0 +1,234 @@
+// compiler/check/src/check/kinds.sndl
+// The kind of every type, read from its
+// declaration: plain 0, unique 1, resource 2.
+// - A data type: `resource` when declared so, else
+//   the largest kind among its field types. A type
+//   variable of the declaration counts as plain: an
+//   instance with a unique argument is unique
+//   through the argument (`kindOfTy`).
+// - A codata type, an effect: plain, unless marked
+//   `unique` or `resource`.
+// - An alias, a refinement: the kind of the type it
+//   names.
+// - Built in: `Array` is unique. `Lazy` is
+//   declared `unique`.
+// - A type marked `@pinned` is unique, and a type
+//   that holds a pinned one is pinned too, as
+//   holding a unique value makes the holder
+//   unique (State and borrowing).
+// Recursive types are worked out to a fixed point:
+// kinds only grow, so it ends.
+
+fn declaredKind(e: Entry): Int =
+  if e.mods.has("resource") then 2
+  else if e.mods.has("unique") or e.annots.has("pinned") then 1
+  else if e.builtin and e.module == 0
+      and e.name == "Array" then 1
+  else 0
+
+/// The kind of a type. A type variable is
+/// plain unless it is marked, or `varsPlain`
+/// says to take every variable as plain. A
+/// variable of `rvars` is a resource: in the
+/// body of a declaration, those marked
+/// `pinned`, which a resource may fill.
+pub fn kindOfTy(db: Db, t: Ty, varsPlain: Bool,
+                rvars: List<Str> = []): Int =
+  match t
+    YNamed(ref, args, arrow, row) =>
+      let d = db.entries[ref]
+      var k = if d.kind < 0 then 0 else d.kind
+      let vars = d.tvars.filter(v => not v.rest and not v.isConst)
+      for (i, a) in typeArgsOf(d, args).indexed
+        if i < vars.size and vars[i].unique then
+          let ak = kindOfTy(db, a, varsPlain, rvars)
+          if ak > k then k = ak
+      k
+    YVar(name, unique) =>
+      if varsPlain then 0
+      else if rvars.has(name) then 2
+      else if unique then 1
+      else 0
+    YTuple(items) =>
+      var k = 0
+      for x in items
+        let xk = kindOfTy(db, x, varsPlain, rvars)
+        if xk > k then k = xk
+      k
+    YFn(ps, r, row, keep, unique) => if unique then 1 else 0
+    YBlock(r, row, keep, unique) => if unique then 1 else 0
+    YBy(i, _) => kindOfTy(db, i, varsPlain, rvars)
+    _ => 0
+
+/// Whether a type is pinned: a type marked
+/// `@pinned`, one that holds a pinned type,
+/// or a type variable of `pvars`, those
+/// marked `pinned` where the type is read.
+pub fn pinnedTy(db: Db, t: Ty, pvars: List<Str>): Bool =
+  match t
+    YNamed(ref, args, arrow, row) =>
+      if db.entries[ref].pinned then return true
+      let vars = db.entries[ref].tvars.filter(v => not v.rest
+        and not v.isConst)
+      for (i, a) in typeArgsOf(db.entries[ref], args).indexed
+        if i < vars.size and vars[i].unique and pinnedTy(db, a, pvars) then
+          return true
+      false
+    YVar(name, unique) => unique and pvars.has(name)
+    YTuple(items) => items.any(x => pinnedTy(db, x, pvars))
+    YBorrow(i) => pinnedTy(db, i, pvars)
+    YInOut(i) => pinnedTy(db, i, pvars)
+    YBy(i, _) => pinnedTy(db, i, pvars)
+    _ => false
+
+/// Whether a value of a type may hold a kept
+/// continuation that runs only once: a `Resume`
+/// (entry `rr`) of effects with no `@multishot`
+/// operation, or data with one in a field, as
+/// `Pull`.
+pub fn holdsKept(db: Db, rr: Int, t: Ty, seen: List<Int>): Bool =
+  match t
+    YNamed(ref, args, arrow, row) =>
+      if ref == rr then return runsOnce(db, row)
+      if args.any(a => holdsKept(db, rr, a, seen)) then return true
+      if seen.has(ref) then return false
+      let d = db.entries[ref]
+      if d.what == WAlias or d.what == WRefine then
+        return holdsKept(db, rr, d.target, seen + [ref])
+      if d.what != WData then return false
+      d.kids.any(c => db.entries[c].fields.any(f =>
+        holdsKept(db, rr, f.ty, seen + [ref])))
+    YTuple(items) => items.any(x => holdsKept(db, rr, x, seen))
+    YBy(i, _) => holdsKept(db, rr, i, seen)
+    _ => false
+
+/// Whether a value of a type holds an array: an
+/// `Array` that is not lent, a type variable marked
+/// `unique`, or data, a list or a tuple with one in it.
+pub fn holdsArray(db: Db, t: Ty, seen: List<Int>): Bool =
+  match t
+    YNamed(ref, args, arrow, row) =>
+      let d = db.entries[ref]
+      if d.what == WAlias or d.what == WRefine then
+        return not seen.has(ref) and holdsArray(db, d.target, seen + [ref])
+      if d.what != WData then return false
+      if d.name == "Array" and d.module == 0 then return true
+      // what a cell holds is shared by its rule
+      if d.name == "Shared" and d.module == 0 then return false
+      if args.any(a => holdsArray(db, a, seen)) then return true
+      if seen.has(ref) then return false
+      d.kids.any(c => db.entries[c].fields.any(f =>
+        holdsArray(db, f.ty, seen + [ref])))
+    YTuple(items) => items.any(x => holdsArray(db, x, seen))
+    // a caller may put an array in for it; one in a field
+    // stands for an argument, looked at above
+    YVar(_, u) => u and seen.isEmpty
+    YBy(i, _) => holdsArray(db, i, seen)
+    _ => false
+
+// Whether a row names effects, and none of them
+// has an operation marked `@multishot`.
+fn runsOnce(db: Db, row: YRow): Bool =
+  if row.needs.isEmpty then return false
+  for n in row.needs
+    let e = effectRef(n)
+    if e < 0 then return false
+    for u in db.uses
+      if u.name == "multishot" and u.prefix == "" and u.entry >= 0
+          and db.entries[u.entry].parent == e then return false
+  true
+
+/// The pinned type a pinned type holds, for
+/// a message: the type marked `@pinned`, or
+/// the type variable.
+pub fn pinnedRoot(db: Db, t: Ty, pvars: List<Str>): Str =
+  let r = rootOf(db, t, pvars, 0)
+  if r == "" then tyText(db, t, false) else r
+
+// The root, or "" for a type that is not pinned.
+fn rootOf(db: Db, t: Ty, pvars: List<Str>, depth: Int): Str =
+  if depth > 8 or not pinnedTy(db, t, pvars) then return ""
+  match t
+    YNamed(ref, args, arrow, row) =>
+      let d = db.entries[ref]
+      if d.annots.has("pinned") then return tyText(db, t, false)
+      let vars = d.tvars.filter(v => not v.rest and not v.isConst)
+      for (i, a) in typeArgsOf(d, args).indexed
+        if i < vars.size and vars[i].unique then
+          let r = rootOf(db, a, pvars, depth + 1)
+          if r != "" then return r
+      for c in d.kids
+        for f in db.entries[c].fields
+          let r = rootOf(db, f.ty, [], depth + 1)
+          if r != "" then return r
+      if d.hasTarget then
+        let r = rootOf(db, d.target, [], depth + 1)
+        if r != "" then return r
+      tyText(db, t, false)
+    YVar(name, unique) => name
+    YTuple(items) =>
+      for x in items
+        let r = rootOf(db, x, pvars, depth + 1)
+        if r != "" then return r
+      ""
+    YBorrow(i) => rootOf(db, i, pvars, depth + 1)
+    YInOut(i) => rootOf(db, i, pvars, depth + 1)
+    _ => ""
+
+// Whether a type is pinned from its own parts,
+// with what is known so far.
+fn pinnedStep(db: Db, e: Entry): Bool =
+  if e.annots.has("pinned") then return true
+  match e.what
+    WData =>
+      for c in e.kids
+        for f in db.entries[c].fields
+          if pinnedTy(db, f.ty, []) then return true
+    WRefine => if pinnedTy(db, e.target, []) then return true
+    WAlias => if pinnedTy(db, e.target, []) then return true
+    _ => ()
+  false
+
+// The kind a type gets from its own parts, with the
+// kinds known so far.
+fn kindStep(db: Db, e: Entry): Int =
+  var k = declaredKind(e)
+  match e.what
+    WData =>
+      if not e.mods.has("resource") then
+        for c in e.kids
+          for f in db.entries[c].fields
+            let fk = kindOfTy(db, f.ty, true)
+            if fk > k then k = fk
+    WRefine =>
+      let bk = kindOfTy(db, e.target, true)
+      if bk > k then k = bk
+    WAlias =>
+      let ak = kindOfTy(db, e.target, true)
+      if ak > k then k = ak
+    _ => ()
+  k
+
+/// Works out the kind of every type in the
+/// table: asked for once, after the tables
+/// are built.
+pub fn workOutKinds(db: !Db) =
+  if db.kinded then return
+  db.kinded = true
+  for (i, e) in db.entries.indexed
+    if isTypeWhat(e.what) then
+      db.entries = db.entries with [i: e with (kind: declaredKind(e))]
+  var changed = true
+  // a kind only grows, so this ends
+  while changed
+    changed = false
+    for (i, e) in db.entries.indexed
+      if not isTypeWhat(e.what) then continue
+      let k = kindStep(db, e)
+      if k != e.kind then
+        changed = true
+        db.entries = db.entries with [i: e with (kind: k)]
+      // pinned, as unique, only grows
+      if not e.pinned and pinnedStep(db, db.entries[i]) then
+        changed = true
+        db.entries = db.entries with [i: db.entries[i] with (pinned: true)]

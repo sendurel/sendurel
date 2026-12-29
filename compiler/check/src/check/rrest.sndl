@@ -1,0 +1,553 @@
+// compiler/check/src/check/rrest.sndl
+// The rest of the rules of declarations: R15, no
+// function has the name of a field or of an
+// operation (G 5); R16, a `pub` value writes its
+// type (I 6) and a module holds no `var` (B 5);
+// R17, an annotation is declared and stands in its
+// places; R18, `@multishot` stands on an operation
+// of an effect (U 9); R19, an operation writes its
+// types (F 17); R20, `main` returns nothing, a `U8`
+// or a `U32` (F 58); R21, a `derive` stands in
+// the module of its interface, and `derives X`
+// finds it there (E 6); R36, a function of C has
+// types that C takes (FFI and unsafe code).
+
+import sndl/source
+import sndl/syntax { ImportItem }
+
+/// The modules a file sees: core, its own,
+/// and those it imports, in that order.
+pub fn visibleModules(db: Db, fi: Int): List<Int> =
+  let f = db.files[fi]
+  var out = [0, f.module]
+  for i in importsOf(f.tree)
+    let m = importTarget(db, fi, i)
+    if m >= 0 and not out.has(m) then out .= push(m)
+  out
+
+// ---- R15 ----
+
+// The operations of the interfaces of each module:
+// an observation whose first parameter is a type
+// variable of its codata type.
+fn interfaceOps(db: Db): Map<Int, Map<Str, Int>> =
+  var out: Map<Int, Map<Str, Int>> = [:]
+  for (id, e) in db.entries.indexed
+    if e.what != WMember or e.params.isEmpty or e.parent < 0 then continue
+    let p = db.entries[e.parent]
+    if p.what != WCodata then continue
+    if strip(e.params[0].ty) is YVar(n, _) then
+      if p.tvars.any(v => v.name == n) then
+        let m = out.get(e.module) orelse [:]
+        out = out with [e.module: m with [e.name: id]]
+  out
+
+// The fields of a data type that every case has,
+// or the observations of a codata type.
+fn fieldNames(db: Db, d: Entry): List<Str> =
+  var out: List<Str> = []
+  if d.what == WData then
+    for c in d.kids
+      for f in db.entries[c].fields
+        if f.name == "" or out.has(f.name) then continue
+        var all = true
+        for c2 in d.kids
+          if not db.entries[c2].fields.any(f2 => f2.name == f.name) then
+            all = false
+        if all then out .= push(f.name)
+  else if d.what == WCodata then
+    for m in d.kids
+      out .= push(db.entries[m].name)
+  out
+
+/// R15: a function whose first parameter is
+/// a named type does not have the name of a
+/// field every case has, of an observation,
+/// or of an operation of an interface in
+/// scope that the type has a given of.
+pub fn r15(db: !Db) =
+  let ops = interfaceOps(db)
+  let groups = byIface(db)
+  for e in db.entries
+    if not isOwn(db, e) or (e.what != WFn and e.what != WExtern) then
+      continue
+    // the compiler gives core's own types their `Seq`,
+    // out of these very functions
+    if e.module == 0 or e.params.isEmpty then continue
+    let first = strip(expand(db, e.params[0].ty))
+    if first is YNamed(ref, _, _, _) then
+      let d = db.entries[ref]
+      // the fields of an opaque type are seen only in
+      // its module
+      let hidden = d.mods.has("opaque") and d.module != e.module
+      if not hidden and fieldNames(db, d).has(e.name) then
+        let what = if d.what == WCodata then "an observation" else "a field"
+        addMessage(!db, e.file, e.at, "R15",
+          "{q(e.name)} is {what} of {q(d.name)}, so no function for "
+          + "{q(d.name)} may be called {q(e.name)}")
+        continue
+      for m in visibleModules(db, e.file)
+        let op = (ops.get(m) orelse [:]).get(e.name) orelse -1
+        if op < 0 then continue
+        let ifaceId = db.entries[op].parent
+        let iface = db.entries[ifaceId]
+        // only a type that has a given of the
+        // interface gives `f(x)` two readings
+        // a borrowed or in-out first parameter is
+        // for its type too: `fn size(xs: &List<Int>)`
+        if not givenFor(db, groups, ifaceId, first) then continue
+        addMessage(!db, e.file, e.at, "R15",
+          "{q(e.name)} is an operation of the interface {q(iface.name)}, "
+          + "and {q(d.name)} has a {q(iface.name)} given, so no function "
+          + "for {q(d.name)} may be called {q(e.name)}: `{e.name}(x)` "
+          + "would have two readings")
+        break
+
+// ---- R36 ----
+
+/// The number types of core that C takes as they
+/// are, besides its own.
+let sizedForC: List<Str> = ["I8", "I16", "I32", "I64", "U8", "U16", "U32",
+  "U64", "ISize", "USize", "F32", "F64"]
+
+/// Whether C takes a value of a type in a word or
+/// a float, as an argument after `...`: a number
+/// type or a `Ptr`.
+pub fn fitsC(db: Db, t: Ty): Bool =
+  match expand(db, t)
+    YNamed(ref, _, _, _) =>
+      let e = db.entries[ref]
+      e.module == 0 and (e.name == "Ptr" or foreignInts.has(e.name)
+        or sizedForC.has(e.name))
+    // a type with a mistake has its message
+    YHole => true
+    _ => false
+
+fn isNamedOfCore(db: Db, t: Ty, names: List<Str>): Bool =
+  match expand(db, t)
+    YNamed(ref, _, _, _) =>
+      db.entries[ref].module == 0 and names.has(db.entries[ref].name)
+    _ => false
+
+// `U128` or `I128` of std/numerics: C has no one
+// form for them on every system.
+fn isWide128(db: Db, t: Ty): Bool =
+  match expand(db, t)
+    YNamed(ref, _, _, _) =>
+      let e = db.entries[ref]
+      (e.name == "U128" or e.name == "I128")
+        and db.mods[e.module].pkg == "std/numerics"
+    _ => false
+
+/// R36: a function of C takes and gives numbers,
+/// `Bool` and `Ptr<T>`; it takes a `CStr` too,
+/// and any of these as an out-parameter.
+pub fn r36(db: !Db) =
+  for e in db.entries
+    if not isOwn(db, e) or e.what != WExtern or e.hasBody
+        or db.mods[e.module].pkg == "sndl/runtime"
+        // a function of the runtime is not one of C,
+        // and R34 says who may declare it
+        or e.name.startsWith("sndl_") then continue
+    if not (e.row.exits.isEmpty and e.row.exitRests.isEmpty
+        and e.row.rests.isEmpty) then
+      addMessage(!db, e.file, e.at, "R36", "{q(e.name)} writes an exit, and a "
+        + "function of C has none: it gives a value that says it")
+    for p in e.params
+      let slot = p.ty is YInOut(_)
+      let t = match p.ty
+        YInOut(i) => i
+        t => t
+      if fitsC(db, t) or isNamedOfCore(db, t, ["Bool"])
+          or not slot and isNamedOfCore(db, t, ["CStr"]) then continue
+      // a type with a mistake has its message
+      let said = tyText(db, t, false)
+      if said.contains("?") then continue
+      addMessage(!db, e.file, p.at, "R36", "{q(p.name)} is of type "
+        + "{q(said)}, which C does not take: a function of C "
+        + "takes numbers, `Bool`, `Ptr<T>` and `CStr`"
+        + (if isNamedOfCore(db, t, ["Str"]) then "; a text is a `CStr`"
+          else if isNamedOfCore(db, t, ["Bytes", "List", "Array"]) then
+            "; the items of an array are a `Ptr<T>`, by `unsafe a.ptr`"
+          else if isWide128(db, t) then
+            "; an integer of 128 bits crosses as its two words: "
+              + "`x.low` and `x.high`"
+          else if isCLayout(db, t) then
+            "; a struct crosses by pointer: `Ptr<{said}>`"
+          else ""))
+    if e.hasResult then
+      let t = expand(db, e.result)
+      if t is YUnit or fitsC(db, t) or isNamedOfCore(db, t, ["Bool"]) then
+        continue
+      addMessage(!db, e.file, e.at, "R36", "{q(e.name)} gives "
+        + "{q(tyText(db, e.result, false))}, which C does not give: a "
+        + "function of C gives a number, a `Bool`, a `Ptr<T>` or nothing"
+        + (if isWide128(db, t) then "; an integer of 128 bits crosses "
+          + "as its two words, through two `Ptr<U64>`"
+          else if isCLayout(db, t) then "; a struct crosses by pointer: "
+          + "`Ptr<{tyText(db, e.result, false)}>`" else ""))
+
+// ---- R16 ----
+
+/// R16: a module holds no `var`, and a `pub`
+/// value writes its type.
+pub fn r16(db: !Db) =
+  for e in db.entries
+    if not isOwn(db, e) then continue
+    if e.what == WVar then
+      addMessage(!db, e.file, e.at, "R16",
+        "a module holds no `var`: {q(e.name)} is state that outlives a "
+        + "call; pass it along, or put it behind an effect")
+      continue
+    if e.isPub and e.what == WValue and not e.hasTarget then
+      addMessage(!db, e.file, e.at, "R16",
+        "the `pub` value {q(e.name)} writes its type, as a `pub fn` "
+        + "writes its result: another module never reads a body")
+
+// ---- R17 ----
+
+/// The places an annotation may stand in.
+pub let places: List<Str> = [
+  "type", "case", "field", "fn", "operation", "given", "test", "let",
+  "var", "file", "doccomment", "extern",
+]
+
+// The annotations each module declares, by name.
+fn annotationsOf(db: Db): Map<Int, Map<Str, Int>> =
+  var out: Map<Int, Map<Str, Int>> = [:]
+  for (id, e) in db.entries.indexed
+    if e.what != WAnnotation then continue
+    let m = out.get(e.module) orelse [:]
+    if not m.has(e.name) then out = out with [e.module: m with [e.name: id]]
+  out
+
+// The declaration an annotation in a file means:
+// of its module, of a module it imports, then of
+// core.
+fn findAnnotation(db: Db, by: Map<Int, Map<Str, Int>>, fi: Int,
+                  n: Str): Int =
+  let mods = visibleModules(db, fi)
+  let own = (by.get(mods[1]) orelse [:]).get(n) orelse -1
+  if own >= 0 then return own
+  for (m, name) in namedImports(db, fi, n)
+    let a = (by.get(m) orelse [:]).get(name) orelse -1
+    if a >= 0 and db.entries[a].isPub then return a
+  (by.get(0) orelse [:]).get(n) orelse -1
+
+// The modules a file imports the name `n` from by
+// name, `{ n }` or `{ x as n }`, or with `{ * }`,
+// with the name each declares it by.
+fn namedImports(db: Db, fi: Int, n: Str): List<(Int, Str)> =
+  var out: List<(Int, Str)> = []
+  for i in importsOf(db.files[fi].tree)
+    let m = importTarget(db, fi, i)
+    if m < 0 then continue
+    let items: List<ImportItem> = if i.items is Some(xs) then xs else []
+    for it in items
+      match it
+        IName(r, name, rename) =>
+          let alias = if rename is Some(x) then x.text else name.text
+          if alias == n then out .= push((m, name.text))
+        IAll(r) => out .= push((m, n))
+  out
+
+// `@p.n`: the annotation `n` of the module the
+// file imports with the prefix `p`, if it is
+// `pub`, or -1.
+fn byPrefix(db: !Db, by: Map<Int, Map<Str, Int>>, fi: Int, p: Str,
+            n: Str): Int =
+  let m = scopeOf(!db, fi).prefixes.get(p) orelse -1
+  if m < 0 then return -1
+  let a = (by.get(m) orelse [:]).get(n) orelse -1
+  if a >= 0 and db.entries[a].isPub then a else -1
+
+// A prefix the file imports module m with, or "".
+fn prefixFor(db: !Db, fi: Int, m: Int): Str =
+  for (p, x) in scopeOf(!db, fi).prefixes.entries
+    if x == m then return p
+  ""
+
+// An annotation of a module the file imports by
+// its prefix only, or -1.
+fn byPrefixOnly(db: Db, by: Map<Int, Map<Str, Int>>, fi: Int,
+                n: Str): Int =
+  for m in visibleModules(db, fi).drop(2)
+    let a = (by.get(m) orelse [:]).get(n) orelse -1
+    if a >= 0 and db.entries[a].isPub then return a
+  -1
+
+fn atName(u: AUse): Str =
+  if u.prefix == "" then "@" + u.name else "@" + u.prefix + "." + u.name
+
+// A tag of a doc comment takes the text after it as
+// its last parameter, `text: Str`. Only the tags of
+// core take a `DocName`, since the checker knows what
+// each of them names.
+fn tagForm(db: !Db, e: Entry) =
+  let str = coreType(!db, "Str")
+  let docName = coreType(!db, "DocName")
+  let n = e.params.size
+  if e.places.has("doccomment") then
+    let ok = n > 0 and e.params[n - 1].name == "text"
+      and outerRef(db, e.params[n - 1].ty) == str
+    if not ok then
+      addMessage(!db, e.file, e.at, "R17",
+        "{q("@" + e.name)} is a tag of a doc comment, and takes the text "
+        + "after it: its last parameter is `text: Str`")
+  if e.module == 0 then return
+  for p in e.params
+    if docName >= 0 and outerRef(db, p.ty) == docName then
+      addMessage(!db, e.file, p.at, "R17",
+        "only the tags of core take a `DocName`")
+
+/// R17: each annotation used is declared,
+/// its declaration lists known places, and
+/// each use stands in one of them.
+pub fn r17(db: !Db) =
+  for e in db.entries
+    if not isOwn(db, e) or e.what != WAnnotation then continue
+    for p in e.places
+      if not places.has(p) then
+        addMessage(!db, e.file, if e.numAt >= 0 then e.numAt else e.at, "R17",
+          "{q(p)} is no place of an annotation: the places are "
+          + places.join(", "))
+    tagForm(!db, e)
+  let by = annotationsOf(db)
+  for u in db.uses
+    if not db.mods[db.files[u.file].module].own or u.file == 0 then
+      continue
+    // R18 has `@multishot`
+    if u.name == "multishot" and u.prefix == "" then continue
+    // a file's condition is read where the files are loaded
+    if u.name == "file:when" then continue
+    let a =
+      if u.prefix != "" then byPrefix(!db, by, u.file, u.prefix, u.name)
+      else findAnnotation(db, by, u.file, u.name)
+    if a < 0 and u.prefix != "" then
+      let full = "@" + u.prefix + "." + u.name
+      var why = "no import gives the prefix {q(u.prefix)}"
+      if scopeOf(!db, u.file).prefixes.has(u.prefix) then
+        why = "the module of the prefix {q(u.prefix)} declares no "
+          + "`pub` annotation {q(u.name)}"
+      addMessage(!db, u.file, u.at, "R17",
+        "the annotation {q(full)} is not found: {why}")
+      continue
+    // an example that is only compiled
+    if u.name == "skip" and db.gens.has(u.file) and a < 0 then continue
+    if a < 0 then
+      let p = byPrefixOnly(db, by, u.file, u.name)
+      // `@skip` and `@failing` of std/test need no
+      // import by name on a test of a file that
+      // imports std/test
+      if p >= 0 and u.place == "test"
+          and db.mods[db.entries[p].module].display == "std/test"
+          and (u.name == "skip" or u.name == "failing") then
+        continue
+      if p >= 0 then
+        let mn = modName(db, db.entries[p].module)
+        let pre = prefixFor(!db, u.file, db.entries[p].module)
+        let through =
+          if pre == "" then ""
+          else ", or through its prefix, as {q("@" + pre + "." + u.name)}"
+        addMessage(!db, u.file, u.at, "R17",
+          "the annotation {q("@" + u.name)} of the module {mn} is not "
+          + "imported by "
+          + "name: an annotation of another module is imported before it "
+          + "is used, as `import ... \{ {u.name} }`{through}")
+        continue
+      addMessage(!db, u.file, u.at, "R17",
+        "the annotation {q("@" + u.name)} is not declared: every "
+        + "annotation is declared, with the places it may stand in")
+      continue
+    let d = db.entries[a]
+    // no places is a mistake of the parser
+    if d.places.isEmpty or d.places.has(u.place) then continue
+    let where = if u.place == "extern" then "on an `extern`"
+      else if places.has(u.place) then "on a {u.place}"
+      else "on an {u.place}, which is no place of an annotation"
+    addMessage(!db, u.file, u.at, "R17",
+      "{q(atName(u))} stands {where}, and its declaration allows it on "
+      + d.places.join(", "))
+
+// ---- R18 ----
+
+/// R18: `@multishot` stands on an operation
+/// of an effect, and on nothing else.
+pub fn r18(db: !Db) =
+  for u in db.uses
+    if not db.mods[db.files[u.file].module].own or u.file == 0 then
+      continue
+    if u.name != "multishot" or u.prefix != "" then continue
+    if u.place == "operation" and u.entry >= 0 then
+      let e = db.entries[u.entry]
+      if e.what == WOp then continue
+      let p = if e.parent >= 0 then db.entries[e.parent].name else "?"
+      addMessage(!db, u.file, u.at, "R18",
+        "`@multishot` stands on an operation of an effect only, and "
+        + "{q(e.name)} is an observation of the codata type {q(p)}")
+      continue
+    addMessage(!db, u.file, u.at, "R18",
+      "`@multishot` stands on an operation of an effect only, and here "
+      + "it stands on a {u.place}")
+
+// ---- R19 ----
+
+/// R19: every parameter of an observation or
+/// an operation writes its type, except
+/// `self`, and one with a default body
+/// writes its result.
+pub fn r19(db: !Db) =
+  for e in db.entries
+    if not isOwn(db, e) or (e.what != WMember and e.what != WOp) then
+      continue
+    for p in e.params
+      if not p.hasType and p.name != "self" then
+        addMessage(!db, e.file, p.at, "R19",
+          "the parameter {q(p.name)} of the operation {q(e.name)} writes "
+          + "its type: an operation writes its types, as a function does")
+    if e.hasBody and not e.hasResult then
+      addMessage(!db, e.file, e.at, "R19",
+        "the operation {q(e.name)} has a default body and writes no "
+        + "result type: an operation writes its types, also one with a "
+        + "default body")
+
+// ---- R41 ----
+
+/// R41: no parameter of an observation or an
+/// operation is in-out. A clause gets the value,
+/// so what it writes would not reach the caller.
+pub fn r41(db: !Db) =
+  for e in db.entries
+    if not isOwn(db, e) or (e.what != WMember and e.what != WOp) then
+      continue
+    for p in e.params
+      if p.ty is YInOut(_) then
+        addMessage(!db, e.file, p.at, "R41",
+          "{q(p.name)} is an in-out parameter, and the operation "
+          + "{q(e.name)} may not have one: a clause gets the value, and what "
+          + "it writes does not reach the caller. Give the new value back "
+          + "as the result")
+
+// ---- R42 ----
+
+/// R42: a function has a body, but in an `extern`
+/// and below `@builtin`. The compiler would take one
+/// without for a function of its own with that name.
+pub fn r42(db: !Db) =
+  for e in db.entries
+    if (e.what != WFn and e.what != WTypeFn) or e.hasBody or e.builtin
+        or e.name == "" or not isOwn(db, e) then
+      continue
+    addMessage(!db, e.file, e.at, "R42", "{q(e.name)} has no body: write `=` and "
+      + "what it does; only a function of an `extern`, and one below "
+      + "`@builtin`, has none")
+
+// ---- R20 ----
+
+fn mainResultOk(db: Db, t: Ty): Bool =
+  match expand(db, t)
+    YUnit => true
+    YHole => true
+    YNamed(ref, args, arrow, row) =>
+      let e = db.entries[ref]
+      e.module == 0 and (e.name == "U8" or e.name == "U32")
+    _ => false
+
+/// R20: a function named `main` at the top
+/// of a module writes no result, `()`, `U8`
+/// or `U32`.
+pub fn r20(db: !Db) =
+  for e in db.entries
+    if not isOwn(db, e) or e.what != WFn or e.parent >= 0 then continue
+    if e.name != "main" or not e.hasResult then continue
+    if mainResultOk(db, e.result) then continue
+    addMessage(!db, e.file, e.at, "R20",
+      "`main` returns {q(tyText(db, e.result, false))}: its result is "
+      + "the exit code, a `U8` or a `U32`, or it returns nothing")
+
+// ---- R28 ----
+
+/// R28: a function is not marked both `@inline`
+/// and `@noinline`.
+pub fn r28(db: !Db) =
+  for e in db.entries
+    if not isOwn(db, e) or e.what != WFn then continue
+    if e.annots.has("inline") and e.annots.has("noinline") then
+      addMessage(!db, e.file, e.at, "R28",
+        "{q(e.name)} is marked both `@inline` and `@noinline`: keep one")
+
+// ---- R23 ----
+
+/// R23: a `//!` stands only in the file named
+/// after its module, `billing/billing.sndl`
+/// for the module `billing` (Comments). The
+/// files directly in a package's `src/` have
+/// no module name, so none of them has one.
+/// A file given alone, outside a `src/`
+/// folder, may have one. The message stands
+/// at the first `//!` line.
+pub fn r23(db: !Db) =
+  for (fi, f) in db.files.indexed
+    if fi == 0 or not db.mods[f.module].own then continue
+    var at = -1
+    if f.tree.moduleDoc is Some(d) then at = d.range.start
+    if at < 0 then continue
+    let parts = f.path.split("/")
+    let n = parts.size
+    let file = parts[n - 1]
+    let stem = source.withoutEnding(file)
+    let name = db.mods[f.module].name
+    if name == "" then
+      if n < 2 or parts[n - 2] != "src" then continue
+      addMessage(!db, fi, at, "R23",
+        "a `//!` comment documents a module, and the files directly in "
+        + "`src/` have none: the package's README.md documents them")
+      continue
+    // a file of tests is a module of its own
+    if name.startsWith("$test") then continue
+    let segs = name.split(".")
+    let last = segs[segs.size - 1]
+    if stem == last then continue
+    addMessage(!db, fi, at, "R23",
+      "a `//!` comment stands only in the file named after its module: "
+      + "{q(last + ".sndl")} for the module {q(name)}")
+
+// ---- R21 ----
+
+// The interfaces whose given the compiler writes
+// for `derives`, with no `derive` in core.
+fn builtInDerive(db: Db, iface: Int): Bool =
+  let e = db.entries[iface]
+  e.module == 0 and (e.name == "Eq" or e.name == "Ord"
+    or e.name == "Hash" or e.name == "Show")
+
+/// R21: a `derive` stands in the module of
+/// its interface, and `derives X` finds the
+/// `derive` of `X` there (Compile-time
+/// programming).
+pub fn r21(db: !Db) =
+  var derives: Map<Int, Int> = [:]
+  for (id, e) in db.entries.indexed
+    if e.what != WDerive then continue
+    match e.target
+      YNamed(ref, _, _, _) =>
+        if not derives.has(ref) then derives = derives with [ref: id]
+        if isOwn(db, e) and db.entries[ref].module != e.module then
+          let ie = db.entries[ref]
+          addMessage(!db, e.file, e.at, "R21",
+            "the derive of {q(ie.name)} stands in the module "
+            + "{modName(db, e.module)}, and {q(ie.name)} in the module "
+            + "{modName(db, ie.module)}: a `derive` stands in the module "
+            + "of its interface, as a given does")
+      _ => ()
+  for e in db.entries
+    if not isOwn(db, e) or e.what != WGiven or not e.derived then continue
+    let h = headOf(e)
+    if h.iface < 0 or builtInDerive(db, h.iface) then continue
+    let ie = db.entries[h.iface]
+    let d = derives.get(h.iface) orelse -1
+    if d >= 0 and db.entries[d].module == ie.module then continue
+    addMessage(!db, e.file, e.at, "R21",
+      "`derives {ie.name}`: the module {modName(db, ie.module)} "
+      + "declares no `derive` of {q(ie.name)}; a type derives an "
+      + "interface whose module declares a `derive` for it")
