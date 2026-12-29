@@ -1,0 +1,502 @@
+// compiler/format/src/format/places.sndl
+// Where each line of a file starts. A walk over
+// the lossless tree gives every token that is the
+// first of its line a place, said by another
+// token before it: two further in than the line of
+// the `fn` whose body it starts, or just after the
+// `(` its item hangs from. The columns themselves
+// are worked out later, line by line, so a place
+// stays right when the token it names moves.
+
+import sndl/syntax
+import sndl/syntax { Syntax, SyntaxKind, Token, TokenKind }
+
+// Where a line starts: at the left edge, some
+// columns in from the start of the line that holds
+// a token, or some columns after a token's own.
+data Place =
+  | Edge
+  | FromLine(tok: Int, more: Int)
+  | FromToken(tok: Int, more: Int)
+
+// How a token stands to the one before it on its
+// line.
+data Gap =
+  | Tight
+  | Spaced
+  // as written, with one blank at most
+  | AsWritten
+  derives Eq
+
+// What the walk fills in, by the index of a token,
+// and what it reads.
+data Plan = (
+  text: Str,
+  toks: List<Token>,
+  // the line and the column of each token
+  line: List<Int>,
+  col: List<Int>,
+  // the first token of its line that is not a
+  // blank
+  first: List<Bool>,
+  place: List<Place>,
+  gap: List<Gap>,
+  // no blank line goes before it
+  close: List<Bool>,
+  // `=>` or `=` that may line up with those of the
+  // lines above and below
+  mark: List<Bool>,
+  // for an opening quote, the token of its closing
+  // one; for every other token, its own index
+  last: List<Int>,
+  // for a token on a line that starts inside
+  // brackets which close before it, the opening
+  // one; for every other token, its own index
+  base: List<Int>,
+)
+
+// What a node hands down to its parts.
+data Around = (
+  // a line that goes on with the statement
+  cont: Place,
+  // a line of a block below the node
+  block: Place,
+  // the first token of the statement
+  stmt: Int,
+  // a line that starts with a binary operator, or
+  // that stands below one
+  operand: Place,
+  // the line of the `if`, `while`, `for` or
+  // `match` whose header this is, or -1
+  header: Int,
+)
+
+fn newPlan(text: Str, toks: List<Token>): Plan =
+  let n = toks.size
+  var line: List<Int> = []
+  var col: List<Int> = []
+  var first: List<Bool> = []
+  var last: List<Int> = []
+  let bs = text.bytes
+  var ln = 1
+  var c = 1
+  var fresh = true
+  for (i, t) in toks.indexed
+    line .= push(ln)
+    col .= push(c)
+    first .= push(fresh)
+    last .= push(i)
+    match t.kind
+      LineBreak => fresh = true
+      Blank => ()
+      ByteOrderMark => ()
+      _ => fresh = false
+    for at in t.start..t.end
+      let b = bs[at].toInt
+      if b == 10 then
+        ln += 1
+        c = 1
+      else if ((b < 0x80 or b >= 0xC0)
+          and t.kind != ByteOrderMark) then
+        c += 1
+  Plan(text, toks, line, col, first, List.repeat(Edge, n),
+    List.repeat(AsWritten, n), List.repeat(false, n),
+    List.repeat(false, n), last, basesOf(text, toks, first))
+
+// The bases: in `f(a,` and below it `b) { x =>`,
+// that of the brace is the `(` of `f`, so the
+// block goes by the line of `f`.
+fn basesOf(text: Str, toks: List<Token>, first: List<Bool>): List<Int> =
+  var out: List<Int> = []
+  // the open brackets, and how many of them the
+  // line has kept open since its start
+  var open: List<Int> = []
+  var kept = 0
+  var base = -1
+  for (i, t) in toks.indexed
+    if first[i] then
+      kept = open.size
+      base = -1
+    var b = if base >= 0 then base else i
+    if t.kind == Symbol then
+      let s = text[t.start..t.end]
+      if s == "(" or s == "[" or s == "\{" then open .= push(i)
+      else if (s == ")" or s == "]" or s == "}") and not open.isEmpty then
+        let o = open[open.size - 1]
+        open = open.take(open.size - 1)
+        if open.size < kept then
+          kept = open.size
+          base = out[o]
+          b = base
+    out .= push(b)
+  out
+
+fn tokenText(p: Plan, i: Int): Str =
+  if i < 0 then "" else p.text[p.toks[i].start..p.toks[i].end]
+
+// The first significant token of a tree, or -1.
+fn firstOf(t: Syntax): Int =
+  match t
+    Leaf(_, _, m) => m
+    Node(_, ks) =>
+      for k in ks
+        let m = firstOf(k)
+        if m >= 0 then return m
+      -1
+
+// The last one, or -1.
+fn lastOf(t: Syntax): Int =
+  match t
+    Leaf(_, _, m) => m
+    Node(_, ks) =>
+      for i in (0..ks.size).reverse
+        let m = lastOf(ks[i])
+        if m >= 0 then return m
+      -1
+
+fn further(p: Place, by: Int): Place =
+  match p
+    Edge => Edge
+    FromLine(t, m) => FromLine(t, m + by)
+    FromToken(t, m) => FromToken(t, m + by)
+
+fn setPlace(p: !Plan, tok: Int, at: Place) =
+  if tok < 0 then return
+  // the list is taken out of the plan first, so it
+  // is changed in place
+  var ps = p.place
+  p.place = []
+  ps[tok] = at
+  p.place = ps
+
+fn noBlankBefore(p: !Plan, tok: Int) =
+  if tok < 0 then return
+  var cs = p.close
+  p.close = []
+  cs[tok] = true
+  p.close = cs
+
+fn startsLine(p: Plan, tok: Int): Bool = tok >= 0 and p.first[tok]
+
+// ---- the walk ----
+
+fn planFile(p: !Plan, tree: Syntax) =
+  for k in syntax.childrenOf(tree)
+    let f = firstOf(k)
+    item(!p, k, f)
+    setPlace(!p, f, Edge)
+  setGaps(!p, tree)
+
+// A statement, a declaration, an arm or a member:
+// its first token has its place already.
+fn item(p: !Plan, t: Syntax, f: Int) =
+  let deep = if isSignature(syntax.kindOf(t)) then 4 else 2
+  let a = Around(FromLine(f, deep), FromLine(f, 2), f, FromLine(f, deep), -1)
+  parts(!p, t, a)
+  afterHead(!p, t)
+
+// What follows annotations on lines of their own
+// stands under them.
+fn afterHead(p: !Plan, t: Syntax) =
+  var h = -1
+  for k in syntax.childrenOf(t)
+    if h >= 0 then
+      let f = firstOf(k)
+      if f >= 0 then
+        setPlace(!p, f, FromToken(h, 0))
+        return
+    if syntax.kindOf(k) == SynHead then h = firstOf(k)
+
+// A declaration whose lines go on four further in,
+// to stand apart from its body.
+fn isSignature(k: SyntaxKind): Bool =
+  match k
+    SynFn => true
+    SynExtern => true
+    SynMember => true
+    SynGiven => true
+    SynCodata => true
+    SynLaw => true
+    _ => false
+
+// A part: its first token goes on with the
+// statement unless a rule below says more.
+fn part(p: !Plan, t: Syntax, a: Around) =
+  match t
+    Leaf(_, _, m) => setPlace(!p, m, a.cont)
+    Node(_, _) => parts(!p, t, a)
+
+fn each(p: !Plan, ks: List<Syntax>, a: Around) =
+  for k in ks
+    part(!p, k, a)
+
+// The items of a list of lines: each at one place
+// when it starts its line, else as a part.
+fn items(p: !Plan, ks: List<Syntax>, at: Place, a: Around) =
+  var one = true
+  for k in ks
+    let f = firstOf(k)
+    if startsLine(p, f) and not syntax.isLeaf(k) then
+      item(!p, k, f)
+      setPlace(!p, f, at)
+      if one then noBlankBefore(!p, f)
+    else part(!p, k, a)
+    if f >= 0 then one = false
+
+fn parts(p: !Plan, t: Syntax, a: Around) =
+  let ks = syntax.childrenOf(t)
+  let f = firstOf(t)
+  let own = a with (block: FromLine(f, 2))
+  match syntax.kindOf(t)
+    SynBlock => items(!p, ks, a.block, a)
+    SynStr => textPart(!p, t, f, a)
+    // members, cases and foreign functions
+    SynMembers => items(!p, ks, FromLine(a.stmt, 2), a)
+    SynExternFns => items(!p, ks, FromLine(a.stmt, 2), a)
+    SynCases => items(!p, ks, FromLine(a.stmt, 2), a)
+    SynDerives =>
+      each(!p, ks, a with (cont: FromLine(a.stmt, 4)))
+      setPlace(!p, f, FromLine(a.stmt, 2))
+    SynBody =>
+      each(!p, ks, a with (cont: FromLine(a.stmt, 2)))
+    SynHead => each(!p, ks, a with (cont: FromToken(a.stmt, 0)))
+    SynAnnotated =>
+      for k in ks
+        let kf = firstOf(k)
+        if syntax.kindOf(k) == SynAnnot then part(!p, k, a)
+        else item(!p, k, kf)
+        setPlace(!p, kf, FromToken(f, 0))
+    // brackets
+    SynParams => brackets(!p, ks, a, true, 4)
+    SynFields => brackets(!p, ks, a, true)
+    SynLambdaParams => brackets(!p, ks, a, true)
+    SynTypeParams => brackets(!p, ks, a, true)
+    SynTypeArgs => brackets(!p, ks, a, false)
+    SynTupleType => brackets(!p, ks, a, false)
+    SynParenType => brackets(!p, ks, a, false)
+    SynBlockType => brackets(!p, ks, a, false)
+    SynListType => brackets(!p, ks, a, false)
+    SynArgs => brackets(!p, ks, a, false)
+    SynAnnotArgs => brackets(!p, ks, a, false)
+    SynFieldList => brackets(!p, ks, a, false)
+    SynParen => brackets(!p, ks, a, false)
+    SynTuple => brackets(!p, ks, a, false)
+    SynList => brackets(!p, ks, a, false)
+    SynMap => brackets(!p, ks, a, false)
+    SynGroup => brackets(!p, ks, a, false)
+    SynImportItems => brackets(!p, ks, a, false)
+    SynParenPat => brackets(!p, ks, a, true)
+    SynTuplePat => brackets(!p, ks, a, true)
+    SynRecordPat => brackets(!p, ks, a, true)
+    SynListPat => brackets(!p, ks, a, true)
+    SynCasePat => brackets(!p, ks, a, true)
+    SynIndex =>
+      part(!p, ks[0], a)
+      brackets(!p, ks.drop(1), a, false)
+    SynBraces =>
+      each(!p, ks, a with (cont: FromLine(f, 2), block: FromLine(f, 2),
+        header: -1))
+      closer(!p, ks[ks.size - 1], f)
+    SynBinary => operands(!p, ks, a)
+    SynChain => operands(!p, ks, a)
+    // the exits of a function type
+    SynFnType =>
+      for k in ks
+        let kk = syntax.kindOf(k)
+        if kk == SynExits or kk == SynNeeds then
+          each(!p, syntax.childrenOf(k), a with (cont: FromLine(f, 2)))
+        else part(!p, k, a)
+    // statements with lines below them
+    SynIf => ifParts(!p, ks, f, a)
+    SynMatch => caseParts(!p, ks, f, a)
+    SynHandle => caseParts(!p, ks, f, a)
+    // `select`, then its arms
+    SynSelect => items(!p, ks, FromLine(f, 2), a)
+    SynSelectArm => armParts(!p, ks, a)
+    SynWhile => headerParts(!p, ks, f, own)
+    SynFor => headerParts(!p, ks, f, own)
+    SynEither =>
+      for k in ks
+        part(!p, k, own)
+        if syntax.isLeaf(k) then setPlace(!p, firstOf(k), FromToken(f, 0))
+    SynOn =>
+      for k in ks
+        if syntax.kindOf(k) == SynOnClause then handler(!p, k, a)
+        else part(!p, k, a)
+    SynOrElse => handlerParts(!p, ks, a)
+    SynNote => handlerParts(!p, ks, a)
+    SynLambda => each(!p, ks, own)
+    SynLet => each(!p, ks, own)
+    SynVar => each(!p, ks, own)
+    SynUse => each(!p, ks, own)
+    SynAssign => each(!p, ks, own)
+    SynDefer => each(!p, ks, own)
+    SynWith => each(!p, ks, own)
+    SynScope => each(!p, ks, own)
+    SynLoop => each(!p, ks, own)
+    SynPar => each(!p, ks, own)
+    SynRace => each(!p, ks, own)
+    SynSupervise => each(!p, ks, own)
+    SynComptime => each(!p, ks, own)
+    SynFn => each(!p, ks, a with
+      (cont: FromLine(f, 4), block: FromLine(f, 2), stmt: f))
+    _ => each(!p, ks, a)
+
+// A binary operator, or an operand, that starts a
+// line.
+fn operands(p: !Plan, ks: List<Syntax>, a: Around) =
+  var after = false
+  for k in ks
+    part(!p, k, a)
+    if after or syntax.isLeaf(k) then setPlace(!p, firstOf(k), a.operand)
+    after = syntax.isLeaf(k)
+
+// `if c then ... else ...`. The `else` stands
+// under an `if` that starts its line, and else
+// goes on with the statement.
+fn ifParts(p: !Plan, ks: List<Syntax>, f: Int, a: Around) =
+  var under = if startsLine(p, f) then FromLine(f, 0) else a.cont
+  let e = ks[ks.size - 1]
+  let below = elseBelow(p, e)
+  // set apart from the block below the header
+  let apart = startsLine(p, f) or startsLine(p, firstOf(ks[3]))
+  let blk = if below then further(under, 2) else FromLine(f, 2)
+  // an `else` below an `if` that goes on a line
+  // stands where the lines of a branch would: they
+  // go two further in, or an `on` of the branch
+  // would read as another program
+  let deep = below and not startsLine(p, f)
+  ifChain(!p, ks, f, a, under, blk, apart, deep)
+
+// Whether an `else` of the chain starts a line.
+fn elseBelow(p: Plan, e: Syntax): Bool =
+  if syntax.kindOf(e) != SynElse then return false
+  if startsLine(p, firstOf(e)) then return true
+  let b = syntax.partAt(e, 0)
+  if syntax.kindOf(b) != SynIf then return false
+  let ks = syntax.childrenOf(b)
+  elseBelow(p, ks[ks.size - 1])
+
+fn ifChain(p: !Plan, ks: List<Syntax>, f: Int, a: Around,
+           under: Place, blk: Place, apart: Bool, deep: Bool) =
+  let branch =
+    if deep then a with (cont: further(under, 2), block: blk)
+    else a with (block: blk)
+  for (i, k) in ks.indexed
+    if i == 1 or i == 2 then
+      part(!p, k, if apart then inHeader(p, a, f) else a)
+    else if syntax.kindOf(k) == SynElse then
+      let es = syntax.childrenOf(k)
+      let ef = firstOf(k)
+      setPlace(!p, ef, under)
+      noBlankBefore(!p, ef)
+      let b = es[1]
+      if syntax.kindOf(b) == SynIf then
+        let bs = syntax.childrenOf(b)
+        ifChain(!p, bs, firstOf(b), a, under, blk,
+          true, deep)
+      else part(!p, b, a with (block: blk))
+    else part(!p, k, branch)
+
+// The header of a statement goes on four further
+// in, to stand apart from the block below it.
+fn inHeader(p: Plan, a: Around, f: Int): Around =
+  a with (cont: FromLine(f, 4), operand: FromLine(f, 4),
+    header: p.line[f])
+
+fn headerParts(p: !Plan, ks: List<Syntax>, f: Int, a: Around) =
+  for k in ks
+    if syntax.kindOf(k) == SynBlock then part(!p, k, a)
+    else part(!p, k, inHeader(p, a, f))
+
+// The arms of a `match`, or the clauses of a
+// handler.
+fn caseParts(p: !Plan, ks: List<Syntax>, f: Int, a: Around) =
+  each(!p, ks.take(2), inHeader(p, a, f))
+  items(!p, ks.drop(2), FromLine(f, 2), a)
+
+// An arm of a `select`. A body below an arrow that
+// starts a line is two further in than the arrow.
+fn armParts(p: !Plan, ks: List<Syntax>, a: Around) =
+  var block = a.block
+  for k in ks
+    let f = firstOf(k)
+    part(!p, k, a with (block: block))
+    if syntax.isLeaf(k) and startsLine(p, f) then block = FromLine(f, 2)
+
+// `on`, `orelse` and `note` on a line of their own
+// stand at the column of the statement when they
+// were written there, else two further in.
+fn handlerPlace(p: Plan, tok: Int, a: Around): Place =
+  if tok >= 0 and a.stmt >= 0 and p.col[tok] == p.col[a.stmt] then
+    FromToken(a.stmt, 0)
+  else a.cont
+
+fn handler(p: !Plan, k: Syntax, a: Around) =
+  let f = firstOf(k)
+  if startsLine(p, f) then item(!p, k, f)
+  else part(!p, k, a with (block: FromLine(f, 2)))
+  setPlace(!p, f, handlerPlace(p, f, a))
+
+fn handlerParts(p: !Plan, ks: List<Syntax>, a: Around) =
+  part(!p, ks[0], a)
+  let f = firstOf(ks[1])
+  setPlace(!p, f, handlerPlace(p, f, a))
+  each(!p, ks.drop(2), a with (block: FromLine(f, 2)))
+
+// The parts from an opening bracket to its closing
+// one. When the first item stands on the line of
+// the bracket and `hangs`, the others stand under
+// it; else they are two further in than that line,
+// or four in the header of a statement and in a
+// signature.
+fn brackets(p: !Plan, ks: List<Syntax>, a: Around, hangs: Bool,
+            more: Int = 2) =
+  var o = 0
+  while o < ks.size and not syntax.isLeaf(ks[o])
+    part(!p, ks[o], a)
+    o += 1
+  if o >= ks.size then return
+  let open = firstOf(ks[o])
+  setPlace(!p, open, a.cont)
+  let inner = ks.drop(o + 1)
+  var next = -1
+  for k in inner
+    if next < 0 then next = firstOf(k)
+  let below = startsLine(p, next)
+  let deep = if a.header >= 0 and p.line[open] == a.header then 4 else more
+  let at =
+    if hangs and not below then FromToken(open, 1)
+    else FromLine(open, deep)
+  let b = a with (cont: at, operand: at)
+  for k in inner
+    let f = firstOf(k)
+    if syntax.kindOf(k) == SynField then
+      parts(!p, k, b with (stmt: f))
+      afterHead(!p, k)
+      setPlace(!p, f, at)
+    else if startsLine(p, f) and not syntax.isLeaf(k) then
+      // the lines below an item go on with it
+      part(!p, k, b with (cont: FromLine(f, 2), operand: FromLine(f, 0)))
+      setPlace(!p, f, at)
+    else part(!p, k, b)
+  if below then noBlankBefore(!p, next)
+  closer(!p, ks[ks.size - 1], open)
+
+// A closing bracket that starts a line stands
+// under the line of its opening one.
+fn closer(p: !Plan, t: Syntax, open: Int) =
+  let f = firstOf(t)
+  if syntax.isLeaf(t) and f != open then
+    setPlace(!p, f, FromLine(open, 0))
+    noBlankBefore(!p, f)
+
+// A text literal is one piece, from its opening
+// quotes to its closing ones.
+fn textPart(p: !Plan, t: Syntax, f: Int, a: Around) =
+  setPlace(!p, f, a.cont)
+  if f < 0 then return
+  var ls = p.last
+  p.last = []
+  ls[f] = lastOf(t)
+  p.last = ls
