@@ -1,0 +1,589 @@
+// std/fs/src/fs/memory.sndl
+// the file system in memory, for tests.
+
+import std/io
+import std/io { IoError, Reader, Writer }
+
+// what memoryFs keeps of an entry
+data Rights = (mode: Mode, owner: Owner)
+
+/// A file system in memory. Its state is in
+/// shared cells, so a copy of the value sees
+/// the same files. It keeps no clock: every
+/// file is as old as 1970. It keeps a mode for
+/// each entry, `0o644` for a new file and
+/// `0o755` for a new directory, and checks the
+/// owner's flags as a disk does for a user who
+/// is not root: reading without `read`,
+/// writing without `write`, and making or
+/// removing an entry in a directory without
+/// `write` fail with `Denied`.
+///
+/// It refuses what a disk refuses: a path below
+/// a file, a directory moved into itself, a
+/// zero byte, a separator in the name of a
+/// temporary entry. It has no limit on the
+/// length of a name.
+///
+/// @param(files) The files it starts with.
+/// @returns The file system.
+pub fn memoryFs(files: Map<Path, Bytes>)
+    : Fs =
+  // each file is a cell of its own, so one that is
+  // open goes on when its path is renamed, removed or
+  // given to another file, as on a disk
+  var start: Map<Path, Shared<Bytes>> = [:]
+  var first: Set<Str> = Set(["/tmp"])
+  for (raw, data) in files
+    let p = folded(raw)
+    start = start with [p: Shared(data)]
+    for d in dirsAbove(p)
+      first .= add(d)
+  let cell = Shared(start)
+  let dirs = Shared(first)
+  // the modes and owners that were set; an entry with
+  // none has the default of its kind
+  var noModes: Map<Path, Rights> = [:]
+  let modes = Shared(noModes)
+  // each link with the text of its target
+  var noLinks: Map<Path, Str> = [:]
+  let links = Shared(noLinks)
+  // the path with its links followed; with
+  // `last` false a link at its end stays
+  fn real(raw: Path, last: Bool): Path
+      | io: IoError =
+    noZero(textOf(raw))
+    var todo = textOf(raw).split("/")
+    var done: List<Str> = []
+    var hops = 0
+    var i = 0
+    while i < todo.size
+      let part = todo[i]
+      i += 1
+      if part == "" or part == "." then continue
+      if part == ".." then
+        if not done.isEmpty then
+          done = done.take(done.size - 1)
+        continue
+      let here = Path("/" + (done + [part]).join("/"))
+      let rest = todo.drop(i)
+      let atEnd = rest.all(
+        r => r == "" or r == ".")
+      // only a directory holds a path
+      if cell.value.has(here)
+          and not rest.isEmpty then
+        exit io(Other(20, "not a directory"))
+      let target = links.value.get(here)
+        orelse ""
+      if target == "" or (atEnd and not last) then
+        done = done + [part]
+        continue
+      hops += 1
+      if hops > 40 then
+        exit io(Other(40, "too many links"))
+      if target.startsWith("/") then done = []
+      todo = target.split("/") + rest
+      i = 0
+    Path("/" + done.join("/"))
+  // the same for `makeDir`, `remove` and `rename`,
+  // where a file above is something in the way
+  fn realOrExists(raw: Path, last: Bool): Path
+      | io: IoError =
+    real(raw, last) on io(e) =>
+      exit io(match e
+        Other(20, _) => Exists
+        _ => e)
+  fn isDir(t: Str): Bool =
+    isRoot(t) or dirs.value.has(t)
+  fn hasDir(p: Path): Bool =
+    let up = parent(p) orelse return true
+    isDir(textOf(up))
+  fn under(t: Str, dir: Str): Bool =
+    t == dir or t.startsWith(dir + "/")
+  fn moved(t: Str, from: Str, to: Str): Str =
+    to + t[from.byteSize..t.byteSize]
+  fn rightsOf(p: Path): Rights =
+    modes.value.get(p) orelse Rights(Mode.fromBits(
+      if isDir(textOf(p)) then 0o755 else 0o644),
+      Owner("0", "0"))
+  fn modeOf(p: Path): Mode = rightsOf(p).mode
+  // each name of a file with several has the same
+  fn setRights(p: Path, r: Rights) =
+    var all = modes.value with [p: r]
+    if cell.value.has(p) then
+      let file = cell.value[p]
+      for (k, v) in cell.value
+        if same(v, file) then all = all with [k: r]
+    modes.update(x => all)
+  fn require(p: Path, forWrite: Bool)
+      | io: IoError =
+    let a = modeOf(p).owner
+    if (if forWrite then a.write else a.read)
+        then return
+    exit io(Denied)
+  // the entry is made or removed in a
+  // directory that may be written
+  fn dirWritable(p: Path)
+      | io: IoError =
+    let up = parent(p) orelse return
+    if isDir(textOf(up)) then require(up, true)
+  fn forget(t: Str) =
+    var kept: Map<Path, Rights> = [:]
+    for (k, v) in modes.value
+      if not under(textOf(k), t) then
+        kept = kept with [k: v]
+    modes.update(m => kept)
+  // the file at a path, made when it is not there;
+  // one update, so two tasks get the same one
+  fn made(p: Path): Shared<Bytes> =
+    let fresh = Shared(b"")
+    cell.update(m =>
+      if m.has(p) then m else m with [p: fresh])
+    cell.value.get(p) orelse fresh
+  // the names of temporary files count up from
+  // 1, so a test sees the same paths each time
+  let count = Shared(0)
+  fn freshName(prefix: Str, suffix: Str): Path =
+    loop
+      // one step, so two threads get two numbers
+      var no = 0
+      count.update(n =>
+        no = n + 1
+        no)
+      let p = Path("/tmp/{prefix}{no}{suffix}")
+      if not cell.value.has(p)
+          and not links.value.has(p)
+          and not isDir(textOf(p)) then
+        return p
+    Path("/tmp")
+  .open(raw) =>
+    let p = real(raw, true)
+    if isDir(textOf(p)) then
+      exit io(Other(21, "is a directory"))
+    let data = cell.value.get(p)
+      orelse exit io(NotFound)
+    require(p, false)
+    readFile(data)
+  .create(raw) =>
+    let p = real(raw, true)
+    if not hasDir(p) then exit io(NotFound)
+    if isDir(textOf(p)) then exit io(Exists)
+    if cell.value.has(p) then require(p, true)
+    else dirWritable(p)
+    let file = made(p)
+    file.update(_ => b"")
+    writeFile(file, false)
+  .createNew(raw) =>
+    // a link at the end is in the way, and not
+    // followed
+    let p = real(raw, false)
+    if not hasDir(p) then exit io(NotFound)
+    if isDir(textOf(p)) or links.value.has(p) then
+      exit io(Exists)
+    if cell.value.has(p) then exit io(Exists)
+    dirWritable(p)
+    // one update, so one of two tasks gets it
+    let fresh = Shared(b"")
+    cell.update(m =>
+      if m.has(p) then m else m with [p: fresh])
+    let there = cell.value.get(p) orelse fresh
+    if not same(there, fresh) then exit io(Exists)
+    writeFile(fresh, false)
+  .append(raw) =>
+    let p = real(raw, true)
+    if not hasDir(p) then exit io(NotFound)
+    if isDir(textOf(p)) then exit io(Exists)
+    if cell.value.has(p) then require(p, true)
+    else dirWritable(p)
+    writeFile(made(p), true)
+  .exists(raw) =>
+    let p = real(raw, true)
+      on io(_) => return false
+    cell.value.has(p) or isDir(textOf(p))
+  .info(raw) =>
+    let p = real(raw, true)
+    if isDir(textOf(p)) then
+      return FileInfo(Directory, 0, epoch())
+    let data = cell.value.get(p)
+      orelse exit io(NotFound)
+    FileInfo(Regular, data.value.size, epoch())
+  .list(d) =>
+    let found = real(d, true)
+    if cell.value.has(found) then
+      exit io(Other(20, "not a directory"))
+    let at = textOf(found)
+    if not isDir(at) then exit io(NotFound)
+    let fileNames = cell.value.keys
+      .filter(k => isIn(k, at))
+      .map(k => name(k))
+    let dirNames = dirs.value.toList
+      .filter(t => isIn(Path(t), at))
+      .map(t => name(Path(t)))
+    let linkNames = links.value.keys
+      .filter(k => isIn(k, at))
+      .map(k => name(k))
+    (fileNames + dirNames + linkNames).sort()
+      .map(n => join(d, n))
+  .makeDir(raw) =>
+    let d = realOrExists(raw, true)
+    // a directory, or a link to one
+    if isDir(textOf(d)) then return
+    if links.value.has(real(raw, false))
+        or cell.value.has(d) then
+      exit io(Exists)
+    // the nearest directory that is there
+    // gets the new entry
+    var up = d
+    while not isDir(textOf(up))
+      up = parent(up) orelse break
+    require(up, true)
+    dirs.update(x => x.add(textOf(d)))
+    for above in dirsAbove(d)
+      dirs.update(x => x.add(above))
+  .remove(raw) =>
+    let p = realOrExists(raw, false)
+    let at = textOf(p)
+    if links.value.has(p) then
+      dirWritable(p)
+      links.update(m => m.remove(p))
+      return
+    if cell.value.has(p) or dirs.value.has(at) then
+      dirWritable(p)
+    if cell.value.has(p) then
+      cell.update(m => m.remove(p))
+      forget(at)
+    else if dirs.value.has(at) then
+      let full =
+        cell.value.keys.any(k => isIn(k, at))
+          or links.value.keys.any(
+            k => isIn(k, at))
+          or dirs.value.toList.any(
+            t => isIn(Path(t), at))
+      if full then exit io(Exists)
+      dirs.update(x => x.remove(at))
+      forget(at)
+    else exit io(NotFound)
+  .rename(rawFrom, rawTo) =>
+    let from = realOrExists(rawFrom, false)
+    let to = realOrExists(rawTo, false)
+    if not hasDir(to) then exit io(NotFound)
+    let a = textOf(from)
+    let b = textOf(to)
+    let isLink = links.value.has(from)
+    let isFile = cell.value.has(from)
+    if not isLink and not isFile
+        and not dirs.value.has(a) then
+      exit io(NotFound)
+    // two names of one file stay, as on a disk
+    if from == to
+        or (isFile and cell.value.has(to)
+          and same(cell.value[from],
+            cell.value[to])) then
+      return
+    dirWritable(from)
+    dirWritable(to)
+    if isLink then
+      if isDir(b) then exit io(Exists)
+      let target = links.value[from]
+      cell.update(m => m.remove(to))
+      links.update(
+        m => m.remove(from) with [to: target])
+      return
+    if not isFile then
+      if under(b, a) then
+        exit io(Other(22, "into itself"))
+      if links.value.has(to) then exit io(Exists)
+    // the modes go with the entries
+    var modes2: Map<Path, Rights> = [:]
+    for (k, v) in modes.value
+      let t = textOf(k)
+      if under(t, a) then
+        modes2 = modes2
+          with [Path(moved(t, a, b)): v]
+      else if not under(t, b) then
+        modes2 = modes2 with [k: v]
+    if isFile then
+      if isDir(b) then exit io(Exists)
+      links.update(m => m.remove(to))
+      let data = cell.value[from]
+      cell.update(
+        m => m.remove(from) with [to: data])
+      modes.update(m => modes2)
+    else
+      if cell.value.has(to) or isDir(b) then
+        exit io(Exists)
+      var files2: Map<Path, Shared<Bytes>> = [:]
+      for (k, data) in cell.value
+        let t = textOf(k)
+        if under(t, a) then
+          files2 = files2
+            with [Path(moved(t, a, b)): data]
+        else files2 = files2 with [k: data]
+      var dirs2: Set<Str> = Set.empty
+      for t in dirs.value
+        if under(t, a) then
+          dirs2 .= add(moved(t, a, b))
+        else dirs2 .= add(t)
+      // the links under it go along
+      var links2: Map<Path, Str> = [:]
+      for (k, target) in links.value
+        let t = textOf(k)
+        if under(t, a) then
+          links2 = links2
+            with [Path(moved(t, a, b)): target]
+        else links2 = links2 with [k: target]
+      cell.update(m => files2)
+      dirs.update(x => dirs2)
+      links.update(m => links2)
+      modes.update(m => modes2)
+  .workDir() => Path("/")
+  .tempRoot() => Path("/tmp")
+  .createTemp(prefix, suffix) =>
+    plainName(prefix)
+    plainName(suffix)
+    let p = freshName(prefix, suffix)
+    let file = made(p)
+    setRights(p, rightsOf(p)
+      with (mode: Mode.fromBits(0o600)))
+    (p, writeFile(file, false))
+  .makeTempDir(prefix) =>
+    plainName(prefix)
+    let p = freshName(prefix, "")
+    dirs.update(x => x.add(textOf(p)))
+    setRights(p, rightsOf(p)
+      with (mode: Mode.fromBits(0o700)))
+    p
+  .resolve(raw) =>
+    let p = real(raw, true)
+    // a link that leads to nothing
+    if links.value.has(real(raw, false))
+        and not cell.value.has(p)
+        and not isDir(textOf(p)) then
+      exit io(Denied)
+    if not cell.value.has(p)
+        and not isDir(textOf(p))
+        and not hasDir(p) then
+      exit io(NotFound)
+    p
+  .mode(raw) =>
+    let p = real(raw, true)
+    if not cell.value.has(p) and not isDir(textOf(p)) then
+      exit io(NotFound)
+    modeOf(p)
+  .setMode(raw, m) =>
+    let p = real(raw, true)
+    if not cell.value.has(p) and not isDir(textOf(p)) then
+      exit io(NotFound)
+    setRights(p, rightsOf(p) with (mode: m))
+  .owner(raw) =>
+    let p = real(raw, true)
+    if not cell.value.has(p) and not isDir(textOf(p)) then
+      exit io(NotFound)
+    rightsOf(p).owner
+  .setOwner(raw, user, group) =>
+    let p = real(raw, true)
+    if not cell.value.has(p) and not isDir(textOf(p)) then
+      exit io(NotFound)
+    let r = rightsOf(p)
+    let o = Owner(
+      if user == "" then r.owner.user else user,
+      if group == "" then r.owner.group else group)
+    setRights(p, r with (owner: o))
+  .makeLink(target, rawAt) =>
+    let p = real(rawAt, false)
+    if not hasDir(p) then exit io(NotFound)
+    if cell.value.has(p) or isDir(textOf(p))
+        or links.value.has(p) then
+      exit io(Exists)
+    noZero(textOf(target))
+    dirWritable(p)
+    links.update(m => m with [p: textOf(target)])
+  .makeHardLink(rawFile, rawAt) =>
+    let file = real(rawFile, true)
+    let p = real(rawAt, false)
+    if isDir(textOf(file)) then exit io(Denied)
+    let data = cell.value.get(file)
+      orelse exit io(NotFound)
+    if not hasDir(p) then exit io(NotFound)
+    if cell.value.has(p) or isDir(textOf(p))
+        or links.value.has(p) then
+      exit io(Exists)
+    dirWritable(p)
+    cell.update(m => m with [p: data])
+    let r = rightsOf(file)
+    modes.update(x => x with [p: r])
+  .readLink(raw) =>
+    let p = real(raw, false)
+    let target = links.value.get(p)
+      orelse exit io(
+        if cell.value.has(p) or isDir(textOf(p))
+            then Other(22, "not a link")
+        else NotFound)
+    Path(target)
+  .linkInfo(raw) =>
+    let p = real(raw, false)
+    if links.value.has(p) then
+      return FileInfo(Link,
+        links.value[p].byteSize, epoch())
+    if isDir(textOf(p)) then
+      return FileInfo(Directory, 0, epoch())
+    let data = cell.value.get(p)
+      orelse exit io(NotFound)
+    FileInfo(Regular, data.value.size, epoch())
+
+// a zero byte would end the path on a disk
+fn noZero(t: Str) | io: IoError =
+  if t.contains("\0") then
+    exit io(Invalid("a path with a zero byte"))
+
+// the prefix or suffix of a temporary entry
+// may not name another directory
+fn plainName(t: Str) | io: IoError =
+  noZero(t)
+  if t.contains("/")
+      or (build.target.os is Windows
+        and t.contains("\\")) then
+    exit io(Invalid(
+      "the name of a temporary entry with a separator"))
+
+// The path from the root `/`, with no `.`
+// and no `..`, with no link followed. A `..` at the root
+// stays at the root.
+fn folded(p: Path): Path =
+  var parts: List<Str> = []
+  for part in textOf(p).split("/")
+    if part == "" or part == "." then
+      continue
+    if part == ".." then
+      if not parts.isEmpty then
+        parts = parts.take(parts.size - 1)
+      continue
+    parts = parts + [part]
+  Path("/" + parts.join("/"))
+
+// true when the path is directly in `dir`
+fn isIn(p: Path, dir: Str): Bool =
+  let up = parent(p) orelse return false
+  textOf(up) == dir
+
+// the directories above a path, nearest first,
+// without the root
+fn dirsAbove(p: Path): List<Str> =
+  var out: List<Str> = []
+  var at = p
+  loop
+    let up = parent(at) orelse break
+    if isRoot(textOf(up)) then break
+    out = out + [textOf(up)]
+    at = up
+  out
+
+// The time of the last change in memoryFs. It
+// keeps no clock: every file is as old as 1970.
+fn epoch(): Instant = fromUnixMs(0)
+
+// a file that reads: all its readers go on from the
+// same place, and see what is added to it later
+fn readFile(data: Shared<Bytes>): File =
+  let at = Shared(0)
+  let isOpen = Shared(true)
+  .reader() => onward(data, at, isOpen)
+  .writer() =>
+    bug("a file opened for reading has no writer")
+  .readAt(offset, max) =>
+    bytesAt(data.value, offset, max)
+  .size() => data.value.size
+  .close() => isOpen.update(_ => false)
+
+// a reader of what is left, until the file is
+// closed
+fn onward(data: Shared<Bytes>, at: Shared<Int>,
+          isOpen: Shared<Bool>): Reader =
+  .read(max) =>
+    if not isOpen.value then exit io(Closed)
+    if max <= 0 then
+      bug("read needs a count above zero, not {max}")
+    let all = data.value
+    var out = b""
+    at.update(n =>
+      out = bytesAt(all, n, max)
+      n + out.size)
+    if out.size == 0 then exit end
+    out
+
+// up to `max` bytes from `offset`: none past
+// the end, and a negative number is a bug
+fn bytesAt(data: Bytes, offset: Int,
+           max: Int): Bytes =
+  if offset < 0 or max < 0 then
+    bug("readAt at {offset} for {max} bytes")
+  if offset >= data.size then return b""
+  let end =
+    if max > data.size - offset then data.size
+    else offset + max
+  data[offset..end]
+
+// a file that writes: what is written waits in `kept`
+// until a flush or the close. One that appends adds at
+// the end of the file as it is then, any other at its
+// own place.
+fn writeFile(file: Shared<Bytes>,
+             appends: Bool): File =
+  let kept = Shared(b"")
+  let at = Shared(0)
+  let isOpen = Shared(true)
+  .reader() =>
+    bug("a file opened for writing has no reader")
+  .writer() =>
+    storing(file, appends, kept, at, isOpen)
+  .readAt(offset, max) =>
+    bytesAt(put(file.value, appends, at.value,
+      kept.value), offset, max)
+  .size() =>
+    put(file.value, appends, at.value,
+      kept.value).size
+  .close() =>
+    store(file, appends, kept, at)
+    isOpen.update(_ => false)
+
+// The bytes of a file after `more` is written.
+fn put(old: Bytes, appends: Bool, at: Int,
+       more: Bytes): Bytes =
+  if more.isEmpty then return old
+  if appends or at == old.size then
+    return old + more
+  // past the end of a file that was cut there are
+  // zeros
+  let head =
+    if at > old.size then
+      old + "\0".repeat(at - old.size).bytes
+    else old[0..at]
+  let end = at + more.size
+  let rest =
+    if end < old.size then old[end..old.size]
+    else b""
+  head + more + rest
+
+fn store(file: Shared<Bytes>, appends: Bool,
+         kept: Shared<Bytes>, at: Shared<Int>) =
+  var more = b""
+  kept.update(b =>
+    more = b
+    b"")
+  var from = 0
+  at.update(n =>
+    from = n
+    n + more.size)
+  file.update(old =>
+    put(old, appends, from, more))
+
+// a writer that reaches the file at flush
+fn storing(file: Shared<Bytes>, appends: Bool,
+           kept: Shared<Bytes>, at: Shared<Int>,
+           isOpen: Shared<Bool>): Writer =
+  .write(data) =>
+    if not isOpen.value then exit io(Closed)
+    kept.update(b => b + data)
+  .flush() =>
+    if not isOpen.value then exit io(Closed)
+    store(file, appends, kept, at)
