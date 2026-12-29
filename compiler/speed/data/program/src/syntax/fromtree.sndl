@@ -1,0 +1,1234 @@
+// src/syntax/fromtree.sndl
+// The typed tree, built from the lossless tree by
+// a pass of its own. The parser decided the
+// shape; this pass only reads it, part by part at
+// their fixed places. A missing or skipped node
+// becomes a hole.
+
+import source
+import source { Range }
+
+// What every step of the pass reads.
+data Ctx = (
+  text: Str,
+  bytes: Bytes,
+  toks: List<Token>,
+  starts: List<Int>,
+  tags: Map<Int, Tag>,
+)
+
+/// The typed tree of a parse.
+///
+/// @param(p) The parse.
+/// @param(text) The text that was parsed.
+/// @returns The typed tree.
+pub fn typedTree(p: Parsed, text: Str): FileTree =
+  let cx = Ctx(text, text.bytes, p.tokens, p.starts, p.tags)
+  var decls: List<Decl> = []
+  var md: Option<DocComment> = None
+  for k in kidsOf(p.tree)
+    if isLeaf(k) then continue
+    if kindOf(k) == SynModuleDoc then md = Some(docOf(cx, k))
+    else decls .= push(declOf(cx, k))
+  FileTree(Range(0, text.byteSize), md, decls)
+
+// ---- places ----
+
+fn noRange(): Range = Range(-1, -1)
+
+// The index of the first significant token of a
+// tree, or -1.
+fn firstMain(t: Syntax): Int =
+  match t
+    Leaf(_, _, m) => m
+    Node(_, ks) =>
+      for k in ks
+        let m = firstMain(k)
+        if m >= 0 then return m
+      -1
+
+fn lastMain(t: Syntax): Int =
+  match t
+    Leaf(_, _, m) => m
+    Node(_, ks) =>
+      var i = ks.size - 1
+      while i >= 0
+        let m = lastMain(ks[i])
+        if m >= 0 then return m
+        i -= 1
+      -1
+
+fn startOf(cx: Ctx, t: Syntax): Int =
+  let m = firstMain(t)
+  if m < 0 then -1 else cx.toks[m].start
+
+fn endOf(cx: Ctx, t: Syntax): Int =
+  let m = lastMain(t)
+  if m < 0 then -1 else cx.toks[m].end
+
+// The range from the first significant token to
+// the last; none for a tree without one.
+fn rangeOf(cx: Ctx, t: Syntax): Range =
+  let s = startOf(cx, t)
+  if s < 0 then noRange() else Range(s, endOf(cx, t))
+
+// The start of the first significant token at or
+// after an offset.
+fn nextStart(cx: Ctx, at: Int): Int =
+  if at < 0 then return -1
+  var lo = 0
+  var hi = cx.starts.size
+  while lo < hi
+    let mid = (lo + hi) / 2
+    if cx.starts[mid] < at then lo = mid + 1 else hi = mid
+  if lo < cx.starts.size then cx.starts[lo] else cx.text.byteSize
+
+// The place of part i of t: its start, or for a
+// part that is not written, the next token after
+// what stands before it.
+fn placeOf(cx: Ctx, t: Syntax, i: Int): Int =
+  let ks = kidsOf(t)
+  var n = -1
+  var at = -1
+  var k = 0
+  while k < ks.size and at < 0
+    if not isLeaf(ks[k]) then
+      n += 1
+      if n == i then at = k
+    k += 1
+  if at < 0 then return nextStart(cx, endOf(cx, t))
+  let s = startOf(cx, ks[at])
+  if s >= 0 then return s
+  var j = at - 1
+  while j >= 0
+    let e = endOf(cx, ks[j])
+    if e >= 0 then return nextStart(cx, e)
+    j -= 1
+  -1
+
+fn tokenText(cx: Ctx, m: Int): Str =
+  if m < 0 then "" else cx.text[cx.toks[m].start..cx.toks[m].end]
+
+fn leafTextOf(cx: Ctx, t: Syntax): Str =
+  match t
+    Leaf(_, _, m) => tokenText(cx, m)
+    Node(_, _) => ""
+
+fn leafStart(cx: Ctx, t: Syntax): Int =
+  match t
+    Leaf(_, _, m) => if m >= 0 then cx.toks[m].start else -1
+    Node(_, _) => -1
+
+// The leaves of t itself that hold a token.
+fn ownLeaves(t: Syntax): List<Syntax> =
+  var out: List<Syntax> = []
+  for k in kidsOf(t)
+    match k
+      Leaf(_, _, m) => if m >= 0 then out .= push(k)
+      Node(_, _) => ()
+  out
+
+// The offset of a leaf of t itself with this
+// text, or -1.
+fn ownAt(cx: Ctx, t: Syntax, s: Str): Int =
+  for k in ownLeaves(t)
+    if leafTextOf(cx, k) == s then return leafStart(cx, k)
+  -1
+
+fn hasOwn(cx: Ctx, t: Syntax, s: Str): Bool = ownAt(cx, t, s) >= 0
+
+fn firstOwnAt(cx: Ctx, t: Syntax): Int =
+  let ls = ownLeaves(t)
+  if ls.isEmpty then -1 else leafStart(cx, ls[0])
+
+// The operator of a node: its first own leaf.
+fn operator(cx: Ctx, t: Syntax): (Str, Int) =
+  let ls = ownLeaves(t)
+  if ls.isEmpty then ("", -1)
+  else (leafTextOf(cx, ls[0]), leafStart(cx, ls[0]))
+
+// A name: the texts of t's leaves joined.
+fn identOf(cx: Ctx, t: Syntax): Ident =
+  var parts: List<Str> = []
+  for k in kidsOf(t)
+    parts .= push(leafTextOf(cx, k))
+  Ident(parts.join(""), rangeOf(cx, t))
+
+fn noIdent(): Ident = Ident("", noRange())
+
+// ---- doc comments and annotations ----
+
+fn docOf(cx: Ctx, t: Syntax): DocComment =
+  var lines: List<Str> = []
+  var ranges: List<Range> = []
+  var indices: List<Int> = []
+  var from = -1
+  var to = -1
+  collectLines(cx, t, !lines, !ranges, !indices, !from, !to)
+  var summary: List<Str> = []
+  var tags: List<DocTag> = []
+  var open: Option<DocTag> = None
+  var i = 0
+  while i < lines.size
+    let l = lines[i]
+    if l.trim.startsWith("@") and cx.tags.has(indices[i]) then
+      if open is Some(d) then tags .= push(d)
+      open = Some(tagOf(cx, indices[i], ranges[i]))
+    else if open is Some(d) then
+      // a line below a tag goes on with it, its
+      // indentation kept
+      open = Some(d with (text: if d.text == "" then l else d.text + "\n" + l))
+    else summary .= push(l)
+    i += 1
+  if open is Some(d) then tags .= push(d)
+  DocComment(Range(from, to), lines.join("\n"), summary.join("\n").trim, tags)
+
+// The doc lines under t, with `///` and one blank
+// taken off, and the range of all its tokens.
+fn collectLines(cx: Ctx, t: Syntax, lines: !List<Str>,
+                ranges: !List<Range>, indices: !List<Int>,
+                from: !Int, to: !Int) =
+  match t
+    Leaf(lo, hi, _) =>
+      if hi > lo then
+        if from < 0 then from = cx.toks[lo].start
+        to = cx.toks[hi - 1].end
+      var i = lo
+      while i < hi
+        let tk = cx.toks[i]
+        if tk.kind == DocLine or tk.kind == ModuleDocLine then
+          var s = cx.text[tk.start + 3..tk.end]
+          if s.startsWith(" ") then s = s[1..]
+          lines .= push(s)
+          ranges .= push(Range(tk.start, tk.end))
+          indices .= push(i)
+        i += 1
+    Node(_, ks) =>
+      for k in ks
+        collectLines(cx, k, !lines, !ranges, !indices, !from, !to)
+
+// A tag line: its annotation, and the text after
+// it on the line.
+fn tagOf(cx: Ctx, index: Int, line: Range): DocTag =
+  let tag = cx.tags.get(index) orelse Tag(Node(SynMissing, []), [], [])
+  let sub = Ctx(cx.text, cx.bytes, tag.tokens, tag.starts, [:])
+  let a = annotationOf(sub, tag.tree)
+  let rest =
+    if a.range.end >= 0 and a.range.end < line.end then
+      cx.text[a.range.end..line.end].trim
+    else ""
+  DocTag(line, a, rest)
+
+fn annotationOf(cx: Ctx, t: Syntax): Annotation =
+  let args = partAt(t, 1)
+  let has = kindOf(args) == SynAnnotArgs
+  var out: List<Arg> = []
+  if has then
+    for a in partsOf(args)
+      out .= push(argOf(cx, a))
+  let w = partAt(t, 0)
+  let ks = kidsOf(w)
+  if ks.size == 3 and leafTextOf(cx, ks[1]) == "." then
+    // `@cli.flag`: the prefix and the name
+    let p = Ident(leafTextOf(cx, ks[0]), rangeOf(cx, ks[0]))
+    let n = Ident(leafTextOf(cx, ks[2]), rangeOf(cx, ks[2]))
+    return Annotation(rangeOf(cx, t), n, out, has, prefix: Some(p))
+  Annotation(rangeOf(cx, t), identOf(cx, w), out, has)
+
+fn annotationsOf(cx: Ctx, t: Syntax): List<Annotation> =
+  var out: List<Annotation> = []
+  for k in partsOf(t)
+    if kindOf(k) == SynAnnot then out .= push(annotationOf(cx, k))
+  out
+
+fn optDoc(cx: Ctx, t: Syntax): Option<DocComment> =
+  if kindOf(t) == SynDoc then Some(docOf(cx, t)) else None
+
+// The doc, the annotations and the modifiers of a
+// declaration.
+fn headOf(cx: Ctx, t: Syntax): Head =
+  var annots: List<Annotation> = []
+  var mods: List<Ident> = []
+  let h = partAt(t, 1)
+  for m in partsOf(h)
+    if kindOf(m) == SynAnnot then annots .= push(annotationOf(cx, m))
+    else mods .= push(identOf(cx, m))
+  let word = declWordAt(cx, t)
+  var s = startOf(cx, h)
+  if s < 0 then s = word
+  Head(Range(s, word), optDoc(cx, partAt(t, 0)), annots, mods)
+
+// The start of a declaration's own word: the
+// first token after its doc and its head.
+fn declWordAt(cx: Ctx, t: Syntax): Int =
+  var nodes = 0
+  for k in kidsOf(t)
+    if not isLeaf(k) then
+      nodes += 1
+      if nodes > 2 then return startOf(cx, k)
+    else if nodes >= 2 then
+      let s = startOf(cx, k)
+      if s >= 0 then return s
+  -1
+
+// ---- declarations ----
+
+fn declOf(cx: Ctx, t: Syntax): Decl =
+  match kindOf(t)
+    SynFn => DFn(fnOf(cx, t))
+    SynData => DData(dataOf(cx, t))
+    SynCodata => DCodata(codataOf(cx, t))
+    SynGiven => DGiven(givenOf(cx, t))
+    SynImport => DImport(importOf(cx, t))
+    SynAlias =>
+      DAlias(AliasDecl(rangeOf(cx, t), headOf(cx, t),
+        identOf(cx, partAt(t, 2)),
+        typeParamsOf(cx, partAt(t, 3), placeOf(cx, t, 3)),
+        typeOf(cx, partAt(t, 4))))
+    SynAnnotationDecl =>
+      var places: List<Ident> = []
+      for k in partsOf(partAt(t, 5))
+        places .= push(identOf(cx, k))
+      DAnnotation(AnnotationDecl(rangeOf(cx, t), headOf(cx, t),
+        identOf(cx, partAt(t, 2)),
+        paramsOf(cx, partAt(t, 3), placeOf(cx, t, 3)),
+        renameOf(cx, partAt(t, 4)), places,
+        placeOf(cx, t, 5)))
+    SynDerive =>
+      DDerive(DeriveDecl(rangeOf(cx, t), headOf(cx, t),
+        typeOf(cx, partAt(t, 2)), blockOf(cx, partAt(t, 3))))
+    SynTest =>
+      DTest(TestDecl(rangeOf(cx, t), headOf(cx, t),
+        exprOf(cx, partAt(t, 2)),
+        paramsOf(cx, partAt(t, 3), placeOf(cx, t, 3)),
+        exprOf(cx, partAt(t, 4))))
+    SynExtern => DExtern(externOf(cx, t))
+    SynTopLet => DLet(headOf(cx, t), stmtOf(cx, partAt(t, 2)))
+    SynTopStmt => DStmt(headOf(cx, t), stmtOf(cx, partAt(t, 2)))
+    SynFileAnnot =>
+      DFileAnnot(rangeOf(cx, t), annotationsOf(cx, t))
+    _ => DBroken(rangeOf(cx, t))
+
+fn typeParamsOf(cx: Ctx, t: Syntax, at: Int): TypeParams =
+  var items: List<TypeParam> = []
+  for k in partsOf(t)
+    match kindOf(k)
+      SynTypeVar =>
+        let bound = typedOf(cx, partAt(k, 1))
+        let n = identOf(cx, partAt(k, 0))
+        if hasOwn(cx, k, "const") then
+          items .= push(TPConst(rangeOf(cx, k), n, bound))
+        else
+          items .= push(TPVar(rangeOf(cx, k), hasOwn(cx, k, "unique"), n,
+            bound, hasOwn(cx, k, "pinned")))
+      SynRest =>
+        items .= push(TPRest(rangeOf(cx, k), identOf(cx, partAt(k, 0))))
+      SynArrow => items .= push(TPArrow(startOf(cx, k)))
+      _ => ()
+  TypeParams(at, items)
+
+fn paramsOf(cx: Ctx, t: Syntax, at: Int): Params =
+  var items: List<Param> = []
+  for k in partsOf(t)
+    items .= push(paramOf(cx, k))
+  Params(at, items)
+
+fn paramOf(cx: Ctx, t: Syntax): Param =
+  let r = rangeOf(cx, t)
+  match kindOf(t)
+    SynPatParam => PatternParam(r, patOf(cx, partAt(t, 0)))
+    SynParam =>
+      let d = partAt(t, 2)
+      let def =
+        if kindOf(d) == SynDefault then Some(exprOf(cx, partAt(d, 0)))
+        else None
+      PlainParam(r, identOf(cx, partAt(t, 0)), hasOwn(cx, t, ".."),
+        typedOf(cx, partAt(t, 1)), placeOf(cx, t, 1), def,
+        placeOf(cx, t, 2))
+    _ => PatternParam(r, Pat(r, PHole))
+
+// `: T` as a type, when written.
+fn typedOf(cx: Ctx, t: Syntax): Option<Type> =
+  if kindOf(t) == SynTyped then Some(typeOf(cx, partAt(t, 0))) else None
+
+fn exitsOf(cx: Ctx, t: Syntax, at: Int): Exits =
+  var items: List<ExitDecl> = []
+  for k in partsOf(t)
+    let first = partAt(k, 0)
+    let rest = kindOf(first) == SynRest
+    let n =
+      if not rest then identOf(cx, first)
+      else if partsOf(first).isEmpty then Ident("..", rangeOf(cx, first))
+      else identOf(cx, partAt(first, 0))
+    items .= push(ExitDecl(rangeOf(cx, k), n, rest, typedOf(cx, partAt(k, 1))))
+  Exits(at, items)
+
+fn needsOf(cx: Ctx, t: Syntax, at: Int): Needs =
+  var items: List<Need> = []
+  for k in partsOf(t)
+    if kindOf(k) == SynRest then
+      items .= push(NeedRest(rangeOf(cx, k), identOf(cx, partAt(k, 0))))
+    else items .= push(NeedType(typeOf(cx, k)))
+  Needs(at, items)
+
+fn fnOf(cx: Ctx, t: Syntax): FnDecl =
+  let ps = partAt(t, 4)
+  let b = partAt(t, 8)
+  let body =
+    if kindOf(b) == SynBody then Some(blockOf(cx, partAt(b, 0))) else None
+  FnDecl(rangeOf(cx, t), headOf(cx, t), identOf(cx, partAt(t, 2)),
+    typeParamsOf(cx, partAt(t, 3), placeOf(cx, t, 3)),
+    paramsOf(cx, ps, placeOf(cx, t, 4)), kindOf(ps) == SynStmtParam,
+    typedOf(cx, partAt(t, 5)), placeOf(cx, t, 5),
+    exitsOf(cx, partAt(t, 6), placeOf(cx, t, 6)),
+    needsOf(cx, partAt(t, 7), placeOf(cx, t, 7)), body, placeOf(cx, t, 8))
+
+fn dataOf(cx: Ctx, t: Syntax): DataDecl =
+  let b = partAt(t, 4)
+  let backing =
+    if kindOf(b) == SynBacking then Some(typeOf(cx, partAt(b, 0))) else None
+  // the place of the body is the `=`
+  let eq = ownAt(cx, t, "=")
+  let at = if eq >= 0 then eq else placeOf(cx, t, 6)
+  let bt = partAt(t, 6)
+  let body =
+    match kindOf(bt)
+      SynCases =>
+        var cases: List<Case> = []
+        for k in partsOf(bt)
+          cases .= push(caseOf(cx, k))
+        DCases(at, cases)
+      SynFields => DRecord(at, fieldsOf(cx, bt))
+      SynCase => DSingle(at, caseOf(cx, bt))
+      SynRefine =>
+        let p = partAt(bt, 1)
+        let pred =
+          if partsOf(bt).size > 1 then exprOf(cx, p)
+          else Expr(noRange(), EMissing)
+        DRefine(at, typeOf(cx, partAt(bt, 0)), pred)
+      _ => DNoBody(at)
+  var derives: List<Type> = []
+  for k in partsOf(partAt(t, 7))
+    derives .= push(typeOf(cx, k))
+  DataDecl(rangeOf(cx, t), headOf(cx, t), identOf(cx, partAt(t, 2)),
+    typeParamsOf(cx, partAt(t, 3), placeOf(cx, t, 3)), backing,
+    placeOf(cx, t, 4), body, derives, placeOf(cx, t, 7),
+    needsOf(cx, partAt(t, 5), placeOf(cx, t, 5)))
+
+fn caseOf(cx: Ctx, t: Syntax): Case =
+  let f = partAt(t, 3)
+  let fields =
+    if kindOf(f) == SynFields then Some(fieldsOf(cx, f)) else None
+  var number: Option<CaseNumber> = None
+  let nk = partAt(t, 4)
+  if kindOf(nk) == SynCaseNum then
+    let neg = hasOwn(cx, nk, "-")
+    // a number the parser could not read has no
+    // leaf
+    let dk = kidsOf(partAt(nk, 0))
+    let digits = if dk.isEmpty then "" else leafTextOf(cx, dk[0])
+    let at = if neg then ownAt(cx, nk, "-") else startOf(cx, partAt(nk, 0))
+    number = Some(CaseNumber(Range(at, endOf(cx, nk)),
+      (if neg then "-" else "") + digits))
+  Case(rangeOf(cx, t), optDoc(cx, partAt(t, 0)),
+    annotationsOf(cx, partAt(t, 1)), placeOf(cx, t, 1),
+    identOf(cx, partAt(t, 2)), fields, number)
+
+fn fieldsOf(cx: Ctx, t: Syntax): List<Field> =
+  var out: List<Field> = []
+  for f in partsOf(t)
+    // a missing `)` is no field
+    if kindOf(f) == SynField then
+      let n = partAt(f, 2)
+      let name = if kindOf(n) == SynWord then Some(identOf(cx, n)) else None
+      let d = partAt(f, 4)
+      let def =
+        if kindOf(d) == SynDefault then Some(exprOf(cx, partAt(d, 0)))
+        else None
+      out .= push(Field(rangeOf(cx, f), optDoc(cx, partAt(f, 0)),
+        annotationsOf(cx, partAt(f, 1)), name, typeOf(cx, partAt(f, 3)),
+        def, placeOf(cx, f, 4)))
+  out
+
+fn codataOf(cx: Ctx, t: Syntax): CodataDecl =
+  var members: List<Member> = []
+  var laws: List<Law> = []
+  for m in partsOf(partAt(t, 6))
+    if kindOf(m) == SynMember then members .= push(memberOf(cx, m))
+    else if kindOf(m) == SynLaw then
+      laws .= push(Law(rangeOf(cx, m), identOf(cx, partAt(m, 0)),
+        paramsOf(cx, partAt(m, 1), placeOf(cx, m, 1)),
+        blockOf(cx, partAt(m, 2))))
+  CodataDecl(rangeOf(cx, t), headOf(cx, t),
+    identOf(cx, partAt(t, 2)).text == "effect",
+    identOf(cx, partAt(t, 3)),
+    typeParamsOf(cx, partAt(t, 4), placeOf(cx, t, 4)),
+    needsOf(cx, partAt(t, 5), placeOf(cx, t, 5)), members,
+    placeOf(cx, t, 6), laws)
+
+fn memberOf(cx: Ctx, t: Syntax): Member =
+  let tp = partAt(t, 3)
+  let tps =
+    if kindOf(tp) == SynTypeParams then
+      Some(typeParamsOf(cx, tp, placeOf(cx, t, 3)))
+    else None
+  let pp = partAt(t, 4)
+  let ps =
+    if kindOf(pp) == SynParams then Some(paramsOf(cx, pp, placeOf(cx, t, 4)))
+    else None
+  let d = partAt(t, 8)
+  let def =
+    if kindOf(d) == SynDefault then Some(blockOf(cx, partAt(d, 0))) else None
+  Member(rangeOf(cx, t), optDoc(cx, partAt(t, 0)),
+    annotationsOf(cx, partAt(t, 1)), identOf(cx, partAt(t, 2)), tps, ps,
+    placeOf(cx, t, 4), typedOf(cx, partAt(t, 5)), placeOf(cx, t, 5),
+    exitsOf(cx, partAt(t, 6), placeOf(cx, t, 6)),
+    needsOf(cx, partAt(t, 7), placeOf(cx, t, 7)), def, placeOf(cx, t, 8))
+
+fn givenOf(cx: Ctx, t: Syntax): GivenDecl =
+  var clauses: List<Clause> = []
+  var value: Option<Expr> = None
+  var hole = false
+  for m in partsOf(partAt(t, 6))
+    match kindOf(m)
+      SynClause => clauses .= push(clauseOf(cx, m))
+      SynGivenValue => value = Some(exprOf(cx, partAt(m, 0)))
+      SynHole => hole = true
+      _ => ()
+  let nm = partAt(t, 4)
+  let name =
+    if kindOf(nm) == SynGivenName then Some(identOf(cx, partAt(nm, 0)))
+    else None
+  GivenDecl(rangeOf(cx, t), headOf(cx, t),
+    typeParamsOf(cx, partAt(t, 2), placeOf(cx, t, 2)),
+    typeOf(cx, partAt(t, 3)),
+    needsOf(cx, partAt(t, 5), placeOf(cx, t, 5)), clauses,
+    placeOf(cx, t, 6), value, hole, name: name)
+
+fn clauseOf(cx: Ctx, t: Syntax): Clause =
+  let pp = partAt(t, 2)
+  let ps =
+    if kindOf(pp) == SynParams then Some(paramsOf(cx, pp, placeOf(cx, t, 2)))
+    else None
+  Clause(rangeOf(cx, t), optDoc(cx, partAt(t, 0)), identOf(cx, partAt(t, 1)),
+    ps, placeOf(cx, t, 2), blockOf(cx, partAt(t, 3)))
+
+fn renameOf(cx: Ctx, t: Syntax): Option<Ident> =
+  if kindOf(t) == SynRename then Some(identOf(cx, partAt(t, 0))) else None
+
+fn importOf(cx: Ctx, t: Syntax): ImportDecl =
+  var items: Option<List<ImportItem>> = None
+  let it = partAt(t, 4)
+  if kindOf(it) == SynImportItems then
+    var out: List<ImportItem> = []
+    for k in partsOf(it)
+      if kindOf(k) == SynImportAll then out .= push(IAll(rangeOf(cx, k)))
+      // a missing name or `}` is no item
+      else if kindOf(k) == SynImportItem then
+        out .= push(IName(rangeOf(cx, k), identOf(cx, partAt(k, 0)),
+          renameOf(cx, partAt(k, 1))))
+    items = Some(out)
+  ImportDecl(rangeOf(cx, t), headOf(cx, t), identOf(cx, partAt(t, 2)),
+    renameOf(cx, partAt(t, 3)), placeOf(cx, t, 3), items, placeOf(cx, t, 4))
+
+fn externOf(cx: Ctx, t: Syntax): ExternDecl =
+  var fns: List<FnDecl> = []
+  var lib: Option<Expr> = None
+  var conv = Expr(noRange(), EMissing)
+  for k in partsOf(t)
+    match kindOf(k)
+      SynStr => conv = exprOf(cx, k)
+      SynExternLib => lib = Some(exprOf(cx, partAt(k, 0)))
+      SynFn => fns .= push(fnOf(cx, k))
+      SynExternFns =>
+        for f in partsOf(k)
+          if kindOf(f) == SynFn then fns .= push(fnOf(cx, f))
+      _ => ()
+  ExternDecl(rangeOf(cx, t), headOf(cx, t),
+    identOf(cx, partAt(t, 2)).text == "export", conv, lib,
+    hasOwn(cx, t, "blocking"), fns)
+
+// ---- blocks and statements ----
+
+fn blockOf(cx: Ctx, t: Syntax): Block =
+  var stmts: List<Stmt> = []
+  if kindOf(t) == SynBlock then
+    for k in partsOf(t)
+      if varPattern(k) then stmts = stmts + splitVar(cx, k)
+      else stmts .= push(stmtOf(cx, k))
+  else if varPattern(t) then stmts = splitVar(cx, t)
+  else if kindOf(t) != SynAbsent and kindOf(t) != SynMissing then
+    stmts .= push(stmtOf(cx, t))
+  Block(rangeOf(cx, t), stmts)
+
+// A pattern where a `var` or a `use` names one.
+fn isPatternKind(k: SyntaxKind): Bool =
+  k == SynTuplePat or k == SynParenPat or k == SynNamePat or k == SynWildPat
+
+// `var (a, b) = t`
+fn varPattern(t: Syntax): Bool =
+  kindOf(t) == SynVar and isPatternKind(kindOf(partAt(t, 0)))
+
+// `var (a, b) = t` is read as `let ($a, $b) = t`,
+// then `var a = $a` and `var b = $b`.
+fn splitVar(cx: Ctx, t: Syntax): List<Stmt> =
+  let r = rangeOf(cx, t)
+  var names: List<Ident> = []
+  let p = hideNames(patOf(cx, partAt(t, 0)), !names)
+  var out = [Stmt(r, SLet(p, typedOf(cx, partAt(t, 1)), placeOf(cx, t, 1),
+    exprOf(cx, partAt(t, 2))))]
+  for n in names
+    let v = Expr(n.range, EName(Ident("$" + n.text, n.range)))
+    out .= push(Stmt(n.range, SVar(n, None, -1, v)))
+  out
+
+// The names a pattern binds, each written with a
+// `$` before it.
+fn hideNames(p: Pat, names: !List<Ident>): Pat =
+  match p.kind
+    PName(n) =>
+      if n.text.isEmpty or startsUpper(n.text) then return p
+      names .= push(n)
+      Pat(p.range, PName(Ident("$" + n.text, n.range)))
+    PTuple(items) => Pat(p.range, PTuple(hideAll(items, !names)))
+    PList(items) => Pat(p.range, PList(hideAll(items, !names)))
+    PRecord(items) => Pat(p.range, PRecord(hideAll(items, !names)))
+    PCase(n, args, hp) => Pat(p.range, PCase(n, hideAll(args, !names), hp))
+    PField(n, call, at, sub) =>
+      Pat(p.range, PField(n, call, at, hideNames(sub, !names)))
+    PCons(h, t) =>
+      let h2 = hideNames(h, !names)
+      Pat(p.range, PCons(h2, hideNames(t, !names)))
+    PAs(inner, n) =>
+      let q = hideNames(inner, !names)
+      names .= push(n)
+      Pat(p.range, PAs(q, Ident("$" + n.text, n.range)))
+    PParen(inner) => Pat(p.range, PParen(hideNames(inner, !names)))
+    _ => p
+
+fn hideAll(ps: List<Pat>, names: !List<Ident>): List<Pat> =
+  var out: List<Pat> = []
+  for p in ps
+    out .= push(hideNames(p, !names))
+  out
+
+// The first name a pattern binds, or none.
+fn firstName(p: Pat): Ident =
+  var names: List<Ident> = []
+  let _ = hideNames(p, !names)
+  if names.isEmpty then noIdent() else names[0]
+
+fn stmtOf(cx: Ctx, t: Syntax): Stmt =
+  let r = rangeOf(cx, t)
+  let k =
+    match kindOf(t)
+      SynLet =>
+        SLet(patOf(cx, partAt(t, 0)), typedOf(cx, partAt(t, 1)),
+          placeOf(cx, t, 1), exprOf(cx, partAt(t, 2)))
+      SynVar =>
+        let p = partAt(t, 0)
+        // a pattern out of a block: its first name
+        let n =
+          if isPatternKind(kindOf(p)) then firstName(patOf(cx, p))
+          else identOf(cx, p)
+        SVar(n, typedOf(cx, partAt(t, 1)), placeOf(cx, t, 1),
+          exprOf(cx, partAt(t, 2)))
+      SynUse =>
+        let p = partAt(t, 0)
+        let pat =
+          if isPatternKind(kindOf(p)) then patOf(cx, p)
+          else Pat(rangeOf(cx, p), PName(identOf(cx, p)))
+        SUse(pat, exprOf(cx, partAt(t, 1)))
+      SynDefer => SDefer(exprOf(cx, partAt(t, 0)))
+      SynWith =>
+        let b = partAt(t, 2)
+        let body = if kindOf(b) == SynBlock then Some(blockOf(cx, b)) else None
+        SWith(typeOf(cx, partAt(t, 0)), exprOf(cx, partAt(t, 1)), body,
+          placeOf(cx, t, 2))
+      SynFn => SFn(fnOf(cx, t))
+      SynClause => SClause(clauseOf(cx, t))
+      SynDelegate => SDelegate(exprOf(cx, partAt(t, 0)))
+      SynOnClause => SOnClause(onClauseOf(cx, t))
+      SynScope => SScope(identOf(cx, partAt(t, 0)), blockOf(cx, partAt(t, 1)))
+      SynStmtCall =>
+        SStmtCall(identOf(cx, partAt(t, 0)), exprOf(cx, partAt(t, 1)))
+      SynAssign =>
+        let (op, _) = operator(cx, t)
+        SAssign(if op == "" then "=" else op, exprOf(cx, partAt(t, 0)),
+          exprOf(cx, partAt(t, 1)))
+      SynAnnotated =>
+        var annots: List<Annotation> = []
+        var inner = Stmt(r, SBroken)
+        for c in partsOf(t)
+          if kindOf(c) == SynAnnot then annots .= push(annotationOf(cx, c))
+          else inner = stmtOf(cx, c)
+        SAnnotated(annots, inner)
+      SynSkipped => SBroken
+      SynMissing => SBroken
+      _ => SExpr(exprOf(cx, t))
+  Stmt(r, k)
+
+fn onClauseOf(cx: Ctx, t: Syntax): OnClause =
+  let g = partAt(t, 1)
+  let pat =
+    if kindOf(g) == SynGroup then Some(patOf(cx, partAt(g, 0)))
+    else None
+  OnClause(rangeOf(cx, t), identOf(cx, partAt(t, 0)), pat, placeOf(cx, t, 1),
+    blockOf(cx, partAt(t, 2)))
+
+// ---- expressions ----
+
+fn argOf(cx: Ctx, t: Syntax): Arg =
+  match kindOf(t)
+    SynNamedArg =>
+      Named(rangeOf(cx, t), identOf(cx, partAt(t, 0)), exprOf(cx, partAt(t, 1)))
+    SynSpread => Spread(rangeOf(cx, t), exprOf(cx, partAt(t, 0)))
+    _ => Positional(exprOf(cx, t))
+
+fn argsOf(cx: Ctx, t: Syntax): List<Arg> =
+  var out: List<Arg> = []
+  for a in partsOf(t)
+    out .= push(argOf(cx, a))
+  out
+
+fn typeArgsOf(cx: Ctx, t: Syntax): List<TypeArg> =
+  var out: List<TypeArg> = []
+  for k in partsOf(t)
+    match kindOf(k)
+      SynExits => out .= push(ArgExits(exitsOf(cx, k, startOf(cx, k))))
+      SynNeeds => out .= push(ArgNeeds(needsOf(cx, k, startOf(cx, k))))
+      SynArrow => out .= push(ArgArrow(startOf(cx, k)))
+      SynValueArg => out .= push(ArgValue(exprOf(cx, partAt(k, 0))))
+      _ => out .= push(ArgType(typeOf(cx, k)))
+  out
+
+fn optTypeArgs(cx: Ctx, t: Syntax): Option<List<TypeArg>> =
+  if kindOf(t) == SynTypeArgs then Some(typeArgsOf(cx, t)) else None
+
+fn exprsOf(cx: Ctx, t: Syntax): List<Expr> =
+  var out: List<Expr> = []
+  for k in partsOf(t)
+    out .= push(exprOf(cx, k))
+  out
+
+// The expressions of parts `from` on.
+fn exprsFrom(cx: Ctx, t: Syntax, from: Int): List<Expr> =
+  let ps = partsOf(t)
+  var out: List<Expr> = []
+  var i = from
+  while i < ps.size
+    out .= push(exprOf(cx, ps[i]))
+    i += 1
+  out
+
+// The parameters of a lambda or a block: one name
+// (`single`), or a list in parentheses.
+fn lambdaParamsOf(cx: Ctx, t: Syntax, at: Int): (Params, Bool) =
+  match kindOf(t)
+    SynWord =>
+      let n = identOf(cx, t)
+      let a = nextStart(cx, n.range.end)
+      (Params(at, [PlainParam(n.range, n, false, None, a, None, a)]), true)
+    SynLambdaParams => (paramsOf(cx, t, startOf(cx, t)), false)
+    _ => (Params(at, []), false)
+
+// The place of `.` of a dot node, or of its name
+// in a chain after `.=`.
+fn dotAt(cx: Ctx, t: Syntax, n: Ident): Int =
+  let d = ownAt(cx, t, ".")
+  if d >= 0 then d else n.range.start
+
+// The receiver; an implicit one stands at the dot.
+fn receiverOf(cx: Ctx, t: Syntax, at: Int): Expr =
+  if kindOf(t) == SynDotSelf then Expr(Range(at, at), EDotSelf)
+  else exprOf(cx, t)
+
+fn exprOf(cx: Ctx, t: Syntax): Expr =
+  let r = rangeOf(cx, t)
+  let first = partAt(t, 0)
+  let k =
+    match kindOf(t)
+      SynInt => EInt(leafTextOf(cx, kidsOf(t)[0]))
+      SynFloat => EFloat(leafTextOf(cx, kidsOf(t)[0]))
+      SynChar =>
+        let s = leafTextOf(cx, kidsOf(t)[0])
+        EChar(s, charCode(s))
+      SynBytes =>
+        let s = leafTextOf(cx, kidsOf(t)[0])
+        EBytes(s, bytesOfLiteral(s))
+      SynBool => EBool(leafTextOf(cx, kidsOf(t)[0]) == "true")
+      SynStr => return textOf(cx, t)
+      SynTemplate => ETemplate(identOf(cx, first), exprOf(cx, partAt(t, 1)))
+      SynUnit => EUnit
+      SynParen => EParen(exprOf(cx, first))
+      SynTuple => ETuple(exprsOf(cx, t))
+      SynList => EList(exprsOf(cx, t))
+      // a spread in a list literal
+      SynSpread => EUnary("..", exprOf(cx, first))
+      SynMap => EMap(exprsOf(cx, t))
+      SynPair => EPair(exprOf(cx, first), exprOf(cx, partAt(t, 1)))
+      SynHole => EHole
+      SynName => EName(Ident(leafTextOf(cx, kidsOf(t)[0]), r))
+      SynTypeApp =>
+        let ta = partAt(t, 1)
+        ETypeApp(Ident(leafTextOf(cx, kidsOf(first)[0]), rangeOf(cx, first)),
+          typeArgsOf(cx, ta), startOf(cx, ta))
+      SynShape => EShape(typeOf(cx, partAt(t, 1)))
+      SynComptime => EComptime(exprOf(cx, partAt(t, 1)))
+      SynLambda =>
+        let (ps, single) = lambdaParamsOf(cx, first, r.start)
+        ELambda(ps, single, blockOf(cx, partAt(t, 1)))
+      SynBraces =>
+        let (ps, single) = lambdaParamsOf(cx, first, r.start)
+        EBraces(ps, single, blockOf(cx, partAt(t, 1)))
+      SynCall =>
+        let a = partAt(t, 1)
+        let has = kindOf(a) == SynArgs
+        ECall(exprOf(cx, first), if has then argsOf(cx, a) else [], has,
+          exprsFrom(cx, t, 2))
+      SynDotCall =>
+        let n = identOf(cx, partAt(t, 1))
+        let at = dotAt(cx, t, n)
+        let a = partAt(t, 3)
+        let has = kindOf(a) == SynArgs
+        EDotCall(at, receiverOf(cx, first, at), n,
+          optTypeArgs(cx, partAt(t, 2)), placeOf(cx, t, 2),
+          if has then argsOf(cx, a) else [], has, exprsFrom(cx, t, 4))
+      SynDot =>
+        let n = identOf(cx, partAt(t, 1))
+        let at = dotAt(cx, t, n)
+        EDot(at, receiverOf(cx, first, at), n,
+          optTypeArgs(cx, partAt(t, 2)), placeOf(cx, t, 2))
+      SynIndex =>
+        EIndex(ownAt(cx, t, "["), exprOf(cx, first), exprOf(cx, partAt(t, 1)))
+      SynUpdate =>
+        EUpdate(ownAt(cx, t, "with"), exprOf(cx, first),
+          exprOf(cx, partAt(t, 1)))
+      SynFieldList =>
+        var sets: List<FieldSet> = []
+        for f in partsOf(t)
+          sets .= push(FieldSet(rangeOf(cx, f), identOf(cx, partAt(f, 0)),
+            exprOf(cx, partAt(f, 1))))
+        EFieldSets(sets)
+      SynBinary =>
+        let (op, at) = operator(cx, t)
+        EBinary(op, at, exprOf(cx, first), exprOf(cx, partAt(t, 1)))
+      SynChain =>
+        let ls = ownLeaves(t)
+        var ops: List<Str> = []
+        for l in ls
+          ops .= push(leafTextOf(cx, l))
+        let at = if ls.isEmpty then -1 else leafStart(cx, ls[0])
+        EChain(ops, at, exprsOf(cx, t))
+      SynUnary =>
+        let (op, _) = operator(cx, t)
+        EUnary(op, exprOf(cx, first))
+      SynIs =>
+        EIs(ownAt(cx, t, "is"), exprOf(cx, first),
+          patOf(cx, partAt(t, 1)))
+      SynRange =>
+        let (op, at) = operator(cx, t)
+        let hi = partAt(t, 1)
+        ERange(op, at, optExpr(cx, first), optExpr(cx, hi), placeOf(cx, t, 1))
+      SynDotFn => EDotFn(exprOf(cx, first))
+      SynKeyPath => EKeyPath(exprOf(cx, first))
+      SynDotSelf => EDotSelf
+      SynIf =>
+        let e = partAt(t, 2)
+        var els: Option<Expr> = None
+        if kindOf(e) == SynElse then
+          let b = partAt(e, 0)
+          els = Some(if kindOf(b) == SynIf then exprOf(cx, b)
+            else Expr(rangeOf(cx, b), EBlock(blockOf(cx, b))))
+        EIf(exprOf(cx, first), blockOf(cx, partAt(t, 1)), els,
+          placeOf(cx, t, 2))
+      SynMatch =>
+        let ps = partsOf(t)
+        var arms: List<Arm> = []
+        var i = 1
+        while i < ps.size
+          let a = ps[i]
+          if kindOf(a) == SynArm then
+            let g = partAt(a, 1)
+            let guard =
+              if kindOf(g) == SynGuard then Some(exprOf(cx, partAt(g, 0)))
+              else None
+            arms .= push(Arm(rangeOf(cx, a), patOf(cx, partAt(a, 0)), guard,
+              placeOf(cx, a, 1), blockOf(cx, partAt(a, 2))))
+          i += 1
+        let subject =
+          if ps.isEmpty then Expr(r, EMissing) else exprOf(cx, ps[0])
+        EMatch(subject, arms)
+      SynFor =>
+        EFor(patOf(cx, first), exprOf(cx, partAt(t, 1)),
+          blockOf(cx, partAt(t, 2)))
+      SynWhile => EWhile(exprOf(cx, first), blockOf(cx, partAt(t, 1)))
+      SynLoop => ELoop(blockOf(cx, first))
+      SynBreak => EBreak
+      SynContinue => EContinue
+      SynReturn => EReturn(optExpr(cx, first))
+      SynExitExpr =>
+        let g = partAt(t, 1)
+        let arg = if kindOf(g) == SynGroup then Some(exprOf(cx, partAt(g, 0)))
+          else None
+        EExit(identOf(cx, first), arg, placeOf(cx, t, 1))
+      SynBecome => EBecome(exprOf(cx, first))
+      SynHandle =>
+        let ps = partsOf(t)
+        var cls: List<HandlerClause> = []
+        var i = 1
+        while i < ps.size
+          cls .= push(handlerClauseOf(cx, ps[i]))
+          i += 1
+        let subject =
+          if ps.isEmpty then Expr(r, EMissing) else exprOf(cx, ps[0])
+        EHandle(subject, cls)
+      SynSupervise => ESupervise(blockOf(cx, first))
+      SynPar => EPar(blockOf(cx, first))
+      SynRace => ERace(blockOf(cx, first))
+      SynEither =>
+        var bs: List<Block> = []
+        for b in partsOf(t)
+          bs .= push(blockOf(cx, b))
+        EEither(bs)
+      SynSelect =>
+        var arms: List<SelectArm> = []
+        for a in partsOf(t)
+          if kindOf(a) == SynSelectArm then
+            let p = partAt(a, 0)
+            let g = partAt(a, 2)
+            let pat = if kindOf(p) == SynAbsent then None
+              else Some(patOf(cx, p))
+            let guard =
+              if kindOf(g) == SynGuard then Some(exprOf(cx, partAt(g, 0)))
+              else None
+            arms .= push(SelectArm(rangeOf(cx, a), pat,
+              exprOf(cx, partAt(a, 1)), guard, blockOf(cx, partAt(a, 3))))
+        ESelect(arms)
+      SynOrElse =>
+        EOrElse(firstOwnAt(cx, t), exprOf(cx, first), exprOf(cx, partAt(t, 1)))
+      SynOn =>
+        let ps = partsOf(t)
+        var cls: List<OnClause> = []
+        var i = 1
+        while i < ps.size
+          cls .= push(onClauseOf(cx, ps[i]))
+          i += 1
+        EOn(exprOf(cx, first), cls)
+      SynNote =>
+        ENote(ownAt(cx, t, "note"), exprOf(cx, first), exprOf(cx, partAt(t, 1)))
+      SynBlock => EBlock(blockOf(cx, t))
+      SynUnsafe => EUnsafe(exprOf(cx, first))
+      SynStmtCall => EStmt(stmtOf(cx, t))
+      other =>
+        if isStatementKind(other) then EStmt(stmtOf(cx, t)) else EMissing
+  Expr(r, k)
+
+// A part as an expression, unless it is absent.
+fn optExpr(cx: Ctx, t: Syntax): Option<Expr> =
+  if kindOf(t) == SynAbsent then None else Some(exprOf(cx, t))
+
+fn handlerClauseOf(cx: Ctx, t: Syntax): HandlerClause =
+  match kindOf(t)
+    SynClause => HOp(clauseOf(cx, t))
+    SynOnClause => HOn(onClauseOf(cx, t))
+    SynDone =>
+      let g = partAt(t, 0)
+      let pat = if kindOf(g) == SynGroup then Some(patOf(cx, partAt(g, 0)))
+        else None
+      HDone(rangeOf(cx, t), pat, placeOf(cx, t, 0), blockOf(cx, partAt(t, 1)))
+    _ => HBroken(rangeOf(cx, t))
+
+// ---- patterns ----
+
+fn patsOf(cx: Ctx, t: Syntax, from: Int): List<Pat> =
+  let ps = partsOf(t)
+  var out: List<Pat> = []
+  var i = from
+  while i < ps.size
+    out .= push(patOf(cx, ps[i]))
+    i += 1
+  out
+
+fn patOf(cx: Ctx, t: Syntax): Pat =
+  let r = rangeOf(cx, t)
+  let first = partAt(t, 0)
+  let k =
+    match kindOf(t)
+      SynWildPat => PWild
+      SynNamePat => PName(identOf(cx, first))
+      SynLitPat => PLit(hasOwn(cx, t, "-"), exprOf(cx, first))
+      SynRangePat =>
+        let (op, at) = operator(cx, t)
+        PRange(op, at, patOf(cx, first), patOf(cx, partAt(t, 1)))
+      SynCasePat =>
+        PCase(identOf(cx, first), patsOf(cx, t, 1), hasOwn(cx, t, "("))
+      SynParenPat => PParen(patOf(cx, first))
+      SynTuplePat => PTuple(patsOf(cx, t, 0))
+      SynUnitPat => PUnit
+      SynListPat => PList(patsOf(cx, t, 0))
+      SynRecordPat => PRecord(patsOf(cx, t, 0))
+      SynRestPat =>
+        PRest(if partsOf(t).isEmpty then None else Some(identOf(cx, first)))
+      SynFieldPat =>
+        PField(identOf(cx, first), None, -1, patOf(cx, partAt(t, 1)))
+      SynCallFieldPat =>
+        let a = partAt(t, 1)
+        PField(identOf(cx, first), Some(exprsOf(cx, a)), startOf(cx, a),
+          patOf(cx, partAt(t, 2)))
+      SynConsPat => PCons(patOf(cx, first), patOf(cx, partAt(t, 1)))
+      SynAltPat => PAlt(patsOf(cx, t, 0))
+      SynAsPat =>
+        let right = partAt(t, 1)
+        let n =
+          if kindOf(right) == SynNamePat then identOf(cx, partAt(right, 0))
+          else noIdent()
+        PAs(patOf(cx, first), n)
+      _ => PHole
+  Pat(r, k)
+
+// ---- types ----
+
+fn typeOf(cx: Ctx, t: Syntax): Type =
+  let r = rangeOf(cx, t)
+  let first = partAt(t, 0)
+  let k =
+    match kindOf(t)
+      SynNamedType =>
+        let a = partAt(t, 1)
+        let has = kindOf(a) == SynTypeArgs
+        TNamed(identOf(cx, first), if has then typeArgsOf(cx, a) else [], has)
+      SynListType => TList(typeOf(cx, first))
+      SynParenType =>
+        if kindOf(first) == SynNamedElem then
+          TParen(typeOf(cx, partAt(first, 1)))
+        else TParen(typeOf(cx, first))
+      SynTupleType =>
+        var elems: List<Type> = []
+        var names: List<Option<Ident>> = []
+        for e in partsOf(t)
+          if kindOf(e) == SynNamedElem then
+            elems .= push(typeOf(cx, partAt(e, 1)))
+            names .= push(Some(identOf(cx, partAt(e, 0))))
+          else
+            elems .= push(typeOf(cx, e))
+            names .= push(None)
+        TTuple(elems, names)
+      SynUnitType => TUnit
+      SynFnType =>
+        let ps = partsOf(t)
+        var rests: List<Ident> = []
+        var i = 2
+        while i < ps.size and kindOf(ps[i]) == SynRest
+          rests .= push(identOf(cx, partAt(ps[i], 0)))
+          i += 1
+        TFn(typeOf(cx, first), typeOf(cx, partAt(t, 1)), rests,
+          exitsOf(cx, partAt(t, i), placeOf(cx, t, i)),
+          needsOf(cx, partAt(t, i + 1), placeOf(cx, t, i + 1)))
+      SynBlockType =>
+        let ps = partsOf(t)
+        let bare = ps.size < 2 or kindOf(ps[1]) != SynExits
+        let result = if kindOf(first) == SynAbsent then None
+          else Some(typeOf(cx, first))
+        let exits = if bare then Exits(-1, [])
+          else exitsOf(cx, ps[1], placeOf(cx, t, 1))
+        let needs = if bare then Needs(-1, [])
+          else needsOf(cx, partAt(t, 2), placeOf(cx, t, 2))
+        let afterAt = if bare then 1 else 3
+        let after =
+          if ps.size > afterAt then
+            Some(needsOf(cx, ps[afterAt], placeOf(cx, t, afterAt)))
+          else None
+        TBlock(result, placeOf(cx, t, 0), bare, exits, needs, after)
+      SynKeep => TKeep(hasOwn(cx, t, "unique"), typeOf(cx, first))
+      SynWithRest =>
+        let rest = partAt(t, 1)
+        if kindOf(rest) == SynNamedType then
+          let named = typeOf(cx, rest)
+          match named.kind
+            TNamed(n, args, _) => TWithRest(typeOf(cx, first), n, args)
+            _ => THole
+        else TWithRest(typeOf(cx, first), identOf(cx, rest), [])
+      SynRefType => TRef(typeOf(cx, first))
+      SynSliceType => TSlice(typeOf(cx, first))
+      SynInOutType => TInOut(typeOf(cx, first))
+      SynByType => TBy(typeOf(cx, first), identOf(cx, partAt(t, 1)))
+      SynRest => TRest(identOf(cx, first))
+      SynNumType => TNum(leafTextOf(cx, kidsOf(t)[0]))
+      _ => THole
+  Type(r, k)
+
+// ---- text literals ----
+
+fn hexValue(c: Char): Int =
+  if c >= '0' and c <= '9' then c.code.toInt - 48
+  else if c >= 'a' and c <= 'f' then c.code.toInt - 87
+  else if c >= 'A' and c <= 'F' then c.code.toInt - 55
+  else -1
+
+// The characters of a text with its escapes read.
+// A wrong escape, which the lexer reported, stands
+// for its character.
+fn unescapeChars(cs: List<Char>): List<Char> =
+  var out: List<Char> = []
+  var i = 0
+  while i < cs.size
+    let c = cs[i]
+    if c != '\\' or i + 1 >= cs.size then
+      out .= push(c)
+      i += 1
+    else
+      let e = cs[i + 1]
+      i += 2
+      if e == 'n' then out .= push('\n')
+      else if e == 'r' then out .= push('\r')
+      else if e == 't' then out .= push('\t')
+      else if e == '0' then out .= push('\0')
+      else if e == 'u' and i < cs.size and cs[i] == '{' then
+        var v = 0
+        i += 1
+        while i < cs.size and hexValue(cs[i]) >= 0
+          v = v * 16 + hexValue(cs[i])
+          i += 1
+        if i < cs.size and cs[i] == '}' then i += 1
+        out .= push(charOfCode(v))
+      else out .= push(e)
+  out
+
+fn unescape(s: Str): Str =
+  if s.contains("\\") then Str(unescapeChars(s.chars.toList)) else s
+
+// The character of a code, or NUL for one that is
+// no character.
+fn charOfCode(v: Int): Char =
+  if v < 0 or v > 0x10FFFF then return '\0'
+  char(v.toU32) orelse '\0'
+
+// The code of a character literal, or of a byte
+// literal `b'x'`.
+fn charCode(s: Str): Int =
+  if s.startsWith("b'") then
+    let n = s.byteSize
+    let inner = if n > 3 and s.endsWith("'") then s[2..n - 1] else s[2..]
+    let v = bytesOfLiteral("b\"" + inner + "\"")
+    return if v.isEmpty then 0 else v[0]
+  let cs = s.chars.toList
+  if cs.size < 3 then return 0
+  let inner = unescapeChars(cs[1..cs.size - 1])
+  if inner.isEmpty then 0 else inner[0].code.toInt
+
+// The bytes of a bytes literal `b"..."`.
+fn bytesOfLiteral(s: Str): List<Int> =
+  let cs = s.chars.toList
+  var out: List<Int> = []
+  let n = if cs.size > 2 and cs[cs.size - 1] == '"' then cs.size - 1
+    else cs.size
+  var i = 2
+  while i < n
+    let c = cs[i]
+    if c == '\\' and i + 1 < n then
+      let e = cs[i + 1]
+      // a literal cut short has fewer digits
+      if e == 'x' and i + 3 < n then
+        out .= push(hexValue(cs[i + 2]) * 16 + hexValue(cs[i + 3]))
+        i += 4
+      else
+        let one = unescapeChars(cs[i..i + 2])
+        out .= push(one[0].code.toInt)
+        i += 2
+    else
+      out .= push(c.code.toInt)
+      i += 1
+  out
+
+// Drops a "\r" before each "\n".
+fn dropReturns(s: Str): Str =
+  if s.contains("\r\n") then s.split("\r\n").join("\n") else s
+
+fn textOf(cx: Ctx, t: Syntax): Expr =
+  let ks = kidsOf(t)
+  let open = leafTextOf(cx, ks[0])
+  let raw = open.startsWith("r")
+  let triple = open.contains("\"\"\"")
+  let q =
+    if raw and triple then QuoteRawTriple
+    else if raw then QuoteRaw
+    else if triple then QuoteTriple
+    else QuotePlain
+  var pieces: List<Syntax> = []
+  for k in ks
+    if kindOf(k) == SynText or kindOf(k) == SynSplice then pieces .= push(k)
+  // in a """ literal, the blanks before the closing
+  // quotes are its indentation, not its text
+  var indent = 0
+  if triple and not pieces.isEmpty then
+    let l = pieces[pieces.size - 1]
+    if kindOf(l) == SynText then
+      let s = leafTextOf(cx, kidsOf(l)[0])
+      if not s.endsWith("\n") and s.trim == "" and closed(cx, t) then
+        indent = s.charSize
+        pieces = pieces[0..pieces.size - 1]
+  // the last line with text has no line break
+  var lastLine = -1
+  var j = 0
+  while j < pieces.size
+    let p = pieces[j]
+    if kindOf(p) == SynText and leafTextOf(cx, kidsOf(p)[0]).endsWith("\n") then
+      lastLine = j
+    j += 1
+  var parts: List<TextPart> = []
+  var i = 0
+  while i < pieces.size
+    let p = pieces[i]
+    if kindOf(p) == SynSplice then parts .= push(spliceOf(cx, p))
+    else
+      let s = leafTextOf(cx, kidsOf(p)[0])
+      let pr = rangeOf(cx, p)
+      if not triple then
+        parts .= push(Piece(pr, s, if raw then dropReturns(s) else unescape(s)))
+      else
+        parts .= push(Piece(pr, s, lineValue(cx, s, pr, indent, raw,
+          i != lastLine)))
+    i += 1
+  Expr(rangeOf(cx, t), EText(q, parts))
+
+// The value of a line of a """ literal: its
+// indentation taken off when it starts a line, its
+// line break kept unless it is the last line.
+fn lineValue(cx: Ctx, s: Str, r: Range, indent: Int, raw: Bool,
+             keepBreak: Bool): Str =
+  var v = s
+  if r.start == 0 or cx.bytes[r.start - 1].toInt == 10 then
+    let cs = v.chars.toList
+    var cut = 0
+    while cut < indent and cut < cs.size and cs[cut] == ' '
+      cut += 1
+    v = Str(cs[cut..])
+  var nl = false
+  if v.endsWith("\n") then
+    v = v[0..v.byteSize - 1]
+    while v.endsWith("\r")
+      v = v[0..v.byteSize - 1]
+    nl = keepBreak
+  if not raw then v = unescape(v)
+  if nl then v + "\n" else v
+
+fn closed(cx: Ctx, t: Syntax): Bool =
+  let ks = kidsOf(t)
+  let l = ks[ks.size - 1]
+  isLeaf(l) and lastMain(l) >= 0 and cx.toks[lastMain(l)].kind == QuoteClose
+
+fn spliceOf(cx: Ctx, t: Syntax): TextPart =
+  let r = rangeOf(cx, t)
+  var e = Expr(r, EMissing)
+  var spec: Option<Ident> = None
+  var first = true
+  for k in partsOf(t)
+    match kindOf(k)
+      SynSpec => spec = Some(identOf(cx, k))
+      SynSkipped => ()
+      SynAbsent => ()
+      SynMissing => if first then e = Expr(r, EMissing)
+      _ => if first then e = exprOf(cx, k)
+    first = false
+  Insert(r, e, spec)

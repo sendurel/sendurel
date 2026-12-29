@@ -1,0 +1,608 @@
+// src/syntax/lexer.sndl
+// The lexer: the text cut into tokens, trivia
+// included. A text literal is cut into its pieces,
+// and the code of each insertion into its own
+// tokens. What cannot be read becomes a token of
+// kind `Unknown` with a message, and the lexer
+// goes on. Layout is not worked out here: the
+// parser reads it from the places of the tokens.
+
+import source
+import source { Range, Message }
+
+/// The tokens of a text and the lexer's
+/// messages. The last token is `EndOfText`.
+pub data Lexed = (tokens: List<Token>, messages: List<Message>)
+
+// What every step of the lexer reads.
+data Scanner = (text: Str, bytes: Bytes, size: Int)
+
+// The byte at an offset, or -1 outside the text.
+fn byteAt(sc: Scanner, at: Int): Int =
+  if at >= 0 and at < sc.size then sc.bytes[at].toInt else -1
+
+fn isAsciiLetter(c: Int): Bool =
+  (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+
+fn isDecimal(c: Int): Bool = c >= 48 and c <= 57
+
+fn isWordByte(c: Int): Bool =
+  isAsciiLetter(c) or isDecimal(c) or c == 95
+
+fn isHexByte(c: Int): Bool =
+  isDecimal(c) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+
+// The bytes of the UTF-8 sequence a byte starts.
+fn utf8Length(c: Int): Int =
+  if c >= 0xF0 then 4
+  else if c >= 0xE0 then 3
+  else if c >= 0xC0 then 2
+  else 1
+
+// A hidden direction control at an offset: one of
+// U+200E, U+200F, U+202A to U+202E and U+2066 to
+// U+2069, all three bytes long.
+fn directionControlAt(sc: Scanner, at: Int): Bool =
+  if byteAt(sc, at) != 0xE2 then return false
+  let b1 = byteAt(sc, at + 1)
+  let b2 = byteAt(sc, at + 2)
+  if b1 == 0x80 then
+    b2 == 0x8E or b2 == 0x8F or (b2 >= 0xAA and b2 <= 0xAE)
+  else b1 == 0x81 and b2 >= 0xA6 and b2 <= 0xA9
+
+fn emit(toks: !List<Token>, k: TokenKind, start: Int, end: Int) =
+  toks .= push(Token(k, start, end))
+
+fn note(msgs: !List<Message>, start: Int, end: Int, text: Str) =
+  msgs .= push(source.error(Range(start, end), text))
+
+/// The tokens of a whole text.
+///
+/// @param(text) The text to read.
+/// @returns The tokens and the messages.
+pub fn lex(text: Str): Lexed =
+  lexRange(text, 0, text.byteSize)
+
+// The tokens of the bytes `from` up to `to` of a
+// text, with offsets into the whole text. The
+// tokens start with a byte order mark only when
+// `from` is 0.
+fn lexRange(text: Str, from: Int, to: Int): Lexed =
+  let sc = Scanner(text, text.bytes, to)
+  var toks: List<Token> = []
+  var msgs: List<Message> = []
+  var at = from
+  if (from == 0 and byteAt(sc, 0) == 0xEF
+      and byteAt(sc, 1) == 0xBB and byteAt(sc, 2) == 0xBF) then
+    emit(!toks, ByteOrderMark, 0, 3)
+    at = 3
+  scanTokens(sc, !at, !toks, !msgs, false, to)
+  emit(!toks, EndOfText, to, to)
+  Lexed(toks, msgs)
+
+// Reads tokens up to `limit`. The code of an
+// insertion (`inCode`) ends before a `}` or a `:`
+// that no bracket of its own encloses.
+fn scanTokens(sc: Scanner, at: !Int, toks: !List<Token>,
+              msgs: !List<Message>, inCode: Bool, limit: Int) =
+  // nothing but blanks yet on this line
+  var fresh = not inCode
+  var depth = 0
+  while at < limit
+    let c = byteAt(sc, at)
+    let start = at
+    if c == 10 then
+      at += 1
+      emit(!toks, LineBreak, start, at)
+      fresh = true
+    else if c == 13 and byteAt(sc, at + 1) == 10 then
+      at += 2
+      emit(!toks, LineBreak, start, at)
+      fresh = true
+    else if c == 13 then
+      at += 1
+      emit(!toks, Unknown, start, at)
+      note(!msgs, start, at, "unexpected character '\\r'")
+    else if c == 32 or c == 9 then
+      while at < limit and (byteAt(sc, at) == 32 or byteAt(sc, at) == 9)
+        if byteAt(sc, at) == 9 and fresh then
+          note(!msgs, at, at + 1,
+            "a tab in indentation; indent with spaces")
+        at += 1
+      emit(!toks, Blank, start, at)
+    else if c == 47 and byteAt(sc, at + 1) == 47 then
+      scanComment(sc, !at, !toks, !msgs)
+    else
+      if inCode and depth == 0 then
+        if c == 125 then return
+        if c == 58 and byteAt(sc, at + 1) != 58 then return
+      if inCode then
+        if c == 40 or c == 91 or c == 123 then depth += 1
+        if c == 41 or c == 93 or c == 125 then depth -= 1
+      fresh = false
+      scanToken(sc, !at, !toks, !msgs)
+
+// `//`, `///` or `//!` up to the line break.
+// `////` is a plain comment.
+fn scanComment(sc: Scanner, at: !Int, toks: !List<Token>,
+               msgs: !List<Message>) =
+  let start = at
+  let c2 = byteAt(sc, at + 2)
+  let k =
+    if c2 == 47 and byteAt(sc, at + 3) != 47 then DocLine
+    else if c2 == 33 then ModuleDocLine
+    else Comment
+  while at < sc.size and byteAt(sc, at) != 10
+    if byteAt(sc, at) == 13 and byteAt(sc, at + 1) == 10 then break
+    if directionControlAt(sc, at) then
+      note(!msgs, at, at + 3,
+        "a hidden direction control character in a comment")
+    at += 1
+  emit(!toks, k, start, at)
+
+// One token at `at`, or all the pieces of a text
+// literal.
+fn scanToken(sc: Scanner, at: !Int, toks: !List<Token>,
+             msgs: !List<Message>) =
+  let start = at
+  let c = byteAt(sc, at)
+  let c1 = byteAt(sc, at + 1)
+  if isAsciiLetter(c) or c == 95 then
+    // r"..", r#".."#, b"..", b'.'
+    if c == 114 and (c1 == 34 or (c1 == 35
+        and (byteAt(sc, at + 2) == 34 or byteAt(sc, at + 2) == 35))) then
+      scanRaw(sc, !at, !toks, !msgs)
+    else if c == 98 and c1 == 34 then
+      scanBytes(sc, !at, !toks, !msgs)
+    else if c == 98 and c1 == 39 then
+      scanQuoted(sc, !at, !toks, !msgs, true)
+    else
+      while at < sc.size and isWordByte(byteAt(sc, at))
+        at += 1
+      let k =
+        if reservedWords.has(sc.text[start..at]) then Reserved
+        else Word
+      emit(!toks, k, start, at)
+    return
+  if isDecimal(c) then
+    scanNumber(sc, !at, !toks, !msgs)
+    return
+  if c == 34 then
+    scanText(sc, !at, !toks, !msgs)
+    return
+  if c == 39 then
+    scanQuoted(sc, !at, !toks, !msgs, false)
+    return
+  if directionControlAt(sc, at) then
+    at += 3
+    emit(!toks, Unknown, start, at)
+    note(!msgs, start, at, "a hidden direction control character")
+    return
+  let n = symbolLength(sc, at)
+  if n > 0 then
+    at += n
+    emit(!toks, Symbol, start, at)
+    return
+  at += utf8Length(c)
+  if at > sc.size then at = sc.size
+  emit(!toks, Unknown, start, at)
+  if c == 36 then
+    note(!msgs, start, at, "'$' is reserved for generated names")
+  else
+    note(!msgs, start, at,
+      "unexpected character '{sc.text[start..at]}'")
+
+// ---- symbols ----
+
+// The length of the longest symbol at `at`, or 0.
+// The symbols:
+//   ... ..= .. .= .  +%= += +% +  -%= -> -= -% -
+//   *%= **= ** *= *% *  <<= <= << <  >>= >= >> >
+//   :: :  == => =  != !  /= /  %= %  |= |  &= &
+//   ^= ^  ~ , ; ( ) [ ] { } @ #
+fn symbolLength(sc: Scanner, at: Int): Int =
+  let a = byteAt(sc, at)
+  let b = byteAt(sc, at + 1)
+  let c = byteAt(sc, at + 2)
+  match a
+    46 =>
+      if b == 46 then (if c == 46 or c == 61 then 3 else 2)
+      else if b == 61 then 2
+      else 1
+    43 | 45 =>
+      if b == 37 then (if c == 61 then 3 else 2)
+      else if b == 61 or (a == 45 and b == 62) then 2
+      else 1
+    42 =>
+      if (b == 37 or b == 42) and c == 61 then 3
+      else if b == 42 or b == 61 or b == 37 then 2
+      else 1
+    60 | 62 =>
+      if b == a then (if c == 61 then 3 else 2)
+      else if b == 61 then 2
+      else 1
+    58 => if b == 58 then 2 else 1
+    61 => if b == 61 or b == 62 then 2 else 1
+    33 | 47 | 37 | 124 | 38 | 94 => if b == 61 then 2 else 1
+    126 | 44 | 59 | 40 | 41 | 91 | 93 | 123 | 125 | 64 | 35 => 1
+    _ => 0
+
+// ---- numbers ----
+
+fn skipDigits(sc: Scanner, at: !Int) =
+  while (isDecimal(byteAt(sc, at))
+      or (byteAt(sc, at) == 95 and isDecimal(byteAt(sc, at + 1))))
+    at += 1
+
+fn scanNumber(sc: Scanner, at: !Int, toks: !List<Token>,
+              msgs: !List<Message>) =
+  let start = at
+  let base = byteAt(sc, at + 1)
+  if byteAt(sc, at) == 48 and (base == 120 or base == 98 or base == 111) then
+    at += 2
+    var count = 0
+    var reported = false
+    while isWordByte(byteAt(sc, at))
+      let d = byteAt(sc, at)
+      if d != 95 then
+        let fits =
+          if base == 120 then isHexByte(d)
+          else if base == 98 then d == 48 or d == 49
+          else d >= 48 and d <= 55
+        if not fits and not reported then
+          reported = true
+          note(!msgs, at, at + 1,
+            "'{sc.text[at..at + 1]}' is not a digit of this base")
+        count += 1
+      at += 1
+    if count == 0 then
+      note(!msgs, start, at, "a number prefix with no digits")
+    emit(!toks, IntLit, start, at)
+    return
+  // digits right after a single dot index a
+  // tuple: `p.1.0` is p, 1 and 0
+  let index = byteAt(sc, at - 1) == 46 and byteAt(sc, at - 2) != 46
+  skipDigits(sc, !at)
+  if index then
+    emit(!toks, IntLit, start, at)
+    return
+  var isFloat = false
+  if byteAt(sc, at) == 46 and isDecimal(byteAt(sc, at + 1)) then
+    isFloat = true
+    at += 1
+    skipDigits(sc, !at)
+  let e = byteAt(sc, at)
+  let e1 = byteAt(sc, at + 1)
+  if (e == 101 or e == 69) and (isDecimal(e1)
+      or ((e1 == 45 or e1 == 43) and isDecimal(byteAt(sc, at + 2)))) then
+    isFloat = true
+    at += 2
+    skipDigits(sc, !at)
+  emit(!toks, if isFloat then FloatLit else IntLit, start, at)
+  let after = byteAt(sc, at)
+  if isAsciiLetter(after) or after == 95 then
+    note(!msgs, at, at + 1,
+      "a number runs into '{sc.text[at..at + 1]}'; there are no type suffixes")
+
+// ---- escapes ----
+
+// Moves past the escape at `at` (its backslash)
+// and checks it. A bytes literal (`bytes`) also
+// takes `\xNN`.
+fn skipEscape(sc: Scanner, at: !Int, msgs: !List<Message>,
+              bytes: Bool) =
+  let start = at
+  at += 1
+  let c = byteAt(sc, at)
+  if c < 0 or c == 10 then
+    note(!msgs, start, at, "unknown escape '\\'")
+    return
+  at += utf8Length(c)
+  if bytes and c == 120 then
+    if isHexByte(byteAt(sc, at)) and isHexByte(byteAt(sc, at + 1)) then
+      at += 2
+    else note(!msgs, start, at, "\\x takes two hexadecimal digits")
+    return
+  // n r t \ " ' { 0
+  if (c == 110 or c == 114 or c == 116 or c == 92 or c == 34
+      or c == 39 or c == 123 or c == 48) then
+    return
+  if c != 117 then
+    note(!msgs, start, at,
+      "unknown escape '\\{sc.text[start + 1..at]}'")
+    return
+  if byteAt(sc, at) != 123 then
+    note(!msgs, start, at, "\\u needs braces, as in \\u\{1F600}")
+    return
+  at += 1
+  var value = 0
+  var digits = 0
+  while isHexByte(byteAt(sc, at))
+    let d = byteAt(sc, at)
+    let x =
+      if isDecimal(d) then d - 48
+      else if d >= 97 then d - 87
+      else d - 55
+    if digits < 7 then value = value * 16 + x
+    digits += 1
+    at += 1
+  if byteAt(sc, at) != 125 or digits < 1 or digits > 6 then
+    note(!msgs, start, at,
+      "\\u\{...} holds one to six hexadecimal digits")
+    return
+  at += 1
+  if value > 0x10FFFF or (value >= 0xD800 and value <= 0xDFFF) then
+    note(!msgs, start, at, "\\u\{...} is not a Unicode scalar value")
+
+// ---- text literals ----
+
+fn piece(toks: !List<Token>, from: Int, to: Int) =
+  if to > from then emit(!toks, TextPiece, from, to)
+
+// `"..."` on one line, or `"""` over lines.
+fn scanText(sc: Scanner, at: !Int, toks: !List<Token>,
+            msgs: !List<Message>) =
+  if byteAt(sc, at + 1) == 34 and byteAt(sc, at + 2) == 34 then
+    scanLines(sc, !at, !toks, !msgs, at, false, 0)
+    return
+  let start = at
+  at += 1
+  emit(!toks, QuoteOpen, start, at)
+  var from = at
+  loop
+    let c = byteAt(sc, at)
+    if c < 0 or c == 10 then
+      piece(!toks, from, at)
+      note(!msgs, start, start + 1,
+        "a string literal is not closed on its line")
+      return
+    if c == 34 then
+      piece(!toks, from, at)
+      emit(!toks, QuoteClose, at, at + 1)
+      at += 1
+      return
+    if c == 92 then skipEscape(sc, !at, !msgs, false)
+    else if directionControlAt(sc, at) then
+      note(!msgs, at, at + 3,
+        "a hidden direction control character in a string; write it as an " +
+        "escape")
+      at += 3
+    else if c == 123 then
+      piece(!toks, from, at)
+      scanSplice(sc, !at, !toks, !msgs, sc.size)
+      from = at
+    else at += 1
+
+// `{code}` or `{code:spec}` at `at`. In a `"""`
+// literal the insertion ends with its line:
+// `limit` is the end of the line.
+fn scanSplice(sc: Scanner, at: !Int, toks: !List<Token>,
+              msgs: !List<Message>, limit: Int) =
+  let start = at
+  emit(!toks, SpliceOpen, at, at + 1)
+  at += 1
+  let first = toks.size
+  scanTokens(sc, !at, !toks, !msgs, true, limit)
+  var empty = true
+  var k = first
+  while k < toks.size and empty
+    if not isTrivia(toks[k].kind) then empty = false
+    k += 1
+  if empty and byteAt(sc, at) == 125 then
+    note(!msgs, start, at + 1,
+      "an empty insertion; write \\\{ for a brace")
+  if byteAt(sc, at) == 58 and at < limit then
+    let s = at
+    while at < limit and byteAt(sc, at) != 125 and byteAt(sc, at) != 10
+      at += 1
+    emit(!toks, FormatSpec, s, at)
+  if byteAt(sc, at) == 125 and at < limit then
+    emit(!toks, SpliceClose, at, at + 1)
+    at += 1
+    return
+  note(!msgs, start, start + 1, "an insertion is not closed with '}'")
+
+fn endOfLine(sc: Scanner, from: Int): Int =
+  var j = from
+  while j < sc.size and byteAt(sc, j) != 10
+    j += 1
+  j
+
+// Only spaces and a carriage return up to the end
+// of the line, and tabs too when `tabs`.
+fn restIsBlank(sc: Scanner, from: Int, tabs: Bool): Bool =
+  var j = from
+  while j < sc.size and byteAt(sc, j) != 10
+    let c = byteAt(sc, j)
+    if c != 32 and c != 13 and not (tabs and c == 9) then
+      return false
+    j += 1
+  true
+
+// `"""` and `marks` times `#` at `at`.
+fn closingAt(sc: Scanner, at: Int, marks: Int): Bool =
+  if not (byteAt(sc, at) == 34 and byteAt(sc, at + 1) == 34
+      and byteAt(sc, at + 2) == 34) then
+    return false
+  var k = 0
+  while k < marks
+    if byteAt(sc, at + 3 + k) != 35 then return false
+    k += 1
+  true
+
+// A literal over lines: `"""`, `r"""` or
+// `r#"""`. `at` is at its first quote, `start` at
+// its first byte. The opening token runs to the
+// end of its line, line break included; each line
+// of text is a piece of its own; a line whose
+// first bytes after blanks are the closing quotes
+// ends it.
+fn scanLines(sc: Scanner, at: !Int, toks: !List<Token>,
+             msgs: !List<Message>, start: Int, raw: Bool,
+             marks: Int) =
+  at += 3
+  while byteAt(sc, at) == 32
+    at += 1
+  if byteAt(sc, at) == 13 then at += 1
+  if byteAt(sc, at) != 10 then
+    // text on the line of the opening quotes: the
+    // rest of the line, line break included, is
+    // one unknown token
+    emit(!toks, QuoteOpen, start, at)
+    var e = endOfLine(sc, at)
+    note(!msgs, at, e, "the text of \"\"\" starts on the next line")
+    if e < sc.size then e += 1
+    if e > at then emit(!toks, Unknown, at, e)
+    at = e
+  else
+    at += 1
+    emit(!toks, QuoteOpen, start, at)
+  var lineStarts: List<Int> = []
+  loop
+    if at >= sc.size then
+      note(!msgs, start, start + 3, "a \"\"\" literal is not closed")
+      return
+    var j = at
+    while byteAt(sc, j) == 32
+      j += 1
+    if closingAt(sc, j, marks) then
+      checkIndents(sc, lineStarts, j - at, !msgs)
+      piece(!toks, at, j)
+      emit(!toks, QuoteClose, j, j + 3 + marks)
+      at = j + 3 + marks
+      return
+    let e = endOfLine(sc, at)
+    lineStarts .= push(at)
+    var from = at
+    while at < e
+      let c = byteAt(sc, at)
+      if not raw and c == 92 then skipEscape(sc, !at, !msgs, false)
+      else if not raw and c == 123 then
+        piece(!toks, from, at)
+        scanSplice(sc, !at, !toks, !msgs, e)
+        from = at
+      else if directionControlAt(sc, at) then
+        note(!msgs, at, at + 3,
+          "a hidden direction control character in a string; write it as " +
+          "an escape")
+        at += 3
+      else at += 1
+    if at > e then at = e
+    if at < sc.size then at += 1
+    piece(!toks, from, at)
+
+// Each line with text of a `"""` literal is
+// indented at least as far as its closing quotes.
+fn checkIndents(sc: Scanner, starts: List<Int>, indent: Int,
+                msgs: !List<Message>) =
+  for s in starts
+    var k = 0
+    while k < indent and byteAt(sc, s + k) == 32
+      k += 1
+    if k < indent and not restIsBlank(sc, s + k, true) then
+      note(!msgs, s, s + k,
+        "a line of a \"\"\" literal is indented less than its closing quotes")
+
+// `r"..."`, `r#"..."#`, and the raw forms over
+// lines, at the `r`.
+fn scanRaw(sc: Scanner, at: !Int, toks: !List<Token>,
+           msgs: !List<Message>) =
+  let start = at
+  at += 1
+  var marks = 0
+  while byteAt(sc, at) == 35
+    marks += 1
+    at += 1
+  if byteAt(sc, at) != 34 then
+    note(!msgs, start, at, "a raw string starts with r\" or r#\"")
+    emit(!toks, Unknown, start, at)
+    return
+  if (byteAt(sc, at + 1) == 34 and byteAt(sc, at + 2) == 34
+      and (marks == 0 or restIsBlank(sc, at + 3, false))) then
+    scanLines(sc, !at, !toks, !msgs, start, true, marks)
+    return
+  at += 1
+  emit(!toks, QuoteOpen, start, at)
+  let from = at
+  loop
+    if at >= sc.size then
+      piece(!toks, from, at)
+      note(!msgs, start, start + 2, "a raw string is not closed")
+      return
+    if marks == 0 and byteAt(sc, at) == 10 then
+      piece(!toks, from, at)
+      note(!msgs, start, start + 2,
+        "a raw string is not closed on its line")
+      return
+    if byteAt(sc, at) == 34 then
+      var k = 0
+      while k < marks and byteAt(sc, at + 1 + k) == 35
+        k += 1
+      if k == marks then
+        piece(!toks, from, at)
+        emit(!toks, QuoteClose, at, at + 1 + marks)
+        at += 1 + marks
+        return
+    at += 1
+
+// `b"..."`: one token.
+fn scanBytes(sc: Scanner, at: !Int, toks: !List<Token>,
+             msgs: !List<Message>) =
+  let start = at
+  at += 2
+  loop
+    let c = byteAt(sc, at)
+    if c < 0 or c == 10 then
+      note(!msgs, start, start + 2,
+        "a bytes literal is not closed on its line")
+      emit(!toks, BytesLit, start, at)
+      return
+    if c == 34 then
+      at += 1
+      emit(!toks, BytesLit, start, at)
+      return
+    if c == 92 then
+      let e = at
+      skipEscape(sc, !at, !msgs, true)
+      if byteAt(sc, e + 1) == 117 then
+        note(!msgs, e, at, "only ASCII is allowed in a bytes literal")
+    else if c >= 0x80 then
+      note(!msgs, at, at + utf8Length(c),
+        "only ASCII is allowed in a bytes literal; use \\x")
+      at += utf8Length(c)
+    else at += 1
+
+// A character `'x'`, or a byte `b'x'` (`byte`):
+// one token. A byte is one ASCII character or one
+// escape, `\xNN` among them.
+fn scanQuoted(sc: Scanner, at: !Int, toks: !List<Token>,
+              msgs: !List<Message>, byte: Bool) =
+  let start = at
+  let what = if byte then "byte" else "character"
+  at += if byte then 2 else 1
+  let c = byteAt(sc, at)
+  if c == 39 or c == 10 or c < 0 then
+    note(!msgs, start, at, "an empty {what} literal")
+    if c == 39 then at += 1
+    emit(!toks, CharLit, start, at)
+    return
+  if c == 92 then
+    let e = at
+    skipEscape(sc, !at, !msgs, byte)
+    if byte and byteAt(sc, e + 1) == 117 then
+      note(!msgs, e, at, "only ASCII is allowed in a byte literal")
+  else
+    if byte and c >= 0x80 then
+      note(!msgs, at, at + utf8Length(c),
+        "only ASCII is allowed in a byte literal; use \\x")
+    at += utf8Length(c)
+  if at > sc.size then at = sc.size
+  if byteAt(sc, at) != 39 then
+    let m =
+      if byte then "a byte literal holds exactly one byte"
+      else "a character literal holds exactly one scalar value"
+    note(!msgs, start, at, m)
+    emit(!toks, CharLit, start, at)
+    return
+  at += 1
+  emit(!toks, CharLit, start, at)
