@@ -1,0 +1,765 @@
+// std/os/tests/os.sndl
+// The rules of os, one test for each. Run with
+// sndl test std/os.
+
+import std/fs
+import std/fs { Fs, Mode, Path, memoryFs, path }
+import std/io { IoError, Reader, readAll }
+import std/os
+import std/os { Env, Host, Limits, Priority, Process }
+import std/os { RunLimits, Signal, User }
+import std/test { expectBug }
+
+fn envOf(arguments: List<Str>,
+         set: Map<Str, Str>): Env =
+  .args() => arguments
+  .programName() => "tool"
+  .programFile() => exit io(NotFound)
+  .processId() => 7
+  .env(name) => set.get(name) orelse exit none
+  .vars() => set
+
+fn who(): Str needs Env =
+  env("WHO") orelse "nobody"
+
+test "a provider of Env gives the arguments" {
+  with Env = envOf(["a", "b c"], [:])
+  assert args() == ["a", "b c"]
+  assert programName() == "tool"
+}
+
+test "a variable that is set is read" {
+  with Env = envOf([], ["WHO": "ada"])
+  assert who() == "ada"
+  assert (vars().get("WHO") orelse "") == "ada"
+}
+
+test "a variable that is not set takes none" {
+  with Env = envOf([], [:])
+  assert who() == "nobody"
+  assert vars().keys.isEmpty
+}
+
+test "the host's Env has the variables it lists" {
+  for (name, value) in vars()
+    assert (env(name) orelse "") == value
+}
+
+test "a variable the host does not set is none" {
+  let v = env("SNDL_NO_SUCH_VARIABLE")
+    orelse "unset"
+  assert v == "unset"
+}
+
+test "a provider says what the file is" {
+  let tool = path("/opt/tool")
+  let at: Env =
+    .args() => []
+    .programName() => "tool"
+    .programFile() => tool
+    .processId() => 12
+    .env(name) => exit none
+    .vars() => [:]
+  with Env = at
+  assert (programFile() orelse path(".")) == tool
+  assert processId() == 12
+  with Env = envOf([], [:])
+  assert capture { programFile() } is Io(NotFound)
+}
+
+test "the file of this program is a file" {
+  with Fs = fs.hostFs
+  let p = programFile() orelse bug("no file")
+  assert fs.isAbsolute(p)
+  let i = Fs.info(p) on io(_) => bug("not there")
+  assert i.kind is Regular
+  assert i.size > 0
+  // each call gives the same
+  assert (programFile() orelse path(".")) == p
+}
+
+// what a shell says of the process that started it
+fn parentSays() =
+  with Process = os.hostProcess
+  assert line("echo $PPID") == "{processId()}"
+  if build.target.os == Linux then
+    let p = programFile() orelse bug("no file")
+    assert line("readlink /proc/$PPID/exe") == "{p}"
+
+test "the number of this program is its own" {
+  assert processId() > 0
+  assert processId() == processId()
+  if build.target.os != Windows then parentSays()
+}
+
+// ---- Process
+
+// what the exit io of a run carries, or "ran"
+fn started(program: Str): Str needs Process =
+  let _ = run(program)
+    on io(e) =>
+      return match e
+        NotFound => "NotFound"
+        _ => "another failure"
+  "ran"
+
+test "a program that is not there takes io" {
+  with Process = os.hostProcess
+  assert started("sndl-no-such-program")
+    == "NotFound"
+}
+
+// a shell of the system, and its word for
+// running one command
+fn shell(): (Str, Str) =
+  if build.target.os == Windows then ("cmd", "/c")
+  else ("sh", "-c")
+
+test "run gives the output and the exit code" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  let r = run(sh, c, "echo out")
+    orelse bug("the shell did not start")
+  assert r.code == 0
+  assert r.out.decodeLossy.startsWith("out")
+  // cmd itself writes a note there when it is
+  // started in a folder of the network
+  let quiet = run(sh, c, "exit 0")
+    orelse bug("the shell did not start")
+  assert r.err == quiet.err
+}
+
+test "a code other than zero is no failure" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  let r = run(sh, c, "exit 3")
+    orelse bug("the shell did not start")
+  assert r.code == 3
+  let code = runAttached(sh, c, "exit 4")
+    orelse bug("the shell did not start")
+  assert code == 4
+}
+
+test "run passes its input to the program" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  let program = if build.target.os == Windows then
+    "findstr x" else "cat"
+  let r = run(sh, c, program, input: b"x\n")
+    orelse bug("the shell did not start")
+  assert r.out.decodeLossy.startsWith("x")
+}
+
+// ---- the standard streams
+
+test "a reader of an output is a bug" {
+  let b = expectBug { let _ = os.reader(os.Out) }
+  assert b.message == "reader: only In is read"
+  expectBug { let _ = os.reader(os.Error) }
+}
+
+test "a writer to the input is a bug" {
+  let b = expectBug { let _ = os.writer(os.In) }
+  assert b.message == "writer: In is not written"
+}
+
+test "a read of no bytes is a bug" {
+  let none = 0
+  let b = expectBug {
+    var r = os.reader(os.In)
+    let _ = r.read(none) orelse b""
+  }
+  assert b.message.startsWith("`max` of `read` is 0")
+}
+
+test "a writer of the standard output" {
+  var w = os.writer(os.Out)
+  w.write(b"") on io(_) => assert false
+  w.flush() on io(_) => assert false
+}
+
+test "whether a stream is a terminal can be asked" {
+  let out = os.isTerminal(os.Out)
+  assert os.isTerminal(os.Out) == out
+}
+
+// ---- the directory and the variables of a program
+
+// the line that a command of the shell writes
+fn line(command: Str, dir: Path = path("."),
+        env: Map<Str, Str> = [:]): Str
+    needs Process =
+  let (sh, c) = shell()
+  let r = run(sh, c, command, dir: dir, env: env)
+    orelse bug("the shell did not start")
+  r.out.decodeLossy.trim
+
+fn variable(name: Str): Str =
+  if build.target.os == Windows then "echo %{name}%"
+  else "echo ${name}"
+
+test "a program starts in the directory given" {
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  use dir = fs.tempDir("os") orelse bug("no directory")
+  Fs.makeDir(fs.join(dir.path(), "inner"))
+    on io(_) => assert false
+  let list = if build.target.os == Windows then "dir /b"
+    else "ls"
+  assert line(list, dir: dir.path()) == "inner"
+  // this program stays where it is
+  let here = Fs.workDir()
+  assert line(list, dir: here) == line(list)
+  let (sh, c) = shell()
+  let code = runAttached(sh, c, "cd inner",
+    dir: dir.path()) orelse bug("it did not start")
+  assert code == 0
+}
+
+test "a directory that is not there takes io" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  let none = path("sndl-no-such-directory")
+  let r = capture { run(sh, c, "exit 0", dir: none) }
+  assert r is Io(_)
+}
+
+test "variables are set on top of those there are" {
+  with Process = os.hostProcess
+  let two = ["SNDL_A": "one", "SNDL_B": "x=y z"]
+  assert line(variable("SNDL_A"), env: two) == "one"
+  assert line(variable("SNDL_B"), env: two) == "x=y z"
+  // the others stay, and this program has no new one
+  let path = env("PATH") orelse ""
+  assert line(variable("PATH"), env: two) == path.trim
+  assert (env("SNDL_A") orelse "unset") == "unset"
+}
+
+test "a variable that is there gets the new value" {
+  with Process = os.hostProcess
+  // Windows takes `path` for the same name
+  let name = if build.target.os == Windows then "path"
+    else "PATH"
+  let (sh, c) = shell()
+  // the program is looked up on the PATH of this one
+  let r = run(sh, c, variable("PATH"),
+    env: [name: "/sndl"]) orelse bug("no shell")
+  assert r.out.decodeLossy.trim == "/sndl"
+}
+
+test "a name that is no name is invalid" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  for name in ["", "A=B", "=", "A\0"]
+    let r = capture {
+      runAttached(sh, c, "exit 0", env: [name: "x"])
+    }
+    assert r is Io(Invalid(_))
+}
+
+// ---- the PATH
+
+// a PATH of some directories
+fn listed(..dirs: Str): Str =
+  dirs.join(if build.target.os == Windows then ";"
+    else ":")
+
+// the file of a program with this name
+fn file(name: Str): Str =
+  if build.target.os == Windows then name + ".exe"
+  else name
+
+test "the directories of the PATH, in order" {
+  with Env = envOf([], ["PATH": listed("/b", "", "/a")])
+  assert os.pathDirs() == [path("/b"), path("/a")]
+  with Env = envOf([], [:])
+  assert os.pathDirs().isEmpty
+}
+
+test "a program is found in the first directory" {
+  let git = path("/b/" + file("git"))
+  with Fs = memoryFs([
+    git: b"x", path("/c/" + file("git")): b"y",
+    path("/a/git/readme"): b"z"])
+  setMode(git, Mode.fromBits(0o755))
+    on io(_) => assert false
+  setMode(path("/c/" + file("git")), Mode.fromBits(0o755))
+    on io(_) => assert false
+  // `/a/git` is a directory
+  with Env = envOf([], ["PATH": listed("/a", "/b", "/c")])
+  assert os.findProgram("git").show == "{git}"
+}
+
+test "a program that is not there is not found" {
+  with Fs = memoryFs([path("/a/x"): b""])
+  with Env = envOf([], ["PATH": listed("/a")])
+  assert capture { os.findProgram("git") } is None
+  assert capture { os.findProgram("") } is None
+  assert capture { os.findProgram("/a/git") } is None
+}
+
+test "a path to a program is taken as it is" {
+  let git = path("/b/" + file("git"))
+  with Fs = memoryFs([git: b"x"])
+  setMode(git, Mode.fromBits(0o755))
+    on io(_) => assert false
+  with Env = envOf([], [:])
+  assert os.findProgram("{git}").show == "{git}"
+  assert capture { os.findProgram("git") } is None
+}
+
+test "a file nobody may run is no program" {
+  with Fs = memoryFs([path("/a/git"): b"x"])
+  with Env = envOf([], ["PATH": "/a"])
+  // Windows has no such mark on a file
+  if build.target.os != Windows then
+    assert capture { os.findProgram("git") } is None
+    assert capture { os.findProgram("/a/git") } is None
+}
+
+test "a program found on the machine runs" {
+  with Process = os.hostProcess
+  with Fs = fs.hostFs
+  let (sh, c) = shell()
+  let p = os.findProgram(sh)
+    orelse bug("no shell on the PATH")
+  let r = run("{p}", c, "exit 3")
+    orelse bug("the shell did not start")
+  assert r.code == 3
+}
+
+// ---- limits and priority
+
+// A shell of Linux or macOS with a limit.
+fn held(code: Str, limits: RunLimits): os.Output
+    needs Process =
+  run("sh", "-c", code, limits: limits)
+    orelse bug("no shell")
+
+fn numbers() =
+  with Process = os.hostProcess
+  let r = held("ulimit -n; ulimit -t",
+    RunLimits(files: 60, cpu: 1500.ms))
+  assert r.code == 0
+  assert r.out.decodeLossy == "60\n2\n"
+  if build.target.os == Linux then
+    let m = held("ulimit -v", RunLimits(memory: 1 << 30))
+    assert m.out.decodeLossy == "1048576\n"
+  // this program has none of it
+  let own = held("ulimit -n", RunLimits())
+  assert own.out.decodeLossy != "60\n"
+
+test "a program gets its limits" {
+  if build.target.os != Windows then numbers()
+}
+
+fn tooLong() =
+  with Process = os.hostProcess
+  let r = held("while :; do :; done", RunLimits(cpu: 1.sec))
+  // SIGXCPU, 24
+  assert r.code == 152
+
+test "a program that computes too long is ended" {
+  if build.target.os != Windows then tooLong()
+}
+
+test "a limit below zero is refused" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  for l in [RunLimits(memory: -1), RunLimits(files: -1),
+      RunLimits(cpu: 0.sec - 1.sec)]
+    let r = capture { run(sh, c, "exit 0", limits: l) }
+    assert r is Io(IoError.Invalid(_))
+}
+
+// `nice` alone writes the number on Linux, and how it is
+// used on macOS
+fn niceOf(p: Priority): Int needs Process =
+  let (sh, c) = shell()
+  let tell = if build.target.os == MacOs then "ps -o nice= -p $$"
+    else "nice"
+  let r = run(sh, c, tell, priority: p) orelse bug("no nice")
+  parseInt(r.out.decodeLossy.trim) orelse bug("no number")
+
+fn places() =
+  with Process = os.hostProcess
+  // this program may have a place below the usual one
+  // already, and the system has a last place: 20 on
+  // macOS, 19 on Linux
+  let own = niceOf(Normal)
+  let last = if build.target.os == MacOs then 20 else 19
+  let got = (niceOf(Low), niceOf(Idle), niceOf(Normal))
+  let want = (if own + 10 > last then last else own + 10,
+    if own + 19 > last then last else own + 19, own)
+  if got != want then bug("{own}: {got}, not {want}")
+
+test "a program gets its place among the others" {
+  if build.target.os != Windows then places()
+}
+
+test "run, runAttached and start take them all" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  let l = RunLimits(memory: 1 << 32, cpu: 60.sec, files: 100)
+  for p in [Idle, Low, Normal]
+    let r = run(sh, c, "exit 3", limits: l, priority: p)
+      orelse bug("not run")
+    let k = runAttached(sh, c, "exit 4", limits: l, priority: p)
+      orelse bug("not run")
+    use child = start(sh, c, "exit 5", limits: l, priority: p)
+      orelse bug("not started")
+    assert (r.code, k, child.wait()) == (3, 4, 5)
+}
+
+// ---- signals
+
+// This program gets each signal from a shell that it
+// starts, whose parent it is.
+fn sendSelf(names: List<Str>) needs Process =
+  for name in names
+    let r = run("sh", "-c", "kill -{name} $PPID")
+      orelse bug("no shell")
+    assert r.code == 0
+
+fn inOrder() =
+  with Process = os.hostProcess
+  use s = os.signals([User1, Hangup, Terminate])
+  sendSelf(["HUP", "USR1", "TERM", "HUP"])
+  assert s.next() == Hangup
+  assert s.next() == User1
+  assert s.next() == Terminate
+  assert s.next() == Hangup
+
+test "signals are read in the order they came" {
+  if build.target.os != Windows then inOrder()
+}
+
+fn inTwoLists() =
+  with Process = os.hostProcess
+  use a = os.signals([User1])
+  use b = os.signals([User2, Resize])
+  sendSelf(["USR2", "USR1", "WINCH"])
+  assert a.next() == User1
+  assert b.next() == User2
+  assert b.next() == Resize
+
+test "each list has its own signals" {
+  if build.target.os != Windows then inTwoLists()
+}
+
+test "one signal has one list at a time" {
+  with Process = os.hostProcess
+  expectBug {
+    use a = os.signals([Hangup, Quit])
+    use b = os.signals([Terminate, Quit])
+  }
+  // both are closed: it can be opened again
+  use c = os.signals([Quit, Terminate, Quit])
+}
+
+test "a list of no signals is a bug" {
+  with Process = os.hostProcess
+  expectBug {
+    use s = os.signals([])
+  }
+}
+
+test "a wait for a signal can have a time limit" {
+  with Process = os.hostProcess
+  use s = os.signals([Hangup])
+  let r = capture { timeout(20.ms) { s.next() } }
+  assert not (r is Done(_))
+}
+
+// ---- Host
+
+fn hostOf(processors: Int, most: Limits): Host =
+  .hostName() => "box"
+  .userName() => "ada"
+  .homeDir() => path("/home/ada")
+  .userGroups() => ["staff"]
+  .findUser(user) =>
+    if user != "ada" and user != "7" then exit none
+    User("ada", "7", None, Some(["staff"]))
+  .findGroup(group) => exit none
+  .cpuCount() => processors
+  .parallelism() => (processors + 1) / 2
+  .memoryTotal() => 1 << 30
+  .limits() => most
+  .timeZoneName() => exit none
+  .localeName() => "hu_HU.UTF-8"
+
+fn workers(): Int needs Host = 2 * parallelism()
+
+test "a provider of Host stands for a machine" {
+  let most = Limits(Some(1.5), None, Some(10))
+  with Host = hostOf(64, most)
+  assert workers() == 64
+  assert hostName() == "box" and userName() == "ada"
+  assert limits() == most
+  with Host = hostOf(1, most)
+  assert workers() == 2
+  assert (timeZoneName() orelse "unset") == "unset"
+  assert (localeName() orelse "") == "hu_HU.UTF-8"
+}
+
+test "the time zone is a name and no path" {
+  let zone = timeZoneName() orelse "UTC"
+  assert zone != ""
+  assert not zone.startsWith("/")
+  assert not zone.startsWith(":")
+}
+
+test "the language is a name where there is one" {
+  if capture { localeName() } is Done(name) then
+    assert name != "" and not name.contains("\0")
+    if build.target.os == Windows then
+      assert not name.contains("_")
+}
+
+test "the user has a home that is a whole path" {
+  if capture { homeDir() } is Done(home) then
+    assert fs.isAbsolute(home)
+}
+
+test "the user is in a group, each listed once" {
+  let all = userGroups()
+  assert not all.isEmpty
+  assert all.toSet.size == all.size
+  assert not all.has("")
+}
+
+// a container may run a program under a number
+// that the system has no name for
+test "the user is found by name and by number" {
+  if capture { findUser(userName()) } is Done(u) then
+    assert u.name != "" and u.id != ""
+    let again = findUser(u.id) orelse bug("not found")
+    assert again == u
+    let named = findUser(u.name) orelse bug("no")
+    assert named == u
+    let home = u.home.get orelse path("/tmp")
+    assert fs.isAbsolute(home)
+    // the program may have fewer than the user
+    let groups = u.groups.get orelse bug("no groups")
+    assert groups.toSet.size == groups.size
+}
+
+test "a group is found by name and by number" {
+  for name in userGroups()
+    if capture { findGroup(name) } is Done(g) then
+      let again = findGroup(g.id) orelse bug("not found")
+      assert again.id == g.id
+}
+
+test "the administrator is there on every system" {
+  let windows = build.target.os == Windows
+  // the group of administrators, by its number
+  let id = if windows then "S-1-5-32-544" else "0"
+  let g = findGroup(id) orelse bug("not found")
+  assert g.id == id and g.name != ""
+  if not windows then
+    let u = findUser("0") orelse bug("not found")
+    assert u.name == "root" and u.id == "0"
+    let groups = u.groups.get orelse bug("no groups")
+    assert groups.has(g.name)
+}
+
+test "what the system has nobody for is none" {
+  for name in ["", "no such one", "ro\0ot", "-1",
+      "4000000001", "S-1-5-21-1-2-3-4", "S-1-"]
+    assert capture { findUser(name) } is None
+    assert capture { findGroup(name) } is None
+}
+
+test "the machine has a name and a user" {
+  assert hostName() != ""
+  assert userName() != ""
+}
+
+test "the machine has processors and memory" {
+  assert cpuCount() >= 1
+  // the least memory any target runs in
+  assert memoryTotal() >= 1 << 24
+}
+
+test "a pool has no more threads than allowed" {
+  let n = parallelism()
+  assert n >= 1 and n <= cpuCount()
+}
+
+// the interpreter does not read the limits yet
+test "a limit is above zero and holds for a pool" {
+  let l = limits()
+  if l.cpu is Some(most) then
+    assert parallelism().toFloat < most + 1.0
+  assert (l.cpu.get orelse 1.0) > 0.0
+  assert (l.memory.get orelse 1) > 0
+  assert (l.tasks.get orelse 1) > 0
+}
+
+// ---- a program beside this one
+
+// the lines that are not empty: Wine's findstr puts an
+// empty one after each
+fn linesOf(b: Bytes): List<Str> =
+  b.decodeLossy.lines.map(l => l.trim)
+    .filter(l => l != "").toList
+
+test "a child answers what it is given" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  let program = if build.target.os == Windows then
+    "findstr x" else "cat"
+  use child = start(sh, c, program)
+    orelse bug("the shell did not start")
+  assert child.id() > 0
+  var to = child.input()
+  to.write(b"x1\nx2\n") on io(_) => assert false
+  child.closeInput()
+  var from = child.output()
+  let all = readAll(&from) orelse bug("not read")
+  assert linesOf(all) == ["x1", "x2"]
+  assert child.wait() == 0
+  assert child.wait() == 0
+}
+
+test "each stream of a child leads where it is told" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  use child = start(sh, c, "echo out&&echo err>&2&&exit 5",
+    input: os.Ignored, errors: os.Piped)
+    orelse bug("the shell did not start")
+  var out = child.output()
+  var err = child.errors()
+  let a = readAll(&out) orelse b"none"
+  let b = readAll(&err) orelse b"none"
+  assert a.decodeLossy.trim == "out"
+  assert b.decodeLossy.trim == "err"
+  assert child.wait() == 5
+  child.stop()
+  child.kill()
+  let bad = expectBug { let _ = child.input() }
+  assert bad.message == "input: this stream of the program is not `Piped`"
+}
+
+test "a child starts in a directory, with variables" {
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  use dir = fs.tempDir("os") orelse bug("no directory")
+  Fs.makeDir(fs.join(dir.path(), "inner"))
+    on io(_) => assert false
+  let (sh, c) = shell()
+  use child = start(sh, c, "cd inner&&" + variable("SNDL_A"),
+    dir: dir.path(), env: ["SNDL_A": "one"])
+    orelse bug("the shell did not start")
+  var out = child.output()
+  let all = readAll(&out) orelse b""
+  assert linesOf(all) == ["one"]
+  assert child.wait() == 0
+}
+
+test "a stream that is not a pipe is a bug" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  use child = start(sh, c, "exit 0", output: os.Ignored)
+    orelse bug("the shell did not start")
+  let a = expectBug { let _ = child.output() }
+  assert a.message.startsWith("output: this stream")
+  let b = expectBug { let _ = child.errors() }
+  assert b.message.startsWith("errors: this stream")
+}
+
+test "the errors of a child go where its output goes" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  use child = start(sh, c, "echo a&&echo b>&2&&echo c",
+    input: os.Ignored, errors: os.SameAsOutput)
+    orelse bug("the shell did not start")
+  var out = child.output()
+  let both = readAll(&out) orelse b"none"
+  assert linesOf(both).map(l => l.trim) == ["a", "b", "c"]
+  assert child.wait() == 0
+  let bad = expectBug { let _ = child.errors() }
+  assert bad.message == "errors: this stream of the program is not `Piped`"
+}
+
+test "only the errors can go where the output goes" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  let bad = expectBug {
+    use child = start(sh, c, "echo a", output: os.SameAsOutput)
+      orelse bug("the shell did not start")
+  }
+  assert bad.message == "output: only `errors` can be `SameAsOutput`"
+}
+
+// a program that runs for a minute
+fn longRun(): os.Child needs Process =
+  if build.target.os == Windows then
+    start("ping", "-n", "60", "127.0.0.1", output: os.Ignored)
+      orelse bug("ping did not start")
+  else start("sleep", "60") orelse bug("sleep did not start")
+
+test "a child is stopped, killed, and stopped by its block" {
+  with Process = os.hostProcess
+  let begin = elapsed()
+  use a = longRun()
+  a.stop()
+  assert a.wait() == 143
+  use b = longRun()
+  b.kill()
+  assert b.wait() == 137
+  if a.id() != b.id() then
+    use c = longRun()
+    assert c.id() != b.id()
+  assert elapsed() - begin < 30.sec
+}
+
+test "a wait for a child ends by a time limit" {
+  with Process = os.hostProcess
+  use child = longRun()
+  let r = capture { timeout(50.ms) { child.wait() } }
+  assert not (r is Done(_))
+}
+
+test "a child with a full pipe lets the other tasks run" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  let program = if build.target.os == Windows then
+    "findstr x" else "cat"
+  use child = start(sh, c, program)
+    orelse bug("the shell did not start")
+  let row = "x".repeat(63) + "\n"
+  let data = row.repeat(8192).bytes
+  var from = child.output()
+  par
+    given = fill(&child, data)
+    back = readAll(&from) orelse b""
+  assert given
+  assert linesOf(back).size == 8192
+}
+
+fn fill(child: &os.Child, data: Bytes): Bool =
+  var to = child.input()
+  to.write(data) on io(_) => return false
+  child.closeInput()
+  true
+
+test "a child that is not there takes io" {
+  with Process = os.hostProcess
+  let r = capture { use c = start("sndl-no-such-program") }
+  assert r is Io(NotFound)
+}
+
+test "a reader ends with its child" {
+  with Process = os.hostProcess
+  let (sh, c) = shell()
+  var from = readerOfChild(sh, c)
+  assert capture { from.read(10) } is Io(Closed)
+}
+
+fn readerOfChild(sh: Str, c: Str): Reader needs Process =
+  use child = start(sh, c, "exit 0")
+    orelse bug("the shell did not start")
+  child.output()
