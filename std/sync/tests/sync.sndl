@@ -1,0 +1,478 @@
+// std/sync/tests/sync.sndl
+// Channels, background, parMap, a latch and a lock, under the scheduler of
+// a test.
+
+import std/sync { Channel, Latch, background, giveWay, hold, latch, lock, set, wait }
+import std/sync { acquire, add, atomic, get, release, semaphore, swap }
+import std/sync { channel, close, drain, receive, send, tryReceive }
+import std/sync { compareAndSet }
+import std/sync { parMap }
+import std/test { expectBug }
+import std/time { sleep }
+
+fn drained(ch: Channel<Int>): List<Int> =
+  var got: List<Int> = []
+  for x in ch.drain()
+    got .= push(x)
+  got
+
+fn kind(ch: Channel<Int>): Str =
+  let x = ch.tryReceive()
+    on empty => return "empty"
+    on closed => return "closed"
+  "{x}"
+
+fn sent(ch: Channel<Int>, x: Int): Bool =
+  ch.send(x) orelse return false
+  true
+
+test "a channel gives what was sent, in order" {
+  with Async = deterministic(seed: 1)
+  let ch = channel<Int>(3)
+  ch.send(1)
+  ch.send(2)
+  ch.send(3)
+  assert ch.receive() == 1
+  assert ch.receive() == 2
+  assert ch.receive() == 3
+}
+
+test "what was sent before close can still be received" {
+  with Async = deterministic(seed: 1)
+  let ch = channel<Int>(2)
+  ch.send(1)
+  ch.send(2)
+  ch.close()
+  assert ch.receive() == 1
+  assert kind(ch) == "2"
+  assert kind(ch) == "closed"
+  let last = ch.receive() orelse -1
+  assert last == -1
+}
+
+test "send to a closed channel takes closed" {
+  with Async = deterministic(seed: 1)
+  let ch = channel<Int>(1)
+  ch.close()
+  assert not sent(ch, 1)
+}
+
+test "a second close does nothing" {
+  with Async = deterministic(seed: 1)
+  let ch = channel<Int>(1)
+  ch.send(5)
+  ch.close()
+  ch.close()
+  assert drained(ch) == [5]
+}
+
+test "tryReceive does not wait" {
+  with Async = deterministic(seed: 1)
+  let ch = channel<Int>(1)
+  assert kind(ch) == "empty"
+  ch.send(4)
+  assert kind(ch) == "4"
+  assert kind(ch) == "empty"
+}
+
+test "with no capacity, send waits for a receive" {
+  with Async = deterministic(seed: 1)
+  let ch = channel<Int>()
+  var got: List<Int> = []
+  scope s
+    s.spawn {
+      for x in [1, 2, 3]
+        ch.send(x) orelse break
+      ch.close()
+    }
+    got = drained(ch)
+  assert got == [1, 2, 3]
+}
+
+test "for walks a channel until it is closed and empty" {
+  with Async = deterministic(seed: 7)
+  let ch = channel<Int>(2)
+  var got: List<Int> = []
+  scope s
+    s.spawn {
+      for x in 1..=6
+        ch.send(x) orelse break
+      ch.close()
+    }
+    got = drained(ch)
+  assert got == [1, 2, 3, 4, 5, 6]
+}
+
+test "background gives the value of its block" {
+  with Async = deterministic(seed: 1)
+  let n = background { 6 * 7 }
+  assert n == 42
+}
+
+fn half(n: Int): Int | odd =
+  if n % 2 == 1 then exit odd
+  n / 2
+
+test "an exit of the block reaches the caller of background" {
+  with Async = deterministic(seed: 1)
+  let a = background { half(8) } orelse -1
+  let b = background { half(7) } orelse -1
+  assert a == 4
+  assert b == -1
+}
+
+test "parMap keeps the order of the list" {
+  with Async = deterministic(seed: 3)
+  let out = [5, 1, 4, 2].parMap(x => x * x)
+  assert out == [25, 1, 16, 4]
+  let none: List<Int> = []
+  assert none.parMap(x => x + 1) == []
+}
+
+fn counted(x: Int, running: Shared<Int>, most: Shared<Int>): Int =
+  running.update(n => n + 1)
+  most.update(m => larger(m, running.value))
+  giveWay()
+  running.update(n => n - 1)
+  x + 1
+
+test "parMap runs at most limit calls at once" {
+  with Async = deterministic(seed: 5)
+  let running = Shared(0)
+  let most = Shared(0)
+  let out = [1, 2, 3, 4, 5, 6]
+    .parMap(x => counted(x, running, most), limit: 2)
+  assert out == [2, 3, 4, 5, 6, 7]
+  assert most.value == 2
+}
+
+test "wait goes on when the latch is set" {
+  with Async = deterministic(seed: 1)
+  let ready = latch()
+  let steps = Shared<List<Str>>([])
+  scope s
+    s.spawn {
+      ready.wait()
+      steps.update(xs => xs.push("served"))
+    }
+    giveWay()
+    steps.update(xs => xs.push("warm"))
+    ready.set()
+  assert steps.value == ["warm", "served"]
+}
+
+test "a latch that is set does not hold a task, and a second set is fine" {
+  with Async = deterministic(seed: 1)
+  let ready = latch()
+  ready.set()
+  ready.set()
+  ready.wait()
+  ready.wait()
+  assert true
+}
+
+test "one task at a time holds a lock" {
+  with Async = deterministic(seed: 9)
+  let l = lock()
+  let inside = Shared(0)
+  let most = Shared(0)
+  let out = [1, 2, 3, 4].parMap(x => l.hold {
+    inside.update(n => n + 1)
+    most.update(m => larger(m, inside.value))
+    giveWay()
+    giveWay()
+    inside.update(n => n - 1)
+    x * 2
+  })
+  assert out == [2, 4, 6, 8]
+  assert most.value == 1
+}
+
+test "a lock is free again after an exit" {
+  with Async = deterministic(seed: 1)
+  let l = lock()
+  let a = l.hold { half(3) } orelse -1
+  let b = l.hold { half(10) } orelse -1
+  assert a == -1
+  assert b == 5
+}
+
+test "a semaphore lets as many tasks in as it has permits" {
+  with Async = deterministic(seed: 5)
+  let s = semaphore(2)
+  let inside = Shared(0)
+  let most = Shared(0)
+  let out = [1, 2, 3, 4, 5].parMap(x => s.hold {
+    inside.update(n => n + 1)
+    most.update(m => larger(m, inside.value))
+    giveWay()
+    giveWay()
+    inside.update(n => n - 1)
+    x * 2
+  })
+  assert out == [2, 4, 6, 8, 10]
+  assert most.value == 2
+}
+
+test "a permit is free again after an exit and after release" {
+  with Async = deterministic(seed: 1)
+  let s = semaphore(1)
+  let a = s.hold { half(3) } orelse -1
+  s.acquire()
+  s.release()
+  let b = s.hold { half(10) } orelse -1
+  assert a == -1
+  assert b == 5
+}
+
+test "an atomic number changes in one step" {
+  with Async = deterministic(seed: 3)
+  let n = atomic(0)
+  let before = [1, 2, 3, 4].parMap(x =>
+    giveWay()
+    n.add(x))
+  assert n.get() == 10
+  assert before.size == 4
+  assert n.swap(7) == 10
+  assert n.compareAndSet(7, 8)
+  assert not n.compareAndSet(7, 9)
+  n.set(-1)
+  assert n.add(9223372036854775807) == -1
+  assert n.get() == 9223372036854775806
+}
+
+test "an atomic truth value is set once" {
+  let done = atomic(false)
+  assert done.compareAndSet(false, true)
+  assert not done.compareAndSet(false, true)
+  assert done.get()
+  assert done.swap(false)
+  done.set(true)
+  assert done.get()
+}
+
+fn late(): Int needs Async =
+  sleep(2.ms)
+  7
+
+test "a cancel as a lock is taken does not lose it" {
+  with Async = deterministic()
+  let l = lock()
+  par
+    a = l.hold { sleep(2.ms); 1 }
+    b =
+      race
+        l.hold { 5 }
+        late()
+  assert a == 1
+  assert b == 7
+  assert l.hold { 3 } == 3
+}
+
+test "a cancel as a permit is taken does not lose it" {
+  with Async = deterministic()
+  let s = semaphore(1)
+  par
+    a = s.hold { sleep(2.ms); 1 }
+    b =
+      race
+        s.hold { 5 }
+        late()
+  assert a == 1
+  assert b == 7
+  assert s.hold { 3 } == 3
+}
+
+// ---- what is a bug
+
+test "a number that is too small is a bug" {
+  with Async = deterministic()
+  let less = -1
+  let a = expectBug { let _ = channel<Int>(less) }
+  assert a.message.startsWith("`capacity` of `channel` is -1")
+  let b = expectBug { let _ = semaphore(less + 1) }
+  assert b.message.startsWith("`permits` of `semaphore` is 0")
+  let c = expectBug { [1].parMap(x => x, limit: less) }
+  assert c.message.startsWith("`limit` of `parMap` is -1")
+}
+
+test "a permit that was not taken is not given back" {
+  with Async = deterministic()
+  let s = semaphore(2)
+  s.acquire()
+  s.release()
+  let b = expectBug { s.release() }
+  assert b.message
+    == "a semaphore gets back a permit that was not taken"
+}
+
+test "a task that holds a lock waits for itself" {
+  with Async = deterministic()
+  let l = lock()
+  let b = expectBug { l.hold { l.hold { 1 } } }
+  assert b.message.startsWith("every task waits")
+}
+
+// ---- ends that are no value
+
+test "a lock is free again after a bug and a cancel" {
+  with Async = deterministic()
+  let l = lock()
+  let b = expectBug { l.hold { bug("inside") } }
+  assert b.message == "inside"
+  let r = capture { timeout(5.ms) { l.hold { late() + sleepy() } } }
+  assert r is Late
+  assert l.hold { 3 } == 3
+}
+
+test "a permit is free again after a bug and a cancel" {
+  with Async = deterministic()
+  let s = semaphore(1)
+  expectBug { s.hold { bug("inside") } }
+  let r = capture { timeout(5.ms) { s.hold { sleepy() } } }
+  assert r is Late
+  assert s.hold { 3 } == 3
+}
+
+fn sleepy(): Int needs Async =
+  sleep(1.sec)
+  1
+
+fn notThree(x: Int, ended: Shared<Int>): Int | three
+    needs Async =
+  defer { ended.update(n => n + 1) }
+  sleep(1.ms)
+  if x == 3 then exit three
+  sleep(1.sec)
+  x
+
+test "an exit of one call of parMap cancels the others" {
+  with Async = deterministic()
+  let ended = Shared(0)
+  let r = capture {
+    [1, 2, 3, 4].parMap(x => notThree(x, ended))
+  }
+  assert r is Three
+  assert ended.value == 4
+}
+
+test "close wakes the tasks that wait to receive" {
+  with Async = deterministic()
+  let ch = channel<Int>()
+  let ended = Shared(0)
+  scope s
+    for _ in 0..3
+      s.spawn {
+        let x = ch.receive() orelse -1
+        ended.update(n => n + x)
+      }
+    sleep(1.ms)
+    ch.close()
+  assert ended.value == -3
+}
+
+test "close wakes a task that waits to send, and its value is not sent" {
+  with Async = deterministic()
+  let ch = channel<Int>()
+  let wasSent = Shared(true)
+  scope s
+    s.spawn {
+      let went = sent(ch, 1)
+      wasSent.update(_ => went)
+    }
+    sleep(1.ms)
+    ch.close()
+  assert not wasSent.value
+  assert kind(ch) == "closed"
+}
+
+// ---- many tasks
+
+test "send waits while a channel is full" {
+  with Async = deterministic()
+  let ch = channel<Int>(2)
+  let count = Shared(0)
+  scope s
+    s.spawn {
+      for x in 0..5
+        ch.send(x) orelse break
+        count.update(n => n + 1)
+    }
+    sleep(1.ms)
+    assert count.value == 2
+    assert kind(ch) == "0"
+    sleep(1.ms)
+    assert count.value == 3
+    assert drainedSome(ch, 4) == [1, 2, 3, 4]
+}
+
+fn drainedSome(ch: Channel<Int>, n: Int): List<Int>
+    needs Async =
+  var got: List<Int> = []
+  for x in ch
+    got .= push(x)
+    if got.size == n then break
+  got
+
+fn waitFor(l: Latch, n: Shared<Int>) needs Async =
+  l.wait()
+  n.update(k => k + 1)
+
+test "a latch lets every task that waits go on" {
+  with Async = deterministic(seed: 4)
+  let ready = latch()
+  let on = Shared(0)
+  scope s
+    for _ in 0..10
+      s.spawn { waitFor(ready, on) }
+    sleep(1.ms)
+    assert on.value == 0
+    ready.set()
+  assert on.value == 10
+}
+
+test "tasks take a lock in the order they came" {
+  with Async = deterministic()
+  let l = lock()
+  let seen = Shared("")
+  scope s
+    for x in 1..=5
+      s.spawn {
+        l.hold {
+          giveWay()
+          seen.update(t => t + "{x}")
+        }
+      }
+  assert seen.value == "12345"
+}
+
+test "the threads of a pool share a count and a lock" {
+  with Async = threadPool(4)
+  let n = atomic(0)
+  let l = lock()
+  let held = Shared(0)
+  let out = (0..2000).toList.parMap(x =>
+    n.add(1)
+    l.hold {
+      let now = held.value
+      held.update(_ => now + 1)
+    }
+    x, limit: 16)
+  assert out == (0..2000).toList
+  assert n.get() == 2000
+  assert held.value == 2000
+}
+
+test "background runs beside the tasks of its thread" {
+  with Async = greenThreads()
+  let ready = latch()
+  par
+    a = background {
+      ready.wait()
+      1
+    }
+    b =
+      ready.set()
+      2
+  assert (a, b) == (1, 2)
+}
