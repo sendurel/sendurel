@@ -1,0 +1,387 @@
+// compiler/core/src/core/lower.sndl
+// The lowering of a unit: the declarations of each
+// file, in the order of the table, made from the
+// checker's table and its checked bodies. A
+// function has its hidden parameters after its own:
+// a given for each need that is not an effect, then
+// a descriptor for each type variable.
+
+import sndl/check
+import sndl/check {
+  CBody, CFileOut, CKind, CStmtKind, Db, Entry, Ty, What,
+}
+
+/// Lowers the own files of a checked unit.
+/// `db` must have its bodies checked.
+pub fn lowerUnit(db: !Db): CoreUnit =
+  var files: List<CoreFile> = []
+  var reasons: List<Str> = []
+  var mods: List<Int> = []
+  for (fi, f) in db.files.indexed
+    if check.isOwnFile(db, fi) and not mods.has(f.module) then
+      mods .= push(f.module)
+  for m in mods
+    let outs = check.moduleBodies(!db, m)
+    for fo in outs
+      let (cf, rs) = lowerFile(db, fo)
+      files .= push(cf)
+      reasons = reasons + rs
+  CoreUnit(files, countReasons(reasons))
+
+/// Lowers the files of one module of the
+/// table: a module a program imports.
+pub fn lowerModule(db: !Db, m: Int): CoreUnit =
+  var files: List<CoreFile> = []
+  var reasons: List<Str> = []
+  for fo in check.moduleBodies(!db, m)
+    let (cf, rs) = lowerFile(db, fo)
+    files .= push(cf)
+    reasons = reasons + rs
+  CoreUnit(files, countReasons(reasons))
+
+fn countReasons(rs: List<Str>): List<(Str, Int)> =
+  var names: List<Str> = []
+  var counts: List<Int> = []
+  for r in rs
+    var found = -1
+    for (i, n) in names.indexed
+      if n == r then found = i
+    if found < 0 then
+      names .= push(r)
+      counts .= push(1)
+    else counts = counts with [found: counts[found] + 1]
+  var out: List<(Str, Int)> = []
+  for (i, n) in names.indexed
+    out .= push((n, counts[i]))
+  out
+
+/// Lowers one file: each declaration it
+/// holds.
+pub fn lowerFile(db: Db, fo: CFileOut): (CoreFile, List<Str>) =
+  let fi = fo.file
+  var decls: List<Decl> = []
+  var reasons: List<Str> = []
+  var byEntry: Map<Int, CBody> = [:]
+  var byAt: Map<Int, CBody> = [:]
+  var moves: Map<Int, Bool> = [:]
+  for b in fo.bodies
+    if b.entry >= 0 then byEntry = byEntry with [b.entry: b]
+    else byAt = byAt with [b.at: b]
+    for m in b.moves
+      moves = moves with [m: true]
+  var mainId = -1
+  for (id, e) in db.entries.indexed
+    if e.file != fi then continue
+    var lx = newLX(db, fi)
+    lx.moves = moves
+    let d = declOf(!lx, id, e, byEntry, byAt)
+    match d
+      Some(x) => decls .= push(x)
+      None => ()
+    reasons = reasons + lx.unsup
+    if e.what == WFn and e.name == "main" and e.parent < 0 then mainId = id
+  if mainId >= 0 then
+    var lx = newLX(db, fi)
+    decls .= push(mainDecl(!lx, mainId))
+  (CoreFile(fi, db.files[fi].path, decls), reasons)
+
+fn declOf(lx: !LX, id: Int, e: Entry, byEntry: Map<Int, CBody>,
+          byAt: Map<Int, CBody>): Option<Decl> =
+  let name = entryName(lx, id)
+  match e.what
+    WFn => Some(fnDecl(!lx, id, e, bodyOf(byEntry, id)))
+    WTypeFn => Some(fnDecl(!lx, id, e, bodyOf(byEntry, id)))
+    WExtern => Some(DExtern(id, name, sigParams(!lx, id), resultOf(e)))
+    WData => Some(dataDecl(!lx, id, e, byEntry))
+    WRefine =>
+      match bodyOf(byEntry, id)
+        Some(b) =>
+          let m = mark(lx)
+          let _ = paramsL(!lx, b.params)
+          let pred = blockL(!lx, b.block)
+          leave(!lx, m)
+          Some(DRefine(id, name, e.target, pred))
+        None => Some(DUnsupported(name, "a refinement with no predicate"))
+    WAlias =>
+      // the condition of an alias is a function of
+      // its own
+      if not check.isCondAlias(e) then return None
+      match bodyOf(byEntry, id)
+        Some(b) =>
+          let hidden = hiddenParams(!lx, id)
+          let ps = paramsL(!lx, b.params)
+          let pred = blockL(!lx, b.block)
+          Some(DFunc(id, name, ps + hidden, b.block.ty, [], false, pred))
+        None => Some(DUnsupported(name, "a condition with no body"))
+    WCodata => Some(DCodata(id, name, membersOf(!lx, e, byEntry)))
+    WEffect => Some(DEffect(id, name, membersOf(!lx, e, byEntry)))
+    WGiven => Some(givenDecl(!lx, id, e, bodyOf(byEntry, id)))
+    WProvider => Some(givenDecl(!lx, id, e, bodyOf(byEntry, id)))
+    WValue => Some(valueDecl(!lx, id, e, bodyOf(byEntry, id), false))
+    WVar => Some(valueDecl(!lx, id, e, bodyOf(byEntry, id), true))
+    WTest =>
+      if e.annots.has(check.notTaken) then return None
+      match bodyOf(byAt, e.at)
+        Some(b) =>
+          lx.fnName = unquote(e.name)
+          let body = blockL(!lx, b.block)
+          let marks = e.annots.filter(a => a == "skip" or a == "failing"
+            or a == "closesModule_" or a == "closesRun_")
+          Some(DTest(unquote(e.name), body, marks))
+        None => Some(DUnsupported(e.name, "a test with no body"))
+    _ => None
+
+fn resultOf(e: Entry): Ty = if e.hasResult then e.result else YUnit
+
+// The parameters of a signature, as written.
+fn sigParams(lx: !LX, id: Int): List<Param> =
+  var out: List<Param> = []
+  for p in entryOf(lx, id).params
+    let kind = if isInOut(p.ty) then LSlot else LParam
+    out .= push(Param(p.name, unInOut(p.ty), kind))
+  out
+
+/// The hidden parameters of an entry, put in
+/// scope: a given for each need that is not
+/// an effect, a descriptor for each type
+/// variable, the value of each `const`
+/// parameter.
+pub fn hiddenParams(lx: !LX, id: Int): List<Param> =
+  var out: List<Param> = []
+  let e = entryOf(lx, id)
+  var all = e.row.needs
+  if e.what == WFn or e.what == WTypeFn then
+    all = all + (lx.db.worked.get(id) orelse [])
+  var k = 0
+  for n in all
+    lx.needTexts .= push(needText(lx, n))
+    if isEffectNeed(lx, n) then
+      lx.needNames .= push("")
+      continue
+    let gn = "$g{k}"
+    let _ = bindLocal(!lx, gn, LHidden)
+    lx.needNames .= push(gn)
+    lx.gtexts .= push(tyText(lx, n))
+    lx.gnames .= push(gn)
+    lx.gtys .= push(n)
+    out .= push(Param(gn, n, LHidden))
+    k += 1
+  var d = 0
+  var c = 0
+  for v in allTypeVars(lx, id)
+    if v.rest then continue
+    if v.isConst then
+      lx.consts .= push(v.name)
+      // an operation is called with no value for the
+      // parameters of its interface
+      if e.what == WMember or e.what == WOp then continue
+      // its name in the source reads the hidden one
+      let cn = "$const{c}"
+      let _ = bindLocal(!lx, cn, LHidden)
+      lx.binds .= push(LBind(v.name, cn, LHidden, lx.depth))
+      out .= push(Param(cn, check.constTy(lx.db, v), LHidden))
+      c += 1
+      continue
+    let tn = "$type{d}"
+    let _ = bindLocal(!lx, tn, LHidden)
+    lx.tvars .= push(v.name)
+    lx.tvNames .= push(tn)
+    // the type of the descriptor names its type
+    // variable, so a machine knows which value
+    // of the type the descriptor counts
+    out .= push(Param(tn, check.YVar(v.name, false), LHidden))
+    d += 1
+  out
+
+// The parameters of a checked body with their kinds
+// from the signature, each with its default.
+fn bodyParams(lx: !LX, b: CBody, id: Int): List<Param> =
+  let infos = entryOf(lx, id).params
+  var ps: List<Param> = []
+  for (i, cp) in b.params.indexed
+    let sigT = if i < infos.size then infos[i].ty else cp.ty
+    let kind = if isInOut(sigT) then LSlot else LParam
+    var dflt: Option<Expr> = None
+    if cp.dflt is Some(dv) then
+      dflt = Some(condDefault(!lx, id, i, exprL(!lx, dv)))
+    if cp.name == "" then
+      let n = bindLocal(!lx, tempName(!lx), LParam)
+      let pat = match cp.pat
+        Some(x) => Some(patL(!lx, x))
+        None => None
+      ps .= push(Param(n, cp.ty, LParam, pat: pat, dflt: dflt,
+        goals: cp.goals))
+    else
+      let n = bindLocal(!lx, cp.name, kind)
+      ps .= push(Param(n, cp.ty, kind, dflt: dflt, goals: cp.goals))
+  ps
+
+// A function: its parameters with their kinds from
+// the signature, its hidden parameters, and its
+// body.
+fn fnDecl(lx: !LX, id: Int, e: Entry, body: Option<CBody>): Decl =
+  let name = entryName(lx, id)
+  if e.builtin or e.annots.has("builtin") then
+    return DBuiltin(id, name, sigParams(!lx, id), resultOf(e))
+  let b = match body
+    Some(x) => x
+    None => return DUnsupported(name, "a function with no checked body")
+  let hidden = hiddenParams(!lx, id)
+  lx.fnName = e.name
+  let (xs, rest) = exitsOfEntry(lx, id)
+  if rest then lx.restParams = b.params.map(p => p.name)
+  let ps = bodyParams(!lx, b, id)
+  let blk = condStart(!lx, id, b.params, blockL(!lx, b.block))
+  lx.restParams = []
+  DFunc(id, name, ps + hidden, resultOf(e), xs, rest, blk)
+
+// The hidden parameters of the defaults of a
+// case, in scope under their source names.
+fn bindTypeVars(lx: !LX, id: Int) =
+  var d = 0
+  var c = 0
+  for v in allTypeVars(lx, id)
+    if v.rest then continue
+    if v.isConst then
+      lx.consts .= push(v.name)
+      let cn = "$const{c}"
+      let _ = bindLocal(!lx, cn, LHidden)
+      lx.binds .= push(LBind(v.name, cn, LHidden, lx.depth))
+      c += 1
+      continue
+    let tn = "$type{d}"
+    let _ = bindLocal(!lx, tn, LHidden)
+    lx.tvars .= push(v.name)
+    lx.tvNames .= push(tn)
+    d += 1
+
+// A data type: its cases, and the default of each
+// field that has one, with the fields before it
+// as locals of the same names.
+fn dataDecl(lx: !LX, id: Int, e: Entry, byEntry: Map<Int, CBody>): Decl =
+  var cases: List<CaseDecl> = []
+  for k in e.kids
+    let ce = entryOf(lx, k)
+    if ce.what != WCase then continue
+    let dflts = match bodyOf(byEntry, k)
+      Some(b) => b.params
+      None => []
+    var sub = newLX(lx.db, lx.fi)
+    sub.moves = lx.moves
+    // a default of a field of a generic type reads
+    // the descriptors of the type's variables, and
+    // its `const` parameters
+    bindTypeVars(!sub, k)
+    var fs: List<Param> = []
+    for (j, f) in ce.fields.indexed
+      var dflt: Option<Expr> = None
+      if j < dflts.size then
+        if dflts[j].dflt is Some(dv) then dflt = Some(exprL(!sub, dv))
+      let _ = bindLocal(!sub, if f.name == "" then "_{j}" else f.name, LParam)
+      fs .= push(Param(f.name, f.ty, LParam, dflt: dflt))
+    lx.unsup = lx.unsup + sub.unsup
+    cases .= push(CaseDecl(k, ce.name, fs))
+  DData(id, entryName(lx, id), cases, e.derives.map(t => tyText(lx, t)))
+
+fn membersOf(lx: !LX, e: Entry, byEntry: Map<Int, CBody>)
+    : List<MemberDecl> =
+  var out: List<MemberDecl> = []
+  for k in e.kids
+    let me = entryOf(lx, k)
+    if me.what != WMember and me.what != WOp then continue
+    var dflt: Option<Expr> = None
+    var ps: List<Param> = []
+    var hid: List<Param> = []
+    match bodyOf(byEntry, k)
+      Some(b) =>
+        var sub = newLX(lx.db, lx.fi)
+        sub.moves = lx.moves
+        hid = hiddenParams(!sub, k)
+        ps = bodyParams(!sub, b, k)
+        if not b.block.stmts.isEmpty then dflt = Some(blockL(!sub, b.block))
+        lx.unsup = lx.unsup + sub.unsup
+      None => ps = sigParams(!lx, k)
+    out .= push(MemberDecl(k, me.name, ps, resultOf(me), dflt, hidden: hid))
+  out
+
+// A given: its clauses or its value. A derived
+// given is code a derive made (a file
+// `#derived`); one left by `derives` is the place
+// of a derive that did not work out, in a unit
+// with a message, so it is not built.
+fn givenDecl(lx: !LX, id: Int, e: Entry, body: Option<CBody>): Decl =
+  let name = tyText(lx, e.target)
+  if e.derived then
+    return DUnsupported(name, "a derived given whose derive did not work out")
+  let hidden = hiddenParams(!lx, id)
+  match body
+    None =>
+      if isBuiltinFile(lx, id) then
+        return DGiven(id, name, e.target, hidden, [], None)
+      DUnsupported(name, "a given with no checked body")
+    Some(b) =>
+      var cs: List<OpClause> = []
+      var value: Option<Expr> = None
+      for s in b.block.stmts
+        match s.kind
+          SKClause(c) => cs .= push(clauseL(!lx, c, false))
+          SKExpr(v) => value = Some(exprL(!lx, v))
+          _ => ()
+      DGiven(id, name, e.target, hidden, cs, value)
+
+fn valueDecl(lx: !LX, id: Int, e: Entry, body: Option<CBody>,
+             mutable: Bool): Decl =
+  let name = entryName(lx, id)
+  match body
+    None =>
+      if e.builtin or e.annots.has("builtin") then
+        return DBuiltin(id, name, [], e.target)
+      DUnsupported(name, "a module value with no checked body")
+    Some(b) =>
+      // `pub let hostProcess: Process` with no value:
+      // the compiler supplies it
+      if e.builtin or noValue(b) then
+        return DBuiltin(id, name, [], e.target)
+      // a `comptime` block in it stays one: the
+      // form makes it a unit the compiler runs
+      let v = blockL(!lx, b.block)
+      DValue(id, name, v.ty, mutable, v)
+
+// A value declared with no expression: the
+// checker gives the form `builtin`.
+fn noValue(b: CBody): Bool =
+  if b.block.stmts.size != 1 then return false
+  match b.block.stmts[0].kind
+    SKExpr(v) =>
+      match v.kind
+        KForm(w, _, _) => w == "builtin"
+        _ => false
+    _ => false
+
+// The entry of a program: `main` called with the
+// arguments when it takes them, its result given
+// to the runtime.
+fn mainDecl(lx: !LX, id: Int): Decl =
+  let e = entryOf(lx, id)
+  let at = e.at
+  var args: List<Arg> = []
+  if not e.params.isEmpty then
+    args .= push(Arg(RParam(0), Expr(at, e.params[0].ty,
+      ECall(FEntry(-1, "$entryArgs", []), [], [], false))))
+  let (xs, rest) = exitsOfEntry(lx, id)
+  let call = Expr(at, resultOf(e), ECall(FEntry(id, e.name, []), args, xs,
+    rest))
+  let done = Expr(at, YUnit, ECall(FEntry(-1, "$entryDone", []),
+    [Arg(RParam(0), call)], [], false))
+  DMain(id, done)
+
+fn bodyOf(m: Map<Int, CBody>, k: Int): Option<CBody> =
+  let none: Option<CBody> = None
+  if not m.has(k) then return none
+  Some(m.get(k)) orelse none
+
+// A test's name without its quotes.
+fn unquote(s: Str): Str =
+  if s.byteSize >= 2 and s.startsWith("\"") and s.endsWith("\"") then
+    return s[1..s.byteSize - 1]
+  s
