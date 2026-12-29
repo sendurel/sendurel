@@ -1,0 +1,634 @@
+// compiler/eval/src/eval/prog.sndl
+// The program the machine runs: the modules of
+// the form linked by the keys of their symbols.
+// Each unit of each module gets a number in one
+// table; each symbol of each module is resolved
+// once to what it names: a unit, a case, a module
+// value, an operation, or a function of the
+// interpreter (a builtin, found by its key).
+
+import sndl/form
+import sndl/form {
+  Atom, CapKind, DeclKind, Exits, FBlock, FDecl, FLine, FModule, FUnit, LabelKind,
+  Sym, SymKind, UnitKind, Val,
+}
+import sndl/passes
+
+/// A case of data: its key, its name, the
+/// name of its type, the names of its
+/// fields, its position among the cases of
+/// its type, and its number as written (""
+/// for none).
+pub data CaseInfo = (
+  key: Str,
+  name: Str,
+  ty: Str,
+  pkg: Str,
+  fields: List<Str>,
+  tag: Int,
+  num: Str,
+  // the descriptor of each field's type
+  fieldTys: List<Value> = [],
+)
+
+/// What a symbol of a module names.
+pub data Target =
+  // a unit, by its number in the program
+  | TgUnit(u: Int)
+  // a function of the interpreter, by its name
+  | TgHost(name: Str)
+  // a case, by its number in the table of cases
+  | TgCase(c: Int)
+  // a module value: its unit
+  | TgGlobal(u: Int)
+  // a module value the interpreter supplies
+  | TgHostValue(name: Str)
+  // a given: its unit
+  | TgGiven(u: Int)
+  // a given the interpreter supplies, by its
+  // key without the module
+  | TgHostGiven(name: Str)
+  // an operation of an effect
+  | TgOp(eff: Str, op: Str)
+  // a member of a codata type
+  | TgMember(name: Str)
+  // a type: its key without the module
+  | TgType(name: Str)
+
+/// A unit as the machine needs it: its
+/// module, the unit, the sizes of the three
+/// parts of a frame, and the block each
+/// label names (-1 for one that is not a
+/// block).
+pub data LUnit = (
+  mod: Int,
+  u: FUnit,
+  nv: Int,
+  ns: Int,
+  nl: Int,
+  blockOf: List<Int>,
+  // the label of each block
+  labelOf: List<Int>,
+  // the blocks that are the body of a loop or a
+  // for: a jump to them is a turn
+  loopBody: List<Bool>,
+  // the number of the unit around, in the
+  // program, or -1
+  parent: Int,
+  // the units inside it, in the program
+  kids: List<Int>,
+  // the key of its symbol, or ""
+  key: Str,
+  // by block and line: the values the line
+  // reads for the last time, which the machine
+  // drops once the line has read them all
+  dies: List<List<List<Int>>> = [],
+  // the same, flat: the first line of each
+  // block among all lines; for each line, where
+  // its values start in `dieVals` (one more
+  // entry at the end); and the values
+  lineBase: List<Int> = [],
+  dieAt: List<Int> = [],
+  dieVals: List<Int> = [],
+  // by block and line: a load of a slot that
+  // may take the value out of the cell, as a
+  // store to the slot follows with nothing
+  // between that could read it
+  takes: List<List<Bool>> = [],
+  // the same by the line among all lines
+  takeAt: List<Bool> = [],
+  // the lines decoded, by the line among all
+  // lines, and where each block's lines end
+  // by block, with one `QNone` past its end
+  fast: List<List<Q>> = [],
+  lineEnd: List<Int> = [],
+  hasFast: Bool = false,
+  // whether any line drops values
+  hasDies: Bool = false,
+  // by block: the values its parameters bind
+  // (-1 for a dropped one)
+  bparams: List<List<Int>> = [],
+)
+
+/// The linked program.
+pub data Prog = (
+  mods: List<FModule>,
+  units: List<LUnit>,
+  // the number of the first unit of each module
+  base: List<Int>,
+  // what each symbol of each module names
+  targets: List<List<Target>>,
+  cases: List<CaseInfo>,
+  // the cases by key without the module
+  caseIx: Map<Str, Int>,
+  // the top units by key without the module
+  unitIx: Map<Str, Int>,
+  // for each case, the `Eq` the program wrote
+  // for its type, or -1
+  caseEq: List<Int>,
+  // whether any case has one
+  anyEq: Bool,
+  // for each case, the `Hash` the program wrote
+  // for its type, or -1
+  caseHash: List<Int> = [],
+  // whether any case has one
+  anyHash: Bool = false,
+  // the types of one name in two modules of one
+  // package, by key without the module
+  twice: Set<Str> = Set([]),
+)
+
+/// The key of a symbol without its module:
+/// `pkg:on.name` or `pkg:name`. Modules of
+/// one package may be cut in files in more
+/// than one way; the package and the name
+/// decide.
+pub fn looseKey(s: Sym): Str =
+  if s.on == "" then s.pkg + ":" + s.name else s.pkg + ":" + s.on + "." + s.name
+
+/// The key of a case or of its type. In the unit
+/// itself, whose package has no name here, the module
+/// counts: two of its modules, or two files of its
+/// tests, may each have a type of one name. It counts
+/// too for a type that stands in `twice`: another
+/// module of its package has one of its name.
+pub fn caseKey(s: Sym, twice: Set<Str>): Str =
+  if s.module == "" then return looseKey(s)
+  let ty = s.pkg + ":" + (if s.on == "" then s.name else s.on)
+  if s.pkg == "" or twice.has(ty) then form.symKey(s) else looseKey(s)
+
+// The types of one name in two modules of a package.
+fn typesTwice(mods: List<FModule>): Set<Str> =
+  var at: Map<Str, Str> = [:]
+  var twice: Set<Str> = Set([])
+  for m in mods
+    for d in m.decls
+      if d.kind != form.DData or d.sym < 0 then continue
+      let s = m.syms[d.sym]
+      let k = looseKey(s)
+      if not at.has(k) then at = at with [k: s.module]
+      else if (at.get(k) orelse "") != s.module then twice = twice.add(k)
+  twice
+
+fn labelBlocks(u: FUnit): List<Int> =
+  u.labels.map(l => match l.kind
+    LkBlock(b) => b
+    _ => -1)
+
+fn blockLabels(u: FUnit): List<Int> = u.blocks.map(b => b.label)
+
+/// The values each line reads for the last
+/// time: a value read in one block only, bound
+/// there before the line or by a parameter of
+/// the block, not captured and not a function
+/// of the unit, at its last reading line.
+fn dyingVals(u: FUnit, cap: Set<Int>): List<List<List<Int>>> =
+  let nv = u.vals.size
+  // the block that reads each value, -1 none,
+  // -2 more than one
+  var readIn: List<Int> = List.repeat(-1, nv)
+  var bad: List<Bool> = List.repeat(false, nv)
+  for c in cap
+    if c >= 0 and c < nv then bad[c] = true
+  var b = 0
+  while b < u.blocks.size
+    for l in u.blocks[b].lines
+      match l
+        LFun(n, _, _) => if n >= 0 and n < nv then bad[n] = true
+        _ => ()
+      for a in form.lineAtoms(l)
+        match a
+          AVal(n) =>
+            if n >= 0 and n < nv then
+              if readIn[n] == -1 then readIn[n] = b
+              else if readIn[n] != b then readIn[n] = -2
+          _ => ()
+    b += 1
+  // the parameters of the unit are bound in
+  // its first block, if no line jumps there
+  var entered = false
+  if not u.blocks.isEmpty then
+    let l0 = u.blocks[0].label
+    for blk in u.blocks
+      for l in blk.lines
+        if form.lineLabels(l).has(l0) then entered = true
+  var out: List<List<List<Int>>> = []
+  b = 0
+  while b < u.blocks.size
+    let blk = u.blocks[b]
+    var bound: Set<Int> = Set(form.paramVals(blk.params))
+    if b == 0 and not entered then
+      for p in u.params
+        if not p.isSlot then bound .= add(p.n)
+    var last: Map<Int, Int> = [:]
+    var i = 0
+    while i < blk.lines.size
+      let l = blk.lines[i]
+      for a in form.lineAtoms(l)
+        match a
+          AVal(n) =>
+            if n >= 0 and n < nv and readIn[n] == b and not bad[n]
+                and bound.has(n) then
+              last = last with [n: i]
+          _ => ()
+      for n in form.lineVals(l)
+        bound .= add(n)
+      i += 1
+    var lines: List<List<Int>> = List.repeat([], blk.lines.size)
+    for (n, at) in last.entries
+      lines[at] = lines[at] + [n]
+    out .= push(lines)
+    b += 1
+  out
+
+/// The loads of a slot that may take the value
+/// out of its cell: a store to the same slot
+/// follows in the block, and the lines between
+/// bind values, name no exit and do not name
+/// the slot; the slot is not captured, and the
+/// unit has no pads that could read it.
+fn slotTakes(u: FUnit, cap: Set<Int>): List<List<Bool>> =
+  var pads = false
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LUse(_, _, _, _) => pads = true
+        LDefer(_, _) => pads = true
+        LSupervise(_, _) => pads = true
+        _ => ()
+  let lb = labelBlocks(u)
+  var out: List<List<Bool>> = []
+  for blk in u.blocks
+    var row: List<Bool> = List.repeat(false, blk.lines.size)
+    if not pads then
+      var i = 0
+      while i < blk.lines.size
+        match blk.lines[i]
+          LBind(_, _, VLoad(s), xs, _) =>
+            if not cap.has(s) and noExits(xs) then
+              row[i] = storeFollows(u, lb, blk.lines, i + 1, s)
+          _ => ()
+        i += 1
+    out .= push(row)
+  out
+
+/// Whether a line names a slot.
+fn namesSlot(l: FLine, s: Int): Bool =
+  match l
+    LStore(t, _, _) => if t == s then return true
+    LSlot(t, _, _) => if t == s then return true
+    LPut(p, _, _) => if p.slot == s then return true
+    LBind(_, _, v, _, _) =>
+      match v
+        VLoad(t) => if t == s then return true
+        VTake(p) => if p.slot == s then return true
+        _ => ()
+    _ => ()
+  for a in form.lineAtoms(l)
+    match a
+      APlace(p) => if p.slot == s then return true
+      _ => ()
+  false
+
+/// Whether the blocks an exit may reach, from
+/// the labels given, leave the slot alone.
+fn exitsLeave(u: FUnit, lb: List<Int>, labels: List<Int>, s: Int): Bool =
+  var seen: Set<Int> = Set([])
+  var todo: List<Int> = []
+  for l in labels
+    if l >= 0 and l < lb.size and lb[l] >= 0 then todo .= push(lb[l])
+  while not todo.isEmpty
+    let b = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    if seen.has(b) then continue
+    seen .= add(b)
+    for l in u.blocks[b].lines
+      if namesSlot(l, s) then return false
+      for k in form.lineLabels(l)
+        if k >= 0 and k < lb.size and lb[k] >= 0 then todo .= push(lb[k])
+  true
+
+fn storeFollows(u: FUnit, lb: List<Int>, ls: List<FLine>, from: Int,
+                s: Int): Bool =
+  var i = from
+  while i < ls.size
+    match ls[i]
+      LStore(t, _, _) => return t == s
+      LBind(_, _, v, xs, _) =>
+        if not noExits(xs) then
+          if not exitsLeave(u, lb, form.exitsLabels(xs), s) then return false
+        match v
+          VLoad(t) => if t == s then return false
+          VTake(p) => if p.slot == s then return false
+          _ => ()
+        for a in form.valAtoms(v)
+          match a
+            APlace(p) => if p.slot == s then return false
+            AUnit(_) => return false
+            _ => ()
+      _ => return false
+    i += 1
+  false
+
+fn noExits(xs: Exits): Bool =
+  xs.entries.isEmpty and xs.star < 0 and xs.bug < 0 and xs.cancel < 0
+    and xs.rest < 0
+
+fn loopBodies(u: FUnit): List<Bool> =
+  var out: List<Bool> = List.repeat(false, u.blocks.size)
+  for (k, b) in u.blocks.indexed
+    if b.lines.isEmpty then continue
+    match b.lines[b.lines.size - 1]
+      LLoop(body, _, _) =>
+        match form.blockOf(u, body)
+          Some(bo) => out[bo] = true
+          None => ()
+      LFor(body, _, _, _, _, _) =>
+        match form.blockOf(u, body)
+          Some(bo) => out[bo] = true
+          None => ()
+      _ => ()
+  out
+
+/// The unit with a store of `()` where a slot
+/// that others see gives up its value, by the
+/// rule of `passes/steady`: just before the lines
+/// that cannot stop and end in the store. So a
+/// loop that grows an in-out list changes it in
+/// place, and a bug finds the slot full.
+fn emptied(m: FModule, u0: FUnit, seen: Set<Int>): FUnit =
+  if seen.isEmpty then return u0
+  var kinds: List<passes.SlotKind> = List.repeat(passes.SkLocal, u0.slots.size)
+  for s in seen
+    if s >= 0 and s < kinds.size then kinds[s] = passes.SkCell
+  let u = passes.addProbes(m, u0, kinds, checks: false)
+  var blocks = u.blocks
+  var changed = false
+  for (b, blk) in u.blocks.indexed
+    var at: Map<Int, Int> = [:]
+    for (i, l) in blk.lines.indexed
+      match l
+        LStore(s, _, _) =>
+          if seen.has(s) then
+            let j = passes.emptyFrom(m, u, b, i, s)
+            if j >= 0 then at = at with [j: s]
+        _ => ()
+    if at.isEmpty then continue
+    var lines: List<FLine> = []
+    for (i, l) in blk.lines.indexed
+      let s = at.get(i) orelse -1
+      if s >= 0 then
+        lines .= push(LStore(s, form.unitLit(), form.lineAt(l)))
+      lines .= push(l)
+    blocks[b] = FBlock(blk.label, blk.params, lines)
+    changed = true
+  if changed then u with (blocks: blocks) else u
+
+fn linkUnit(mi: Int, base: Int, m: FModule, u0: FUnit): LUnit =
+  let key = if u0.parent < 0 and u0.sym >= 0 and u0.sym < m.syms.size
+    then looseKey(m.syms[u0.sym]) else ""
+  let parent = if u0.parent >= 0 then base + u0.parent else -1
+  var kids: List<Int> = []
+  for k in m.units
+    if k.parent == u0.n then kids .= push(base + k.n)
+  var capV: Set<Int> = Set([])
+  var capS: Set<Int> = Set([])
+  for k in m.units
+    if k.parent == u0.n then
+      for c in k.captures
+        match c.kind
+          CapVal => capV .= add(c.outer)
+          CapSlot => capS .= add(c.outer)
+          _ => ()
+  // a slot captured from the unit around is not
+  // taken: a bug between the load and the store
+  // would leave its cell empty for the unit
+  // around (`expectBug { p[h] = 5 }`). Nor is an
+  // in-out parameter, which is the slot of the
+  // caller. `emptied` says where both give up
+  // their value.
+  var shared = capS
+  for p in u0.params
+    if p.isSlot then shared .= add(p.n)
+  for c in u0.captures
+    match c.kind
+      CapSlot => shared .= add(c.inner)
+      _ => ()
+  let u = emptied(m, u0, shared)
+  let dies = dyingVals(u, capV)
+  let takes = slotTakes(u, shared)
+  var lineBase: List<Int> = []
+  var dieAt: List<Int> = []
+  var dieVals: List<Int> = []
+  var takeAt: List<Bool> = []
+  var lineEnd: List<Int> = []
+  var b = 0
+  while b < dies.size
+    lineBase .= push(dieAt.size)
+    for ns in dies[b]
+      dieAt .= push(dieVals.size)
+      dieVals = dieVals + ns
+    lineEnd .= push(dieAt.size)
+    takeAt = takeAt + takes[b]
+    b += 1
+  dieAt .= push(dieVals.size)
+  var bparams: List<List<Int>> = []
+  for blk in u.blocks
+    bparams .= push(blk.params.map(p =>
+      if p.how == form.BDrop then -1 else p.val))
+  LUnit(mi, u, u.vals.size, u.slots.size, u.labels.size, labelBlocks(u),
+    blockLabels(u), loopBodies(u), parent, kids, key,
+    dies, lineBase, dieAt, dieVals, takes, takeAt, [], lineEnd, false,
+    not dieVals.isEmpty, bparams)
+
+fn addCase(cases: !List<CaseInfo>, ix: !Map<Str, Int>, c: CaseInfo): Int =
+  let at = ix.get(c.key) orelse -1
+  if at >= 0 then
+    // a declaration knows the fields; a bare symbol does not
+    if (cases[at].fields.isEmpty and not c.fields.isEmpty)
+        or (cases[at].fieldTys.isEmpty and not c.fieldTys.isEmpty) then
+      cases[at] = c
+    return at
+  cases .= push(c)
+  ix = ix with [c.key: cases.size - 1]
+  cases.size - 1
+
+// The cases of core the interpreter makes itself:
+// the values a function of the interpreter gives.
+fn coreCases(): List<CaseInfo> =
+  let c = "std/core"
+  [
+    CaseInfo("std/core:Option.None", "None", "Option", c, [], 0, ""),
+    CaseInfo("std/core:Option.Some", "Some", "Option", c, ["0"], 1, "",
+      [VType("$0", [])]),
+    CaseInfo("std/core:Bug.Bug", "Bug", "Bug", c,
+      ["kind", "message", "trace", "attached"], 0, ""),
+    CaseInfo("std/core:Ordering.Less", "Less", "Ordering", c, [], 0, ""),
+    CaseInfo("std/core:Ordering.Equal", "Equal", "Ordering", c, [], 1, ""),
+    CaseInfo("std/core:Ordering.Greater", "Greater", "Ordering", c, [], 2,
+      ""),
+    CaseInfo("std/core:Site.Site", "Site", "Site", c,
+      ["file", "line", "column", "function", "id"], 0, ""),
+  ] + bugKinds().indexed.map(((i, n)) =>
+    CaseInfo("std/core:BugKind." + n, n, "BugKind", c, [], i, ""))
+
+/// The cases of `BugKind`, in order.
+pub fn bugKinds(): List<Str> =
+  ["Raised", "DivisionByZero", "Overflow", "IndexOutOfRange", "KeyMissing",
+    "AssertFailed", "ExitInCleanup", "Deadlock", "NotImplemented",
+    "StackOverflow", "NoProvider"]
+
+fn declCases(m: FModule, d: FDecl, twice: Set<Str>): List<CaseInfo> =
+  if d.kind != form.DData then return []
+  let tyName = if d.sym >= 0 then m.syms[d.sym].name else ""
+  var out: List<CaseInfo> = []
+  for (i, c) in d.cases.indexed
+    let s = m.syms[c.sym]
+    out .= push(CaseInfo(caseKey(s, twice), s.name, tyName, s.pkg,
+      c.fields.map(f => f.name), i, c.num,
+      c.fields.map(f => fieldDesc(m, d.tvars, f.ty))))
+  out
+
+/// Links the modules of a program.
+pub fn link(mods: List<FModule>): Prog =
+  var units: List<LUnit> = []
+  var base: List<Int> = []
+  var unitIx: Map<Str, Int> = [:]
+  var cases: List<CaseInfo> = []
+  var caseIx: Map<Str, Int> = [:]
+  let twice = typesTwice(mods)
+  for c in coreCases()
+    let _ = addCase(!cases, !caseIx, c)
+  for (mi, m) in mods.indexed
+    let b = units.size
+    base .= push(b)
+    for u in m.units
+      let lu = linkUnit(mi, b, m, u)
+      if lu.key != "" then
+        // by the whole key, and by the key without
+        // the module (the first one wins)
+        if not unitIx.has(lu.key) then
+          unitIx = unitIx with [lu.key: units.size]
+        let full = form.symKey(m.syms[u.sym])
+        if not unitIx.has(full) then unitIx = unitIx with [full: units.size]
+        let s = m.syms[u.sym]
+        // a given written as a value: the default
+        // provider of an effect, by the effect's key
+        if s.kind == SGiven and u.kind == form.UFn then
+          let gk = "$given " + s.pkg + ":" + s.name
+          if not unitIx.has(gk) then unitIx = unitIx with [gk: units.size]
+        if hostAnswers(m, u) then
+          unitIx = unitIx with ["$host " + full: units.size]
+      units .= push(lu)
+    for d in m.decls
+      for c in declCases(m, d, twice)
+        let _ = addCase(!cases, !caseIx, c)
+  var targets: List<List<Target>> = []
+  for m in mods
+    var ts: List<Target> = []
+    for s in m.syms
+      ts .= push(resolve(s, unitIx, !cases, !caseIx, units, twice))
+    targets .= push(ts)
+  // the lines decoded, once the symbols are
+  // resolved
+  var i = 0
+  while i < units.size
+    let lu = units[i]
+    let d = DCtx(targets[lu.mod], cases)
+    let fast = decodeUnit(d, lu.u, lu.takeAt, lu.dies)
+    units[i] = lu with (fast: fast, hasFast: true)
+    i += 1
+  var caseEq: List<Int> = []
+  var anyEq = false
+  for c in cases
+    let g = givenOf(unitIx, c, "Eq")
+    let w = g >= 0
+    caseEq .= push(if w then g else -1)
+    if w then anyEq = true
+  var caseHash: List<Int> = []
+  var anyHash = false
+  for c in cases
+    let g = givenOf(unitIx, c, "Hash")
+    let w = g >= 0
+    caseHash .= push(if w then g else -1)
+    if w then anyHash = true
+  Prog(mods, units, base, targets, cases, caseIx, unitIx, caseEq, anyEq,
+    caseHash: caseHash, anyHash: anyHash, twice: twice)
+
+// The given of an interface the program wrote for
+// the type of a case, or -1: one of the type's own
+// module, else one of its package. The files of the
+// tests give nothing to one another.
+fn givenOf(unitIx: Map<Str, Int>, c: CaseInfo, iface: Str): Int =
+  let name = "{iface}<{c.ty}>"
+  let head = c.key[0..c.key.byteSize - c.ty.byteSize - c.name.byteSize - 1]
+  let own = unitIx.get(head + name) orelse -1
+  // a type of a name that two modules have keeps to
+  // its own: the other's given is not for it
+  let twice = c.pkg != "" and head != c.pkg + ":"
+  if own >= 0 or twice or head.startsWith(":$test") then own
+  else unitIx.get(c.pkg + ":" + name) orelse -1
+
+// Whether the host answers a function of core
+// whose body only says it is not implemented: the
+// interpreter supplies it.
+fn hostAnswers(m: FModule, u: FUnit): Bool =
+  if m.pkg != "std/core" or u.parent >= 0 or u.kind != form.UFn then
+    return false
+  for b in u.blocks
+    for l in b.lines
+      for a in form.lineAtoms(l)
+        match a
+          ASym(s) =>
+            let x = m.syms[s]
+            if x.name == "notImplemented" and x.pkg == "std/core" and
+                u.name != "notImplemented" then return true
+          _ => ()
+  false
+
+// The unit of a symbol: by its whole key, else by
+// the key without the module; -1 for none.
+fn unitOf(s: Sym, unitIx: Map<Str, Int>): Int =
+  let u = unitIx.get(form.symKey(s)) orelse -1
+  if u >= 0 then u else unitIx.get(looseKey(s)) orelse -1
+
+fn resolve(s: Sym, unitIx: Map<Str, Int>, cases: !List<CaseInfo>,
+           caseIx: !Map<Str, Int>, units: List<LUnit>,
+           twice: Set<Str>): Target =
+  let k = looseKey(s)
+  match s.kind
+    SFn =>
+      if unitIx.has("$host " + form.symKey(s)) then return TgHost(k)
+      let u = unitOf(s, unitIx)
+      if u >= 0 then TgUnit(u) else TgHost(k)
+    SExtern =>
+      // a function of C: `$c:` and its name
+      if s.on != "" then return TgHost("$c:" + s.name)
+      let u = unitOf(s, unitIx)
+      if u >= 0 then TgUnit(u) else TgHost(k)
+    SCase =>
+      TgCase(addCase(!cases, !caseIx, CaseInfo(caseKey(s, twice), s.name,
+        s.on, s.pkg, [], 0, "")))
+    SValue =>
+      let u = unitOf(s, unitIx)
+      if u >= 0 then TgGlobal(u) else TgHostValue(k)
+    SGiven =>
+      let u = unitOf(s, unitIx)
+      if u >= 0 then TgGiven(u) else TgHostGiven(k)
+    SOp => TgOp(s.pkg + ":" + s.on, s.name)
+    SMember => TgMember(s.name)
+    _ => TgType(k)
+
+/// The target of symbol `s` of module `mi`.
+pub fn target(p: Prog, mi: Int, s: Int): Target = p.targets[mi][s]
+
+/// The number in the program of unit `n` of
+/// module `mi`.
+pub fn unitNo(p: Prog, mi: Int, n: Int): Int = p.base[mi] + n
+
+/// The number of a case by its key without
+/// the module, or -1.
+pub fn caseNo(p: Prog, key: Str): Int = p.caseIx.get(key) orelse -1
+
+/// The size of a frame of a unit.
+pub fn frameSize(lu: LUnit): Int = lu.nv + lu.ns + lu.nl

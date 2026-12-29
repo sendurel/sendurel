@@ -1,0 +1,344 @@
+// compiler/eval/tools/main.sndl
+// The interpreter as a command:
+//   main run [--steps] <target> [args]...
+//   main test [--steps] [--values <n>] [--seed <n>]
+//             <target>...
+//   main sndft <file.sndft> [--fn <name>] [--steps]
+//            [args]...
+// `run` checks a program, lowers it to the form
+// and runs its `main`; a message of the checker
+// stops it. `test` runs each test block of a
+// file or a package and writes a line for each,
+// then the totals. `sndft` reads a text of the
+// form and runs a unit of it: the one named,
+// else the first function; an argument is a
+// whole number when it reads as one, else a
+// text. `--steps` writes the count of steps on
+// stderr. The environment variable
+// `SNDL_EVAL_LIMIT`, a whole number, stops each
+// run with a bug past that many steps.
+
+import std/fs
+import std/fs { Fs, path }
+import std/os
+import std/os { Env, Process }
+import sndl/check
+import sndl/check { Db }
+import sndl/eval
+import sndl/eval { Outcome }
+import sndl/form
+import sndl/source
+import sndl/syntax
+import sndl/syntax { Decl, ExprKind, TextPart }
+
+fn usage(): Int =
+  printError("usage: main run [--steps] <target> [args]...")
+  printError("       main test [--steps] [--values <n>] [--seed <n>] <target>...")
+  printError("       main sndft <file.sndft> [--fn <name>] [--steps] [args]...")
+  printError("       main derived <target>")
+  2
+
+fn readText(file: Str): Str
+    | bad: Str
+    needs Fs =
+  let bs = fs.readBytes(path(file))
+    on io(e) => exit bad("{file}: the file cannot be read")
+  bs.decode orelse bs.decodeLossy
+
+fn argValue(a: Str): eval.Value =
+  let n = a.parseInt orelse return eval.VStr(a)
+  eval.VInt(n)
+
+fn sndftCommand(args: List<Str>, limit: Int): Int =
+  var file = ""
+  var fnName = ""
+  var steps = false
+  var vals: List<eval.Value> = []
+  var i = 0
+  while i < args.size
+    let a = args[i]
+    if a == "--fn" and i + 1 < args.size then
+      fnName = args[i + 1]
+      i += 1
+    else if a == "--steps" then steps = true
+    else if file == "" then file = a
+    else vals .= push(argValue(a))
+    i += 1
+  if file == "" then return usage()
+  let text = readText(file) on bad(e) =>
+    printError(e)
+    return 1
+  let r = form.readModule(text)
+  if not r.messages.isEmpty then
+    let s = source.source(file, text)
+    for msg in r.messages
+      printError(source.render(s, msg))
+    return 1
+  let p = eval.load([r.module])
+  var u = -1
+  if fnName != "" then u = eval.findUnit(p, fnName)
+  else
+    for (k, lu) in p.units.indexed
+      if lu.parent < 0 and lu.u.kind == form.UFn then
+        u = k
+        break
+  if u < 0 then
+    printError("{file}: no unit `{fnName}`")
+    return 1
+  var m = eval.machine(p)
+  m.limit = limit
+  let o = eval.runUnit(!m, u, vals)
+  print(eval.outcomeText(p, o))
+  if steps then printError("steps: {m.steps}")
+  match o
+    ODone(_) => 0
+    _ => 1
+
+// ---- run ----
+
+// Checks a target to the end; writes the
+// messages that stop a build on stderr and gives
+// how many there were (warnings left out).
+fn checked(target: Str): (Db, Int) =
+  var db = eval.checkKnown(target, check.StopAll, false)
+  var errors = 0
+  for d in check.buildErrors(!db)
+    printError(check.renderDiag(db, d))
+    errors += 1
+  (db, errors)
+
+fn runCommand(args0: List<Str>, limit: Int): Int =
+  var args = args0
+  var steps = false
+  if not args.isEmpty and args[0] == "--steps" then
+    steps = true
+    args = args.drop(1)
+  if args.isEmpty then return usage()
+  var (db, errors) = checked(args[0])
+  if errors > 0 then
+    printError("build: the checker gives {errors} messages")
+    return 1
+  let (code, n) = eval.runProgram(!db, args[0], args.drop(1), limit)
+  if steps then printError("steps: {n}")
+  code
+
+// ---- test ----
+
+// A test block as the syntax has it: its name,
+// its file and its range, to tell which block a
+// message of the checker is in.
+data TestInfo = (name: Str, file: Int, start: Int, end: Int, why: Str)
+
+fn testName(e: syntax.Expr): Str =
+  match e.kind
+    EText(q, parts) =>
+      var out = ""
+      for p in parts
+        match p
+          Piece(r, raw, value) => out = out + value
+          _ => out = out + "\{}"
+      out
+    _ => ""
+
+fn testInfos(db: Db): List<TestInfo> =
+  var out: List<TestInfo> = []
+  for (fi, f) in db.files.indexed
+    if not check.isOwnFile(db, fi) then continue
+    for d in f.tree.decls
+      match d
+        DTest(t) =>
+          out .= push(TestInfo(testName(t.name), fi, t.range.start,
+            t.range.end, check.markReason(t.head)))
+        _ => ()
+  out
+
+// Runs a block that closes a kept fixture. It has a
+// line only when that fails.
+fn closeKept(m: !eval.Machine, b: eval.TestBlock): Bool =
+  if b.mark != "closes" or eval.notBuiltOf(m.prog, b.u) != "" then
+    return false
+  let o = eval.runUnit(!m, b.u, [])
+  if eval.isDone(o) then return false
+  let (_, line) = eval.testLine(m.prog, b.name, o, "")
+  print(line)
+  true
+
+// Runs the blocks of one file or package and
+// writes a line for each, then the totals.
+// Gives the code and the totals: blocks,
+// passed, failed, not built.
+fn testRun(target: Str, steps: Bool, limit: Int,
+           run: check.TestRun): (Int, List<Int>) =
+  var db = eval.checkKnown(target, check.StopAll, true, run: run)
+  let infos = testInfos(db)
+  // a message inside a block refuses that block;
+  // one outside stops the file
+  var refused: Map<Int, Str> = [:]
+  var errs: List<Str> = []
+  for d in check.buildErrors(!db)
+    let at = d.message.range.start
+    var k = -1
+    for (i, t) in infos.indexed
+      if t.file == d.file and t.start <= at and at < t.end then k = i
+    if k < 0 then errs .= push(check.renderDiag(db, d))
+    else if not refused.has(k) then
+      refused = refused with [k: "the checker: " + check.renderDiag(db, d)]
+  if not errs.isEmpty then
+    for e in errs
+      print(e)
+    print("build: the checker gives {errs.size} messages")
+    return (1, [0, 0, 0, 0])
+  let fp = form.lowerProgram(!db)
+  // a message of compile time inside a block
+  // refuses that block; one outside stops the file
+  let ct = eval.compileTime(db, fp.modules, true)
+  var cerrs: List<Str> = []
+  for msg in ct.messages
+    var k = -1
+    for (i, t) in infos.indexed
+      let f = db.files[t.file]
+      if f.path != msg.file then continue
+      let off = source.offsetOf(f.src, source.LineCol(msg.line, msg.col))
+      if t.start <= off and off < t.end then k = i
+    if k < 0 then cerrs .= push(eval.messageText(msg))
+    else if not refused.has(k) then
+      refused = refused with [k: "compile time: " + eval.messageText(msg)]
+  if not cerrs.isEmpty then
+    for e in cerrs
+      print(e)
+    print("build: compile time gives {cerrs.size} messages")
+    return (1, [0, 0, 0, 0])
+  let p = eval.load(ct.modules)
+  var paths: List<Str> = []
+  for (fi, f) in db.files.indexed
+    if check.isOwnFile(db, fi) then paths .= push(f.path)
+  let blocks = eval.testBlocks(p, paths)
+  var m = eval.machine(p)
+  m.limit = limit
+  m.testing = true
+  m.program = target
+  var used = List.repeat(false, infos.size)
+  // by the kinds of `testLine`
+  var sums = [0, 0, 0, 0, 0]
+  // when the run is canceled, what is still open is
+  // closed on the way out
+  defer
+    for b in blocks
+      let _ = closeKept(!m, b)
+  for b in blocks
+    if b.mark == "closes" then
+      if closeKept(!m, b) then sums[1] += 1
+      continue
+    // the mark of the block, as the form has it
+    let mark = b.mark
+    var why = ""
+    var reason = ""
+    for (i, t) in infos.indexed
+      if not used[i] and t.name == b.name then
+        used = used with [i: true]
+        why = refused.get(i) orelse ""
+        reason = t.why
+        break
+    if why == "" then why = eval.notBuiltOf(p, b.u)
+    if why != "" then
+      print("not built  {b.name}: {why}")
+      sums[2] += 1
+      continue
+    if mark == "skip" then
+      print("skip       {b.name}"
+        + (if reason == "" then "" else ": " + reason))
+      sums[3] += 1
+      continue
+    m.mark = mark
+    m.why = reason
+    m.cases = []
+    let o = eval.runUnit(!m, b.u, [])
+    // a block with cases has a line for each one and
+    // none of its own
+    var lines = m.cases
+    if lines.isEmpty or not eval.isDone(o) then
+      lines .= push(eval.testLine(p, b.name, o, mark, reason))
+    for (kind, line) in lines
+      print(line)
+      sums[kind] += 1
+  print(eval.totalsLine(sums))
+  if steps then printError("steps: {m.steps}")
+  let code = if sums[1] > 0 then 1 else 0
+  (code, [sums.sum] + sums.take(3))
+
+fn testTarget(target: Str, many: Bool, steps: Bool, limit: Int,
+              run: check.TestRun): Int =
+  if source.isSourceFile(target) then
+    if many then print("== {target}")
+    return testRun(target, steps, limit, run).0
+  let dir = if target.endsWith("/") then target + "tests"
+    else target + "/tests"
+  var files = check.filesUnder(dir)
+  let pkg = if target.endsWith("/") then
+    target.takeChars(target.byteSize - 1) else target
+  // the blocks in `src/` run first, as one target
+  if not files.isEmpty and check.hasTestsUnder(pkg + "/src") then
+    files = [pkg] + files
+  if files.isEmpty then
+    print("== {pkg}")
+    return testRun(pkg, steps, limit, run).0
+  var sums = [0, 0, 0, 0]
+  var code = 0
+  for (i, f) in files.indexed
+    print("== {f}")
+    // the laws of the package's givens are tried
+    // once, with its first file
+    let laws = if i == 0 then check.PackageLaws else check.OwnLaws
+    let (c, t) = testRun(f, steps, limit, run with (laws: laws))
+    if c != 0 then code = 1
+    sums = [sums[0] + t[0], sums[1] + t[1], sums[2] + t[2], sums[3] + t[3]]
+  print("all: {files.size} files, {sums[0]} blocks, {sums[1]} passed, "
+    + "{sums[2]} failed, {sums[3]} not built")
+  code
+
+fn testCommand(args0: List<Str>, limit: Int): Int =
+  var args = args0
+  var steps = false
+  if not args.isEmpty and args[0] == "--steps" then
+    steps = true
+    args = args.drop(1)
+  var run = check.TestRun(check.OwnLaws)
+  while args.size > 1 and (args[0] == "--values" or args[0] == "--seed")
+    let n = args[1].parseInt orelse return usage()
+    run = if args[0] == "--values" then run with (values: n)
+      else run with (seed: n)
+    args = args.drop(2)
+  if args.isEmpty then return usage()
+  if args.size == 1 then
+    return testTarget(args[0], false, steps, limit, run)
+  var code = 0
+  for t in args
+    if testTarget(t, true, steps, limit, run) != 0 then code = 1
+  code
+
+// `derived <target>`: the code compile time adds
+// to a target before it is checked, as the
+// tooling prints it: each derived given, and
+// each declaration that reads `package`.
+fn derivedCommand(args: List<Str>): Int =
+  if args.size != 1 then return usage()
+  let db = eval.checkKnown(args[0], check.StopDecls, false)
+  for (file, text) in check.dvAddedTexts(db)
+    print("// added beside {file}")
+    print(text)
+  0
+
+fn main(args: List<Str>): U8 =
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  if args.isEmpty then return usage().toU8
+  let rest = args.drop(1)
+  // SNDL_EVAL_LIMIT=n stops a run after n steps
+  let limit = (Env.env("SNDL_EVAL_LIMIT") orelse "0").parseInt orelse 0
+  let code = match args[0]
+    "sndft" => sndftCommand(rest, limit)
+    "run" => runCommand(rest, limit)
+    "test" => testCommand(rest, limit)
+    "derived" => derivedCommand(rest)
+    _ => usage()
+  code.wrapU8

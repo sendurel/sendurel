@@ -1,0 +1,396 @@
+// compiler/eval/src/eval/weak.sndl
+// `Weak` in the interpreter. A weak reference
+// names the cell of its `Shared` value and does
+// not keep it. The interpreter counts nothing, so
+// `get` looks for the cell: it walks what the
+// rest of the run can still read, from where the
+// call goes on, through frames, handlers, tasks
+// and module values. A weak reference is not
+// followed. In a frame it reads only the values,
+// slots and labels that a later line names, so a
+// name used for the last time holds nothing, as
+// in native code. A cell found is alive. The same
+// walk finds a kept continuation (kept.sndl).
+
+import sndl/form
+import sndl/form { Atom, CapKind, FLine, Val }
+
+// The walk: what is left to look at, and what
+// was seen. `found` is set once the cell is met.
+data Walk = (
+  cell: Int,
+  todo: List<Value>,
+  found: Bool,
+  cells: Set<Int>,
+  ctxs: Set<Int>,
+  hands: Set<Int>,
+  gens: Set<Int>,
+  caps: Set<Int>,
+  // the places of frames looked at: frame,
+  // block and line
+  spots: Set<(Int, Int, Int)>,
+  // the kept continuations looked for and not met
+  // yet, when the walk is for them
+  want: Option<List<Int>> = None,
+  // how many of `todo` were looked at
+  at: Int = 0,
+)
+
+/// Whether a call is `get` of a `Weak`.
+fn isWeakGet(name: Str, args: List<Value>): Bool =
+  if name != "std/core:Weak.get" then return false
+  match args
+    [VObj("weak", _), ..] => true
+    _ => false
+
+/// `get` of a weak reference: the `Shared` value
+/// again, or the exit `none` when nothing that
+/// can still run holds it.
+fn weakGet(m: !Machine, cur: !List<Value>, args: List<Value>, ks: CallKs, ret: Value,
+           tail: Bool) =
+  let c = match first(args)
+    VObj(_, [VCell(n)]) => n
+    _ => -1
+  if cellHeld(m, cur, c, ret, ks) then
+    jumpTo(!m, !cur, ret, [VObj("shared", [VCell(c)])], tail)
+  else jumpTo(!m, !cur, exitK(ks, "none"), [VUnit], tail)
+
+// Whether the rest of the run can reach cell `c`.
+fn cellHeld(m: Machine, cur: List<Value>, c: Int, ret: Value, ks: CallKs): Bool =
+  var w = Walk(c, [ret, ks.bug, ks.cancel, ks.star] + ks.tos + m.hostCells,
+    false, Set([]), Set([]), Set([]), Set([]), Set([]), Set([]))
+  walkCtx(m, !w, m.ctx)
+  walkRest(m, cur, !w)
+
+/// Those of the kept continuations `rs` that the
+/// rest of the run cannot reach, from the values
+/// `from` and the context `ctx`. One walk looks
+/// for all of them.
+fn capsLost(m: Machine, cur: List<Value>, rs: List<Int>, from: List<Value>, ctx: Int): List<Int> =
+  if rs.isEmpty then return rs
+  var w = Walk(-1, from + m.hostCells, false, Set([]), Set([]), Set([]),
+    Set([]), Set([]), Set([]), Some(rs))
+  walkCtx(m, !w, ctx)
+  let _ = walkRest(m, cur, !w)
+  w.want.get orelse []
+
+// The walk from what is there, the module values
+// and the tasks: whether it finds what it looks for.
+fn walkRest(m: Machine, cur: List<Value>, w: !Walk): Bool =
+  for (_, g) in m.globals
+    w.todo .= push(g)
+  walkTasks(m, !w)
+  // the nearest first: what is looked for stands
+  // most often in the frame the run goes on in, and
+  // the whole heap may be behind the rest
+  while w.at < w.todo.size and not w.found
+    let v = w.todo[w.at]
+    w.at += 1
+    walkValue(m, cur, !w, v)
+  w.found
+
+fn walkCell(m: Machine, w: !Walk, c: Int) =
+  if c == w.cell then w.found = true
+  if c < 0 or c >= m.cells.size or w.cells.has(c) then return
+  w.cells = w.cells.add(c)
+  w.todo .= push(m.cells[c])
+
+fn walkAll(w: !Walk, vs: List<Value>) =
+  w.todo = w.todo + vs
+
+fn walkValue(m: Machine, cur: List<Value>, w: !Walk, v: Value) =
+  match v
+    VCell(c) => walkCell(m, !w, c)
+    VArr(c, _, _) => walkCell(m, !w, c)
+    VPlace(c, path) =>
+      walkCell(m, !w, c)
+      walkAll(!w, path)
+    VObj(kind, parts) => if kind != "weak" then walkAll(!w, parts)
+    VTuple(xs) => walkAll(!w, xs)
+    VCase(_, xs) => walkAll(!w, xs)
+    VList(xs) => if not plainItems(xs) then walkAll(!w, xs)
+    VView(xs, lo, hi) =>
+      if not plainItems(xs) then walkAll(!w, xs[lo..hi])
+    VSet(xs, o) => walkAll(!w, xs + [o])
+    VMap(xs, ys, o) => walkAll(!w, xs + ys + [o])
+    VClo(_, env) => walkAll(!w, env)
+    VHost(_, bound) => walkAll(!w, bound)
+    VExit(_, x) => w.todo .= push(x)
+    VFunVal(f, n) => walkFun(m, cur, !w, f, n)
+    VResume(r) => walkCap(m, !w, r)
+    VGen(g, src) =>
+      w.todo .= push(src)
+      walkGen(m, !w, g)
+    VK(f, b, i, c) =>
+      walkCtx(m, !w, c)
+      // -2 and below name the line itself (jumpTo)
+      if i < -1 then walkFrame(m, cur, !w, f, b, -2 - i, true)
+      else walkFrame(m, cur, !w, f, b, i + 1)
+    VKExit(_, to) => w.todo .= push(to)
+    VKRest(_, tos, o) => walkAll(!w, tos + [o])
+    VKHand(h, _) => walkHand(m, !w, h)
+    VKGen(g, _) => walkGen(m, !w, g)
+    VKGlobal(_, to) => w.todo .= push(to)
+    VKAttach(x, to) => walkAll(!w, [x, to])
+    VKRefine(a, x, b) => walkAll(!w, [a, x, b])
+    VKHost(_, st, a, b, c, d, x) =>
+      walkAll(!w, st + [a, b, c, d])
+      walkCtx(m, !w, x)
+    _ => ()
+
+// The context and the nodes around it. The pads
+// of a region are places its frame may go to.
+fn walkCtx(m: Machine, w: !Walk, at: Int) =
+  var c = at
+  while c >= 0 and c < m.ctxs.size and not w.ctxs.has(c)
+    w.ctxs = w.ctxs.add(c)
+    let x = m.ctxs[c]
+    w.todo .= push(x.v)
+    if x.kind == 2 then walkHand(m, !w, x.a)
+    if x.kind == 4 then walkGen(m, !w, x.a)
+    if x.kind == 5 then walkCell(m, !w, x.a)
+    if x.kind == 3 and x.frame >= 0 and m.fSerial[x.frame] <= x.stamp then
+      let lu = m.prog.units[m.fUnit[x.frame]]
+      for l in [x.a, x.b, x.c]
+        if l >= 0 and l < lu.nl then
+          let b = lu.blockOf[l]
+          if b >= 0 then w.todo .= push(VK(x.frame, b, -1, x.parent))
+    c = x.parent
+
+// Where a handler goes on.
+fn handKs(m: Machine, x: Hand): List<Value> =
+  [x.answer, x.bugK, x.cancelK, x.restK, x.back]
+    .map(k => fresh(m, k, x.stamp))
+
+fn walkHand(m: Machine, w: !Walk, h: Int) =
+  if h < 0 or h >= m.hands.size or w.hands.has(h) then return
+  w.hands = w.hands.add(h)
+  let x = m.hands[h]
+  walkAll(!w, x.clauses + x.onClauses + [x.done] + handKs(m, x))
+  walkCtx(m, !w, x.ctx)
+
+// A `for`: the items left, or the generator
+// that waits.
+fn walkGen(m: Machine, w: !Walk, g: Int) =
+  if g < 0 or g >= m.iters.size or w.gens.has(g) then return
+  w.gens = w.gens.add(g)
+  let x = m.iters[g]
+  // a loop holds its whole list until it ends
+  if x.gen or w.want is Some(_) then walkAll(!w, x.items)
+  else if x.i < x.items.size then walkAll(!w, x.items.drop(x.i))
+  // the generator runs: the loop goes on with its
+  // body, or with the lines after it. Once the body
+  // runs, its own lines say what is read (loopEnds)
+  if x.gen and x.state == 0 then
+    let lu = m.prog.units[m.fUnit[x.frame]]
+    w.todo .= push(VK(x.frame, x.body, -1, x.ctx))
+    if x.end < lu.nl and lu.blockOf[x.end] >= 0 then
+      w.todo .= push(VK(x.frame, lu.blockOf[x.end], -1, x.ctx))
+  if x.gen and x.state != 2 then
+    walkAll(!w, [x.resume, x.cancelK, x.back, x.forKs.bug, x.forKs.cancel,
+      x.forKs.star] + x.forKs.tos)
+
+// A captured continuation: where it waits, and
+// the copy it keeps for a second resume.
+fn walkCap(m: Machine, w: !Walk, r: Int) =
+  if w.want is Some(rs) and rs.has(r) then
+    let left = rs.filter(x => x != r)
+    w.want = Some(left)
+    if left.isEmpty then w.found = true
+  if r < 0 or r >= m.caps.size or w.caps.has(r) then return
+  w.caps = w.caps.add(r)
+  let x = m.caps[r]
+  if x.used > 0 and not x.multi then return
+  walkAll(!w, x.outs.map(o => fresh(m, o, x.stamp))
+    + [fresh(m, x.answer, x.stamp), x.snapK, x.passing])
+  // once resumed it goes on from its copy only: the
+  // frames of the part itself may be gone, and
+  // their numbers given to others
+  if x.used == 0 then walkAll(!w, [x.k, x.cancelK, x.bugK])
+  walkHand(m, !w, x.hand)
+  for c in x.snap.cs
+    walkCell(m, !w, c)
+
+// The tasks that are not over, and the groups
+// and channels they share.
+fn walkTasks(m: Machine, w: !Walk) =
+  if not m.tk.on then return
+  for (i, t) in m.tk.tasks.indexed
+    if t.state != 4 and i != m.tk.cur then
+      walkAll(!w, [t.start, t.k, t.give, t.ks.bug, t.ks.cancel, t.ks.star]
+        + t.arg + t.ks.tos)
+      walkCtx(m, !w, t.ctx)
+  for g in m.tk.groups
+    if g.open then
+      walkAll(!w, [g.outVal, g.ret, g.bodyVal, g.ks.bug, g.ks.cancel,
+        g.ks.star] + g.results + g.ks.tos)
+  for c in m.tk.chans
+    walkAll(!w, c.items)
+    for s in c.send
+      w.todo .= push(s.3)
+
+// ---- frames ----
+
+fn frameList(m: Machine, cur: List<Value>, f: Int): List<Value> =
+  if f == m.f then cur else m.frames[f]
+
+// What frame `f` still reads when it goes on at
+// line `i` of block `b`. `inside`: the block has
+// been entered.
+fn walkFrame(m: Machine, cur: List<Value>, w: !Walk, f: Int, b: Int, i: Int,
+             inside: Bool = false) =
+  if f < 0 or w.spots.has((f, b, i)) then return
+  w.spots = w.spots.add((f, b, i))
+  let lu = m.prog.units[m.fUnit[f]]
+  // a closure may still name a frame that is over,
+  // whose number another unit has now
+  if b >= lu.u.blocks.size then return
+  let vs = frameList(m, cur, f)
+  for n in liveAt(m, lu, b, i, inside)
+    if n < vs.size then
+      // a kept block was given places of its first
+      // caller, which may be over (`fresh`)
+      let v = fresh(m, vs[n], m.fSerial[f])
+      match v
+        // a place of this frame: `liveAt` has what is
+        // read there, less what is stored before
+        VK(g, b2, i2, c) =>
+          if g == f then walkCtx(m, !w, c)
+          else w.todo .= push(v)
+        x => w.todo .= push(x)
+
+// A local function of frame `f`: what it
+// captures there.
+fn walkFun(m: Machine, cur: List<Value>, w: !Walk, f: Int, n: Int) =
+  if f < 0 or w.spots.has((f, -1, n)) then return
+  w.spots = w.spots.add((f, -1, n))
+  let lu = m.prog.units[m.fUnit[f]]
+  let vs = frameList(m, cur, f)
+  for blk in lu.u.blocks
+    for l in blk.lines
+      match l
+        LFun(v, unit, _) =>
+          if v == n then
+            for x in capturedBy(m, lu, unit)
+              if x < vs.size then w.todo .= push(vs[x])
+        _ => ()
+
+// The places in a frame of unit `lu` that its
+// nested unit `n` captures.
+fn capturedBy(m: Machine, lu: LUnit, n: Int): List<Int> =
+  var out: List<Int> = []
+  for k in lu.kids
+    let ku = m.prog.units[k].u
+    if ku.n == n then
+      for c in ku.captures
+        out .= push(match c.kind
+          CapVal => c.outer
+          CapSlot => lu.nv + c.outer
+          _ => lu.nv + lu.ns + c.outer)
+  out
+
+// The places of a frame that more than its next
+// lines may read: what a nested unit captures, and
+// what a turn or the end of a `for`, or a pad,
+// reads. A `for` holds the list it walks, whose
+// place is looked at again when it is over.
+fn rereadIn(m: Machine, lu: LUnit): Set<Int> =
+  var out: Set<Int> = Set([])
+  for k in lu.kids
+    for n in capturedBy(m, lu, m.prog.units[k].u.n)
+      out = out.add(n)
+  for blk in lu.u.blocks
+    for l in blk.lines
+      let ls = match l
+        LFor(_, _, _, _, _, _) => form.lineLabels(l)
+        LUse(_, _, _, _) => form.lineLabels(l)
+        LDefer(_, _) => form.lineLabels(l)
+        LSupervise(_, _) => form.lineLabels(l)
+        _ => []
+      for t in ls
+        if t < lu.nl and lu.blockOf[t] >= 0 then
+          for n in liveAt(m, lu, lu.blockOf[t], 0)
+            out = out.add(n)
+      match l
+        LFor(_, AVal(n), _, _, _, _) => out = out.add(n)
+        _ => ()
+  out
+
+// The places of a frame that are read from line
+// `i` of block `b` on: values, then slots, then
+// labels, as a frame numbers them. Before the block
+// is entered its parameters hold nothing; `inside`
+// says that it was.
+fn liveAt(m: Machine, lu: LUnit, b: Int, i: Int, inside: Bool = false)
+    : Set<Int> =
+  var ins: List<Set<Int>> = List.repeat(Set([]), lu.u.blocks.size)
+  let ends = loopEnds(lu)
+  var changed = true
+  while changed
+    changed = false
+    var k = lu.u.blocks.size - 1
+    while k >= 0
+      let s = liveFrom(m, lu, ins, ends, k, 0)
+      if s.size != ins[k].size then
+        ins[k] = s
+        changed = true
+      k -= 1
+  liveFrom(m, lu, ins, ends, b, i, inside)
+
+// The block after each `for`, by the block of its
+// body. The end of a body names the body alone, but
+// the loop may be over there.
+fn loopEnds(lu: LUnit): List<Int> =
+  var out: List<Int> = List.repeat(-1, lu.u.blocks.size)
+  for blk in lu.u.blocks
+    for l in blk.lines
+      match l
+        LFor(body, _, end, _, _, _) =>
+          if body < lu.nl and end < lu.nl and lu.blockOf[body] >= 0 then
+            out[lu.blockOf[body]] = lu.blockOf[end]
+        _ => ()
+  out
+
+fn liveFrom(m: Machine, lu: LUnit, ins: List<Set<Int>>, ends: List<Int>,
+            b: Int, from: Int, inside: Bool = false): Set<Int> =
+  let blk = lu.u.blocks[b]
+  var s: Set<Int> = Set([])
+  var i = blk.lines.size - 1
+  while i >= from
+    let l = blk.lines[i]
+    for n in form.lineVals(l)
+      s = s.remove(n)
+    // a store writes over what the slot held
+    match l
+      LStore(n, _, _) => s = s.remove(lu.nv + n)
+      _ => ()
+    for t in form.lineLabels(l)
+      s = s.add(lu.nv + lu.ns + t)
+      if t < lu.nl and lu.blockOf[t] >= 0 then
+        for x in ins[lu.blockOf[t]]
+          s = s.add(x)
+        let after = ends[lu.blockOf[t]]
+        if after >= 0 then
+          for x in ins[after]
+            s = s.add(x)
+    for a in form.lineAtoms(l)
+      match a
+        AVal(n) => s = s.add(n)
+        AUnit(n) =>
+          for x in capturedBy(m, lu, n)
+            s = s.add(x)
+        APlace(p) => s = s.add(lu.nv + p.slot)
+        _ => ()
+    match l
+      LBind(_, _, VLoad(n), _, _) => s = s.add(lu.nv + n)
+      LBind(_, _, VTake(p), _, _) => s = s.add(lu.nv + p.slot)
+      LPut(p, _, _) => s = s.add(lu.nv + p.slot)
+      LFun(_, n, _) =>
+        for x in capturedBy(m, lu, n)
+          s = s.add(x)
+      _ => ()
+    i -= 1
+  if from == 0 and not inside then
+    for n in form.paramVals(blk.params)
+      s = s.remove(n)
+  s

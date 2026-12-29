@@ -1,0 +1,566 @@
+// compiler/eval/src/eval/effects.sndl
+// Effects: providers, handlers, generators under
+// `for`, `resume` once, never or many times, and
+// `abort`. The frames are on the heap, so a
+// captured part is the frames between the
+// operation and its prompt: a first `resume`
+// enters them again, a later one enters a copy
+// of them as they were when captured.
+
+import sndl/form { Atom, Exits }
+
+/// The value a cancellation carries.
+fn cancelValue(p: Prog): Value = bugValue(p, "canceled")
+
+/// The value of the cancel that ends the program,
+/// after `quit` or an interrupt: no one learns of
+/// a bug of a cleanup then, so it is reported at
+/// once.
+fn endValue(): Value = VObj("$end", [])
+
+fn isEnd(v: Value): Bool =
+  match v
+    VObj("$end", _) => true
+    _ => false
+
+// Reports a bug of a cleanup that runs because the
+// program ends.
+fn endingBug(bug: Value) =
+  printError("bug: " + bugMessage(bug))
+  for a in bugAttached(bug)
+    printError("attached: " + bugMessage(a))
+
+// ---- operations ----
+
+/// An operation of an effect: the innermost
+/// handler of it, or provider, or generator
+/// prompt for `yield`; else the effect's
+/// default provider, then the interpreter's.
+fn perform(m: !Machine, cur: !List<Value>, eff: Str, op: Str, args: List<Value>,
+           ks: CallKs, ret: Value) =
+  var c = m.ctx
+  while c > 0
+    var n = m.ctxs[c]
+    if n.kind == 1 and n.key == eff then
+      // it may stand for a handler: that one answers
+      if isToHandler(n.v) then
+        c = handlerCtx(m, n.v, eff)
+        if c == 0 then
+          return callProvider(!m, !cur, VObj("unreached", []), n.parent, eff,
+            op, args, ks, ret)
+        n = m.ctxs[c]
+      else
+        return callProvider(!m, !cur, n.v, n.parent, eff, op, args, ks, ret)
+    if n.kind == 2 then
+      let h = m.hands[n.a]
+      if h.ops.has(op) and (h.eff.isEmpty or h.eff.has(eff)) then
+        return capture(!m, !cur, n.a, op, args, ks, ret)
+    if n.kind == 4 and op == "yield" and eff.endsWith(":Yield") then
+      return genYield(!m, !cur, n.a, first(args), ks, ret)
+    // a block whose items a host function collects
+    if n.kind == 5 and op == "yield" and eff.endsWith(":Yield") then
+      match cellGet(m, n.a)
+        VList(xs) => cellSet(!m, n.a, VList(xs.push(first(args))))
+        _ => ()
+      return jumpTo(!m, !cur, ret, [VUnit], false)
+    c = n.parent
+  // the default provider: a given of the effect
+  let u = m.prog.unitIx.get("$given " + eff) orelse
+    (m.prog.unitIx.get(eff) orelse -1)
+  if u >= 0 then
+    let p = globalVal(!m, u)
+    if m.need >= 0 then
+      return makeDefault(!m, !cur, eff, op, args, ks, ret)
+    return callProvider(!m, !cur, p, m.ctx, eff, op, args, ks, ret)
+  callHost(!m, !cur, "default." + eff + "." + op, args, [], [], ks, ret, false)
+
+// The default provider is not made yet: its unit
+// runs first, then the operation. The line can't
+// run again, since it has given its values up.
+fn makeDefault(m: !Machine, cur: !List<Value>, eff: Str, op: Str, args: List<Value>,
+               ks: CallKs, ret: Value) =
+  let u = m.need
+  m.need = -1
+  if m.ctAsk.has(u) then return askCompiler(!m, u)
+  let st = [VStr(eff), VStr(op), VList(args),
+    VList(ks.names.map(n => VStr(n))), VList(ks.tos), ks.star, ks.rest]
+  let k = VKHost("$perform", st, ret, ks.bug, ks.cancel, ks.rest, m.ctx)
+  enterUnit(!m, !cur, u, [], [], [], [], VKGlobal(u, k),
+    CallKs(ks.bug, VKHalt(2), VUnit, [], [], VUnit), false)
+
+/// The operation, once its default provider is
+/// made.
+fn performAgain(m: !Machine, cur: !List<Value>, st: List<Value>, ks0: CallKs, ret: Value) =
+  let names = asList(st[3]).map(asStr)
+  let ks = CallKs(ks0.bug, ks0.cancel, st[6], names, asList(st[4]), st[5])
+  perform(!m, !cur, asStr(st[0]), asStr(st[1]), asList(st[2]), ks, ret)
+
+fn callProvider(m: !Machine, cur: !List<Value>, p: Value, outer: Int, eff: Str, op: Str,
+                args: List<Value>, ks: CallKs, ret: Value) =
+  // the clause runs in the context around the
+  // provider, so that what it performs goes on
+  // outward; the return label brings back the
+  // caller's context
+  m.ctx = outer
+  dotCall(!m, !cur, p, op, args, [], [], ks, ret, false)
+
+// ---- handlers ----
+
+/// Starts a handler: `handle "mode op...
+/// done on:x" block, clauses..., done, on
+/// clauses...`.
+fn startHandle(m: !Machine, cur: !List<Value>, lu: LUnit, spec: Str, vs: List<Value>,
+               xs: Exits, ks: CallKs, ret: Value) =
+  let words = spec.split(" ").filter(w => w != "")
+  let mode = if words.isEmpty then "" else words[0]
+  var ops: List<Str> = []
+  var effs: List<Str> = []
+  var hasDone = false
+  var onNames: List<Str> = []
+  var many: List<Int> = []
+  // `lent` is for native code: the block's place is the
+  // variable itself here
+  for w in words.drop(if words.size > 1 and words[1] == "lent" then 2 else 1)
+    if w == "done" then hasDone = true
+    else if w.startsWith("on:") then onNames .= push(w[3..])
+    else if w.startsWith("many:") then
+      many .= push(parseInt(w[5..]) orelse -1)
+    // which clauses may resume again without that
+    else if w.startsWith("again:") then ()
+    else
+      // an operation by its key: `std/core:core:Yield.yield`
+      let (e, o) = opOfKey(w)
+      ops .= push(o)
+      if e != "" then effs .= push(e)
+  let block = first(vs)
+  let clauses = vs.drop(1).take(ops.size)
+  var at = 1 + ops.size
+  var done = VUnit
+  if hasDone and at < vs.size then
+    done = vs[at]
+    at += 1
+  let onClauses = vs.drop(at)
+  let h = m.hands.size
+  let inner = pushCtx(!m, Ctx(2, m.ctx, m.f, h, -1, -1, "", VUnit))
+  m.serial += 1
+  var hs = m.hands
+  m.hands = []
+  hs .= push(Hand(mode, effs, ops, clauses, done, onNames, onClauses, ret,
+    ks.bug, ks.cancel, restK(ks), m.ctx, inner, m.f, m.serial, m.cells.size,
+    VUnit, stamp: m.serial, many: many))
+  m.hands = hs
+  pinK(!m, ret)
+  m.ctx = inner
+  applyFn(!m, !cur, block, [], [], [],
+    CallKs(VKHand(h, 1), VKHand(h, 2), VKHand(h, 3), [], [], VUnit),
+    VKHand(h, 0), false)
+
+// The effect and the name of an operation's key:
+// `std/core:core:Yield.yield` is
+// (`std/core:Yield`, `yield`); a bare name has no
+// effect.
+fn opOfKey(w: Str): (Str, Str) =
+  let dot = lastByte(w, 46)
+  if dot < 0 or not w.contains(":") then return ("", w)
+  let parts = w[0..dot].split(":")
+  (parts[0] + ":" + parts[parts.size - 1], w[dot + 1..])
+
+// An operation meets its handler: the part
+// between them is captured, and the clause runs
+// outside the handler with `resume` first.
+fn capture(m: !Machine, cur: !List<Value>, h: Int, op: Str, args: List<Value>,
+           ks: CallKs, ret: Value) =
+  let hd = m.hands[h]
+  var idx = -1
+  for (i, o) in hd.ops.indexed
+    if o == op then idx = i
+  // a cleanup of a generator that its loop left:
+  // nothing resumes it
+  if hd.mode == "for" and isCont(hd.back) then
+    return jumpTo(!m, !cur, ks.bug, [bugValue(m.prog, unserved())], false)
+  let multi = not ["tail", "co", "for"].has(hd.mode)
+  var r = m.caps.size
+  var cs = m.caps
+  m.caps = []
+  cs .= push(Cap(ret, ks.cancel, h, 0, Part(), multi, hd.answer,
+    bugK: ks.bug, outs: [hd.bugK, hd.cancelK, hd.restK],
+    stamp: m.serial, many: hd.many.has(idx)))
+  m.caps = cs
+  pinK(!m, ret)
+  if multi then snapshot(!m, !cur, r)
+  m.ctx = hd.ctx
+  // the clause's value comes back here first: a
+  // part it never resumed is dropped, its pads
+  // run, before the value goes on. So does an
+  // exit of the clause (-1 - 2r) and a bug in it
+  // (-2 - 2r)
+  applyFn(!m, !cur, hd.clauses[idx], withResume(m.prog, hd.clauses[idx],
+    VResume(r), args), [], [],
+    CallKs(VKHand(h, clauseOut(r, 0)), VKHand(h, clauseOut(r, 1)),
+      VKHand(h, clauseOut(r, 2)), [], [], VUnit), VKHand(h, 4 + r), false)
+
+// The number of a way out of the clause of capture
+// `r`: 0 a bug, 1 a cancel, 2 an exit.
+fn clauseOut(r: Int, way: Int): Int = -1 - (3 * r + way)
+
+// The clause of capture `r` ends by a bug, a cancel
+// or an exit `v`: a part that waits is dropped
+// first, and its pads run.
+fn clauseLeft(m: !Machine, cur: !List<Value>, h: Int, which: Int, v: Value,
+              leaving: Bool) =
+  let k = -1 - which
+  let r = k / 3
+  let way = k % 3
+  let cap = m.caps[r]
+  let to = cap.outs[way]
+  if way == 1 and isCont(cap.passing) then
+    setCap(!m, r, cap with (passing: VUnit))
+    return jumpTo(!m, !cur, cap.passing, [VUnit], leaving)
+  if cap.used > 0 or cap.kept then
+    return jumpTo(!m, !cur, to, [v], leaving)
+  setCap(!m, r, cap with (used: 1))
+  let hd = m.hands[h]
+  if hd.mode != "for" and inCleanup(m, cur, h, cap.k) then
+    setHand(!m, h, hd with (back: VUnit))
+    let b = if way == 2 then bugValue(m.prog, unserved()) else v
+    return jumpTo(!m, !cur, cap.bugK, [b], leaving)
+  let bk = if way == 0 then VKAttach(v, hd.bugK) else hd.bugK
+  let back = VKHost("$rt:$give", [v], to, hd.bugK, hd.cancelK, hd.restK,
+    hd.ctx)
+  setHand(!m, h, hd with (back: back, bugK: bk))
+  loseKept(!m, r)
+  jumpTo(!m, !cur, cap.cancelK, [cancelValue(m.prog)], leaving)
+
+// The arguments of a clause: the operation's, with
+// `resume` where the clause has its parameter of
+// that name (first when none is named so).
+fn withResume(p: Prog, clause: Value, r: Value, args: List<Value>): List<Value> =
+  match clause
+    VClo(u, _) =>
+      let lu = p.units[u]
+      for (i, prm) in lu.u.params.indexed
+        let nm = if prm.isSlot then lu.u.slots[prm.n].name
+          else lu.u.vals[prm.n].name
+        if nm == "resume" then return args.take(i) + [r] + args.drop(i)
+      [r] + args
+    _ => [r] + args
+
+/// `resume(v)`: the captured part goes on
+/// with `v`, and the handler's answer is the
+/// continuation of this call. A later resume
+/// runs on a copy of the part as it was
+/// captured.
+fn resumeCap(m: !Machine, cur: !List<Value>, r: Int, v: Value, ks: CallKs, ret: Value) =
+  let cap = m.caps[r]
+  let hd = m.hands[cap.hand]
+  pinK(!m, ret)
+  // an exit of the rest leaves by the handler's
+  // line, which keeps its exits
+  // an abort under way goes on where it did: this
+  // may resume an operation of one of its cleanups
+  // with an `on`, an `orelse` or a cleanup around
+  // it the call has the exits of the block, else
+  // they go on as before the capture
+  let none = ks.names.isEmpty and ks.star is VUnit and ks.rest is VUnit
+  let to = if not none then restK(ks)
+    else if noPads(ks.cancel) then cap.outs[2]
+    else VKHost("$rt:$pass", [VResume(r), ks.cancel], cap.outs[2], ks.bug,
+      ks.cancel, VUnit, m.ctx)
+  setHand(!m, cap.hand, hd with (answer: ret, bugK: ks.bug,
+    cancelK: ks.cancel, restK: to))
+  setCap(!m, r, cap with (used: cap.used + 1))
+  if cap.used == 0 then return jumpTo(!m, !cur, cap.k, [v], false)
+  if not cap.multi then
+    return raiseBug(!m, !cur,
+      "not built: a second resume of a one-shot handler")
+  putFrame(!m, m.f, cur)
+  let (_, rl) = copyPart(!m, cap.snap)
+  cur = takeFrame(!m, m.f)
+  let k = relo(cap.snapK, rl)
+  // an operation of a cleanup is resumed exactly once
+  if inCleanup(m, cur, cap.hand, k) then
+    return raiseBug(!m, !cur, "an operation of a cleanup is resumed twice")
+  jumpTo(!m, !cur, k, [v], false)
+
+// Whether the cancel of a call in a clause leaves
+// the clause at once: no cleanup is pending there.
+fn noPads(cancel: Value): Bool =
+  match cancel
+    VKHand(_, which) => which < 0
+    _ => false
+
+/// An exit of the handled block passes a clause
+/// that waits at its `resume`: the cleanups of the
+/// clause run, as for a cancel, then the exit goes
+/// on out of the handler (clauseLeft).
+fn passClause(m: !Machine, cur: !List<Value>, args: List<Value>, to: Value) =
+  match args
+    [VResume(r), cancel, v] =>
+      let cap = m.caps[r]
+      let hd = m.hands[cap.hand]
+      setCap(!m, r, cap with (passing: VKHost("$rt:$give", [v], to, hd.bugK,
+        hd.cancelK, VUnit, hd.ctx)))
+      jumpTo(!m, !cur, cancel, [cancelValue(m.prog)], false)
+    _ => raiseBug(!m, !cur, "internal error of eval: an exit at resume")
+
+fn unserved(): Str =
+  "a handler did not resume an operation called from cleanup code"
+
+// Whether the part of handler `hIx` that waits at
+// `k` is inside a cleanup: a call on the way from
+// there to the handler's block is a `close` or a
+// `cleanup` line. `cur` is the frame that runs.
+fn inCleanup(m: Machine, cur: List<Value>, hIx: Int, k: Value): Bool =
+  let hd = m.hands[hIx]
+  var seen: Set<Int> = Set([])
+  var seenG: Set<Int> = Set([])
+  var todo = [k]
+  while not todo.isEmpty
+    let v = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    match v
+      VK(f, b, i, _) =>
+        if f >= 0 and m.fSerial[f] > hd.serial then
+          if afterCleanup(m, f, b, i) then return true
+          if not seen.has(f) then
+            seen = seen.add(f)
+            // where the frame returns to
+            let vs = if f == m.f then cur else m.frames[f]
+            todo = todo + vs.filter(x => isCont(x))
+      VKExit(_, to) => todo .= push(to)
+      VKRest(_, tos, o) => todo = todo + tos + [o]
+      VKAttach(_, to) => todo .= push(to)
+      VKRefine(r, _, _) => todo .= push(r)
+      VKHost(_, _, r, _, _, _, _) => todo .= push(r)
+      // a generator of the part: the loop it is in
+      VKGen(g, _) =>
+        if not seenG.has(g) then
+          seenG = seenG.add(g)
+          todo .= push(m.iters[g].forKs.bug)
+      VKHand(x, _) =>
+        if x > hIx and x < m.hands.size then todo .= push(m.hands[x].answer)
+      _ => ()
+  false
+
+// Whether a call that goes on at line `i` of a
+// block, as `VK` keeps it, is a cleanup's.
+fn afterCleanup(m: Machine, f: Int, b: Int, i: Int): Bool =
+  let at = -3 - i
+  let lu = m.prog.units[m.fUnit[f]]
+  if at < 0 or b < 0 or b >= lu.u.blocks.size then return false
+  let ls = lu.u.blocks[b].lines
+  if at >= ls.size then return false
+  match ls[at]
+    LClose(_, _, _, _) => true
+    LCleanup(_, _, _, _) => true
+    _ => false
+
+// Keeps a copy of the part when it is captured,
+// for a second resume.
+fn snapshot(m: !Machine, cur: !List<Value>, r: Int) =
+  let cap = m.caps[r]
+  // the frame that runs is in the table while it
+  // is copied
+  putFrame(!m, m.f, cur)
+  let (snap, rl) = copyPart(!m, reachPart(m, cap.hand, [cap.k, cap.cancelK]))
+  for f in snap.fs
+    pin(!m, f)
+  cur = takeFrame(!m, m.f)
+  // the continuation moved into the copy
+  setCap(!m, r, cap with (snap: snap, snapK: relo(cap.k, rl)))
+
+// ---- the continuations of handlers and
+// generators ----
+
+/// The bug of a value that a refinement does
+/// not take, where no exit `invalid` is.
+pub let misfitText: Str = "the value does not fit the refinement"
+
+/// Gives values to a continuation of a
+/// handler, a generator or a refinement.
+fn effectJump(m: !Machine, cur: !List<Value>, k: Value, vals: List<Value>, leaving: Bool) =
+  match k
+    VKHand(h, which) => handJump(!m, !cur, h, which, first(vals), leaving)
+    VKGen(g, which) => genJump(!m, !cur, g, which, first(vals), leaving)
+    VKRefine(ret, x, bad) =>
+      if asBool(first(vals)) then jumpTo(!m, !cur, ret, [x], leaving)
+      else
+        match bad
+          VKExit(_, VKHalt(4)) =>
+            m.misfit = x
+            raiseBug(!m, !cur, misfitText)
+          _ => jumpTo(!m, !cur, bad, [VUnit], leaving)
+    _ => raiseBug(!m, !cur, "internal error of eval: a jump to a {kindWord(k)}")
+
+fn handJump(m: !Machine, cur: !List<Value>, h: Int, which: Int, v: Value,
+            leaving: Bool) =
+  if which < 0 then return clauseLeft(!m, !cur, h, which, v, leaving)
+  let hd = m.hands[h]
+  if which == 0 then
+    match hd.done
+      VUnit => jumpTo(!m, !cur, hd.answer, [v], leaving)
+      d =>
+        m.ctx = hd.ctx
+        applyFn(!m, !cur, d, [v], [], [],
+          CallKs(hd.bugK, hd.cancelK, hd.restK, [], [], VUnit), hd.answer,
+          leaving)
+    return
+  if which == 1 then
+    // a bug of a cleanup ends an abort under way
+    if isCont(hd.back) then setHand(!m, h, hd with (back: VUnit))
+    return jumpTo(!m, !cur, hd.bugK, [v], leaving)
+  if which == 2 then
+    match hd.back
+      VUnit => jumpTo(!m, !cur, hd.cancelK, [v], leaving)
+      back =>
+        setHand(!m, h, hd with (back: VUnit))
+        jumpTo(!m, !cur, back, [VUnit], leaving)
+    return
+  if which >= 4 then
+    // the end of a clause, for capture `which - 4`
+    let r = which - 4
+    let cap = m.caps[r]
+    // the end of the body of a `for`: the generator
+    // goes on
+    if hd.mode == "for" then
+      setCap(!m, r, cap with (used: 1))
+      return jumpTo(!m, !cur, cap.k, [VUnit], leaving)
+    // a clause that keeps `resume` gives it away:
+    // the part waits for `k.resume(v)`
+    if cap.used > 0 or hd.mode == "tail" then
+      return jumpTo(!m, !cur, cap.answer, [v], leaving)
+    // an operation of a cleanup must be resumed. One
+    // that is given away may still be, unless the
+    // block is being left
+    let away = holdsResume(m, v, r, 0)
+    if (not away or isCont(hd.back)) and inCleanup(m, cur, h, cap.k) then
+      setCap(!m, r, cap with (used: 1))
+      setHand(!m, h, hd with (back: VUnit))
+      return jumpTo(!m, !cur, cap.bugK, [bugValue(m.prog, unserved())],
+        leaving)
+    if away then
+      if not cap.kept then
+        setCap(!m, r, cap with (kept: true))
+        if not cap.many then m.keptLive += 1
+      return jumpTo(!m, !cur, cap.answer, [v], leaving)
+    setCap(!m, r, cap with (used: 1))
+    let back = VKHost("$rt:$give", [v], cap.answer, hd.bugK, hd.cancelK,
+      hd.restK, hd.ctx)
+    setHand(!m, h, hd with (back: back))
+    loseKept(!m, r)
+    return jumpTo(!m, !cur, cap.cancelK, [cancelValue(m.prog)], leaving)
+  // an exit of the block: an `on` clause, or on
+  // from the handler's line
+  match v
+    VExit(n, x) =>
+      for (i, on) in hd.onNames.indexed
+        if on == n then
+          m.ctx = hd.ctx
+          return applyFn(!m, !cur, hd.onClauses[i], [x], [], [],
+            CallKs(hd.bugK, hd.cancelK, hd.restK, [], [], VUnit), hd.answer,
+            leaving)
+      jumpTo(!m, !cur, hd.restK, [v], leaving)
+    _ => jumpTo(!m, !cur, hd.restK, [v], leaving)
+
+// ---- generators ----
+
+/// A `for` over a generator: the call runs
+/// with a prompt for `yield`, and each
+/// `yield` runs the body once.
+fn startGen(m: !Machine, cur: !List<Value>, lu: LUnit, body: Int, s: Value, end: Int,
+            inits: List<Value>, xs: Exits, src: Atom) =
+  let ks = callKs(m, cur, lu, xs)
+  let g = m.iters.size
+  var bodyCtx = m.ctx
+  if xs.bug >= 0 or xs.cancel >= 0 then
+    bodyCtx = pushCtx(!m, Ctx(3, m.ctx, m.f, xs.bug, xs.cancel, -1, "", VUnit))
+  let _ = newIter(!m, Iter(m.f, lu.blockOf[body], end, bodyCtx, inits, 0, true,
+    VUnit, VUnit, 0, VUnit, -1, ks))
+  cur[lu.nv + lu.ns + body] = VGen(g, s)
+  match src
+    AVal(n) => cur[n] = VGen(g, s)
+    _ => ()
+  pin(!m, m.f)
+  let prompt = pushCtx(!m, Ctx(4, m.ctx, m.f, g, -1, -1, "", VUnit))
+  m.ctx = prompt
+  applyFn(!m, !cur, s, [], [], [],
+    CallKs(VKGen(g, 1), VKGen(g, 2), VKGen(g, 3), [], [], VUnit), VKGen(g, 0),
+    false)
+
+// A `yield` meets the prompt of a `for`: the body
+// runs once with the value, in the frame of the
+// `for`.
+fn genYield(m: !Machine, cur: !List<Value>, g: Int, x: Value, ks: CallKs, ret: Value) =
+  let it = m.iters[g]
+  // a cleanup of a generator that its loop left:
+  // nothing resumes it
+  if it.state == 3 then
+    return jumpTo(!m, !cur, ks.bug, [bugValue(m.prog, unserved())], false)
+  pinK(!m, ret)
+  setIter(!m, g, it with (resume: ret, cancelK: ks.cancel, state: 1))
+  switchFrame(!m, !cur, it.frame, false)
+  m.ctx = it.ctx
+  let lu = m.prog.units[m.cu]
+  enterBlock(!m, !cur, lu, it.body, [x] + it.items)
+
+/// The next round of a `for` over a
+/// generator: the generator goes on from its
+/// `yield`.
+fn genNext(m: !Machine, cur: !List<Value>, g: Int, carried: List<Value>) =
+  let it = m.iters[g]
+  if it.state != 1 then
+    return raiseBug(!m, !cur, "internal error of eval: a generator not waiting")
+  setIter(!m, g, it with (items: carried, state: 0, resume: VUnit))
+  jumpTo(!m, !cur, it.resume, [VUnit], false)
+
+fn genJump(m: !Machine, cur: !List<Value>, g: Int, which: Int, v: Value,
+           leaving: Bool) =
+  let it = m.iters[g]
+  if which == 0 then
+    // the generator is over: the end of the loop
+    setIter(!m, g, it with (state: 2))
+    let lu = m.prog.units[m.fUnit[it.frame]]
+    let entry = if it.frame == m.f then cur[lu.nv + lu.ns + it.end]
+      else frameVal(m, it.frame, lu.nv + lu.ns + it.end)
+    let k = match entry
+      VUnit => VK(it.frame, lu.blockOf[it.end], -1, it.ctx)
+      e => e
+    return jumpTo(!m, !cur, k, [VUnit] + it.items, leaving)
+  if which == 1 then
+    setIter(!m, g, it with (state: 2))
+    return jumpTo(!m, !cur, it.forKs.bug, [v], leaving)
+  if which == 2 then
+    setIter(!m, g, it with (state: 2))
+    match it.back
+      VUnit => jumpTo(!m, !cur, it.forKs.cancel, [v], leaving)
+      back => jumpTo(!m, !cur, back, [VUnit], leaving)
+    return
+  setIter(!m, g, it with (state: 2))
+  jumpTo(!m, !cur, restK(it.forKs), [v], leaving)
+
+// ---- abort ----
+
+/// `abort g, v`: a generator or a captured
+/// part that waits is canceled, and its
+/// pads run; then the next line. One that
+/// was resumed or is over is left. In the pad
+/// of a bug (`bug`), one its pads raise is
+/// attached to that one, `pv`.
+fn abortValue(m: !Machine, cur: !List<Value>, x: Value, pv: Value, bug: Bool,
+              next: Value) =
+  match x
+    VGen(g, _) =>
+      let it = m.iters[g]
+      if it.state != 1 then return jumpTo(!m, !cur, next, [VUnit], false)
+      let fk = it.forKs
+      let to = if bug then VKAttach(pv, fk.bug) else fk.bug
+      setIter(!m, g, it with (state: 3, back: next, forKs: fk with (bug: to)))
+      jumpTo(!m, !cur, it.cancelK, [cancelValue(m.prog)], false)
+    VResume(r) =>
+      let cap = m.caps[r]
+      if cap.used > 0 then return jumpTo(!m, !cur, next, [VUnit], false)
+      setCap(!m, r, cap with (used: 1))
+      let hd = m.hands[cap.hand]
+      setHand(!m, cap.hand, hd with (back: next))
+      jumpTo(!m, !cur, cap.cancelK, [cancelValue(m.prog)], false)
+    _ => jumpTo(!m, !cur, next, [VUnit], false)

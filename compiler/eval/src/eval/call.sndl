@@ -1,0 +1,763 @@
+// compiler/eval/src/eval/call.sndl
+// Calls: of a unit (a frame is made and its
+// entry runs), of a function of the interpreter
+// (a host function gives a value, a bug or an
+// exit at once), of an operation of an effect,
+// and of the clause of an object or a given. A
+// call passes the callee a continuation for its
+// result, its bug, its cancel, each exit and its
+// rest.
+
+import sndl/form
+import sndl/form { Atom, Exits, FArg, FLine, FType, UnitKind, Val }
+
+/// The result of a function of the
+/// interpreter: a value, a bug with its
+/// message, or an exit by name with its
+/// value.
+pub data HostOut =
+  | HVal(v: Value)
+  | HBug(msg: Str)
+  | HExit(name: Str, v: Value)
+  // a call of a value the host function asks
+  // for: its result is the host function's
+  | HCall(f: Value, args: List<Value>)
+  // calls `f`, then the host function `key` with
+  // `state` and the value; with `catchBug`, a bug
+  // of the call goes to `key#bug` the same way
+  | HThen(f: Value, args: List<Value>, key: Str, state: List<Value>, catchBug: Bool)
+  // calls the block `f` with `args` and what it
+  // yields collected in a cell, then the host
+  // function `key` with `state`, the cell and
+  // the value
+  | HCollect(f: Value, args: List<Value>, key: Str, state: List<Value>)
+  // `quit` of std/os: cancels the root task, so
+  // the cleanups run, then ends the run with an
+  // exit code
+  | HQuit(code: Int)
+
+/// Runs a line that calls: `call` (which
+/// ends its block) or a binding line.
+fn callLine(m: !Machine, cur: !List<Value>, lu: LUnit, v: Val, xs: Exits,
+            ret: Value, isJump: Bool) =
+  let ks = callKs(m, cur, lu, xs)
+  let tail = isJump and ksFree(ret, ks, m.f)
+  match v
+    VCall(f, args) => callFn(!m, !cur, lu, f, args, ks, ret, tail)
+    VDot(recv, name, args) => callDot(!m, !cur, lu, recv, name, args, ks, ret,
+      tail)
+    VOp(w, t, args) => opCall(!m, !cur, lu, w, t, args, xs, ret)
+    _ =>
+      let x = evalVal(!m, !cur, lu, -1, v, xs) on fault(msg) =>
+        return raiseBug(!m, !cur, msg)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      jumpTo(!m, !cur, ret, [x], tail)
+
+/// A module value the line reads is not made
+/// yet: its unit runs first, then the line. Or
+/// the line lends a place with an index that is
+/// out of range: a bug before the call.
+fn needGlobalAt(m: !Machine, cur: !List<Value>) =
+  let u = m.need
+  m.need = -1
+  if m.badPlace != "" then
+    let msg = m.badPlace
+    m.badPlace = ""
+    return raiseBug(!m, !cur, msg)
+  if m.ctAsk.has(u) then return askCompiler(!m, u)
+  let again = VK(m.f, m.b, -2 - m.i, m.ctx)
+  let bk = bugK(m, cur, m.prog.units[m.cu])
+  enterUnit(!m, !cur, u, [], [], [], [], VKGlobal(u, again),
+    CallKs(bk, VKHalt(2), VUnit, [], [], VUnit), false)
+
+// The arguments of a call: those by position,
+// and the names and values of those by name.
+fn argVals(m: !Machine, cur: List<Value>, lu: LUnit, args: List<FArg>)
+    : (List<Value>, List<Str>, List<Value>) =
+  var np = 0
+  var nn = 0
+  for a in args
+    if a.name == "" then np += 1 else nn += 1
+  var pos = if np == 0 then noVals else blankVals(m, np)
+  var names = noStrs
+  var named = noVals
+  if nn > 0 then
+    names = blankStrs(m, nn)
+    named = blankVals(m, nn)
+  var i = 0
+  var j = 0
+  for a in args
+    let v = rawAtom(!m, cur, lu, a.a)
+    if a.name == "" then
+      pos[i] = v
+      i += 1
+    else
+      names[j] = a.name
+      named[j] = v
+      j += 1
+  (pos, names, named)
+
+/// A call of a function: an operation of an
+/// effect, or a value.
+fn callFn(m: !Machine, cur: !List<Value>, lu: LUnit, fa: Atom, args: List<FArg>,
+          ks: CallKs, ret: Value, tail: Bool) =
+  match fa
+    ASym(s) =>
+      match target(m.prog, lu.mod, s)
+        TgOp(e, o) =>
+          let (pos, names, named) = argVals(!m, cur, lu, args)
+          if m.need >= 0 then return needGlobalAt(!m, !cur)
+          dropDying(m, lu, !cur)
+          // the givens the operation needs go
+          // after its arguments
+          return perform(!m, !cur, e, o, normAll(pos + named), ks, ret)
+        _ => ()
+    _ => ()
+  let fv = atom(!m, cur, lu, fa)
+  let (pos, names, named) = argVals(!m, cur, lu, args)
+  if m.need >= 0 then return needGlobalAt(!m, !cur)
+  dropDying(m, lu, !cur)
+  applyFn(!m, !cur, fv, pos, names, named, ks, ret, tail)
+
+/// Calls a value with arguments.
+fn applyFn(m: !Machine, cur: !List<Value>, fv: Value, pos: List<Value>, names: List<Str>,
+           named: List<Value>, ks: CallKs, ret: Value, tail: Bool) =
+  match fv
+    VClo(u, env) =>
+      let lu2 = m.prog.units[u]
+      if lu2.u.kind == UGiven then
+        // a given made from its needs
+        let e = if env.size == frameSize(lu2) then env
+          else blankVals(m, frameSize(lu2))
+        let e2 = setParams(lu2, e, pos, names, named)
+        return jumpTo(!m, !cur, ret, [VClo(u, e2)], tail)
+      enterUnit(!m, !cur, u, env, pos, names, named, ret, ks, tail)
+    VFunVal(g, k) =>
+      let v = if g == m.f then cur[k] else frameVal(m, g, k)
+      applyFn(!m, !cur, v, pos, names, named, ks, ret, tail)
+    _ => applyOther(!m, !cur, fv, normAll(pos), names, normAll(named), ks,
+      ret, tail)
+
+// A call of a value that is not a unit of the
+// program: its arguments are read as values.
+fn applyOther(m: !Machine, cur: !List<Value>, fv: Value, pos: List<Value>,
+              names: List<Str>, named: List<Value>, ks: CallKs, ret: Value,
+              tail: Bool) =
+  match fv
+    VHost(name, bound) =>
+      callHost(!m, !cur, name, bound + pos, names, named, ks, ret, tail)
+    VObj(kind, parts) =>
+      if kind == "op" and parts.size == 2 then
+        return perform(!m, !cur, asStr(parts[0]), asStr(parts[1]), pos, ks, ret)
+      if kind == "scoped" or kind == "scopekeep" then
+        match parts[1]
+          VK(_, _, _, c) => m.ctx = scopedCtx(!m, kind == "scopekeep", c)
+          _ => ()
+        return applyFn(!m, !cur, parts[0], pos, names, named, ks, ret, false)
+      if kind == "dot" and parts.size == 2 then
+        // a member of a value, called by the host
+        return dotCall(!m, !cur, parts[0], asStr(parts[1]), pos, names, named,
+          ks, ret, tail)
+      if kind == "given" then
+        // a given of the interpreter made from its
+        // needs
+        return jumpTo(!m, !cur, ret, [VObj("given", parts + named)], tail)
+      if kind == "keypath" then
+        return applyFn(!m, !cur, parts[1], pos, [], [], ks, ret, tail)
+      if kind == "case" then
+        return jumpTo(!m, !cur, ret, [VCase(asInt(first(parts)), pos)], tail)
+      raiseBug(!m, !cur, "internal error of eval: a call of an object {kind}")
+    VResume(r) => resumeCap(!m, !cur, r, first(pos), ks, ret)
+    VCase(c, fs) =>
+      if fs.isEmpty then jumpTo(!m, !cur, ret, [VCase(c, pos)], tail)
+      else raiseBug(!m, !cur, "internal error of eval: a call of a case value")
+    _ =>
+      raiseBug(!m, !cur,
+        "internal error of eval: a call of a {kindWord(fv)}")
+
+// A hidden parameter or argument: a given, or the
+// descriptor of a type variable.
+fn isHiddenName(n: Str): Bool = n.startsWith("$g") or n.startsWith("$type")
+
+// The k-th hidden argument, or -1.
+fn hiddenAt(names: List<Str>, k: Int): Int =
+  var left = k
+  var j = 0
+  for x in names
+    if isHiddenName(x) then
+      if left == 0 then return j
+      left -= 1
+    j += 1
+  -1
+
+/// Puts the arguments of a call in the frame
+/// of a unit: by position, and the hidden
+/// ones by name. Those of a clause go by their
+/// order: a clause has names of its own for them,
+/// apart from those of the function around it.
+fn setParams(lu: LUnit, vs0: List<Value>, pos: List<Value>, names: List<Str>,
+             named: List<Value>): List<Value> =
+  var vs = vs0
+  var pi = 0
+  let np = countOf(pos)
+  let byName = match names
+    [] => false
+    _ => true
+  let inOrder = byName and lu.u.kind == UClause
+  var hidden = 0
+  for p in lu.u.params
+    var v = VUnit
+    var found = false
+    if byName then
+      let nm = if p.isSlot then lu.u.slots[p.n].name else lu.u.vals[p.n].name
+      if inOrder and isHiddenName(nm) then
+        let at = hiddenAt(names, hidden)
+        hidden += 1
+        // a provider gets them all by position
+        if at >= 0 then
+          vs[p.n] = named[at]
+          continue
+      var j = 0
+      for x in names
+        if x == nm then
+          v = named[j]
+          found = true
+        j += 1
+    if not found and pi < np then
+      v = pos[pi]
+      pi += 1
+    if p.isSlot then vs[lu.nv + p.n] = v else vs[p.n] = v
+  vs
+
+/// Enters a unit: a new frame, with the
+/// arguments and the continuations of the
+/// call.
+fn enterUnit(m: !Machine, cur: !List<Value>, u: Int, env: List<Value>, pos: List<Value>,
+             names: List<Str>, named: List<Value>, ret: Value, ks: CallKs,
+             tail: Bool) =
+  let lu = m.prog.units[u]
+  let size = frameSize(lu)
+  var vs = match env
+    [] => blankVals(m, size)
+    _ => env
+  vs = setParams(lu, vs, pos, names, named)
+  // an in-out parameter given a value: a cell of
+  // its own
+  for p in lu.u.params
+    if p.isSlot then
+      match vs[lu.nv + p.n]
+        VCell(_) => ()
+        VPlace(_, _) => ()
+        x => vs[lu.nv + p.n] = VCell(newCell(!m, norm(x)))
+  let lb = lu.nv + lu.ns
+  vs[lb] = ret
+  vs[lb + 1] = ks.bug
+  vs[lb + 2] = ks.cancel
+  var xi = 0
+  for ex in lu.u.exits
+    vs[lb + form.labelFirstExit + xi] = exitK(ks, ex.name)
+    xi += 1
+  if lu.u.rest then vs[lb + form.labelRest] = restK(ks)
+  m.steps += 1
+  if m.limit > 0 and m.steps > m.limit then
+    m.limit = 0
+    return raiseBug(!m, !cur, "the limit of steps is passed")
+  // a tail call takes the place of its frame
+  let depth = if tail and m.f >= 0 then m.fDepth[m.f] else depthOf(m, ret) + 1
+  if depth > m.maxDepth then return raiseBug(!m, !cur, "the stack is full")
+  let g = allocFrame(!m, u, vs, m.ctx, depth)
+  switchFrame(!m, !cur, g, tail)
+  m.b = 0
+  m.i = 0
+
+/// The clause of an object or a given for a
+/// member, by its name, or -1.
+fn clauseOf(p: Prog, u: Int, name: Str): Int =
+  for k in p.units[u].kids
+    let n = p.units[k].u.name
+    if n == name or n == "." + name then return k
+  -1
+
+/// The given that an interface requires, from a
+/// given that has the clause `$super:Mul` for it:
+/// the checker chose it, and the clause gives it.
+/// False when the given has no such clause.
+fn superClause(m: !Machine, cur: !List<Value>, lu: LUnit, t: Str,
+               args: List<Atom>, xs: Exits): Bool =
+  match atom(!m, cur, lu, args[0])
+    VClo(u, env) =>
+      let name = "$super:" + ifaceOf(t)
+      if m.need >= 0 or clauseOf(m.prog, u, name) < 0 then return false
+      let ks = callKs(m, cur, lu, xs)
+      dropDying(m, lu, !cur)
+      dotCall(!m, !cur, VClo(u, env), name, [], [], [], ks,
+        VK(m.f, m.b, m.i, m.ctx), false)
+      true
+    _ => false
+
+/// A dot call: an operation of an object, of
+/// a given or of a provider.
+fn callDot(m: !Machine, cur: !List<Value>, lu: LUnit, recv: Atom, name: Str,
+           args: List<FArg>, ks: CallKs, ret: Value, tail: Bool) =
+  let rv = atom(!m, cur, lu, recv)
+  let (pos, names, named) = argVals(!m, cur, lu, args)
+  if m.need >= 0 then return needGlobalAt(!m, !cur)
+  dropDying(m, lu, !cur)
+  dotCall(!m, !cur, rv, name, pos, names, named, ks, ret, tail)
+
+// The argument `self` of a dot call, when a clause
+// passes its own on.
+fn selfGiven(names: List<Str>, named: List<Value>): Value | none =
+  for (i, n) in names.indexed
+    if n == "self" then return named[i]
+  exit none
+
+// The named arguments without `self`.
+fn noSelf(names: List<Str>, named: List<Value>): (List<Str>, List<Value>) =
+  if not names.has("self") then return (names, named)
+  var ns: List<Str> = []
+  var vs: List<Value> = []
+  for (i, n) in names.indexed
+    if n == "self" then continue
+    ns .= push(n)
+    vs .= push(named[i])
+  (ns, vs)
+
+/// Calls the member `name` of a value.
+fn dotCall(m: !Machine, cur: !List<Value>, rv: Value, name: Str, pos0: List<Value>,
+           names: List<Str>, named0: List<Value>, ks: CallKs, ret: Value,
+           tail: Bool) =
+  let pos = normAll(pos0)
+  let named = normAll(named0)
+  match rv
+    VClo(u, env) =>
+      // the `self` a clause around passes on, else
+      // the object itself
+      let me = selfGiven(names, named) orelse rv
+      let (ns, nvs) = noSelf(names, named)
+      let k = clauseOf(m.prog, u, name)
+      let ou = m.prog.units[u]
+      if k >= 0 then
+        let cenv = envOf(!m, env, ou, -1, k)
+        // a clause that names `self` gets the object
+        return enterUnit(!m, !cur, k, cenv, pos, ns + ["self"],
+          nvs + [me], ret, ks, tail)
+      let d = memberDefault(m.prog, u, name)
+      if d >= 0 then
+        return enterUnit(!m, !cur, d, [], pos + [me], ns, nvs, ret, ks,
+          tail)
+      if ou.u.kind == ULam or ou.u.kind == UFn then
+        // a function value: `call`
+        return enterUnit(!m, !cur, u, env, pos, names, named, ret, ks, tail)
+      raiseBug(!m, !cur,
+        "not built: the member `{name}` of {unitName(m.prog, u)}")
+    VObj(kind, parts) =>
+      if kind == "scoped" or kind == "scopekeep" then
+        return applyOther(!m, !cur, rv, pos, names, named, ks, ret, tail)
+      if kind == "unreached" then
+        return raiseBug(!m, !cur, "not built: an operation whose handler is "
+          + "out of reach: code of its block runs where the handler has "
+          + "stopped, has ended, or is of another task")
+      // the object with another `self`: the first
+      // `self` in the names is the one that counts
+      if kind == "withself" and parts.size == 2 then
+        return dotCall(!m, !cur, parts[0], name, pos, names + ["self"],
+          named + [parts[1]], ks, ret, tail)
+      if kind == "given" then
+        let g = asStr(first(parts))
+        // a given of core: straight to its
+        // operation, with no key to read
+        if g.startsWith("std/core:") and g.endsWith(">") then
+          // `has` by an `Eq` the program wrote; a set
+          // looks by the `Ord` it keeps
+          if name == "has" and pos.size == 2 and not pos[0] is VSet(_, _) then
+            match progGiven(named)
+              VUnit => ()
+              eq =>
+                let xs = seqList(pos[0]) on fault(msg) =>
+                  return afterHost(!m, !cur, HBug(msg), ks, ret, tail)
+                return afterHost(!m, !cur, hasBy(xs, pos[1], eq, 0),
+                  ks, ret, tail)
+          var out = hostGiven(!m, g[9..], name, pos, parts.drop(1))
+          match out
+            HBug(msg) =>
+              if msg == "$none" then out = notBuilt(g + "." + name)
+            _ => ()
+          return afterHost(!m, !cur, out, ks, ret, tail)
+        return callHost(!m, !cur, g + "." + name, pos, [], parts.drop(1), ks,
+          ret, tail)
+      if kind.startsWith("default.") then
+        return callHost(!m, !cur, kind + "." + name, pos, names, named, ks,
+          ret, tail)
+      callHost(!m, !cur, kind + "." + name, [rv] + pos, names, named, ks, ret,
+        tail)
+    VFunVal(g, k) =>
+      let v = if g == m.f then cur[k] else frameVal(m, g, k)
+      dotCall(!m, !cur, v, name, pos, names, named, ks, ret, tail)
+    // `.value` of a `Captured`: its value, or the
+    // exit it holds taken again
+    VExit(n, x) =>
+      if name == "value" then
+        let out = if n == "done" then HVal(x) else HExit(n, x)
+        return afterHost(!m, !cur, out, ks, ret, tail)
+      callHost(!m, !cur, kindWord(rv) + "." + name, [rv] + pos, names,
+        named, ks, ret, tail)
+    _ =>
+      callHost(!m, !cur, kindWord(rv) + "." + name, [rv] + pos, names,
+        named, ks, ret, tail)
+
+// The first given among `named` that the program
+// wrote, or that is made from one; else unit.
+fn progGiven(named: List<Value>): Value =
+  for g in named
+    if usesProgram(g) then return g
+  VUnit
+
+/// The name of a unit, for messages.
+fn unitName(p: Prog, u: Int): Str =
+  let lu = p.units[u]
+  if lu.key != "" then lu.key
+  else if lu.u.name != "" then lu.u.name else "unit {u}"
+
+// The default of a member that a given or an
+// object does not write: the unit of the
+// member's symbol, which takes the value itself
+// last.
+fn memberDefault(p: Prog, u: Int, name: Str): Int =
+  let ou = p.units[u]
+  let tyName = match form.servedType(p.mods[ou.mod].syms, ou.u.result)
+    TNamed(s, _, _) =>
+      let syms = p.mods[ou.mod].syms
+      if s >= 0 and s < syms.size then syms[s].pkg + ":" + syms[s].name else ""
+    _ => ""
+  if tyName == "" then return -1
+  p.unitIx.get(tyName + "." + name) orelse -1
+
+/// Calls a function of the interpreter.
+fn callHost(m: !Machine, cur: !List<Value>, name: Str, args: List<Value>,
+            names: List<Str>, named: List<Value>, ks: CallKs, ret: Value,
+            tail: Bool) =
+  if name.startsWith("$close:") then
+    return closeGoesOn(!m, !cur, name, args, ks, ret)
+  if name == "$perform" then return performAgain(!m, !cur, args, ks, ret)
+  if name == "std/core:resume" then
+    return keptResume(!m, !cur, args, ks, ret)
+  if name == "std/core:copy" then return keptCopy(!m, !cur, args, ks, ret)
+  if isWeakGet(name, args) then return weakGet(!m, !cur, args, ks, ret, tail)
+  // the next of the kept continuations a frame drops
+  if name == "$rt:$drop" then
+    return dropCap(!m, !cur, capOf(m, first(args)), ks, ret)
+  // an exit of a handled block, at a clause that
+  // waits at its `resume`
+  if name == "$rt:$pass" then return passClause(!m, !cur, args, ret)
+  if isHandlerCall(name) then
+    return handlerCall(!m, !cur, name, args, ks, ret, tail)
+  if isTaskCall(name) then
+    return taskCall(!m, !cur, name, args, ks, ret, tail)
+  if name == "std/core:callSite" then
+    return jumpTo(!m, !cur, ret, [siteValue(m, cur)], tail)
+  // a call that reaches the system may be left by
+  // an interrupt (`interruptLands`)
+  let sys = reachesSystem(name)
+  if sys then m.sysCall = Some(SysCall(name, args, names, named, ks, ret))
+  let out = host(!m, name, args, names, named)
+  if sys then m.sysCall = None
+  afterHost(!m, !cur, out, ks, ret, tail)
+
+/// A call of the host under way: its name, its
+/// arguments and where it goes on.
+pub data SysCall = (
+  name: Str,
+  args: List<Value>,
+  names: List<Str>,
+  named: List<Value>,
+  ks: CallKs,
+  ret: Value,
+)
+
+// Whether a host function may reach the system:
+// the console, files, processes.
+fn reachesSystem(name: Str): Bool =
+  if name.startsWith("std/core:") then return false
+  name.startsWith("default.") or name.startsWith("std/fs:")
+    or name.startsWith("std/os:") or name.startsWith("std/io:")
+
+/// An interrupt of the interpreter has canceled
+/// its own main task, in the call of the host
+/// under way. The main task of the program is
+/// canceled in its place, as compiled code does
+/// it, and the program runs to its end: its
+/// cleanups. A `shield` ends first: the call is
+/// made again, since the cancel lands before it
+/// has reached the system.
+fn interruptLands(m: !Machine, cur: !List<Value>) =
+  let c = match m.sysCall
+    Some(x) => x
+    None => return
+  m.sysCall = None
+  m.interrupted = true
+  tkInit(!m)
+  cancelTask(!m, 0)
+  if cancelHere(m) then deliver(!m, !cur, c.ret, c.ks, 3, VUnit, false)
+  // a round of a loop: it goes on
+  else if c.name == "$round" then ()
+  else callHost(!m, !cur, c.name, c.args, c.names, c.named, c.ks, c.ret, false)
+  while not m.halted
+    stepLine(!m, !cur)
+  wipeSecrets(!m)
+
+/// A point where an interrupt may land that calls
+/// nothing: a sleep takes no real time here.
+fn interruptPoint(m: !Machine, name: Str, args: List<Value>, ks: CallKs, ret: Value) =
+  if not m.system then return
+  m.sysCall = Some(SysCall(name, args, noStrs, noVals, ks, ret))
+  Console.write("")
+  m.sysCall = None
+
+/// The point at the start of a round of a loop.
+fn roundPoint(m: !Machine, cur: List<Value>) =
+  // at compile time the build ends, and no cleanup
+  // of a `comptime` block matters
+  if not m.system then
+    Console.write("")
+    return
+  let ks = callKs(m, cur, m.prog.units[m.cu], form.noExits())
+  interruptPoint(!m, "$round", noVals, ks, VUnit)
+
+/// Goes on from what a host function gave.
+fn afterHost(m: !Machine, cur: !List<Value>, out: HostOut, ks: CallKs, ret: Value,
+             tail: Bool) =
+  match out
+    HVal(v) => jumpTo(!m, !cur, ret, [v], tail)
+    HBug(msg) => jumpTo(!m, !cur, ks.bug, [bugValue(m.prog, msg)], tail)
+    HExit(n, v) =>
+      if n == "$bug" then return jumpTo(!m, !cur, ks.bug, [v], tail)
+      jumpTo(!m, !cur, exitK(ks, n), [v], tail)
+    HCall(f, as) => applyFn(!m, !cur, f, as, [], [], ks, ret, tail)
+    HThen(f, as, key, st, cb) =>
+      let rest = restK(ks)
+      let k = VKHost(key, st, ret, ks.bug, ks.cancel, rest, m.ctx)
+      let bk = if cb then
+          VKHost(key + "#bug", st, ret, ks.bug, ks.cancel, rest, m.ctx)
+        else ks.bug
+      // an exit of a case ends the case, and one
+      // of an `update` puts the value back
+      let ex = if key != "std/test:testCase#k"
+        and key != "std/core:update#k" then rest
+        else VKHost(key + "#exit", st, ret, ks.bug, ks.cancel, rest, m.ctx)
+      let ks2 = CallKs(bk, ks.cancel, ex, [], [], VUnit)
+      applyFn(!m, !cur, f, as, [], [], ks2, k, tail)
+    HQuit(code) =>
+      m.code = code
+      m.quit = true
+      tkInit(!m)
+      cancelTask(!m, 0)
+      // it lands here, also inside a `shield`
+      deliver(!m, !cur, ret, ks, 3, VUnit, tail)
+    HCollect(f, fas, key, st) =>
+      let c = newCell(!m, VList([]))
+      let rest = restK(ks)
+      let k = VKHost(key, st + [VCell(c)], ret, ks.bug, ks.cancel, rest, m.ctx)
+      m.ctx = pushCtx(!m, Ctx(5, m.ctx, m.f, c, 0, 0, "", VUnit))
+      applyFn(!m, !cur, f, fas, [], [], CallKs(ks.bug, ks.cancel, rest, [],
+        [], VUnit), k, tail)
+
+// ---- cleanups ----
+
+/// `close` (0), `cleanup` (1) and `abort`
+/// (2): a call whose value is dropped, then
+/// the next line.
+fn doCleanup(m: !Machine, cur: !List<Value>, lu: LUnit, kind: Int, a: Atom,
+             bug: Bool, v: Atom) =
+  let x = atom(!m, cur, lu, a)
+  let pv = atom(!m, cur, lu, v)
+  if m.need >= 0 then return needGlobalAt(!m, !cur)
+  // on the way out of the body, the cleanup ends
+  // its own `use` or `defer`: a bug of it goes
+  // to the pads outside
+  if kind < 2 and endsScope(m, lu, a) then m.ctx = m.ctxs[m.ctx].parent
+  let next = VK(m.f, m.b, -2 - (m.i + 1), m.ctx)
+  // and so does a cancel, such as of a `quit`
+  let bk = bugK(m, cur, lu)
+  let (_, pc, _) = padsInForce(m)
+  let ck = labelVal(m, cur, lu, if pc >= 0 then pc else form.labelCancel)
+  let bug2 = if isEnd(pv) then VKAttach(pv, ck)
+    else if bug then VKAttach(pv, bk) else bk
+  let ks = CallKs(bug2, ck, VUnit, [], [], VUnit)
+  if kind == 0 then
+    // `close c, c`: the value goes on, not closed
+    if sameAtom(a, v) or sameValue(x, pv) then
+      m.i += 1
+      return
+    return closeValue(!m, !cur, x, ks, next)
+  if kind == 1 then return applyFn(!m, !cur, x, [], [], [], ks, next, false)
+  abortValue(!m, !cur, x, pv, bug, next)
+
+// Whether the innermost context is the `use` or
+// `defer` of this frame whose pad of `bug`
+// starts with the cleanup of `a`. In a pad the
+// context is already the one outside.
+fn endsScope(m: Machine, lu: LUnit, a: Atom): Bool =
+  if m.ctx <= 0 then return false
+  let n = m.ctxs[m.ctx]
+  if n.kind != 3 or n.frame != m.f or n.a < 0 then return false
+  if n.a >= lu.blockOf.size then return false
+  let b = lu.blockOf[n.a]
+  if b < 0 or b >= lu.u.blocks.size then return false
+  match lu.u.blocks[b].lines
+    [l, ..] =>
+      match l
+        LCleanup(x, _, _, _) => sameAtom(x, a)
+        LClose(x, _, _, _) => sameAtom(x, a)
+        // a `use` whose value moves on: the pad
+        // loads the slot that holds it, as the
+        // line before the close here did
+        LBind(_, _, VLoad(s), _, _) => loadedFrom(m, lu, a) == s
+        _ => false
+    _ => false
+
+// The slot the line before the current one
+// loaded into `a`, or -1.
+fn loadedFrom(m: Machine, lu: LUnit, a: Atom): Int =
+  if m.i < 1 or m.b < 0 or m.b >= lu.u.blocks.size then return -1
+  let ls = lu.u.blocks[m.b].lines
+  if m.i > ls.size then return -1
+  match ls[m.i - 1]
+    LBind(_, t, VLoad(s), _, _) => if sameAtom(AVal(t), a) then s else -1
+    _ => -1
+
+fn sameAtom(x: Atom, y: Atom): Bool =
+  match (x, y)
+    (AVal(i), AVal(j)) => i == j
+    _ => false
+
+fn sameValue(a: Value, b: Value): Bool =
+  match (a, b)
+    (VClo(u1, e1), VClo(u2, e2)) => u1 == u2 and e1.size == e2.size and
+      e1.indexed.all(((i, x)) => sameValue(x, e2[i]))
+    (VCell(a1), VCell(b1)) => a1 == b1
+    (VObj(k1, p1), VObj(k2, p2)) => k1 == k2 and p1.size == p2.size
+      and p1.indexed.all(((i, x)) => sameValue(x, p2[i]))
+    (VInt(x), VInt(y)) => x == y
+    (VStr(x), VStr(y)) => x == y
+    _ => false
+
+// Closes a resource: its `close`; a record that
+// holds resources closes each, the last field
+// first; a collection of resources closes its
+// items the last first: a list from its end, a
+// map's values from the last key, an option or
+// a result its one value.
+fn closeValue(m: !Machine, cur: !List<Value>, x: Value, ks: CallKs, next: Value) =
+  match x
+    // a resource data or a tuple: its resource
+    // fields
+    VCase(_, fs) => closeFields(!m, !cur, fs, ks, next)
+    VTuple(fs) => closeFields(!m, !cur, fs, ks, next)
+    VList(xs) => closeAll(!m, !cur, xs.reverse, ks, next)
+    VView(_, _, _) => closeValue(!m, !cur, norm(x), ks, next)
+    VArr(_, _, _) => closeValue(!m, !cur, arrList(m, x), ks, next)
+    VMap(_, vs, _) => closeAll(!m, !cur, vs.reverse, ks, next)
+    VUnit => jumpTo(!m, !cur, next, [VUnit], false)
+    _ => dotCall(!m, !cur, x, "close", [], [], [], ks, next, false)
+
+fn closeFields(m: !Machine, cur: !List<Value>, fs: List<Value>, ks: CallKs, next: Value) =
+  var rs: List<Value> = []
+  for f in fs
+    if holdsClose(m, f) then rs .= push(f)
+  closeAll(!m, !cur, rs.reverse, ks, next)
+
+// Whether a field of a resource data may hold a
+// resource: an object, or a data or collection
+// that holds one. Plain values are skipped.
+fn holdsClose(m: Machine, f: Value): Bool =
+  match f
+    VClo(_, _) => true
+    VObj(_, _) => true
+    VCase(_, fs) => fs.any(x => holdsClose(m, x))
+    VTuple(fs) => fs.any(x => holdsClose(m, x))
+    VList(xs) => xs.any(x => holdsClose(m, x))
+    VView(_, _, _) => holdsClose(m, norm(f))
+    VArr(_, _, _) => holdsClose(m, arrList(m, f))
+    VMap(_, vs, _) => vs.any(x => holdsClose(m, x))
+    _ => false
+
+// Closes the values in order, one at a time:
+// the others wait in a continuation (`$close:`).
+// A bug of one does not stop the others; it goes
+// on after them, with any later bug attached.
+fn closeAll(m: !Machine, cur: !List<Value>, rs: List<Value>, ks: CallKs, next: Value) =
+  if rs.isEmpty then return jumpTo(!m, !cur, next, [VUnit], false)
+  if rs.size == 1 then return closeValue(!m, !cur, rs[0], ks, next)
+  let more = rs.drop(1)
+  let k = VKHost("$close:rest", more, next, ks.bug, ks.cancel, ks.rest,
+    m.ctx)
+  let bk = VKHost("$close:bug", more, next, ks.bug, ks.cancel, ks.rest,
+    m.ctx)
+  closeValue(!m, !cur, rs[0], CallKs(bk, ks.cancel, ks.rest, [], [],
+    VUnit), k)
+
+// The continuations of `closeAll`: the value
+// given is the last of the arguments.
+fn closeGoesOn(m: !Machine, cur: !List<Value>, name: Str, args: List<Value>,
+               ks: CallKs, ret: Value) =
+  let n = args.size - 1
+  let v = args[n]
+  let more = args.take(n)
+  if name == "$close:rest" then return closeAll(!m, !cur, more, ks, ret)
+  if name == "$close:raise" then
+    return jumpTo(!m, !cur, ks.bug, [more[0]], false)
+  // `$close:bug`: the rest close, then the bug
+  // goes on; a later one is attached to it
+  let up = VKHost("$close:raise", [v], ret, ks.bug, ks.cancel, ks.rest,
+    m.ctx)
+  closeAll(!m, !cur, more, CallKs(VKAttach(v, ks.bug), ks.cancel, ks.rest,
+    [], [], VUnit), up)
+
+// ---- callSite ----
+
+/// `callSite()`: the `Site` of the call. In
+/// the unit of a parameter's default (`f#k`)
+/// it is the place of the call that left the
+/// parameter out; else the place of the line
+/// itself.
+fn siteValue(m: Machine, cur: List<Value>): Value =
+  var u = m.cu
+  var b = m.b
+  var i = m.i
+  let lu = m.prog.units[u]
+  if isDefaultUnit(lu) then
+    match cur[lu.nv + lu.ns + form.labelDone]
+      VK(g, gb, gl, _) =>
+        if g >= 0 and gl >= 0 then
+          u = m.fUnit[g]
+          b = gb
+          i = gl
+      _ => ()
+  let cu = m.prog.units[u]
+  let lines = cu.u.blocks[b].lines
+  let at = if i >= 0 and i < lines.size then form.lineAt(lines[i])
+    else form.noPos()
+  let path = m.prog.mods[cu.mod].path
+  let site = caseNo(m.prog, "std/core:Site.Site")
+  VCase(site, [VStr(path), VInt(at.line), VInt(at.col),
+    VStr(topName(m.prog, u)), VInt(at.line * 1000 + at.col)])
+
+// Whether a unit is the default of a
+// parameter: its key ends in `#` and digits.
+fn isDefaultUnit(lu: LUnit): Bool =
+  let at = lu.key.indexOf("#") orelse -1
+  at >= 0 and digitsOf(lu.key[at + 1..]) >= 0
+
+// The name of the top unit a unit is in.
+fn topName(p: Prog, u0: Int): Str =
+  var u = u0
+  while p.units[u].parent >= 0
+    u = p.units[u].parent
+  let lu = p.units[u]
+  if lu.key != "" then
+    let parts = lu.key.split(".")
+    let last = parts[parts.size - 1]
+    let c = last.split(":")
+    return c[c.size - 1]
+  lu.u.name

@@ -1,0 +1,171 @@
+// compiler/eval/src/eval/chans.sndl
+// Channels and `select` on the interpreter.
+
+// ---- channels ----
+
+// Puts an item in a channel when it can go through
+// now: 1 it did, 2 the channel is closed, 0 it has
+// to wait.
+fn chanPut(m: !Machine, c: Int, x: Value): Int =
+  let ch = chan(m, c)
+  if ch.closed then return 2
+  // a receiver that waits takes the item
+  var rs = ch.recv
+  while not rs.isEmpty
+    let (id, w, arm) = rs[0]
+    rs = rs.drop(1)
+    if waits(m, id, w) then
+      setChan(!m, c, ch with (recv: rs))
+      answer(!m, id, arm, false, x)
+      return 1
+  if ch.items.size < ch.cap then
+    setChan(!m, c, ch with (recv: rs, items: ch.items.push(x)))
+    return 1
+  setChan(!m, c, ch with (recv: rs))
+  0
+
+// Takes the next item of a channel when there is
+// one now: 1 and the item, 2 the channel is closed
+// and empty, 0 it has to wait.
+fn chanTake(m: !Machine, c: Int): (Int, Value) =
+  let ch = chan(m, c)
+  // the first sender that still waits
+  var ss = ch.send
+  while not ss.isEmpty and not waits(m, ss[0].0, ss[0].1)
+    ss = ss.drop(1)
+  if ch.items.isEmpty and ss.isEmpty then
+    setChan(!m, c, ch with (send: ss))
+    return (if ch.closed then 2 else 0, VUnit)
+  var items = ch.items
+  if not ss.isEmpty then
+    let (id, _, arm, x) = ss[0]
+    ss = ss.drop(1)
+    items .= push(x)
+    answer(!m, id, arm, false, VUnit)
+  setChan(!m, c, ch with (items: items.drop(1), send: ss))
+  (1, items[0])
+
+fn chanSend(m: !Machine, cur: !List<Value>, c: Int, x: Value, ks: CallKs, ret: Value,
+            tail: Bool) =
+  if c < 0 then return raiseBug(!m, !cur, "send: no channel")
+  let got = chanPut(!m, c, x)
+  if got == 1 then return pointDone(!m, !cur, 0, VUnit, ks, ret, tail)
+  if got == 2 then return pointDone(!m, !cur, 2, VExit("closed", VUnit), ks,
+    ret, tail)
+  if cancelHere(m) then return deliver(!m, !cur, ret, ks, 3, VUnit, tail)
+  let w = park(!m, "send", ks, ret)
+  let ch = chan(m, c)
+  setChan(!m, c, ch with (send: ch.send.push((m.tk.cur, w, -1, x))))
+  pickNext(!m, !cur, tail)
+
+fn chanReceive(m: !Machine, cur: !List<Value>, c: Int, ks: CallKs, ret: Value,
+               tail: Bool) =
+  if c < 0 then return raiseBug(!m, !cur, "receive: no channel")
+  let (got, x) = chanTake(!m, c)
+  if got == 1 then return pointDone(!m, !cur, 0, x, ks, ret, tail)
+  if got == 2 then return pointDone(!m, !cur, 2, VExit("closed", VUnit), ks,
+    ret, tail)
+  if cancelHere(m) then return deliver(!m, !cur, ret, ks, 3, VUnit, tail)
+  let w = park(!m, "receive", ks, ret)
+  let ch = chan(m, c)
+  setChan(!m, c, ch with (recv: ch.recv.push((m.tk.cur, w, -1))))
+  pickNext(!m, !cur, tail)
+
+// `trySend`: no point, no wait.
+fn chanTrySend(m: !Machine, cur: !List<Value>, c: Int, x: Value, ks: CallKs, ret: Value,
+               tail: Bool) =
+  if c < 0 then return raiseBug(!m, !cur, "trySend: no channel")
+  let got = chanPut(!m, c, x)
+  if got == 1 then return jumpTo(!m, !cur, ret, [VUnit], tail)
+  let name = if got == 2 then "closed" else "full"
+  jumpTo(!m, !cur, exitK(ks, name), [VUnit], tail)
+
+// `tryReceive`: no point, no wait.
+fn chanTry(m: !Machine, cur: !List<Value>, c: Int, ks: CallKs, ret: Value,
+           tail: Bool) =
+  if c < 0 then return raiseBug(!m, !cur, "tryReceive: no channel")
+  let (got, x) = chanTake(!m, c)
+  if got == 1 then return jumpTo(!m, !cur, ret, [x], tail)
+  let name = if got == 2 then "closed" else "empty"
+  jumpTo(!m, !cur, exitK(ks, name), [VUnit], tail)
+
+// `close`: the receivers that wait leave by
+// `closed`, and so do the senders.
+fn chanClose(m: !Machine, c: Int) =
+  if c < 0 then return
+  let ch = chan(m, c)
+  if ch.closed then return
+  setChan(!m, c, ch with (closed: true, recv: [], send: []))
+  for (id, w, arm) in ch.recv
+    if waits(m, id, w) then answer(!m, id, arm, true, VUnit)
+  for (id, w, arm, _) in ch.send
+    if waits(m, id, w) then answer(!m, id, arm, true, VUnit)
+
+// ---- select ----
+
+// The parts of an arm: its word, and its operands.
+fn armOf(v: Value): (Str, List<Value>) =
+  match v
+    VObj("arm", ps) => (asStr(first(ps)), ps.drop(1))
+    _ => ("", [])
+
+// The channel of an arm; a latch waits on the
+// channel it holds, which `set` closes.
+fn armChan(word: Str, xs: List<Value>): Int =
+  let v = first(xs)
+  if word != "wait" then return chanNo(v)
+  match v
+    VCase(_, ps) => chanNo(first(ps))
+    _ => -1
+
+// Does the operation of an arm when it can go
+// through now: 1 and its value, 2 on a closed
+// channel, 0 when it has to wait.
+fn armNow(m: !Machine, word: Str, xs: List<Value>): (Int, Value) =
+  match word
+    "receive" => chanTake(!m, armChan(word, xs))
+    "wait" => chanTake(!m, armChan(word, xs))
+    "send" => (chanPut(!m, armChan(word, xs), xs[1]), VUnit)
+    "sleep" => (if nanosOf(first(xs)) <= 0 then 1 else 0, VUnit)
+    _ => (0, VUnit)
+
+// The current task waits for an arm with the count
+// `w`. The void entries of the queue go first, so
+// a `select` in a loop leaves no trail in a channel
+// that stays silent.
+fn armWaits(m: !Machine, word: Str, xs: List<Value>, arm: Int, w: Int) =
+  let id = m.tk.cur
+  if word == "sleep" then
+    m.tk = m.tk with (seq: m.tk.seq + 1)
+    let x = Timer(m.tk.now + nanosOf(first(xs)), m.tk.seq, id, w, -1,
+      arm: arm)
+    m.tk = m.tk with (timers: m.tk.timers.push(x))
+    return
+  let c = armChan(word, xs)
+  let ch = chan(m, c)
+  if word == "send" then
+    let ss = ch.send.filter(e => waits(m, e.0, e.1))
+    setChan(!m, c, ch with (send: ss.push((id, w, arm, xs[1]))))
+  else
+    let rs = ch.recv.filter(e => waits(m, e.0, e.1))
+    setChan(!m, c, ch with (recv: rs.push((id, w, arm))))
+
+// `select`: one suspension point. A cancel lands
+// before any operation is done.
+fn startSelect(m: !Machine, cur: !List<Value>, vs: List<Value>, ks: CallKs, ret: Value) =
+  if cancelHere(m) then return deliver(!m, !cur, ret, ks, 3, VUnit, false)
+  let arms = vs.map(armOf)
+  if arms.all(a => a.0 == "") then
+    return raiseBug(!m, !cur, "select: the guard of every arm is false, so "
+      + "there is nothing to wait for")
+  for (word, xs) in arms
+    if word != "" and word != "sleep" and armChan(word, xs) < 0 then
+      return raiseBug(!m, !cur, "{word}: no channel")
+  for (i, (word, xs)) in arms.indexed
+    let (got, x) = armNow(!m, word, xs)
+    if got != 0 then
+      return pointDone(!m, !cur, 5, armGives(i, got == 2, x), ks, ret, false)
+  let w = park(!m, "select", ks, ret)
+  for (i, (word, xs)) in arms.indexed
+    if word != "" then armWaits(!m, word, xs, i, w)
+  pickNext(!m, !cur, false)

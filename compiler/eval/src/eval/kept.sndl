@@ -1,0 +1,360 @@
+// compiler/eval/src/eval/kept.sndl
+// A kept continuation: `resume` moved out of its
+// clause, then `k.resume(v)` and `k.copy()`. The
+// handler does not travel with it: the code that
+// resumes it is its handler. So a resume moves
+// the part under a new handler that handles no
+// operation, with the answer, the bug, the
+// cancel and the exits of the call.
+
+/// What a relocation moves: frames, cells,
+/// nodes of the context and handlers, each
+/// from the first list to the second.
+data Relo = (
+  fs: List<Int>,
+  nfs: List<Int>,
+  cs: List<Int>,
+  ncs: List<Int>,
+  xs: List<Int>,
+  nxs: List<Int>,
+  hs: List<Int>,
+  nhs: List<Int>,
+  // the iterations of `for`, by number
+  gs: List<Int> = [],
+  ngs: List<Int> = [],
+  // the captured continuations
+  rs: List<Int> = [],
+  nrs: List<Int> = [],
+)
+
+fn mapI(x: Int, from: List<Int>, to: List<Int>): Int =
+  var i = 0
+  while i < from.size
+    if from[i] == x then return to[i]
+    i += 1
+  x
+
+/// A value moved by a relocation.
+fn relo(v: Value, r: Relo): Value =
+  match v
+    VK(f, b, l, c) => VK(mapI(f, r.fs, r.nfs), b, l, mapI(c, r.xs, r.nxs))
+    VKHand(h, w) =>
+      VKHand(mapI(h, r.hs, r.nhs),
+        if w >= 4 then 4 + mapI(w - 4, r.rs, r.nrs)
+        else if w < 0 then
+          // a way out of a clause (clauseOut)
+          -1 - 3 * mapI((-1 - w) / 3, r.rs, r.nrs) - (-1 - w) % 3
+        else w)
+    VResume(q) => VResume(mapI(q, r.rs, r.nrs))
+    VKGen(g, w) => VKGen(mapI(g, r.gs, r.ngs), w)
+    VGen(g, s) => VGen(mapI(g, r.gs, r.ngs), relo(s, r))
+    VCell(c) => VCell(mapI(c, r.cs, r.ncs))
+    VPlace(c, p) => VPlace(mapI(c, r.cs, r.ncs), p)
+    VArr(c, lo, hi) => VArr(mapI(c, r.cs, r.ncs), lo, hi)
+    VFunVal(f, n) => VFunVal(mapI(f, r.fs, r.nfs), n)
+    VClo(u, env) => VClo(u, env.map(x => relo(x, r)))
+    VKExit(n, to) => VKExit(n, relo(to, r))
+    VKRest(ns, tos, o) => VKRest(ns, tos.map(x => relo(x, r)), relo(o, r))
+    VKAttach(b, to) => VKAttach(relo(b, r), relo(to, r))
+    VKGlobal(u, to) => VKGlobal(u, relo(to, r))
+    VKHost(k, st, a, b, c, x, cx) =>
+      VKHost(k, st.map(y => relo(y, r)), relo(a, r), relo(b, r), relo(c, r),
+        relo(x, r), mapI(cx, r.xs, r.nxs))
+    VKRefine(a, x, b) => VKRefine(relo(a, r), relo(x, r), relo(b, r))
+    VTuple(xs) => VTuple(xs.map(x => relo(x, r)))
+    VList(xs) => if plainItems(xs) then v else VList(xs.map(x => relo(x, r)))
+    VCase(c, xs) => VCase(c, xs.map(x => relo(x, r)))
+    VObj(k, xs) => VObj(k, xs.map(x => relo(x, r)))
+    VView(xs, lo, hi) =>
+      if plainItems(xs) then v
+      else VView(xs.map(x => relo(x, r)), lo, hi)
+    VMap(ks, xs, o) =>
+      if plainItems(xs) then v
+      else VMap(ks, xs.map(x => relo(x, r)), o)
+    VExit(n, x) => VExit(n, relo(x, r))
+    _ => v
+
+/// Whether the items of a list name nothing of
+/// the machine. They have one type, so the first
+/// one says it for numbers and texts.
+fn plainItems(xs: List<Value>): Bool =
+  if xs.isEmpty then return true
+  match xs[0]
+    VInt(_) => true
+    VFloat(_) => true
+    VBool(_) => true
+    VChar(_) => true
+    VStr(_) => true
+    VBytes(_) => true
+    _ => false
+
+/// Whether a value holds continuation `r`.
+fn holdsResume(m: Machine, v: Value, r: Int, depth: Int): Bool =
+  if depth > 50 then return false
+  match v
+    VResume(x) => x == r
+    VTuple(xs) => xs.any(y => holdsResume(m, y, r, depth + 1))
+    VList(xs) => xs.any(y => holdsResume(m, y, r, depth + 1))
+    VCase(_, xs) => xs.any(y => holdsResume(m, y, r, depth + 1))
+    VObj(_, xs) => xs.any(y => holdsResume(m, y, r, depth + 1))
+    VClo(_, env) => env.any(y => holdsResume(m, y, r, depth + 1))
+    VCell(c) =>
+      if c < m.cells.size then holdsResume(m, m.cells[c], r, depth + 1)
+      else false
+    VArr(c, _, _) => holdsResume(m, m.cells[c], r, depth + 1)
+    _ => false
+
+/// The number of a kept continuation,
+/// through a borrow.
+fn capOf(m: Machine, v: Value): Int =
+  match v
+    VResume(r) => r
+    VCell(c) => if c < m.cells.size then capOf(m, m.cells[c]) else -1
+    VPlace(c, _) => if c < m.cells.size then capOf(m, m.cells[c]) else -1
+    _ => -1
+
+/// `k.copy()`: a second continuation of the
+/// same captured part. Each resume runs on a
+/// copy of the part as it was captured.
+fn keptCopy(m: !Machine, cur: !List<Value>, args: List<Value>, ks: CallKs, ret: Value) =
+  let r = capOf(m, first(args))
+  if r < 0 then return raiseBug(!m, !cur, "internal error of eval: copy")
+  let cap = m.caps[r]
+  if not cap.many then
+    return raiseBug(!m, !cur,
+      "a copy of a continuation of an operation that is not @multishot")
+  var cs = m.caps
+  m.caps = []
+  cs .= push(cap with (used: 0))
+  m.caps = cs
+  jumpTo(!m, !cur, ret, [VResume(cs.size - 1)], false)
+
+/// `k.resume(v)`: the part goes on under a
+/// new handler, whose answer, bug, cancel
+/// and exits are those of this call.
+fn keptResume(m: !Machine, cur: !List<Value>, args: List<Value>, ks: CallKs,
+              ret: Value) =
+  let r = capOf(m, first(args))
+  if r < 0 then return raiseBug(!m, !cur, "internal error of eval: resume")
+  let v = if args.size > 1 then args[1] else VUnit
+  let cap = m.caps[r]
+  if cap.used > 0 and not cap.multi then
+    return raiseBug(!m, !cur, "a kept continuation is resumed twice")
+  setCap(!m, r, cap with (used: cap.used + 1))
+  if capWaits(cap) then m.keptLive -= 1
+  pinK(!m, ret)
+  putFrame(!m, m.f, cur)
+  let k = underNew(!m, r, false, ks, ret)
+  cur = takeFrame(!m, m.f)
+  jumpTo(!m, !cur, k, [v], false)
+
+/// The part of kept continuation `r` moved under
+/// a new handler that takes no operation, whose
+/// answer, bug, cancel and exits are given. So
+/// the handlers around the code that runs are
+/// those around the part. Gives where the part
+/// goes on, or with `drop` its cancel. The frame
+/// that runs is put away.
+fn underNew(m: !Machine, r: Int, drop: Bool, ks: CallKs, ret: Value): Value =
+  let cap = m.caps[r]
+  let hd = m.hands[cap.hand]
+  // the new handler and its node: made before the
+  // copy, so that all the part is made after it
+  let h2 = m.hands.size
+  let inner2 = pushCtx(!m, m.ctxs[hd.inner] with (parent: m.ctx, a: h2))
+  m.serial += 1
+  var hs = m.hands
+  m.hands = []
+  hs .= push(hd with (eff: [], ops: [], clauses: [], done: VUnit,
+    onNames: [], onClauses: [], answer: ret, bugK: ks.bug,
+    cancelK: ks.cancel, restK: restK(ks), ctx: m.ctx, inner: inner2,
+    serial: m.serial, cellStart: m.nCells, back: VUnit,
+    stamp: m.serial))
+  m.hands = hs
+  // the part that runs: a copy of the snapshot, or
+  // of the part itself, moved under the handler
+  var from = cap.snap
+  var k = cap.snapK
+  if drop or not cap.multi then
+    from = reachPart(m, cap.hand, [cap.k, cap.cancelK])
+    k = if drop then cap.cancelK else cap.k
+  let (p, rl0) = copyPart(!m, from)
+  k = relo(k, rl0)
+  let rl = Relo([], [], [], [], [hd.inner], [inner2], [cap.hand], [h2])
+  movePart(!m, p, rl)
+  relo(k, rl)
+
+/// Sets the context of a frame.
+fn setFCtx(m: !Machine, f: Int, c: Int) =
+  var cs = m.fCtx
+  m.fCtx = []
+  cs[f] = c
+  m.fCtx = cs
+
+/// Sets a node of the context.
+fn setCtx(m: !Machine, i: Int, c: Ctx) =
+  var cs = m.ctxs
+  m.ctxs = []
+  cs[i] = c
+  m.ctxs = cs
+
+// ---- dropping a kept continuation ----
+
+/// A frame that ends holds a kept continuation
+/// that nothing else holds: it is dropped, so
+/// its part is canceled and its cleanups run,
+/// then the jump `k` goes on with `vals`. Gives
+/// false when there is none.
+fn dropKept(m: !Machine, cur: !List<Value>, k: Value, vals: List<Value>): Bool =
+  let rs = capsLost(m, cur, keptIn(m, cur), [k] + vals, 0)
+  if rs.isEmpty then return false
+  let lu = m.prog.units[m.cu]
+  let bug = bugK(m, cur, lu)
+  let cancel = labelVal(m, cur, lu, 2)
+  // one after another, then the jump
+  var next = VKHost("$rt:$give", [first(vals)], k, bug, cancel, VUnit, m.ctx)
+  for r in rs.drop(1)
+    next = VKHost("$rt:$drop", [VResume(r)], next, bug, cancel, VUnit, m.ctx)
+  let ks = CallKs(bug, cancel, VUnit, [], [], VUnit)
+  dropCap(!m, !cur, rs[0], ks, next)
+  true
+
+/// Drops kept continuation `r`, which nothing
+/// holds any more, then goes to `next`. Its
+/// cleanups run under the handlers around the
+/// code that drops it, as a resume would.
+fn dropCap(m: !Machine, cur: !List<Value>, r: Int, ks: CallKs, next: Value) =
+  let cap = m.caps[r]
+  if cap.used > 0 then return jumpTo(!m, !cur, next, [VUnit], false)
+  if capWaits(cap) then m.keptLive -= 1
+  setCap(!m, r, cap with (used: 1))
+  pinK(!m, next)
+  putFrame(!m, m.f, cur)
+  let h = m.hands.size
+  let k = underNew(!m, r, true, ks, next)
+  setHand(!m, h, m.hands[h] with (back: next))
+  cur = takeFrame(!m, m.f)
+  jumpTo(!m, !cur, k, [cancelValue(m.prog)], false)
+
+/// Drops a kept continuation that nothing reads
+/// from the line on where the machine stands: a
+/// value's last use is over, or a store wrote
+/// over it. Its cleanups run, then the line.
+/// Gives false when there is none.
+fn dropUnread(m: !Machine, cur: !List<Value>, lu: LUnit): Bool =
+  let here = VK(m.f, m.b, -2 - m.i, m.ctx)
+  while not m.keptLost.isEmpty
+    let r = m.keptLost[0]
+    m.keptLost = m.keptLost.drop(1)
+    if keptWaits(m, r)
+        and not capsLost(m, cur, [r], [here], m.ctx).isEmpty then
+      dropAt(!m, !cur, lu, r, here)
+      return true
+  let ns = unreadAt(!m, lu)
+  // where a place held elsewhere is looked at again
+  let spot = m.b * 4096 + ns.size
+  for n in ns
+    let seen = m.keptBy.get((m.f, n)) orelse -1
+    if n < cur.size and seen != spot and mayHold(cur[n]) then
+      let rs = keptIn(m, [cur[n]])
+      let lost = capsLost(m, cur, rs, [here], m.ctx)
+      if not lost.isEmpty then
+        dropAt(!m, !cur, lu, lost[0], here)
+        return true
+      // something else holds them: a variable
+      // keeps its cell, which a store may need
+      if not rs.isEmpty then
+        if n < lu.nv and not m.reread[m.cu].has(n) then cur[n] = VUnit
+        else m.keptBy = m.keptBy with [(m.f, n): spot]
+  false
+
+// The block of capture `r` will not go on. Its
+// frames with no cleanup are passed by, so the kept
+// continuations they hold are looked at with the
+// next line.
+fn loseKept(m: !Machine, r: Int) =
+  if m.keptLive == 0 then return
+  let cap = m.caps[r]
+  let p = reachPart(m, cap.hand, [cap.k, cap.cancelK])
+  for f in p.fs
+    for x in keptIn(m, m.frames[f])
+      if not m.keptLost.has(x) then m.keptLost .= push(x)
+
+// Whether capture `r` waits as a kept continuation
+// whose end is to be seen: its cleanups run then.
+// One of a `@multishot` operation has none, since
+// `use` and `defer` are refused under it, and a
+// search holds many.
+fn keptWaits(m: Machine, r: Int): Bool = capWaits(m.caps[r])
+
+fn capWaits(c: Cap): Bool =
+  c.kept and c.used == 0 and not c.many
+
+fn dropAt(m: !Machine, cur: !List<Value>, lu: LUnit, r: Int, next: Value) =
+  let ks = CallKs(bugK(m, cur, lu), labelVal(m, cur, lu, 2), VUnit, [], [],
+    VUnit)
+  dropCap(!m, !cur, r, ks, next)
+
+fn mayHold(v: Value): Bool =
+  match v
+    VResume(_) => true
+    VCell(_) => true
+    VTuple(_) => true
+    VCase(_, xs) => not xs.isEmpty
+    VObj(_, _) => true
+    VList(xs) => not plainItems(xs)
+    VMap(_, xs, _) => not plainItems(xs)
+    VClo(_, env) => not env.isEmpty
+    _ => false
+
+// The values and variables of the frame that
+// nothing reads from the line on where the
+// machine stands, worked out once for a line.
+fn unreadAt(m: !Machine, lu: LUnit): List<Int> =
+  let key = (m.cu, m.b, m.i)
+  if m.deadAt.has(key) then return m.deadAt[key]
+  if not m.reread.has(m.cu) then
+    m.reread = m.reread with [m.cu: rereadIn(m, lu)]
+  let live = liveAt(m, lu, m.b, m.i, true)
+  // what a unit captures belongs to its closure,
+  // which its caller holds during the call: the
+  // end of the frame looks at it
+  var caps: Set<Int> = Set([])
+  for c in lu.u.captures
+    match c.kind
+      CapVal => caps = caps.add(c.inner)
+      CapSlot => caps = caps.add(lu.nv + c.inner)
+      _ => ()
+  var out: List<Int> = []
+  for n in 0..lu.nv + lu.ns
+    if not live.has(n) and not caps.has(n) then out .= push(n)
+  m.deadAt = m.deadAt with [key: out]
+  out
+
+// The kept continuations not resumed yet that the
+// values of a frame hold: on their own, or in a
+// tuple, a list, a case, an object or a cell.
+// The last first, as a collection closes.
+fn keptIn(m: Machine, vs: List<Value>): List<Int> =
+  var out: List<Int> = []
+  var todo = vs
+  var seen: Set<Int> = Set([])
+  while not todo.isEmpty
+    let v = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    match v
+      VResume(q) =>
+        if q >= 0 and q < m.caps.size and keptWaits(m, q)
+            and not out.has(q) then out .= push(q)
+      VCell(c) =>
+        if not seen.has(c) then
+          seen = seen.add(c)
+          todo .= push(m.cells[c])
+      VClo(_, env) => todo = todo + env
+      VTuple(xs) => todo = todo + xs
+      VList(xs) => if not plainItems(xs) then todo = todo + xs
+      VCase(_, xs) => todo = todo + xs
+      VObj(_, xs) => todo = todo + xs
+      VMap(_, xs, _) => if not plainItems(xs) then todo = todo + xs
+      _ => ()
+  out

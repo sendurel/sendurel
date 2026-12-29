@@ -1,0 +1,388 @@
+// compiler/eval/src/eval/ctime.sndl
+// Compile time: the pass between the lowering and
+// the run. It keeps one declaration of each pair
+// under `@when` for the build (`form.keepWhen`),
+// then runs each
+// `comptime` unit of the form on a machine with
+// no system, and puts its value in its place as
+// a `const` line.
+//
+// - A unit runs once, under its own limit of
+//   steps: a million, or `@limit(steps: n)` on the
+//   declaration around it.
+// - A unit that reads the module value of
+//   another `comptime` unit not made yet stops;
+//   that one runs first, and the reader runs
+//   again from its start. So the order is the
+//   order of use, not of the text. A unit that
+//   comes back to itself is an error that shows
+//   the chain.
+// - A unit whose run read `build`, or the value
+//   of a unit that did, is marked `@build`: its
+//   value holds for this build only.
+// - A bug, an exit, a call of the system, the
+//   limit of steps, a value that is no constant:
+//   each is a message at the block.
+
+import std/fs { Fs }
+import std/os { Env, Process }
+import sndl/check { Db }
+import sndl/form
+import sndl/form {
+  Atom, BindHow, FBlock, FClass, FLabel, FLine, FModule, FUnit, FVar,
+  LabelKind, Val,
+}
+import sndl/passes
+import sndl/syntax { ExprKind }
+
+/// A message of compile time: the file, the
+/// line and column of the block, and the text.
+pub data Message = (file: Str, line: Int, col: Int, text: Str)
+
+/// What compile time gives: the modules with
+/// each value of a `comptime` block in place,
+/// and the messages.
+pub data Compiled = (modules: List<FModule>, messages: List<Message>)
+
+/// The text of a message, as the checker
+/// writes its own.
+pub fn messageText(m: Message): Str =
+  "{m.file}:{m.line}:{m.col}: {m.text} [CT]"
+
+/// The default limit of steps of a block.
+pub let ctLimit: Int = 1_000_000
+
+data CtState = (
+  values: Map<Int, Value>,
+  // the values with each `lazy` out of its cell
+  fixed: Map<Int, Value>,
+  texts: Map<Int, Str>,
+  failed: Set<Int>,
+  chain: List<Int>,
+  // the units whose run read the build
+  build: Set<Int>,
+  msgs: List<Message>,
+)
+
+/// Compile time for a program: `mods` as
+/// the lowering gives them, for a build that
+/// runs tests when `testing`. With `native`
+/// each value is written as native code holds
+/// it (ctnative.sndl), for sndl.machine. The
+/// build is for debug when `debug`, else for
+/// release (`build.debug`).
+pub fn compileTime(db: Db, mods0: List<FModule>, testing: Bool,
+                   native: Bool = false, debug: Bool = true): Compiled
+    needs Console, Env, Fs, Process, Clock =
+  var st = CtState([:], [:], [:], Set([]), [], Set([]), [])
+  let (kept, wmsgs) = form.keepWhen(db, mods0, testing, debug)
+  for w in wmsgs
+    st.msgs .= push(Message(w.file, w.line, w.col, w.text))
+  var mods = embedValues(kept)
+  var any = false
+  for md in mods
+    for u in md.units
+      if u.parent < 0 and u.mods.has(form.comptimeMark) then any = true
+  if not any then return Compiled(mods, st.msgs)
+  // a function kept by a constant holds the
+  // descriptors native code reads there
+  if native then mods = mods.map(md => passes.captureDescs(md))
+  let p = load(mods)
+  var m = machine(p)
+  m.system = false
+  m.testing = testing
+  m.debug = debug
+  m.os = db.os
+  m.arch = db.arch
+  var cts: List<Int> = []
+  for (i, lu) in p.units.indexed
+    if lu.parent < 0 and lu.u.mods.has(form.comptimeMark) then cts .= push(i)
+  m.ctAsk = Set(cts)
+  for u in cts
+    answer(!st, !m, db, u)
+  let nc = nativeCtx(p)
+  for u in cts
+    var text = st.texts.get(u) orelse continue
+    let lu = p.units[u]
+    if native then
+      let (_, parts) = limitsOf(db, p, u)
+      text = nativeText(nc, st.fixed.get(u) orelse VUnit, u, parts)
+        on bad(why) =>
+          say(!st, p, u, "not built in native code: the value of this "
+            + "comptime block holds {why}")
+          continue
+    let md = mods[lu.mod]
+    let nu = constUnit(lu.u, text, st.build.has(u))
+    mods[lu.mod] = md with (units: md.units with [lu.u.n: nu])
+  Compiled(mods, st.msgs)
+
+/// Stops the run: the module value of unit
+/// `u` is asked of the compiler.
+fn askCompiler(m: !Machine, u: Int) =
+  m.ctAsked = u
+  m.halted = true
+  m.outKind = 2
+  m.outVal = VUnit
+
+// Runs unit `u` once, after the units whose
+// values it reads.
+fn answer(st: !CtState, m: !Machine, db: Db, u: Int)
+    needs Console, Env, Fs, Process, Clock =
+  if st.texts.has(u) or st.failed.has(u) then return
+  var at = -1
+  for (i, c) in st.chain.indexed
+    if c == u then at = i
+  if at >= 0 then
+    let ring = st.chain.drop(at)
+    var why = "this comptime block needs its own value: "
+    for (i, c) in ring.indexed
+      why = why + blockName(db, m.prog, c)
+      why = why + (if i + 1 < ring.size then " reads " else ", which reads ")
+    why = why + blockName(db, m.prog, u)
+    say(!st, m.prog, u, why)
+    for c in ring
+      st.failed = st.failed.add(c)
+    return
+  st.chain .= push(u)
+  let (limit, parts) = limitsOf(db, m.prog, u)
+  var readsBuild = false
+  var lent: List<Int> = []
+  loop
+    m.steps = 0
+    m.limit = limit
+    m.ctAsked = -1
+    m.ctRead = false
+    let o = runUnit(!m, u, [])
+    let v = m.ctAsked
+    if v >= 0 then
+      if st.texts.has(v) and st.build.has(v) then
+        // a value that read the build: lent to this
+        // run, which reads the build too
+        readsBuild = true
+        m.globals = m.globals with [v: st.values.get(v) orelse VUnit]
+        m.ctAsk = m.ctAsk.remove(v)
+        lent .= push(v)
+        continue
+      answer(!st, !m, db, v)
+      if st.failed.has(v) then
+        st.failed = st.failed.add(u)
+        break
+      continue
+    if m.ctRead or reachesWhen(m.prog, u) then readsBuild = true
+    finish(!st, !m, u, o, limit, parts, readsBuild)
+    break
+  for v in lent
+    m.globals = m.globals.remove(v)
+    m.ctAsk = m.ctAsk.add(v)
+  st.chain = st.chain.take(st.chain.size - 1)
+
+// The outcome of a run of unit `u`.
+fn finish(st: !CtState, m: !Machine, u: Int, o: Outcome, limit: Int,
+          parts: Int, readsBuild: Bool) =
+  let p = m.prog
+  match o
+    ODone(x0) =>
+      let x = norm(x0)
+      // before any walk of the whole value: one
+      // whose parts are shared can be small in
+      // memory and have no end when it is walked
+      if overLimit(x, parts) then
+        st.failed = st.failed.add(u)
+        return say(!st, p, u, "the value of this comptime block is no "
+          + "constant: it holds {tooMany(parts)}; "
+          + "`@limit(parts: n)` on the declaration sets another")
+      let fixed = freeze(m, x)
+      let text = constTextWithin(p, fixed, parts) on bad(why) =>
+        st.failed = st.failed.add(u)
+        return say(!st, p, u, "the value of this comptime block is no "
+          + "constant: it holds {why}")
+      st.texts = st.texts with [u: text]
+      st.values = st.values with [u: x]
+      st.fixed = st.fixed with [u: fixed]
+      if readsBuild then st.build = st.build.add(u)
+      else
+        m.globals = m.globals with [u: x]
+        m.ctAsk = m.ctAsk.remove(u)
+      return
+    OBug(msg, att) =>
+      if p.units[u].u.mods.has(form.checkMark) then
+        // the constant of a refinement
+        let name = refinedName(p, u)
+        if msg == misfitText then
+          say(!st, p, u, "{literalVal(p, m.misfit)} does not fit `{name}`: "
+            + "its `where` is false")
+        else
+          say(!st, p, u, "this constant of `{name}` has no value: " + msg)
+        st.failed = st.failed.add(u)
+        return
+      let sys = "the interpreter does not reach the system here: "
+      if msg == "the limit of steps is passed" then
+        say(!st, p, u, "this comptime block passes its limit of {limit} "
+          + "steps; `@limit(steps: n)` on the declaration sets another")
+      else if msg.startsWith(sys) then
+        say(!st, p, u, "this comptime block calls the system: "
+          + msg[sys.byteSize..] + "; compile-time code has no system "
+          + "calls and no provider of the host")
+      else
+        say(!st, p, u, "a bug leaves this comptime block: " + msg
+          + att.map(a => "; attached: " + a).join(""))
+    OExit(n, x) =>
+      let (name, v) = match x
+        VExit(n2, v2) => if n == form.comptimeExit then (n2, v2) else (n, x)
+        _ => (n, x)
+      let shown = match v
+        VUnit => "exit " + name
+        _ => "exit " + name + "(" + literalVal(p, v) + ")"
+      say(!st, p, u, "an exit leaves this comptime block: " + shown)
+    ONotBuilt(w) =>
+      say(!st, p, u, "this comptime block reaches what is not built: " + w)
+    OCancel => say(!st, p, u, "this comptime block is canceled")
+  st.failed = st.failed.add(u)
+
+// The name of the type a check gives.
+fn refinedName(p: Prog, u: Int): Str =
+  let lu = p.units[u]
+  match lu.u.result
+    TNamed(sy, _, _) => p.mods[lu.mod].syms[sy].name
+    _ => "a refinement"
+
+fn say(st: !CtState, p: Prog, u: Int, text: Str) =
+  let lu = p.units[u]
+  st.msgs .= push(Message(p.mods[lu.mod].path, lu.u.at.line, lu.u.at.col,
+    text))
+
+// The unit of a value: one block that gives
+// the constant, marked `@build` when the value
+// holds for this build only. The other blocks'
+// labels name the entry, so that the units
+// inside, which a constant function may name,
+// keep their numbers.
+fn constUnit(u: FUnit, text: Str, build: Bool): FUnit =
+  var v = u
+  let x = v.vals.size
+  v.vals = v.vals + [FVar("$c", u.result, u.cls)]
+  let entry = if u.blocks.isEmpty then 4 else u.blocks[0].label
+  let none: List<Atom> = []
+  let vals = if u.cls == CUnit then none else [AVal(x)]
+  v.blocks = [FBlock(entry, [], [
+    LBind(BTemp, x, VOp("const", text, []), form.noExits(), u.at),
+    LJump(form.labelDone, vals, u.at)])]
+  v.labels = u.labels.map(l =>
+    match l.kind
+      LkBlock(b) => FLabel(l.name, LkBlock(0))
+      _ => l)
+  if build then v.mods = v.mods + ["@build"]
+  v
+
+// A module value that calls `embed`,
+// `embedDir` or `embedHash` with no `comptime`
+// block is made by the compiler too: the file
+// is in the program as a constant.
+fn embedValues(mods: List<FModule>): List<FModule> =
+  var out: List<FModule> = []
+  for md in mods
+    var units = md.units
+    for (k, u) in md.units.indexed
+      if u.parent >= 0 or u.kind != form.UGlobal then continue
+      if u.mods.has("@var") or u.mods.has(form.comptimeMark) then continue
+      if callsEmbed(md, u) then
+        units = units with [k: u with (mods: u.mods + [form.comptimeMark])]
+    out .= push(md with (units: units))
+  out
+
+fn callsEmbed(md: FModule, u: FUnit): Bool =
+  for b in u.blocks
+    for l in b.lines
+      let v = match l
+        LBind(_, _, x, _, _) => x
+        LCall(x, _, _, _) => x
+        _ => continue
+      match v
+        VCall(ASym(s), _) =>
+          if s >= 0 and s < md.syms.size then
+            let y = md.syms[s]
+            if y.pkg == "std/core" and (y.name == "embed"
+                or y.name == "embedDir" or y.name == "embedHash") then
+              return true
+        _ => ()
+  false
+
+// Whether a unit names, at any depth, a unit
+// kept by `@when`: a name with one declaration
+// per target is a read of the build. Worked out
+// on the code, not on the run, so a branch not
+// taken counts too.
+fn reachesWhen(p: Prog, u: Int): Bool =
+  var seen: Set<Int> = Set([])
+  var todo: List<Int> = [u]
+  while not todo.isEmpty
+    let k = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    if seen.has(k) then continue
+    seen = seen.add(k)
+    let lu = p.units[k]
+    if lu.u.mods.has("@when") then return true
+    for kid in lu.kids
+      if not seen.has(kid) then todo .= push(kid)
+    for b in lu.u.blocks
+      for l in b.lines
+        for a in form.lineAtoms(l)
+          match a
+            ASym(s) =>
+              match p.targets[lu.mod][s]
+                TgUnit(t) => if not seen.has(t) then todo .= push(t)
+                TgGlobal(t) => if not seen.has(t) then todo .= push(t)
+                TgGiven(t) => if not seen.has(t) then todo .= push(t)
+                _ => ()
+            AUnit(n) =>
+              let t = p.base[lu.mod] + n
+              if not seen.has(t) then todo .= push(t)
+            _ => ()
+  false
+
+// ---- the declarations around a block ----
+
+// The declaration around unit `u`, if any.
+fn declAround(db: Db, p: Prog, u: Int): Option<form.TopDecl> =
+  let lu = p.units[u]
+  let fi = form.fileOf(db, p.mods[lu.mod].path)
+  if fi < 0 then return None
+  let off = form.offsetAt(db, fi, lu.u.at)
+  for d in form.topDecls(db, fi)
+    if d.start <= off and off < d.end then return Some(d)
+  None
+
+// The name of a block in a message: the
+// declaration around it, and where it is.
+fn blockName(db: Db, p: Prog, u: Int): Str =
+  let lu = p.units[u]
+  let where = "{p.mods[lu.mod].path}:{lu.u.at.line}"
+  match declAround(db, p, u)
+    Some(d) => "`{d.name}` ({where})"
+    None => "the block at {where}"
+
+// The limits of unit `u`, its steps and the
+// parts of its value: `@limit(steps: n,
+// parts: n)` on the declaration around it. One
+// that is not written, or is no number above
+// zero, is the usual one.
+fn limitsOf(db: Db, p: Prog, u: Int): (Int, Int) =
+  var steps = ctLimit
+  var parts = partLimit()
+  let around = declAround(db, p, u)
+  let d = match around
+    Some(x) => x
+    None => return (steps, parts)
+  for a in d.annots
+    if a.name.text != "limit" then continue
+    for (i, arg) in a.args.indexed
+      let name = match arg
+        Named(_, n, _) => n.text
+        _ => if i == 0 then "steps" else if i == 1 then "parts" else ""
+      let n = match form.argExpr(arg).kind
+        EInt(t) => t.replace("_", "").parseInt orelse 0
+        _ => 0
+      if n <= 0 then continue
+      if name == "steps" then steps = n
+      if name == "parts" then parts = n
+  (steps, parts)
