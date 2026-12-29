@@ -1,0 +1,193 @@
+# core.seq
+
+Walking a collection: the interfaces `Seq` and `Each`, the effect `Yield`, and the functions written once for every collection.
+
+## Seq
+
+`Seq<C => T>` is the interface for anything a `for` loop can walk. `C` is the collection and `T` its element.
+
+```
+pub codata Seq<C => T> =
+  .each(c: C) needs Yield<T>
+  .size(c: C): Int
+  .isEmpty(c: C): Bool
+  .has(c: C, x: T): Bool needs Eq<T>
+```
+
+- A given must supply `each`. The other three have defaults that walk the elements.
+- A type whose representation knows the answer replaces the default. `List` gives `size` in constant time, and `Set` gives `has` without walking.
+- `List`, `Map`, `Set`, `Bytes`, `Array`, slices and ranges each have a given. So have the views `Chars` and `Offsets` of a text. An array is walked by `for`, and the functions below take a slice of it: `(&a[0..]).sum`.
+
+```
+given Seq<Deck => Card> =
+  .each(d) =>
+    for c in d.cards
+      yield(c)
+```
+
+A function that walks takes a collection that has `Seq`, written `C` with `needs Seq<C => T>`. It does not take a `Seq` value.
+
+## Each
+
+`Each<C => T ..R>` is for what can be walked once, as a channel. It has `each` and no `size`. A given writes the exits and needs of its `each` in `R`, as `Index` does.
+
+```
+pub codata Each<C => T ..R> =
+  .each(c: C): () ..R
+    needs Yield<T>
+```
+
+- `for` walks a value that has a given of `Each`, else one of `Seq`. It takes the exits and needs of the given's `R`.
+- The collections have givens of `Seq`.
+
+## The functions that walk
+
+They are eager and give a `List`. A lazy sequence is written as a generator.
+
+```
+pub fn map<C, A, B, ..R>(
+    c: C, f: A -> B ..R)
+    : List<B> ..R
+    needs Seq<C => A>
+pub fn filter<C, T, ..R>(
+    c: C, keep: T -> Bool ..R)
+    : List<T> ..R
+    needs Seq<C => T>
+pub fn flatMap<C, A, B, ..R>(
+    c: C, f: A -> List<B> ..R)
+    : List<B> ..R
+    needs Seq<C => A>
+pub fn all<C, T, ..R>(
+    c: C, p: T -> Bool ..R): Bool ..R
+    needs Seq<C => T>
+pub fn any<C, T, ..R>(
+    c: C, p: T -> Bool ..R): Bool ..R
+    needs Seq<C => T>
+pub fn count<C, T, ..R>(
+    c: C, p: T -> Bool ..R): Int ..R
+    needs Seq<C => T>
+pub fn find<C, T, ..R>(
+    c: C, p: T -> Bool ..R): T ..R
+    | none
+    needs Seq<C => T>
+pub fn fold<C, T, A, ..R>(
+    c: C, start: A,
+    f: (A, T) -> A ..R): A ..R
+    needs Seq<C => T>
+```
+
+The function passed in may take exits and need effects. The rest variable `..R` carries them to the caller.
+
+- The calls go front to back.
+- An exit of `f` stops the walk and leaves the whole call under its name. What was built so far is dropped.
+- `all` and `any` stop at the first answer that decides. `all` of nothing is true, and `any` of nothing is false.
+- `find` gives the first element that `p` accepts.
+
+```
+fn parseAll(xs: List<Str>)
+    : List<Int> | bad: ParseError =
+  xs.map(x => parseInt(x))
+```
+
+The ones that take no function:
+
+```
+pub fn first<C, T>(c: C): T | empty
+    needs Seq<C => T>
+pub fn indexed<C, T>(c: C)
+    : List<(Int, T)>
+    needs Seq<C => T>
+pub fn toList<C, T>(c: C): List<T>
+    needs Seq<C => T>
+pub fn sum<C, T>(c: C): T
+    needs Seq<C => T>, Monoid<T>
+pub fn max<C, T>(c: C): T | empty
+    needs Seq<C => T>, Ord<T>
+pub fn min<C, T>(c: C): T | empty
+    needs Seq<C => T>, Ord<T>
+pub fn take<C, T>(c: C, n: NonNegInt)
+    : List<T>
+    needs Seq<C => T>
+```
+
+- `indexed` pairs each element with its place, from 0.
+- `sum` of nothing is the neutral value: `[].sum` is `0` for `Int`.
+- `take(n)` gives the first `n` elements as a list, and stops the walk there, so it ends on an endless `Seq`. A count below zero is a `bug`.
+- `max` and `min` are for a collection. Of two values, the larger is `larger(a, b)`, in [compare](compare.md).
+
+```
+for (i, line) in lines.indexed
+  print("{i + 1}: {line}")
+```
+
+## Generators
+
+A function that needs `Yield<T>` is a generator. A `for` loop walks it, and three functions collect it.
+
+```
+pub effect Yield<T> =
+  .yield(x: T)
+
+pub fn toList<T, ..R>(
+    body: {() ..R needs Yield<T>})
+    : List<T> ..R
+pub fn toMap<K, V, ..R>(
+    body: {() ..R needs Yield<(K, V)>})
+    : Map<K, V> ..R needs Ord<K>
+pub fn toSet<T, ..R>(
+    body: {() ..R needs Yield<T>})
+    : Set<T> ..R needs Ord<T>
+pub fn take<T, ..R>(n: NonNegInt,
+    body: {() ..R needs Yield<T>})
+    : List<T> ..R
+```
+
+- `toMap { }` collects pairs. A later pair with the same key replaces an earlier one.
+- `take(n) { }` collects the first `n` values and leaves the block after the last of them, so an endless generator ends.
+
+```
+fn naturals() needs Yield<Int> =
+  var n = 0
+  loop
+    yield(n)
+    n += 1
+
+let three = take(3) { naturals() }
+// [0, 1, 2]
+```
+
+```
+fn evens(limit: Int) needs Yield<Int> =
+  for n in 0..limit
+    if n % 2 == 0 then yield(n)
+
+let xs = toList { evens(10) }
+```
+
+### One value at a time
+
+A generator pushes: its block decides when the next value comes. `pull` turns that around, and the one who takes the values decides.
+
+```
+pub fn pull<T, ..R>(
+    body: unique keep
+        {() ..R needs Yield<T>})
+    : Pull<T ..R>
+pub fn next<T, ..R>(p: !Pull<T ..R>)
+    : Option<T> ..R
+pub unique opaque data Pull<T, ..R>
+```
+
+```
+var a = pull { evens(10) }
+var b = pull { naturals() }
+loop
+  let Some(x) = next(!a) orelse break
+  let Some(y) = next(!b) orelse break
+  show(x, y)
+```
+
+- Nothing of the block runs before the first `next`. Each `next` runs it up to its next `yield`, and gives `None` when the block is over.
+- The block is kept, so a `var` that it captures moves into it.
+- What else the block needs, and its other exits, belong to the call of `next`.
+- A `Pull` is a unique value. Dropping it ends the block, and the cleanups of its `use` and `defer` run.

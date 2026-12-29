@@ -1,0 +1,69 @@
+# core.handler
+
+One handler over a whole effect: a provider made from one function over the calls. Mocks, spies and proxies are written on it. Effects and providers has the rules.
+
+## Types
+
+```
+@builtin pub opaque data Call<E>
+@builtin pub opaque data Op<E, T ..X>
+@builtin pub opaque data Answer<E>
+@builtin pub opaque data Effect<E>
+```
+
+- `Call<E>` is a call of an operation of `E` as data: `.find(42)` where one is expected. It compares, hashes and shows when its arguments do, and a `match` takes it apart by its operations.
+- `Op<E, T ..X>` is an operation as a value: `Db.find`. `T` is its result and `X` its exits. An operation with type variables of its own has none.
+- `Answer<E>` is the answer to one call: an operation, and a value or an exit of it.
+- `Effect<E>` is the given the compiler writes for each effect. A function generic in an effect needs it.
+
+## answering
+
+```
+pub fn answering<E, ..N>(
+    f: keep Call<E> -> Answer<E> needs ..N)
+    : E needs Effect<E>, ..N
+```
+
+- Gives a provider of `E`. Each operation called on it makes a `Call`, gives it to `f`, and answers with what `f` gives back. The caller is resumed once.
+- An answer for another operation than the one called is a `bug` at the call.
+
+```
+fn logged<E>(inner: E): E
+    needs Effect<E>, Log =
+  answering { c =>
+    info("call {c.text}")
+    c.send(inner)
+  }
+```
+
+## Answers
+
+```
+pub fn reply<E, T, ..X>(op: Op<E, T ..X>,
+    value: T): Answer<E>
+pub fn replyExit<E, T, ..X>(
+    op: Op<E, T ..X>,
+    e: Captured<Never ..X>): Answer<E>
+pub fn send<E>(c: Call<E>, to: E): Answer<E>
+    needs Effect<E>
+```
+
+- `reply` gives a value, `replyExit` takes an exit, as `capture` gives it. Both are checked against the operation when the program is compiled.
+- `send` hands the call to another provider and gives its value or exit.
+
+```
+reply(Db.find, draft)
+replyExit(Db.find, capture { exit missing })
+```
+
+## Reading a call
+
+```
+pub fn isOf<E, T, ..X>(c: Call<E>,
+    op: Op<E, T ..X>): Bool
+pub fn text<E>(c: Call<E>): Str
+    needs Effect<E>
+```
+
+- `c.isOf(Db.save)` tells whether the call is of that operation.
+- `c.text` writes the call in its data form, as `.find(42)`. A block argument is written `{...}`.
