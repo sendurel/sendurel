@@ -1,0 +1,541 @@
+// std/compress/src/compress/flate/inflate.sndl
+// SPDX-License-Identifier: Zlib
+// SPDX-FileCopyrightText: 2002-2013 Mark Adler
+//
+// Unpacking deflate data (RFC 1951), with the
+// frames of zlib (RFC 1950) and gzip (RFC 1952)
+// around it. One object does all three, since
+// the frame's check runs over what the blocks
+// give.
+
+import std/compress {
+  CompressError, Unpacker }
+import std/crypto { adler32, crc32 }
+import std/io { IoError, Reader }
+
+/// What stands around the deflate data.
+pub data Frame =
+  /// Nothing: the blocks alone.
+  | Raw
+  /// The two bytes and the Adler-32 of zlib.
+  | Zlib
+  /// The header and the CRC-32 of gzip. One
+  /// member may follow another, and zero
+  /// bytes may follow the last.
+  | Gzip
+  derives Eq
+
+// the first length of each length code, and
+// how many more bits it reads
+let lenBase: List<Int> = [
+  3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17,
+  19, 23, 27, 31, 35, 43, 51, 59, 67, 83,
+  99, 115, 131, 163, 195, 227, 258]
+let lenExtra: List<Int> = [
+  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2,
+  2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
+  0]
+// the same for a distance code
+let distBase: List<Int> = [
+  1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49,
+  65, 97, 129, 193, 257, 385, 513, 769,
+  1025, 1537, 2049, 3073, 4097, 6145, 8193,
+  12289, 16385, 24577]
+let distExtra: List<Int> = [
+  0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,
+  6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+  12, 12, 13, 13]
+// the order in which a block gives the
+// lengths of the code length code
+let clOrder: List<Int> = [
+  16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4,
+  12, 3, 13, 2, 14, 1, 15]
+
+// how many bits the quick table looks at
+let quickBits = 9
+let quickSize = 512
+let quickMask = 511
+
+// the ring of the last bytes: twice the
+// 32K a distance may reach, so that what
+// is not yet given out is never written
+// over
+let ringSize = 65536
+let ringMask = 65535
+let pauseAt = 32768
+
+// the steps of the object
+let atHeader = 0
+let atBlock = 1
+let atStored = 2
+let atCodes = 3
+let atTrailer = 4
+let atEnd = 5
+// the zero bytes after the last gzip member
+let atPadding = 6
+
+// Builds the tables of one Huffman code from
+// the length of each symbol. `count[n]` is
+// the number of codes of n bits, `sym` the
+// symbols in the order of their codes, and
+// `quick` gives, for the next 9 bits, the
+// symbol and its length when the code is
+// that short. The result is how much of the
+// code space is left: 0 for a complete code,
+// below 0 for one that claims too much.
+fn build(lens: &[U8], n: Int,
+         quick: &[U16], count: &[U16],
+         sym: &[U16]): Int =
+  for i in 0..16
+    count[i] = 0.toU16
+  for i in 0..n
+    let l = lens[i].toInt
+    count[l] = (count[l].toInt + 1).toU16
+  for i in 0..quickSize
+    quick[i] = 0.toU16
+  if count[0].toInt == n then return 0
+  var left = 1
+  for len in 1..16
+    left = left * 2 - count[len].toInt
+    if left < 0 then return left
+  var offs = Array<Int>(16)
+  for len in 1..15
+    offs[len + 1] = offs[len] + count[len].toInt
+  for s in 0..n
+    let l = lens[s].toInt
+    if l != 0 then
+      sym[offs[l]] = s.toU16
+      offs[l] = offs[l] + 1
+  var code = 0
+  var at = 0
+  for len in 1..=quickBits
+    for k in 0..count[len].toInt
+      let entry = ((len << 9) | sym[at].toInt).toU16
+      at += 1
+      // the bits of the code arrive low
+      // bit first, so turn it around
+      var r = 0
+      var c = code
+      for b in 0..len
+        r = (r << 1) | (c & 1)
+        c = c >> 1
+      while r < quickSize
+        quick[r] = entry
+        r += 1 << len
+      code += 1
+    code = code << 1
+  left
+
+// whether the code of `n` symbols that
+// `count` tells of is one code of one bit
+fn oneBit(count: &[U16], n: Int): Bool =
+  count[1].toInt == 1 and n - count[0].toInt == 1
+
+/// An unpacker of deflate data, alone or in
+/// a frame. It reads `src` as far as the
+/// data goes, and maybe some bytes more.
+/// After a read took `io` or `bad`, every
+/// later one takes the same.
+///
+/// @param(src) The packed bytes.
+/// @param(frame) What stands around the
+///   blocks.
+/// @param(limit) The most bytes it gives.
+///   Past it, a read takes `bad` with
+///   `TooLarge`.
+/// @returns The unpacker.
+pub fn unpacker(src: Reader, frame: Frame,
+                limit: Int): Unpacker =
+  // the input
+  var inBuf = b""
+  var inPos = 0
+  var srcDone = false
+  var bits = 0
+  var nbits = 0
+  // the output
+  var ring = Array<U8>(ringSize)
+  var made = 0      // bytes unpacked
+  var kept = 0      // of them, in `ready`
+  var memberAt = 0  // where this member began
+  var ready = b""
+  var readyPos = 0
+  var check = 0
+  // where it stands
+  var mode =
+    if frame == Raw then atBlock else atHeader
+  var last = false
+  var storedLeft = 0
+  // why it stopped: the state is then half
+  // read, so no byte may come after it
+  var broken: Option<CompressError> = None
+  var failed: Option<IoError> = None
+  // the two codes of a block
+  var litQuick = Array<U16>(quickSize)
+  var litCount = Array<U16>(16)
+  var litSym = Array<U16>(288)
+  var distQuick = Array<U16>(quickSize)
+  var distCount = Array<U16>(16)
+  var distSym = Array<U16>(288)
+  var lens = Array<U8>(320)
+
+  // loads bytes until 48 bits or more wait,
+  // or the source is at its end
+  fn fill() | io: IoError =
+    while nbits <= 48
+      if inPos < inBuf.size then
+        bits = bits | (inBuf[inPos].toInt << nbits)
+        nbits += 8
+        inPos += 1
+      else if srcDone then return
+      else
+        inPos = 0
+        inBuf = src.read(16384)
+          on end =>
+            srcDone = true
+            b""
+
+  fn take(n: Int): Int
+      | io: IoError | bad: CompressError =
+    if nbits < n then
+      fill()
+      if nbits < n then exit bad(Truncated)
+    let v = bits & ((1 << n) - 1)
+    bits = bits >> n
+    nbits -= n
+    v
+
+  // one symbol of a code, bit by bit
+  fn slow(count: &[U16], sym: &[U16]): Int
+      | io: IoError | bad: CompressError =
+    var code = 0
+    var first = 0
+    var index = 0
+    for len in 1..16
+      code = code | take(1)
+      let c = count[len].toInt
+      if code - c < first then
+        return sym[index + (code - first)].toInt
+      index += c
+      first = (first + c) << 1
+      code = code << 1
+    exit bad(Corrupt("a code that is not in the block's table"))
+
+  fn symbol(quick: &[U16], count: &[U16],
+            sym: &[U16]): Int
+      | io: IoError | bad: CompressError =
+    if nbits < 15 then fill()
+    let e = quick[bits & quickMask].toInt
+    let l = e >> 9
+    if e != 0 and l <= nbits then
+      bits = bits >> l
+      nbits -= l
+      return e & 511
+    slow(count, sym)
+
+  // moves what was unpacked since the last
+  // time into `ready`, and adds it to the
+  // check of the frame
+  fn keep() | bad: CompressError =
+    if made == kept then return
+    if made > limit then
+      exit bad(TooLarge(limit))
+    let a = kept & ringMask
+    let b = made & ringMask
+    let chunk =
+      if a < b then Bytes((&ring[a..b]).toList)
+      else Bytes((&ring[a..]).toList)
+        + Bytes((&ring[..b]).toList)
+    kept = made
+    match frame
+      Raw => ()
+      Zlib =>
+        check = adler32(chunk, check.toU32).toInt
+      Gzip =>
+        check = crc32(chunk, check.toU32).toInt
+    if readyPos == ready.size then
+      ready = chunk
+      readyPos = 0
+    else
+      ready = ready.drop(readyPos) + chunk
+      readyPos = 0
+
+  fn fixedCodes() =
+    for i in 0..144
+      lens[i] = 8.toU8
+    for i in 144..256
+      lens[i] = 9.toU8
+    for i in 256..280
+      lens[i] = 7.toU8
+    for i in 280..288
+      lens[i] = 8.toU8
+    let _ = build(&lens, 288, &litQuick,
+      &litCount, &litSym)
+    for i in 0..30
+      lens[i] = 5.toU8
+    let _ = build(&lens, 30, &distQuick,
+      &distCount, &distSym)
+
+  fn dynamicCodes()
+      | io: IoError | bad: CompressError =
+    let nlen = take(5) + 257
+    let ndist = take(5) + 1
+    let ncode = take(4) + 4
+    if nlen > 286 or ndist > 30 then
+      exit bad(Corrupt("too many length or distance codes"))
+    for i in 0..19
+      lens[i] = 0.toU8
+    for i in 0..ncode
+      lens[clOrder[i]] = take(3).toU8
+    let left = build(&lens, 19, &litQuick,
+      &litCount, &litSym)
+    if left != 0 then
+      exit bad(Corrupt("a code length code that is not complete"))
+    // the lengths are read into a list of
+    // their own, as the code that reads
+    // them stands in the tables
+    var all = Array<U8>(320)
+    var i = 0
+    while i < nlen + ndist
+      let s = symbol(&litQuick, &litCount,
+        &litSym)
+      if s < 16 then
+        all[i] = s.toU8
+        i += 1
+      else
+        var prev = 0
+        var rep = 0
+        if s == 16 then
+          if i == 0 then
+            exit bad(Corrupt("a repeat with no length before it"))
+          prev = all[i - 1].toInt
+          rep = 3 + take(2)
+        else if s == 17 then
+          rep = 3 + take(3)
+        else
+          rep = 11 + take(7)
+        if i + rep > nlen + ndist then
+          exit bad(Corrupt("a repeat past the last length"))
+        while rep > 0
+          all[i] = prev.toU8
+          i += 1
+          rep -= 1
+    if all[256].toInt == 0 then
+      exit bad(Corrupt("a block with no end code"))
+    let l = build(&all[0..nlen], nlen,
+      &litQuick, &litCount, &litSym)
+    // as zlib: a code with room left is
+    // taken only when it is one code of
+    // one bit
+    if l < 0 or (l > 0 and
+        not oneBit(&litCount, nlen)) then
+      exit bad(Corrupt("a literal and length code that is not complete"))
+    let d = build(&all[nlen..nlen + ndist],
+      ndist, &distQuick,
+      &distCount, &distSym)
+    if d < 0 or (d > 0 and
+        not oneBit(&distCount, ndist)) then
+      exit bad(Corrupt("a distance code that is not complete"))
+
+  // drops the bits up to the next byte
+  fn align() =
+    let odd = nbits & 7
+    bits = bits >> odd
+    nbits -= odd
+
+  fn blockHeader()
+      | io: IoError | bad: CompressError =
+    last = take(1) == 1
+    let kind = take(2)
+    if kind == 0 then
+      align()
+      let n = take(16)
+      let inv = take(16)
+      if n != (inv ^ 0xFFFF) then
+        exit bad(Corrupt("a stored block whose two lengths differ"))
+      storedLeft = n
+      mode = atStored
+    else if kind == 1 then
+      fixedCodes()
+      mode = atCodes
+    else if kind == 2 then
+      dynamicCodes()
+      mode = atCodes
+    else
+      exit bad(Corrupt("a block of a kind that does not exist"))
+
+  fn afterBlock() =
+    mode =
+      if not last then atBlock
+      else if frame == Raw then atEnd
+      else atTrailer
+
+  fn stored()
+      | io: IoError | bad: CompressError =
+    while storedLeft > 0
+      if made - kept >= pauseAt then return
+      ring[made & ringMask] = take(8).toU8
+      made += 1
+      storedLeft -= 1
+    afterBlock()
+
+  fn codes()
+      | io: IoError | bad: CompressError =
+    loop
+      if made - kept >= pauseAt then return
+      let s = symbol(&litQuick, &litCount,
+        &litSym)
+      if s < 256 then
+        ring[made & ringMask] = s.toU8
+        made += 1
+      else if s == 256 then
+        afterBlock()
+        return
+      else
+        let lc = s - 257
+        if lc >= 29 then
+          exit bad(Corrupt("a length code that does not exist"))
+        var len = lenBase[lc] + take(lenExtra[lc])
+        let dc = symbol(&distQuick, &distCount,
+          &distSym)
+        if dc >= 30 then
+          exit bad(Corrupt("a distance code that does not exist"))
+        let dist =
+          distBase[dc] + take(distExtra[dc])
+        if dist > made - memberAt then
+          exit bad(Corrupt("a distance before the start of the data"))
+        while len > 0
+          ring[made & ringMask] =
+            ring[(made - dist) & ringMask]
+          made += 1
+          len -= 1
+
+  fn zlibHeader()
+      | io: IoError | bad: CompressError =
+    let cmf = take(8)
+    let flg = take(8)
+    if (cmf * 256 + flg) % 31 != 0 then
+      exit bad(Corrupt("not zlib data"))
+    if cmf & 15 != 8 or cmf >> 4 > 7 then
+      exit bad(Corrupt("a zlib method that is not deflate"))
+    if flg & 32 != 0 then
+      exit bad(Corrupt("zlib data that needs a dictionary"))
+    check = 1
+
+  fn gzipHeader()
+      | io: IoError | bad: CompressError =
+    // a name or a comment has no largest size,
+    // so what was read goes into the check
+    // piece by piece and is not kept
+    var head: List<U8> = []
+    var sum: U32 = 0
+    fn byte(): Int | .. =
+      let b = take(8)
+      head = head + [b.toU8]
+      if head.size == 4096 then
+        sum = crc32(Bytes(head), sum)
+        head = []
+      b
+    if byte() != 0x1F or byte() != 0x8B then
+      exit bad(Corrupt("not gzip data"))
+    if byte() != 8 then
+      exit bad(Corrupt("a gzip method that is not deflate"))
+    let flags = byte()
+    if flags & 0xE0 != 0 then
+      exit bad(Corrupt("gzip flags that do not exist"))
+    for i in 0..6
+      let _ = byte()
+    if flags & 4 != 0 then
+      let lo = byte()
+      var n = lo + byte() * 256
+      while n > 0
+        let _ = byte()
+        n -= 1
+    if flags & 8 != 0 then
+      while byte() != 0
+        ()
+    if flags & 16 != 0 then
+      while byte() != 0
+        ()
+    if flags & 2 != 0 then
+      let want = crc32(Bytes(head), sum).toInt & 0xFFFF
+      let lo = take(8)
+      if lo + take(8) * 256 != want then
+        exit bad(Corrupt("a gzip header whose check is wrong"))
+    check = 0
+
+  fn trailer()
+      | io: IoError | bad: CompressError =
+    keep()
+    align()
+    if frame == Zlib then
+      var want = 0
+      for i in 0..4
+        want = (want << 8) | take(8)
+      if want != check then exit bad(Checksum)
+      mode = atEnd
+    else
+      var want = 0
+      for i in 0..4
+        want = want | (take(8) << (8 * i))
+      var size = 0
+      for i in 0..4
+        size = size | (take(8) << (8 * i))
+      if want != check then exit bad(Checksum)
+      if size != (made - memberAt) & 0xFFFFFFFF
+          then
+        exit bad(Corrupt("a gzip size that is not the size of the data"))
+      // another member may follow. No member
+      // starts with a zero byte
+      fill()
+      if nbits == 0 then mode = atEnd
+      else if bits & 0xFF == 0 then
+        mode = atPadding
+      else
+        memberAt = made
+        mode = atHeader
+
+  // tapes and some tools fill a file up with
+  // zero bytes: they are passed over to the end
+  fn padding()
+      | io: IoError | bad: CompressError =
+    while nbits > 0
+      if take(8) != 0 then
+        exit bad(Corrupt("bytes after the last gzip member"))
+      if nbits == 0 then fill()
+    mode = atEnd
+
+  fn step()
+      | io: IoError | bad: CompressError =
+    if mode == atCodes then codes()
+    else if mode == atStored then stored()
+    else if mode == atBlock then blockHeader()
+    else if mode == atHeader then
+      if frame == Zlib then zlibHeader()
+      else gzipHeader()
+      mode = atBlock
+    else if mode == atTrailer then trailer()
+    else if mode == atPadding then padding()
+    if made - kept >= pauseAt or mode == atEnd
+        then keep()
+
+  .read(max) =>
+    if max <= 0 then
+      bug("read needs a count above zero, not {max}")
+    if broken is Some(e) then exit bad(e)
+    if failed is Some(e) then exit io(e)
+    while (readyPos == ready.size
+        and mode != atEnd)
+      step()
+        on bad(e) =>
+          broken = Some(e)
+          exit bad(e)
+        on io(e) =>
+          failed = Some(e)
+          exit io(e)
+    if readyPos == ready.size then exit end
+    let n =
+      if ready.size - readyPos < max
+          then ready.size - readyPos else max
+    let out = ready[readyPos..readyPos + n]
+    readyPos += n
+    out

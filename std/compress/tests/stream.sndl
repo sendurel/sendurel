@@ -1,0 +1,162 @@
+// std/compress/tests/stream.sndl
+
+import std/compress
+import std/compress {
+  CompressError, Level, Method, Unpacker }
+import std/compress.flate as flate
+import std/compress.gzip as gzip
+import std/compress.zlib as zlib
+import std/crypto { crc32 }
+import std/io
+import std/io { IoError, Reader, Writer }
+
+fn sample(n: Int): Bytes =
+  var out: List<U8> = []
+  var x = 12345
+  for i in 0..n
+    x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+    // runs, so that matches are found
+    let b = if (x >> 16) & 7 < 5 then 65 + (i / 7) % 20 else (x >> 8) & 255
+    out = out + [b.toU8]
+  Bytes(out)
+
+test "a gzip writer and a gzip reader agree" {
+  let data = sample(40000)
+
+  let packed = io.collect { w =>
+    let p = gzip.writer(w)
+    p.write(data[0..10])
+    p.write(data[10..30000])
+    p.flush()
+    p.write(data[30000..])
+    p.finish()
+  }
+  let u = gzip.reader(io.reader(packed))
+
+  assert compress.readAll(&u) == data
+  assert gzip.unpack(packed) == data
+  assert packed.size < data.size
+}
+
+test "a writer that gathers more than once keeps its matches" {
+  let data = sample(270000)
+
+  let packed = io.collect { w =>
+    let p = zlib.writer(w, Level(1))
+    p.write(data)
+    p.finish()
+  }
+
+  assert zlib.unpack(packed) == data
+}
+
+test "a read gives at most what it is asked for" {
+  let packed = flate.deflate(sample(5000))
+  let u = flate.reader(io.reader(packed))
+
+  let first = u.read(7)
+  let second = u.read(100)
+
+  assert first.size == 7
+  assert second.size == 100
+}
+
+test "a write after finish is closed" {
+  let r = capture {
+    io.collect { w =>
+      let p = flate.writer(w)
+      p.finish()
+      p.write(b"late")
+    }
+  }
+  assert r is Io(Closed)
+}
+
+test "an unpacker as a plain reader" {
+  let packed = gzip.pack(b"one\ntwo\n")
+  let r = gzip.reader(io.reader(packed)).reader()
+  assert io.readText(&r) == "one\ntwo\n"
+}
+
+test "broken data through a plain reader is invalid" {
+  var packed = gzip.pack(b"one\ntwo\n")
+  packed[packed.size - 6] = 0.toU8
+  let r = gzip.reader(io.reader(packed)).reader()
+  let got = capture { io.readAll(&r) }
+  assert got is Io(IoError.Invalid("the check at the end does not fit the data"))
+}
+
+fn through(m: Method, data: Bytes): Bytes =
+  let packed = io.collect { w =>
+    let p = m.pack(w, Level(6))
+    p.write(data)
+    p.finish()
+  }
+  let u = m.unpack(io.reader(packed), 1 << 20)
+  compress.readAll(&u)
+
+test "a method packs and unpacks" {
+  let data = sample(3000)
+  assert through(flate.method, data) == data
+  assert through(compress.stored, data) == data
+  assert flate.method.id == 8
+}
+
+test "a gzip header with a name and its check, longer than one piece" {
+  var head: List<U8> = [0x1F.toU8, 0x8B.toU8, 8.toU8, 0x0A.toU8]
+  head = head + List.repeat(0.toU8, 6)
+  head = head + List.repeat(110.toU8, 10000) + [0.toU8]
+  let sum = crc32(Bytes(head)).toInt & 0xFFFF
+  let rest = gzip.pack(b"body").drop(10)
+  let good = Bytes(head) + Bytes([(sum & 255).toU8, (sum >> 8).toU8]) + rest
+  let off = Bytes(head) + Bytes([(sum & 255 ^ 1).toU8, (sum >> 8).toU8]) + rest
+
+  assert gzip.unpack(good) == b"body"
+  assert capture { gzip.unpack(off) } is Bad(Corrupt(_))
+}
+
+fn take(u: &Unpacker): Str =
+  let r = capture { u.read(10) }
+  match r
+    Done(_) => "bytes"
+    End => "end"
+    Io(_) => "io"
+    Bad(e) => compress.text(e)
+
+test "after an error no read gives bytes or the end" {
+  // too much: the data ends in the same step
+  let packed = flate.deflate(Bytes.repeat(b'a', 50))
+  let u = flate.reader(io.reader(packed), limit: 10)
+  let past = "the data unpacks to more than 10 bytes"
+  assert take(&u) == past
+  assert take(&u) == past
+
+  var g = gzip.pack(Bytes.repeat(b'a', 50))
+  g[g.size - 6] = 0.toU8
+  let v = gzip.reader(io.reader(g))
+  let sum = "the check at the end does not fit the data"
+  assert take(&v) == sum
+  assert take(&v) == sum
+
+  let s = compress.stored.unpack(io.reader(b"abcdefgh"), 4)
+  let four = "the data unpacks to more than 4 bytes"
+  assert take(&s) == four
+  assert take(&s) == four
+}
+
+test "the errors as sentences" {
+  assert compress.text(Corrupt("odd")) == "odd"
+  assert compress.text(Truncated) == "the data ends before its end mark"
+}
+
+test "a stored packer is closed after finish" {
+  let r = capture {
+    io.collect { w =>
+      let p = compress.stored.pack(w, Level(6))
+      p.finish()
+      p.finish()
+      p.write(b"late")
+    }
+  }
+  assert r is Io(Closed)
+}
