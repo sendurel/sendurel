@@ -1,0 +1,602 @@
+// std/terminal/src/terminal/terminal.sndl
+//! What a terminal can do beyond lines of text:
+//! color, single keys, the mouse and the whole
+//! screen.
+
+import std/encoding.text { base64 }
+import std/os
+import std/os { Env }
+
+/// A terminal that this program draws on and reads
+/// keys from.
+///
+/// [open] gives a block the real one, and [virtual]
+/// makes one in memory, for tests.
+pub effect Terminal =
+  .emit(text: Str)
+  .windowSize(): Size
+  .colors(): ColorDepth
+  .readEvent(): Event | end
+  .askCursor(): Spot | none
+  .askBackground(): Color | none
+  .pictureForm(): PictureForm
+
+resource codata RawMode =
+  .close()
+
+// The modes that were, put back at the end, with
+// the codes that undo what `open` wrote.
+fn rawMode(saved: Saved, last: Str): RawMode
+    needs Console =
+  .close() =>
+    send(last)
+    hostRestore(saved)
+
+// Writes to the terminal now.
+fn send(text: Str) needs Console =
+  Console.write(text)
+  os.writer(os.Out).flush() orelse ()
+
+/// Takes over the terminal for a block, and puts it
+/// back at its end: on an exit, a bug and Ctrl+C too.
+///
+/// Each key is read at once and is not shown. A bug's
+/// message is written after the screen is put back.
+///
+/// @param(body) Draws and reads keys.
+/// @param(fullScreen) Draw on a screen of its own, so
+///   that what the shell wrote is there again at the
+///   end.
+/// @param(mouse) Also send the events of the mouse.
+///   The user cannot mark text with it meanwhile.
+/// @param(interruptKey) Read Ctrl+C as a key. Without
+///   it Ctrl+C ends the program, as everywhere.
+/// @param(exactKeys) Tell keys apart that send the same
+///   byte, such as Ctrl+I and Tab. Not every terminal
+///   can. Ctrl+C then ends the program at its next
+///   `readEvent`, and not before.
+/// @returns What the block gives.
+/// @exit(noTerminal) The input or the output is a
+///   file or a pipe. The block has not run.
+/// @needs(Console) Reads and writes the console.
+/// @needs(Env) Reads which colors there are.
+/// @needs(Async) Waits for keys.
+pub fn open<T, ..R>(
+    body: {T ..R needs Terminal},
+    fullScreen: Bool = true,
+    mouse: Bool = false,
+    interruptKey: Bool = false,
+    exactKeys: Bool = false)
+    : T ..R
+    | noTerminal
+    needs Console, Env, Async =
+  if not os.isTerminal(os.In)
+      or not os.isTerminal(os.Out) then
+    exit noTerminal
+  let depth = colorDepth(os.Out)
+  let saved = hostRaw(interruptKey)
+    on none => exit noTerminal
+  use mode = rawMode(saved,
+    endCodes(fullScreen, mouse, exactKeys))
+  send(startCodes(fullScreen, mouse, exactKeys))
+  with Terminal = hostTerminal(depth,
+    exactKeys and not interruptKey)
+    body()
+
+// With `interrupts` a Ctrl+C that comes as a key ends
+// the program.
+fn hostTerminal(depth: ColorDepth,
+                interrupts: Bool): Terminal
+    needs Console, Async =
+  let clock = clock(Async)
+  let input = Shared(Input(
+    pending: nothingPending, ready: [],
+    size: sizeNow(), form: None, since: None))
+  .emit(text) => send(text)
+  .windowSize() => sizeNow()
+  .colors() => depth
+  .readEvent() => nextEvent(input, clock,
+    interrupts)
+  .askCursor() => cursorNow(input)
+  .askBackground() => backgroundNow(input)
+  .pictureForm() => formNow(input, depth)
+
+/// The size of the terminal's window, with no need to
+/// [open] it.
+///
+/// @returns The size.
+/// @exit(none) No stream of the program is a
+///   terminal.
+/// @needs(Console) Asks the console.
+pub fn size(): Size | none
+    needs Console =
+  let _ = os.isTerminal(os.Out)
+  hostSize()
+
+fn sizeNow(): Size =
+  hostSize() orelse Size(rows: 24, columns: 80)
+
+// What was read and not yet given.
+data Input =
+  (pending: Pending, ready: List<Event>,
+   size: Size,
+   // what the terminal said of pictures
+   form: Option<PictureForm>,
+   // when the wait for the rest of a code began
+   since: Option<Duration>)
+
+// How long the rest of a code may take after an
+// escape byte.
+fn escapeWait(): Duration = 50.ms
+
+// How often the size is looked at while no key comes.
+fn sizeWait(): Duration = 250.ms
+
+fn nextEvent(input: Shared<Input>, clock: Clock,
+             interrupts: Bool): Event
+    | end
+    needs Console, Async =
+  loop
+    let i = input.value
+    if i.ready is [e, ..rest] then
+      input.update(s => s with (ready: rest))
+      if interrupts and isInterrupt(e) then
+        // the wait below ends with it
+        hostInterrupt()
+        continue
+      return e
+    let size = sizeNow()
+    if size != i.size then
+      input.update(s => s with (size: size))
+      return Resized(size)
+    let half = i.pending.bytes.size > 0
+      and not i.pending.pasting
+    // a caller may stop waiting and start again, so the
+    // wait for the rest goes on from where it was. When
+    // it is over, what is there already is still read.
+    let now = clock.elapsed()
+    let since = match i.since
+      Some(t) => t
+      None => now
+    if half then
+      input.update(s => s with (since: Some(since)))
+    let left = escapeWait() - (now - since)
+    let wait = if not half then sizeWait()
+      else if left > 1.micros then left else 1.micros
+    // no wait at all when it is over and nothing came,
+    // so a caller with little time gets the key too
+    let over = half and left <= 0.ms
+      and not hostReady()
+    if not over then
+      timeout(wait) { takeSome(input) }
+        on late => ()
+    // nothing more came in that time: `takeSome` takes
+    // the stamp away
+    let j = input.value
+    if half and j.since is Some(_) then
+      let (es, rest) = decode(j.pending, true)
+      input.update(s => s with (
+        pending: rest, ready: es, since: None))
+
+// Reads what comes and keeps it before anything can
+// stop the task. A caller whose time is over would
+// lose the bytes that a block gave back.
+fn takeSome(input: Shared<Input>) | end
+    needs Console =
+  let more = readSome()
+  let p = input.value.pending
+  let (es, rest) = decode(
+    p with (bytes: p.bytes + more), more.size == 0)
+  input.update(s => s with (
+    pending: rest, ready: s.ready + es, since: None))
+
+fn isInterrupt(e: Event): Bool =
+  match e
+    Press(Typed(c), m) =>
+      (c == 'c' or c == 'C') and m.ctrl
+        and not m.alt
+    _ => false
+
+// Asks where the cursor is, and with `first` something
+// else before it, whose answer `taken` takes out of
+// the bytes. The answers come between the keys, and
+// those stay for `readEvent`. Every terminal knows the
+// cursor's place, so when that is here nothing more
+// comes for a question that it does not know.
+fn ask<A>(input: Shared<Input>, first: Str,
+          taken: Bytes -> (A, Bytes))
+    : (Spot, A) | none
+    needs Console, Async =
+  send(first + "{esc}[6n")
+  loop
+    // kept at once, as in `takeSome`
+    timeout(1.sec) {
+      let more = readSome()
+      let p = input.value.pending
+      input.update(s => s with (
+        pending: p with (bytes: p.bytes + more),
+        since: None))
+    }
+      on late => exit none
+      on end => exit none
+    let p = input.value.pending
+    let bs = p.bytes
+    let Some((spot, from, to)) = cursorAnswer(bs)
+      orelse continue
+    let left = bs[..from] + bs[to..]
+    let (answer, rest) = taken(left)
+    input.update(s => s with (
+      pending: p with (bytes: rest, looked: 0),
+      since: None))
+    return (spot, answer)
+
+fn cursorNow(input: Shared<Input>): Spot | none
+    needs Console, Async =
+  let (spot, _) = ask(input, "", bs => ((), bs))
+  spot
+
+fn backgroundNow(input: Shared<Input>): Color | none
+    needs Console, Async =
+  let (_, c) = ask(input, "{esc}]11;?{esc}\\",
+    backgroundAnswer)
+  c.get
+
+// Asks once: for a picture of one pixel as pixels, for
+// the size of a cell, and for what the terminal has.
+fn formNow(input: Shared<Input>, depth: ColorDepth)
+    : PictureForm needs Console, Async =
+  if input.value.form is Some(f) then return f
+  // the console of Linux would show the question
+  let cell = hostCell() orelse usualCell
+  let (height, width) = cell
+  let none = PictureForm(Blocks, height, width)
+  let form = if depth == Colors16 then none
+    else
+      let (_, f) = ask(input,
+        "{esc}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA"
+        + "{esc}\\{esc}[16t{esc}[c",
+        bs => picturesAnswer(bs, cell))
+        on none => (Spot(0, 0), none)
+      f
+  input.update(s => s with (form: Some(form)))
+  form
+
+fn readSome(): Bytes | end needs Console =
+  os.reader(os.In).read(65536)
+    on end =>
+      if endByte.size == 0 then exit end
+      endByte
+    // the terminal is gone
+    on io(_) => exit end
+
+fn startCodes(full: Bool, mouse: Bool,
+              exact: Bool): Str =
+  let a = if full then "{esc}[?1049h{esc}[H" else ""
+  // the mouse with movement, in the SGR form
+  let b = if mouse
+    then "{esc}[?1003h{esc}[?1006h" else ""
+  // keys that send the same byte told apart, with what
+  // a key gives with Shift. The full screen has a
+  // state of its own for this.
+  let c = if exact then "{esc}[>5u" else ""
+  // pastes marked, and the focus told
+  a + b + c + "{esc}[?2004h{esc}[?1004h"
+
+fn endCodes(full: Bool, mouse: Bool,
+            exact: Bool): Str =
+  let a = "{esc}[?1004l{esc}[?2004l"
+    + (if exact then "{esc}[<u" else "")
+  let b = if mouse
+    then "{esc}[?1006l{esc}[?1003l" else ""
+  let c = "{esc}[0m{esc}[0 q{esc}[?25h"
+  a + b + c + (if full then "{esc}[?1049l" else "")
+
+// ---- drawing
+
+/// Draws a text at the cursor. Its control characters
+/// are drawn as `�`.
+///
+/// @param(s) The text.
+/// @needs(Terminal) Draws.
+pub fn draw(s: Str) needs Terminal =
+  emit(harmless(s))
+
+/// Draws a styled text at the cursor, in the colors
+/// the terminal has.
+///
+/// @param(t) The text.
+/// @needs(Terminal) Draws.
+pub fn draw(t: Styled) needs Terminal =
+  emit(t.codes(colors()))
+
+/// Moves the cursor. The first row and the first
+/// column are 0.
+///
+/// @param(row) The row.
+/// @param(column) The column.
+/// @needs(Terminal) Moves its cursor.
+pub fn moveTo(row: Int, column: Int)
+    needs Terminal =
+  emit("{esc}[{row + 1};{column + 1}H")
+
+/// Clears the screen and moves the cursor to its
+/// first place.
+///
+/// @needs(Terminal) Clears it.
+pub fn clear() needs Terminal =
+  emit("{esc}[0m{esc}[2J{esc}[H")
+
+/// Clears from the cursor to the end of its row.
+///
+/// @needs(Terminal) Clears a part of it.
+pub fn clearRest() needs Terminal =
+  emit("{esc}[0m{esc}[K")
+
+/// Clears from the cursor to the end of the screen: the
+/// rest of its row, and the rows below.
+///
+/// @needs(Terminal) Clears a part of it.
+pub fn clearBelow() needs Terminal =
+  emit("{esc}[0m{esc}[J")
+
+/// Deletes the lines that the user could scroll back
+/// to, also those of earlier programs. Some terminals
+/// empty the screen too, so draw it after this.
+///
+/// @needs(Terminal) Deletes its history.
+pub fn clearHistory() needs Terminal =
+  emit("{esc}[3J")
+
+/// Moves the text of some rows up, and leaves empty
+/// rows below it. The rest of the screen stays, and so
+/// does the cursor. A terminal does this faster than a
+/// program that draws the rows again.
+///
+/// @param(rows) The rows, such as `1..20`.
+/// @param(by) How many rows up. Below 0 the text moves
+///   down.
+/// @needs(Terminal) Moves a part of it.
+pub fn scroll(rows: Range<Int>, by: Int)
+    needs Terminal =
+  let top = rows.first orelse return
+  assert top >= 0
+  if by == 0 then return
+  let bottom = top + rows.size
+  let move =
+    // a region of one row is none for a terminal
+    if rows.size == 1 then
+      "{esc}[{bottom};1H{esc}[2K"
+    else
+      let n = if by.abs < rows.size then by.abs
+        else rows.size
+      let way = if by > 0 then "S" else "T"
+      "{esc}[{top + 1};{bottom}r{esc}[{n}{way}"
+        + "{esc}[r"
+  emit("{esc}7{esc}[0m" + move + "{esc}8")
+
+/// Shows the cursor.
+///
+/// @needs(Terminal) Changes its cursor.
+pub fn showCursor() needs Terminal =
+  emit("{esc}[?25h")
+
+/// Hides the cursor. It is shown again at the end of
+/// `open`.
+///
+/// @needs(Terminal) Changes its cursor.
+pub fn hideCursor() needs Terminal =
+  emit("{esc}[?25l")
+
+/// The shape of the cursor.
+pub data CursorShape =
+  /// What the user's settings say.
+  | OwnShape
+  | Block | Underscore | Bar
+  derives Eq, Show
+
+/// Changes the shape of the cursor. It is the user's
+/// own again at the end of `open`.
+///
+/// @param(shape) The shape.
+/// @param(blinks) Whether it blinks. `OwnShape` does
+///   as the settings say.
+/// @needs(Terminal) Changes its cursor.
+pub fn setCursor(shape: CursorShape,
+                 blinks: Bool = false)
+    needs Terminal =
+  let n = match shape
+    OwnShape => 0
+    Block => 2
+    Underscore => 4
+    Bar => 6
+  let still = if blinks and n > 0 then n - 1 else n
+  emit("{esc}[{still} q")
+
+/// Rings the bell: a sound, a flash, or a mark on the
+/// window, as the user has set it.
+///
+/// @needs(Terminal) Rings it.
+pub fn bell() needs Terminal =
+  emit("\u{7}")
+
+/// Shows a notification on the user's desktop. Not
+/// every terminal has them, and one that has none
+/// does nothing.
+///
+/// @param(message) What it says, as one line.
+/// @needs(Terminal) Shows it.
+pub fn notify(message: Str) needs Terminal =
+  let one = harmless(message).replace("\n", " ")
+  // a number first is another code in some terminals
+  let first = one.chars.toList.first orelse ' '
+  let gap = if '0' <= first <= '9' then " " else ""
+  emit("{esc}]9;{gap}{one}\u{7}")
+
+/// Copies a text to the user's clipboard, also over
+/// SSH. Some terminals ask the user first or have it
+/// turned off, and the program is not told.
+///
+/// @param(text) The text.
+/// @needs(Terminal) Changes the clipboard.
+pub fn copyText(text: Str) needs Terminal =
+  emit("{esc}]52;c;{base64(text.bytes)}\u{7}")
+
+/// Sets the title of the window.
+///
+/// @param(title) The title.
+/// @needs(Terminal) Changes its title.
+pub fn setTitle(title: Str) needs Terminal =
+  let one = harmless(title).replace("\n", " ")
+  emit("{esc}]2;{one}\u{7}")
+
+/// Draws one picture with no flicker: what the block
+/// draws is kept, and goes out in one piece at its
+/// end.
+///
+/// @param(body) Draws the picture.
+/// @returns What the block gives.
+/// @needs(Terminal) Draws.
+pub fn frame<T, ..R>(
+    body: {T ..R needs Terminal}): T ..R
+    needs Terminal =
+  let outer = Terminal
+  let kept: Shared<List<Str>> = Shared([])
+  // a terminal that can shows it all at once
+  defer outer.emit("{esc}[?2026h"
+    + kept.value.join("") + "{esc}[?2026l")
+  with Terminal = keeping(outer, kept)
+    body()
+
+fn keeping(outer: Terminal,
+           kept: Shared<List<Str>>): Terminal =
+  .emit(text) => kept.update(ts => ts.push(text))
+  ..outer
+
+// ---- without taking the terminal over
+
+/// Prints a styled text and a line break. Into a file
+/// or a pipe it prints the text alone.
+///
+/// @param(t) The text.
+/// @needs(Console) Prints.
+/// @needs(Env) Reads which colors there are.
+pub fn printStyled(t: Styled) needs Console, Env =
+  hostCodes()
+  Console.write(t.codes(colorDepth(os.Out)) + "\n")
+
+/// Prints a styled text and a line break on the error
+/// stream.
+///
+/// @param(t) The text.
+/// @needs(Console) Prints.
+/// @needs(Env) Reads which colors there are.
+pub fn printStyledError(t: Styled)
+    needs Console, Env =
+  hostCodes()
+  Console.writeError(
+    t.codes(colorDepth(os.Error)) + "\n")
+
+/// The progress of the program, as the terminal shows
+/// it on its tab or in the taskbar. At its end the
+/// terminal shows none.
+pub resource codata Progress =
+  /// Shows how much is done, from 0 to 100.
+  .set(percent: Int)
+  /// Shows that work goes on, and not how much.
+  .busy()
+  .close()
+
+/// Shows progress on the tab or in the taskbar, for a
+/// program that prints or draws. A terminal that is
+/// not known to have it gets nothing.
+///
+/// @returns The progress. `use` ends it.
+/// @needs(Console) Writes to the terminal.
+/// @needs(Env) Reads which terminal it is.
+pub fn progress(): Progress needs Console, Env =
+  let on = os.isTerminal(os.Out)
+    and showsProgress(vars())
+  // what was written last, so nothing goes out twice
+  let last = Shared("")
+  fn show(code: Str) =
+    if on and last.value != code then
+      last.update(_ => code)
+      send("{esc}]9;4;{code}\u{7}")
+  .set(percent) =>
+    let n = if percent < 0 then 0
+      else if percent > 100 then 100 else percent
+    show("1;{n}")
+  .busy() => show("3;0")
+  .close() =>
+    if last.value != "" then show("0;0")
+
+// Others take the code for a notification.
+fn showsProgress(vars: Map<Str, Str>): Bool =
+  let name = vars.get("TERM_PROGRAM") orelse ""
+  // iTerm2 lists what it has: a capital letter and
+  // small ones, and `P` alone is progress
+  let has = (vars.get("TERM_FEATURES") orelse "")
+    .bytes
+  var listed = false
+  for i in 0..has.size
+    if has[i] == b'P' and (i + 1 == has.size
+        or not (97 <= has[i + 1].toInt < 123)) then
+      listed = true
+  vars.has("WT_SESSION") or listed
+    or name == "WezTerm" or name == "ghostty"
+    or (vars.get("ConEmuANSI") orelse "") == "ON"
+
+/// A place in what a shell prints. A terminal that
+/// knows these can jump from command to command, select
+/// the output of one, and show which failed.
+pub data Mark =
+  /// The prompt starts.
+  | PromptStart
+  /// The prompt ends, and what the user types starts.
+  | CommandStart
+  /// The command runs, and its output starts.
+  | OutputStart
+  /// The command has ended with this exit code.
+  | CommandEnd(code: Int)
+  derives Eq, Show
+
+/// Marks this place of the output for the terminal, for
+/// a program that reads commands, such as a shell. A
+/// file and a pipe get nothing, and a terminal that
+/// does not know marks shows nothing.
+///
+/// @param(m) What starts or ends here.
+/// @needs(Console) Writes to the terminal.
+/// @needs(Env) Reads whether it takes codes.
+pub fn mark(m: Mark) needs Console, Env =
+  if colorDepth(os.Out) == NoCodes then return
+  hostCodes()
+  let what = match m
+    PromptStart => "A"
+    CommandStart => "B"
+    OutputStart => "C"
+    CommandEnd(code) => "D;{code}"
+  send("{esc}]133;{what}\u{7}")
+
+/// Reads a line that is not shown while it is typed,
+/// such as a password.
+///
+/// @param(prompt) Is written first.
+/// @returns The line, without its break.
+/// @exit(end) The input has no more lines.
+/// @needs(Console) Reads the console.
+pub fn readHidden(prompt: Str): Str | end
+    needs Console =
+  // a terminal that shows nothing first: the user may
+  // type as soon as the prompt is there
+  let saved = hiddenFrom()
+    on none =>
+      send(prompt)
+      return readLine()
+  use mode = rawMode(saved, hiddenEnd)
+  send(prompt)
+  readLine()
+
+fn hiddenFrom(): Saved | none needs Console =
+  if not os.isTerminal(os.In) then exit none
+  hostNoEcho()
