@@ -1,0 +1,279 @@
+// compiler/runtime/src/runtime/heap.sndl
+// The blocks of small objects. A block of at most
+// 1,024 bytes comes from a region of address
+// space of the runtime's own, a larger one from
+// `malloc`. The region is the process's. Each
+// thread has lists of free blocks of its own, and
+// a page of its own for each class, so only the
+// taking of a new page is locked. A block freed by
+// another thread than the one that made it joins
+// the lists of the thread that frees it.
+//
+// The region is cut into pages of 64 KB. A page
+// holds blocks of one class: class c is 16 * c
+// bytes. The class of each page is a byte of a
+// table at the start of the region, away from the
+// blocks, so a block has no words of its own
+// around it. `sndl_alloc` and `sndl_free`, routines of
+// the machine level (machine/counts.sndl), take
+// the first free block of a class and put one
+// back. A block that is not in the region goes to
+// `free`.
+//
+// The free blocks of a class are a list. Its head
+// is in the words below; the link in a freed block
+// is the address of the next one, xor'ed with a
+// random key, so a stray write into a freed block
+// does not lead the program where it wants.
+//
+// The words of a thread, at sndl_heap_words(): 0 the key, 8 * c
+// the first free block of class c or 0; 520 the
+// first page, 528 the bytes of the pages (0 before
+// the region is made, or with none), 536 the next
+// page never used, 544 the end of those the host
+// lets the program touch, 552 the state (0 not
+// made, 1 made, 2 none), 560 the table; at
+// 600 + 8 * c the next block of the class's page
+// never used, at 1120 + 8 * c the end of them.
+// The words of the region (520 to 560) are made
+// once, in the words of the main thread
+// (sndl_heap_main()); another thread copies them,
+// but 536 and 544, which change: those are read
+// and written in the main thread's words only,
+// under the lock at 2040. At 2032 of the main
+// thread's words: the live objects that the
+// threads that ended left (thread.sndl). 1936 and
+// 1944 are the report's of copies (copies.sndl).
+//
+// Blocks that go back to all threads. An object
+// that threads share is freed by the thread that
+// drops it last, often not the one that made it:
+// in a pipe between two threads the taker would
+// gather every block and the giver take new pages
+// for ever. So the block of a shared object goes
+// to a list of the process for its class (the
+// table at 1976 of the main thread's words, made
+// before a thread starts), and a thread whose
+// class has no free block takes that whole list
+// before it takes new blocks of a page. A block
+// is pushed with one atomic step and the list is
+// taken whole with one, so no lock is held. The
+// links there are plain addresses.
+
+extern "C"
+  fn sndl_heap_words(): Int
+  fn sndl_heap_main(): Int
+  fn sndl_atomic_cas(a: Int, old: Int, new: Int): Int
+  fn sndl_atomic_store(a: Int, v: Int)
+  fn sndl_atomic_add(a: Int, d: Int): Int
+  fn sndl_atomic_load(a: Int): Int
+  fn sndl_atomic_load32(a: Int): Int
+  fn sndl_atomic_store32(a: Int, v: Int)
+  fn sndl_atomic_swap(a: Int, v: Int): Int
+  fn sndl_atomic_add32(a: Int, d: Int): Int
+  fn sndl_atomic_cas32(a: Int, old: Int, new: Int): Int
+  fn sndl_pause()
+  fn realloc(p: Int, n: Int): Int
+
+fn heapPage(): Int = 65536
+
+// The bytes the host makes ready at a time.
+fn heapStep(): Int = 1048576
+
+/// A block of class `c` when none is free: the
+/// next of its page, with up to 4 KB more put in
+/// the list. From `malloc` when there is no
+/// region, or no page is left.
+pub fn rtSmallNew(c: Int): Int =
+  let w = sndl_heap_words()
+  if sndl_load(w + 552) != 1 then
+    if sndl_load(w + 552) == 0 then heapJoin(w)
+    if sndl_load(w + 552) == 2 then return malloc(16 * c)
+  let size = 16 * c
+  let far = sndl_load(sndl_heap_main() + 1976)
+  if far != 0 and sndl_atomic_load(far + 8 * c) != 0 then
+    let got = farTaken(w, far + 8 * c)
+    if got != 0 then return got
+  if sndl_load(w + 600 + 8 * c) == sndl_load(w + 1120 + 8 * c) then
+    if not heapPageFor(w, c) then return malloc(size)
+  let first = sndl_load(w + 600 + 8 * c)
+  let end = sndl_load(w + 1120 + 8 * c)
+  var last = first + 4096 / size * size
+  if last > end then last = end
+  sndl_store(w + 600 + 8 * c, last)
+  // the lowest address comes first in the list
+  let key = sndl_load(w)
+  var next = 0
+  var at = last - size
+  while at > first
+    sndl_store(at, next ^ key)
+    next = at
+    at -= size
+  sndl_store(w + 8 * c, next)
+  first
+
+// The list of the process at `at`, taken whole:
+// its first block, with the others in the list of
+// the thread, whose head is 0. 0 when another
+// thread took it.
+fn farTaken(w: Int, at: Int): Int =
+  var h = sndl_atomic_load(at)
+  while h != 0 and sndl_atomic_cas(at, h, 0) != h
+    h = sndl_atomic_load(at)
+  if h == 0 then return 0
+  let c = heapClass(h)
+  let key = sndl_load(w)
+  var list = 0
+  var b = sndl_load(h)
+  while b != 0
+    let next = sndl_load(b)
+    sndl_store(b, list ^ key)
+    list = b
+    b = next
+  sndl_store(w + 8 * c, list)
+  h
+
+/// Gives the block `b` of a shared object back:
+/// to the list of the process for its class, or as
+/// `sndl_free` does when it is not of the region.
+pub fn rtFarFree(b: Int) =
+  let w = sndl_heap_words()
+  let far = sndl_load(sndl_heap_main() + 1976)
+  if far == 0 or b - sndl_load(w + 520) >= sndl_load(w + 528)
+      or b < sndl_load(w + 520) then
+    sndl_free(b)
+    return
+  // one live object fewer, as `sndl_free` counts
+  sndl_store(w + 2048, sndl_load(w + 2048) - 1)
+  let at = far + 8 * heapClass(b)
+  var h = sndl_atomic_load(at)
+  sndl_store(b, h)
+  while sndl_atomic_cas(at, h, b) != h
+    h = sndl_atomic_load(at)
+    sndl_store(b, h)
+
+// A page never used, for the blocks of class c.
+fn heapPageFor(w: Int, c: Int): Bool =
+  let m = sndl_heap_main()
+  heapLock(m)
+  let p = heapPageTaken(m, c)
+  heapUnlock(m)
+  if p == 0 then return false
+  let size = 16 * c
+  sndl_store(w + 600 + 8 * c, p)
+  sndl_store(w + 1120 + 8 * c, p + heapPage() / size * size)
+  true
+
+// The next page of the region, marked as one of
+// class c, or 0. Under the lock.
+fn heapPageTaken(m: Int, c: Int): Int =
+  let base = sndl_load(m + 520)
+  let p = sndl_load(m + 536)
+  if p - base >= sndl_load(m + 528) then return 0
+  if p >= sndl_load(m + 544) then
+    if not rtHeapReady(p, heapStep()) then return 0
+    sndl_store(m + 544, p + heapStep())
+  sndl_store(m + 536, p + heapPage())
+  sndl_store8(sndl_load(m + 560) + (p - base) / heapPage(), c)
+  p
+
+// The lock of the region: a word that is 1 while
+// a thread takes a page. A page is taken once for
+// 64 KB of blocks, so no thread waits long.
+fn heapLock(m: Int) =
+  var turn = 0
+  while sndl_atomic_cas(m + 2040, 0, 1) != 0
+    rtSpin(turn)
+    turn += 1
+
+fn heapUnlock(m: Int) = sndl_atomic_store(m + 2040, 0)
+
+// The words of the region for a thread: the main
+// thread makes it; another copies what does not
+// change. The main thread's are made before a
+// thread starts (rtHeapMade).
+fn heapJoin(w: Int) =
+  let m = sndl_heap_main()
+  if w == m then
+    heapInit(w)
+    return
+  sndl_store(w, sndl_load(m))
+  sndl_store(w + 520, sndl_load(m + 520))
+  sndl_store(w + 528, sndl_load(m + 528))
+  sndl_store(w + 560, sndl_load(m + 560))
+  sndl_store(w + 552, sndl_load(m + 552))
+
+/// Makes the region, if it is not made: before
+/// another thread starts.
+pub fn rtHeapMade() =
+  let w = sndl_heap_words()
+  if sndl_load(w + 552) == 0 then heapJoin(w)
+  // the lists of the process, for a region alone
+  let m = sndl_heap_main()
+  if sndl_load(m + 552) == 1 and sndl_load(m + 1976) == 0 then
+    let t = malloc(8 * 65)
+    var i = 0
+    while i < 65
+      sndl_store(t + 8 * i, 0)
+      i += 1
+    sndl_store(m + 1976, t)
+
+/// The live objects that the threads that ended
+/// left, which may be fewer than none: a thread
+/// may free what another made.
+pub fn rtLiveOthers(): Int = sndl_atomic_load(sndl_heap_main() + 2032)
+
+/// A thread ends with `n` live objects.
+pub fn rtLiveLeft(n: Int) =
+  let _ = sndl_atomic_add(sndl_heap_main() + 2032, n)
+
+// The region: 64 GB of addresses, or less when the
+// host refuses, of which nothing is used yet.
+// With SNDL_MALLOC set there is none, for a tool
+// that follows `malloc`, as valgrind does.
+fn heapInit(w: Int) =
+  // what is asked for meanwhile is `malloc`'s
+  sndl_store(w + 552, 2)
+  if rtGetenv(rtLit("SNDL_MALLOC") + 16) != 0 then return
+  var size = 68719476736
+  var at = -1
+  while at == -1 and size >= 268435456
+    at = rtHeapReserve(size + heapStep())
+    if at == -1 then size = size / 16
+  if at == -1 then return
+  // the table: one byte for a page, at most 1 MB
+  if not rtHeapReady(at, heapStep()) then return
+  sndl_store(w, rtRandomWord())
+  sndl_store(w + 560, at)
+  sndl_store(w + 520, at + heapStep())
+  sndl_store(w + 536, at + heapStep())
+  sndl_store(w + 544, at + heapStep())
+  sndl_store(w + 528, size)
+  sndl_store(w + 552, 1)
+
+// The class of the page a block is in, or 0 for a
+// block of `malloc`.
+fn heapClass(p: Int): Int =
+  let w = sndl_heap_words()
+  let off = p - sndl_load(w + 520)
+  if off < 0 or off >= sndl_load(w + 528) then return 0
+  sndl_load8(sndl_load(w + 560) + off / heapPage())
+
+/// The bytes a block can hold.
+pub fn rtUsable(p: Int): Int =
+  let c = heapClass(p)
+  if c != 0 then 16 * c else rtMallocSize(p)
+
+/// The block with room for n bytes: itself, or a
+/// new one with its bytes, or 0. The number of
+/// live objects stays.
+pub fn rtResize(p: Int, n: Int): Int =
+  let c = heapClass(p)
+  if c == 0 then return realloc(p, n)
+  let room = 16 * c
+  if n <= room then return p
+  let q = sndl_alloc(n)
+  if q == 0 then return 0
+  let _ = memcpy(q, p, room)
+  sndl_free(p)
+  q

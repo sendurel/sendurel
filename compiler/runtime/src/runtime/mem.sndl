@@ -1,0 +1,893 @@
+// compiler/runtime/src/runtime/mem.sndl
+// The runtime of stage 2's native code (Q 6): a
+// Sendurel package over libc. A value is a word; an
+// object is a pointer to a header word, with the
+// count in the high half and the kind and the case
+// in the low half (Q 7). NATIVE.md, "The runtime"
+// and "Counts".
+// The functions `sndl_*` are written by the compiler
+// in assembly, with the convention of C.
+
+extern "C"
+  fn sndl_alloc(n: Int): Int
+  fn sndl_free(p: Int)
+  fn sndl_inc_c(p: Int)
+  fn sndl_dec_c(p: Int)
+  fn sndl_count(p: Int): Int
+  fn sndl_live_count(): Int
+  fn sndl_drop_globals()
+  fn sndl_count_mode(): Int
+  fn sndl_tail_state(): Int
+  fn memcpy(to: Int, from: Int, n: Int): Int
+  fn memmove(to: Int, from: Int, n: Int): Int
+  fn sndl_memcmp(a: Int, b: Int, n: Int): Int
+  fn strlen(p: Int): Int
+  fn sndl_exit(code: Int)
+  fn sndl_load(a: Int): Int
+  fn sndl_store(a: Int, v: Int)
+  fn sndl_load8(a: Int): Int
+  fn sndl_store8(a: Int, v: Int)
+  fn sndl_k_end(k: Int)
+  fn sndl_k_cross(k: Int)
+
+// The kinds of objects.
+pub fn kData(): Int = 1
+pub fn kStr(): Int = 2
+pub fn kList(): Int = 3
+pub fn kObj(): Int = 4
+pub fn kBox(): Int = 5
+pub fn kCell(): Int = 6
+pub fn kTuple(): Int = 7
+pub fn kRange(): Int = 8
+pub fn kDesc(): Int = 9
+
+// A header with a count of one: the count in the
+// high half; in the low half the case (12 bits),
+// the kind (4 bits) and the mask (16 bits), whose
+// bit i says that word i after the header holds an
+// object (of a list: that its items are objects).
+pub fn header(kind: Int, caseNo: Int): Int =
+  4294967296 + kind * 4096 + caseNo
+
+pub fn rtKind(p: Int): Int = (sndl_load(p) / 4096) % 16
+
+pub fn rtMask(p: Int): Int = (sndl_load(p) / 65536) % 65536
+
+// An object of n words after its header, with the
+// number of live objects kept by sndl_alloc.
+pub fn rtAlloc(n: Int, hdr: Int): Int =
+  let p = sndl_alloc(8 * (n + 1))
+  if p == 0 then
+    let _ = rtDie("out of memory")
+  sndl_store(p, hdr)
+  p
+
+// A value of two words, boxed: for a place of one
+// word (a field, an item, a type variable).
+pub fn rtBox2(a: Int, b: Int): Int =
+  let p = rtAlloc(2, header(kBox(), 0))
+  sndl_store(p + 8, a)
+  sndl_store(p + 16, b)
+  p
+
+// A cell of a `var` that a nested function
+// captures: an object of two words, kept by the
+// frame and by each function that captures it.
+pub fn rtCell(): Int =
+  let p = rtAlloc(2, header(kCell(), 0))
+  sndl_store(p + 8, 0)
+  sndl_store(p + 16, 0)
+  p
+
+// `Shared(v)`: a cell whose word 1 is the value.
+// Its word 2 holds its weak references (rtWeak).
+// Its word 3 is 1 while an `update` of it runs, and
+// from then on when a bug left that. When threads
+// share the cell, the word is its lock (lock.sndl).
+pub fn rtSharedNew(v: Int, d: Int): Int =
+  let f = sndl_load(d + 16)
+  if f == 1 then sndl_inc_c(v)
+  let p = rtAlloc(3, header(kCell(), 0) + f * 65536)
+  sndl_store(p + 8, v)
+  sndl_store(p + 16, 0)
+  sndl_store(p + 24, 0)
+  p
+
+// Whether two `Shared` values are one cell.
+pub fn rtSame(a: Int, b: Int): Bool = a == b
+
+// The case of a cell that has weak references.
+pub fn weakCase(): Int = 4094
+
+// The case of a weak reference itself, by which
+// rtCross knows it.
+pub fn weakRefCase(): Int = 4093
+
+// A weak reference to a cell: an object of one
+// word, the cell, which has no count of it. The
+// cell holds the object in its word 2, so that
+// its end clears the word (lastWords), and all
+// its weak references are one object.
+//
+// When threads share the cell they share that
+// object too: rtCross marks both. The word with the
+// cell is then a lock as well, 1 while a thread
+// takes a count of the cell by it (weakTake). The
+// thread that dropped the last count clears the
+// word before it frees the cell, and so waits for
+// that one (weakEnd).
+pub fn rtWeak(p: Int): Int =
+  // the count is the upper half, with its sign
+  if sndl_load(p) < 0 then return weakShared(p)
+  var w = sndl_load(p + 16)
+  if w == 0 then
+    w = rtAlloc(1, header(kData(), weakRefCase()))
+    sndl_store(w + 8, p)
+    sndl_store(p + 16, w)
+    sndl_store(p, sndl_load(p) + 131072 + weakCase())
+  sndl_inc_c(w)
+  w
+
+// The cell of a weak reference, with a count,
+// while it lives.
+pub fn rtWeakGet(w: Int): Int | none =
+  let p = sndl_load(w + 8)
+  if p == 0 then exit none
+  if sndl_load(w) < 0 then return weakTake(w)
+  // SNDL_NOFREE keeps a cell with no count
+  if sndl_count(p) < 1 then exit none
+  sndl_inc_c(p)
+  p
+
+// rtWeak of a cell that threads share: two may ask
+// for the first weak reference at one time, and the
+// cell takes the object of one. The caller holds the
+// cell, so it is there, with all it holds. The
+// half of the header with the count is not touched.
+fn weakShared(p: Int): Int =
+  var w = sndl_atomic_load(p + 16)
+  if w == 0 then
+    let mine = rtAlloc(1, header(kData(), weakRefCase()))
+    sndl_store(mine + 8, p)
+    // one holder, the cell, marked as shared
+    sndl_atomic_store32(mine + 4, 4294967295)
+    w = sndl_atomic_cas(p + 16, 0, mine)
+    if w == 0 then
+      let _ = sndl_atomic_add32(p, 131072 + weakCase())
+      w = mine
+    else sndl_free(mine)
+  sndl_inc_c(w)
+  w
+
+// rtWeakGet of one that threads share. The cell
+// stays while its word is 1, but its count may be 0
+// by then: it takes a count only beside another.
+fn weakTake(w: Int): Int | none =
+  var p = sndl_atomic_swap(w + 8, 1)
+  var turn = 0
+  while p == 1
+    rtSpin(turn)
+    turn += 1
+    p = sndl_atomic_swap(w + 8, 1)
+  var got = false
+  if p != 0 then
+    var c = sndl_atomic_load32(p + 4)
+    // with no sign, so one below zero is large
+    while c >= 2147483648 and not got
+      // a count that sticks is left (sharedStuck)
+      if c <= 3221225472 then got = true
+      else
+        let was = sndl_atomic_cas32(p + 4, c, c - 1)
+        if was == c then got = true
+        else c = was
+  sndl_atomic_store(w + 8, p)
+  if not got then exit none
+  p
+
+// The word of a weak reference cleared, at the end
+// of its cell `p`.
+fn weakEnd(w: Int, p: Int) =
+  if sndl_load(w) >= 0 then
+    sndl_store(w + 8, 0)
+    return
+  var turn = 0
+  while sndl_atomic_cas(w + 8, p, 0) != p
+    rtSpin(turn)
+    turn += 1
+
+// `f(self: me)`: a copy of the object `o` with one
+// word more, which holds `me`. The case of its
+// header is the place of that word, which a clause
+// that names `self` reads. The words of `o` are in
+// the high half of the first word of its table; an
+// object with none has no clause that names it.
+pub fn rtWithSelf(o: Int, me: Int): Int =
+  let h = sndl_load(o)
+  if (h >> 12) & 15 != kObj() then return rtShare(o)
+  // a provider that keeps state and its copy have
+  // one state, so they have one lock
+  rtStateLock(o)
+  let had = h & 4095
+  sndl_inc_c(me)
+  if had != 0 then
+    let q = rtCopy(o, had)
+    sndl_dec_c(sndl_load(q + 8 * had))
+    sndl_store(q + 8 * had, me)
+    return q
+  let n = rtTableWords(sndl_load(o + 8))
+  if n == 0 then
+    sndl_dec_c(me)
+    return rtShare(o)
+  let m = (h >> 16) & 32767
+  let more = if rtIsWide(o) then sndl_load(o - 8) else 0
+  let q = rtObj(n + 1, header(kObj(), n + 1) + m * 65536)
+  let _ = memcpy(q + 8, o + 8, 8 * n)
+  sndl_store(q + 8 + 8 * n, me)
+  incBits(q, m, 0)
+  incBits(q, more, 15)
+  if n < 15 then sndl_store(q, sndl_load(q) | (1 << (16 + n)))
+  else sndl_store(q - 8, more | (1 << (n - 15)))
+  q
+
+/// The case of the first of the objects of the
+/// runtime that have the kind of a closure and no
+/// table: a `lazy`, a channel and a group.
+pub fn noTable(): Int = 4000
+
+// `lazy { }`: [block][value][done][maker], see
+// lock.sndl; the value is an object when the
+// descriptor says so.
+pub fn rtLazy(f: Int, d: Int): Int =
+  sndl_inc_c(f)
+  let p = rtAlloc(4,
+    header(kObj(), noTable()) + 65536 + sndl_load(d + 16) * 131072)
+  sndl_store(p + 8, f)
+  sndl_store(p + 16, 0)
+  sndl_store(p + 24, 0)
+  sndl_store(p + 32, 0)
+  p
+
+// An object of data, a tuple, a closure: n words
+// after the header. Past 15 words the object is
+// wide: bit 15 of the mask is set, and the word
+// before the header is the mask of words 15 and
+// on (NATIVE.md, "Counts").
+pub fn rtObj(n: Int, hdr: Int): Int =
+  if n <= 15 then return rtAlloc(n, hdr)
+  let b = sndl_alloc(8 * (n + 2))
+  if b == 0 then
+    let _ = rtDie("out of memory")
+  sndl_store(b, 0)
+  sndl_store(b + 8, hdr + wideBit())
+  b + 8
+
+// Bit 15 of the mask, in the header.
+pub fn wideBit(): Int = 2147483648
+
+pub fn rtIsWide(p: Int): Bool = rtKind(p) != kList() and rtMask(p) >= 32768
+
+// A copy of an object of n words after its header,
+// with a count of one; each object it holds gets a
+// count.
+// A copy of an object for an update that owns it:
+// the object itself when its count is 1, else
+// rtCopy, and p dropped.
+pub fn rtCopyOwn(p: Int, n: Int): Int =
+  if sndl_count(p) == 1 then return p
+  let q = rtCopy(p, n)
+  sndl_dec_c(p)
+  q
+
+pub fn rtCopy(p: Int, n: Int): Int =
+  let wide = rtIsWide(p)
+  let h = sndl_load(p) % 4294967296 + 4294967296
+  let q = if wide then rtObj(n, h - wideBit()) else rtAlloc(n, h)
+  let _ = memcpy(q + 8, p + 8, 8 * n)
+  rtCopied(8 * n)
+  var m = rtMask(p)
+  if wide then
+    m = m - 32768
+    sndl_store(q - 8, sndl_load(p - 8))
+    incBits(q, sndl_load(p - 8), 15)
+  incBits(q, m, 0)
+  q
+
+// A count for each word of an object that a mask
+// marks, from word `first` on.
+fn incBits(q: Int, mask: Int, first: Int) =
+  var m = mask
+  var i = first
+  while m != 0
+    if m & 1 == 1 then sndl_inc_c(sndl_load(q + 8 + 8 * i))
+    m = (m >> 1) & 9223372036854775807
+    i += 1
+
+// The same object, with one more count: for a
+// function that gives back an argument it reads.
+pub fn rtShare(p: Int): Int =
+  sndl_inc_c(p)
+  p
+
+// An object whose last count was dropped: the
+// objects it holds are dropped, then it is freed.
+// SNDL_NOFREE=1 keeps it, as a static object
+// with nothing dropped; SNDL_POISON=1 drops what
+// it holds and keeps the memory, never used again
+// and filled as `poison` says, so a later use
+// stops the program.
+//
+// What it holds is dropped by a recursion, the
+// faster way, but only `freeDepth` objects deep: a
+// chain may be millions of objects long, and the
+// rest is freed by a loop (freeChain).
+//
+// The order shows only when what is dropped runs
+// code, as a continuation that waits does. From
+// the first one on, bit 2 of the mode is set, and
+// an object drops what it holds the last first,
+// as a collection of resources closes.
+pub fn rtFree(p: Int) =
+  let at = sndl_count_mode()
+  var mode = sndl_load(at)
+  if mode == 0 then mode = freeMode()
+  let h = sndl_load(p)
+  if mode & 3 == 2 then
+    sndl_store(p, h & 4294967295)
+    return
+  // the mask and the kind (rtMask, rtKind), read
+  // once: every object ends here
+  let m = (h >> 16) & 65535
+  if m == 0 then
+    if mode & 3 == 3 then poison(p, h)
+    else if wasShared(h) then rtFarFree(blockOf(p, h))
+    else sndl_free(blockOf(p, h))
+    return
+  // a case with something of its own to do: one
+  // test for the objects that have none
+  let own = h & 4095 >= weakCase()
+  if own and h & 65535 == contHead() then return sndl_k_end(p)
+  let depth = sndl_load(at + 8)
+  if depth >= freeDepth() then return freeChain(p, mode, wasShared(h))
+  sndl_store(at + 8, depth + 1)
+  let k = (h >> 12) & 15
+  if own then lastWords(p, h)
+  if mode >= 4 then
+    if k == kList() then
+      var i = placesOf(p, h)
+      while i > 0
+        sndl_dec_c(heldBy(p, h, i))
+        i -= 1
+    else
+      if m >= 32768 then decDown(p, sndl_load(p - 8), 15)
+      decDown(p, m & 32767, 0)
+  else if k == kList() then
+    if m & 1 == 1 then
+      let n = sndl_load(p + 8)
+      var i = 0
+      while i < n
+        sndl_dec_c(sndl_load(p + 24 + 8 * i))
+        i += 1
+    // a set or a map: the `Ord` it keeps (F 71)
+    if m & 2 != 0 then sndl_dec_c(sndl_load(p + 16))
+  else
+    decBits(p, m & 32767, 0)
+    if m >= 32768 then decBits(p, sndl_load(p - 8), 15)
+  sndl_store(at + 8, depth)
+  if mode & 3 == 3 then poison(p, h)
+  else if wasShared(h) then rtFarFree(blockOf(p, h))
+  else sndl_free(blockOf(p, h))
+  if depth == 0 and sndl_load(freeBugs()) != 0 then rtFreeBugs()
+
+// Whether the object with the header `h`, whose
+// last count is gone, was shared: its block goes
+// back to all threads (heap.sndl). `sndl_dec` took
+// the last count of a shared one, so it has 0; one
+// that no other thread knew still has its 1.
+@inline
+fn wasShared(h: Int): Bool = h < 4294967296
+
+/// Marks an object as shared between threads,
+/// with all it holds: its count n becomes -n, which
+/// `sndl_inc` and `sndl_dec` change in one atomic step
+/// (machine/counts.sndl). Called where a value
+/// crosses to another thread, while only this
+/// thread can reach it. An object marked before
+/// is left, with all it holds, as are a static
+/// one and one whose count sticks. A marked
+/// object is never changed in place: its count is
+/// not 1. A provider that keeps state gets its lock
+/// here (lock.sndl).
+/// Not built, and a bug here until it is: a
+/// kept continuation that crosses.
+/// A `Weak` takes the cell it
+/// names with it, since the other thread may ask
+/// for that.
+pub fn rtCross(p: Int) =
+  if p < 4096 then return
+  let c = sndl_atomic_load32(p + 4)
+  if c == 0 or c >= 2147483648 then return
+  let h = sndl_load(p)
+  // a kept continuation: to its snapshot, and
+  // what that holds is marked (cont.sndl)
+  if h & 4095 >= weakCase() and h & 65535 == contHead() then
+    sndl_k_cross(p)
+    sndl_atomic_store32(p + 4, 0 - c)
+    return
+  if (h >> 12) & 15 == kObj() and h & 4095 < noTable() then
+    if rtIsScoped(p) then rtScopeCross(p) else rtStateLock(p)
+  sndl_atomic_store32(p + 4, 0 - c)
+  if h & 65535 == kData() * 4096 + weakRefCase() then
+    return rtCross(sndl_load(p + 8))
+  if h & 65535 == kObj() * 4096 + chanCase() then chanCross(p)
+  if (h >> 16) & 65535 == 0 then return
+  var i = placesOf(p, h)
+  while i > 0
+    rtCross(heldBy(p, h, i))
+    i -= 1
+
+/// From now on an object drops what it holds the
+/// last first (rtFree).
+pub fn rtLastFirst() = sndl_store(sndl_count_mode(), freeMode() | 4)
+
+// How many places of an object may hold others,
+// from 1: the words after the header; of a list
+// the items, then the `Ord`.
+fn placesOf(p: Int, h: Int): Int =
+  let m = (h >> 16) & 65535
+  if (h >> 12) & 15 == kList() then return sndl_load(p + 8) + ((m >> 1) & 1)
+  if m >= 32768 then 79 else 15
+
+// The object at place `i` of an object with the
+// header `h`, or 0.
+fn heldBy(p: Int, h: Int, i: Int): Int =
+  let m = (h >> 16) & 65535
+  if (h >> 12) & 15 == kList() then
+    if i > sndl_load(p + 8) then return sndl_load(p + 16)
+    return if m & 1 == 1 then sndl_load(p + 16 + 8 * i) else 0
+  let bit = if i <= 15 then m >> (i - 1) else sndl_load(p - 8) >> (i - 16)
+  if bit & 1 == 1 then sndl_load(p + 8 * i) else 0
+
+// The start of the block of an object with the
+// header `h`: a list may have a gap before it
+// (rtListBase), a wide object a word more.
+fn blockOf(p: Int, h: Int): Int =
+  let m = (h >> 16) & 65535
+  if (h >> 12) & 15 == kList() then return rtListBase(p, m)
+  if m >= 32768 then p - 8 else p
+
+// An object freed under SNDL_POISON. The header
+// 0xF000 stops a count added or dropped later
+// (rtFreedUse). Every other word is 0x5A5A..,
+// which is no address, so a word read from the
+// object and used as one stops the program, and a
+// number or a text read from it is wrong. `h` is
+// the header it had.
+//
+// Past 1 GB of such objects the next ones are
+// freed, so a long run ends.
+pub fn poison(p: Int, h: Int) =
+  let start = blockOf(p, h)
+  let live = sndl_count_mode() - 8
+  let kept = sndl_load(live + 24)
+  if kept > 1073741824 then return sndl_free(start)
+  let n = rtUsable(start) - (p - start)
+  var i = 8
+  while i + 8 <= n
+    sndl_store(p + i, 6510615555426900570)
+    i += 8
+  sndl_store(p, 61440)
+  sndl_store(live + 24, kept + n)
+  // it is not live: the word sndl_live_count reads
+  sndl_store(live, sndl_load(live) - 1)
+
+// How many objects deep the recursion goes.
+fn freeDepth(): Int = 64
+
+// A count less for each word of an object that a
+// mask marks, from word `first` on.
+fn decBits(p: Int, mask: Int, first: Int) =
+  var m = mask
+  var i = first
+  while m != 0
+    if m & 1 == 1 then sndl_dec_c(sndl_load(p + 8 + 8 * i))
+    // without its sign: 64 words may be marked
+    m = (m >> 1) & 9223372036854775807
+    i += 1
+
+// The same from the last word to the first.
+fn decDown(p: Int, mask: Int, first: Int) =
+  // the marks from `n` on are 0
+  var n = 0
+  while n < 64 and mask >> n != 0
+    n += 1
+  while n > 0
+    n -= 1
+    if (mask >> n) & 1 == 1 then sndl_dec_c(sndl_load(p + 8 + 8 * (first + n)))
+
+// Frees an object and all it alone holds with no
+// stack and no memory. When a word of `p` holds
+// the last count of its object, the walk goes down
+// into that object, and up again when it is freed.
+// On the way down the word of `p` keeps the object
+// above `p`, and the high half of the header of
+// `p`, its count until now, the place after the
+// word. The order is that of the recursion: the
+// words first to last (last to first from the
+// first continuation on), each with all it holds,
+// then the object itself.
+fn freeChain(p0: Int, mode: Int, far0: Bool) =
+  let down = mode >= 4
+  // the object from which on the blocks go back to
+  // all threads (heap.sndl): the first on the way
+  // down that threads share, since all it holds is
+  // shared too; 0 when none is
+  var farFrom = if far0 then p0 else 0
+  var shared = false
+  var p = p0
+  var up = 0
+  var h = sndl_load(p)
+  var i = if down then placesOf(p, h) + 1 else 0
+  lastWords(p, h)
+  loop
+    // the next object that dies with `p`, held
+    // by the word before place i
+    var child = 0
+    let m = (h >> 16) & 65535
+    if down then
+      while i > 1
+        i -= 1
+        let c = heldBy(p, h, i)
+        shared = isMarked(c)
+        if dropLast(c, mode) then
+          child = c
+          break
+    else if (h >> 12) & 15 == kList() then
+      let n = sndl_load(p + 8)
+      if m & 1 == 0 and i < n then i = n
+      while i < n
+        let c = sndl_load(p + 24 + 8 * i)
+        i += 1
+        shared = isMarked(c)
+        if dropLast(c, mode) then
+          child = c
+          break
+      // a set or a map: the `Ord` it keeps (F 71)
+      if child == 0 and i == n and m & 2 != 0 then
+        i = n + 1
+        let c = sndl_load(p + 16)
+        shared = isMarked(c)
+        if dropLast(c, mode) then child = c
+    else if m != 0 then
+      // bit k of the mask says that word k is an
+      // object; past 15 words the others are in
+      // the word before the header (rtObj)
+      let wide = m >= 32768
+      var past = i >= 15
+      var bits = 0
+      if not past then bits = (m & 32767) >> i
+      else if wide then bits = sndl_load(p - 8) >> (i - 15)
+      loop
+        if bits == 0 or i >= 79 then
+          if past or not wide then break
+          past = true
+          i = 15
+          bits = sndl_load(p - 8)
+          continue
+        i += 1
+        let holds = bits & 1
+        bits = bits >> 1
+        if holds == 1 then
+          let c = sndl_load(p + 8 * i)
+          shared = isMarked(c)
+          if dropLast(c, mode) then
+            child = c
+            break
+    if child != 0 then
+      sndl_store(heldAt(p, h, i), up)
+      sndl_store(p, (h & 4294967295) | (i << 32))
+      up = p
+      p = child
+      if farFrom == 0 and shared then farFrom = p
+      h = sndl_load(p)
+      i = if down then placesOf(p, h) + 1 else 0
+      lastWords(p, h)
+      continue
+    if mode & 3 == 3 then poison(p, h)
+    else if farFrom != 0 then rtFarFree(blockOf(p, h))
+    else sndl_free(blockOf(p, h))
+    if p == farFrom then farFrom = 0
+    if up == 0 then return
+    p = up
+    h = sndl_load(p)
+    i = (h >> 32) & 4294967295
+    up = sndl_load(heldAt(p, h, i))
+
+// Whether threads share the object: its count has
+// the sign.
+fn isMarked(c: Int): Bool = c >= 4096 and sndl_load(c) < 0
+
+// The address of the word before place `i` of an
+// object with the header `h`: of a list the item,
+// or after the items the `Ord`.
+fn heldAt(p: Int, h: Int, i: Int): Int =
+  if (h >> 12) & 15 != kList() then return p + 8 * i
+  if i > sndl_load(p + 8) then p + 16 else p + 16 + 8 * i
+
+// Drops a count of an object as `sndl_dec` does, but
+// frees it only when it holds nothing. True when
+// the count was the last and the object holds
+// others, which the caller frees.
+fn dropLast(c: Int, mode: Int): Bool =
+  if c < 4096 then return false
+  let h = sndl_load(c)
+  // with its sign: a count at its top sticks
+  let n = h >> 32
+  if n > 1 then
+    sndl_store(c, h - 4294967296)
+    return false
+  if n < 1 then return dropShared(c, h, mode)
+  if h & 65535 == contHead() then
+    sndl_k_end(c)
+    return false
+  if (h >> 16) & 65535 != 0 then return true
+  if mode & 3 == 3 then poison(c, h) else sndl_free(blockOf(c, h))
+  false
+
+// dropLast of a count below 1: one that threads
+// share has a holder fewer, and none when it was -1
+// (sndl_dec). Its end is that of dropLast, apart so
+// that this costs nothing there.
+fn dropShared(c: Int, h0: Int, mode: Int): Bool =
+  if h0 == 61440 then rtFreedUse(c)
+  let n = h0 >> 32
+  if n >= 0 or n <= -1073741824 then return false
+  if sndl_atomic_add32(c + 4, 1) != 4294967295 then return false
+  // read again: another thread may have asked for a
+  // weak reference since
+  let h = sndl_load(c)
+  if h & 65535 == contHead() then
+    sndl_k_end(c)
+    return false
+  if (h >> 16) & 65535 != 0 then return true
+  if mode & 3 == 3 then poison(c, h) else rtFarFree(blockOf(c, h))
+  false
+
+// The kind and the case of a continuation, which
+// `rtContFree` ends and frees (cont.sndl): `kObj() *
+// 4096 + contCase()`, as the number, since each
+// object freed may read it. It is called through the
+// table of the continuation (`sndl_k_end`), so a program
+// that keeps none does not hold it. `rtContCross` is
+// called the same way (`sndl_k_cross`).
+fn contHead(): Int = 20478
+
+// What an object with a case of its own does
+// before it is freed.
+fn lastWords(p: Int, h: Int) =
+  // a shared cell with weak references: the word
+  // they read is cleared
+  if h & 65535 == kCell() * 4096 + weakCase() then
+    weakEnd(sndl_load(p + 16), p)
+    return
+  if h & 65535 == kData() * 4096 + secretCase() and h & 65536 != 0 then
+    rtWipe(sndl_load(p + 8))
+
+// Whether a variable of the runtime is set.
+fn asked(name: Int): Bool = rtGetenv(name + 16) != 0
+
+// The mode of rtFree, read once from the
+// environment: 1 frees, 2 keeps (SNDL_NOFREE),
+// 3 poisons (SNDL_POISON). rtLastFirst adds 4.
+pub fn freeMode(): Int =
+  let a = sndl_count_mode()
+  let m = sndl_load(a)
+  if m != 0 then return m
+  var k = 1
+  if asked(sndl_strword("SNDL_NOFREE")) then k = 2
+  if asked(sndl_strword("SNDL_POISON")) then k = 3
+  sndl_store(a, k)
+  k
+
+// A count added to or dropped from an object
+// freed under SNDL_POISON.
+pub fn rtFreedUse(p: Int) =
+  rtWrite(2, sndl_strword("bug: a count of a freed object\n"))
+  rtEnd(102)
+
+// `secret(x)` of std/crypto: an object of one word
+// that holds the value, with a case of its own, by
+// which rtFree knows it.
+pub fn secretCase(): Int = 4095
+
+pub fn rtSecret(v: Int, d: Int): Int =
+  let f = sndl_load(d + 16)
+  if f == 1 then sndl_inc_c(v)
+  let p = rtAlloc(1, header(kData(), secretCase()) + f * 65536)
+  sndl_store(p + 8, v)
+  p
+
+// The end of a secret: the bytes of its text or
+// its `Bytes`, or the words of a list of plain
+// items, are set to zero, when the secret holds
+// the only count. A static object and an object
+// that is held elsewhere stay as they are.
+fn rtWipe(q: Int) =
+  if q < 4096 or sndl_count(q) != 1 then return
+  let k = rtKind(q)
+  if k == kStr() then
+    let n = sndl_load(q + 8)
+    var i = 0
+    while i < n
+      sndl_store8(q + 16 + i, 0)
+      i += 1
+  else if k == kList() and rtMask(q) % 2 == 0 then
+    // the room too: items taken off the end stay
+    // there. A set keeps its `Ord` in that word
+    var n = sndl_load(q + 8)
+    if rtMask(q) == 0 then n = sndl_load(q + 16) & 4294967295
+    var i = 0
+    while i < n
+      sndl_store(q + 24 + 8 * i, 0)
+      i += 1
+  else if rtIsTree(q) then wipeNode(sndl_load(q + 24), sndl_load(q + 32) / 2)
+
+// The items of a node of a large set, which are
+// plain, set to zero with its room, unless another
+// set holds the node (map.sndl).
+fn wipeNode(node: Int, h: Int) =
+  if sndl_count(node) != 1 or (h == 0 and rtMask(node) % 2 == 1) then return
+  let n = if h == 0 then rtUsable(node) / 8 - 3 else sndl_load(node + 8)
+  var i = 0
+  while i < n
+    if h == 0 then sndl_store(node + 24 + 8 * i, 0)
+    else wipeNode(sndl_load(node + 24 + 8 * i), h - 1)
+    i += 1
+
+// A descriptor made at run time (Q 2): the name of
+// the type and whether a value of it is an object.
+pub fn rtDesc(name: Int, flag: Int): Int =
+  let p = rtAlloc(2, header(kDesc(), 0))
+  sndl_store(p + 8, name)
+  sndl_store(p + 16, flag)
+  p
+
+// The number of live objects on stderr, when the
+// variable SNDL_LIVE is set: at the normal end of
+// the program, after the module values are dropped
+// (sndl_drop_globals).
+pub fn rtLiveReport() =
+  if not asked(sndl_strword("SNDL_LIVE")) then return
+  liveLine(rtLiveAtEnd())
+
+/// The live objects once the scheduler and the
+/// module values are dropped.
+pub fn rtLiveAtEnd(): Int =
+  rtPoolEnd()
+  rtOwnEnd()
+  rtSchedEnd()
+  sndl_drop_globals()
+  rtFreeLate()
+  rtLazyEnd()
+  sndl_live_count() + rtLiveOthers()
+
+/// The line of `SNDL_LIVE`, when it is set.
+pub fn rtLiveLine(n: Int) =
+  if asked(sndl_strword("SNDL_LIVE")) then liveLine(n)
+
+fn liveLine(n: Int) =
+  rtWrite(2, sndl_strword("live objects: "))
+  rtPrintError(rtShowInt(n))
+
+pub fn rtEqWord(a: Int, b: Int): Bool = a == b
+
+pub fn rtLessInt(a: Int, b: Int): Bool = a < b
+
+// `neutral` of the Monoids of core
+pub fn rtZeroWord(): Int = 0
+
+pub fn rtEmptyText(): Str = ""
+
+pub fn rtEmptyListOf(): Int = rtListNew(0)
+
+// `less` of U64 and USize: the order of the words
+// without sign, by flipping the top bit.
+pub fn rtLessU64(a: Int, b: Int): Bool =
+  let top = -9223372036854775807 - 1
+  (a ^ top) < (b ^ top)
+
+// The record of a generator that a loop is
+// done with, and its stack if it still has
+// one.
+pub fn rtGenDrop(rec: Int) =
+  rtRecDec(rec)
+
+// Field `j` of a copy that an update writes
+// over: its count is dropped when the mask
+// marks it.
+pub fn rtDropField(p: Int, j: Int) =
+  var m = rtMask(p)
+  var k = j
+  if rtIsWide(p) then
+    m = m - 32768
+    if j >= 15 then
+      m = sndl_load(p - 8)
+      k = j - 15
+  while k > 0
+    m = m / 2
+    k -= 1
+  if m % 2 == 1 then sndl_dec_c(sndl_load(p + 8 + 8 * j))
+
+// A box of a pair whose parts the mask marks as
+// objects: each gets a count of its own.
+pub fn rtBox2c(a: Int, b: Int, mask: Int): Int =
+  let p = rtAlloc(2, header(kBox(), 0) + mask * 65536)
+  sndl_store(p + 8, a)
+  sndl_store(p + 16, b)
+  incBits(p, mask, 0)
+  p
+
+// A box of a pair whose counts it takes.
+pub fn rtBox2m(a: Int, b: Int, mask: Int): Int =
+  let p = rtAlloc(2, header(kBox(), 0) + mask * 65536)
+  sndl_store(p + 8, a)
+  sndl_store(p + 16, b)
+  p
+
+// A box whose parts are taken out: each part it
+// marks gets a count; the caller drops the box.
+pub fn rtUnbox(b: Int): Int =
+  incBits(b, rtMask(b), 0)
+  b
+
+// ---- the keep of a `become`
+//
+// What a function lends to the one that takes its
+// place is held by `sndl_tail` (machine/tail.sndl)
+// in one word: 0, an object, or a link, a box of
+// case 1 that holds an object and the rest.
+
+fn isLink(k: Int): Bool =
+  k != 0 and sndl_load(k) % 65536 == kBox() * 4096 + 1
+
+fn keepHas(k0: Int, p: Int): Bool =
+  var k = k0
+  while isLink(k)
+    if sndl_load(k + 8) == p then return true
+    k = sndl_load(k + 16)
+  k == p
+
+// The keep `k` with one more object, once. A
+// static object needs no holder.
+fn keepJoin(k: Int, p: Int): Int =
+  if sndl_count(p) == 0 or keepHas(k, p) then return k
+  sndl_inc_c(p)
+  if k == 0 then return p
+  let b = rtAlloc(2, header(kBox(), 1) + 196608)
+  sndl_store(b + 8, p)
+  sndl_store(b + 16, k)
+  b
+
+/// Puts an object in the keep being made.
+pub fn rtKeepAdd(p: Int) =
+  let at = sndl_tail_state() + 8
+  sndl_store(at, keepJoin(sndl_load(at), p))
+
+/// Puts the cells of an earlier keep in the one
+/// being made: the callee was given an address
+/// that may be in one of them.
+pub fn rtKeepCells(old: Int) =
+  var k = old
+  while k != 0
+    let link = isLink(k)
+    let p = if link then sndl_load(k + 8) else k
+    if rtKind(p) == kCell() then rtKeepAdd(p)
+    k = if link then sndl_load(k + 16) else 0
+
+/// `sameObject(a, b)` of the compiler's interpreter
+/// (`sndl/eval`): whether two values are one object.
+/// It reads both. Two values that are no objects,
+/// such as two small numbers, are the same when
+/// their words are. False says nothing: the
+/// interpreter answers it always. No program
+/// outside the compiler declares it.
+pub fn bEvalSameObject(a: Int, b: Int): Bool = a == b

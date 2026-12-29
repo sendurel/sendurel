@@ -1,0 +1,2045 @@
+// compiler/runtime/src/runtime/sched.sndl
+// The scheduler of a program's tasks (page 25 of
+// docs/spec, Concurrency): one thread, a
+// queue of ready tasks, and timers (timer.sndl).
+//
+// Each thread has a scheduler of its own, in a
+// word of the thread: a task stays on the thread
+// that made it. The default providers are one
+// list for the process.
+//
+// The run is the root task, on the stack of the
+// process. Each other task runs on segments of its
+// own. Its record is the record of a handler of
+// kind 3 (core.sndl, rtHandlerNew), so the switch
+// of stacks is the one a `resume` uses: the loop
+// goes to a task by `sndl_gen_next`, and a task that
+// waits comes back by `sndl_perform`, as to a
+// handler. The loop (`runOthers`) runs on the
+// stack of the root, while the root waits.
+//
+// - With no seed the first ready task runs; with
+//   a seed the scheduler picks one, and a task
+//   lets others run at every point. The order is
+//   the interpreter's (compiler/eval, tasks.sndl).
+// - A cancel lands at a point of the task, outside
+//   a `shield`: a walk as a bug's, whose message
+//   is `cancelMsg`, runs the cleanups. No catcher
+//   of the program takes it (walk.sndl).
+// - Once a cancel has landed, the points of the
+//   cleanups do not raise it again.
+
+extern "C"
+  fn sndl_sched(): Int
+  fn sndl_sched_main(): Int
+  fn sndl_task_main(): Int
+  fn sndl_effect_async(): Int
+  fn sndl_gen_next(rec: Int): Int
+  fn sndl_perform(op: Int, eff: Int): Int
+  fn sndl_bug_again(msg: Int)
+  // calls the closure `f` with a word, under a
+  // catcher that raises again what it caught:
+  // the value, the second word and the exit in
+  // the three words at `out` (-1 for a bug)
+  fn sndl_try_again(out: Int, f: Int, a: Int)
+  // the same, under a catcher of the program
+  fn sndl_try_catch(out: Int, f: Int, a: Int)
+  // the same, with no catcher
+  fn sndl_call_into(out: Int, f: Int, a: Int)
+  // leaves the function here with a value, the
+  // number of an exit (0 for none), and the second
+  // word that the value came with (`exitCounted`)
+  fn sndl_leave(v: Int, exitNo: Int, second: Int)
+
+/// The second word of an exit whose value is an
+/// object with a count: the taker's
+/// (`exitCounted` of machine/lower.sndl).
+pub fn exitCounted(): Int = 1557782039
+
+/// The value of an exit that nobody takes.
+pub fn dropExit(v: Int, second: Int, exitNo: Int) =
+  if exitNo > 0 and second == exitCounted() then sndl_dec_c(v)
+
+// ---- the state
+//
+// Raw words, made at the first use, at the address
+// in `sndl_sched()`.
+
+fn sCur(): Int = 0
+fn sRoot(): Int = 8
+// the ring of ready tasks
+fn sReady(): Int = 16
+fn sCap(): Int = 24
+fn sHead(): Int = 32
+fn sCount(): Int = 40
+// the two heaps of timers: address, room, count
+pub fn sReal(): Int = 48
+pub fn sVirtual(): Int = 72
+// the virtual time, in nanoseconds
+pub fn sNow(): Int = 96
+pub fn sSeq(): Int = 104
+fn sCancelMsg(): Int = 112
+// the scheduler of the task that waited last, an
+// object of `deterministic`, or 0
+fn sAsync(): Int = 120
+// the tasks not over, in order
+fn sFirst(): Int = 128
+fn sLast(): Int = 136
+fn sNextNo(): Int = 144
+// the table of the objects of `deterministic`
+pub fn sSeedTable(): Int = 152
+// the first node that waits for a descriptor, how
+// many do, and the picks since they were looked at
+fn sFds(): Int = 160
+fn sFdCount(): Int = 168
+fn sTurns(): Int = 176
+// in the state of the main thread: how many tasks
+// exchange bytes with a program, and what the
+// signal of a closed pipe did before
+pub fn sPipes(): Int = 184
+pub fn sPipeOld(): Int = 192
+// how often this thread holds the lock of the
+// schedulers
+fn sDepth(): Int = 200
+// what wakes the thread while it sleeps: the two
+// ends, and whether it was woken
+fn sWakeRead(): Int = 208
+fn sWakeWrite(): Int = 216
+fn sWoken(): Int = 224
+// in the state of the main thread: the lock of
+// the schedulers, and whether threads run
+fn sLock(): Int = 232
+fn sThreads(): Int = 240
+// the pool of `threadPool`: the table of its
+// provider, the threads (two words each: the
+// block, the scheduler), how many, and the turn
+fn sPoolTable(): Int = 248
+fn sPool(): Int = 256
+fn sPoolCount(): Int = 264
+fn sPoolNext(): Int = 272
+// the threads that sleep with nothing to wait
+// for, the schedulers there are, and whether a
+// thread found that all of them sleep
+fn sSleepers(): Int = 280
+fn sScheds(): Int = 288
+fn sDead(): Int = 296
+// in each state: whether its thread sleeps so
+fn sIdle(): Int = 304
+// The lock of the output (the main thread's state)
+// and how often this thread holds it.
+fn sOutLock(): Int = 312
+fn sOutDepth(): Int = 320
+// The bytes of the stacks of all threads (the main
+// thread's state), once threads run.
+fn sStacks(): Int = 328
+// After it, for all threads: the list of stacks not
+// in use, their number, and the list of the shadow
+// stacks not in use (core.sndl, host_windows.sndl).
+// In each state: 1 while its thread runs a task, the
+// root too. With the ready tasks it is the load of
+// the thread, which says where a new task goes.
+fn sBusy(): Int = 360
+// In each state: which thread of the pool it is, 1
+// for the main thread and 2 on for the others, or 0
+// for a thread that is none of the pool's.
+fn sSlot(): Int = 368
+// In the main thread's state: the thread that was
+// woken to take a task over and has not looked yet,
+// so one thread is woken at a time. In each state:
+// 1 while its thread sleeps with no ready task.
+fn sLooking(): Int = 376
+fn sAsleep(): Int = 384
+// In each state: 1 after the thread left the newest
+// task of another to it for a moment.
+fn sPatient(): Int = 392
+// In the main thread's state, on Windows: the lock
+// for the start of a program and for taking keys of
+// the console (hostfs_windows.sndl).
+pub fn sStarts(): Int = 400
+// The threads of `background` (std/sync). In each
+// state: the scheduler of such a thread that the
+// next task made here goes to, or 0. In the main
+// thread's state: the threads (two words each: the
+// block, the scheduler) and how many. In the state
+// of such a thread: the blocks it was given that
+// are not over.
+fn sOwnNext(): Int = 408
+fn sOwn(): Int = 416
+fn sOwnCount(): Int = 424
+fn sOwnUse(): Int = 432
+// The report of `SNDL_SCHED`, in the main thread's
+// state: 2 when it is asked for (1 when not), the
+// tasks made, those taken over, the blocks of
+// `background` that got a thread, the longest turn
+// and the longest wait of a ready task in
+// nanoseconds, each with the number of its task.
+fn sReport(): Int = 440
+fn sTasks(): Int = 448
+fn sTaken(): Int = 456
+fn sBlocks(): Int = 464
+fn sTurnMax(): Int = 472
+fn sTurnTask(): Int = 480
+fn sWaitMax(): Int = 488
+fn sWaitTask(): Int = 496
+// In each state, for the report: when the task
+// that runs got its turn.
+fn sTurnAt(): Int = 504
+// In the main thread's state, on Windows: the read
+// of a line from the console (hostfs_windows.sndl),
+// or 0.
+pub fn sLine(): Int = 512
+fn stateBytes(): Int = 520
+
+/// The task that runs, or 0 for the first of a thread.
+pub fn rtTaskHere(): Int =
+  let s = sndl_load(sndl_sched())
+  if s == 0 or sndl_load(s + sCur()) == sndl_load(s + sRoot()) then 0
+  else sndl_load(s + sCur())
+
+/// The state of the scheduler, made at the first
+/// use, with the root task running.
+pub fn rtSched(): Int =
+  let s0 = sndl_load(sndl_sched())
+  if s0 != 0 then return s0
+  let live = sndl_live_count()
+  let s = zeroed(stateBytes())
+  sndl_store(sndl_sched(), s)
+  let root = zeroed(taskWords() * 8)
+  sndl_store(root + tState(), stRunning())
+  sndl_store(s + sCur(), root)
+  sndl_store(s + sRoot(), root)
+  sndl_store(s + sBusy(), 1)
+  sndl_store(s + sNextNo(), 1)
+  sndl_store(s + sCancelMsg(), zeroedText())
+  sndl_store(root + tHome(), s)
+  if sndl_sched() == sndl_sched_main() then
+    let asked = schedAsked()
+    sndl_store(s + sReport(), if asked then 2 else 1)
+  if reportOn() then sndl_store(s + sTurnAt(), rtMonotonic())
+  if threadsOn() then
+    hostWakeNew(s + sWakeRead())
+    let m = mainState()
+    schedIn()
+    sndl_store(m + sScheds(), sndl_load(m + sScheds()) + 1)
+    schedOut()
+  rtNotOfBlock(rtBlockStart(), live)
+  s
+
+// ---- the lock of the schedulers
+//
+// Each thread has a scheduler, and a task stays
+// on the thread that made it. What tasks of two
+// threads both reach, a channel and the nodes of
+// the tasks that wait at it, changes under one
+// lock, and so does all that a wake touches: the
+// state of a task, the ready tasks of its thread,
+// its timers and its waits for a descriptor.
+//
+// - The lock is of the process, in the state of
+//   the main thread. A program with one thread
+//   never takes it: `sThreads` is set when the
+//   first thread starts.
+// - A thread may take it again while it holds it.
+// - How often a thread holds it is counted with
+//   one thread too. The first thread may start
+//   while the main thread is inside code that
+//   holds the lock, as the wait of a `par` whose
+//   branch calls `background`: the main thread
+//   then has the lock from that moment
+//   (rtThreadsOn), and a task of its that waits
+//   takes it when it goes on (schedBack).
+// - No task runs under it: it is given back whole
+//   at a switch of stacks and taken again after,
+//   and a bug that is raised gives it back
+//   (walk.sndl).
+// - A thread with nothing to run sleeps with the
+//   lock free, on a descriptor that a wake from
+//   another thread writes to.
+
+fn mainState(): Int = sndl_load(sndl_sched_main())
+
+/// Where the bytes of all stacks are summed once
+/// threads run, or 0: a stack is often given back
+/// by another thread than the one that made it,
+/// so a sum for each thread would only grow on
+/// the thread that starts the tasks.
+pub fn rtStacksShared(): Int =
+  let m = mainState()
+  if m == 0 or sndl_load(m + sThreads()) == 0 then return 0
+  m + sStacks()
+
+/// Whether more than one thread may run tasks.
+pub fn threadsOn(): Bool =
+  let m = mainState()
+  m != 0 and sndl_load(m + sThreads()) != 0
+
+/// Before the first thread starts: the lock is
+/// in use from here on.
+pub fn rtThreadsOn() =
+  if threadsOn() then return
+  if rtCallbackOwn() then
+    let _ = rtBug(rtLit(
+      "threadPool: a function that C called may not be the first to start threads: start the pool before the call of C"))
+  // only the main thread runs so far
+  let m = rtSched()
+  hostWakeNew(m + sWakeRead())
+  sndl_store(m + sScheds(), 1)
+  // the stacks so far are the main thread's
+  sndl_store(m + sStacks(), sndl_load(sndl_stack_words() + 16))
+  // and so are the snapshots (cont.sndl)
+  rtSnapsShared()
+  // what this thread holds so far, it holds for real
+  if sndl_load(m + sDepth()) != 0 then sndl_atomic_store(m + sLock(), m)
+  sndl_store(m + sThreads(), 1)
+
+fn lockTake(m: Int, s: Int) =
+  var turn = 0
+  while sndl_atomic_cas(m + sLock(), 0, s) != 0
+    rtSpin(turn)
+    turn += 1
+
+/// Takes the lock of the output: what one thread
+/// writes between `rtOutIn` and `rtOutOut` is not
+/// mixed with the output of another. A thread may
+/// take it again. With one thread it is a test.
+pub fn rtOutIn() =
+  let m = mainState()
+  if m == 0 or sndl_load(m + sThreads()) == 0 then return
+  let s = rtSched()
+  let d = sndl_load(s + sOutDepth())
+  if d == 0 then
+    var turn = 0
+    while sndl_atomic_cas(m + sOutLock(), 0, s) != 0
+      rtSpin(turn)
+      turn += 1
+  sndl_store(s + sOutDepth(), d + 1)
+
+pub fn rtOutOut() =
+  let m = mainState()
+  if m == 0 or sndl_load(m + sThreads()) == 0 then return
+  let s = rtSched()
+  let d = sndl_load(s + sOutDepth())
+  if d == 0 then return
+  sndl_store(s + sOutDepth(), d - 1)
+  if d == 1 then sndl_atomic_store(m + sOutLock(), 0)
+
+/// Takes the lock of the schedulers.
+pub fn schedIn() =
+  let s = rtSched()
+  let d = sndl_load(s + sDepth())
+  if d == 0 then
+    let m = mainState()
+    if sndl_load(m + sThreads()) != 0 then lockTake(m, s)
+  sndl_store(s + sDepth(), d + 1)
+
+/// `schedIn` for the walk and the trace of a bug,
+/// which must not make the state of the scheduler:
+/// the bug may be that the memory is full. A
+/// program with no state has one thread and needs
+/// no lock.
+pub fn schedInBug() =
+  if sndl_load(sndl_sched()) == 0 then
+    let m = mainState()
+    if m == 0 or sndl_load(m + sThreads()) == 0 then return
+  schedIn()
+
+/// Gives back what `schedIn` took. A bug that was
+/// raised between gave all of it back already.
+pub fn schedOut() =
+  let s = sndl_load(sndl_sched())
+  if s == 0 then return
+  let d = sndl_load(s + sDepth())
+  if d == 0 then return
+  sndl_store(s + sDepth(), d - 1)
+  if d == 1 then
+    let m = mainState()
+    if sndl_load(m + sThreads()) != 0 then sndl_atomic_store(m + sLock(), 0)
+
+/// Gives the lock back whole, before a task runs
+/// or the thread sleeps: how often it was held.
+pub fn schedLeave(): Int =
+  let s = sndl_load(sndl_sched())
+  if s == 0 then return 0
+  let d = sndl_load(s + sDepth())
+  if d == 0 then return 0
+  sndl_store(s + sDepth(), 0)
+  let m = mainState()
+  if sndl_load(m + sThreads()) != 0 then sndl_atomic_store(m + sLock(), 0)
+  d
+
+/// Takes it again as `schedLeave` left it.
+pub fn schedBack(d: Int) =
+  if d == 0 then return
+  let s = rtSched()
+  let m = mainState()
+  if sndl_load(m + sThreads()) != 0 then lockTake(m, s)
+  sndl_store(s + sDepth(), d)
+
+// ---- the default providers
+//
+// `given Clock = systemClock()` is one provider for
+// the whole run, of all threads. A list of six words
+// each: 0 whether it is made, 8 the object, 16 and
+// 24 its lock (lock.sndl), 32 the function that
+// makes it, 40 the next.
+
+fn defaultsAt(): Int = sndl_sched_main() + 8
+
+/// The default provider that the function at `code`
+/// makes, made at its first use, by the frame `fp`.
+pub fn rtDefault(code: Int, fp: Int): Int =
+  let d = defaultOf(code)
+  if sndl_atomic_load(d) != 0 then return sndl_load(d + 8)
+  if rtOnceEnter(d, fp) == 0 then return sndl_load(d + 8)
+  let start = rtBlockStart()
+  let live = sndl_live_count()
+  // called as a closure whose table is itself
+  let f = zeroed(48)
+  sndl_store(f + 8, f)
+  sndl_store(f + 16, code)
+  sndl_call_into(f + 24, f, 0)
+  let o = sndl_load(f + 24)
+  sndl_free(f)
+  sndl_store(d + 8, o)
+  rtOnceDone(d, 1)
+  rtNotOfBlock(start, live)
+  o
+
+// The words of the default at `code`. Those of a new
+// one join the list by a compare and store.
+fn defaultOf(code: Int): Int =
+  var n = 0
+  loop
+    let first = sndl_atomic_load(defaultsAt())
+    var d = first
+    while d != 0
+      if sndl_load(d + 32) == code then
+        if n != 0 then sndl_free(n)
+        return d
+      d = sndl_load(d + 40)
+    if n == 0 then
+      let start = rtBlockStart()
+      let live = sndl_live_count()
+      n = zeroed(48)
+      sndl_store(n + 32, code)
+      rtNotOfBlock(start, live)
+    sndl_store(n + 40, first)
+    if sndl_atomic_cas(defaultsAt(), first, n) == first then return n
+
+/// Marks the default providers made so far, before
+/// the first thread starts.
+pub fn rtDefaultsCross() =
+  var d = sndl_load(defaultsAt())
+  while d != 0
+    if sndl_load(d) != 0 then rtCross(sndl_load(d + 8))
+    d = sndl_load(d + 40)
+
+fn defaultsEnd() =
+  let head = defaultsAt()
+  while sndl_load(head) != 0
+    let d = sndl_load(head)
+    sndl_store(head, sndl_load(d + 40))
+    if sndl_load(d) != 0 then sndl_dec_c(sndl_load(d + 8))
+    sndl_free(d)
+
+// The state given back, for the report of live
+// objects at the end of the program.
+pub fn rtSchedEnd() =
+  defaultsEnd()
+  rtSchedLeave()
+
+/// The scheduler of a thread that ends, given
+/// back.
+pub fn rtSchedLeave() =
+  let s = sndl_load(sndl_sched())
+  if s == 0 then return
+  if threadsOn() and s != mainState() then
+    let m = mainState()
+    schedIn()
+    sndl_store(m + sScheds(), sndl_load(m + sScheds()) - 1)
+    schedOut()
+  if sndl_load(s + sWakeRead()) != 0 then hostWakeEnd(s + sWakeRead())
+  sndl_store(sndl_sched(), 0)
+  sndl_free(sndl_load(s + sRoot()))
+  sndl_dec_c(sndl_load(s + sCancelMsg()))
+  freeWord(s + sReady())
+  freeWord(s + sReal())
+  freeWord(s + sVirtual())
+  sndl_free(s)
+
+pub fn freeWord(at: Int) =
+  if sndl_load(at) != 0 then sndl_free(sndl_load(at))
+
+/// Words of memory, all 0.
+pub fn zeroed(bytes: Int): Int =
+  let p = sndl_alloc(bytes)
+  if p == 0 then
+    let _ = rtDie("out of memory")
+  var i = 0
+  while i < bytes
+    sndl_store(p + i, 0)
+    i += 8
+  p
+
+// The message of a cancel: a text of its own, known
+// by its address.
+fn zeroedText(): Int = rtConcat(rtLit("the task is "), rtLit("canceled"))
+
+/// The message a cancel walks with, or 0 when no
+/// scheduler runs: walk.sndl asks.
+pub fn rtCancelMsg(): Int =
+  let s = sndl_load(sndl_sched())
+  if s == 0 then 0 else sndl_load(s + sCancelMsg())
+
+// ---- a task
+//
+// The words of a handler's record up to 216
+// (rtHandlerNew), then those of the task.
+
+// 0 not started, 1 ready, 2 running, 3 waiting
+fn tState(): Int = 216
+fn stReady(): Int = 1
+fn stRunning(): Int = 2
+fn stWaiting(): Int = 3
+// how it goes on: see the `how...` below, with the
+// value it gets
+fn tHow(): Int = 224
+fn tGive(): Int = 232
+// 0 none, 1 a cancel waits for its point, 2 landed
+fn tCancel(): Int = 248
+fn tShield(): Int = 256
+pub fn tGroup(): Int = 264
+pub fn tIndex(): Int = 272
+// what it waits for, a text
+fn tWhat(): Int = 280
+// the nodes it waits with (wait nodes, below)
+fn tNodes(): Int = 288
+fn tNodeCount(): Int = 296
+fn tNext(): Int = 304
+fn tPrev(): Int = 312
+// the groups it opened that are not over
+pub fn tOwns(): Int = 320
+fn tNo(): Int = 328
+// what its block gave: value, second word, exit
+pub fn tOut(): Int = 336
+fn tArg(): Int = 360
+// the object the switch calls first: its code
+// (`rtTaskMain`) is word 2 of its table, which is
+// the object itself
+fn tEntry(): Int = 368
+// its block, and its copy of the providers
+fn tFn(): Int = 400
+fn tChain(): Int = 408
+// the next task of its group
+pub fn tSib(): Int = 416
+// the scope with a bug for this task, or 0
+pub fn tBug(): Int = 424
+fn tNode(): Int = 432
+// the place of the node whose operation was done,
+// among those of a `select`
+fn tArm(): Int = 496
+// whether what it gave is an object
+fn tArmFlag(): Int = 504
+// the program the task waits for, or 0
+fn tChild(): Int = 512
+// the scheduler of the task's thread
+pub fn tHome(): Int = 520
+// Until the task first runs, when another thread of
+// its pool may take it over: the threads of that
+// pool. 0 once it has run, and for a task of no
+// pool.
+fn tFresh(): Int = 528
+// for the report of `SNDL_SCHED`: since when it is
+// ready
+fn tReadyAt(): Int = 536
+// 1 for the block of a `background` that has a
+// thread of its own
+fn tOwn(): Int = 544
+fn taskWords(): Int = 69
+
+pub fn howValue(): Int = 0
+pub fn howClosed(): Int = 1
+fn howNewBug(): Int = 2
+
+/// The running task.
+pub fn rtCurrent(): Int = sndl_load(rtSched() + sCur())
+
+// The number of the operation a task performs to
+// come back to the loop: no method's and no
+// effect's number is below 0.
+fn waitOp(): Int = -7
+
+/// A task that runs the closure `f` with the word
+/// `arg`, ready after the others. It takes a count
+/// of the closure.
+pub fn rtTaskNew(f: Int, arg: Int, g: Int, index: Int, canceled: Bool): Int =
+  schedIn()
+  // under `threadPool` the task may run on another
+  // thread: what it starts with is marked. That is
+  // so for a task that stays here too, since an
+  // idle thread may take it over before it starts,
+  // and the marking must be this thread's.
+  let me = rtSched()
+  // the block of a `background`: its thread waits
+  // for it (bSyncOwnThread)
+  let own = sndl_load(me + sOwnNext())
+  sndl_store(me + sOwnNext(), 0)
+  let o = poolHere()
+  let s = if own != 0 then own else homeFor(me, o)
+  let threads = if o == 0 or own != 0 then 0 else sndl_load(o + 16)
+  let far = s != me or threads > 1
+  if far then rtCross(f)
+  let t = rtTaskRecord(f, taskWords())
+  sndl_inc_c(f)
+  sndl_store(t + 104, 1)
+  sndl_store(t + 192, waitOp())
+  sndl_store(t + 200, waitOp())
+  let e = t + tEntry()
+  sndl_store(e, 0)
+  sndl_store(e + 8, e)
+  sndl_store(e + 16, sndl_task_main())
+  sndl_store(e + 24, t)
+  sndl_store(t + 72, e)
+  sndl_store(t + tFn(), f)
+  sndl_store(t + tChild(), 0)
+  // the providers in force here go on in the task;
+  // a handler does not
+  let chain = copyProviders(sndl_load(sndl_handlers()), far)
+  sndl_store(t, 0)
+  sndl_store(t + 80, chain)
+  sndl_store(t + tChain(), chain)
+  sndl_store(t + tArg(), arg)
+  sndl_store(t + tGroup(), g)
+  sndl_store(t + tIndex(), index)
+  if canceled then sndl_atomic_store(t + tCancel(), 1)
+  // with several threads the numbers are of the
+  // process
+  let nos = if threadsOn() then mainState() else s
+  let no = sndl_load(nos + sNextNo())
+  sndl_store(t + tNo(), no)
+  sndl_store(t + tHome(), s)
+  sndl_store(t + tFresh(), if threads > 1 then threads else 0)
+  sndl_store(t + tOwn(), if own != 0 then 1 else 0)
+  if reportOn() then count(sTasks())
+  sndl_store(nos + sNextNo(), no + 1)
+  let last = sndl_load(s + sLast())
+  sndl_store(t + tPrev(), last)
+  if last == 0 then sndl_store(s + sFirst(), t) else sndl_store(last + tNext(), t)
+  sndl_store(s + sLast(), t)
+  pushReady(s, t)
+  if threads > 1 then wakeTaker(s)
+  schedOut()
+  t
+
+// ---- the pool of `threadPool`
+//
+// The threads of every pool are one set, of the
+// process: `threadPool(n)` makes sure that n - 1
+// of them run beside the main thread, and they
+// sleep until the program ends. A task started
+// under a pool of n goes to one of the first n
+// threads, in turn, and stays there.
+
+/// `asPool(pool, n)` of core, behind
+/// `threadPool(n)`: the provider is known by its
+/// table from here on, and its word 2 is n. The
+/// threads are started.
+pub fn bAsPool(o: Int, n: Int): Int =
+  if n < 1 then
+    let _ = rtBugOf(rtLit("threadPool: needs at least one thread, not "),
+      rtShowInt(n))
+  if sndl_load(o + 16) != n then
+    let _ = rtBug(rtLit("threadPool: the provider does not hold its threads"))
+  if n > 1 then poolGrow(n - 1)
+  let m = if mainState() == 0 then rtSched() else mainState()
+  sndl_store(m + sPoolTable(), sndl_load(o + 8))
+  sndl_inc_c(o)
+  o
+
+/// `giveTurnOf` of core, the operation of
+/// `threadPool`.
+pub fn bGiveTurnOf(n: Int) = rtGiveWay()
+
+fn poolMost(): Int = 255
+
+/// `processors` of std/os, behind `parallelism` of
+/// `Host`: the count of `poolProcessors` with no
+/// most.
+pub fn bOsProcessors(): Int =
+  let n = hostProcessors()
+  if n < 1 then 1 else n
+
+/// `poolProcessors` of core, behind `threadPool()`:
+/// the processors the program may use, as the
+/// system says them (`hostProcessors`), from 1 to
+/// the most threads of a pool.
+pub fn bPoolProcessors(): Int =
+  let n = hostProcessors()
+  if n < 1 then 1 else if n > poolMost() then poolMost() else n
+
+// At least `k` threads beside the main one.
+fn poolGrow(k: Int) =
+  rtThreadsOn()
+  let m = mainState()
+  let want = if k > poolMost() then poolMost() else k
+  schedIn()
+  if sndl_load(m + sPool()) == 0 then
+    sndl_store(m + sPool(), zeroed(16 * poolMost()))
+  sndl_store(m + sSlot(), 1)
+  let have = sndl_load(m + sPoolCount())
+  if want > have then sndl_store(m + sPoolCount(), want)
+  schedOut()
+  let pool = sndl_load(m + sPool())
+  var i = have
+  while i < want
+    let b = rtThreadStart(5, i)
+    if b == 0 then
+      let _ = rtBug(rtLit("threadPool: a thread did not start"))
+    sndl_store(pool + 16 * i, b)
+    // until it has its scheduler
+    var turn = 0
+    while sndl_atomic_load(pool + 16 * i + 8) == 0
+      rtSpin(turn)
+      turn += 1
+    i += 1
+
+/// What a thread of the pool runs: the tasks that
+/// come to it, until the program ends.
+pub fn rtPoolWorker(slot: Int) =
+  let s = rtSched()
+  let m = mainState()
+  let root = sndl_load(s + sRoot())
+  schedIn()
+  sndl_store(root + tState(), stWaiting())
+  sndl_store(root + tWhat(), rtLit("the end of the program"))
+  sndl_store(s + sSlot(), slot + 2)
+  sndl_atomic_store(sndl_load(m + sPool()) + 16 * slot + 8, s)
+  switchOut(s, root)
+  schedOut()
+  rtSchedLeave()
+
+/// The end of the program: the threads of the pool
+/// end and are waited for.
+pub fn rtPoolEnd() =
+  let m = mainState()
+  if m == 0 or sndl_load(m + sPool()) == 0 then return
+  let pool = sndl_load(m + sPool())
+  let n = sndl_load(m + sPoolCount())
+  var i = 0
+  while i < n
+    let s = sndl_atomic_load(pool + 16 * i + 8)
+    if s != 0 then
+      rtWake(sndl_load(s + sRoot()), howValue(), 0)
+      rtThreadJoin(sndl_load(pool + 16 * i))
+    i += 1
+  sndl_store(m + sPool(), 0)
+  sndl_store(m + sPoolCount(), 0)
+  sndl_free(pool)
+
+// ---- the threads of `background`
+//
+// `background { }` of std/sync runs its block on a
+// thread that is none of the pool's, so the block
+// may compute or wait in a call of C for as long
+// as it likes: the tasks of its maker's thread go
+// on. The block is a task of a group of one
+// (`parMap` over one item), whose home is the
+// scheduler of such a thread. So its end, its
+// value, an exit, a bug and a cancel go the ways
+// they go between the threads of a pool.
+//
+// - A thread is started when no thread is free,
+//   and kept: it sleeps until the next block, and
+//   ends with the program.
+// - At the most of these threads a block shares
+//   the thread that has the fewest.
+// - A task that the block starts stays on the
+//   block's thread, or goes to the pool when a
+//   pool provides `Async` (homeFor).
+// - Under `deterministic` the block stays a task
+//   of its maker's thread: a test keeps its order
+//   and its virtual time. So it does when a thread
+//   does not start.
+
+fn ownMost(): Int = 255
+
+/// `ownThread()` of std/sync, which `background`
+/// calls before its `parMap`: the next task made
+/// here goes to a thread of its own.
+pub fn bSyncOwnThread() =
+  if asyncHere() != 0 then return
+  let me = rtSched()
+  if sndl_load(me + sOwnNext()) != 0 then return
+  rtThreadsOn()
+  let m = mainState()
+  schedIn()
+  if sndl_load(m + sOwn()) == 0 then
+    sndl_store(m + sOwn(), zeroed(16 * ownMost()))
+  let tab = sndl_load(m + sOwn())
+  let n = sndl_load(m + sOwnCount())
+  // a thread with no block, else the one with the
+  // fewest
+  var free = 0
+  var least = 0
+  var i = 0
+  while i < n and free == 0
+    let c = sndl_atomic_load(tab + 16 * i + 8)
+    if c != 0 then
+      let held = sndl_load(c + sOwnUse())
+      if held == 0 then free = c
+      else if least == 0 or held < sndl_load(least + sOwnUse()) then least = c
+    i += 1
+  var to = free
+  var slot = 0 - 1
+  if to == 0 and n < ownMost() then
+    // the place is taken before the thread starts
+    slot = n
+    sndl_store(m + sOwnCount(), n + 1)
+  else if to == 0 then to = least
+  if to != 0 then sndl_store(to + sOwnUse(), sndl_load(to + sOwnUse()) + 1)
+  schedOut()
+  if slot >= 0 then
+    let b = rtThreadStart(7, slot)
+    if b != 0 then
+      sndl_store(tab + 16 * slot, b)
+      // until it has its scheduler, with its first
+      // block counted
+      var turn = 0
+      while sndl_atomic_load(tab + 16 * slot + 8) == 0
+        rtSpin(turn)
+        turn += 1
+      to = sndl_atomic_load(tab + 16 * slot + 8)
+    else
+      // no thread: the place is free again when it
+      // is the last
+      schedIn()
+      if sndl_load(m + sOwnCount()) == slot + 1 then sndl_store(m + sOwnCount(), slot)
+      schedOut()
+  if to == 0 then return
+  if reportOn() then
+    schedIn()
+    count(sBlocks())
+    schedOut()
+  sndl_store(me + sOwnNext(), to)
+
+/// The thread that waits for the next task made
+/// here, taken away, and 0 when there is none:
+/// what the task is given is marked as shared
+/// (group.sndl).
+pub fn rtOwnTake(): Int =
+  let s = sndl_load(sndl_sched())
+  if s == 0 then return 0
+  let own = sndl_load(s + sOwnNext())
+  sndl_store(s + sOwnNext(), 0)
+  own
+
+/// What `rtOwnTake` gave is put back.
+pub fn rtOwnGive(own: Int) =
+  if own != 0 then sndl_store(rtSched() + sOwnNext(), own)
+
+/// What a thread of `background` runs: the blocks
+/// that come to it, until the program ends.
+pub fn rtOwnWorker(slot: Int) =
+  let s = rtSched()
+  let m = mainState()
+  let root = sndl_load(s + sRoot())
+  schedIn()
+  sndl_store(root + tState(), stWaiting())
+  sndl_store(root + tWhat(), rtLit("the end of the program"))
+  sndl_store(s + sOwnUse(), 1)
+  sndl_atomic_store(sndl_load(m + sOwn()) + 16 * slot + 8, s)
+  switchOut(s, root)
+  schedOut()
+  rtSchedLeave()
+
+/// The end of the program: the threads of
+/// `background` end and are waited for.
+pub fn rtOwnEnd() =
+  let m = mainState()
+  if m == 0 or sndl_load(m + sOwn()) == 0 then return
+  let tab = sndl_load(m + sOwn())
+  let n = sndl_load(m + sOwnCount())
+  var i = 0
+  while i < n
+    let s = sndl_atomic_load(tab + 16 * i + 8)
+    if s != 0 then
+      rtWake(sndl_load(s + sRoot()), howValue(), 0)
+      rtThreadJoin(sndl_load(tab + 16 * i))
+    i += 1
+  sndl_store(m + sOwn(), 0)
+  sndl_store(m + sOwnCount(), 0)
+  sndl_free(tab)
+
+// ---- the report of `SNDL_SCHED`
+//
+// With the variable set, the scheduler notes what
+// it did and writes it on stderr when the program
+// ends: how many threads ran tasks, the tasks
+// made, the tasks that an idle thread took over,
+// the blocks of `background` that got a thread,
+// the longest turn (the longest time a task ran
+// between two points) and the longest wait of a
+// task that was ready. A long turn beside a long
+// wait is a task that held up others. Task 0 is
+// the main task. With one thread the numbers of
+// tasks start again at 1 when no task is left.
+//
+// The cost with the variable not set is the test
+// of a word where a task is made, becomes ready or
+// gets its turn. With it set, the clock is read
+// there.
+
+fn reportOn(): Bool =
+  let m = mainState()
+  m != 0 and sndl_load(m + sReport()) == 2
+
+// One more in a count of the report. With threads,
+// under the lock of the schedulers.
+fn count(word: Int) =
+  let m = mainState()
+  sndl_store(m + word, sndl_load(m + word) + 1)
+
+// The task `t` got its turn at `now`: how long it
+// was ready.
+fn noteWait(s: Int, t: Int, now: Int) =
+  let m = mainState()
+  let at = sndl_load(t + tReadyAt())
+  sndl_store(t + tReadyAt(), 0)
+  sndl_store(s + sTurnAt(), now)
+  // the root of a thread that only runs the tasks
+  // of others is no task of the program
+  if at == 0 or (t == sndl_load(s + sRoot()) and s != m) then return
+  if now - at > sndl_load(m + sWaitMax()) then
+    sndl_store(m + sWaitMax(), now - at)
+    sndl_store(m + sWaitTask(), sndl_load(t + tNo()))
+
+// The turn of the task `t` is over at `now`.
+fn noteTurn(s: Int, t: Int, now: Int) =
+  let m = mainState()
+  let at = sndl_load(s + sTurnAt())
+  sndl_store(s + sTurnAt(), 0)
+  if at == 0 or (t == sndl_load(s + sRoot()) and s != m) then return
+  if now - at > sndl_load(m + sTurnMax()) then
+    sndl_store(m + sTurnMax(), now - at)
+    sndl_store(m + sTurnTask(), sndl_load(t + tNo()))
+
+// Whether they are asked for.
+fn schedAsked(): Bool =
+  rtGetenv(sndl_strword("SNDL_SCHED") + 16) != 0
+
+/// The lines of the report, at the end of the
+/// program, when they are asked for.
+pub fn rtSchedReport() =
+  if not schedAsked() then return
+  rtOutFlush()
+  let m = mainState()
+  if m == 0 then
+    rtWrite(2, rtLit("sched: threads 1, tasks 0\n"))
+    return
+  schedIn()
+  // the turn of the task that ends the program
+  let s = rtSched()
+  noteTurn(s, sndl_load(s + sCur()), rtMonotonic())
+  let threads = 1 + sndl_load(m + sPoolCount()) + sndl_load(m + sOwnCount())
+  let tasks = sndl_load(m + sTasks())
+  let taken = sndl_load(m + sTaken())
+  let blocks = sndl_load(m + sBlocks())
+  let turn = sndl_load(m + sTurnMax())
+  let turnTask = sndl_load(m + sTurnTask())
+  let wait = sndl_load(m + sWaitMax())
+  let waitTask = sndl_load(m + sWaitTask())
+  schedOut()
+  rtWrite(2, rtLit("sched: threads "))
+  rtWriteInt(2, threads)
+  rtWrite(2, rtLit(", tasks "))
+  rtWriteInt(2, tasks)
+  rtWrite(2, rtLit(", taken over "))
+  rtWriteInt(2, taken)
+  rtWrite(2, rtLit(", background "))
+  rtWriteInt(2, blocks)
+  rtWrite(2, rtLit("\nsched: longest turn "))
+  writeMs(turn)
+  rtWrite(2, rtLit(" ms, task "))
+  rtWriteInt(2, turnTask)
+  rtWrite(2, rtLit("\nsched: longest ready wait "))
+  writeMs(wait)
+  rtWrite(2, rtLit(" ms, task "))
+  rtWriteInt(2, waitTask)
+  rtWrite(2, rtLit("\n"))
+
+// Nanoseconds as milliseconds with three places.
+fn writeMs(ns: Int) =
+  let us = ns / 1000
+  rtWriteInt(2, us / 1000)
+  rtWrite(2, rtLit("."))
+  let r = us % 1000
+  if r < 100 then rtWrite(2, rtLit("0"))
+  if r < 10 then rtWrite(2, rtLit("0"))
+  rtWriteInt(2, r)
+
+// The pool that provides `Async` here, or 0.
+fn poolHere(): Int =
+  let m = mainState()
+  if m == 0 then return 0
+  let table = sndl_load(m + sPoolTable())
+  if table == 0 then return 0
+  let eff = sndl_effect_async()
+  var h = sndl_load(sndl_handlers())
+  while h != 0
+    if sndl_load(h + 16) == 4 and sndl_load(h + 24) == eff then
+      let o = sndl_load(h + 8)
+      return if sndl_load(o + 8) == table then o else 0
+    h = sndl_load(h)
+  0
+
+/// Whether a task started here may run on another
+/// thread.
+pub fn rtPooled(): Bool = poolHere() != 0
+
+/// Whether a new task may run on another thread: a
+/// pool of one thread shares nothing.
+pub fn rtPoolShares(): Bool =
+  let o = poolHere()
+  o != 0 and sndl_load(o + 16) > 1
+
+// The scheduler a new task goes to. Under a pool it
+// is the thread that makes the task, when that is
+// one of the pool's: a task that passes items to
+// its maker runs beside it, and an idle thread
+// takes the task over when the maker goes on
+// running (takeOver, wakeTaker). From a thread that
+// is not of the pool it is the thread with the
+// least load. The load of a thread is its ready
+// tasks, and one more while it runs a task: a task
+// that waits is no work. Threads with the same load
+// take turns, from the one after the last choice.
+// Read under the lock of the schedulers.
+fn homeFor(s: Int, o: Int): Int =
+  if o == 0 then return s
+  let m = mainState()
+  let n = sndl_load(o + 16)
+  let mine = sndl_load(s + sSlot())
+  if n == 1 or (mine != 0 and mine <= n) then return s
+  let have = sndl_load(m + sPoolCount()) + 1
+  let k = if n < have then n else have
+  let turn = sndl_load(m + sPoolNext()) % k
+  var best = 0
+  var least = 0
+  var at = 0
+  var i = 0
+  while i < k
+    let j = (turn + i) % k
+    let c = poolSched(m, j)
+    if c != 0 then
+      let load = sndl_load(c + sCount()) + sndl_load(c + sBusy())
+      if best == 0 or load < least then
+        best = c
+        least = load
+        at = j
+      if load == 0 then break
+    i += 1
+  sndl_store(m + sPoolNext(), at + 1)
+  if best == 0 then s else best
+
+// A thread that was woken to take a task over has
+// work: the next one may be woken.
+fn lookedFor(s: Int) =
+  let m = mainState()
+  if m != 0 and sndl_load(m + sLooking()) == s then
+    sndl_store(m + sLooking(), 0)
+    wakeNext(m)
+
+// No wake is under way any more: tasks that were
+// left while it was may need one.
+fn wakeNext(m: Int) =
+  let have = sndl_load(m + sPoolCount()) + 1
+  var j = 0
+  while j < have and sndl_load(m + sLooking()) == 0
+    let v = poolSched(m, j)
+    if v != 0 then wakeTaker(v)
+    j += 1
+
+// The scheduler of thread `j` of the pool, 0 for
+// the main thread: 0 until the thread has one.
+fn poolSched(m: Int, j: Int): Int =
+  if j == 0 then m
+  else sndl_atomic_load(sndl_load(m + sPool()) + 16 * (j - 1) + 8)
+
+// The records of `with` on a chain, copied in their
+// order: a region of `with` may end before a task
+// started in it.
+pub fn copyProviders(from: Int, far: Bool): Int =
+  var first = 0
+  var last = 0
+  var h = from
+  while h != 0
+    // a handler of this task takes nothing of another
+    if sndl_load(h + 16) == 4 and not rtIsToHandler(sndl_load(h + 8)) then
+      let r = zeroed(32)
+      sndl_store(r + 8, sndl_load(h + 8))
+      if far then rtCross(sndl_load(h + 8))
+      sndl_inc_c(sndl_load(h + 8))
+      sndl_store(r + 16, 4)
+      sndl_store(r + 24, sndl_load(h + 24))
+      if last == 0 then first = r else sndl_store(last, r)
+      last = r
+    h = sndl_load(h)
+  first
+
+// The first code of a task, on its own stack: its
+// block, under a catcher. A bug, or a cancel, of
+// the block ends the task here. It gives no exit:
+// the loop reads what the block gave.
+pub fn rtTaskMain(entry: Int): Int =
+  let t = sndl_load(entry + 24)
+  sndl_try_again(t + tOut(), sndl_load(t + tFn()), sndl_load(t + tArg()))
+  sndl_store(rtSched() + sAsync(), asyncHere())
+  0
+
+// A task that is over, off the lists, with its
+// stack and its memory given back. The thread that
+// started it made the memory, so it goes back to all
+// threads: else that one takes new memory for each
+// task (heap.sndl).
+fn taskFree(s: Int, t: Int) =
+  let far = threadsOn()
+  let nx = sndl_load(t + tNext())
+  let pv = sndl_load(t + tPrev())
+  if pv == 0 then sndl_store(s + sFirst(), nx) else sndl_store(pv + tNext(), nx)
+  if nx == 0 then sndl_store(s + sLast(), pv) else sndl_store(nx + tPrev(), pv)
+  if sndl_load(s + sFirst()) == 0 then sndl_store(s + sNextNo(), 1)
+  rtGenFree(t)
+  if sndl_load(t + tOwn()) != 0 then
+    sndl_store(s + sOwnUse(), sndl_load(s + sOwnUse()) - 1)
+  sndl_dec_c(sndl_load(t + tFn()))
+  var h = sndl_load(t + tChain())
+  while h != 0
+    let nh = sndl_load(h)
+    sndl_dec_c(sndl_load(h + 8))
+    if far then rtFarFree(h) else sndl_free(h)
+    h = nh
+  rtRecFree(t)
+
+// ---- the ready tasks
+
+// How many tasks are ready. Another thread may
+// add one, so the count is read under the lock.
+fn readyCount(s: Int): Int =
+  schedIn()
+  let n = sndl_load(s + sCount())
+  schedOut()
+  n
+
+// The ring of a thread is also written by a wake
+// from another thread, which then wakes the
+// thread if it sleeps.
+fn pushReady(s: Int, t: Int) =
+  schedIn()
+  pushIn(s, t)
+  notIdle(s)
+  if s != sndl_load(sndl_sched()) and sndl_load(s + sWoken()) == 0 then
+    sndl_store(s + sWoken(), 1)
+    hostWake(sndl_load(s + sWakeWrite()))
+  schedOut()
+
+// A thread that slept with nothing to wait for
+// has a task, or is awake.
+fn notIdle(s: Int) =
+  if sndl_load(s + sIdle()) == 0 then return
+  sndl_store(s + sIdle(), 0)
+  let m = mainState()
+  sndl_store(m + sSleepers(), sndl_load(m + sSleepers()) - 1)
+
+fn pushIn(s: Int, t: Int) =
+  sndl_store(t + tState(), stReady())
+  if reportOn() then sndl_store(t + tReadyAt(), rtMonotonic())
+  let n = sndl_load(s + sCount())
+  let cap = sndl_load(s + sCap())
+  if n == cap then growReady(s)
+  let c = sndl_load(s + sCap())
+  let at = (sndl_load(s + sHead()) + n) % c
+  sndl_store(sndl_load(s + sReady()) + 8 * at, t)
+  sndl_store(s + sCount(), n + 1)
+
+fn growReady(s: Int) =
+  let old = sndl_load(s + sReady())
+  let cap = sndl_load(s + sCap())
+  let head = sndl_load(s + sHead())
+  let to = if cap == 0 then 16 else 2 * cap
+  let p = zeroed(8 * to)
+  var i = 0
+  while i < cap
+    sndl_store(p + 8 * i, sndl_load(old + 8 * ((head + i) % cap)))
+    i += 1
+  if old != 0 then sndl_free(old)
+  sndl_store(s + sReady(), p)
+  sndl_store(s + sCap(), to)
+  sndl_store(s + sHead(), 0)
+
+// Takes the ready task at place `i`; the others
+// keep their order.
+fn takeReady(s: Int, i: Int): Int =
+  let p = sndl_load(s + sReady())
+  let cap = sndl_load(s + sCap())
+  let head = sndl_load(s + sHead())
+  let t = sndl_load(p + 8 * ((head + i) % cap))
+  var k = i
+  while k > 0
+    sndl_store(p + 8 * ((head + k) % cap),
+      sndl_load(p + 8 * ((head + k - 1) % cap)))
+    k -= 1
+  sndl_store(s + sHead(), (head + 1) % cap)
+  sndl_store(s + sCount(), sndl_load(s + sCount()) - 1)
+  t
+
+// ---- the scheduler in force
+
+/// The object of `deterministic` that provides
+/// `Async` here, or 0 for the program's own
+/// scheduler.
+pub fn asyncHere(): Int =
+  let table = sndl_load(rtSched() + sSeedTable())
+  if table == 0 then return 0
+  let eff = sndl_effect_async()
+  var h = sndl_load(sndl_handlers())
+  while h != 0
+    if sndl_load(h + 16) == 4 and sndl_load(h + 24) == eff then
+      let o = sndl_load(h + 8)
+      return if sndl_load(o + 8) == table then o else 0
+    h = sndl_load(h)
+  0
+
+// The words of an object of `deterministic`:
+// [header][table][seed][state][base].
+pub fn seedOf(o: Int): Int = if o == 0 then 0 else sndl_load(o + 16)
+
+// The place of the next task among `n` ready ones.
+// The numbers are those of the interpreter.
+fn pickIndex(o: Int, n: Int): Int =
+  if n <= 1 or seedOf(o) == 0 then return 0
+  var x = sndl_load(o + 24)
+  x = x ^ (x >> 12)
+  x = x ^ (x << 25)
+  x = x ^ (x >> 27)
+  sndl_store(o + 24, x)
+  let y = (x *% 2685821657736338717) >> 33
+  let k = y % n
+  if k < 0 then k + n else k
+
+// ---- the points
+
+// A cancel that waits lands here, outside a
+// shield.
+fn cancelDue(t: Int): Bool =
+  sndl_atomic_load(t + tCancel()) == 1 and sndl_atomic_load(t + tShield()) == 0
+
+// The cancel lands: the cleanups of the task run.
+fn landCancel(t: Int) =
+  sndl_atomic_store(t + tCancel(), 2)
+  sndl_store(sndl_bug_atts(), if rtEnding() then endAtts() else 0)
+  let msg = rtCancelMsg()
+  sndl_inc_c(msg)
+  sndl_bug_again(msg)
+
+/// The start of a point of suspension: a cancel
+/// that waits lands before the operation, and a
+/// bug of a task of a scope is raised in its block.
+pub fn rtPoint() =
+  if rtInterrupted() then rtInterruptSee()
+  landHere(rtCurrent())
+
+fn landHere(t: Int) =
+  if cancelDue(t) then landCancel(t)
+  let g = sndl_atomic_load(t + tBug())
+  if g != 0 then
+    sndl_atomic_store(t + tBug(), 0)
+    raiseScopeBug(g)
+
+/// Whether a cancel or the bug of a scope makes the
+/// running task leave where it stands.
+pub fn rtMustLeave(): Bool = mustLeave(rtCurrent())
+
+fn mustLeave(t: Int): Bool = cancelDue(t) or sndl_atomic_load(t + tBug()) != 0
+
+/// The end of a point that need not wait: a
+/// scheduler with a seed may run another task
+/// first. `item` is an object the task got and
+/// would lose to a cancel, or 0.
+pub fn rtPointDone(item: Int) =
+  let s = rtSched()
+  if readyCount(s) == 0 then return
+  if seedOf(asyncHere()) == 0 then return
+  let t = sndl_load(s + sCur())
+  goOnLater(s, t, item)
+
+/// The same for an operation that stays done: a
+/// cancel waits for the next point.
+pub fn rtPointStays() =
+  let s = rtSched()
+  if readyCount(s) == 0 then return
+  if seedOf(asyncHere()) == 0 then return
+  letOthers(s, sndl_load(s + sCur()))
+  rtPollNext()
+
+// The running task at the back of the queue.
+fn letOthers(s: Int, t: Int) =
+  sndl_store(t + tHow(), howValue())
+  pushReady(s, t)
+  switchOut(s, t)
+
+fn goOnLater(s: Int, t: Int, item: Int) =
+  letOthers(s, t)
+  if mustLeave(t) then
+    sndl_dec_c(item)
+    landHere(t)
+
+/// `giveWay()`.
+pub fn rtGiveWay() =
+  rtPoint()
+  let s = rtSched()
+  firePast(s)
+  if readyCount(s) == 0 then
+    // what the task waits for may be on another
+    // thread that has no processor
+    if threadsOn() then rtSpin(63)
+    return
+  goOnLater(s, sndl_load(s + sCur()), 0)
+
+/// The running task waits for `what`, with the
+/// nodes set before (rtWaitOn). Gives how it goes
+/// on: `howValue` or `howClosed`; the value is
+/// `rtGiven()`. A cancel or a bug leaves from here.
+/// `flag` 1 says that the value is an object.
+pub fn rtWait(what: Int, flag: Int): Int =
+  let t = rtCurrent()
+  let how = waitFor(t, what)
+  if mustLeave(t) then
+    if how == howValue() and flag == 1 then sndl_dec_c(sndl_load(t + tGive()))
+    landHere(t)
+  how
+
+/// The same for a `select`: gives the place of the
+/// node whose operation was done; whether by a
+/// close is `rtGivenClosed()`. Once it is done, a
+/// cancel or a bug waits for the next point, so
+/// that no item is lost.
+pub fn rtWaitArms(what: Int): Int =
+  let t = rtCurrent()
+  sndl_store(t + tArm(), -1)
+  let _ = waitFor(t, what)
+  let a = sndl_load(t + tArm())
+  if a < 0 then landHere(t)
+  a
+
+pub fn rtGivenClosed(): Bool = sndl_load(rtCurrent() + tHow()) == howClosed()
+
+/// Whether the arm of a `select` gave an object.
+pub fn rtGivenFlag(): Int = sndl_load(rtCurrent() + tArmFlag())
+
+fn waitFor(t: Int, what: Int): Int =
+  let s = rtSched()
+  schedIn()
+  // a cancel or a bug from another thread that came
+  // since the point finds no task that waits, so
+  // it is looked for once more under the lock
+  if mustLeave(t) then
+    dropNodes(t)
+    schedOut()
+    return howClosed()
+  sndl_store(t + tState(), stWaiting())
+  sndl_store(t + tWhat(), what)
+  sndl_store(t + tGive(), 0)
+  switchOut(s, t)
+  schedOut()
+  let how = sndl_load(t + tHow())
+  if how == howNewBug() then sndl_bug_take(sndl_load(t + tGive()))
+  how
+
+/// The running task waits until another task of its
+/// thread, which runs the block of the `lazy` value
+/// `l`, is done with it.
+pub fn rtLazyWait(l: Int) =
+  let _ = rtWaitOn(nodeLazy(), l, 0)
+  let _ = rtWait(rtLit("a lazy value"), 0)
+
+/// The tasks of this thread that wait for the `lazy`
+/// value `l` go on.
+pub fn rtLazyWake(l: Int) =
+  let s = sndl_load(sndl_sched())
+  if s == 0 then return
+  // under the lock: another thread may take a task
+  // that has not run out of the list
+  schedIn()
+  lazyWake(sndl_load(s + sRoot()), l)
+  var t = sndl_load(s + sFirst())
+  while t != 0
+    let next = sndl_load(t + tNext())
+    lazyWake(t, l)
+    t = next
+  schedOut()
+
+fn lazyWake(t: Int, l: Int) =
+  if not isWaiting(t) or waitsForTasks(t) then return
+  let n = sndl_load(t + tNodes())
+  if sndl_load(n) == nodeLazy() and sndl_load(n + 16) == l then
+    rtWakeNode(n, howValue(), 0)
+
+/// The running task waits until a task of its
+/// group wakes it. Nothing leaves from here.
+pub fn rtWaitTasks() =
+  let s = rtSched()
+  let t = sndl_load(s + sCur())
+  sndl_store(t + tState(), stWaiting())
+  sndl_store(t + tWhat(), rtLit("its tasks"))
+  switchOut(s, t)
+
+/// What the wait gave.
+pub fn rtGiven(): Int = sndl_load(rtCurrent() + tGive())
+
+/// A bug raised again, with what was attached to
+/// it.
+pub fn rtRaise(msg: Int, atts: Int) =
+  sndl_store(sndl_bug_atts(), atts)
+  sndl_bug_again(msg)
+
+/// A bug that no one learns of.
+pub fn dropBug(msg: Int, atts: Int) =
+  sndl_dec_c(msg)
+  if atts != 0 and atts != endAtts() then sndl_free(atts)
+
+/// Makes a waiting task ready, with what it gets.
+pub fn rtWake(t: Int, how: Int, give: Int) =
+  schedIn()
+  if sndl_load(t + tState()) == stWaiting() then
+    dropNodes(t)
+    sndl_store(t + tHow(), how)
+    sndl_store(t + tGive(), give)
+    pushReady(sndl_load(t + tHome()), t)
+  schedOut()
+
+/// The operation of the node `x` is done: its task
+/// goes on.
+pub fn rtWakeNode(x: Int, how: Int, give: Int) =
+  schedIn()
+  wakeNode(x, how, give)
+  schedOut()
+
+fn wakeNode(x: Int, how: Int, give: Int) =
+  let t = sndl_load(x + 8)
+  if isWaiting(t) then
+    sndl_store(t + tArm(), (x - sndl_load(t + tNodes())) / nodeBytes())
+    sndl_store(t + tArmFlag(), if sndl_load(x) == nodeReceive() and give != 0
+      then itemFlag(sndl_load(x + 16)) else 0)
+  rtWake(t, how, give)
+
+/// Whether a task waits for the tasks of a group
+/// it opened.
+pub fn waitsForTasks(t: Int): Bool =
+  sndl_load(t + tState()) == stWaiting() and sndl_load(t + tNodeCount()) == 0
+
+pub fn isWaiting(t: Int): Bool = sndl_load(t + tState()) == stWaiting()
+
+/// Cancels a task: the tasks of its groups first.
+/// A task that waits at a point goes on there; one
+/// that waits for its tasks goes on when they are
+/// over.
+pub fn rtCancelTask(t: Int) =
+  schedIn()
+  if sndl_atomic_load(t + tCancel()) == 0 then
+    sndl_atomic_store(t + tCancel(), 1)
+    // what a shield protects goes on
+    if sndl_atomic_load(t + tShield()) == 0 then
+      cancelOwned(t)
+      if isWaiting(t) and not waitsForTasks(t) then
+        rtWake(t, howValue(), 0)
+  schedOut()
+
+/// Cancels the main task, from any thread: the
+/// root of another thread's scheduler is no task
+/// of the program.
+pub fn rtCancelMain() = rtCancelTask(sndl_load(rtSharedState() + sRoot()))
+
+/// The state that holds what is one for the
+/// process: the main thread's.
+pub fn rtSharedState(): Int =
+  let m = mainState()
+  if m != 0 then m else rtSched()
+
+/// Whether the running task has a cancel that
+/// lands at its next point.
+pub fn rtCancelWaits(): Bool = cancelDue(rtCurrent())
+
+/// The cancel of the running task lands now, a
+/// `shield` or not.
+pub fn rtCancelHere() = landCancel(rtCurrent())
+
+fn cancelOwned(t: Int) =
+  var g = sndl_load(t + tOwns())
+  while g != 0
+    rtCancelGroup(g)
+    g = sndl_load(g + gNext())
+
+/// Whether a task that `t` starts is canceled
+/// from its start.
+pub fn startsCanceled(t: Int): Bool =
+  sndl_atomic_load(t + tCancel()) == 1 and sndl_atomic_load(t + tShield()) == 0
+
+// ---- the switch
+
+// Leaves the running task until the loop picks it
+// again. The chain of handlers and the messages of
+// a walk are the task's own.
+fn switchOut(s: Int, t: Int) =
+  // in a function that C called, with the frames of
+  // C above it on this thread's stack (foreign.sndl)
+  if rtCallbackKeeps() then
+    let _ = rtBug(rtLit(
+      "a function that C called on the main thread waits or runs tasks while other threads run tasks"))
+  sndl_store(s + sAsync(), asyncHere())
+  let h = sndl_load(sndl_handlers())
+  let a = sndl_load(sndl_bug_atts())
+  // the locks it holds wait with it (lock.sndl)
+  let held = rtHeldAny()
+  if held then rtHeldRest(t)
+  if t == sndl_load(s + sRoot()) then runOthers(s, t)
+  else
+    // the record of the task as the nearest handler
+    sndl_store(sndl_handlers(), t)
+    let d = schedLeave()
+    let _ = sndl_perform(waitOp(), waitOp())
+    schedBack(d)
+  sndl_store(sndl_handlers(), h)
+  sndl_store(sndl_bug_atts(), a)
+  // with the lock of the schedulers free, since a
+  // thread that holds one of these may need it
+  if held then
+    let d = schedLeave()
+    rtHeldAgain(t)
+    schedBack(d)
+
+// The loop: runs the ready tasks, on the stack of
+// the root, until the root is picked.
+fn runOthers(s: Int, root: Int) =
+  schedIn()
+  let report = reportOn()
+  if report then noteTurn(s, root, rtMonotonic())
+  loop
+    let t = pickNext(s)
+    sndl_store(t + tState(), stRunning())
+    sndl_store(s + sCur(), t)
+    if report then noteWait(s, t, rtMonotonic())
+    if t == root then
+      schedOut()
+      return
+    sndl_store(t + tFresh(), 0)
+    let d = schedLeave()
+    if rtTaskStack(t) then
+      let _ = sndl_gen_next(t)
+    else noStack(t)
+    // the stacks that a bug of the task left go back
+    // to the threads that wait for them (cont.sndl)
+    rtFreeLate()
+    schedBack(d)
+    if report then noteTurn(s, t, rtMonotonic())
+    if sndl_load(t + 40) != 0 then
+      sndl_store(s + sCur(), root)
+      taskEnds(t)
+      taskFree(s, t)
+
+// A task that gets no stack ends by that bug, before
+// its first line: its group then cancels the others
+// and waits for them, as for any bug of a task.
+fn noStack(t: Int) =
+  rtItemDrop(t)
+  sndl_store(t + tOut(), rtLit("the stack is full"))
+  sndl_store(t + tOut() + 8, 0)
+  sndl_store(t + tOut() + 16, -1)
+  sndl_store(t + 40, 1)
+
+// The next task to run. When none is ready the
+// time goes on to the next timer: at once for the
+// virtual time, by a wait for the clock. While a
+// task waits for a descriptor, that wait is one
+// `poll` over the descriptors.
+fn pickNext(s: Int): Int =
+  sndl_store(s + sBusy(), 0)
+  loop
+    if rtInterrupted() then rtInterruptSee()
+    firePast(s)
+    if sndl_load(s + sFdCount()) > 0 then
+      // tasks that never wait do not keep a task
+      // from its input
+      let k = sndl_load(s + sTurns()) + 1
+      sndl_store(s + sTurns(), k)
+      if k % 32 == 0 then lookFds(s, 0)
+    let n = sndl_load(s + sCount())
+    if n > 0 then
+      lookedFor(s)
+      sndl_store(s + sBusy(), 1)
+      return takeReady(s, pickIndex(sndl_load(s + sAsync()), n))
+    // nothing to run here: a task that waits on
+    // another thread for its first turn comes over
+    if takeOver(s) then continue
+    if sndl_load(s + sPatient()) != 0 then
+      // a moment: some turns of a waiting loop, with
+      // the lock free
+      let d = schedLeave()
+      var turn = 0
+      while turn < 64
+        rtSpin(turn)
+        turn += 1
+      schedBack(d)
+      continue
+    if fireVirtual(s) then continue
+    if sndl_load(s + sFdCount()) > 0 or sndl_load(s + sWakeRead()) != 0 then
+      // until a descriptor is ready, the next
+      // timer is due, a signal comes, or another
+      // thread wakes a task of this one
+      if sleepsIdle(s) then return deadlock(s)
+      sndl_store(s + sAsleep(), 1)
+      lookFds(s, realWaitMs(s))
+      sndl_store(s + sAsleep(), 0)
+      notIdle(s)
+      continue
+    if waitReal(s) then continue
+    return deadlock(s)
+
+// A thread of the pool with no ready task takes one
+// over from another: a task that has not run yet,
+// from the thread with the highest load that has
+// one. Only a thread that cannot start the task now
+// gives one: it runs a task, or has a second one
+// ready. The task has run nowhere, so it has no
+// stack in use, no wait and no count of a thread:
+// it changes its home, its place in the list of
+// tasks and its place among the ready ones, all
+// under the lock of the schedulers, which the
+// caller holds. What it starts with was marked at
+// its making. Whether a task came.
+fn takeOver(s: Int): Bool =
+  let mine = sndl_load(s + sSlot())
+  if mine == 0 then return false
+  let m = mainState()
+  if m == 0 or sndl_load(m + sPool()) == 0 then return false
+  if sndl_load(m + sLooking()) == s then sndl_store(m + sLooking(), 0)
+  // The newest task of a thread is left to it at
+  // the first look: its maker often turns to it at
+  // once, as one that reads what the task sends.
+  // The thread looks again a moment later.
+  let all = sndl_load(s + sPatient()) != 0
+  sndl_store(s + sPatient(), 0)
+  var left = false
+  let have = sndl_load(m + sPoolCount()) + 1
+  var from = 0
+  var place = 0
+  var most = 1
+  var j = 0
+  while j < have
+    let v = poolSched(m, j)
+    if v != 0 and v != s then
+      let load = sndl_load(v + sCount()) + sndl_load(v + sBusy())
+      if load > most then
+        let i = freshAt(v, mine, all)
+        if i >= 0 then
+          from = v
+          place = i
+          most = load
+        else if not all and freshAt(v, mine, true) >= 0 then left = true
+    j += 1
+  if from == 0 then
+    if left then sndl_store(s + sPatient(), 1)
+    return false
+  let t = takeReady(from, place)
+  let nx = sndl_load(t + tNext())
+  let pv = sndl_load(t + tPrev())
+  if pv == 0 then sndl_store(from + sFirst(), nx) else sndl_store(pv + tNext(), nx)
+  if nx == 0 then sndl_store(from + sLast(), pv) else sndl_store(nx + tPrev(), pv)
+  let last = sndl_load(s + sLast())
+  sndl_store(t + tPrev(), last)
+  sndl_store(t + tNext(), 0)
+  if last == 0 then sndl_store(s + sFirst(), t) else sndl_store(last + tNext(), t)
+  sndl_store(s + sLast(), t)
+  sndl_store(t + tHome(), s)
+  pushIn(s, t)
+  if reportOn() then count(sTaken())
+  // more of them, there or on another thread: the
+  // next idle thread comes
+  wakeNext(m)
+  true
+
+// A thread got a task that it cannot start now: an
+// idle thread of the pool is woken to take it over,
+// one at a time. The thread that comes wakes the
+// next when it leaves more behind. The wake takes
+// longer than a short task, so a maker that turns
+// to its tasks at once runs them itself. Under the
+// lock of the schedulers.
+fn wakeTaker(v: Int) =
+  let m = mainState()
+  if m == 0 or sndl_load(m + sPool()) == 0 then return
+  if sndl_load(m + sLooking()) != 0 then return
+  if sndl_load(v + sCount()) + sndl_load(v + sBusy()) < 2 then return
+  let have = sndl_load(m + sPoolCount()) + 1
+  var j = 0
+  while j < have
+    let c = poolSched(m, j)
+    if c != 0 and c != v and sndl_load(c + sAsleep()) != 0
+        and sndl_load(c + sWoken()) == 0 and freshAt(v, j + 1, true) >= 0 then
+      sndl_store(m + sLooking(), c)
+      sndl_store(c + sWoken(), 1)
+      hostWake(sndl_load(c + sWakeWrite()))
+      return
+    j += 1
+
+// The place of the first ready task of `v` that
+// has not run and that thread `mine` of the pool
+// may run, or -1. A pool of fewer threads than the
+// process has keeps its tasks on its first ones.
+fn freshAt(v: Int, mine: Int, newest: Bool): Int =
+  let n = sndl_load(v + sCount())
+  let p = sndl_load(v + sReady())
+  let cap = sndl_load(v + sCap())
+  let head = sndl_load(v + sHead())
+  let end = if newest then n else n - 1
+  var i = 0
+  while i < end
+    let t = sndl_load(p + 8 * ((head + i) % cap))
+    if sndl_load(t + tFresh()) >= mine then return i
+    i += 1
+  -1
+
+// Before a thread sleeps while others run: with
+// no descriptor and no timer it has nothing to
+// wait for but a wake. When every thread sleeps
+// so, no wake can come: true on the main thread,
+// whose root task gets the bug. Another thread
+// that finds it tells the main one and sleeps.
+fn sleepsIdle(s: Int): Bool =
+  let m = mainState()
+  if m == 0 or sndl_load(m + sThreads()) == 0 then return false
+  if sndl_load(s + sFdCount()) > 0 or realWaitMs(s) >= 0 then return false
+  if s == m and sndl_load(m + sDead()) != 0 then
+    sndl_store(m + sDead(), 0)
+    return true
+  let n = sndl_load(m + sSleepers()) + 1
+  if n == sndl_load(m + sScheds()) and sndl_load(m + sDead()) == 0 then
+    if s == m then return true
+    sndl_store(m + sDead(), 1)
+    if sndl_load(m + sWoken()) == 0 then
+      sndl_store(m + sWoken(), 1)
+      hostWake(sndl_load(m + sWakeWrite()))
+  sndl_store(s + sIdle(), 1)
+  sndl_store(m + sSleepers(), n)
+  false
+
+// Every task waits and no timer is set: a bug in
+// the root task that names the waiting tasks. Its
+// tasks are canceled first, so their cleanups
+// run.
+fn deadlock(s: Int): Int =
+  let root = sndl_load(s + sRoot())
+  if waitsForTasks(root) then
+    // the root goes on when its tasks are over
+    let g = sndl_load(root + tOwns())
+    if g != 0 and rtGroupBug(g, deadlockText(s, root)) then
+      return pickNext(s)
+  let msg = deadlockText(s, root)
+  dropNodes(root)
+  sndl_store(root + tHow(), howNewBug())
+  sndl_store(root + tGive(), msg)
+  sndl_store(s + sBusy(), 1)
+  root
+
+fn deadlockText(s: Int, root: Int): Int =
+  var m = rtConcat(rtLit("every task waits and no timer is set: "),
+    rtLit("the root task ("))
+  m = joinText(m, sndl_load(root + tWhat()), false)
+  // by number, whichever thread a task is on
+  var last = 0 - 1
+  loop
+    let t = waitingAfter(s, last)
+    if t == 0 then break
+    last = sndl_load(t + tNo())
+    m = joinText(m, rtLit("), task "), false)
+    m = joinText(m, rtShowInt(last), true)
+    m = joinText(m, rtLit(" ("), false)
+    m = joinText(m, sndl_load(t + tWhat()), false)
+  joinText(m, rtLit(")"), false)
+
+// The waiting task of any thread with the least
+// number above `after`, or 0.
+fn waitingAfter(s: Int, after: Int): Int =
+  var best = leastOf(s, after, 0)
+  let main = mainState()
+  if main != 0 and sndl_load(main + sPool()) != 0 then
+    var i = 0
+    while i < sndl_load(main + sPoolCount())
+      let w = sndl_atomic_load(sndl_load(main + sPool()) + 16 * i + 8)
+      if w != 0 then best = leastOf(w, after, best)
+      i += 1
+  if main != 0 and sndl_load(main + sOwn()) != 0 then
+    var i = 0
+    while i < sndl_load(main + sOwnCount())
+      let w = sndl_atomic_load(sndl_load(main + sOwn()) + 16 * i + 8)
+      if w != 0 then best = leastOf(w, after, best)
+      i += 1
+  best
+
+// The same among one thread's tasks and `best`.
+fn leastOf(s: Int, after: Int, best0: Int): Int =
+  var best = best0
+  var t = sndl_load(s + sFirst())
+  while t != 0
+    if isWaiting(t) then
+      let no = sndl_load(t + tNo())
+      if no > after and (best == 0 or no < sndl_load(best + tNo())) then
+        best = t
+    t = sndl_load(t + tNext())
+  best
+
+// `a + b`, with `a` dropped, and `b` when `own`.
+fn joinText(a: Int, b: Int, own: Bool): Int =
+  let r = rtConcat(a, b)
+  sndl_dec_c(a)
+  if own then sndl_dec_c(b)
+  r
+
+// ---- what a task waits on
+//
+// A node for each operation a task waits with: 0
+// its kind, 8 the task (or the group of a time
+// limit), 16 the channel or the heap, 24 the next
+// and 32 the one before in the channel's queue, 40
+// the item sent or the time, 48 the order of a
+// timer, 56 its place in the heap. A task has one
+// node of its own; `select` waits with a block of
+// them, one for each arm, whose kind is 0 for an
+// arm its guard leaves out. A task that goes on
+// takes all of them back.
+
+pub fn nodeBytes(): Int = 64
+pub fn nodeReceive(): Int = 1
+pub fn nodeSend(): Int = 2
+pub fn nodeTimer(): Int = 3
+pub fn nodeLimit(): Int = 4
+// A wait for a descriptor of the system, or on
+// Windows for a handle that can be waited for: 16
+// the descriptor, 24 and 32 the next and the one
+// before among such nodes, 40 the events of
+// `poll` it waits for, 48 its place in the last
+// `poll`.
+pub fn nodeFd(): Int = 5
+/// A task that waits for a `lazy` value.
+pub fn nodeLazy(): Int = 7
+
+/// The running task's own node, set as the only
+/// one it waits with.
+pub fn rtWaitOn(kind: Int, on: Int, value: Int): Int =
+  let t = rtCurrent()
+  let n = t + tNode()
+  sndl_store(t + tNodes(), n)
+  sndl_store(t + tNodeCount(), 1)
+  nodeSet(n, t, kind, on, value)
+
+fn nodeSet(n: Int, t: Int, kind: Int, on: Int, value: Int): Int =
+  sndl_store(n, kind)
+  sndl_store(n + 8, t)
+  sndl_store(n + 16, on)
+  sndl_store(n + 40, value)
+  n
+
+/// Room for the nodes of `n` arms, all of kind 0.
+/// It is freed when the task goes on.
+pub fn rtArmNodes(n: Int) =
+  let t = rtCurrent()
+  sndl_store(t + tNodes(), zeroed(nodeBytes() * n))
+  sndl_store(t + tNodeCount(), n)
+
+/// The node of arm `i`, set.
+pub fn rtWaitArm(i: Int, kind: Int, on: Int, value: Int): Int =
+  let t = rtCurrent()
+  nodeSet(sndl_load(t + tNodes()) + nodeBytes() * i, t, kind, on, value)
+
+// Takes back every node a task waits with.
+fn dropNodes(t: Int) =
+  let first = sndl_load(t + tNodes())
+  let n = sndl_load(t + tNodeCount())
+  var i = 0
+  while i < n
+    let x = first + nodeBytes() * i
+    let k = sndl_load(x)
+    if k == nodeReceive() or k == nodeSend() then chanUnlink(x)
+    if k == nodeTimer() then timerOff(x)
+    if k == nodeFd() then fdUnlink(x)
+    i += 1
+  sndl_store(t + tNodeCount(), 0)
+  if n > 0 and first != t + tNode() then sndl_free(first)
+
+// ---- waits for a descriptor
+//
+// A read of the console or of a pipe that has
+// nothing yet does not hold up the other tasks:
+// its task waits with a node, and the loop asks
+// the system about all of them at once.
+
+/// Whether the running task is the only one, so a
+/// call of the system may as well wait itself.
+pub fn rtAlone(): Bool = sndl_load(rtSched() + sFirst()) == 0
+
+/// The running task waits until `poll` reports one
+/// of `events` for the descriptor. A point: a
+/// cancel leaves from here. The caller asks again
+/// after it, since another task may have been
+/// first.
+pub fn rtWaitFd(fd: Int, events: Int, what: Int) =
+  fdLink(rtWaitOn(nodeFd(), fd, events))
+  let _ = rtWait(what, 0)
+
+/// The same, but nothing leaves from here: a
+/// cancel only ends the wait.
+pub fn rtWaitFdStay(fd: Int, events: Int, what: Int) =
+  fdLink(rtWaitOn(nodeFd(), fd, events))
+  let _ = waitFor(rtCurrent(), what)
+
+/// The same as arm `i` of a block of nodes
+/// (rtArmNodes), for a wait on several.
+pub fn rtFdArm(i: Int, fd: Int, events: Int) =
+  fdLink(rtWaitArm(i, nodeFd(), fd, events))
+
+/// The running task waits with the nodes it has
+/// set. Nothing leaves from here: a cancel only
+/// ends the wait, and lands at the next point.
+pub fn rtWaitStay(what: Int) =
+  let _ = waitFor(rtCurrent(), what)
+
+/// Notes the program the running task waits for,
+/// or 0.
+pub fn rtChildIs(pid: Int) = sndl_store(rtCurrent() + tChild(), pid)
+
+/// The program the running task waits for, or 0.
+pub fn rtChild(): Int = sndl_load(rtCurrent() + tChild())
+
+/// The programs that tasks of any thread wait
+/// for: writes up to `most` of them from `to` on
+/// and gives how many there are. One walk under
+/// the lock of the schedulers: a task may change
+/// its thread or end between two walks.
+pub fn rtChildren(to: Int, most: Int): Int =
+  schedIn()
+  let s = rtSched()
+  let m = mainState()
+  let root = sndl_load((if m != 0 then m else s) + sRoot())
+  var n = 0
+  if root != 0 then n = childOf(root, to, most, n)
+  if m == 0 or sndl_load(m + sPool()) == 0 then
+    n = childrenOf(s, to, most, n)
+  else
+    var j = 0
+    while j <= sndl_load(m + sPoolCount())
+      let v = poolSched(m, j)
+      if v != 0 then n = childrenOf(v, to, most, n)
+      j += 1
+  schedOut()
+  n
+
+fn childrenOf(s: Int, to: Int, most: Int, n0: Int): Int =
+  var n = n0
+  var t = sndl_load(s + sFirst())
+  while t != 0
+    n = childOf(t, to, most, n)
+    t = sndl_load(t + tNext())
+  n
+
+fn childOf(t: Int, to: Int, most: Int, n: Int): Int =
+  let pid = sndl_load(t + tChild())
+  if pid == 0 then return n
+  if n < most then sndl_store(to + 8 * n, pid)
+  n + 1
+
+fn fdLink(x: Int) =
+  let s = rtSched()
+  let first = sndl_load(s + sFds())
+  sndl_store(x + 24, first)
+  sndl_store(x + 32, 0)
+  if first != 0 then sndl_store(first + 32, x)
+  sndl_store(s + sFds(), x)
+  sndl_store(s + sFdCount(), sndl_load(s + sFdCount()) + 1)
+
+fn fdUnlink(x: Int) =
+  let s = sndl_load(sndl_load(x + 8) + tHome())
+  let nx = sndl_load(x + 24)
+  let pv = sndl_load(x + 32)
+  if pv == 0 then sndl_store(s + sFds(), nx) else sndl_store(pv + 24, nx)
+  if nx != 0 then sndl_store(nx + 32, pv)
+  sndl_store(s + sFdCount(), sndl_load(s + sFdCount()) - 1)
+
+// One `poll` over the descriptors that tasks wait
+// for, for at most `ms` milliseconds, or with no
+// limit when `ms` is -1. The tasks whose
+// descriptor has something go on.
+fn lookFds(s: Int, ms: Int) =
+  let n = sndl_load(s + sFdCount())
+  // the descriptor that wakes the thread is the
+  // first: Windows waits for 63 at most
+  let wake = sndl_load(s + sWakeRead())
+  let base = if wake != 0 then 1 else 0
+  // a struct pollfd each: the descriptor (4
+  // bytes), the events (2), what came (2)
+  let p = rtStrNew(8 * (n + 1))
+  var x = sndl_load(s + sFds())
+  var i = base
+  while x != 0
+    sndl_store(p + 16 + 8 * i, sndl_load(x + 16) + sndl_load(x + 40) * 4294967296)
+    sndl_store(x + 48, i)
+    i += 1
+    x = sndl_load(x + 24)
+  if wake != 0 then sndl_store(p + 16, hostWakeFd(wake))
+  let d = schedLeave()
+  let came = hostPoll(p + 16, n + base, ms)
+  schedBack(d)
+  if came > 0 then
+    if wake != 0 and sndl_load(p + 16) / 281474976710656 != 0 then
+      hostWakeTaken(wake)
+      sndl_store(s + sWoken(), 0)
+    // a task that goes on takes its nodes out of
+    // the list, so the walk starts anew
+    loop
+      x = sndl_load(s + sFds())
+      while x != 0 and not fdCame(p, x)
+        x = sndl_load(x + 24)
+      if x == 0 then break
+      sndl_store(p + 16 + 8 * sndl_load(x + 48), 0)
+      rtWakeNode(x, howValue(), 0)
+  sndl_dec_c(p)
+
+fn fdCame(p: Int, x: Int): Bool =
+  sndl_load(p + 16 + 8 * sndl_load(x + 48)) / 281474976710656 != 0
+
+// ---- shield
+
+/// `shield { }`: a cancel waits until the block
+/// ends.
+@noinline
+pub fn bShield(f: Int, d: Int): Int =
+  let t = rtCurrent()
+  let out = zeroed(24)
+  sndl_atomic_store(t + tShield(), sndl_atomic_load(t + tShield()) + 1)
+  sndl_try_again(out, f, 0)
+  let v = sndl_load(out)
+  let att = sndl_load(out + 8)
+  let x = sndl_load(out + 16)
+  sndl_free(out)
+  // under the lock, so that a cancel from another
+  // thread sees the shield or is seen here
+  schedIn()
+  sndl_atomic_store(t + tShield(), sndl_atomic_load(t + tShield()) - 1)
+  schedOut()
+  if cancelDue(t) then
+    if x == -1 then dropBug(v, att)
+    if x == 0 and flagBy(d) == 1 then sndl_dec_c(v)
+    dropExit(v, att, x)
+    cancelOwned(t)
+    landCancel(t)
+  if x == -1 then rtRaise(v, att)
+  sndl_leave(v, x, att)
+  0

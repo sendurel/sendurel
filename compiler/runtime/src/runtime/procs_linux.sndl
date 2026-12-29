@@ -1,0 +1,540 @@
+// compiler/runtime/src/runtime/procs_linux.sndl
+// The processors a program may use, on Linux,
+// for `threadPool()` (sched.sndl,
+// bPoolProcessors), and the facts of the effect
+// `Host` of std/os (facts.sndl). Two things say
+// the processors, and the smaller counts:
+//
+// - the processors the process may run on
+//   (`sched_getaffinity`), which is the count of
+//   the machine less what `taskset` or a set of
+//   a container takes away;
+// - the limit of processor time of its control
+//   group, which is how a container gets "1.5
+//   processors": a quota of time in each period.
+//   A fraction counts as the next whole number.
+//
+// The limit is read as the kernel shows it:
+// /proc/self/cgroup names the group of the
+// process, /proc/self/mountinfo says where the
+// groups are mounted, and the files of the group
+// hold the numbers. In the second version of
+// control groups that is `cpu.max` ("max 100000"
+// or "150000 100000": the quota and the period,
+// in microseconds). In the first it is
+// `cpu.cfs_quota_us`, -1 for no limit, and
+// `cpu.cfs_period_us`. A group above may set a
+// smaller limit, so every group up to the mount
+// is read, and both versions when a system has
+// both.
+//
+// The limits of memory and of tasks are read in
+// the same way: `memory.max` and `pids.max`, and
+// `memory.limit_in_bytes` and `pids.max` in the
+// first version.
+//
+// Anything missing or not understood means no
+// limit from there: a program outside a container,
+// or on a kernel with no control groups, gets the
+// count of its processors.
+//
+// SNDL_CGROUP in the environment names a folder
+// that stands for the root of the files: the
+// tests read sample files under it. The count of
+// `sched_getaffinity` stays the real one.
+//
+// A text here is a block of malloc: its length in
+// the first word, its bytes from +8, a 0 after
+// them.
+
+@file:when(build.target.os == Linux)
+
+extern "C"
+  fn sched_getaffinity(pid: Int, size: Int, mask: Int): Int
+
+// The bytes of the mask: 8,192 processors.
+fn maskBytes(): Int = 1024
+
+/// The processors the program may use, or 0 when
+/// the system does not say.
+pub fn hostProcessors(): Int =
+  let n = affinityCount()
+  let limit = wholeOf(groupLimit(limitCpu()))
+  if limit > 0 and (n == 0 or limit < n) then limit else n
+
+// The processors the process may run on, or 0.
+fn affinityCount(): Int =
+  let m = malloc(maskBytes())
+  var n = 0
+  if c32(sched_getaffinity(0, maskBytes(), m)) == 0 then
+    var i = 0
+    while i < maskBytes()
+      var b = sndl_load8(m + i) & 255
+      while b != 0
+        n += b & 1
+        b = b >> 1
+      i += 1
+  free(m)
+  n
+
+// ---- texts
+
+fn textNew(room: Int): Int =
+  let t = malloc(room + 16)
+  sndl_store(t, 0)
+  sndl_store8(t + 8, 0)
+  t
+
+fn textLen(t: Int): Int = sndl_load(t)
+
+// Adds `n` bytes at `p`. The block has the room.
+fn textAdd(t: Int, p: Int, n: Int) =
+  let at = textLen(t)
+  if n > 0 then
+    let _ = memcpy(t + 8 + at, p, n)
+  sndl_store(t, at + n)
+  sndl_store8(t + 8 + at + n, 0)
+
+fn textCut(t: Int, n: Int) =
+  sndl_store(t, n)
+  sndl_store8(t + 8 + n, 0)
+
+// The file named by the text of C at `path`, at
+// most 4 MB of it, or 0.
+fn fileText(path: Int): Int =
+  // O_RDONLY, O_CLOEXEC
+  let fd = c32(open(path, 524288, 0))
+  if fd < 0 then return 0
+  var room = 4096
+  var t = textNew(room)
+  var n = 0
+  loop
+    if n == room then
+      if room >= 4194304 then break
+      let wide = textNew(2 * room)
+      let _ = memcpy(wide + 8, t + 8, n)
+      free(t)
+      t = wide
+      room = 2 * room
+    let k = read(fd, t + 8 + n, room - n)
+    if k <= 0 then break
+    n += k
+  let _ = close(fd)
+  textCut(t, n)
+  t
+
+// Where byte `c` is in [p, end), or `end`.
+fn find(p: Int, end: Int, c: Int): Int =
+  var at = p
+  while at < end and sndl_load8(at) != c
+    at += 1
+  at
+
+// Whether the `n` bytes at `p` are the text of C
+// at `want`.
+fn isWord(p: Int, n: Int, want: Int): Bool =
+  if strlen(want) != n then return false
+  var i = 0
+  while i < n
+    if sndl_load8(p + i) != sndl_load8(want + i) then return false
+    i += 1
+  true
+
+// Whether the list [p, end), with commas between
+// its words, has the text of C at `want`.
+fn hasWord(p: Int, end: Int, want: Int): Bool =
+  var at = p
+  while at < end
+    let stop = find(at, end, 44)
+    if isWord(at, stop - at, want) then return true
+    at = stop + 1
+  false
+
+// The number written at `p`, or -1 when no digit
+// is there, as at `max` and at `-1`.
+fn numberAt(p: Int): Int =
+  var at = p
+  var v = 0
+  while sndl_load8(at) >= 48 and sndl_load8(at) <= 57 and at - p < 18
+    v = v * 10 + sndl_load8(at) - 48
+    at += 1
+  if at == p then -1 else v
+
+// ---- the limit
+
+// The root of the files, as a text with room for
+// `room` bytes more.
+fn rootText(room: Int): Int =
+  let r = rtGetenv(sndl_strword("SNDL_CGROUP") + 16)
+  let n = if r == 0 then 0 else strlen(r)
+  let t = textNew(n + room)
+  if n > 0 then textAdd(t, r, n)
+  t
+
+fn fileUnder(name: Int): Int =
+  let n = strlen(name)
+  let t = rootText(n)
+  textAdd(t, name, n)
+  let f = fileText(t + 8)
+  free(t)
+  f
+
+// The limits there are, by the numbers of the
+// facts (facts.sndl).
+fn limitCpu(): Int = 2
+fn limitMemory(): Int = 3
+fn limitTasks(): Int = 4
+
+// What a group of the first version controls that
+// limits `what`.
+fn controller(what: Int): Int =
+  if what == limitCpu() then sndl_strword("cpu") + 16
+  else if what == limitMemory() then sndl_strword("memory") + 16
+  else sndl_strword("pids") + 16
+
+// The smaller of two limits, where -1 is none.
+fn lesser(a: Int, b: Int): Int =
+  if a < 0 or (b >= 0 and b < a) then b else a
+
+// The smallest limit of the groups of the
+// process, or -1 for none: processors in
+// millionths, bytes of memory, or tasks.
+fn groupLimit(what: Int): Int =
+  let groups = fileUnder(sndl_strword("/proc/self/cgroup") + 16)
+  if groups == 0 then return -1
+  let mounts = fileUnder(sndl_strword("/proc/self/mountinfo") + 16)
+  if mounts == 0 then
+    free(groups)
+    return -1
+  var best = -1
+  var at = groups + 8
+  let end = at + textLen(groups)
+  // a line: the number of the tree, what it
+  // controls, the path of the group; the second
+  // version is the tree 0 that controls nothing
+  // by name
+  while at < end
+    let stop = find(at, end, 10)
+    let c1 = find(at, stop, 58)
+    let c2 = find(c1 + 1, stop, 58)
+    if c2 < stop then
+      let second = c1 - at == 1 and sndl_load8(at) == 48 and c2 == c1 + 1
+      if second or hasWord(c1 + 1, c2, controller(what)) then
+        let k = if second then 2 else 1
+        best = lesser(best,
+          mountLimit(what, mounts, k, c2 + 1, stop - c2 - 1))
+    at = stop + 1
+  free(groups)
+  free(mounts)
+  best
+
+// The limit of the group at `path` (`n` bytes)
+// in the tree of version `k`, by the first mount
+// of that tree that shows the group.
+fn mountLimit(what: Int, mounts: Int, k: Int, path: Int, n: Int): Int =
+  var at = mounts + 8
+  let end = at + textLen(mounts)
+  // a line: two numbers, the device, the root of
+  // the mount in its tree, where it is mounted,
+  // more words, " - ", the kind of file system,
+  // its source, its options
+  while at < end
+    let stop = find(at, end, 10)
+    var w = at
+    var i = 0
+    while i < 3
+      w = find(w, stop, 32) + 1
+      i += 1
+    let rootEnd = find(w, stop, 32)
+    let place = rootEnd + 1
+    let placeEnd = find(place, stop, 32)
+    var dash = placeEnd
+    while dash + 2 < stop and not (sndl_load8(dash) == 32
+        and sndl_load8(dash + 1) == 45 and sndl_load8(dash + 2) == 32)
+      dash += 1
+    if place < stop and dash + 3 < stop then
+      let kind = dash + 3
+      let kindEnd = find(kind, stop, 32)
+      let opts = find(kindEnd + 1, stop, 32) + 1
+      var fits = false
+      if k == 2 then
+        fits = isWord(kind, kindEnd - kind, sndl_strword("cgroup2") + 16)
+      else if isWord(kind, kindEnd - kind, sndl_strword("cgroup") + 16) then
+        fits = opts < stop and hasWord(opts, stop, controller(what))
+      if fits then
+        let root = plain(w, rootEnd)
+        let rest = under(root, path, n)
+        free(root)
+        if rest >= 0 then
+          let dir = rootText(placeEnd - place + n + 64)
+          let mount = plain(place, placeEnd)
+          textAdd(dir, mount + 8, textLen(mount))
+          free(mount)
+          let top = textLen(dir)
+          textAdd(dir, path + rest, n - rest)
+          let limit = dirLimit(what, dir, top, k)
+          free(dir)
+          return limit
+    at = stop + 1
+  -1
+
+// A path of mountinfo as it is: a space, a tab, a
+// new line and a backslash are written there as a
+// backslash and three digits of base 8.
+fn plain(p: Int, end: Int): Int =
+  let t = textNew(end - p)
+  var at = p
+  var n = 0
+  while at < end
+    var c = sndl_load8(at)
+    if c == 92 and at + 3 < end then
+      c = (sndl_load8(at + 1) - 48) * 64 + (sndl_load8(at + 2) - 48) * 8
+        + sndl_load8(at + 3) - 48
+      at += 3
+    sndl_store8(t + 8 + n, c & 255)
+    n += 1
+    at += 1
+  textCut(t, n)
+  t
+
+// How many bytes of the group's path the root of
+// a mount stands for, or -1 when the mount does
+// not show the group. A mount of the whole tree
+// has the root `/`. A container often gets its
+// own group as the root.
+fn under(root: Int, path: Int, n: Int): Int =
+  let r = textLen(root)
+  if r == 1 and sndl_load8(root + 8) == 47 then return 0
+  if r > n then return -1
+  var i = 0
+  while i < r
+    if sndl_load8(root + 8 + i) != sndl_load8(path + i) then return -1
+    i += 1
+  if r == n or sndl_load8(path + r) == 47 then r else -1
+
+// The smallest limit of the folder `dir` and of
+// those above it, down to `top` bytes of it.
+fn dirLimit(what: Int, dir: Int, top: Int, k: Int): Int =
+  var best = -1
+  // a `/` at the end is no folder of its own
+  while textLen(dir) > top and sndl_load8(dir + 8 + textLen(dir) - 1) == 47
+    textCut(dir, textLen(dir) - 1)
+  loop
+    best = lesser(best, limitOf(what, dir, k))
+    var n = textLen(dir)
+    if n <= top then break
+    while n > top and sndl_load8(dir + 8 + n - 1) != 47
+      n -= 1
+    if n > top then n -= 1
+    textCut(dir, n)
+  best
+
+// The file `name` of the folder `dir`, or 0. The
+// text of the folder has room for the name.
+fn fileIn(dir: Int, name: Int): Int =
+  let n = textLen(dir)
+  textAdd(dir, name, strlen(name))
+  let f = fileText(dir + 8)
+  textCut(dir, n)
+  f
+
+// The limit that the folder of a group sets, in a
+// tree of version `k`, or -1.
+fn limitOf(what: Int, dir: Int, k: Int): Int =
+  if what == limitCpu() then
+    return if k == 2 then cpuSecond(dir) else cpuFirst(dir)
+  let name = if what == limitTasks() then sndl_strword("/pids.max") + 16
+    else if k == 2 then sndl_strword("/memory.max") + 16
+    else sndl_strword("/memory.limit_in_bytes") + 16
+  let n = numberIn(dir, name)
+  // the first version writes no limit of memory as
+  // the largest number of pages, near 2^63 bytes
+  if n >= 1 << 59 then -1 else n
+
+// The number in the file `name` of a folder, or -1.
+fn numberIn(dir: Int, name: Int): Int =
+  let f = fileIn(dir, name)
+  if f == 0 then return -1
+  let n = numberAt(f + 8)
+  free(f)
+  n
+
+// Processors in millionths for `quota` of each
+// `period`, or -1 for no limit. A period has at most
+// 1,000,000 microseconds, so a part of a processor
+// is never lost.
+fn millionthsOf(quota: Int, period: Int): Int =
+  if quota <= 0 or period <= 0 then -1 else quota * 1000000 / period
+
+// Whole processors for so many millionths, or 0 for
+// no limit.
+fn wholeOf(millionths: Int): Int =
+  if millionths < 0 then 0 else (millionths + 999999) / 1000000
+
+fn cpuSecond(dir: Int): Int =
+  let f = fileIn(dir, sndl_strword("/cpu.max") + 16)
+  if f == 0 then return -1
+  let p = f + 8
+  let quota = numberAt(p)
+  let gap = find(p, p + textLen(f), 32)
+  var period = if gap < p + textLen(f) then numberAt(gap + 1) else -1
+  // the kernel's own period, where the file has
+  // one number
+  if period < 0 then period = 100000
+  free(f)
+  millionthsOf(quota, period)
+
+fn cpuFirst(dir: Int): Int =
+  millionthsOf(numberIn(dir, sndl_strword("/cpu.cfs_quota_us") + 16),
+    numberIn(dir, sndl_strword("/cpu.cfs_period_us") + 16))
+
+// ---- the facts of the machine (facts.sndl)
+
+// The number of a system call that differs by the
+// processor.
+fn callOf(x64: Int, arm64: Int): Int = if onArm() then arm64 else x64
+
+// The processors that run, from the list the kernel
+// writes, such as `0-3,8`; where there is none, those
+// of the process.
+fn hostCpus(): Int =
+  let f = fileText(sndl_strword("/sys/devices/system/cpu/online") + 16)
+  if f == 0 then return affinityCount()
+  var n = 0
+  var at = f + 8
+  let end = at + textLen(f)
+  while at < end
+    let stop = find(at, end, 44)
+    let dash = find(at, stop, 45)
+    let first = numberAt(at)
+    let last = if dash < stop then numberAt(dash + 1) else first
+    if first >= 0 and last >= first then n += last - first + 1
+    at = stop + 1
+  free(f)
+  if n > 0 then n else affinityCount()
+
+// The bytes of memory, by `sysinfo`: the count at 32
+// and its unit, 4 bytes, at 104.
+fn hostMemory(): Int =
+  let b = malloc(256)
+  let r = c32(syscall(callOf(99, 179), b, 0, 0))
+  let n = if r != 0 then 0
+    else sndl_load(b + 32) * (sndl_load(b + 104) % 4294967296)
+  free(b)
+  n
+
+fn hostLimit(what: Int): Int = groupLimit(what)
+
+// The name of the host, by `uname`: the second of
+// its texts of 65 bytes.
+fn hostNodeName(): Int =
+  let b = malloc(512)
+  let r = c32(syscall(callOf(63, 160), b, 0, 0))
+  let s = if r != 0 then rtLit("") else rtTextOfC(b + 65)
+  free(b)
+  s
+
+// The time zone: what /etc/localtime points to. Where
+// that is a file and no link, the line of
+// /etc/timezone; where it is not there the C library
+// uses UTC, and so does this.
+fn hostZone(): Int =
+  let link = linkedZone()
+  if sndl_load(link + 8) > 0 then return link
+  sndl_dec_c(link)
+  let f = fileText(sndl_strword("/etc/timezone") + 16)
+  if f != 0 then
+    let n = find(f + 8, f + 8 + textLen(f), 10) - f - 8
+    let s = rtStrNew(n)
+    let _ = memcpy(s + 16, f + 8, n)
+    free(f)
+    if n > 0 then return s
+    sndl_dec_c(s)
+  let fd = c32(open(sndl_strword("/etc/localtime") + 16, 524288, 0))
+  if fd < 0 then return rtLit("UTC")
+  let _ = close(fd)
+  rtLit("")
+
+// The name of the user in /etc/passwd, whose lines
+// are `name:x:number:...`; the number itself where it
+// has none, as in many containers. `geteuid` and the
+// file, and not `getpwuid_r`, which may take more of
+// the stack than a task has below its limit.
+fn hostUser(): Int =
+  let s = userPart(0)
+  if s != 0 then s else rtShowInt(userId())
+
+// The sixth part of the line, or "".
+fn hostHome(): Int =
+  let s = userPart(5)
+  if s != 0 then s else rtLit("")
+
+// The groups of the process, the one in force
+// first, by their names in /etc/group, whose lines
+// are as those of the users; a line for each.
+fn hostGroups(): Int =
+  // the most a process can have is 65536
+  let n = c32(syscall(callOf(115, 158), 0, 0, 0))
+  let ids = malloc(4 * (if n > 0 then n else 0) + 8)
+  let got = if n <= 0 then 0
+    else c32(syscall(callOf(115, 158), n, ids, 0))
+  let own = c32(syscall(callOf(108, 177), 0, 0, 0)) & 4294967295
+  let f = fileText(sndl_strword("/etc/group") + 16)
+  var out = groupName(f, own)
+  var i = 0
+  while i < got
+    let id = sndl_load(ids + 4 * i) & 4294967295
+    let name = groupName(f, id)
+    let k = sndl_load(out + 8)
+    let m = sndl_load(name + 8)
+    let both = rtStrNew(k + 1 + m)
+    let _ = memcpy(both + 16, out + 16, k)
+    sndl_store8(both + 16 + k, 10)
+    let _ = memcpy(both + 17 + k, name + 16, m)
+    sndl_dec_c(out)
+    sndl_dec_c(name)
+    out = both
+    i += 1
+  free(ids)
+  if f != 0 then free(f)
+  out
+
+// The name of a group in the text of /etc/group, or
+// its number.
+fn groupName(f: Int, id: Int): Int =
+  let s = if f == 0 then 0 else partOf(f, id, 0)
+  if s != 0 then s else rtShowInt(id)
+
+fn userId(): Int = c32(syscall(callOf(107, 175), 0, 0, 0)) & 4294967295
+
+// A part of the user's line in /etc/passwd, or 0.
+fn userPart(k: Int): Int =
+  let f = fileText(sndl_strword("/etc/passwd") + 16)
+  if f == 0 then return 0
+  let s = partOf(f, userId(), k)
+  free(f)
+  s
+
+// A part, counted from 0, of the line whose third
+// part is `id`, or 0 when there is no such line or
+// the part is empty.
+fn partOf(f: Int, id: Int, k: Int): Int =
+  var at = f + 8
+  let end = at + textLen(f)
+  while at < end
+    let stop = find(at, end, 10)
+    let c1 = find(at, stop, 58)
+    let c2 = find(c1 + 1, stop, 58)
+    if c1 > at and c2 < stop and numberAt(c2 + 1) == id then
+      var p = at
+      var i = 0
+      while i < k and p < stop
+        p = find(p, stop, 58) + 1
+        i += 1
+      let n = if p < stop then find(p, stop, 58) - p else 0
+      let s = if n > 0 then rtStrNew(n) else 0
+      if n > 0 then
+        let _ = memcpy(s + 16, p, n)
+      return s
+    at = stop + 1
+  0

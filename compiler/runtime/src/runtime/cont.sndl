@@ -1,0 +1,2104 @@
+// compiler/runtime/src/runtime/cont.sndl
+// Continuations: `resume` of a `handle` whose
+// clause resumes more than once or keeps it.
+//
+// A continuation is an object of the case
+// `contCase`, which `rtFree` ends here. Its
+// words: 8 its table (machine/rt.sndl), 16 the
+// record of the handle, 24 its snapshot or 0, 32
+// its state, 40 the rsp and 48 the handlers of
+// the code that waits, 56 whether the operation
+// is `@multishot` (1), or its clause may resume
+// again without that (2; 4 more once a copy of the
+// block ran on), or gives the value back for
+// `resume` (32), and is the body of a `for` (128
+// more), or is of a cleanup and is resumed once
+// (1024; 2048 more once it was), with 8 more once
+// its clause ended
+// and did not give it away, 64 and 72 the one before and
+// the next of those that wait in place, 80, 88
+// and 96 the words 176, 184 and 0 of the record,
+// for a `resume` in the clause.
+//
+// The state: 0 it waits in place, its stack where
+// it ran; 1 it was resumed; 2 it waits in its
+// snapshot; 3 it was resumed with no snapshot, as
+// a frame was not known.
+//
+// A snapshot is a copy of the stack of the block,
+// from the operation up to the handle, and of all
+// that belongs to it: the records of the handlers
+// and the generators inside, and the variables
+// that closures share. It is put back at the same
+// addresses, so no pointer in it changes. It
+// holds a count of each object that a frame
+// holds, which the tables of the call sites name
+// (walk.sndl). A frame whose words are not known
+// is a bug, never a wrong answer.
+//
+// It is a buffer of words, an object by its first
+// word: 0 how many hold it, 8 the words used, 16
+// the room, 24 the buffer. The entries:
+//   1 address, n, n words: bytes of a stack
+//   2 object
+//   3 record
+//   4 record, n, n words: what a record holds
+//   5 record, n, n segments in use, in order
+//   6 record, n, 6 words each: its shared
+//     variables, each with its two words and its
+//     mask
+//   7 segment, address, n: a call that is open on
+//     the segment, by the word past its return
+//     address and that address
+//   8 segment: its open calls follow, the
+//     innermost first
+//   9 segment: they are all there
+//   11 block: one given to an operation whose call
+//      is not over (scope.sndl)
+//   10 0, n, 7 words each: the objects that an
+//     address given in-out points into ("a path" of
+//     lock.sndl)
+//   12 0, n, 3 words each: the locks and the lent
+//     addresses of the frames (rtHeldIn)
+//
+// Where the processor keeps return addresses on a
+// shadow stack of its own, the bytes put back are
+// not enough: a `ret` must agree with it. So each
+// open call is done again, the outermost first, by
+// a real `call` that writes the same word of the
+// stack (`sndl_k_redo` of machine/rt.sndl). Its
+// return address is that of the code after that
+// `call`, which finds the true one in the list of
+// the segment (word 64 of its record) and goes on
+// there. `retAt` gives the true one to those that
+// read the stack. SNDL_REDO=1 does the same with no
+// shadow stack, to test it, and SNDL_REDO=0 does
+// it never, which shows that one is in force.
+
+extern "C"
+  fn sndl_k_abort(rec: Int): Int
+  fn sndl_k_table(): Int
+  fn sndl_k_redo(calls: Int, seg: Int)
+
+// ---- the records of handlers and generators
+//
+// Before a record: -8 how many hold it, -16 the
+// number of its operations when its clauses may
+// keep `resume` or resume more than once, else 0,
+// -24 its shared variables or 0, -32 the number of
+// its words, and twinBit for each copy of its block
+// (below), -40 its base, -48 the word that came
+// with the value of the exit that ended its block
+// (rcx, lower.sndl's exitCounted), -56 whether
+// threads share the continuations of its block,
+// -64 the thread that runs on its stack then
+// ("a block that threads share", below), -72 and
+// -80 the frame and the segment of its handle while
+// a `k.resume(v)` has its own in the words 176 and
+// 184 (rtContKept).
+//
+// The base is the record whose stack the block of
+// this one runs on: itself, but after a `resume`
+// that is the last thing the block of a handle
+// does (rtContJoin). The word 96 of a base says
+// that code runs on its stack.
+
+fn recPrefix(): Int = 80
+
+fn baseOf(rec: Int): Int = sndl_load(rec - 40)
+
+/// Memory for a record of `words` words, with one
+/// holder. The words are not set.
+pub fn rtRecNew(words: Int): Int =
+  rtFreeLate()
+  let p = sndl_alloc(8 * words + recPrefix())
+  if p == 0 then
+    let _ = rtDie("out of memory")
+  let rec = p + recPrefix()
+  sndl_store(rec - 8, 1)
+  sndl_store(rec - 16, 0)
+  sndl_store(rec - 24, 0)
+  sndl_store(rec - 32, words)
+  sndl_store(rec - 40, rec)
+  sndl_store(rec - 48, 0)
+  sndl_store(rec - 56, 0)
+  sndl_store(rec - 64, 0)
+  sndl_store(rec - 72, 0)
+  sndl_store(rec - 80, 0)
+  rec
+
+// One holder of a record more. Once threads run,
+// another thread may count at the same moment.
+fn recInc(rec: Int) =
+  if threadsOn() then
+    let _ = sndl_atomic_add(rec - 8, 1)
+  else sndl_store(rec - 8, sndl_load(rec - 8) + 1)
+
+/// The holders of a record. With one left, what the
+/// others did with its stack on their threads comes
+/// before what this one does.
+pub fn rtRecCount(rec: Int): Int = sndl_atomic_load(rec - 8)
+
+/// The memory of a record, given back as it is.
+pub fn rtRecFree(rec: Int) = partFree(rec - recPrefix())
+
+// A part of a continuation, given back: once threads
+// run another one may have made it, so it goes back
+// to all of them (heap.sndl).
+fn partFree(b: Int) = if threadsOn() then rtFarFree(b) else sndl_free(b)
+
+/// One holder less; with the last, what the
+/// record holds is given back too.
+pub fn rtRecDec(rec: Int) =
+  if threadsOn() then
+    if sndl_atomic_add(rec - 8, -1) > 1 then return
+    // the last one: what follows reads one holder
+    sndl_store(rec - 8, 1)
+  else
+    let n = sndl_load(rec - 8)
+    if n > 1 then
+      sndl_store(rec - 8, n - 1)
+      return
+  let kind = sndl_load(rec + 16)
+  if isMulti(rec) and sndl_load(rec + 96) == 1 and sndl_load(walks()) != 0 then
+    // a bug or an exit left its block, and the walk
+    // may still run on that stack
+    sndl_store(rec - 8, sndl_load(late()))
+    sndl_store(late(), rec)
+    return
+  if kind == 4 then sndl_dec_c(sndl_load(rec + 8))
+  if kind == 1 or kind == 3 then rtGenFree(rec)
+  if kind == 3 then
+    if isMulti(rec) then
+      sndl_store(live(), sndl_load(live()) - 1)
+      sndl_dec_c(sndl_load(rec + 72))
+    else sndl_dec_c(sndl_load(rec + 8))
+  dropCells(sndl_load(rec - 24))
+  let base = baseOf(rec)
+  rtRecFree(rec)
+  if base != rec then rtRecDec(base)
+
+// The walks that run, of a bug or of an exit, and
+// the records left to be given back after them, a
+// list by the word -8.
+fn walks(): Int = sndl_stack_words() + 272
+
+fn late(): Int = sndl_stack_words() + 264
+
+/// A walk that drops what frames hold begins (1)
+/// or ends (-1).
+pub fn rtWalks(by: Int) = sndl_store(walks(), sndl_load(walks()) + by)
+
+/// Gives back the records that a walk left, once
+/// no walk runs: before a record is made, and
+/// before live objects are counted. So what waits
+/// here is what the walks since the last record
+/// left, and it does not grow with their number.
+pub fn rtFreeLate() =
+  leftClear()
+  if sndl_load(late()) != 0 and sndl_load(walks()) == 0 then freeLate()
+
+fn freeLate() =
+  var r = sndl_load(late())
+  sndl_store(late(), 0)
+  while r != 0
+    let next = sndl_load(r - 8)
+    sndl_store(r - 8, 1)
+    sndl_store(r + 96, 0)
+    rtRecDec(r)
+    r = next
+
+// Whether a record is of a `handle` whose clauses
+// may keep `resume` or resume more than once.
+fn isMulti(rec: Int): Bool =
+  sndl_load(rec + 16) == 3 and sndl_load(rec - 16) != 0
+
+// Whether one runs its block now for its clauses
+// or for a `resume` of a kept one. It does not
+// when it only lends its stack to another.
+fn isActive(rec: Int): Bool =
+  sndl_load(rec + 16) == 3 and sndl_load(rec + 88) & 1 == 1
+
+// The first continuation that waits in place.
+fn inPlace(): Int = sndl_stack_words() + 144
+
+// The stacks that a walk of this thread left, a
+// list of pairs: the next one, and the base. A bug
+// that leaves a block ends the run of that block,
+// but the walk itself runs on the innermost stack
+// until it lands. So the word 96 of such a base is
+// set to 0 later, by code that no walk runs under:
+// before a continuation is made ready, and where
+// the records that wait are freed (rtFreeLate).
+// Each pair holds its base. Word 1960 of the
+// thread's heap words.
+fn left(): Int = sndl_heap_words() + 1960
+
+// The number of records with `isMulti` that this
+// thread made and has not freed. Compiled code
+// reads it: a variable that is written is noted
+// for the snapshots only while it is not 0
+// (rtCellNote). A thread that got a continuation
+// from another one has such blocks without having
+// made them, and may free them, so its number is
+// raised for good (livePin).
+fn live(): Int = sndl_stack_words() + 152
+
+fn livePin() =
+  let n = sndl_load(live())
+  if n < 1099511627776 then sndl_store(live(), n + 1099511627776)
+
+/// A walk leaves the stack of the record `own`.
+pub fn rtStackLeft(own: Int) =
+  let b = baseOf(own)
+  rtFarCells(own)
+  if sndl_load(b + 96) != 0 then leftNote(b)
+
+fn leftNote(b: Int) =
+  let n = sndl_alloc(16)
+  recInc(b)
+  sndl_store(n, sndl_load(left()))
+  sndl_store(n + 8, b)
+  sndl_store(left(), n)
+
+/// The block of `rec` ended by an exit (the routine
+/// of a handle, machine/rt.sndl): the exit reads the
+/// record until it has left, so the stack that this
+/// thread took goes on that list.
+pub fn rtStackLater(rec: Int) =
+  let b = baseOf(rec)
+  rtFarCells(rec)
+  if sndl_atomic_load(b - 64) == sndl_heap_words() + 1 then leftNote(b)
+
+fn leftClear() =
+  var n = sndl_load(left())
+  if n == 0 or sndl_load(walks()) != 0 then return
+  sndl_store(left(), 0)
+  while n != 0
+    let next = sndl_load(n)
+    let b = sndl_load(n + 8)
+    sndl_store(b + 96, 0)
+    stackGive(b)
+    sndl_free(n)
+    rtRecDec(b)
+    n = next
+
+/// The record of a `handle` with `ops` operations
+/// is of that kind; its block is about to run.
+pub fn rtMultiNew(rec: Int, ops: Int) =
+  sndl_store(rec - 16, ops)
+  sndl_store(rec + 88, 1)
+  sndl_store(rec + 96, 1)
+  sndl_store(live(), sndl_load(live()) + 1)
+
+// ---- shared variables
+//
+// Those made while the block of such a `handle`
+// runs are noted in its record, so that each
+// branch has its own.
+
+/// Notes the variable `c` in the nearest record.
+pub fn rtCellNote(c: Int) =
+  var r = sndl_load(sndl_handlers())
+  while r != 0 and not isActive(r)
+    r = sndl_load(r)
+  if r == 0 then return
+  var v = sndl_load(r - 24)
+  if v == 0 then
+    v = sndl_alloc(16 + 8 * 6)
+    sndl_store(v, 0)
+    sndl_store(v + 8, 6)
+    sndl_store(r - 24, v)
+  if sndl_load(v) == sndl_load(v + 8) then v = cellsRoom(r, v)
+  let n = sndl_load(v)
+  sndl_inc_c(c)
+  sndl_store(v + 16 + 8 * n, c)
+  sndl_store(v, n + 1)
+
+// Room for one more: those that nothing else holds
+// are dropped, and the list is made twice as long
+// when it is still over half full.
+fn cellsRoom(r: Int, v: Int): Int =
+  let n = sndl_load(v)
+  var k = 0
+  var i = 0
+  while i < n
+    let c = sndl_load(v + 16 + 8 * i)
+    i += 1
+    if sndl_count(c) == 1 then sndl_dec_c(c)
+    else
+      sndl_store(v + 16 + 8 * k, c)
+      k += 1
+  sndl_store(v, k)
+  if 2 * k < n then return v
+  let w = sndl_alloc(16 + 16 * n)
+  let _ = memcpy(w, v, 16 + 8 * k)
+  sndl_store(w + 8, 2 * n)
+  sndl_free(v)
+  sndl_store(r - 24, w)
+  w
+
+fn dropCells(v: Int) =
+  if v == 0 then return
+  var i = 0
+  while i < sndl_load(v)
+    sndl_dec_c(sndl_load(v + 16 + 8 * i))
+    i += 1
+  sndl_free(v)
+
+// ---- a snapshot, written
+
+// The function whose frame is not known, by a
+// return address in it, or 0.
+fn unknownAt(): Int = sndl_stack_words() + 160
+
+// The number of snapshots: the thread's, and once
+// threads run the process's, at word 1968 of the
+// main thread's heap words. A snapshot may be
+// made by one thread and given back by another.
+fn snaps(): Int = sndl_stack_words() + 168
+
+fn snapsAll(): Int = sndl_heap_main() + 1968
+
+fn snapsAdd(by: Int) =
+  if threadsOn() then
+    let _ = sndl_atomic_add(snapsAll(), by)
+  else sndl_store(snaps(), sndl_load(snaps()) + by)
+
+fn snapsAny(): Bool =
+  if threadsOn() then sndl_atomic_load(snapsAll()) != 0
+  else sndl_load(snaps()) != 0
+
+/// The first other thread is about to start: the
+/// snapshots so far are the main thread's.
+pub fn rtSnapsShared() = sndl_store(snapsAll(), sndl_load(snaps()))
+
+fn snapNew(): Int =
+  snapsAdd(1)
+  let b = sndl_alloc(32)
+  sndl_store(b, 1)
+  sndl_store(b + 8, 0)
+  sndl_store(b + 16, 128)
+  sndl_store(b + 24, sndl_alloc(8 * 128))
+  b
+
+// Room for `n` more words: the address of the
+// first of them.
+fn snapRoom(b: Int, n: Int): Int =
+  let used = sndl_load(b + 8)
+  let cap = sndl_load(b + 16)
+  if used + n > cap then
+    let more = 2 * cap + n
+    let q = sndl_alloc(8 * more)
+    if q == 0 then
+      let _ = rtDie("out of memory")
+    let old = sndl_load(b + 24)
+    let _ = memcpy(q, old, 8 * used)
+    sndl_free(old)
+    sndl_store(b + 16, more)
+    sndl_store(b + 24, q)
+  sndl_store(b + 8, used + n)
+  sndl_load(b + 24) + 8 * used
+
+fn snapPair(b: Int, tag: Int, x: Int) =
+  let at = snapRoom(b, 2)
+  sndl_store(at, tag)
+  sndl_store(at + 8, x)
+
+// The bytes of a stack from `lo` to `hi`.
+fn snapBytes(b: Int, lo: Int, hi: Int) =
+  let n = (hi - lo) / 8
+  let at = snapRoom(b, 3 + n)
+  sndl_store(at, 1)
+  sndl_store(at + 8, lo)
+  sndl_store(at + 16, n)
+  let _ = memcpy(at + 24, lo, 8 * n)
+
+fn snapObj(b: Int, p: Int, inc: Bool) =
+  if p < 4096 then return
+  if inc then sndl_inc_c(p)
+  snapPair(b, 2, p)
+  if rtScopeOpen(p) then snapPair(b, 11, p)
+
+// Whether what a record holds is in the snapshot.
+fn hasRec(b: Int, rec: Int): Bool =
+  let buf = sndl_load(b + 24)
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let tag = sndl_load(buf + 8 * i)
+    if tag == 4 and sndl_load(buf + 8 * i + 8) == rec then return true
+    i += entrySize(buf + 8 * i)
+  false
+
+fn entrySize(at: Int): Int =
+  let tag = sndl_load(at)
+  if tag == 10 then return 3 + 7 * sndl_load(at + 16)
+  if tag == 12 then return 3 + 3 * sndl_load(at + 16)
+  if tag == 2 or tag == 3 or tag >= 8 then return 2
+  if tag == 7 then return 4
+  if tag == 6 then return 3 + 6 * sndl_load(at + 16)
+  3 + sndl_load(at + 16)
+
+// What a record holds: its words, its shared
+// variables and the order of its segments.
+fn snapWords(b: Int, rec: Int) =
+  let n = sndl_load(rec - 32) % twinBit()
+  let at = snapRoom(b, 3 + n)
+  sndl_store(at, 4)
+  sndl_store(at + 8, rec)
+  sndl_store(at + 16, n)
+  let _ = memcpy(at + 24, rec, 8 * n)
+  snapCells(b, rec)
+
+// The segments from the first of a record to
+// `last`, the one in use.
+fn snapSegs(b: Int, rec: Int, last: Int) =
+  var n = 1
+  var s = last
+  while sndl_load(s + 8) != 0
+    s = sndl_load(s + 8)
+    n += 1
+  let at = snapRoom(b, 3 + n)
+  sndl_store(at, 5)
+  sndl_store(at + 8, rec)
+  sndl_store(at + 16, n)
+  s = last
+  while n > 0
+    n -= 1
+    sndl_store(at + 24 + 8 * n, s)
+    s = sndl_load(s + 8)
+
+// The variables get a count, and so does what
+// they hold, whether the snapshot takes the counts
+// of the frames or adds its own.
+fn snapCells(b: Int, rec: Int) =
+  let v = sndl_load(rec - 24)
+  if v == 0 then return
+  let n = sndl_load(v)
+  let at = snapRoom(b, 3 + 6 * n)
+  sndl_store(at, 6)
+  sndl_store(at + 8, rec)
+  sndl_store(at + 16, n)
+  var i = 0
+  while i < n
+    let c = sndl_load(v + 16 + 8 * i)
+    let m = rtMask(c)
+    let e = at + 24 + 48 * i
+    sndl_store(e, c)
+    sndl_store(e + 8, sndl_load(c + 8))
+    sndl_store(e + 16, sndl_load(c + 16))
+    sndl_store(e + 24, m)
+    // a variable of three or four numbers (case 1,
+    // machine/lines.sndl) has two words more
+    if sndl_load(c) & 65535 == kCell() * 4096 + 1 then
+      sndl_store(e + 32, sndl_load(c + 24))
+      sndl_store(e + 40, sndl_load(c + 32))
+    sndl_inc_c(c)
+    cellInc(e)
+    i += 1
+
+fn cellInc(e: Int) =
+  let m = sndl_load(e + 24)
+  if m & 1 == 1 then sndl_inc_c(sndl_load(e + 8))
+  if m & 2 == 2 then sndl_inc_c(sndl_load(e + 16))
+
+fn cellDec(e: Int) =
+  let m = sndl_load(e + 24)
+  if m & 1 == 1 then sndl_dec_c(sndl_load(e + 8))
+  if m & 2 == 2 then sndl_dec_c(sndl_load(e + 16))
+
+// The locks and the lent addresses that the frames of
+// the snapshot have (lock.sndl). With `off` the block
+// waits, and they are given back.
+fn snapHeld(b: Int, off: Bool) =
+  if not rtHeldAny() then return
+  let used = sndl_load(b + 8)
+  var i = 0
+  while i < used
+    let at = sndl_load(b + 24) + 8 * i
+    i += entrySize(at)
+    if sndl_load(at) == 1 then
+      let lo = sndl_load(at + 8)
+      let hi = lo + 8 * sndl_load(at + 16)
+      let n = rtHeldIn(lo, hi, 0, false)
+      if n > 0 then
+        let to = snapRoom(b, 3 + 3 * n)
+        sndl_store(to, 12)
+        sndl_store(to + 8, 0)
+        sndl_store(to + 16, n)
+        let _ = rtHeldIn(lo, hi, to + 24, off)
+
+// The objects that the addresses given in-out in the
+// frames of the snapshot point into: the last entry.
+// The place of each is a word of the stack that is
+// copied, a shared variable, or a word of such an
+// object, which was noted before it. Then the block
+// holds the object (1), and the snapshot has a copy of
+// its words. Any other place is outside of the block
+// (2), as a variable that the clauses use too: its
+// words are shared by all rounds. The snapshot has a
+// count of each object, so that no other holder gets it
+// and its address stays.
+//
+// With `off` the block waits: the objects are left
+// empty, and a place outside gets a new one with the
+// words. `birth` says that the operation ran just now:
+// later the clause may have given such a place another
+// object, or that one to another holder (0).
+fn snapPaths(b: Int, off: Bool, birth: Bool) =
+  if not rtHeldAny() then return
+  let used = sndl_load(b + 8)
+  var buf = sndl_load(b + 24)
+  var nr = 0
+  var i = 0
+  while i < used
+    if sndl_load(buf + 8 * i) == 1 then nr += 1
+    i += entrySize(buf + 8 * i)
+  let rs = sndl_alloc(16 * nr + 8)
+  nr = 0
+  i = 0
+  while i < used
+    let at = buf + 8 * i
+    if sndl_load(at) == 1 then
+      sndl_store(rs + 16 * nr, sndl_load(at + 8))
+      sndl_store(rs + 16 * nr + 8, sndl_load(at + 8) + 8 * sndl_load(at + 16))
+      nr += 1
+    i += entrySize(at)
+  let n = rtPathsIn(rs, nr, 0, false)
+  if n > 0 then
+    let at = snapRoom(b, 3 + 7 * n)
+    buf = sndl_load(b + 24)
+    sndl_store(at, 10)
+    sndl_store(at + 8, 0)
+    sndl_store(at + 16, n)
+    let es = at + 24
+    let _ = rtPathsIn(rs, nr, es, off)
+    // the first one noted is the last one here
+    var j = n - 1
+    while j >= 0
+      let e = es + 56 * j
+      let h = sndl_load(e + 8)
+      let o = sndl_load(e + 16)
+      if sndl_load(h) == o then
+        let how = if inRanges(rs, nr, h) then 1
+          else pathHow(buf, used, es, n, j)
+        sndl_store(e + 48,
+          if how == 2 and not birth and sndl_count(o) != 1 then 0 else how)
+      j -= 1
+    j = 0
+    while j < n
+      pathKeep(es + 56 * j, off)
+      j += 1
+    j = 0
+    while off and j < n
+      let e = es + 56 * j
+      if sndl_load(e + 48) == 1 then
+        pathEmpty(sndl_load(e + 16), sndl_load(e + 24))
+      j += 1
+  sndl_free(rs)
+
+// How the place of path `j` of the `n` at `es` is held,
+// which is no word of the stack: as the object it is a
+// word of, or as a shared variable in the `used` words
+// at `buf`.
+fn pathHow(buf: Int, used: Int, es: Int, n: Int, j: Int): Int =
+  let h = sndl_load(es + 56 * j + 8)
+  let c = pathOuter(es, n, j)
+  if c != 0 then return sndl_load(c + 48)
+  var i = 0
+  while i < used
+    let at = buf + 8 * i
+    i += entrySize(at)
+    if sndl_load(at) == 6 then
+      var k = 0
+      while k < sndl_load(at + 16)
+        let c = sndl_load(at + 24 + 48 * k)
+        if h > c and h <= c + 32 then return 1
+        k += 1
+  2
+
+// The entry of the paths of a snapshot, or 0.
+fn pathsOf(b: Int): Int =
+  let buf = sndl_load(b + 24)
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    if sndl_load(buf + 8 * i) == 10 then return buf + 8 * i
+    i += entrySize(buf + 8 * i)
+  0
+
+// Whether each address of the snapshot into an object
+// outside of the block still has its item: a list with
+// another number of items, or a map with other keys, may
+// have it no more.
+fn pathsStand(b: Int): Bool =
+  let at = pathsOf(b)
+  if at == 0 then return true
+  let n = sndl_load(at + 16)
+  var j = n - 1
+  while j >= 0
+    if not pathStands(at + 24, n, j) then return false
+    j -= 1
+  true
+
+fn pathsBug() =
+  let _ = rtBug(pathsText())
+
+fn pathsText(): Int =
+  rtLit("not built: a block resumed again after a list or a map outside of it changed whose item it has in-out")
+
+// The words of the objects put back, and the paths
+// noted again, the first one first.
+fn backPaths(at: Int) =
+  let n = sndl_load(at + 16)
+  var j = n - 1
+  while j >= 0
+    pathBack(at + 24, n, j)
+    j -= 1
+  rtTwinsIn(at + 24, n)
+
+// A record that a frame holds, or a provider on
+// a chain: with its words, and its own stack when
+// it waits on one.
+fn snapRec(b: Int, rec: Int, inc: Bool): Bool =
+  if rec < 4096 then return true
+  // a provider ends with its `with`, once, though both
+  // the chain of a block and the operation that runs
+  // the block may name it (scope.sndl)
+  if sndl_load(rec + 16) == 4 and hasRec(b, rec) then return true
+  if inc then recInc(rec)
+  snapPair(b, 3, rec)
+  if hasRec(b, rec) then return true
+  snapWords(b, rec)
+  let kind = sndl_load(rec + 16)
+  if kind != 1 and kind != 3 or isMulti(rec) then return true
+  if sndl_load(rec + 40) != 0 or sndl_load(rec + 24) == 0 then return true
+  if not snapChain(b, sndl_load(rec + 80), rec, inc) then return false
+  snapStack(b, sndl_load(rec + 24), rec, inc)
+
+// The providers of `with` on the chain from `r` up
+// to the record `end`. The other records on it are
+// held by frames.
+fn snapChain(b: Int, r0: Int, end: Int, inc: Bool): Bool =
+  var r = r0
+  while r != end and r != 0
+    if sndl_load(r + 16) == 4 then
+      if not snapRec(b, r, inc) then return false
+    r = sndl_load(r)
+  true
+
+// Where the part of the chain from `r0` ends that
+// the frame of an operation, or of a `resume`, has
+// to put back: at the record `to` that took the
+// operation. The chain of a clause that waits in
+// `resume` begins outside of its handle, so `to` is
+// not on it: what the clause gave with `with` ends
+// at the handler after `to`. All from there on is
+// held by others.
+//
+// The record `end` whose block is kept may come before
+// that, when a block given to an operation performs
+// one (scope.sndl): the rest is outside of the kept
+// part. The frame that runs such a block puts back the
+// chain of a clause, up to where it meets the block's.
+fn chainEnd(r0: Int, to: Int, end: Int): Int =
+  if sndl_load(to + 16) == 5 then
+    return rtScopeMeets(r0, sndl_load(to + 8), end)
+  var r = r0
+  while r != 0
+    if r == to or r == end then return r
+    r = sndl_load(r)
+  sndl_load(to)
+
+// ---- calls done again
+
+// Whether open calls are done again: 0 not known,
+// 1 no, 2 yes.
+fn redoWord(): Int = sndl_stack_words() + 280
+
+// The return address that such a call writes, or 0
+// before the first.
+fn againWord(): Int = sndl_stack_words() + 288
+
+// At the start of the program.
+fn redoInit() =
+  let v = rtGetenv(rtLit("SNDL_REDO") + 16)
+  let asked = if v != 0 then sndl_load8(v) != 48 else sndl_ssp() != 0
+  let on = canRedo() and asked
+  sndl_store(redoWord(), if on then 2 else 1)
+
+/// The return address in the word at `slot`, on
+/// segment `seg` or the one before.
+fn retAt(seg: Int, slot: Int): Int =
+  let ret = plainRet(sndl_load(slot))
+  if ret == 0 or ret != sndl_load(againWord()) then return ret
+  let on = if onSeg(seg, slot) then seg else sndl_load(seg + 8)
+  // the calls still open are from its first word on
+  var e = sndl_load(sndl_load(on + 64))
+  while sndl_load(e) != slot + 8
+    e += 16
+  sndl_load(e + 8)
+
+// The list of the open calls of a segment: 0 the
+// first that may still be open, 8 their number, 16
+// the room, then the word past the return address
+// of each and that address, the innermost first. It
+// stays with its segment, also with one kept for the
+// next stack, so it is no live object. The stack of
+// the process has none: no block runs on it.
+fn callsStart(seg: Int) =
+  if sndl_load(seg + 64) == 0 then
+    let l = sndl_alloc(24 + 16 * 30)
+    notCounted(1)
+    sndl_store(l + 16, 30)
+    sndl_store(seg + 64, l)
+  sndl_store(sndl_load(seg + 64) + 8, 0)
+
+fn callsAdd(seg: Int, slot: Int, ret: Int) =
+  var l = sndl_load(seg + 64)
+  let n = sndl_load(l + 8)
+  if n == sndl_load(l + 16) then
+    let more = sndl_alloc(24 + 32 * n)
+    let _ = memcpy(more, l, 24 + 16 * n)
+    sndl_store(more + 16, 2 * n)
+    sndl_free(l)
+    sndl_store(seg + 64, more)
+    l = more
+  sndl_store(l + 24 + 16 * n, slot)
+  sndl_store(l + 32 + 16 * n, ret)
+  sndl_store(l + 8, n + 1)
+
+fn callsRedo(seg: Int) =
+  let l = sndl_load(seg + 64)
+  sndl_store(l, l + 24)
+  if sndl_load(l + 8) == 0 then return
+  sndl_k_redo(l, seg)
+  sndl_store(againWord(), sndl_load(sndl_load(l + 24) - 8))
+
+// Notes the call open at `slot`, for the segment
+// that has it: that one, from which `open` was the
+// last.
+fn snapCall(b: Int, seg: Int, slot: Int, open: Int): Int =
+  if sndl_load(redoWord()) != 2 then return open
+  let on = if onSeg(seg, slot) then seg else sndl_load(seg + 8)
+  if on != open then snapPair(b, 8, on)
+  let ret = retAt(seg, slot)
+  let at = snapRoom(b, 4)
+  sndl_store(at, 7)
+  sndl_store(at + 8, on)
+  sndl_store(at + 16, slot + 8)
+  sndl_store(at + 24, ret)
+  on
+
+// The bytes of a segment, then the end of its
+// calls.
+fn snapSegment(b: Int, lo: Int, seg: Int) =
+  snapBytes(b, lo, sndl_load(seg + 40))
+  if sndl_load(redoWord()) == 2 then snapPair(b, 9, seg)
+
+// The stack that waits at `sp`, up to the end of
+// the stack of the record `end`, over those of
+// the records between. False when the words of a
+// frame are not known.
+fn snapStack(b: Int, sp: Int, end: Int, inc: Bool): Bool =
+  let dir = sndl_tables()
+  var seg = sndl_load(sp)
+  let last0 = seg
+  var last = last0
+  var lo = sp
+  var at = sp + 8
+  var ret = retAt(seg, at + 8)
+  var nxt = sndl_load(at)
+  var open = snapCall(b, seg, at + 8, 0)
+  loop
+    let tb = tableOf(dir, ret)
+    if tb == 0 then
+      sndl_store(unknownAt(), ret)
+      return false
+    let s = rtSiteOf(tb, ret)
+    if s < 0 then
+      // a routine's frame, which holds nothing
+      at = nxt
+      ret = retAt(seg, at + 8)
+      open = snapCall(b, seg, at + 8, open)
+      nxt = sndl_load(at)
+      continue
+    let x = recordOf(tb, s)
+    let kind = if x == 0 then 0 else u32(x)
+    if kind == 3 then
+      // the stub of growth: on at the segment
+      // before, from the frame of `sndl_grow`
+      if not onSeg(seg, at) then
+        snapSegment(b, lo, seg)
+        seg = sndl_load(seg + 8)
+        lo = at
+      ret = retAt(seg, at + 32)
+      open = snapCall(b, seg, at + 32, open)
+      continue
+    if kind == 4 then
+      // the end of the stack of the record that its
+      // frame has
+      let rec = sndl_load(nxt)
+      snapSegment(b, lo, seg)
+      snapSegs(b, baseOf(rec), last)
+      if rec == end then return true
+      snapWords(b, rec)
+      if baseOf(rec) != rec then snapWords(b, baseOf(rec))
+      let c = sndl_load(rec + 32)
+      seg = sndl_load(c)
+      last = seg
+      lo = c
+      at = c + 8
+      ret = retAt(seg, at + 8)
+      open = snapCall(b, seg, at + 8, open)
+      nxt = sndl_load(at)
+      continue
+    if kind == 5 then
+      sndl_store(unknownAt(), ret)
+      return false
+    if x != 0 then
+      if not snapFrame(b, x, nxt, end, inc) then
+        sndl_store(unknownAt(), ret)
+        return false
+    at = nxt
+    ret = retAt(seg, at + 8)
+    open = snapCall(b, seg, at + 8, open)
+    nxt = sndl_load(at)
+  false
+
+// The counts that the frame at `fp` holds, by the
+// record `x` of its call site. `end` is the record
+// whose block is kept.
+fn snapFrame(b: Int, x: Int, fp: Int, end: Int, inc: Bool): Bool =
+  let nd = u32(x + 12) & 65535
+  var ws = x + 16 + 4 * nd + 8 * (u32(x + 12) >> 16)
+  var n = i32(ws)
+  if n == -1 then return false
+  ws += 4
+  if n == -2 then
+    ws = x + 16
+    n = nd
+  var i = 0
+  while i < n
+    let w = i32(ws + 4 * i)
+    i += 1
+    let how = w & 3
+    let v = sndl_load(fp + w - how)
+    if how == 0 then snapObj(b, v, inc)
+    else if how == 1 then
+      if not snapRec(b, v, inc) then return false
+    else if how == 2 then
+      // the frame of an operation: the chain it
+      // puts back, up to the record that takes it.
+      // That one is held by no frame when it is of a
+      // provider
+      let to = sndl_load(fp + w - how - 8)
+      let e = chainEnd(v, to, end)
+      if not snapChain(b, v, e, inc) then return false
+      if e == to and sndl_load(to + 16) == 4 then
+        if not snapRec(b, to, inc) then return false
+    else
+      let d = sndl_load(fp + i32(ws + 4 * i))
+      i += 1
+      if sndl_load(d + 16) == 1 then snapObj(b, v, inc)
+  true
+
+// ---- a snapshot, put back or given back
+
+// Puts back all that a snapshot holds. With `inc`
+// each count is a new one, else the frames take
+// those of the snapshot.
+fn snapBack(b: Int, inc: Bool) =
+  let buf = sndl_load(b + 24)
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let at = buf + 8 * i
+    i += entrySize(at)
+    let tag = sndl_load(at)
+    let p = sndl_load(at + 8)
+    if tag == 1 then
+      let _ = memcpy(p, at + 24, 8 * sndl_load(at + 16))
+    else if tag == 2 then
+      if inc then sndl_inc_c(p)
+    else if tag == 3 then
+      if inc then recInc(p)
+    else if tag == 4 then
+      let _ = memcpy(p, at + 24, 8 * sndl_load(at + 16))
+      // its variables, unless the next entry has
+      // some, were made since
+      backCells(p, 0)
+    else if tag == 5 then backSegs(p, at + 16)
+    else if tag == 7 then
+      callsAdd(p, sndl_load(at + 16), sndl_load(at + 24))
+    else if tag == 8 then callsStart(p)
+    else if tag == 9 then callsRedo(p)
+    else if tag == 11 then rtScopeAgain(p)
+    else if tag == 10 then backPaths(at)
+    else if tag == 12 then rtHeldBack(at + 24, sndl_load(at + 16))
+    else backCells(p, at + 16)
+
+// The variables of a record as entry 6 has them.
+fn backCells(rec: Int, at: Int) =
+  let old = sndl_load(rec - 24)
+  sndl_store(rec - 24, 0)
+  if at != 0 then
+    let n = sndl_load(at)
+    let cap = if n < 6 then 6 else n
+    let v = sndl_alloc(16 + 8 * cap)
+    sndl_store(v, n)
+    sndl_store(v + 8, cap)
+    var i = 0
+    while i < n
+      let e = at + 8 + 48 * i
+      let c = sndl_load(e)
+      sndl_inc_c(c)
+      sndl_store(v + 16 + 8 * i, c)
+      cellInc(e)
+      let m = rtMask(c)
+      let a = sndl_load(c + 8)
+      let d = sndl_load(c + 16)
+      sndl_store(c + 8, sndl_load(e + 8))
+      sndl_store(c + 16, sndl_load(e + 16))
+      if sndl_load(c) & 65535 == kCell() * 4096 + 1 then
+        sndl_store(c + 24, sndl_load(e + 32))
+        sndl_store(c + 32, sndl_load(e + 40))
+      // the half with the marks alone: another
+      // thread may count `c` at this moment
+      let w = sndl_load(e + 24)
+      if w != m then
+        sndl_atomic_store32(c, (sndl_load(c) & 65535) + 65536 * w)
+      if m & 1 == 1 then sndl_dec_c(a)
+      if m & 2 == 2 then sndl_dec_c(d)
+      i += 1
+    sndl_store(rec - 24, v)
+  dropCells(old)
+
+// The segments of a record: those in use as they
+// were, then the others it has got since.
+fn backSegs(rec: Int, at: Int) =
+  let n = sndl_load(at)
+  // the others, taken out of the list
+  var rest = 0
+  var s = sndl_load(rec + 64)
+  while s != 0
+    let nx = sndl_load(s)
+    var used = false
+    var i = 1
+    while i <= n
+      if sndl_load(at + 8 * i) == s then used = true
+      i += 1
+    if not used then
+      sndl_store(s, rest)
+      rest = s
+    s = nx
+  var before = 0
+  var i = 1
+  while i <= n
+    let t = sndl_load(at + 8 * i)
+    sndl_store(t + 8, before)
+    if before != 0 then sndl_store(before, t)
+    before = t
+    i += 1
+  sndl_store(before, rest)
+  while rest != 0
+    sndl_store(rest + 8, before)
+    before = rest
+    rest = sndl_load(rest)
+
+// One holder of a snapshot less. With the last,
+// its counts are given back, but when the frames
+// took them (`taken`).
+fn snapDec(b: Int, taken: Bool) =
+  if threadsOn() then
+    if sndl_atomic_add(b, -1) > 1 then return
+  else
+    let k = sndl_load(b)
+    if k > 1 then
+      sndl_store(b, k - 1)
+      return
+  let buf = sndl_load(b + 24)
+  let n = sndl_load(b + 8)
+  var i = 0
+  // the locks of the frames first (lock.sndl),
+  // while what they stand in is there
+  if not taken and rtHeldAny() then
+    while i < n
+      let at = buf + 8 * i
+      i += entrySize(at)
+      if sndl_load(at) == 1 then
+        let lo = sndl_load(at + 8)
+        rtHeldDrop(lo, lo + 8 * sndl_load(at + 16))
+    i = 0
+  while i < n
+    let at = buf + 8 * i
+    i += entrySize(at)
+    let tag = sndl_load(at)
+    let p = sndl_load(at + 8)
+    if tag == 2 and not taken then sndl_dec_c(p)
+    else if tag == 3 and not taken then rtRecDec(p)
+    else if tag == 6 then
+      var j = 0
+      while j < sndl_load(at + 16)
+        let e = at + 24 + 48 * j
+        cellDec(e)
+        sndl_dec_c(sndl_load(e))
+        j += 1
+    else if tag == 10 then
+      var j = 0
+      while j < sndl_load(at + 16)
+        let e = at + 24 + 56 * j
+        if sndl_load(e + 48) != 0 then
+          sndl_dec_c(sndl_load(e + 40))
+          sndl_dec_c(sndl_load(e + 16))
+        j += 1
+  partFree(buf)
+  partFree(b)
+  snapsAdd(-1)
+
+// ---- continuations
+
+/// The case of a continuation's header.
+pub fn contCase(): Int = 4094
+
+/// The continuation of the operation that the
+/// block of `rec` waits at.
+pub fn rtContNew(rec: Int): Int =
+  rtLastFirst()
+  let k = rtAlloc(12, header(kObj(), contCase()) + 65536)
+  recInc(rec)
+  // the marks of the operations follow the
+  // entries of the `on` clauses
+  let op = (sndl_load(rec + 112) - rec - 192) / 24
+  let many = sndl_load(sndl_load(rec + 168) + 16 * sndl_load(rec + 160) + 8 * op)
+  runs(sndl_load(rec + 80), rec, 0)
+  let far = threadsOn() and farIn(sndl_load(rec + 80), rec)
+  sndl_store(k + 8, sndl_k_table())
+  sndl_store(k + 16, rec)
+  sndl_store(k + 24, 0)
+  sndl_store(k + 32, 0)
+  sndl_store(k + 40, sndl_load(rec + 24))
+  sndl_store(k + 48, sndl_load(rec + 80))
+  // an operation of a cleanup is resumed exactly once,
+  // though its clause may do it again
+  sndl_store(k + 56, if many == 2 and rtInCleanup(rec) then 1024 else many)
+  let first = sndl_load(inPlace())
+  sndl_store(k + 64, 0)
+  sndl_store(k + 72, first)
+  if first != 0 then sndl_store(first + 64, k)
+  sndl_store(inPlace(), k)
+  sndl_store(k + 80, sndl_load(rec + 176))
+  sndl_store(k + 88, sndl_load(rec + 184))
+  sndl_store(k + 96, sndl_load(rec))
+  twinsOut(rec)
+  if not far and lendsOut(k, rec) then
+    // the clause may write the variable whose field or
+    // item the block has in-out: to its snapshot now
+    let b = snapOf(k, false, true)
+    if b != 0 then
+      unlist(k)
+      sndl_store(k + 24, b)
+      sndl_store(k + 32, 2)
+  if far then
+    // another thread may write these stacks as soon
+    // as they are given: the bytes go to a snapshot
+    // first, since the list of those that wait in
+    // place is this thread's
+    evict(k)
+    if sndl_load(k + 32) == 0 then unknownBug()
+    chainCells(sndl_load(k + 48), rec)
+    // a block inside it that is new since the mark
+    snapMark(sndl_load(k + 24))
+    snapGive(sndl_load(k + 24), sndl_load(sndl_load(k + 24) + 8), true)
+  k
+
+// Whether a frame of the block that waits at the new
+// continuation `k` lends an address into an object, on
+// its stacks or on that of a block inside it that waits
+// too: on none that code outside of it runs on. Not
+// for an operation of a cleanup, whose continuation
+// waits in place (rtContLeft).
+fn lendsOut(k: Int, rec: Int): Bool =
+  var r = sndl_load(heldAt())
+  while r != 0
+    if isPath(r) and not outside(rec, sndl_load(r + 24)) then
+      return sndl_load(k + 56) & 131 != 0 or not rtInCleanup(rec)
+    r = sndl_load(r)
+  false
+
+// Each variable that a call of the block works on in an
+// object gets the words of that (lock.sndl).
+fn twinsOut(rec: Int) =
+  var r = sndl_load(heldAt())
+  while r != 0
+    if isPath(r) and not outside(rec, sndl_load(r + 24)) then rtTwinOut(r)
+    r = sndl_load(r)
+
+// Whether `at` is on a stack that the handle of `rec`
+// runs on, or one of those around it: each record of a
+// block has the place where that stack goes on.
+fn outside(rec: Int, at: Int): Bool =
+  var r = rec
+  while r != 0
+    let kind = sndl_load(r + 16)
+    if (kind == 1 or kind == 3) and sndl_load(r + 32) != 0 then
+      var s = sndl_load(sndl_load(r + 32))
+      while s != 0
+        if onSeg(s, at) then return true
+        s = sndl_load(s + 8)
+    r = sndl_load(r)
+  false
+
+// The blocks on the chain from `r0` up to the
+// record `end`, that too, run on their stacks
+// (`on` is 1), or wait there as part of a
+// continuation (0).
+fn runs(r0: Int, end: Int, on: Int) =
+  var r = r0
+  while r != end and r != 0
+    if isActive(r) then sndl_store(baseOf(r) + 96, on)
+    r = sndl_load(r)
+  sndl_store(baseOf(end) + 96, on)
+
+// Off the list of those that wait in place.
+fn unlist(k: Int) =
+  let b = sndl_load(k + 64)
+  let n = sndl_load(k + 72)
+  if b == 0 then sndl_store(inPlace(), n) else sndl_store(b + 72, n)
+  if n != 0 then sndl_store(n + 64, b)
+
+// The snapshot of a continuation that waits in
+// place, or 0 when a frame is not known.
+fn snapOf(k: Int, inc: Bool, birth: Bool = false): Int =
+  let rec = sndl_load(k + 16)
+  let b = snapNew()
+  if snapChain(b, sndl_load(k + 48), rec, inc) then
+    if snapStack(b, sndl_load(k + 40), rec, inc) then
+      snapCells(b, rec)
+      snapHeld(b, not inc)
+      snapPaths(b, not inc, birth)
+      return b
+  snapDec(b, not inc)
+  0
+
+// The bug of a frame whose words are not known.
+fn unknownBug() =
+  let _ = rtBug(rtLit("not built: a copy of a continuation while a function of the runtime waits for the block"))
+
+// A continuation that waits in place goes to its
+// snapshot, so that its stack may be written.
+fn evict(k: Int) =
+  let b = snapOf(k, false)
+  if b == 0 then
+    // only a continuation of the same stack may write
+    // there. It has the record, or the base when that
+    // is another one, which the record itself holds too
+    let rec = sndl_load(k + 16)
+    if rtRecCount(rec) > 1 or rtRecCount(baseOf(rec)) > 1 then
+      unknownBug()
+    return
+  unlist(k)
+  sndl_store(k + 24, b)
+  sndl_store(k + 32, 2)
+
+fn evictAll() =
+  var k = sndl_load(inPlace())
+  while k != 0
+    let n = sndl_load(k + 72)
+    evict(k)
+    k = n
+
+// ---- a continuation on another thread
+//
+// A kept continuation may be resumed by another
+// thread than the one that made it.
+// Nothing in it is bound to a
+// thread by an address: its segments are memory
+// of the process, and its bytes go back where
+// they were. What is the thread's is the list of
+// those that wait in place. So one that crosses
+// (rtCross) goes to its snapshot and leaves the
+// list, and what the snapshot holds is marked as
+// shared. The snapshots are counted for the
+// process once threads run (snapsAdd), so no count
+// travels: one that arrives, is not resumed and
+// crosses again is not seen here a second time,
+// as rtCross stops at its mark. Bit 16 of word 56
+// stays for good and says that it crossed: every
+// thread that uses it notes the variables that are
+// written from then on (livePin). Bit 64 of word 56
+// says that the `lazy` values its frames make came
+// with it (rtHeldCross), a list at word 64: one that
+// left the list of those in place has no use for
+// that word. The thread that goes on has them.
+
+// ---- a block that threads share
+//
+// Two continuations of one block have one stack:
+// the bytes of each go back to the same addresses
+// (snapBack). On one thread they run one after the
+// other by themselves. When a continuation crosses
+// while its record or its snapshot has another
+// holder, a copy of it or the handle that still
+// runs, threads may hold them at once. The base of
+// such a record is marked (word -56), and so is
+// every record its snapshot has. From then on
+// - a thread that makes one of its continuations
+//   ready takes its stacks first, by the word -64 of
+//   each base, and waits while another thread has
+//   one (stacksTake);
+// - they are given back when the block stops: at an
+//   operation, once the new continuation is in a
+//   snapshot (rtContNew); at its end (the routine of
+//   a handle, machine/rt.sndl); after a bug left it
+//   (leftClear);
+// - the counts of records and of snapshots are
+//   atomic for every block once threads run.
+// A thread that has the stack already is the old
+// bug: a continuation resumed while a copy of its
+// block runs.
+
+fn isFar(rec: Int): Bool = sndl_atomic_load(baseOf(rec) - 56) != 0
+
+fn farMark(rec: Int) =
+  sndl_atomic_store(rec - 56, 1)
+  farBase(baseOf(rec))
+
+// The mark of a base. Every base that a snapshot
+// names gets it, not only that of the record of
+// the continuation: a thread that resumes takes
+// each of them (snapTry). The mark is read by
+// threads that hold another continuation of the
+// block, so it is written by an atomic step.
+fn farBase(b: Int) =
+  if sndl_atomic_load(b - 56) != 0 then return
+  // one that runs now runs on this thread
+  if sndl_load(b + 96) != 0 then sndl_atomic_store(b - 64, sndl_heap_words() + 1)
+  sndl_atomic_store(b - 56, 1)
+
+/// The variables of the block of `rec` are marked,
+/// with what they hold, before its stack is given: the
+/// thread that takes it puts another copy's variables
+/// in their place and drops these (backCells), while a
+/// continuation of this thread still has them. One that
+/// was marked before may hold a value made since.
+pub fn rtFarCells(rec: Int) =
+  if not threadsOn() or not isFar(rec) then return
+  let v = sndl_load(rec - 24)
+  if v == 0 then return
+  var i = 0
+  while i < sndl_load(v)
+    cellCross(sndl_load(v + 16 + 8 * i))
+    i += 1
+
+// A variable, marked with what it holds now.
+fn cellCross(c: Int) =
+  rtCross(c)
+  let m = rtMask(c)
+  if m & 1 == 1 then rtCross(sndl_load(c + 8))
+  if m & 2 == 2 then rtCross(sndl_load(c + 16))
+
+/// The same at the end of the block, where the
+/// routine of a handle gives the stack right after
+/// (machine/rt.sndl). The race check marks it here
+/// (scripts/check-threads.py).
+pub fn rtFarEnd(rec: Int) = rtFarCells(rec)
+
+// The same for the blocks on the chain from `r0`
+// up to the record `end`, that too.
+fn chainCells(r0: Int, end: Int) =
+  var r = r0
+  while r != end and r != 0
+    if isActive(r) then rtFarCells(r)
+    r = sndl_load(r)
+  rtFarCells(end)
+
+// Whether a block on the chain from `r0` up to the
+// record `end`, that too, is shared by threads.
+fn farIn(r0: Int, end: Int): Bool =
+  var r = r0
+  while r != end and r != 0
+    if isActive(r) and isFar(r) then return true
+    r = sndl_load(r)
+  isFar(end)
+
+// The stack of base `b` for this thread; false when
+// another run has it.
+// A thread that takes the stacks of a block has
+// each for a moment (the word is its number + 2)
+// until it has all, and gives them back when one
+// is missing. Only then are they its own (+ 1):
+// the search for threads that wait for each other
+// (waitRing) must not count a stack held for a
+// moment.
+fn stackTry(b: Int): Bool =
+  sndl_atomic_cas(b - 64, 0, sndl_heap_words() + 2) == 0
+
+fn stackFirm(b: Int) =
+  if sndl_atomic_load(b - 64) == sndl_heap_words() + 2 then
+    sndl_atomic_store(b - 64, sndl_heap_words() + 1)
+
+fn stackGive(b: Int) =
+  if sndl_atomic_load(b - 64) == sndl_heap_words() + 1 then sndl_atomic_store(b - 64, 0)
+
+// One held for a moment goes back.
+fn stackBack(b: Int) =
+  if sndl_atomic_load(b - 64) == sndl_heap_words() + 2 then sndl_atomic_store(b - 64, 0)
+
+// The base that this thread waits for in
+// stacksTake, or 0: word 1952 of its heap words.
+fn waitsAt(heap: Int): Int = heap + 1952
+
+// Whether the thread that has the base `b` waits,
+// maybe by way of more threads, for a stack that
+// this thread has: then none of them goes on. Each
+// has its stack while its block runs, and the block
+// waits here.
+//
+// One look is not enough: the thread that had `b`
+// may have given it back and wait for one of ours
+// since, which it gets once this thread goes on.
+// But one that waits for a stack of ours waits as
+// long as we do. So what the look saw last is
+// certain, and each look more that finds the same
+// makes certain the stack and the wait before it.
+// A look follows 16 threads at most.
+fn waitRing(b: Int): Bool =
+  let way = waitLook(b)
+  if way == 0 then return false
+  var i = 0
+  while i < 16
+    if waitLook(b) != way then return false
+    i += 1
+  true
+
+// One look from `b` to a stack of this thread: a
+// number for the threads on the way, or 0.
+fn waitLook(b: Int): Int =
+  let me = sndl_heap_words() + 1
+  var x = b
+  var way = 1
+  var i = 0
+  while i < 16
+    let o = sndl_atomic_load(x - 64)
+    if o == me then return way
+    // free, or held for a moment
+    if o & 1 == 0 then return 0
+    x = sndl_atomic_load(waitsAt(o - 1))
+    if x == 0 then return 0
+    way = (way * 31 + o) % 4611686018427387 + 1
+    i += 1
+  0
+
+// Whether the base `b` is that of a block on the
+// chain from `r0` before the record `upto`.
+fn onChain(r0: Int, upto: Int, b: Int): Bool =
+  var r = r0
+  while r != upto and r != 0
+    if isActive(r) and baseOf(r) == b then return true
+    r = sndl_load(r)
+  false
+
+// Gives the stacks of the chain from `r0` before
+// `upto` back.
+fn chainGive(r0: Int, upto: Int) =
+  var r = r0
+  while r != upto and r != 0
+    if isActive(r) then stackBack(baseOf(r))
+    r = sndl_load(r)
+
+// Takes every stack of the chain and of `end`, or
+// none: gives 0, or the base that another run has.
+fn stacksTry(r0: Int, end: Int): Int =
+  var r = r0
+  while r != end and r != 0
+    if isActive(r) then
+      let b = baseOf(r)
+      if not onChain(r0, r, b) and not stackTry(b) then
+        chainGive(r0, r)
+        return b
+    r = sndl_load(r)
+  let b = baseOf(end)
+  if not onChain(r0, end, b) and not stackTry(b) then
+    chainGive(r0, end)
+    return b
+  0
+
+// The same by a snapshot: an entry of segments
+// names the base of each stack that it holds.
+fn snapBase(b: Int, i: Int): Int =
+  let at = sndl_load(b + 24) + 8 * i
+  if sndl_load(at) == 5 then sndl_load(at + 8) else 0
+
+fn snapNext(b: Int, i: Int): Int =
+  i + entrySize(sndl_load(b + 24) + 8 * i)
+
+fn snapFar(b: Int): Bool =
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let x = snapBase(b, i)
+    if x != 0 and sndl_atomic_load(x - 56) != 0 then return true
+    i = snapNext(b, i)
+  false
+
+fn snapHas(b: Int, upto: Int, x: Int): Bool =
+  var i = 0
+  while i < upto
+    if snapBase(b, i) == x then return true
+    i = snapNext(b, i)
+  false
+
+fn snapGive(b: Int, upto: Int, firm: Bool) =
+  var i = 0
+  while i < upto
+    let x = snapBase(b, i)
+    if x != 0 then
+      if firm then stackGive(x) else stackBack(x)
+    i = snapNext(b, i)
+
+fn snapMark(b: Int) =
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let x = snapBase(b, i)
+    if x != 0 then farBase(x)
+    i = snapNext(b, i)
+
+fn snapFirm(b: Int) =
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let x = snapBase(b, i)
+    if x != 0 then stackFirm(x)
+    i = snapNext(b, i)
+
+fn chainFirm(r0: Int, end: Int) =
+  var r = r0
+  while r != end and r != 0
+    if isActive(r) then stackFirm(baseOf(r))
+    r = sndl_load(r)
+  stackFirm(baseOf(end))
+
+fn snapTry(b: Int): Int =
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let x = snapBase(b, i)
+    if x != 0 and not snapHas(b, i, x) and not stackTry(x) then
+      snapGive(b, i, false)
+      return x
+    i = snapNext(b, i)
+  0
+
+fn snapLeft(b: Int) =
+  if not threadsOn() or not snapFar(b) then return
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let x = snapBase(b, i)
+    if x != 0 and not snapHas(b, i, x) then leftNote(x)
+    i = snapNext(b, i)
+
+// The stacks that the block of `k` runs on, for
+// this thread. It waits while a continuation of the
+// same block runs on another thread.
+fn stacksTake(k: Int, rec: Int) =
+  if not threadsOn() then return
+  let r0 = sndl_load(k + 48)
+  // one in a snapshot: its chain is in bytes that
+  // another copy may write now, so the snapshot
+  // says which stacks it has
+  let snap = if sndl_load(k + 32) == 2 then sndl_load(k + 24) else 0
+  if snap != 0 then
+    if not snapFar(snap) then return
+  else if not farIn(r0, rec) then return
+  var turn = 0
+  loop
+    let b = if snap != 0 then snapTry(snap) else stacksTry(r0, rec)
+    if b == 0 then
+      if turn > 0 then sndl_atomic_store(waitsAt(sndl_heap_words()), 0)
+      if snap != 0 then snapFirm(snap) else chainFirm(r0, rec)
+      return
+    if sndl_atomic_load(b - 64) == sndl_heap_words() + 1 then
+      sndl_atomic_store(waitsAt(sndl_heap_words()), 0)
+      let _ = rtBug(rtLit("not built: a continuation resumed while a copy of its block runs"))
+    sndl_atomic_store(waitsAt(sndl_heap_words()), b)
+    if waitRing(b) then
+      sndl_atomic_store(waitsAt(sndl_heap_words()), 0)
+      let _ = rtBug(rtLit("continuations on several threads each wait for a copy that another of them runs"))
+    turn += 1
+    rtSpin(turn)
+
+// The continuations that a snapshot has, and their
+// records, are shared by threads from here on.
+fn farSnap(b: Int) =
+  let buf = sndl_load(b + 24)
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let at = buf + 8 * i
+    i += entrySize(at)
+    let tag = sndl_load(at)
+    let p = sndl_load(at + 8)
+    if tag == 3 then farMark(p)
+    else if tag == 5 then farBase(p)
+    else if tag == 2 and isCont(p) then farCont(p)
+
+fn isCont(p: Int): Bool =
+  if p < 4096 then return false
+  let want = (header(kObj(), contCase())) % 65536
+  sndl_load(p) & 65535 == want
+
+fn farCont(k: Int) =
+  let rec = sndl_load(k + 16)
+  if sndl_atomic_load(rec - 56) != 0 then return
+  farMark(rec)
+  if sndl_load(k + 32) == 2 then farSnap(sndl_load(k + 24))
+
+/// `k` crosses to another thread. `rtCross` calls it
+/// through the table of `k` (`sndl_k_cross`).
+pub fn rtContCross(k: Int) =
+  let rec = sndl_load(k + 16)
+  if sndl_load(k + 32) == 3 then unknownBug()
+  if sndl_load(k + 32) == 0 then
+    evict(k)
+    if sndl_load(k + 32) == 0 then unknownBug()
+  let flags = sndl_load(k + 56)
+  // another holder of the record or of the
+  // snapshot: a copy, or the handle that still runs
+  var far = isFar(rec) or rtRecCount(rec) > 1 or isTwin(baseOf(rec))
+  var away = 0
+  if sndl_load(k + 32) == 2 then
+    let b = sndl_load(k + 24)
+    if sndl_atomic_load(b) > 1 or snapFar(b) or snapTwin(b) then far = true
+    let held = crossHeld(b)
+    if held != 0 then
+      // the records are found by their frames,
+      // which the copies have in common (lock.sndl)
+      if far then
+        let _ = rtBug(rtLit("not built: a continuation with a copy crossed to another thread while its block makes a `lazy` value"))
+      away = 64
+    sndl_store(k + 64, held)
+    crossSnap(b)
+    if far then farSnap(b)
+  crossRec(rec)
+  away = away | 16
+  if far then
+    farMark(rec)
+    // none of the block waits in place any more
+    evictAll()
+  sndl_store(k + 56, flags | away)
+
+// Two copies that were resumed as the blocks of two
+// handles (rtContJoin) have a record each, but one
+// stack, so the holders of their records say
+// nothing. A base counts how many more than one may
+// run on it: each `copy()`, and each time that a kept
+// `@multishot` continuation is resumed, adds this to
+// its word -32. A continuation that added there and
+// ends with no resume of its own takes it back
+// (twinEnd). A block that ends takes nothing back, so
+// the count is never too low.
+fn twinBit(): Int = 4294967296
+
+fn isTwin(b: Int): Bool = sndl_load(b - 32) >= twinBit()
+
+// Only one thread has the block until its base is
+// marked as shared, and then this count is not read.
+fn twinBase(b: Int, by: Int) =
+  if sndl_atomic_load(b - 56) != 0 then return
+  sndl_store(b - 32, sndl_load(b - 32) + by * twinBit())
+
+// Counts at the bases of the stacks that `k` has:
+// those of its snapshot, which stay the same.
+fn twinMark(k: Int) =
+  let base = baseOf(sndl_load(k + 16))
+  if sndl_load(k + 32) != 2 then return twinBase(base, 1)
+  let b = sndl_load(k + 24)
+  twinSnap(b, 1)
+  if not snapHas(b, sndl_load(b + 8), base) then twinBase(base, 1)
+
+fn twinSnap(b: Int, by: Int) =
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let x = snapBase(b, i)
+    if x != 0 then twinBase(x, by)
+    i = snapNext(b, i)
+
+// `k` has counted: this bit of its word 56.
+fn twinOwn(k: Int) = sndl_store(k + 56, sndl_load(k + 56) | 256)
+
+// `k`, which has its snapshot `b`, ends and was
+// never resumed for the last time.
+fn twinEnd(k: Int, b: Int) =
+  if sndl_load(k + 56) & 256 != 0 then twinSnap(b, -1)
+
+fn snapTwin(b: Int): Bool =
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let x = snapBase(b, i)
+    if x != 0 and isTwin(x) then return true
+    i = snapNext(b, i)
+  false
+
+// What a record holds, marked as shared.
+fn crossRec(rec: Int) =
+  let kind = sndl_load(rec + 16)
+  if kind == 4 then rtCross(sndl_load(rec + 8))
+  if kind == 3 then
+    if isMulti(rec) then rtCross(sndl_load(rec + 72))
+    else rtCross(sndl_load(rec + 8))
+
+// The same for a record in the block of a snapshot.
+// Its words are those of the snapshot: another copy
+// may run on the stack now, on another thread too.
+fn crossInner(b: Int, rec: Int) =
+  let kind = snapWord(b, rec + 16)
+  if kind == 4 then rtCross(snapWord(b, rec + 8))
+  if kind == 3 then
+    let many = snapWord(b, rec - 16) != 0
+    rtCross(snapWord(b, if many then rec + 72 else rec + 8))
+
+// The word that stands at `at` for a snapshot.
+fn snapWord(b: Int, at: Int): Int =
+  let buf = sndl_load(b + 24)
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let e = buf + 8 * i
+    i += entrySize(e)
+    let tag = sndl_load(e)
+    if tag == 1 or tag == 4 then
+      let lo = sndl_load(e + 8)
+      if at >= lo and at < lo + 8 * sndl_load(e + 16) then
+        return sndl_load(e + 24 + at - lo)
+  sndl_load(at)
+
+// The `lazy` values that the frames of a snapshot
+// make, off this thread's list.
+fn crossHeld(b: Int): Int =
+  var held = 0
+  if not rtHeldAny() then return held
+  let buf = sndl_load(b + 24)
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let at = buf + 8 * i
+    i += entrySize(at)
+    if sndl_load(at) == 1 then
+      let lo = sndl_load(at + 8)
+      held = rtHeldCross(lo, lo + 8 * sndl_load(at + 16), held)
+  held
+
+// What a snapshot holds, marked as shared.
+fn crossSnap(b: Int) =
+  let buf = sndl_load(b + 24)
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let at = buf + 8 * i
+    i += entrySize(at)
+    let tag = sndl_load(at)
+    let p = sndl_load(at + 8)
+    if tag == 2 then rtCross(p)
+    else if tag == 3 then crossInner(b, p)
+    else if tag == 6 then
+      var j = 0
+      while j < sndl_load(at + 16)
+        let e = at + 24 + 48 * j
+        let m = sndl_load(e + 24)
+        // no other thread has the block yet: what the
+        // variable holds may be of another copy
+        if isFar(p) then rtCross(sndl_load(e))
+        else cellCross(sndl_load(e))
+        if m & 1 == 1 then rtCross(sndl_load(e + 8))
+        if m & 2 == 2 then rtCross(sndl_load(e + 16))
+        j += 1
+    else if tag == 10 then
+      var j = 0
+      while j < sndl_load(at + 16)
+        let e = at + 24 + 56 * j
+        if sndl_load(e + 48) != 0 then
+          rtCross(sndl_load(e + 16))
+          rtCross(sndl_load(e + 40))
+        j += 1
+
+// The thread that uses `k` has the `lazy` values
+// that came with it.
+fn arrive(k: Int) =
+  let flags = sndl_load(k + 56)
+  if flags & 16 != 0 then livePin()
+  if flags & 64 == 0 then return
+  sndl_store(k + 56, flags & ~64)
+  let held = sndl_load(k + 64)
+  sndl_store(k + 64, 0)
+  rtHeldArrive(held)
+
+// The record of `k`, ready to run on from where it
+// waits. `again`: it may be resumed again.
+fn contReady(k: Int, again: Bool): Int =
+  arrive(k)
+  let flags = sndl_load(k + 56)
+  if flags & 1024 != 0 then
+    if flags & 2048 != 0 then
+      let _ = rtBug(rtLit("an operation of a cleanup is resumed twice"))
+    sndl_store(k + 56, flags | 2048)
+  leftClear()
+  let rec = sndl_load(k + 16)
+  if not isFar(rec) and sndl_load(baseOf(rec) + 96) != 0 then
+    let _ = rtBug(rtLit("not built: a continuation resumed while a copy of its block runs"))
+  // the checker sees to it that one that is not
+  // `@multishot` is resumed once: another holder
+  // is a second user only when a snapshot has it
+  let shared = sndl_count(k) > 1 and
+    (sndl_load(k + 56) & 15 == 1 or snapsAny())
+  let copy = again or shared
+  // a copy ran on: the cleanups are its own, so the
+  // end of `k` runs none (rtContEnd)
+  let mark = sndl_load(k + 56) & 15
+  if mark == 2 or copy and mark == 0 then sndl_store(k + 56, sndl_load(k + 56) | 4)
+  // only one that is `@multishot` runs a second
+  // time; another has a holder that is done with it
+  let many = mark == 1
+  if sndl_load(k + 32) == 1 then
+    let _ = rtBug(rtLit("a continuation is resumed twice"))
+  if sndl_load(k + 32) == 3 then unknownBug()
+  stacksTake(k, rec)
+  if sndl_load(k + 32) == 0 then
+    var b = 0
+    if copy then
+      b = snapOf(k, true)
+      if b != 0 and not pathsStand(b) then
+        snapDec(b, false)
+        pathsBug()
+      sndl_store(k + 24, b)
+    unlist(k)
+    sndl_store(k + 32, if not copy then 1 else if b != 0 then 2 else 3)
+    if shared and many then
+      twinMark(k)
+      twinOwn(k)
+  else
+    evictAll()
+    if shared and many then
+      twinMark(k)
+      twinOwn(k)
+    let b = sndl_load(k + 24)
+    if not pathsStand(b) then
+      // its cleanups cannot run either (rtContEnd)
+      sndl_store(k + 56, sndl_load(k + 56) | 4)
+      pathsBug()
+    let inc = copy or sndl_atomic_load(b) > 1
+    snapBack(b, inc)
+    if not copy then
+      sndl_store(k + 24, 0)
+      sndl_store(k + 32, 1)
+      snapDec(b, not inc)
+  sndl_store(rec + 24, sndl_load(k + 40))
+  sndl_store(rec + 80, sndl_load(k + 48))
+  sndl_store(rec + 40, 0)
+  // a copy that ran on the same stack since led its
+  // base to a record of its own, which may be gone
+  if baseOf(rec) != rec then sndl_store(baseOf(rec), rec)
+  runs(sndl_load(k + 48), rec, 1)
+  rec
+
+/// `resume(v)` in the clause: the block goes on
+/// under the same handle. Gives the record.
+pub fn rtContDeep(k: Int): Int =
+  arrive(k)
+  let rec = contReady(k, sndl_load(k + 56) & 15 != 0)
+  sndl_store(rec, sndl_load(k + 96))
+  sndl_store(rec + 88, 1)
+  sndl_store(rec + 104, sndl_load(rec - 16))
+  sndl_store(rec + 176, sndl_load(k + 80))
+  sndl_store(rec + 184, sndl_load(k + 88))
+  toBase(rec, rec)
+  rec
+
+/// `k.resume(v)`: the block goes on with no
+/// handler of its own.
+pub fn rtContKept(k: Int): Int =
+  let rec = contReady(k, false)
+  sndl_store(rec, sndl_load(sndl_handlers()))
+  // the caller writes its frame where the handle of
+  // the record has its own (words 176 and 184), for
+  // an exit of the block. A clause of that handle
+  // may still run, and leave by an exit later: it
+  // puts these back (sndl_co_after, machine/rt.sndl)
+  if sndl_load(rec + 88) != 3 then
+    sndl_store(rec - 72, sndl_load(rec + 176))
+    sndl_store(rec - 80, sndl_load(rec + 184))
+  sndl_store(rec + 88, 3)
+  sndl_store(rec + 104, 0)
+  toBase(rec, rec)
+  rec
+
+// The stack of `rec`, which waits, is that of
+// `to` from now on: the end of the stack and the
+// chain of handlers lead to it. The word at the
+// end is that of `sndl_gen_entry`.
+fn toBase(rec: Int, to: Int) =
+  let b = baseOf(rec)
+  let top = sndl_load(sndl_load(b + 64) + 40)
+  sndl_store(top - 16, to)
+  if b == to then return
+  // the base takes nothing and passes on
+  sndl_store(b, to)
+  sndl_store(b + 88, 0)
+  sndl_store(b + 104, 0)
+
+/// `k.resume(v)` as the last thing that the block
+/// of a handle does: the block of `k` goes on as
+/// the block of that handle, on its own stack, so
+/// a chain of them does not grow. `fp` is the
+/// frame of the call. Gives the record of the
+/// handle, or 0 when the call is an ordinary one.
+/// The stack it had is given back by the caller
+/// (rtSegsFree), which still runs on it.
+pub fn rtContJoin(k: Int, fp: Int): Int =
+  // the frame above is the end of the stack
+  let ret = retAt(sndl_load(sndl_stack_words() + 8), fp + 8)
+  let tb = tableOf(sndl_tables(), ret)
+  if tb == 0 then return 0
+  let s = rtSiteOf(tb, ret)
+  if s < 0 then return 0
+  let x = recordOf(tb, s)
+  if x == 0 or u32(x) != 4 then return 0
+  let to = sndl_load(sndl_load(fp))
+  if not isActive(to) or sndl_load(to + 88) != 1 then return 0
+  if baseOf(to) != to or sndl_load(to - 8) != 1 then return 0
+  if sndl_load(k + 16) == to then return 0
+  // the stack of a block that threads share stays
+  // its own
+  if threadsOn() and (isFar(sndl_load(k + 16)) or isFar(to)) then return 0
+  let rec = contReady(k, false)
+  let b = baseOf(rec)
+  recInc(b)
+  // the handle that `rec` had finds its own frame,
+  // when a `k.resume(v)` of a copy wrote another
+  // one there (rtContKept)
+  if sndl_load(rec + 88) == 3 then
+    sndl_store(rec + 176, sndl_load(rec - 72))
+    sndl_store(rec + 184, sndl_load(rec - 80))
+  toBase(rec, to)
+  sndl_store(rec + 88, 0)
+  // the block is over for that handle: its clause
+  // has left no operation that waits
+  sndl_store(rec + 40, 1)
+  let chain = sndl_load(rec + 80)
+  sndl_store(to - 40, b)
+  sndl_store(to + 24, sndl_load(rec + 24))
+  sndl_store(to + 80, if chain == rec then b else chain)
+  let old = sndl_load(to - 24)
+  sndl_store(to - 24, sndl_load(rec - 24))
+  sndl_store(rec - 24, 0)
+  dropCells(old)
+  // the block that ends here, which may hold `k`
+  let f = sndl_load(to + 72)
+  sndl_store(to + 72, 0)
+  sndl_dec_c(f)
+  to
+
+/// The stack that a record had of its own.
+pub fn rtSegsFree(rec: Int) = rtGenFree(rec)
+
+/// `k.resume(v)`: its call goes to `sndl_k_kept` of
+/// the machine level, which this stands for.
+pub fn bResume(k: Int, v: Int): Int = rtContKept(k)
+
+/// `k.copy()`.
+pub fn bCopy(k: Int): Int =
+  // another may have cleanups that wait, which run once
+  if sndl_load(k + 56) & 1 == 0 then
+    let _ = rtBug(rtLit("a copy of a continuation of an operation that is not @multishot"))
+  // two copies cannot both hold a lock
+  if sndl_load(k + 56) & 64 != 0 then
+    let _ = rtBug(rtLit("not built: a copy of a continuation from another thread that waits in an operation of a provider with state"))
+  arrive(k)
+  let st = sndl_load(k + 32)
+  if st == 3 then unknownBug()
+  if st == 1 then
+    let _ = rtBug(rtLit("a copy of a continuation that was resumed"))
+  if st == 0 then evict(k)
+  if sndl_load(k + 32) == 0 then unknownBug()
+  twinMark(k)
+  let b = sndl_load(k + 24)
+  if threadsOn() then
+    let _ = sndl_atomic_add(b, 1)
+  else sndl_store(b, sndl_load(b) + 1)
+  let rec = sndl_load(k + 16)
+  recInc(rec)
+  let q = rtAlloc(12, header(kObj(), contCase()) + 65536)
+  let _ = memcpy(q + 8, k + 8, 96)
+  twinOwn(q)
+  q
+
+/// The clause that had `k` has ended; the count of
+/// its frame is given back. One that the clause did
+/// not give away ends here, and the cleanups of its
+/// block run under the same handle. Gives 0, or the
+/// record when the operation was of a cleanup and
+/// was not resumed, which is a bug: its block is
+/// ready to run on.
+pub fn rtContLeft(k: Int): Int =
+  let rec = sndl_load(k + 16)
+  if sndl_load(k + 32) == 0 and sndl_load(k + 56) & 133 == 0 and unserved(k, rec) then
+    sndl_store(k + 56, 0)
+    let _ = rtContDeep(k)
+    sndl_dec_c(k)
+    return rec
+  keptOr(k)
+  sndl_dec_c(k)
+  0
+
+// Whether the operation is of a cleanup and its
+// clause did not resume it. One that the clause
+// gave away may still be resumed, unless the block
+// is being left (word 176 is 0): the way out does
+// not wait. To look for the cleanup takes as long
+// as the stack is deep, so a kept one is not asked.
+fn unserved(k: Int, rec: Int): Bool =
+  if sndl_count(k) == 1 then rtInCleanup(rec) else sndl_load(rec + 176) == 0
+
+/// The same where a bug left the clause; `bugs` are
+/// those attached to it. Gives them with those of
+/// the cleanups.
+pub fn rtContBug(k: Int, bugs: Int): Int =
+  keptOr(k)
+  let at = sndl_bug_atts()
+  let had = sndl_load(at)
+  sndl_store(at, bugs)
+  rtWalks(1)
+  sndl_dec_c(k)
+  rtWalks(-1)
+  let all = sndl_load(at)
+  sndl_store(at, had)
+  all
+
+// Marks `k` when nothing but the clause that ends
+// holds it.
+fn keptOr(k: Int) =
+  if sndl_count(k) == 1 then sndl_store(k + 56, sndl_load(k + 56) | 8)
+
+/// Ends the continuation `k`, whose last count is
+/// gone, and frees it. `rtFree` calls it through
+/// the table of `k` (`sndl_k_end`).
+pub fn rtContFree(k: Int) =
+  let h = sndl_load(k)
+  let bugs = rtContEnd(k)
+  if sndl_load(sndl_count_mode()) & 3 == 3 then poison(k, h) else partFree(k)
+  rtContBugs(bugs)
+
+/// The end of a continuation (rtContFree). One that
+/// was not resumed gives back what its frames
+/// hold; the cleanups that wait there run, which
+/// only one that is not `@multishot` may have.
+/// Gives the messages of the bugs they raised, a
+/// list, or 0 (rtContBugs).
+fn rtContEnd(k: Int): Int =
+  arrive(k)
+  let rec = sndl_load(k + 16)
+  let st = sndl_load(k + 32)
+  // the cleanups of one that ran have run
+  let many = sndl_load(k + 56) & 5 != 0
+  var bugs = 0
+  if st == 2 then
+    let b = sndl_load(k + 24)
+    if many or sndl_atomic_load(b) > 1 then
+      twinEnd(k, b)
+      snapDec(b, false)
+    else if not pathsStand(b) then
+      // the cleanups would write to an item that is
+      // gone: a bug, and they do not run
+      snapDec(b, false)
+      bugs = rtBugMerge(0, pathsText(), 0)
+    else
+      // the stacks are given back once the cleanups
+      // have run, by the list of those that are left
+      stacksTake(k, rec)
+      snapLeft(b)
+      evictAll()
+      snapBack(b, false)
+      snapDec(b, true)
+      bugs = contAbort(k, rec)
+      rtFarCells(rec)
+      leftClear()
+  else if st == 0 then
+    unlist(k)
+    let b = if many then snapOf(k, false) else 0
+    if b != 0 then snapDec(b, false) else bugs = contAbort(k, rec)
+  rtRecDec(rec)
+  bugs
+
+fn contAbort(k: Int, rec: Int): Int =
+  sndl_store(rec + 24, sndl_load(k + 40))
+  sndl_store(rec + 80, sndl_load(k + 48))
+  // the handlers around its cleanups: the handle
+  // when its clause ended without giving `k` away,
+  // else only those around the code that drops it,
+  // as for `k.resume(v)`
+  let own = sndl_load(k + 56) & 8 != 0
+  sndl_store(rec, sndl_load(if own then k + 96 else sndl_handlers()))
+  sndl_store(rec + 88, if own then 1 else 3)
+  sndl_store(rec + 104, if own then sndl_load(rec - 16) else 0)
+  sndl_store(rec + 40, 0)
+  toBase(rec, rec)
+  runs(sndl_load(k + 48), rec, 1)
+  // the walk over it keeps its messages in the
+  // word where a bug that goes on has its own
+  let at = sndl_bug_atts()
+  let had = sndl_load(at)
+  // the abort marks the handle as left; another
+  // continuation or the clause may still go to it
+  let home = sndl_load(rec + 176)
+  // code of the program runs: what it frees starts
+  // from the top, with bugs of its own (rtFree)
+  let mode = sndl_count_mode()
+  let depth = sndl_load(mode + 8)
+  let waits = sndl_load(freeBugs())
+  sndl_store(mode + 8, 0)
+  sndl_store(freeBugs(), 0)
+  let bugs = sndl_k_abort(rec)
+  sndl_store(mode + 8, depth)
+  sndl_store(freeBugs(), waits)
+  sndl_store(rec + 176, home)
+  sndl_store(at, had)
+  sndl_store(rec + 40, 1)
+  runs(rec, rec, 0)
+  bugs
+
+/// The bugs that the cleanups of a dropped
+/// continuation raised, once it is freed: they are
+/// attached to the bug that goes on, or the first
+/// goes on from here.
+fn rtContBugs(bugs: Int) =
+  if bugs == 0 then return
+  let at = sndl_bug_atts()
+  if sndl_load(walks()) != 0 then
+    let had = sndl_load(at)
+    sndl_store(at, rtBugJoin(had, bugs))
+    return
+  let mode = sndl_count_mode()
+  if sndl_load(mode + 8) != 0 then
+    // the object that held it is being freed: they
+    // go on once that is done (rtFree)
+    let waits = freeBugs()
+    sndl_store(waits, rtBugJoin(sndl_load(waits), bugs))
+    return
+  sndl_bug_again(rtFirstBug(bugs))
+
+// The word of the bugs that wait for an object to
+// be freed: word 496 of the runtime.
+fn freeBugs(): Int = sndl_bug_atts() + 336
+
+/// The bugs of continuations that an object held,
+/// once it is freed.
+pub fn rtFreeBugs() =
+  let at = freeBugs()
+  let bugs = sndl_load(at)
+  sndl_store(at, 0)
+  sndl_bug_again(rtFirstBug(bugs))

@@ -1,0 +1,172 @@
+// compiler/runtime/src/runtime/aes.sndl
+// AES-GCM by the processor's own instructions,
+// for std/crypto. The
+// routines are in aes.sndl of the machine level;
+// here are the keys of the rounds, the ends of
+// the data and the wiping.
+//
+// Nothing here branches on a byte of a key or
+// of the data, or reads memory at a place that
+// depends on one. What is made from a key lies
+// in one piece of memory, wiped before it is
+// freed.
+
+extern "C"
+  fn sndl_aes_word(w: Int): Int
+  fn sndl_aes_ctr(ks: Int, rounds: Int, ctr: Int, from: Int, to: Int,
+                  n: Int): Int
+  fn sndl_gcm_sum(powers: Int, sum: Int, p: Int, n: Int): Int
+
+// The places in the piece of memory: the 15 keys
+// of the rounds, the counter block, a block to
+// work in, the sum, its key and its powers up to
+// the eighth, and the mask of the tag.
+fn aesCtr(): Int = 240
+fn aesBlock(): Int = 256
+fn aesSum(): Int = 272
+fn aesPowers(): Int = 288
+fn aesMask(): Int = 416
+fn aesRoom(): Int = 432
+
+fn zeroWords(p: Int, n: Int) =
+  var i = 0
+  while i < n
+    sndl_store(p + 8 * i, 0)
+    i += 1
+
+/// `aesFast` of std/crypto: whether the
+/// processor has instructions for a round of AES
+/// and for a product with no carry.
+pub fn bCryptoAesFast(): Bool = has(cpuAes()) and has(cpuClmul())
+
+// The number of rounds under a key.
+fn aesRounds(key: Int): Int = if sndl_load(key + 8) == 32 then 14 else 10
+
+// The keys of the rounds at `ks`, from the key
+// (FIPS 197, 5.2). A word is read with its low
+// byte first, so the turn by a byte goes to the
+// right and the constant is in the low byte.
+fn aesKeys(key: Int, ks: Int) =
+  let size = sndl_load(key + 8)
+  let _ = memcpy(ks, key + 16, size)
+  let n = size / 4
+  let words = 4 * (aesRounds(key) + 1)
+  var c = 1
+  var i = n
+  while i < words
+    var t = sndl_load32(ks + 4 * (i - 1))
+    if i % n == 0 then
+      t = aesWord((t >> 8) | ((t & 255) << 24)) ^ c
+      c = if c == 128 then 0x1b else 2 * c
+    else if n == 8 and i % 8 == 4 then t = aesWord(t)
+    sndl_store32(ks + 4 * i, sndl_load32(ks + 4 * (i - n)) ^ t)
+    i += 1
+
+// Each byte of a word of 4 through the table of
+// AES. The routine of ARM64 wants the word twice.
+fn aesWord(w: Int): Int = sndl_aes_word((w << 32) | w) & 0xffffffff
+
+// The counter block: the nonce and the count.
+fn aesCount(m: Int, nonce: Int, count: Int) =
+  let _ = memcpy(m + aesCtr(), nonce + 16, 12)
+  sndl_store32(m + aesCtr() + 12, count << 24)
+
+// The bytes of `data` with the counter blocks
+// from 2 on, to `to`.
+fn aesRun(m: Int, rounds: Int, data: Int, to: Int) =
+  let size = sndl_load(data + 8)
+  let whole = size / 16
+  let _ = sndl_aes_ctr(m, rounds, m + aesCtr(), data + 16, to, whole)
+  let rest = size % 16
+  if rest > 0 then
+    let b = m + aesBlock()
+    zeroWords(b, 2)
+    let _ = memcpy(b, data + 16 + 16 * whole, rest)
+    let _ = sndl_aes_ctr(m, rounds, m + aesCtr(), b, b, 1)
+    let _ = memcpy(to + 16 * whole, b, rest)
+
+/// `aesData` of std/crypto: `data` encrypted or
+/// decrypted, which is the same, as AES-GCM
+/// does it. Only where `bCryptoAesFast` is true.
+pub fn bCryptoAesData(key: Int, nonce: Int, data: Int): Int =
+  let r = rtStrNew(sndl_load(data + 8))
+  let m = malloc(aesRoom())
+  aesKeys(key, m)
+  aesCount(m, nonce, 2)
+  aesRun(m, aesRounds(key), data, r + 16)
+  zeroWords(m, aesRoom() / 8)
+  free(m)
+  r
+
+// The 8 bytes at p as a word, the high byte
+// first.
+fn turned64(p: Int): Int = (turned32(p) << 32) | turned32(p + 4)
+
+fn storeTurned(p: Int, w: Int) =
+  sndl_store(p, w)
+  turnWords(p, 1, 8)
+
+// The key of the sum and its powers, from the
+// block of zeros encrypted. The first is moved
+// by one place, as the routine wants it; the
+// word that comes out at the top goes back in by
+// a mask, not by a branch.
+fn gcmPowers(m: Int, rounds: Int) =
+  let b = m + aesBlock()
+  let h = m + aesPowers()
+  zeroWords(b, 2)
+  zeroWords(m + aesCtr(), 2)
+  let _ = sndl_aes_ctr(m, rounds, m + aesCtr(), b, b, 1)
+  let high = turned64(b)
+  let low = turned64(b + 8)
+  let out = high >> 63
+  sndl_store(h, (low << 1) ^ (out & 1))
+  sndl_store(h + 8, ((high << 1) | ((low >> 63) & 1)) ^ (out & (0xc2 << 56)))
+  zeroWords(b, 2)
+  var k = 1
+  while k < 8
+    let _ = memcpy(h + 16 * k, h + 16 * (k - 1), 16)
+    let _ = sndl_gcm_sum(h, h + 16 * k, b, 1)
+    k += 1
+
+// The bytes of `data` into the sum, with zeros
+// up to a whole block.
+fn gcmSum(m: Int, data: Int) =
+  let size = sndl_load(data + 8)
+  let whole = size / 16
+  let _ = sndl_gcm_sum(m + aesPowers(), m + aesSum(), data + 16, whole)
+  let rest = size % 16
+  if rest > 0 then
+    let b = m + aesBlock()
+    zeroWords(b, 2)
+    let _ = memcpy(b, data + 16 + 16 * whole, rest)
+    let _ = sndl_gcm_sum(m + aesPowers(), m + aesSum(), b, 1)
+
+/// `aesTag` of std/crypto: the tag of AES-GCM
+/// for the encrypted bytes and the extra ones.
+/// Only where `bCryptoAesFast` is true.
+pub fn bCryptoAesTag(key: Int, nonce: Int, data: Int, extra: Int): Int =
+  let m = malloc(aesRoom())
+  let rounds = aesRounds(key)
+  aesKeys(key, m)
+  gcmPowers(m, rounds)
+  zeroWords(m + aesSum(), 2)
+  gcmSum(m, extra)
+  gcmSum(m, data)
+  let b = m + aesBlock()
+  storeTurned(b, 8 * sndl_load(extra + 8))
+  storeTurned(b + 8, 8 * sndl_load(data + 8))
+  let _ = sndl_gcm_sum(m + aesPowers(), m + aesSum(), b, 1)
+  // the tag is the sum with block 1
+  zeroWords(m + aesMask(), 2)
+  aesCount(m, nonce, 1)
+  let _ = sndl_aes_ctr(m, rounds, m + aesCtr(), m + aesMask(),
+    m + aesMask(), 1)
+  let r = rtStrNew(16)
+  storeTurned(r + 16, sndl_load(m + aesSum() + 8))
+  storeTurned(r + 24, sndl_load(m + aesSum()))
+  sndl_store(r + 16, sndl_load(r + 16) ^ sndl_load(m + aesMask()))
+  sndl_store(r + 24, sndl_load(r + 24) ^ sndl_load(m + aesMask() + 8))
+  zeroWords(m, aesRoom() / 8)
+  free(m)
+  r

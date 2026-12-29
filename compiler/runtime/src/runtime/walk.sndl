@@ -1,0 +1,606 @@
+// compiler/runtime/src/runtime/walk.sndl
+// The walk of a bug, which unwinds through
+// tables. A call pays nothing:
+// the machine level writes tables of the sites,
+// and the walk reads them only when a bug is
+// raised.
+//
+// From the frame of `sndl_bug`, the walk goes up
+// the frames by `rbp`. Each return address is
+// looked up in the sites (a search of a sorted
+// table). A site of the program says which words
+// of its frame hold a count of an object, and
+// the walk drops them as it passes; a site in a
+// region of `defer` or `use` lands at the pad of
+// that region, which runs the cleanup and raises
+// the bug again (`sndl_bug_again`); the call of a
+// catcher (`sndl_try`) lands there. A return
+// address no site names is a frame of a routine
+// with `rbp`, which the walk passes.
+//
+// The cancel of a task walks the same way
+// (sched.sndl): its message is `rtCancelMsg()`, and
+// it passes the catchers of the program (kind 2),
+// so only cleanups run. The scheduler's own
+// catchers (kind 6: the end of a task, a scope, a
+// shield) take both and go on with them, so the
+// look for a catcher passes them.
+//
+// An exit of the block of a `handle` that leaves
+// from under its clauses, which resumed the block,
+// walks the same way (rtExitWalk): its message
+// (`isExit`) holds the record of the handle, it
+// passes every catcher, and it ends at the frame
+// of the handle.
+//
+// The kinds of sites (machine/types.sndl): 0 a
+// call of the program, 2 a catcher, 3 the stub
+// of growth of the stack (sndl_grow, on the
+// segment before), 4 the end of the stack of a
+// generator or a handle (on at the stack that
+// resumed it), 5 the top, where the walk ends.
+//
+// The directory (`sndl_tables()`): 0 the number
+// of tables, 8 whether they are sorted by their
+// start, 16 the trace, then the address of each
+// table. A program built whole has one table
+// for its `.text`; one built in parts has one
+// for each function. A table: 0 the start of
+// its code, 8 its size, 16 the sites, 24 their
+// number, 32 the functions, 40 their number, 48
+// the records of sites, 56 the texts. A site is three numbers of 4 bytes:
+// the offset of its return address, the line
+// times 1024 plus the column, the index of its
+// record (in numbers of 4 bytes) or 0. A record:
+// the kind, where it lands (an offset) or 0, the
+// size of the frame, the number of words (from
+// bit 16 on, that of words of a type variable),
+// and the offset from `rbp` of each; one of the
+// second kind has that of its descriptor after
+// it; then the words
+// that hold a count, for a snapshot (cont.sndl):
+// their number, -1 when not known, -2 when they
+// are the words before, and the offset of each
+// with its kind in the low two bits. A function: its
+// start and end, and the offsets of its name and
+// file among the texts, each its size and bytes.
+
+extern "C"
+  fn sndl_tables(): Int
+  fn sndl_bug_atts(): Int
+  fn sndl_land_pad(code: Int, sp: Int, fp: Int, msg: Int, seg: Int, ssp: Int)
+  fn sndl_land_catch(code: Int, sp: Int, fp: Int, msg: Int, seg: Int,
+                     ssp: Int)
+  fn sndl_ssp(): Int
+  fn sndl_co_leave(rec: Int)
+  fn sndl_unprovide_bug(chain: Int)
+
+fn u32(p: Int): Int = sndl_load(p) & 4294967295
+
+fn i32(p: Int): Int =
+  let v = u32(p)
+  if v >= 2147483648 then v - 4294967296 else v
+
+/// The index of the site of a return address,
+/// or -1.
+pub fn rtSiteOf(tb: Int, ret: Int): Int =
+  let off = ret - sndl_load(tb)
+  if off < 0 or off > sndl_load(tb + 8) then return -1
+  let sites = sndl_load(tb + 16)
+  var lo = 0
+  var hi = sndl_load(tb + 24) - 1
+  while lo <= hi
+    let mid = (lo + hi) / 2
+    let v = u32(sites + 12 * mid)
+    if v == off then return mid
+    if v < off then lo = mid + 1 else hi = mid - 1
+  -1
+
+fn inText(tb: Int, ret: Int): Bool =
+  let off = ret - sndl_load(tb)
+  off >= 0 and off <= sndl_load(tb + 8)
+
+// The tables of the directory sorted by their
+// start, the first time a walk needs them: an
+// insertion sort, as they come almost in order.
+fn sortTables(dir: Int) =
+  if sndl_load(dir + 8) != 0 then return
+  let n = sndl_load(dir)
+  let at = dir + 24
+  var i = 1
+  while i < n
+    let t = sndl_load(at + 8 * i)
+    let k = sndl_load(t)
+    var j = i - 1
+    while j >= 0 and sndl_load(sndl_load(at + 8 * j)) > k
+      sndl_store(at + 8 * (j + 1), sndl_load(at + 8 * j))
+      j -= 1
+    sndl_store(at + 8 * (j + 1), t)
+    i += 1
+  sndl_store(dir + 8, 1)
+
+/// Sorts the tables, if they are not: before
+/// another thread starts, since two walks at once
+/// would sort them both.
+pub fn rtTablesMade() = sortTables(sndl_tables())
+
+// The table whose code holds the return
+// address `ret`, or 0.
+fn tableOf(dir: Int, ret: Int): Int =
+  sortTables(dir)
+  let at = dir + 24
+  var lo = 0
+  var hi = sndl_load(dir) - 1
+  var best = -1
+  while lo <= hi
+    let mid = (lo + hi) / 2
+    if sndl_load(sndl_load(at + 8 * mid)) <= ret then
+      best = mid
+      lo = mid + 1
+    else hi = mid - 1
+  if best < 0 then return 0
+  let tb = sndl_load(at + 8 * best)
+  if inText(tb, ret) then tb else 0
+
+// The address of the record of site `s`, or 0.
+fn recordOf(tb: Int, s: Int): Int =
+  let k = u32(sndl_load(tb + 16) + 12 * s + 8)
+  if k == 0 then 0 else sndl_load(tb + 48) + 4 * k
+
+// The index of the function around an offset
+// of `.text`, or -1.
+fn fnOf(tb: Int, off: Int): Int =
+  let fns = sndl_load(tb + 32)
+  var lo = 0
+  var hi = sndl_load(tb + 40) - 1
+  while lo <= hi
+    let mid = (lo + hi) / 2
+    let a = u32(fns + 16 * mid)
+    if off < a then hi = mid - 1
+    else if off > u32(fns + 16 * mid + 4) then lo = mid + 1
+    else return mid
+  -1
+
+// The address of a text of the tables: its
+// size, then its bytes.
+fn textAt(tb: Int, at: Int): Int = sndl_load(tb + 56) + at
+
+// The most frames the trace keeps.
+fn traceCap(): Int = 16
+
+// One frame for the trace: a site with a
+// position (the machine level gives none to
+// the runtime's functions). The trace: 0 the
+// frames kept, 8 all frames, then the table
+// and the site of each.
+fn traceAdd(dir: Int, tb: Int, s: Int) =
+  let site = sndl_load(tb + 16) + 12 * s
+  if u32(site + 4) == 0 then return
+  if fnOf(tb, u32(site)) < 0 then return
+  let tr = sndl_load(dir + 16)
+  let n = sndl_load(tr)
+  if n < traceCap() then
+    sndl_store(tr + 16 + 16 * n, tb)
+    sndl_store(tr + 24 + 16 * n, s)
+    sndl_store(tr, n + 1)
+  sndl_store(tr + 8, sndl_load(tr + 8) + 1)
+
+// Whether the stack address `at` is on the
+// segment `seg`: between its limit, less the
+// margin, and its top.
+fn onSeg(seg: Int, at: Int): Bool =
+  seg != 0 and at >= sndl_load(seg + 24) - stackMargin() and
+    at < sndl_load(seg + 40)
+
+// The shadow stack of segment `seg` where a
+// walk starts on it, or 0 when the program has
+// none: the one in force, or past the token of
+// one left (core.sndl).
+fn shadowOf(seg: Int): Int =
+  let now = sndl_ssp()
+  if now == 0 then return 0
+  if seg == sndl_load(sndl_stack_words() + 8) then now
+  else sndl_load(sndl_load(seg + 56) + 8) + 8
+
+// The shadow stack `ssp` past the return
+// address `ret` of a frame that the walk leaves:
+// those above it are of routines the walk does
+// not see.
+fn shadowPast(ssp: Int, ret: Int): Int =
+  if ssp == 0 then return 0
+  var at = ssp
+  while sndl_load(at) != ret
+    at += 8
+  at + 8
+
+// Before a landing on segment `seg`: to where the shadow
+// stack in force goes back, in word 0 of its record. The
+// block of a clause that did not resume is walked from the
+// stack of its handle. When it lands at a cleanup of the
+// block, an operation there returns to that stack as if
+// the walk had never been: `back` is where its shadow
+// stack was before it.
+fn shadowBack(seg: Int, back: Int) =
+  let now = sndl_ssp()
+  if now == 0 then return
+  let cur = sndl_load(sndl_stack_words() + 8)
+  sndl_store(sndl_load(cur + 56), if back != 0 and seg != cur then back else now)
+
+// Whether the message is that of an exit.
+fn isExit(msg: Int): Bool =
+  msg >= 4096 and sndl_load(msg) & 65535 == exitHead()
+
+fn exitHead(): Int = kBox() * 4096 + 4093
+
+// Whether a walk goes past a catcher: that of an
+// exit, of a cancel, and of a block left waiting.
+fn passes(kind: Int, msg: Int, stop: Int): Bool =
+  kind == 2 and (stop != 0 or msg == rtCancelMsg() or msg == sndl_load(leftMsg()))
+
+/// Whether the walk with message `msg` is of an
+/// exit that goes on from the handle of `rec`,
+/// which runs the cleanups of its block itself.
+pub fn rtExitOf(msg: Int, rec: Int): Bool =
+  isExit(msg) and sndl_load(msg + 8) == rec
+
+/// The block of the handle of record `rec` left by
+/// an exit while clauses that resumed it run: what
+/// their frames hold is dropped, from the frame
+/// `fp` on, and their cleanups run. Then the exit
+/// goes on from the frame of the handle.
+pub fn rtExitWalk(rec: Int, fp: Int, seg: Int) =
+  if sndl_load(fp) == sndl_load(rec + 176) then sndl_co_leave(rec)
+  let msg = rtAlloc(1, header(kBox(), 4093))
+  sndl_store(msg + 8, rec)
+  exitOn(msg, fp, seg)
+
+fn exitOn(msg: Int, fp: Int, seg: Int) =
+  rtWalks(1)
+  let _ = walkFrom(sndl_tables(), msg, fp, seg, true, false)
+  let rec = sndl_load(msg + 8)
+  sndl_dec_c(msg)
+  rtWalks(-1)
+  sndl_co_leave(rec)
+
+// The two words of a bug that was raised in a
+// clause called where its operation was (a handler
+// of kind 2): the message, and the frame of the
+// handle. Such a bug leaves by the handler, so its
+// walk passes the catchers inside the block, up to
+// that frame. The words outlive a pad that raises
+// the bug again. Words 520 and 528 of the
+// runtime's words.
+fn clauseMsg(): Int = sndl_bug_atts() + 360
+
+fn clauseEnd(msg: Int) =
+  if sndl_load(clauseMsg()) == msg then
+    sndl_store(clauseMsg(), 0)
+    sndl_store(clauseMsg() + 8, 0)
+
+// The frame that the walk of `msg` was going to
+// when a pad raised it again, or 0.
+fn clauseOf(msg: Int): Int =
+  if msg != 0 and sndl_load(clauseMsg()) == msg
+      then sndl_load(clauseMsg() + 8) else 0
+
+// The record of the handler whose clause the frame
+// `fp` called, when it is the frame of
+// `sndl_perform` for a handler of kind 2: read from
+// the `n` words at `ws` of the own part of its
+// record, as dropOwn reads them. Else 0.
+fn clauseRec(ws: Int, n: Int, fp: Int): Int =
+  var i = 0
+  while i < n
+    let w = i32(ws + 4 * i)
+    i += 1
+    let how = w & 3
+    if how == 3 then i += 1
+    if how == 2 then
+      let rec = sndl_load(fp + w - how - 8)
+      if rec != 0 and sndl_load(rec + 16) == 2 then return rec
+  0
+
+// One step of the walk of `msg` at the record `x`
+// of the frame `nxt`: gives the frame up to which
+// catchers are passed, which was `until`. At that
+// frame the walk has reached the handle of the
+// clause, and a catcher takes the bug from there
+// on. At the call of a clause by `sndl_perform` it
+// is the frame of the handle.
+fn clauseAt(until: Int, x: Int, kind: Int, land: Int, nxt: Int,
+            msg: Int, real: Bool): Int =
+  if until != 0 then
+    if nxt != until then return until
+    if real then clauseEnd(msg)
+    return 0
+  if kind != 0 or land != 0 or msg == 0 then return 0
+  if isExit(msg) then return 0
+  let nd = u32(x + 12) & 65535
+  let np = u32(x + 12) >> 16
+  let ow = x + 16 + 4 * nd + 8 * np
+  let no = i32(ow)
+  if no <= 0 then return 0
+  let cr = clauseRec(ow + 4, no, nxt)
+  if cr == 0 then return 0
+  let to = sndl_load(cr + 176)
+  if real and to != 0 then
+    sndl_store(clauseMsg(), msg)
+    sndl_store(clauseMsg() + 8, to)
+  to
+
+// Drops the objects that the frame `fp` holds, by
+// the `n` words at `ws` of the own part of its
+// record. The record of a handle or a generator
+// is left: the walk may run on its stack.
+fn dropOwn(ws: Int, n: Int, fp: Int) =
+  var i = 0
+  while i < n
+    let w = i32(ws + 4 * i)
+    i += 1
+    let how = w & 3
+    let v = sndl_load(fp + w - how)
+    if how == 0 then sndl_dec_c(v)
+    // the chain to put back, over the handler that
+    // took the operation: what its clause gave
+    // with `with` is dropped
+    if how == 2 then
+      sndl_unprovide_bug(sndl_load(sndl_load(fp + w - how - 8)))
+      sndl_store(sndl_handlers(), v)
+    if how == 3 then
+      let d = sndl_load(fp + i32(ws + 4 * i))
+      i += 1
+      if sndl_load(d + 16) == 1 then sndl_dec_c(v)
+
+// The words of a type variable that the frame at
+// `fp` holds: `n` pairs of offsets at `at`, of a
+// word and of its descriptor, whose word 16 says
+// whether it is an object.
+fn dropWords(at: Int, n: Int, fp: Int) =
+  var i = 0
+  while i < n
+    let d = sndl_load(fp + i32(at + 8 * i + 4))
+    if d != 0 and sndl_load(d + 16) != 0 then
+      sndl_dec_c(sndl_load(fp + i32(at + 8 * i)))
+    i += 1
+
+// The walk from the frame at `fp` ([fp] the
+// rbp of its caller, [fp + 8] the return
+// address), on segment `seg`. With `real` it
+// drops what the frames hold and lands; else
+// it only looks, and gives 1 when a catcher
+// takes the bug, 3 when that is the catcher of a
+// test block, 0 when none does. With
+// `trace` it keeps the frames for the report.
+// With `rec`, the record of a handle, it looks for
+// a cleanup on the way from the frame to the end
+// of the handle's stack: 2 when there is one.
+// `back`: the shadow stack to which the segment in
+// force goes back when the walk lands on another one
+// (sndl_co_abort_walk), or 0.
+fn walkFrom(dir: Int, msg: Int, fp: Int, seg0: Int, real: Bool,
+            trace: Bool, rec: Int = 0, back: Int = 0): Int =
+  // a bug leaves the runtime's own frames: the
+  // lock of the schedulers is given back
+  if real then
+    let _ = schedLeave()
+  var at = fp
+  var ret = retAt(seg0, at + 8)
+  var nxt = sndl_load(at)
+  var seg = seg0
+  // the shadow stack at the frame, for a landing
+  var ssp = if real then shadowOf(seg) else 0
+  // whether `ret` is the second one of the frame
+  // of `sndl_grow`
+  var grown = false
+  var steps = 0
+  // where the walk of an exit ends
+  let stop = if isExit(msg) then sndl_load(sndl_load(msg + 8) + 176) else 0
+  // the frame of the handle of a clause that the
+  // walk has passed: catchers are passed up to it
+  var until = clauseOf(msg)
+  while steps < 100000000
+    steps += 1
+    if at == stop then return 2
+    let tb = tableOf(dir, ret)
+    // past the program's code: the end
+    if tb == 0 then return 0
+    let s = rtSiteOf(tb, ret)
+    if s < 0 then
+      // a routine's frame, or the end
+      if nxt == 0 then return 0
+      ssp = shadowPast(ssp, sndl_load(at + 8))
+      // that of a module value has a lock
+      if real then rtHeldPass(nxt, false)
+      at = nxt
+      ret = retAt(seg, at + 8)
+      nxt = sndl_load(at)
+      continue
+    let x = recordOf(tb, s)
+    let asTest = x != 0 and u32(x) == 8
+    let kind = if x == 0 then 0 else if asTest then 2 else u32(x)
+    if kind == 5 then return 0
+    if kind == 7 and rec != 0 then return 2
+    if kind == 3 then
+      // the stub of growth of the function
+      // called: the call of it, on the segment
+      // before. A bug in `sndl_grow` itself, before
+      // the switch, is still on that segment.
+      if not onSeg(seg, at) then
+        seg = sndl_load(seg + 8)
+        if real then ssp = shadowOf(seg)
+      ssp = shadowPast(ssp, sndl_load(at + 8))
+      ret = retAt(seg, at + 32)
+      grown = true
+      continue
+    if kind == 4 then
+      // the end of a stack of its own, whose frame
+      // has the record: on at the one that resumed
+      // it, which pushed rbp and its segment
+      let own = sndl_load(nxt)
+      if own == rec then return 0
+      // no code of the block runs there any more
+      // (cont.sndl)
+      if real then rtStackLeft(own)
+      let c = sndl_load(own + 32)
+      seg = sndl_load(c)
+      if real then ssp = shadowOf(seg)
+      at = c + 8
+      ret = retAt(seg, at + 8)
+      nxt = sndl_load(at)
+      continue
+    if trace then traceAdd(dir, tb, s)
+    ssp = shadowPast(ssp, sndl_load(at + (if grown then 32 else 8)))
+    grown = false
+    // a site with no record
+    if x == 0 and real then rtHeldPass(nxt, false)
+    if x != 0 then
+      let land = u32(x + 4)
+      // a clause's handle, or its call by
+      // `sndl_perform`
+      until = clauseAt(until, x, kind, land, nxt, msg, real)
+      // the locks that the frame took, and what it
+      // lent (lock.sndl)
+      if real then
+        rtHeldPass(nxt, land != 0 and not passes(kind, msg, stop + until))
+      if real then
+        // with no pad to land at, all that the
+        // frame holds, when that is known
+        let nd = u32(x + 12) & 65535
+        let np = u32(x + 12) >> 16
+        let ow = x + 16 + 4 * nd + 8 * np
+        let no = i32(ow)
+        if kind == 0 and land == 0 and no >= 0 then
+          dropOwn(ow + 4, no, nxt)
+        else
+          var i = 0
+          while i < nd
+            sndl_dec_c(sndl_load(nxt + i32(x + 16 + 4 * i)))
+            i += 1
+          dropWords(x + 16 + 4 * nd, np, nxt)
+        if land != 0 and not passes(kind, msg, stop + until) then
+          let code = sndl_load(tb) + land
+          let sp = nxt - u32(x + 8)
+          rtWalks(-1)
+          shadowBack(seg, back)
+          if kind == 2 or kind == 6 then
+            clauseEnd(msg)
+            sndl_land_catch(code, sp, nxt, msg, seg, ssp)
+          else sndl_land_pad(code, sp, nxt, msg, seg, ssp)
+      else if land != 0 and kind == 2 and rec == 0 and until == 0 then
+        return if asTest then 3 else 1
+    at = nxt
+    ret = retAt(seg, at + 8)
+    nxt = sndl_load(at)
+  0
+
+// The word of the message that the walk of a block
+// left waiting has, known by its address: word 488
+// of the runtime's words (rt.sndl of the machine
+// level), where the bugs attached are word 160.
+fn leftMsg(): Int = sndl_bug_atts() + 328
+
+/// Whether the block of the record `rec`, which
+/// waits at an operation, waits inside a cleanup:
+/// a `close`, or the block of a `defer`.
+pub fn rtInCleanup(rec: Int): Bool =
+  let at = sndl_load(rec + 24)
+  if at == 0 then return false
+  walkFrom(sndl_tables(), 0, at + 8, sndl_load(at), false, false, rec) == 2
+
+// Past the frames of the trace, what the test
+// runner keeps there: 1 when the trace is that of
+// the bug that ended the block, whether the block
+// is marked `@failing`, how many cases it had, and
+// three words that are free. Then the function that
+// closes the kept fixtures still open, the name of
+// the block that runs, when it started, or 0
+// (testlimit.sndl), the reason of its mark, or 0, and
+// from 80 on the six totals of the cases of all
+// blocks (rtTestTotals).
+fn traceTest(): Int = 16 + 16 * traceCap()
+
+/// The words of the test runner: those after the
+/// frames of the trace.
+pub fn rtTestWords(): Int = sndl_load(sndl_tables() + 16) + traceTest()
+
+/// The walk of a bug with message `msg`, from
+/// the frame of `sndl_bug` (`fp`) on segment
+/// `seg`. `mode`: 0 a new bug, whose trace is
+/// kept when no catcher takes it; 1 the bug of
+/// a walk raised again by a pad; 2 the walk of
+/// a block left waiting, which its own catcher
+/// ends; 3 a new bug whose message the runtime
+/// made, whose count the walk takes. It lands, or reports the bug and ends
+/// the program. A new bug's walk holds a count
+/// of its message, which the catcher takes. `back`,
+/// with mode 2 only: as for walkFrom.
+pub fn rtWalk(msg: Int, fp: Int, seg: Int, mode: Int, back: Int): Int =
+  if isExit(msg) then exitOn(msg, fp, seg)
+  let dir = sndl_tables()
+  if mode == 2 then sndl_store(leftMsg(), msg)
+  // the walk holds a count of its message: the
+  // frame that made it may drop its own; the
+  // catcher takes this one
+  if mode == 0 then sndl_inc_c(msg)
+  if mode == 0 or mode == 3 then
+    let by = walkFrom(dir, msg, fp, seg, false, false)
+    let tr = sndl_load(dir + 16)
+    // a bug of a cleanup leaves the trace of the
+    // bug that ended the test block
+    // The trace is of the process. The lock of the
+    // schedulers keeps it whole: this walk runs no
+    // code of the program, and the trace of the
+    // last bug stays.
+    if by != 1 and sndl_load(tr + traceTest()) == 0 then
+      schedInBug()
+      sndl_store(tr, 0)
+      sndl_store(tr + 8, 0)
+      let _ = walkFrom(dir, msg, fp, seg, false, true)
+      if by == 3 then sndl_store(tr + traceTest(), 1)
+      schedOut()
+  rtWalks(1)
+  let _ = walkFrom(dir, msg, fp, seg, true, false,
+    back: if mode == 2 then back else 0)
+  rtBugReport(msg, sndl_load(sndl_bug_atts()))
+
+// A text of the tables on file `fd`, with no
+// allocation (rtWriteInt).
+fn writeText(fd: Int, tb: Int, at: Int) =
+  rtWriteAt(fd, textAt(tb, at) + 4, u32(textAt(tb, at)))
+
+/// The trace of the bug that ends the program,
+/// on file `fd`: a line for each call, the
+/// innermost first, as `  at file:line:col in
+/// name`.
+pub fn rtTraceReport(fd: Int) =
+  schedInBug()
+  rtOutIn()
+  traceReport(fd)
+  rtOutOut()
+  schedOut()
+
+fn traceReport(fd: Int) =
+  let tr = sndl_load(sndl_tables() + 16)
+  let n = sndl_load(tr)
+  var i = 0
+  while i < n
+    let tb = sndl_load(tr + 16 + 16 * i)
+    let site = sndl_load(tb + 16) + 12 * sndl_load(tr + 24 + 16 * i)
+    let pos = u32(site + 4)
+    let f = fnOf(tb, u32(site))
+    let fe = sndl_load(tb + 32) + 16 * f
+    rtWrite(fd, rtLit("  at "))
+    writeText(fd, tb, u32(fe + 12))
+    rtWrite(fd, rtLit(":"))
+    rtWriteInt(fd, pos / 1024)
+    rtWrite(fd, rtLit(":"))
+    rtWriteInt(fd, pos % 1024)
+    rtWrite(fd, rtLit(" in "))
+    writeText(fd, tb, u32(fe + 8))
+    rtWrite(fd, rtLit("\n"))
+    i += 1
+  let all = sndl_load(tr + 8)
+  if all > n then
+    rtWrite(fd, rtLit("  and "))
+    rtWriteInt(fd, all - n)
+    rtWrite(fd, rtLit(" more calls\n"))
