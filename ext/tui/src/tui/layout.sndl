@@ -1,0 +1,513 @@
+// src/tui/layout.sndl
+// Where each part of a picture goes, and what it draws
+// there.
+
+import std/terminal
+import std/terminal {
+  Cell, Picture, PictureForm, Size, Spot, Style, Styled, columns, parts, plain, styled,
+}
+import std/text { graphemes }
+
+/// A rectangle of the screen.
+data Rect =
+  (row: Int, column: Int, rows: Int, columns: Int)
+  derives Eq, Show
+
+fn isIn(at: Spot, r: Rect): Bool =
+  r.row <= at.row < r.row + r.rows
+    and r.column <= at.column < r.column + r.columns
+
+// What two rectangles share.
+fn both(a: Rect, b: Rect): Rect =
+  let row = a.row.larger(b.row)
+  let column = a.column.larger(b.column)
+  Rect(row, column,
+    (a.row + a.rows).smaller(b.row + b.rows)
+      .larger(row) - row,
+    (a.column + a.columns).smaller(b.column + b.columns)
+      .larger(column) - column)
+
+// The size that a program asked for. A 0 is as much as
+// is needed.
+data Room = (width: Int, height: Int, grow: Bool)
+
+let asNeeded: Room = Room(0, 0, false)
+
+alias Row = List<Cell>
+
+data Node =
+  // a text, whose lines are broken where it is narrow
+  | Words(lines: List<Row>)
+  // a widget of one line
+  | Line(id: Str, cells: Row)
+  // a list of which a part is seen. `line` gives a line
+  // and gets its number, and the columns there are
+  | Rows(id: Str, count: Int, line: keep (Int, Int) -> Row,
+         chosen: Int, wide: Int, room: Room)
+  // a widget of the program's own, which draws for the
+  // size that it gets
+  | Paint(id: Str, wide: Int, room: Room,
+          lines: keep Size -> List<Styled>)
+  // texts of which the last are seen
+  | Log(id: Str, texts: List<Styled>, room: Room)
+  // a line of Markdown, with what is before its rows
+  | Hung(first: Row, next: Row, text: List<Row>, fit: Fit)
+  // a picture, with a function that gives its cells
+  | Image(picture: Picture, form: PictureForm, room: Room,
+          cells: keep Size -> List<Row>)
+  | Gap
+  | Box(down: Bool, gap: Int, frame: Option<Frame>,
+        room: Room, of: List<Node>)
+  // a part of a box is seen
+  | Scroll(id: Str, room: Room, of: Node)
+
+data Frame = (title: Row, look: Style)
+
+// Where a widget is: all of it, and the part that is
+// seen.
+data Place = (all: Rect, seen: Rect)
+
+// What a layout reads and fills.
+data Canvas =
+  (grid: List<Row>, places: Map<Str, Place>,
+   // the first line that is seen, of lists and scrolls
+   from: Map<Str, Int>,
+   // the widget to scroll to, or ""
+   focus: Str,
+   // the pictures of which all is seen, with their cells
+   images: List<(Shown, List<Row>)>)
+
+// ---- texts as cells
+
+fn cellsOf(t: Styled): List<Row> =
+  var rows: List<Row> = []
+  var row: Row = []
+  for (s, style) in t.parts
+    for g in s.graphemes
+      if g == "\n" or g == "\r\n" then
+        rows .= push(row)
+        row = []
+        continue
+      if isSimple(g) then
+        row .= push(Cell(g, style))
+        continue
+      // a control character is no part of a picture
+      let g2 = if g == "\t" then " "
+        else terminal.harmless(g)
+      let w = columns(g2)
+      if w == 0 then continue
+      row .= push(Cell(g2, style))
+      if w == 2 then row .= push(Cell("", style))
+  rows.push(row)
+
+// Whether a character is one of ASCII that is seen, so that
+// it has one column. Most are, and to ask for the width of
+// another takes long.
+fn isSimple(g: Str): Bool =
+  g.byteSize == 1 and 32 <= g.bytes[0] < 127
+
+fn cellsOf(s: Str): Row =
+  cellsOf(s.replace("\n", " ").styled(plain)).first orelse []
+
+// Breaks a line where it is too wide, after a space if
+// there is one.
+fn wrap(line: Row, width: Int): List<Row> =
+  if line.size <= width or width <= 0 then return [line]
+  var out: List<Row> = []
+  var from = 0
+  while line.size - from > width
+    var to = from + width
+    // no wide character is cut in two
+    if line[to].text == "" and to - 1 > from then to -= 1
+    var next = to
+    if line[to].text == " " then next = to + 1
+    else
+      for i in (from + 1..to).reverse
+        if line[i].text == " " then
+          to = i
+          next = i + 1
+          break
+    out .= push(line[from..to])
+    from = next
+  out.push(line[from..])
+
+// ---- sizes
+
+fn wideOf(n: Node): Int =
+  match n
+    Words(ls) => ls.fold(0, (a, l) => a.larger(l.size))
+    Line(_, cells) => cells.size
+    Rows(wide: w, room: r, ..) =>
+      if r.width > 0 then r.width else w
+    Paint(wide: w, ..) => w
+    Log(_, _, _) => 20
+    Hung(a, _, ls, _) => a.size
+      + ls.fold(0, (w, l) => w.larger(l.size))
+    Image(p, f, r, _) => imageWide(p, f, r)
+    Gap => 0
+    Scroll(_, r, of) =>
+      if r.width > 0 then r.width else wideOf(of) + 2
+    Box(down, gap, frame, r, of) =>
+      if r.width > 0 then return r.width
+      let ws = of.map(wideOf)
+      let inner = if down
+        then ws.fold(0, (a, w) => a.larger(w))
+        else ws.fold(gaps(gap, of), (a, w) => a + w)
+      match frame
+        Some(f) =>
+          (inner + 4).larger(f.title.size + 4)
+        None => inner
+
+fn gaps(gap: Int, of: List<Node>): Int =
+  gap * (of.size - 1).larger(0)
+
+// The rows it takes when it is so wide.
+fn highOf(n: Node, width: Int): Int =
+  match n
+    Words(ls) =>
+      ls.fold(0, (a, l) => a + wrap(l, width).size)
+    Line(_, _) => 1
+    Image(p, f, r, _) => imageHigh(p, f, r, width)
+    Hung(a, _, ls, fit) =>
+      if fit != Wraps then 1
+      else ls.fold(0, (n, l) =>
+        n + wrap(l, (width - a.size).larger(1)).size)
+    Rows(count: c, room: r, ..) =>
+      if r.height > 0 then r.height else c
+    Paint(room: r, ..) => r.height
+    Log(_, _, r) => r.height
+    Gap => 0
+    Scroll(_, r, of) =>
+      if r.height > 0 then r.height
+      else highOf(of, width - 2)
+    Box(down, gap, frame, r, of) =>
+      if r.height > 0 then return r.height
+      let edge = if frame is Some(_) then 2 else 0
+      let inside = width - 2 * edge
+      let high = if down
+        then of.fold(gaps(gap, of), (a, c) =>
+          a + highOf(c, widthIn(c, inside)))
+        else
+          let ws = across(of, gap, inside)
+          of.indexed.fold(0, (a, (i, c)) =>
+            a.larger(highOf(c, ws[i])))
+      high + edge
+
+fn grows(n: Node): Bool =
+  match n
+    Gap => true
+    Image(room: r, ..) => r.grow
+    Rows(room: r, ..) => r.grow
+    Scroll(room: r, ..) => r.grow
+    Paint(room: r, ..) => r.grow
+    Log(room: r, ..) => r.grow
+    Box(room: r, ..) => r.grow
+    _ => false
+
+// How wide a part of a column is: a widget of one line
+// takes what it needs, and the rest what there is.
+fn widthIn(n: Node, most: Int): Int =
+  let fixed = match n
+    Line(_, _) => wideOf(n)
+    Rows(room: r, ..) => r.width
+    Scroll(room: r, ..) => r.width
+    Paint(room: r, ..) => r.width
+    Box(room: r, ..) => r.width
+    _ => 0
+  if fixed > 0 then fixed.smaller(most) else most
+
+// The widths of the parts of a row.
+fn across(of: List<Node>, gap: Int, most: Int): List<Int> =
+  var ws = of.map(wideOf).toList
+  var over = ws.fold(gaps(gap, of), (a, w) => a + w) - most
+  // what does not fit is taken from the texts and from
+  // what grows, the widest first
+  while over > 0
+    var at = -1
+    for (i, c) in of.indexed
+      let gives = match c
+        Words(_) => true
+        _ => grows(c)
+      if gives and ws[i] > 1
+          and (at < 0 or ws[i] > ws[at]) then
+        at = i
+    if at < 0 then break
+    ws[at] -= 1
+    over -= 1
+  if over == 0 and ws == of.map(wideOf).toList then ws
+  else evened(of, shared(of, ws, -over))
+
+// Shares what is left between the parts that grow.
+fn shared(of: List<Node>, sizes: List<Int>, left: Int)
+    : List<Int> =
+  var out = sizes
+  var rest = left.larger(0)
+  var many = 0
+  for c in of
+    if grows(c) then many += 1
+  for (i, c) in of.indexed
+    if grows(c) then
+      let more = rest / many
+      out[i] += more
+      rest -= more
+      many -= 1
+  out
+
+// ---- drawing
+
+fn put(c: !Canvas, row: Int, column: Int, cells: Row,
+       seen: Rect) =
+  if not (seen.row <= row < seen.row + seen.rows) then
+    return
+  if not (0 <= row < c.grid.size) then return
+  let end = (seen.column + seen.columns)
+    .smaller(c.grid[row].size)
+  for (i, x) in cells.indexed
+    let at = column + i
+    if at < seen.column then continue
+    if at >= end then return
+    // half of a wide character is not drawn
+    let cut = (at + 1 == end and i + 1 < cells.size
+      and cells[i + 1].text == "")
+      or (at == seen.column and x.text == "")
+    c.grid[row][at] = if cut then Cell(" ", x.style)
+      else x
+
+// Draws a part in its place. Outside of `seen` nothing
+// is drawn.
+fn lay(c: !Canvas, n: Node, at: Rect, seen: Rect) =
+  match n
+    Words(ls) =>
+      var row = at.row
+      for l in ls
+        for part in wrap(l, at.columns)
+          put(!c, row, at.column, part, both(at, seen))
+          row += 1
+    Line(id, cells) =>
+      let me = at with (rows: at.rows.smaller(1))
+      note(!c, id, me, seen)
+      put(!c, at.row, at.column, cells, both(me, seen))
+    Gap => ()
+    Image(p, f, _, make) =>
+      if at.rows <= 0 or at.columns <= 0 then return
+      let size = sizeIn(p, f, at.rows, at.columns)
+      let me = at with (rows: size.rows,
+        columns: size.columns)
+      let part = both(me, seen)
+      // one that is scrolled away is not made
+      if part.rows == 0 or part.columns == 0 then return
+      let cells = make(size)
+      for (i, r) in cells.indexed
+        put(!c, me.row + i, me.column, r, part)
+      if part == me and not c.grid.isEmpty then
+        c.images .= push((Shown(p, me), cells))
+    Hung(first, next, ls, fit) =>
+      let part = both(at, seen)
+      let room = (at.columns - first.size).larger(1)
+      var row = at.row
+      for l in ls
+        let rows = match fit
+          Wraps => wrap(l, room)
+          Cut => [l]
+          Fills => [List.repeat(l[0], room)]
+        for r in rows
+          put(!c, row, at.column,
+            if row == at.row then first else next, part)
+          put(!c, row, at.column + first.size, r, part)
+          row += 1
+    Paint(id, _, _, lines) =>
+      note(!c, id, at, seen)
+      let made = lines(Size(at.rows, at.columns))
+      let part = both(at, seen)
+      for (i, t) in made.indexed
+        if i >= at.rows then break
+        put(!c, at.row + i, at.column,
+          cellsOf(t).first orelse [], part)
+    Log(id, texts, _) => layLog(!c, id, texts, at, seen)
+    Rows(id, count, line, chosen, _, _) =>
+      note(!c, id, at, seen)
+      let bar = count > at.rows
+      let first = keepSeen(c.from.get(id) orelse 0,
+        chosen, at.rows, count)
+      c.from[id] = first
+      let part = both(at, seen)
+      let text = if bar
+        then part with (columns: part.columns.smaller(
+          at.column + at.columns - 1 - part.column))
+        else part
+      for i in 0..at.rows.smaller(count - first)
+        put(!c, at.row + i, at.column, line(first + i,
+          at.columns - 1), text)
+      if bar then
+        barOf(!c, at, first, count, seen)
+    Scroll(id, _, of) =>
+      note(!c, id, at, seen)
+      let width = (at.columns - 2).larger(0)
+      let high = highOf(of, width)
+      var first = (c.from.get(id) orelse 0)
+        .smaller(high - at.rows).larger(0)
+      let part = at with (columns: width)
+      let whole = part with (row: at.row - first,
+        rows: high.larger(at.rows))
+      if c.focus != "" and high > at.rows then
+        // where the widget with the focus would be
+        var probe = c with (grid: [], places: [:])
+        lay(!probe, of, whole, whole)
+        if probe.places.has(c.focus) then
+          let p = probe.places[c.focus]
+          let top = p.all.row - at.row
+          let end = top + p.all.rows
+          if top < 0 then first += top
+          else if end > at.rows then
+            first += (end - at.rows).smaller(top)
+      c.from[id] = first
+      lay(!c, of, whole with (row: at.row - first),
+        both(part, seen))
+      if high > at.rows then
+        barOf(!c, at, first, high, seen)
+    Box(down, gap, frame, _, of) =>
+      var r = at
+      if frame is Some(f) then
+        frameOf(!c, at, f, seen)
+        r = Rect(at.row + 1, at.column + 2,
+          (at.rows - 2).larger(0),
+          (at.columns - 4).larger(0))
+      let inside = both(r, seen)
+      if down then
+        let hs = of.map(x =>
+          highOf(x, widthIn(x, r.columns)))
+        let need = hs.fold(gaps(gap, of), (a, h) => a + h)
+        // a dialog has just the room that it needs
+        let sizes = if need == r.rows then hs
+          else evened(of, shared(of,
+            fitted(of, hs, need - r.rows), r.rows - need))
+        var row = r.row
+        for (i, x) in of.indexed
+          lay(!c, x, Rect(row, r.column, sizes[i],
+            widthIn(x, r.columns)), inside)
+          row += sizes[i] + gap
+      else
+        var column = r.column
+        for (i, w) in across(of, gap, r.columns).indexed
+          let x = of[i]
+          lay(!c, x, Rect(r.row, column, r.rows, w), inside)
+          column += w + gap
+
+// Gives the parts that grow one size, so that two panels
+// stay as wide when what is in them changes.
+fn evened(of: List<Node>, sizes: List<Int>): List<Int> =
+  var out = sizes
+  var total = 0
+  var many = 0
+  for (i, c) in of.indexed
+    if grows(c) then
+      total += sizes[i]
+      many += 1
+  for (i, c) in of.indexed
+    if grows(c) then
+      out[i] = total / many
+      total -= out[i]
+      many -= 1
+  out
+
+// Rows are taken from what grows when there are too few,
+// so that a long list leaves room for the buttons below.
+fn fitted(of: List<Node>, sizes: List<Int>, over: Int)
+    : List<Int> =
+  var out = sizes
+  var left = over
+  while left > 0
+    var at = -1
+    for (i, x) in of.indexed
+      if grows(x) and out[i] > 1
+          and (at < 0 or out[i] > out[at]) then
+        at = i
+    if at < 0 then break
+    out[at] -= 1
+    left -= 1
+  out
+
+// The first line of a list, so that `chosen` is seen.
+fn keepSeen(from: Int, chosen: Int, rows: Int, count: Int)
+    : Int =
+  let a = if chosen < from then chosen
+    else if chosen >= from + rows then chosen - rows + 1
+    else from
+  a.smaller(count - rows).larger(0)
+
+fn note(c: !Canvas, id: Str, at: Rect, seen: Rect) =
+  c.places[id] = Place(at, both(at, seen))
+
+// The bar at the right of what does not fit.
+fn barOf(c: !Canvas, at: Rect, first: Int, count: Int,
+         seen: Rect) =
+  if at.rows <= 0 then return
+  let long = (at.rows * at.rows / count).larger(1)
+  let most = (count - at.rows).larger(1)
+  let from = first * (at.rows - long) / most
+  for i in 0..at.rows
+    let sign = if from <= i < from + long then "┃" else "│"
+    put(!c, at.row + i, at.column + at.columns - 1,
+      [Cell(sign, plain with (dim: sign == "│"))], seen)
+
+fn frameOf(c: !Canvas, at: Rect, f: Frame, seen: Rect) =
+  if at.rows < 2 or at.columns < 2 then return
+  let look = f.look
+  fn sign(row: Int, column: Int, s: Str) =
+    put(!c, row, column, [Cell(s, look)], seen)
+  let right = at.column + at.columns - 1
+  let low = at.row + at.rows - 1
+  for x in at.column + 1..right
+    sign(at.row, x, "─")
+    sign(low, x, "─")
+  for y in at.row + 1..low
+    sign(y, at.column, "│")
+    sign(y, right, "│")
+  sign(at.row, at.column, "┌")
+  sign(at.row, right, "┐")
+  sign(low, at.column, "└")
+  sign(low, right, "┘")
+  if not f.title.isEmpty and at.columns > 4 then
+    put(!c, at.row, at.column + 2, f.title,
+      both(seen, Rect(at.row, at.column + 1, 1,
+        at.columns - 2)))
+
+// Draws the last texts, the lowest line first, so that only
+// what is seen is made. `from` counts lines from the end,
+// so that 0 stays at the end when texts come.
+fn layLog(c: !Canvas, id: Str, texts: List<Styled>, at: Rect,
+          seen: Rect) =
+  note(!c, id, at, seen)
+  let width = (at.columns - 1).larger(1)
+  let last = id + " count"
+  let old = c.from.get(last) orelse texts.size
+  var up = c.from.get(id) orelse 0
+  if up > 0 then
+    // the text that is read stays when others come
+    for i in old..texts.size
+      up += rowsOf(texts[i], width).size
+  // from below, until the place is full
+  var lines: List<Row> = []
+  var i = texts.size
+  while i > 0 and lines.size < up + at.rows
+    i -= 1
+    for l in rowsOf(texts[i], width).reverse
+      lines .= push(l)
+  up = up.smaller(lines.size - at.rows).larger(0)
+  c.from[id] = up
+  c.from[last] = texts.size
+  let part = both(at, seen)
+  let many = (lines.size - up).smaller(at.rows)
+  for k in 0..many
+    put(!c, at.row + many - 1 - k, at.column, lines[up + k],
+      part)
+  if up > 0 then
+    put(!c, at.row + at.rows - 1,
+      at.column + at.columns - 1,
+      [Cell("↓", plain with (dim: true))], seen)
+
+fn rowsOf(t: Styled, width: Int): List<Row> =
+  var out: List<Row> = []
+  for l in cellsOf(t)
+    out = out + wrap(l, width)
+  out

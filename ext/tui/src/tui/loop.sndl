@@ -1,0 +1,272 @@
+// src/tui/loop.sndl
+// Runs the block of a picture again and again: the events,
+// the focus and the windows.
+
+import std/sync { Latch, latch, wait }
+import std/terminal
+import std/terminal { Button, Event, Spot, Terminal }
+import std/time { sleep }
+
+// Where a picture is: the whole screen, or the rows from
+// the cursor on. `at` is the row of those where the cursor
+// is, and `rows` how many there are.
+data Where =
+  | Whole
+  | Below(at: Shared<Int>, rows: Shared<Int>)
+
+fn isWhole(w: Where): Bool =
+  match w
+    Whole => true
+    _ => false
+
+fn pictures<..R>(body: {() ..R needs Ui},
+                 st: Shared<State>, under: List<Row>,
+                 every: Duration, wake: Waker,
+                 on: Where = Whole)
+    : () ..R needs Terminal, Async =
+  let term = Terminal
+  st.update(s => s with (on: on,
+    shown: if under.isEmpty then s.shown else under))
+  loop
+    // before the block reads anything, so that no change
+    // is missed
+    let woken = latch()
+    wake.now.update(_ => woken)
+    // what the user did is told to the widgets once, and
+    // the picture then shows what came of it
+    pass(st, term, () => body())
+    if st.value.taken then
+      pass(st, term, () => body())
+    if not paint(st, under, on, false) then
+      // lines were wrapped for another width
+      pass(st, term, () => body())
+      let _ = paint(st, under, on, true)
+    let soon = st.value.soon.get orelse every
+    let wait = if soon < every then soon else every
+    // what was read is kept in a cell, since the block of
+    // `race` that ends second loses what it gives
+    let read: Shared<Option<Event>> = Shared(None)
+    let why = timeout(wait) {
+      race
+        readInto(read, st.value.marking)
+        pause(woken)
+    } on late => Late
+    let e = read.value
+    if e == None and why == Ended then return
+    if why == Late then
+      st.update(s => s with (ticks: s.ticks + 1))
+    st.update(s => s with (event: e))
+    if e is Some(x) and movedWindow(st, x) then
+      st.update(s => s with (event: None))
+      continue
+    match e
+      Some(Press(Tab, m)) =>
+        moveFocus(st, if m.shift then -1 else 1)
+        st.update(s => s with (event: None))
+      Some(Press(_, _)) =>
+        st.update(s => s with (follow: true))
+      Some(Mouse(Released(LeftButton), _, _)) =>
+        // also when it is let go beside the widget
+        st.update(s => s with (marking: false))
+      Some(Resized(_)) =>
+        match on
+          Whole => terminal.clear()
+          Below(_, _) => clearBelow(on)
+        st.update(s => s with (shown: [], images: []))
+      _ => ()
+
+// The next event that a widget can use. A mouse that only
+// moves makes no new picture.
+fn nextUseful(marking: Bool): Event | end
+    needs Terminal =
+  loop
+    let e = readEvent()
+    match e
+      Mouse(Dragged(LeftButton), _, _) if marking =>
+        return e
+      Mouse(Moved, _, _) | Mouse(Dragged(_), _, _)
+        | Focused(_) => ()
+      _ => return e
+
+// Why a wait has ended.
+data Why = | Read | Woken | Late | Ended
+  derives Eq
+
+// Reads one event into the cell.
+fn readInto(to: Shared<Option<Event>>, marking: Bool): Why
+    needs Terminal =
+  let e = nextUseful(marking) orelse return Ended
+  to.update(_ => Some(e))
+  Read
+
+// Waits until the picture is woken, and a little more: a
+// task that wakes it all the time must leave room for the
+// keys, and many calls make one picture.
+fn pause(woken: Latch): Why needs Async =
+  woken.wait()
+  sleep(10.ms)
+  Woken
+
+fn moveFocus(st: Shared<State>, by: Int) =
+  let s = st.value
+  let n = s.order.size
+  if n == 0 then return
+  let i = placeIn(s.order, s.focus)
+  let next = if i < 0 then s.order[0]
+    else s.order[(i + by + n) % n]
+  st.update(t => t with (focus: next, follow: true))
+
+fn placeIn(xs: List<Str>, x: Str): Int =
+  xs.indexOf(x) orelse -1
+
+// Runs the block once.
+fn pass<..R>(st: Shared<State>, term: Terminal,
+             body: {() ..R needs Ui}): () ..R =
+  st.update(s => s with (open: [[]], scopes: [("", 0)],
+    nowOrder: [], nowTyping: false, taken: false, soon: None,
+    over: [], wraps: [:]))
+  with Ui = uiOf(st, term)
+    body()
+  let old = st.value
+  st.update(s => s with (event: None, want: None,
+    typing: s.nowTyping))
+  windowsChanged(st, old)
+  // an arrow that nothing used moves the focus
+  match old.event
+    Some(Press(Up, _)) | Some(Press(Left, _)) =>
+      moveFocus(st, -1)
+    Some(Press(Down, _)) | Some(Press(Right, _)) =>
+      moveFocus(st, 1)
+    _ => ()
+  let s = st.value
+  if old.want is Some(name) then
+    for id in s.order
+      if id.startsWith(name) then
+        st.update(t => t with (focus: id, follow: true))
+        break
+  // the widget with the focus is gone: the one that is
+  // in its place gets it
+  if not s.order.isEmpty
+      and placeIn(s.order, st.value.focus) < 0 then
+    let i = placeIn(old.order, old.focus).larger(0)
+    let id = s.order[i.smaller(s.order.size - 1)]
+    st.update(t => t with (focus: id))
+  if st.value.focus != old.focus then
+    st.update(t => t with (taken: true))
+
+// The widgets that Tab goes to: those of the window that has
+// the keys.
+fn reachable(s: State): List<Str> =
+  s.nowOrder.filter(id => windowOf(s, id) == s.active)
+    .toList
+
+// A window that opens gets the keys and the focus, and one
+// that closes gives them back.
+fn windowsChanged(st: Shared<State>, old: State) =
+  let names = st.value.over.map(o => o.name).toList
+  let gone = old.recent.filter(w =>
+    w != "" and not names.any(n => n == w)).toList
+  st.update(s =>
+    let stay = s.recent.filter(w =>
+      not gone.any(n => n == w)).toList
+    s with (recent: stay + names.filter(n =>
+      not stay.any(w => w == n)).toList))
+  // a window that opens again starts anew
+  for w in gone
+    st.update(t => t with (
+      carets: without(t.carets, w),
+      edits: without(t.edits, w),
+      pieces: without(t.pieces, w),
+      from: without(t.from, w),
+      sorts: without(t.sorts, w),
+      moves: t.moves.remove(w),
+      spots: t.spots.remove(w)))
+  let s = st.value
+  let top = s.recent.last orelse ""
+  let waits = s.recent.filter(w =>
+    s.over.any(o => o.name == w and o.modal)).toList
+  goToWindow(st, waits.last orelse top)
+  st.update(s => s with (order: reachable(s)))
+  for w in gone
+    st.update(s => s with (back: s.back.remove(w)))
+
+// Gives a window the keys, with the focus where it was in
+// it. With none, the first widget gets it.
+fn goToWindow(st: Shared<State>, to: Str) =
+  let s = st.value
+  if s.active != to then
+    st.update(t => t with (active: to, follow: true,
+      back: t.back with [t.active: t.focus]))
+    let first = reachable(st.value).first orelse ""
+    st.update(t => t with (
+      focus: t.back.get(to) orelse first))
+  if (s.recent.last orelse "") != to then
+    st.update(t => t with (recent: t.recent.filter(w =>
+      w != to).toList.push(to)))
+
+// What the user does with the windows themselves: moves one
+// or changes to another. It says whether that was all.
+fn movedWindow(st: Shared<State>, e: Event): Bool =
+  let s = st.value
+  let modal = s.over.any(o => o.name == s.active
+    and o.modal)
+  match e
+    Mouse(Pressed(b), spot, _) =>
+      let hit = s.recent.reverse.filter(w =>
+        w != "" and s.spots.has(w)
+          and isIn(spot, s.spots[w])).toList.first
+        orelse ""
+      let to = if modal then s.active else hit
+      st.update(t => t with (target: to))
+      goToWindow(st, to)
+      let r = s.spots.get(to) orelse return false
+      if b == LeftButton and isIn(spot, r with (rows: 1))
+          then
+        st.update(t => t with (marking: true,
+          held: Some((to, Spot(spot.row - r.row,
+            spot.column - r.column)))))
+        return true
+    Mouse(Dragged(_), spot, _) =>
+      let (w, by) = s.held.get orelse return false
+      st.update(t => t with (moves: t.moves with [w:
+        Spot(spot.row - by.row, spot.column - by.column)]))
+      return true
+    Mouse(Released(_), _, _) =>
+      if s.held is None then return false
+      st.update(t => t with (held: None, marking: false))
+      return true
+    Mouse(_, spot, _) =>
+      // the wheel is for what is under it
+      let hit = s.recent.reverse.filter(w =>
+        w != "" and s.spots.has(w)
+          and isIn(spot, s.spots[w])).toList.first
+        orelse ""
+      st.update(t => t with (
+        target: if modal then s.active else hit))
+    Press(Function(6), _) if not modal and s.recent.size > 1 =>
+      // the one that was used longest ago
+      goToWindow(st, s.recent[0])
+      return true
+    Press(k, m) if m.alt and s.spots.has(s.active) =>
+      let (down, right) = match k
+        Up => (-1, 0)
+        Down => (1, 0)
+        Left => (0, -2)
+        Right => (0, 2)
+        _ => return false
+      let r = s.spots[s.active]
+      st.update(t => t with (moves: t.moves with [s.active:
+        Spot(r.row + down, r.column + right)]))
+      return true
+    _ => ()
+  false
+
+fn without<V>(m: Map<Str, V>, start: Str): Map<Str, V> =
+  var out = m
+  for k in m.keys
+    if k.startsWith(start) then out = out.remove(k)
+  out
+
+fn uiOf(st: Shared<State>, term: Terminal): Ui =
+  .state() => st
+  .terminal() => term

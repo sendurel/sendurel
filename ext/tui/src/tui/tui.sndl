@@ -1,0 +1,495 @@
+// src/tui/tui.sndl
+//! Programs that fill the terminal, with buttons, fields,
+//! lists and dialogs. A block says what is shown, and runs
+//! again after each thing that the user does: see [run].
+
+import std/os { Env }
+import std/sync { Latch, latch, set }
+import std/terminal
+import std/terminal {
+  Event, Key, Mods, Spot, Styled, Terminal, plain, styled,
+}
+
+/// What a widget needs: the picture that it is in.
+///
+/// `run`, `show` and `dialog` give it to their block. A
+/// program does not call the operations.
+pub effect Ui =
+  .state(): Shared<State>
+  .terminal(): Terminal
+
+/// What a picture keeps between two runs of its block.
+pub opaque data State = (
+  // the picture that is made: the open boxes, the
+  // innermost last
+  open: List<List<Node>>,
+  // the names around the next widget, and how many
+  // widgets each has
+  scopes: List<(Str, Int)>,
+  // what the user did, until a widget takes it
+  event: Option<Event>,
+  taken: Bool,
+  focus: Str,
+  // the widget that the mouse was pressed on
+  down: Str,
+  // the program asked for the focus of this name
+  want: Option<Str>,
+  // the focus is scrolled to
+  follow: Bool,
+  // of the last picture
+  order: List<Str>,
+  places: Map<Str, Place>,
+  typing: Bool,
+  // of this one
+  nowOrder: List<Str>,
+  nowTyping: Bool,
+  // where the cursor is in a field, in bytes
+  carets: Map<Str, Int>,
+  // the first line that is seen, of what scrolls
+  from: Map<Str, Int>,
+  // what an editor keeps, and whether text is being
+  // marked with the mouse
+  edits: Map<Str, Edit>,
+  marking: Bool,
+  // how wide an editor was that wraps its lines
+  wraps: Map<Str, Int>,
+  // the rows of the text of an editor
+  pieces: Map<Str, Pieces>,
+  // the column that a table is sorted by, and whether the
+  // largest is first
+  sorts: Map<Str, Option<(Int, Bool)>>,
+  // what was cut or copied last
+  clip: Str,
+  // the nodes of trees that were opened or closed
+  unfolded: Map<Str, Bool>,
+  // something in the picture moves by itself: how soon
+  // the next picture is due, and how many there were
+  soon: Option<Duration>,
+  ticks: Int,
+  shown: List<Row>,
+  on: Where,
+  // the windows above the picture, as they were called
+  over: List<Over>,
+  // the names of those in the last picture and "" for the
+  // picture itself, the one that was used last at the end
+  recent: List<Str>,
+  // which of them gets the keys, and which the mouse
+  active: Str,
+  target: Str,
+  // where they are, those that were moved, and the one that
+  // is being moved, with the place where it is held
+  spots: Map<Str, Rect>,
+  moves: Map<Str, Spot>,
+  held: Option<(Str, Spot)>,
+  // where the focus was in the picture and in each window
+  back: Map<Str, Str>,
+  theme: Theme,
+  // the pictures that the terminal draws now, and those
+  // that were made of blocks
+  images: List<Shown>,
+  blocks: Shared<List<Blocked>>,
+  // what is printed above a picture that is not full
+  said: List<Styled>)
+
+data Over = (name: Str, node: Node, modal: Bool)
+
+fn start(): State =
+  State(open: [[]], scopes: [("", 0)], event: None,
+    taken: false, focus: "", down: "", want: None, follow: true,
+    order: [], places: [:], typing: false, nowOrder: [],
+    nowTyping: false, carets: [:], from: [:], edits: [:],
+    marking: false, wraps: [:], pieces: [:], sorts: [:], clip: "", unfolded: [:], soon: None,
+    ticks: 0, shown: [], on: Whole, over: [],
+    recent: [""], active: "", target: "",
+    spots: [:], moves: [:], held: None, back: [:], theme: Theme(),
+    images: [], blocks: Shared([]), said: [])
+
+// ---- what a program calls
+
+/// Shows on the whole terminal what the block makes, and
+/// runs the block again after each thing that the user
+/// does. `return` in the block ends it.
+///
+/// ```
+/// var n = 0
+/// tui.run {
+///   text("Count: {n}")
+///   if button("+1") then n += 1
+///   if button("Quit") then return
+/// }
+/// ```
+///
+/// It also ends when the input does.
+///
+/// @param(body) Says what is shown.
+/// @param(mouse) Whether widgets can be clicked. The
+///   user cannot mark text with the mouse meanwhile.
+/// @param(every) Runs the block again after this time,
+///   also when the user does nothing.
+/// @param(wake) Runs the block again when a task calls
+///   `wake` on it.
+/// @param(fullScreen) Without it the picture is as high as
+///   it needs, below what was printed, and is taken away
+///   at the end. [say] prints above it. There is no mouse
+///   then.
+/// @exit(noTerminal) The input or the output is a file
+///   or a pipe. The block has not run.
+pub fn run<..R>(body: {() ..R needs Ui},
+                mouse: Bool = true,
+                every: Duration = 1.hours,
+                wake: Waker = waker(),
+                fullScreen: Bool = true)
+    : () ..R
+    | noTerminal
+    needs Console, Env, Async =
+  terminal.open(fullScreen: fullScreen,
+    mouse: mouse and fullScreen) {
+    terminal.hideCursor()
+    show(every: every, wake: wake,
+      fullScreen: fullScreen) { body() }
+  }
+
+/// The same on the terminal that is there: inside
+/// `terminal.open`, and in a test.
+///
+/// @param(body) Says what is shown.
+/// @param(every) Runs the block again after this time.
+/// @param(wake) Runs the block again when it is woken.
+/// @param(on) The picture to go on with, for a program
+///   that leaves `show` and comes back.
+/// @param(fullScreen) Whether it takes the whole screen.
+pub fn show<..R>(body: {() ..R needs Ui},
+                 every: Duration = 1.hours,
+                 wake: Waker = waker(),
+                 on: Page = page(),
+                 fullScreen: Bool = true)
+    : () ..R
+    needs Terminal, Async =
+  if fullScreen then
+    pictures(() => body(), on.state, [], every, wake)
+  else below(() => body(), on.state, every, wake)
+
+// Shows a picture below what was printed, until the block
+// ends it. The picture is taken away then.
+fn below<..R>(body: {() ..R needs Ui}, st: Shared<State>,
+              every: Duration, wake: Waker): () ..R
+    needs Terminal, Async =
+  let on = Below(Shared(0), Shared(0))
+  defer terminal.frame { endBelow(st, on) }
+  pictures(() => body(), st, [], every, wake, on)
+
+/// Prints a text above a picture that does not take the
+/// whole screen. It stays in the terminal after the end,
+/// and scrolls away as what any program prints.
+///
+/// ```
+/// tui.run(fullScreen: false) {
+///   if input(!line) then
+///     say("> {line}".styled(plain))
+///     line = ""
+/// }
+/// ```
+///
+/// On the whole screen there is no such place, and it does
+/// nothing.
+///
+/// @param(t) The text.
+pub fn say(t: Styled) needs Ui =
+  Ui.state().update(s => s with (said: s.said.push(t)))
+
+/// [say] for a text with no colors.
+///
+/// @param(s) The text.
+pub fn say(s: Str) needs Ui = say(s.styled(plain))
+
+/// A picture to go on with: the focus, what is scrolled
+/// and the cursors in the fields.
+pub opaque data Page = (state: Shared<State>)
+
+/// A new picture, with nothing on it.
+pub fn page(): Page = Page(Shared(start()))
+
+/// Tells a picture that something has changed. A task
+/// keeps it and calls [wake].
+pub opaque data Waker = (now: Shared<Latch>)
+
+/// A new waker, for the `wake` of [run] or [show].
+///
+/// ```
+/// let changed = tui.waker()
+/// scope s
+///   s.spawn { load(done, changed) }
+///   tui.run(wake: changed) { view(done) }
+/// ```
+pub fn waker(): Waker = Waker(Shared(latch()))
+
+/// Has the picture made again, soon. Many calls before
+/// that make one picture.
+///
+/// @param(w) The waker that the picture has.
+pub fn wake(w: Waker) = w.now.value.set()
+
+/// Shows what the block makes in a frame above the
+/// picture, until `return` in the block ends it. The
+/// picture below stands still.
+///
+/// @param(title) Is in the frame.
+/// @param(body) Says what is shown.
+pub fn dialog<..R>(title: Str, body: {() ..R needs Ui})
+    : () ..R needs Ui, Async =
+  let below = Ui.state()
+  let mine = Shared(start() with (
+    theme: below.value.theme))
+  let on = below.value.on
+  with Terminal = Ui.terminal()
+    // the terminal would draw its pictures over the dialog
+    withBlocks(below)
+    // the picture below is drawn over what is there now
+    defer below.update(s => s with (
+      shown: mine.value.shown, images: mine.value.images))
+    pictures(() => pane(title) { body() }, mine,
+      // with no whole screen it takes the place of the
+      // picture until it ends
+      if isWhole(on) then below.value.shown else [],
+      1.hours, waker(), on)
+
+/// A window above the picture, which stays alive below it.
+/// It is there for as long as the block of the picture
+/// calls it.
+///
+/// ```
+/// if copying then
+///   window("Copying") {
+///     progress(done.value)
+///     if button("Stop") then copying = false
+///   }
+/// ```
+///
+/// While it is there, the keys and the mouse go to it alone,
+/// and with more than one, to the one that was opened last.
+/// The focus is where it was when it closes. To wait for an
+/// answer, [dialog] and [confirm] are shorter.
+///
+/// Without `modal` the user can go on with the picture, and
+/// with other such windows: a click on one or F6 changes to
+/// it.
+///
+/// The user moves a window by its upper edge with the mouse,
+/// or with Alt and the arrows.
+///
+/// @param(title) Is in the frame.
+/// @param(body) Says what is in it.
+/// @param(width) Its columns with the frame, or 0 for as
+///   many as it needs.
+/// @param(height) Its rows with the frame, or 0.
+/// @param(id) Tells it from other windows. A window whose
+///   title changes while it is open needs one, and so do
+///   two with one title.
+/// @param(modal) Whether the picture waits for it.
+pub fn window<..R>(title: Str, body: {() ..R needs Ui},
+                   width: Int = 0, height: Int = 0,
+                   id: Str = title, modal: Bool = true)
+    : () ..R needs Ui =
+  let st = Ui.state()
+  let name = "window {id}"
+  let (outer, _) = st.value.scopes.last orelse ("", 0)
+  let full = "{outer}{name}/"
+  let t = currentTheme()
+  // one that is new gets the keys at once
+  let on = modal or st.value.active == full
+    or not st.value.recent.any(w => w == full)
+  st.update(s => s with (open: s.open.push([])))
+  named(name) {
+    framed(title, () => body(), Room(width, height, false),
+      if on then t.frame else t.faint)
+  }
+  let made = st.value.open.last orelse []
+  st.update(s => s with (
+    open: s.open[..s.open.size - 1],
+    over: s.over.push(Over(full,
+      Box(true, 0, None, asNeeded, made), modal))))
+
+/// Whether the focus is on a widget in the block that
+/// `named` gave this name, in the same place. Of two
+/// panels, it says which one the user is in.
+///
+/// @param(name) The name.
+/// @returns Whether the focus is there.
+pub fn hasFocus(name: Str): Bool needs Ui =
+  let s = Ui.state().value
+  let (outer, _) = s.scopes.last orelse ("", 0)
+  s.focus.startsWith("{outer}{name}/")
+
+// Whether what the user did was for another window than the
+// one that is made now.
+fn isBelow(s: State): Bool =
+  let (outer, _) = s.scopes.last orelse ("", 0)
+  let to = match s.event
+    Some(Mouse(_, _, _)) => s.target
+    _ => s.active
+  windowOf(s, outer) != to
+
+// The window that a name is in, or "" for the picture. One
+// window can be made in the block of another.
+fn windowOf(s: State, id: Str): Str =
+  s.recent.fold("", (a, w) =>
+    if id.startsWith(w) and w.byteSize > a.byteSize then w
+    else a)
+
+/// Asks a question with two buttons, and waits for the
+/// answer. Escape is no.
+///
+/// @param(question) What is asked.
+/// @param(yes) The button for yes.
+/// @param(no) The button for no.
+/// @returns Whether it was yes.
+pub fn confirm(question: Str, yes: Str = "Yes",
+               no: Str = "No"): Bool needs Ui, Async =
+  dialog("Please confirm") {
+    text(question)
+    text("")
+    row {
+      if button(yes) then return true
+      if button(no) then return false
+    }
+    if key(Escape) then return false
+  }
+  false
+
+/// Shows a message, and waits until it is closed.
+///
+/// @param(title) Is in the frame.
+/// @param(message) What is said.
+/// @param(ok) The button that closes it.
+pub fn tell(title: Str, message: Str, ok: Str = "OK")
+    needs Ui, Async =
+  dialog(title) {
+    text(message)
+    text("")
+    if button(ok) then return
+    if key(Escape) then return
+  }
+
+/// Gives a name to the widgets in the block, so that
+/// they keep the focus when the picture changes above
+/// them.
+///
+/// Without it a widget is known by its number. Rows of a
+/// list that grows are named by what they show:
+///
+/// ```
+/// for t in tasks
+///   named(t.id) { checkbox(t.name, !t.done) }
+/// ```
+///
+/// @param(name) Is used once beside the others.
+/// @param(body) Makes the widgets.
+pub fn named<..R>(name: Str, body: {() ..R needs Ui})
+    : () ..R needs Ui =
+  let st = Ui.state()
+  let (outer, _) = st.value.scopes.last orelse ("", 0)
+  st.update(s => s with (
+    scopes: s.scopes.push(("{outer}{name}/", 0))))
+  body()
+  st.update(s => s with (
+    scopes: s.scopes[..s.scopes.size - 1]))
+
+/// Gives the focus to the first widget in the block that
+/// `named` gave this name, in the same place.
+///
+/// ```
+/// if key(Typed('/')) then focus("search")
+/// named("search") { input(!wanted) }
+/// ```
+///
+/// @param(name) The name.
+pub fn focus(name: Str) needs Ui =
+  let st = Ui.state()
+  let (outer, _) = st.value.scopes.last orelse ("", 0)
+  st.update(s => s with (
+    want: Some("{outer}{name}/")))
+
+/// Whether a key was pressed, wherever the focus is.
+///
+/// A widget that comes earlier and uses the key gets it
+/// first, and a field for text that has the focus always
+/// gets its characters.
+///
+/// @param(k) The key.
+/// @param(mods) What is held with it.
+/// @returns Whether it was pressed just now.
+pub fn key(k: Key, mods: Mods = terminal.noMods): Bool
+    needs Ui =
+  let s = Ui.state().value
+  let typed = match k
+    Typed(_) => not mods.ctrl and not mods.alt
+    _ => false
+  if typed and s.typing or isBelow(s) then return false
+  let hit = s.event == Some(Press(k, mods))
+  if hit then used()
+  hit
+
+// ---- what a widget asks
+
+data Asked =
+  (id: Str, focused: Bool,
+   // what the user did here
+   event: Option<Event>,
+   // where in the widget it was clicked
+   click: Option<Spot>,
+   // where it was, and how large
+   at: Rect)
+
+// The name of the next widget.
+fn nextId(): Str needs Ui =
+  let st = Ui.state()
+  let (outer, n) = st.value.scopes.last orelse ("", 0)
+  st.update(s => s with (scopes:
+    s.scopes[..s.scopes.size - 1].push((outer, n + 1))))
+  "{outer}{n}"
+
+fn asked(typing: Bool = false, focus: Bool = true): Asked
+    needs Ui =
+  let st = Ui.state()
+  let id = nextId()
+  let s = st.value
+  let none = Rect(0, 0, 0, 0)
+  let at = s.places.get(id) orelse Place(none, none)
+  // a click is one when the button is let go: a program
+  // that ends then leaves nothing of it to the shell
+  let event = if isBelow(s) then None else s.event
+  let click = match event
+    Some(Mouse(Pressed(LeftButton), spot, _))
+      if isIn(spot, at.seen) =>
+      st.update(t => t with (down: id, follow: false,
+        focus: if focus then id else t.focus))
+      None
+    Some(Mouse(Released(LeftButton), spot, _))
+      if isIn(spot, at.seen) and s.down == id =>
+      Some(Spot(spot.row - at.all.row,
+        spot.column - at.all.column))
+    _ => None
+  let focused = st.value.focus == id
+  st.update(t =>
+    // in place, as in `put`
+    var u = t
+    if focus then u.nowOrder .= push(id)
+    if typing and focused then u.nowTyping = true
+    u)
+  let mine = match event
+    Some(Press(_, _)) | Some(Paste(_)) => focused
+    Some(Mouse(_, spot, _)) => isIn(spot, at.seen)
+    _ => false
+  Asked(id, focused, if mine then event else None,
+    click, at.all)
+
+// The event is used up, and the picture is out of date.
+fn used() needs Ui =
+  Ui.state().update(s => s with (event: None, taken: true))
+
+fn put(n: Node) needs Ui =
+  Ui.state().update(s =>
+    // in place: a box can have thousands of parts
+    var t = s
+    t.open[t.open.size - 1] .= push(n)
+    t)

@@ -1,0 +1,446 @@
+// examples/files.sndl
+// A file manager with two panels, in the form of MVVM: the
+// model knows nothing of the screen, and the view only
+// binds it and calls its actions.
+import std/fs
+import std/fs {
+  FileKind, Fs, Path, isAbsolute, name, parent, path,
+}
+import std/io { IoError }
+import std/sync { giveWay }
+import std/terminal
+import std/terminal {
+  Color, Key, Terminal, bold, plain, styled,
+}
+import ext/tui
+import ext/tui {
+  Column, Step, Ui, Waker, button, confirm, dialog, editor,
+  handled, hasFocus, input, key, named, paint, pane,
+  progress, provider, row, syntaxFor, table, text, wake, widget, window,
+}
+
+// ---- the model
+
+data Entry = (name: Str, isDir: Bool, size: Int)
+  derives Eq
+
+data Panel =
+  (dir: Path, entries: List<Entry>, at: Int,
+   marked: List<Str>)
+
+// A copy that runs.
+data Job = (name: Str, done: Int, of: Int, stop: Bool)
+
+// A file that is edited.
+data Doc = (at: Path, text: Str, saved: Str)
+
+data Model =
+  (left: Shared<Panel>, right: Shared<Panel>,
+   job: Shared<Option<Job>>, doc: Shared<Option<Doc>>,
+   // what went wrong last
+   trouble: Shared<Str>)
+
+data Answer = | Yes | No | All | Stop
+  derives Eq
+
+// What the model asks the user. The view answers with a
+// dialog, and a test with a list.
+effect Ask =
+  .overwrite(name: Str): Answer
+  .delete(what: Str): Bool
+
+fn model(left: Path, right: Path): Model needs Fs =
+  let m = Model(Shared(Panel(left, [], 0, [])),
+    Shared(Panel(right, [], 0, [])), Shared(None),
+    Shared(None), Shared(""))
+  m.load(m.left)
+  m.load(m.right)
+  m
+
+fn say(m: Model, what: Str, e: IoError) =
+  m.trouble.update(_ => "{what}: {e}")
+
+// Reads the folder of a panel again.
+fn load(m: Model, p: Shared<Panel>) needs Fs =
+  let dir = p.value.dir
+  let paths = Fs.list(dir) on io(e) =>
+    m.say(dir.name, e)
+    []
+  var folders: List<Entry> = []
+  var files: List<Entry> = []
+  for x in paths
+    let i = Fs.info(x) on io(_) => continue
+    if i.kind is Directory then
+      folders .= push(Entry(x.name, true, 0))
+    else files .= push(Entry(x.name, false, i.size))
+  var up = [Entry("..", true, 0)]
+  let _ = dir.parent orelse
+    up = []
+    dir
+  let all = up + folders.sortBy(.name)
+    + files.sortBy(.name)
+  p.update(x => x with (entries: all, marked: [],
+    at: x.at.smaller(all.size - 1).larger(0)))
+
+fn goTo(m: Model, p: Shared<Panel>, dir: Path, on: Str)
+    needs Fs =
+  p.update(x => x with (dir: dir, at: 0))
+  m.load(p)
+  for (i, e) in p.value.entries.indexed
+    if e.name == on then
+      p.update(x => x with (at: i))
+
+fn current(p: Panel): Entry =
+  if p.at < p.entries.size then p.entries[p.at]
+  else Entry("..", true, 0)
+
+fn up(m: Model, p: Shared<Panel>) needs Fs =
+  let dir = p.value.dir
+  let above = dir.parent orelse return
+  m.goTo(p, above, dir.name)
+
+// Goes into a folder, or opens a file.
+fn enter(m: Model, p: Shared<Panel>) needs Fs =
+  let e = p.value.current
+  let at = p.value.dir.join(e.name)
+  if e.name == ".." then m.up(p)
+  else if e.isDir then m.goTo(p, at, "")
+  else
+    let t = fs.readText(at)
+      on io(x) =>
+        m.say(e.name, x)
+        return
+      on bad(_) =>
+        m.trouble.update(_ => "{e.name} is no text")
+        return
+    m.doc.update(_ => Some(Doc(at, t, t)))
+
+fn save(m: Model) needs Fs =
+  if m.doc.value is Some(d) then
+    fs.writeText(d.at, d.text) on io(e) =>
+      m.say(d.at.name, e)
+      return
+    m.doc.update(_ => Some(d with (saved: d.text)))
+    m.reload()
+
+fn reload(m: Model) needs Fs =
+  m.load(m.left)
+  m.load(m.right)
+
+// Marks the entry, or takes the mark away, and goes on.
+fn mark(p: Shared<Panel>) =
+  let n = p.value.current.name
+  p.update(x => x with (
+    at: (x.at + 1).smaller(x.entries.size - 1),
+    marked: if n == ".." then x.marked
+      else if x.marked.any(y => y == n)
+          then x.marked.filter(y => y != n).toList
+      else x.marked.push(n)))
+
+// What an action is for: the marked ones, or else the one
+// under the cursor.
+fn chosen(p: Panel): List<Str> =
+  if not p.marked.isEmpty then p.marked
+  else if p.current.name == ".." then []
+  else [p.current.name]
+
+fn makeFolder(m: Model, p: Shared<Panel>, name: Str)
+    needs Fs =
+  let at = if isAbsolute(path(name)) then path(name)
+    else p.value.dir.join(name)
+  Fs.makeDir(at) on io(e) =>
+    m.say(name, e)
+  m.reload()
+
+fn delete(m: Model, p: Shared<Panel>) needs Fs, Ask =
+  let names = p.value.chosen
+  if names.isEmpty then return
+  if not Ask.delete(names.join(", ")) then return
+  for n in names
+    fs.removeAll(p.value.dir.join(n)) on io(e) =>
+      m.say(n, e)
+  m.reload()
+
+// Which files a copy writes. All that is to be asked is
+// asked here, so that the copy itself can run as a task.
+fn planCopy(m: Model, from: Panel, to: Panel)
+    : List<(Path, Path)> needs Fs, Ask =
+  var plan: List<(Path, Path)> = []
+  if from.dir == to.dir then
+    m.trouble.update(_ => "both panels show one folder")
+    return []
+  var rest = from.chosen.map(n =>
+    (from.dir.join(n), to.dir.join(n))).toList
+  var all = false
+  while rest is [(a, b), ..more]
+    rest = more
+    let i = Fs.info(a) on io(e) =>
+      m.say(a.name, e)
+      continue
+    if i.kind is Directory then
+      if "{b}/".startsWith("{a}/") then
+        m.trouble.update(_ =>
+          "a folder cannot be copied into itself")
+        return []
+      if not Fs.exists(b) then
+        Fs.makeDir(b) on io(e) =>
+          m.say(b.name, e)
+          continue
+      let inner = Fs.list(a) on io(e) =>
+        m.say(a.name, e)
+        []
+      rest = rest + inner.map(x =>
+        (x, b.join(x.name))).toList
+      continue
+    if Fs.exists(b) and not all then
+      match Ask.overwrite(b.name)
+        Yes => ()
+        No => continue
+        All => all = true
+        Stop => return []
+    plan .= push((a, b))
+  plan
+
+fn copyAll(m: Model, plan: List<(Path, Path)>, w: Waker)
+    needs Fs, Async =
+  for (i, (a, b)) in plan.indexed
+    if m.job.value is Some(j) then
+      if j.stop then break
+    m.job.update(_ =>
+      Some(Job(a.name, i, plan.size, false)))
+    w.wake
+    giveWay()
+    fs.copy(a, b) on io(e) => m.say(a.name, e)
+  m.job.update(_ => None)
+  m.reload()
+  w.wake
+
+// ---- the view
+
+fn view(m: Model) needs Terminal, Fs, Async =
+  let changed = tui.waker()
+  scope s
+    tui.show(wake: changed) {
+      let on = if hasFocus("right") then m.right
+        else m.left
+      let other = if hasFocus("right") then m.left
+        else m.right
+      row(grow: true, gap: 0) {
+        panel("left", m, m.left)
+        panel("right", m, m.right)
+      }
+      text(m.trouble.value.styled(
+        plain with (color: Red)))
+      match functionKeys()
+        3 => m.enter(on)
+        5 =>
+          with Ask = dialogs()
+          let plan = m.planCopy(on.value, other.value)
+          if plan.isEmpty then m.reload()
+          else
+            m.job.update(_ =>
+              Some(Job("", 0, plan.size, false)))
+            s.spawn { m.copyAll(plan, changed) }
+        7 =>
+          let name = askName("New folder")
+          if name != "" then m.makeFolder(on, name)
+        8 =>
+          with Ask = dialogs()
+          m.delete(on)
+        10 => return
+        _ => ()
+      if m.job.value is Some(j) then copying(m, j)
+      if m.doc.value is Some(d) then editing(m, d)
+    }
+
+fn panel(id: Str, m: Model, p: Shared<Panel>)
+    needs Ui, Fs =
+  let on = hasFocus(id)
+  let x = p.value
+  named(id) {
+    pane("{x.dir}", grow: true,
+      color: if on then Cyan else Inherit) {
+      if on and key(Insert) then p.mark
+      if on and key(Backspace) then m.up(p)
+      var at = p.value.at
+      let marked = p.value.marked
+      let opened = table(p.value.entries, [
+        Column("Name", e =>
+          if e.isDir then "/" + e.name else e.name,
+          grow: true),
+        Column("Size", e =>
+          if e.isDir then "" else "{e.size}",
+          width: 9, right: true)],
+        !at, grow: true, look: e =>
+          if marked.any(n => n == e.name)
+              then plain with (color: Yellow, bold: true)
+          else if e.isDir then plain with (color: Blue)
+          else plain)
+      p.update(y => y with (at: at))
+      if opened then m.enter(p)
+    }
+  }
+
+let bar: List<(Int, Str)> = [(3, "Open"), (5, "Copy"),
+  (7, "Folder"), (8, "Delete"), (10, "Quit")]
+
+// The line at the bottom, a widget of this program's own.
+// It gives the number of the key that was pressed or
+// clicked, or 0.
+fn functionKeys(): Int needs Ui =
+  let w = widget(focus: false)
+  var hit = 0
+  for (i, (n, _)) in bar.indexed
+    if key(Function(n)) then hit = n
+    if w.click is Some(at) then
+      if at.column / 12 == i then
+        handled()
+        hit = n
+  w.paint { _ =>
+    var line = "".styled(plain)
+    for (n, what) in bar
+      let gap = " ".repeat(
+        9 - "{n}".byteSize - what.byteSize)
+      line = line + "F{n} ".bold
+        + "{what}{gap} ".styled(plain with (
+          color: Black, behind: Cyan))
+    [line]
+  }
+  hit
+
+fn copying(m: Model, j: Job) needs Ui =
+  window("Copying", width: 40) {
+    text(j.name)
+    progress(100 * j.done / j.of.larger(1), width: 28)
+    if button("Stop") then
+      m.job.update(_ => Some(j with (stop: true)))
+  }
+
+fn editing(m: Model, d: Doc) needs Ui, Fs, Async =
+  let star = if d.text != d.saved then " *" else ""
+  window(d.at.name + star, width: 70, height: 18,
+    id: "{d.at}", modal: false) {
+    var t = d.text
+    editor(!t, numbers: true, syntax: syntaxFor(d.at.name))
+    if t != d.text then
+      m.doc.update(_ => Some(d with (text: t)))
+    row {
+      if button("Save") or key(Typed('s'), terminal.ctrl)
+          then m.save()
+      if button("Close") or key(Escape) then
+        if t == d.saved or confirm("Drop the changes?") then
+          m.doc.update(_ => None)
+    }
+  }
+
+// Answers what the model asks with dialogs.
+fn dialogs(): Ask needs Ui, Async =
+  .overwrite(name) => askOverwrite(name)
+  .delete(what) => confirm("Delete {what}?")
+
+fn askOverwrite(name: Str): Answer needs Ui, Async =
+  dialog("Overwrite") {
+    text("{name} is there already.")
+    row {
+      if button("Overwrite") then return Yes
+      if button("Skip") then return No
+      if button("All") then return All
+      if button("Stop") or key(Escape) then return Stop
+    }
+  }
+  Stop
+
+fn askName(title: Str): Str needs Ui, Async =
+  var name = ""
+  dialog(title) {
+    if input(!name, width: 30, hint: "its name") then
+      return name
+    row {
+      if button("OK") then return name
+      if button("Cancel") or key(Escape) then return ""
+    }
+  }
+  ""
+
+fn main() =
+  with Fs = fs.hostFs
+  let here = Fs.workDir()
+  terminal.open(mouse: true) {
+    terminal.hideCursor()
+    view(model(here, here))
+  } on noTerminal => print("this needs a terminal")
+
+// ---- tests
+
+fn disk(): Fs =
+  fs.memoryFs([
+    path("/a/one.txt"): b"one",
+    path("/a/two.txt"): b"two",
+    path("/a/sub/deep.txt"): b"deep",
+    path("/b/two.txt"): b"old"])
+
+// Answers in order, and says what was asked.
+fn answers(given: List<Answer>, asked: Shared<List<Str>>)
+    : Ask =
+  let rest = Shared(given)
+  .overwrite(name) =>
+    asked.update(xs => xs.push(name))
+    let a = rest.value.first orelse Stop
+    rest.update(xs => xs[1..])
+    a
+  .delete(what) =>
+    asked.update(xs => xs.push(what))
+    true
+
+test "the model copies with no screen" {
+  with Fs = disk()
+  let m = model(path("/a"), path("/b"))
+  assert m.left.value.entries.map(.name).toList
+    == ["..", "sub", "one.txt", "two.txt"]
+  m.left.update(x => x with (
+    marked: ["sub", "one.txt", "two.txt"]))
+  let asked: Shared<List<Str>> = Shared([])
+  with Ask = answers([No], asked)
+  let plan = m.planCopy(m.left.value, m.right.value)
+  m.copyAll(plan, tui.waker())
+  assert asked.value == ["two.txt"]
+  assert (fs.readText(path("/b/two.txt")) orelse "?")
+    == "old"
+  assert (fs.readText(path("/b/sub/deep.txt")) orelse "?")
+    == "deep"
+  assert m.right.value.entries.size == 4
+  assert m.trouble.value == ""
+}
+
+test "a folder is not copied into itself" {
+  with Fs = disk()
+  let m = model(path("/a"), path("/a/sub"))
+  m.left.update(x => x with (at: 1))
+  with Ask = answers([], Shared([]))
+  assert m.planCopy(m.left.value, m.right.value).isEmpty
+  assert m.trouble.value != ""
+}
+
+test "the whole program" {
+  with Fs = disk()
+  let u = tui.user([
+    // copy with a question, and wait for the task
+    Click("one.txt"), Hit(Down), Hit(Function(5)),
+    Click("Overwrite"),
+    Pause(100.ms),
+    // a new folder in the right panel
+    Hit(Tab), Hit(Function(7)), Write("new"), Hit(Enter),
+    // edit one.txt, and save it
+    Click("one.txt"), Hit(Enter), Write("1 "),
+    Hit(Typed('s'), terminal.ctrl), Hit(Escape),
+    // delete it with a click on the bar at the bottom
+    Click("Delete"), Click("No"), Click("Quit")],
+    rows: 20, columns: 80)
+  with Terminal = u.provider
+  view(model(path("/a"), path("/b")))
+  assert (fs.readText(path("/b/two.txt")) orelse "?")
+    == "two"
+  assert Fs.exists(path("/b/new"))
+  assert (fs.readText(path("/a/one.txt")) orelse "?")
+    == "1 one"
+}
