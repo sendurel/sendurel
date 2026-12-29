@@ -1,0 +1,494 @@
+// compiler/machine/src/machine/ops.sndl
+// Arithmetic, compares and conversions at a
+// class, and the words of `VOp`. A whole number
+// is held as a word, sign extended for a signed
+// class and zero extended for an unsigned one;
+// the checked forms raise `overflow`, the `w`
+// forms keep the low bits. Division is floored.
+// A float is held as the bits of a double; an
+// F32 as the double of a single.
+
+import sndl/form
+import sndl/form { Atom, FClass }
+import sndl/x64
+import sndl/x64 { Cond, Op, Size }
+
+fn xmm(n: Int): MOpnd = MX(x64.OXmm(x64.XReg(n)))
+
+/// Calls a routine when a condition holds.
+pub fn trapIf(s: !S, out: !List<MItem>, c: Cond, routine: Str) =
+  let ok = newLabel(!s)
+  ins(s, !out, Jcc(x64.negate(c)), [lbl(ok)])
+  callSym(s, !out, routine)
+  ins(s, !out, Ud2, [])
+  label(!out, ok)
+
+// Loads two operands: a into rax, b into rcx.
+fn load2(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, a: Atom,
+         b: Atom) =
+  let xa = prep(ux, !s, !out, !data, a)
+  let xb = prep(ux, !s, !out, !data, b)
+  loadSrc(ux, !s, !out, !data, xb, 0, 1)
+  loadSrc(ux, !s, !out, !data, xa, 0, 0)
+
+// A whole number written out that an instruction
+// takes as it is: 0 to 2^31 - 1.
+fn smallLit(a: Atom): Option<Int> =
+  match a
+    ALit(l) =>
+      if l.kind != "int" then return None
+      let v = litWord(l)
+      if v >= 0 and v <= 2147483647 then Some(v) else None
+    _ => None
+
+// Loads a into rax, and b into rcx unless it is a
+// small number written out: the second operand.
+fn loadWith(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, a: Atom,
+            b: Atom): MOpnd =
+  match smallLit(b)
+    Some(n) =>
+      let xa = prep(ux, !s, !out, !data, a)
+      loadSrc(ux, !s, !out, !data, xa, 0, 0)
+      imm(n)
+    None =>
+      load2(ux, !s, !out, !data, a, b)
+      reg(1)
+
+/// The low bits of rax at a class: sign or
+/// zero extended.
+pub fn wrapRax(s: S, out: !List<MItem>, c: FClass) =
+  match c
+    CInt(1, true) => ins(s, !out, Movsx, [reg(0), regAt(0, x64.B1)])
+    CInt(1, false) => ins(s, !out, Movzx, [regAt(0, x64.B4), regAt(0, x64.B1)])
+    CInt(2, true) => ins(s, !out, Movsx, [reg(0), regAt(0, x64.B2)])
+    CInt(2, false) => ins(s, !out, Movzx, [regAt(0, x64.B4), regAt(0, x64.B2)])
+    CInt(4, true) => ins(s, !out, Movsxd, [reg(0), regAt(0, x64.B4)])
+    CInt(4, false) => ins(s, !out, Mov, [regAt(0, x64.B4), regAt(0, x64.B4)])
+    _ => ()
+
+// Overflow unless rax, a word, is a value of a
+// class narrower than a word.
+fn checkFits(s: !S, out: !List<MItem>, c: FClass) =
+  match c
+    CInt(8, _) => ()
+    CInt(_, _) =>
+      ins(s, !out, Mov, [reg(10), reg(0)])
+      wrapRax(s, !out, c)
+      ins(s, !out, Cmp, [reg(10), reg(0)])
+      trapIf(!s, !out, x64.CNE, "sndl_overflow")
+    _ => ()
+
+fn isU64(c: FClass): Bool =
+  match c
+    CInt(8, false) => true
+    _ => false
+
+fn isSigned(c: FClass): Bool =
+  match c
+    CInt(_, sg) => sg
+    _ => true
+
+fn bitsOf(c: FClass): Int =
+  match c
+    CInt(b, _) => b * 8
+    _ => 64
+
+/// Arithmetic at a class: the result in rax.
+pub fn arith(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, op: Str,
+             c: FClass, args: List<Atom>): FClass =
+  match c
+    CFloat(fb) => return floatArith(ux, !s, !out, !data, op, fb, args)
+    _ => ()
+  let a = args[0]
+  if args.size == 1 then
+    let xa = prep(ux, !s, !out, !data, a)
+    loadSrc(ux, !s, !out, !data, xa, 0, 0)
+    if op == "neg" then
+      if not isSigned(c) then
+        ins(s, !out, Test, [reg(0), reg(0)])
+        trapIf(!s, !out, x64.CNE, "sndl_overflow")
+      else
+        ins(s, !out, Neg, [reg(0)])
+        trapIf(!s, !out, x64.CO, "sndl_overflow")
+        checkFits(!s, !out, c)
+    else if op == "bnot" then
+      ins(s, !out, Not, [reg(0)])
+      wrapRax(s, !out, c)
+    else if op == "not" then
+      ins(s, !out, Xor, [regAt(0, x64.B4), imm(1)])
+    return c
+  if op == "div" or op == "rem" then
+    let k = powerOf(args[1])
+    if k >= 0 and k < bitsOf(c) - 1 then
+      // by 2^k: a shift, which rounds down as
+      // the division does, or the low bits
+      let xa = prep(ux, !s, !out, !data, a)
+      loadSrc(ux, !s, !out, !data, xa, 0, 0)
+      if op == "div" then
+        if k > 0 then
+          ins(s, !out, if isSigned(c) then Sar else Shr, [reg(0), imm(k)])
+      else
+        let low = (1 << k) - 1
+        if low <= 2147483647 then ins(s, !out, And, [reg(0), imm(low)])
+        else
+          ins(s, !out, Mov, [reg(1), imm(low)])
+          ins(s, !out, And, [reg(0), reg(1)])
+      return c
+  if op == "shl" or op == "shr" then
+    let k = countOf(args[1])
+    if k >= 0 and k < bitsOf(c) then
+      // by a literal in range: nothing to test
+      let xa = prep(ux, !s, !out, !data, a)
+      loadSrc(ux, !s, !out, !data, xa, 0, 0)
+      if k > 0 then
+        let how = if op == "shl" then Shl
+          else if isSigned(c) then Sar else Shr
+        ins(s, !out, how, [reg(0), imm(k)])
+        if op == "shl" then wrapRax(s, !out, c)
+      return c
+  var rhs = reg(1)
+  if op == "add" or op == "sub" or op == "addw" or op == "subw" then
+    rhs = loadWith(ux, !s, !out, !data, a, args[1])
+  else load2(ux, !s, !out, !data, a, args[1])
+  let u64 = isU64(c)
+  match op
+    "add" =>
+      ins(s, !out, Add, [reg(0), rhs])
+      trapIf(!s, !out, if u64 then x64.CB else x64.CO, "sndl_overflow")
+      checkFits(!s, !out, c)
+    "sub" =>
+      ins(s, !out, Sub, [reg(0), rhs])
+      trapIf(!s, !out, if u64 then x64.CB else x64.CO, "sndl_overflow")
+      checkFits(!s, !out, c)
+    "mul" =>
+      if u64 then
+        // both halves: a high one is past 2^64
+        ins(s, !out, x64.Mul, [reg(1)])
+        trapIf(!s, !out, x64.CO, "sndl_overflow")
+      else
+        ins(s, !out, Imul, [reg(0), reg(1)])
+        trapIf(!s, !out, x64.CO, "sndl_overflow")
+        checkFits(!s, !out, c)
+    "addw" =>
+      ins(s, !out, Add, [reg(0), rhs])
+      wrapRax(s, !out, c)
+    "subw" =>
+      ins(s, !out, Sub, [reg(0), rhs])
+      wrapRax(s, !out, c)
+    "mulw" =>
+      ins(s, !out, Imul, [reg(0), reg(1)])
+      wrapRax(s, !out, c)
+    "band" => ins(s, !out, And, [reg(0), reg(1)])
+    "bor" => ins(s, !out, Or, [reg(0), reg(1)])
+    "bxor" => ins(s, !out, Xor, [reg(0), reg(1)])
+    "shl" =>
+      shiftCheck(ux, !s, !out, !data, c)
+      ins(s, !out, Shl, [reg(0), regAt(1, x64.B1)])
+      wrapRax(s, !out, c)
+    "shr" =>
+      shiftCheck(ux, !s, !out, !data, c)
+      if isSigned(c) then ins(s, !out, Sar, [reg(0), regAt(1, x64.B1)])
+      else ins(s, !out, Shr, [reg(0), regAt(1, x64.B1)])
+    "div" => divide(!s, !out, c, true)
+    "rem" => divide(!s, !out, c, false)
+    _ =>
+      noteNotBuilt(!s.g, "the operation `{op}`")
+      raiseText(ux, !s, !out, !data, "not built: " + "the operation `{op}`")
+  c
+
+// k when an atom is the literal 2^k, up to 2^62,
+// else -1.
+fn powerOf(a: Atom): Int =
+  match a
+    ALit(l) =>
+      if l.kind != "int" then return -1
+      let v = litWord(l)
+      if v <= 0 or (v & (v - 1)) != 0 then return -1
+      var k = 0
+      while (v >> k) != 1
+        k += 1
+      k
+    _ => -1
+
+// The value of an atom that is a whole number
+// written out, from 0 up, else -1.
+fn countOf(a: Atom): Int =
+  match a
+    ALit(l) => if l.kind == "int" then litWord(l) else -1
+    _ => -1
+
+fn shiftCheck(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+              c: FClass) =
+  let ok = newLabel(!s)
+  ins(s, !out, Cmp, [reg(1), imm(bitsOf(c))])
+  ins(s, !out, Jcc(x64.CB), [lbl(ok)])
+  raiseText(ux, !s, !out, !data, "overflow: the count of a shift is out of range")
+  label(!out, ok)
+
+// rax / rcx, floored for a signed class; or the
+// rest, of the sign of rcx.
+fn divide(s: !S, out: !List<MItem>, c: FClass, quot: Bool) =
+  ins(s, !out, Test, [reg(1), reg(1)])
+  trapIf(!s, !out, x64.CE, "sndl_divzero")
+  if not isSigned(c) then
+    ins(s, !out, Xor, [regAt(2, x64.B4), regAt(2, x64.B4)])
+    ins(s, !out, Div, [reg(1)])
+    if not quot then ins(s, !out, Mov, [reg(0), reg(2)])
+    return
+  // -1: the rest is 0; the quotient is the
+  // negative, which may not fit
+  let normal = newLabel(!s)
+  let done = newLabel(!s)
+  ins(s, !out, Cmp, [reg(1), imm(-1)])
+  ins(s, !out, Jcc(x64.CNE), [lbl(normal)])
+  if quot then
+    ins(s, !out, Neg, [reg(0)])
+    trapIf(!s, !out, x64.CO, "sndl_overflow")
+    checkFits(!s, !out, c)
+  else ins(s, !out, Xor, [regAt(0, x64.B4), regAt(0, x64.B4)])
+  ins(s, !out, Jmp, [lbl(done)])
+  label(!out, normal)
+  ins(s, !out, Cqo, [])
+  ins(s, !out, Idiv, [reg(1)])
+  // floored: a rest of the other sign than the
+  // divisor moves the quotient down one and the
+  // rest up by the divisor
+  let fine = newLabel(!s)
+  ins(s, !out, Test, [reg(2), reg(2)])
+  ins(s, !out, Jcc(x64.CE), [lbl(fine)])
+  ins(s, !out, Mov, [reg(10), reg(2)])
+  ins(s, !out, Xor, [reg(10), reg(1)])
+  ins(s, !out, Jcc(x64.CNS), [lbl(fine)])
+  ins(s, !out, Sub, [reg(0), imm(1)])
+  ins(s, !out, Add, [reg(2), reg(1)])
+  label(!out, fine)
+  if not quot then ins(s, !out, Mov, [reg(0), reg(2)])
+  label(!out, done)
+
+// Arithmetic of floats, in xmm0 and xmm1.
+fn floatArith(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, op: Str,
+              fb: Int, args: List<Atom>): FClass =
+  if args.size == 1 then
+    let xa = prep(ux, !s, !out, !data, args[0])
+    loadSrc(ux, !s, !out, !data, xa, 0, 0)
+    if op == "neg" then
+      ins(s, !out, Mov, [reg(10), imm(-9223372036854775807 - 1)])
+      ins(s, !out, Xor, [reg(0), reg(10)])
+    return CFloat(fb)
+  load2(ux, !s, !out, !data, args[0], args[1])
+  if op == "rem" then
+    ins(s, !out, Mov, [reg(7), reg(0)])
+    ins(s, !out, Mov, [reg(6), reg(1)])
+    callSym(s, !out, "sndl_frem")
+    return CFloat(fb)
+  ins(s, !out, Movq, [xmm(0), reg(0)])
+  ins(s, !out, Movq, [xmm(1), reg(1)])
+  match op
+    "add" => ins(s, !out, Addsd, [xmm(0), xmm(1)])
+    "sub" => ins(s, !out, Subsd, [xmm(0), xmm(1)])
+    "mul" => ins(s, !out, Mulsd, [xmm(0), xmm(1)])
+    "div" => ins(s, !out, Divsd, [xmm(0), xmm(1)])
+    _ =>
+      noteNotBuilt(!s.g, "the operation `{op}` of floats")
+      raiseText(ux, !s, !out, !data, "not built: " + "the operation `{op}` of floats")
+  if fb == 4 then
+    ins(s, !out, Cvtsd2ss, [xmm(0), xmm(0)])
+    ins(s, !out, Cvtss2sd, [xmm(0), xmm(0)])
+  ins(s, !out, Movq, [reg(0), xmm(0)])
+  CFloat(fb)
+
+/// `v = a op b` of two float values, on their
+/// locations: `movq xmm0, a`, the operation
+/// with b, `movq v, xmm0`. A literal goes
+/// through rax into xmm0 or xmm1. A location of the
+/// class `xmm` (regs.sndl) is then read and
+/// written with no general register between.
+/// False when the line is not of that form.
+pub fn floatInPlace(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                    v: Int, op: Str, fb: Int, args: List<Atom>): Bool =
+  if v < 0 or args.size != 2 then return false
+  if not ["add", "sub", "mul", "div"].has(op) then return false
+  if valCls(ux, v) != CFloat(fb) then return false
+  // each operand: its location, or a literal
+  // through rax into xmm0 or xmm1
+  var xs: List<MOpnd> = []
+  for (k, a) in args.indexed
+    match a
+      AVal(n) =>
+        if valCls(ux, n) != CFloat(fb) then return false
+        xs .= push(val(n, 0))
+      ALit(l) =>
+        if l.kind != "float" then return false
+        xs .= push(xmm(k))
+      _ => return false
+  for (k, a) in args.indexed
+    match a
+      ALit(_) =>
+        loadAtom(ux, !s, !out, !data, a, 0, 0)
+        ins(s, !out, Movq, [xmm(k), reg(0)])
+      _ => ()
+  if xs[0] != xmm(0) then ins(s, !out, Movq, [xmm(0), xs[0]])
+  match op
+    "add" => ins(s, !out, Addsd, [xmm(0), xs[1]])
+    "sub" => ins(s, !out, Subsd, [xmm(0), xs[1]])
+    "mul" => ins(s, !out, Mulsd, [xmm(0), xs[1]])
+    _ => ins(s, !out, Divsd, [xmm(0), xs[1]])
+  if fb == 4 then
+    ins(s, !out, Cvtsd2ss, [xmm(0), xmm(0)])
+    ins(s, !out, Cvtss2sd, [xmm(0), xmm(0)])
+  ins(s, !out, Movq, [val(v, 0), xmm(0)])
+  true
+
+/// A compare at a class: a Bool in rax.
+pub fn compare(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, op: Str,
+               c: FClass, a: Atom, b: Atom): FClass =
+  match c
+    CFloat(_) =>
+      load2(ux, !s, !out, !data, a, b)
+      ins(s, !out, Mov, [reg(7), reg(0)])
+      ins(s, !out, Mov, [reg(6), reg(1)])
+      // the order of floats, with NaN first:
+      // -1, 0 or 1
+      callSym(s, !out, "sndl_forder")
+      ins(s, !out, Cmp, [reg(0), imm(0)])
+      setFrom(s, !out, op, true)
+      return CInt(1, false)
+    CPtr =>
+      // text, by bytes
+      load2(ux, !s, !out, !data, a, b)
+      ins(s, !out, Mov, [reg(7), reg(0)])
+      ins(s, !out, Mov, [reg(6), reg(1)])
+      callSym(s, !out, rtName("rtStrCmp"))
+      ins(s, !out, Cmp, [reg(0), imm(0)])
+      setFrom(s, !out, op, true)
+      return CInt(1, false)
+    _ => ()
+  let rhs = loadWith(ux, !s, !out, !data, a, b)
+  ins(s, !out, Cmp, [reg(0), rhs])
+  setFrom(s, !out, op, isSigned(c) or not isU64(c))
+  CInt(1, false)
+
+/// Whether a compare at this class sets only the
+/// flags of one `cmp`: whole numbers.
+pub fn plainCompare(c: FClass): Bool =
+  match c
+    CInt(_, _) => true
+    _ => false
+
+/// A compare of whole numbers that jumps to `to`
+/// when it does not hold, with no Bool made.
+pub fn compareJump(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                   op: Str, c: FClass, a: Atom, b: Atom, to: Int) =
+  let rhs = loadWith(ux, !s, !out, !data, a, b)
+  ins(s, !out, Cmp, [reg(0), rhs])
+  ins(s, !out, Jcc(x64.negate(condFor(op, isSigned(c) or not isU64(c)))),
+    [lbl(to)])
+
+fn condFor(op: Str, signed: Bool): Cond =
+  match op
+    "eq" => x64.CE
+    "ne" => x64.CNE
+    "lt" => if signed then x64.CL else x64.CB
+    "le" => if signed then x64.CLE else x64.CBE
+    "gt" => if signed then x64.CG else x64.CA
+    _ => if signed then x64.CGE else x64.CAE
+
+fn setFrom(s: S, out: !List<MItem>, op: Str, signed: Bool) =
+  let cc = condFor(op, signed)
+  ins(s, !out, Setcc(cc), [regAt(0, x64.B1)])
+  ins(s, !out, Movzx, [regAt(0, x64.B4), regAt(0, x64.B1)])
+
+/// A number at another class: checked, or its
+/// low bits.
+pub fn convert(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+               c: FClass, wrap: Bool, a: Atom): FClass =
+  let x = prep(ux, !s, !out, !data, a)
+  let from = srcCls(ux, x)
+  loadSrc(ux, !s, !out, !data, x, 0, 0)
+  convRax(ux, !s, !out, !data, from, c, if wrap then 1 else 0)
+  c
+
+/// The name of the type of a class of whole
+/// numbers, as a bug names it.
+pub fn className(c: FClass): Str =
+  match c
+    CInt(8, true) => "Int"
+    CInt(b, sg) => (if sg then "I" else "U") + "{b * 8}"
+    CFloat(4) => "F32"
+    CFloat(_) => "Float"
+    _ => "a word"
+
+// rax for a double that an F32 is made of. A double
+// holds 53 bits: past them the low 11 bits become one
+// that says whether any was set, so that the double is
+// exact and the F32 is rounded once.
+fn stickyBits(s: !S, out: !List<MItem>) =
+  let exact = newLabel(!s)
+  ins(s, !out, Mov, [reg(11), reg(0)])
+  ins(s, !out, x64.Sar, [reg(11), imm(53)])
+  ins(s, !out, Add, [reg(11), imm(1)])
+  ins(s, !out, Cmp, [reg(11), imm(1)])
+  ins(s, !out, Jcc(x64.CBE), [lbl(exact)])
+  ins(s, !out, Mov, [reg(11), reg(0)])
+  ins(s, !out, And, [reg(11), imm(2047)])
+  ins(s, !out, Add, [reg(11), imm(2047)])
+  ins(s, !out, Or, [reg(0), reg(11)])
+  ins(s, !out, And, [reg(0), imm(-2048)])
+  label(!out, exact)
+
+/// rax, of class `from`, at class `to`. Mode 0
+/// checks (a bug when it does not fit), 1 keeps
+/// the low bits, 2 gives the exit `overflow` in
+/// rdx when it does not fit, else 0.
+pub fn convRax(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+               from: FClass, to: FClass, mode: Int) =
+  match (from, to)
+    (CInt(b, _), CFloat(fb)) =>
+      if fb == 4 and b == 8 then stickyBits(!s, !out)
+      ins(s, !out, Cvtsi2sd, [xmm(0), reg(0)])
+      if fb == 4 then
+        ins(s, !out, Cvtsd2ss, [xmm(0), xmm(0)])
+        ins(s, !out, Cvtss2sd, [xmm(0), xmm(0)])
+      ins(s, !out, Movq, [reg(0), xmm(0)])
+      if mode == 2 then ins(s, !out, Xor, [regAt(2, x64.B4), regAt(2, x64.B4)])
+      return
+    (CFloat(_), CFloat(4)) =>
+      ins(s, !out, Movq, [xmm(0), reg(0)])
+      ins(s, !out, Cvtsd2ss, [xmm(0), xmm(0)])
+      ins(s, !out, Cvtss2sd, [xmm(0), xmm(0)])
+      ins(s, !out, Movq, [reg(0), xmm(0)])
+      if mode == 2 then ins(s, !out, Xor, [regAt(2, x64.B4), regAt(2, x64.B4)])
+      return
+    (CFloat(_), CFloat(_)) =>
+      if mode == 2 then ins(s, !out, Xor, [regAt(2, x64.B4), regAt(2, x64.B4)])
+      return
+    _ => ()
+  if mode == 1 then
+    wrapRax(s, !out, to)
+    return
+  let bad = newLabel(!s)
+  let done = newLabel(!s)
+  // a U64 with its top bit set fits only U64; a
+  // negative value fits no unsigned class
+  let fromU64 = isU64(from)
+  let toU64 = isU64(to)
+  if fromU64 and not toU64 or toU64 and isSigned(from) then
+    ins(s, !out, Test, [reg(0), reg(0)])
+    ins(s, !out, Jcc(x64.CS), [lbl(bad)])
+  match to
+    CInt(8, _) => ()
+    CInt(_, _) =>
+      ins(s, !out, Mov, [reg(10), reg(0)])
+      wrapRax(s, !out, to)
+      ins(s, !out, Cmp, [reg(10), reg(0)])
+      ins(s, !out, Jcc(x64.CNE), [lbl(bad)])
+    _ => ()
+  if mode == 2 then ins(s, !out, Xor, [regAt(2, x64.B4), regAt(2, x64.B4)])
+  ins(s, !out, Jmp, [lbl(done)])
+  label(!out, bad)
+  if mode == 2 then
+    ins(s, !out, Mov, [reg(2), imm(exitId(!s.g, "overflow"))])
+  else
+    raiseText(ux, !s, !out, !data,
+      "overflow: the value does not fit " + className(to))
+  label(!out, done)

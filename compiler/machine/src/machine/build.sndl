@@ -1,0 +1,1510 @@
+// compiler/machine/src/machine/build.sndl
+// The build of a program: from the entry, each
+// function its code names is lowered, then the
+// things the code wants (objects of functions,
+// tables, givens, module values), until nothing
+// new is named. Then the code is assembled and
+// written as an object of ELF.
+
+import sndl/form
+import sndl/form { CapKind, FClass, FModule, FParam, FType, FUnit, Sym, UnitKind }
+import sndl/x64
+import sndl/x64 { Cond, Op, Operand, Size }
+
+/// What a build gives: the functions of
+/// machine code, the data, and what the
+/// program reaches that is not built.
+pub data Program = (
+  fns: List<MFn>,
+  data: List<DItem>,
+  notBuilt: List<Str>,
+  // the processor and the system, which the
+  // object is written for (`lowerProgram`)
+  arch: Str = "X64",
+  os: Str = "Linux",
+  // for ARM64: whether functions sign their
+  // return addresses (arm64.sndl)
+  sign: Bool = true,
+)
+
+// The symbols an instruction names.
+fn symsOf(f: MFn): List<Str> =
+  var out: List<Str> = []
+  for it in f.items
+    match it
+      MI(i, _) =>
+        for a in i.args
+          match a
+            MX(o) =>
+              match o
+                OSym(s) => out .= push(s)
+                ORip(s, _, _) => out .= push(s)
+                _ => ()
+            _ => ()
+      _ => ()
+  out
+
+fn dataSyms(d: DItem): List<Str> =
+  var out: List<Str> = []
+  for pt in d.parts
+    match pt
+      DAddr(s, _) => out .= push(s)
+      _ => ()
+  out
+
+/// Lowers the program whose modules are
+/// given, from the unit marked as the entry.
+/// `os` is the target's system: "Linux" or
+/// "Windows" (win64.sndl), and `arch` its
+/// processor: "X64" or "Arm64" (arm64.sndl).
+/// With `all` false only the passes `counts` and `place` run.
+pub fn lowerProgram(mods: List<FModule>, os: Str = "Linux", all: Bool = true,
+                    arch: Str = "X64")
+    : Program | bad: Str =
+  let p = countProgram(link(callData(mods)), all)
+  let entry = entryUnit(p)
+  if entry < 0 then exit bad("the program has no `main`")
+  var g = newG()
+  g.win = os == "Windows"
+  g.mac = os == "MacOs"
+  g.arm = arch == "Arm64"
+  var data: List<DItem> = []
+  var fns = routines(!g, !data, codeName(p, entry))
+    + countRoutines(!data)
+  if g.win then fns = fns + winRoutines(!g, !data)
+  let out = lowerFrom(p, !g, !data, fns) with (arch: arch, os: os)
+  if shadowed(g) then return out with (fns: shadowFns(out.fns))
+  if not g.win then return out
+  winProgram(out) on bad(m) => exit bad(m)
+
+/// Lowers the test blocks of the files whose
+/// paths are given, for the test runner: an
+/// entry that runs each block under a catcher
+/// and writes its line, then the totals.
+/// `refused` names the blocks a message of the
+/// checker refuses, with the message, in the
+/// order of the blocks. `os` as for
+/// `lowerProgram`.
+pub fn lowerTests(mods: List<FModule>, paths: List<Str>,
+                  refused: List<(Str, Str)>, os: Str = "Linux",
+                  all: Bool = true, arch: Str = "X64",
+                  reasons: List<(Str, Str)> = [])
+    : Program | bad: Str =
+  let p = countProgram(link(callData(mods)), all)
+  var g = newG()
+  g.testing = true
+  g.win = os == "Windows"
+  g.mac = os == "MacOs"
+  g.arm = arch == "Arm64"
+  var data: List<DItem> = []
+  var fns = routines(!g, !data, "$testmain")
+    + countRoutines(!data)
+  fns = fns + testMain(p, paths, refused, reasons, !g, !data)
+  if g.win then fns = fns + winRoutines(!g, !data)
+  let out = lowerFrom(p, !g, !data, fns) with (arch: arch, os: os)
+  if shadowed(g) then return out with (fns: shadowFns(out.fns))
+  if not g.win then return out
+  winProgram(out) on bad(m) => exit bad(m)
+
+fn lowerFrom(p: Prog, g: !G, data: !List<DItem>, fns0: List<MFn>): Program =
+  let names = p.codes
+  var fns = fns0
+  var done: Set<Str> = Set([])
+  for f in fns
+    done .= add(f.name)
+  var queue: List<Str> = []
+  var qi = 0
+  var scanned = 0
+  var dscanned = 0
+  var wi = 0
+  loop
+    var found: List<Str> = []
+    while scanned < fns.size
+      found = found + symsOf(fns[scanned])
+      scanned += 1
+    while dscanned < data.size
+      found = found + dataSyms(data[dscanned])
+      dscanned += 1
+    for s in found
+      if done.has(s) then continue
+      if names.has(s) then
+        done .= add(s)
+        queue .= push(s)
+    if qi < queue.size then
+      let nm = queue[qi]
+      qi += 1
+      let un = names.get(nm) orelse -1
+      let fu = unitAt(p, un)
+      if fu.kind == UGiven then
+        if not fu.params.isEmpty then fns .= push(givenMaker(p, un, !g))
+      else if fu.kind != UObj then
+        fns .= push(lowerUnit(p, un, !g, !data))
+      continue
+    if wi < g.wants.size then
+      let w = g.wants[wi]
+      wi += 1
+      fns = fns + wanted(p, names, w, !g, !data)
+      continue
+    // it calls the runtime when C calls a function,
+    // so what it names is looked for too
+    if not done.has("sndl_c_init") then
+      done .= add("sndl_c_init")
+      fns .= push(cInit(g))
+      continue
+    break
+  fns .= push(dropGlobals(p, names, g))
+  fns .= push(crossGlobals(p, names, g))
+  exitNames(!g, !data)
+  Program(fns, data, g.notBuilt)
+
+// `sndl_drop_globals`: the counts of the module
+// values made, dropped, for the report of live
+// objects at the end (rtLiveReport).
+fn dropGlobals(p: Prog, names: Map<Str, Int>, g: G): MFn =
+  var out: List<MItem> = [r(Push, [reg(5)]), r(Mov, [reg(5), reg(4)])]
+  var lab = 0
+  for w in g.wants
+    if not w.startsWith("global ") then continue
+    let arg = w[7..]
+    let un = names.get(arg) orelse -1
+    if un < 0 then continue
+    let mk = cellMask(unitAt(p, un).cls)
+    let ms = (if mk % 2 == 1 then [0] else []) + (if mk >= 2 then [1] else [])
+    if ms.isEmpty then continue
+    let st = "GVS:" + arg
+    out .= push(r(x64.Cmp, [rip(st), imm(1)]))
+    out .= push(r(Jcc(CNE), [lbl(lab)]))
+    for k in ms
+      out .= push(r(Mov, [reg(11), MX(x64.ORip(st, 8 + 8 * k, B8))]))
+      out .= push(r(Call, [sym("sndl_dec")]))
+    out .= push(r(Mov, [rip(st), imm(0)]))
+    out .= push(MLabel(lab))
+    lab += 1
+  out .= push(r(Pop, [reg(5)]))
+  out .= push(r(Ret, []))
+  MFn("sndl_drop_globals", false, [r(Endbr64, [])] + out, [], [], 0, "", false, 0)
+
+// `sndl_cross_globals`: the module values made so far are
+// marked, before the first thread starts
+// (rtThreadsBegin).
+fn crossGlobals(p: Prog, names: Map<Str, Int>, g: G): MFn =
+  var out: List<MItem> = [r(Push, [reg(5)]), r(Mov, [reg(5), reg(4)])]
+  var lab = 0
+  for w in g.wants
+    if not w.startsWith("global ") then continue
+    let arg = w[7..]
+    let un = names.get(arg) orelse -1
+    if un < 0 then continue
+    let mk = cellMask(unitAt(p, un).cls)
+    if mk == 0 then continue
+    let st = "GVS:" + arg
+    out .= push(r(x64.Cmp, [rip(st), imm(1)]))
+    out .= push(r(Jcc(CNE), [lbl(lab)]))
+    for k in 0..2
+      if (mk >> k) & 1 == 0 then continue
+      out .= push(r(Mov, [reg(7), MX(x64.ORip(st, 8 + 8 * k, B8))]))
+      out .= push(r(Call, [sym(rtName("rtCross"))]))
+    out .= push(MLabel(lab))
+    lab += 1
+  out .= push(r(Pop, [reg(5)]))
+  out .= push(r(Ret, []))
+  MFn("sndl_cross_globals", false, [r(Endbr64, [])] + out, [], [], 0, "", false,
+    0)
+
+// Whether a module is a file or folder of tests, and
+// not one of a package's `src/`.
+fn isTestFile(m: FModule): Bool =
+  m.pkg == "" and (m.module == "" or m.module.startsWith("$test"))
+
+// The heading above the blocks of a file; "" for
+// none. A file that the checker added has its own:
+// the laws, and the examples.
+fn headingOf(path: Str, many: Bool): Str =
+  let ps = path.split("#")
+  if ps.size > 1 then
+    if ps[1] == "laws" then return "{ps[0]}, laws"
+    if ps[1].startsWith("examples") then return "{ps[0]}, examples"
+  if many then path else ""
+
+// The entry of the test runner. The frame: the
+// totals passed, failed and not built, and a word
+// for a block whose cases count in its place. It
+// ends with the report of live objects.
+fn testMain(p: Prog, paths: List<Str>, refused: List<(Str, Str)>,
+            reasons: List<(Str, Str)>, g: !G, data: !List<DItem>): List<MFn> =
+  var out: List<MItem> = [r(Endbr64, []), r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]), r(Sub, [reg(4), imm(48)]),
+    r(Mov, [mem(5, -8), imm(0)]), r(Mov, [mem(5, -16), imm(0)]),
+    r(Mov, [mem(5, -24), imm(0)]), r(Mov, [mem(5, -32), imm(0)]),
+    r(Mov, [mem(5, -40), imm(0)]), r(Mov, [mem(5, -48), imm(0)]),
+    // the time limit of a block
+    r(Lea, [reg(7), rip(rtName("rtTestWatch"))]),
+    r(Call, [sym(rtName("rtTestLimit"))])]
+  var used: List<Bool> = List.repeat(false, refused.size)
+  var told: List<Bool> = List.repeat(false, reasons.size)
+  var lab = 0
+  var un = 0
+  // with more than one file in the runner, a
+  // heading before the blocks of each one; the
+  // blocks of a package alone have none
+  var head = ""
+  let many = paths.filter(f => not f.contains("#")).size > 1
+    and p.mods.any(m => paths.has(m.path) and isTestFile(m))
+  var ts: List<form.TestAt> = []
+  while un < p.unitMod.size
+    let fu = unitAt(p, un)
+    let m = p.mods[p.unitMod[un]]
+    if fu.kind == UTest and fu.parent < 0 and paths.has(m.path) then
+      ts .= push(form.TestAt(un, "{m.pkg}|{m.module}", fu.mods))
+    un += 1
+  let order = form.testOrder(ts)
+  // what is left open when the run is canceled is
+  // closed at its end (rtTestLeft)
+  var closers: List<MItem> = []
+  if order.any(k => form.closesFixture(unitAt(p, k).mods)) then
+    out = out + [r(Lea, [reg(7), rip("$testclose")]),
+      r(Call, [sym(rtName("rtTestCloser"))])]
+  for k in order
+    un = k
+    let fu = unitAt(p, un)
+    let path = p.mods[p.unitMod[un]].path
+    // a block that closes a fixture has a line only
+    // when it fails
+    if form.closesFixture(fu.mods) then
+      let name = strLit(!g, !data, fu.name)
+      out = out + closeCode(p, un, name, lab)
+        + [r(Add, [mem(5, -40), reg(0)])]
+      closers = closers + closeCode(p, un, name, lab)
+      lab += 1
+      continue
+    // the blocks of the laws of a file's givens, and
+    // of the examples of its doc comments
+    let now = headingOf(path, many)
+    if now != head and now != "" then
+      let hd = strLit(!g, !data, now)
+      out = out + [r(Mov, [reg(7), imm(6)]), r(Lea, [reg(6), rip(hd)]),
+        r(Xor, [regAt(2, B4), regAt(2, B4)]), r(Mov, [reg(1), imm(-1)]),
+        r(Call, [sym(rtName("rtTestLine"))])]
+    head = now
+    let ms = fu.mods
+    let mark = if ms.has("@skip") or ms.has("skip") then "skip"
+      else if ms.has("@failing") or ms.has("failing") then "failing" else ""
+    var why = ""
+    for (i, (n, w)) in refused.indexed
+      if not used[i] and n == fu.name then
+        used[i] = true
+        why = w
+        break
+    // the reason of the mark
+    var reason = ""
+    if mark != "" then
+      for (i, (n, w)) in reasons.indexed
+        if not told[i] and n == fu.name then
+          told[i] = true
+          reason = w
+          break
+    let said = if reason == "" then r(Xor, [regAt(2, B4), regAt(2, B4)])
+      else r(Lea, [reg(2), rip(strLit(!g, !data, reason))])
+    let name = strLit(!g, !data, fu.name)
+    if why != "" then
+      let wt = strLit(!g, !data, why)
+      out = out + [r(Mov, [reg(7), imm(2)]), r(Lea, [reg(6), rip(name)]),
+        r(Lea, [reg(2), rip(wt)]), r(Mov, [reg(1), imm(-1)]),
+        r(Call, [sym(rtName("rtTestLine"))]),
+        r(Add, [mem(5, -32), imm(1)])]
+    else if mark == "skip" then
+      out = out + [r(Mov, [reg(7), imm(3)]), r(Lea, [reg(6), rip(name)]),
+        said, r(Mov, [reg(1), imm(-1)]),
+        r(Call, [sym(rtName("rtTestLine"))]),
+        r(Add, [mem(5, -16), imm(1)])]
+    else
+      let skip = lab
+      lab += 1
+      out = out + [
+        r(Mov, [reg(7), imm(if mark == "failing" then 1 else 0)]),
+        r(Lea, [reg(6), rip(name)]), said,
+        r(Call, [sym(rtName("rtTestStart"))]),
+        r(Lea, [reg(7), rip(codeName(p, un))]),
+        r(Xor, [regAt(6, B4), regAt(6, B4)]),
+        r(Call, [sym("sndl_try_test")]),
+        r(Mov, [reg(8), reg(1)]),
+        r(Mov, [reg(1), reg(0)]),
+        r(Xor, [regAt(9, B4), regAt(9, B4)]),
+        r(x64.Cmp, [reg(2), imm(0)]),
+        r(Jcc(x64.CLE), [lbl(skip)]),
+        r(Mov, [reg(7), reg(2)]),
+        r(Call, [sym("sndl_exit_name")]),
+        r(Mov, [reg(9), reg(0)]),
+        MLabel(skip),
+        r(Lea, [reg(7), rip(name)]),
+        r(Mov, [reg(6), imm((if mark == "failing" then 1 else 0)
+          + (if countsOn and fu.cls == CPtr then 2 else 0))]),
+        r(Call, [sym(rtName("rtTestOutcome"))]),
+        r(Lea, [reg(11), mem(5, -48)]),
+        r(Add, [MX(x64.OMem(x64.Mem(11, 0, 8, 0), B8)), imm(1)])]
+  // the cases of the blocks with parameters
+  out = out + [r(Lea, [reg(7), mem(5, -48)]),
+    r(Call, [sym(rtName("rtTestCases"))]),
+    r(Lea, [reg(7), mem(5, -48)]),
+    r(Call, [sym(rtName("rtTestTotals"))]),
+    r(Mov, [MX(x64.ORip(rtWords, 16, B8)), reg(0)]),
+    r(Call, [sym(rtName("rtTestAlive"))]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)]),
+    r(Mov, [reg(4), reg(5)]), r(Pop, [reg(5)]), r(Ret, [])]
+  let main = MFn("$testmain", false, out, [], [], 0, "", false, 0)
+  if closers.isEmpty then return [main]
+  [main, MFn("$testclose", false, [r(Endbr64, []), r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)])] + closers + [
+    r(Xor, [regAt(0, B4), regAt(0, B4)]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)]),
+    r(Mov, [reg(4), reg(5)]), r(Pop, [reg(5)]), r(Ret, [])],
+    [], [], 0, "", false, 0)]
+
+// The call of a block that closes a kept fixture,
+// under a catcher. rax is 1 when it failed.
+fn closeCode(p: Prog, un: Int, name: Str, skip: Int): List<MItem> =
+  [r(Lea, [reg(7), rip(codeName(p, un))]),
+    r(Xor, [regAt(6, B4), regAt(6, B4)]),
+    r(Call, [sym("sndl_try_test")]),
+    r(Mov, [reg(8), reg(1)]),
+    r(Mov, [reg(1), reg(0)]),
+    r(Xor, [regAt(9, B4), regAt(9, B4)]),
+    r(x64.Cmp, [reg(2), imm(0)]),
+    r(Jcc(x64.CLE), [lbl(skip)]),
+    r(Mov, [reg(7), reg(2)]),
+    r(Call, [sym("sndl_exit_name")]),
+    r(Mov, [reg(9), reg(0)]),
+    MLabel(skip),
+    r(Lea, [reg(7), rip(name)]),
+    r(Mov, [reg(6), reg(2)]),
+    r(Mov, [reg(2), reg(1)]),
+    r(Mov, [reg(1), reg(8)]),
+    r(Mov, [reg(8), reg(9)]),
+    r(Call, [sym(rtName("rtTestClosed"))])]
+
+// ---- what the code wants ----
+
+// The parts of a static object: a header with
+// a count of 0, and its table.
+fn staticObj(table: Str): List<DPart> =
+  [DWord(header(0, kObj, 0, 0)), DAddr(table, 0)]
+
+// A table: its size, each method's number
+// and code, and 0.
+fn tableParts(es: List<(Int, Str)>): List<DPart> = tableOf(es, 0)
+
+// The table of an object of `nw` words, which
+// stand in the high half of its first word
+// for rtWithSelf; 0 when they are not known.
+fn tableOf(es: List<(Int, Str)>, nw: Int): List<DPart> =
+  var out: List<DPart> = [DWord(es.size + (nw << 32))]
+  for (id, code) in es
+    out .= push(DWord(id))
+    out .= push(DAddr(code, 0))
+  out .= push(DWord(0))
+  out
+
+fn wanted(p: Prog, names: Map<Str, Int>, w: Str, g: !G,
+          data: !List<DItem>): List<MFn> =
+  let sp = w.indexOf(" ") orelse 0
+  let kind = w[0..sp]
+  let arg = w[sp + 1..]
+  match kind
+    "closer" => [closerFn(p, arg, !g)]
+    "export" =>
+      // the entry of a function that C calls: its
+      // name in C, then that of its code
+      let sp2 = arg.indexOf(" ") orelse 0
+      let un = names.get(arg[sp2 + 1..]) orelse -1
+      if un < 0 then return []
+      [exportFn(p, un, arg[0..sp2], !g, !data)]
+    "direct" =>
+      let un = names.get(arg) orelse -1
+      if un < 0 then return []
+      [lowerDirect(p, un, !g, !data)]
+    "fnobj" =>
+      let un = names.get(arg) orelse -1
+      if un < 0 then return []
+      data .= push(DItem("F:" + arg, DRelRo, staticObj("FT:" + arg)))
+      data .= push(DItem("FT:" + arg, DRelRo,
+        tableParts([(methodId(!g, "$call"), "FS:" + arg)])))
+      let fu = unitAt(p, un)
+      [stubOf("FS:" + arg, arg, valueShapes(fu), words(fu.cls), ownedPairs(fu),
+        if countsOn then boxMaskOf(fu.cls) else 0,
+        if countsOn then fu.lentAt else [])]
+    "bfnobj" =>
+      let ru = rtUnitFor(p, arg)
+      data .= push(DItem("BF:" + arg, DRelRo, staticObj("BFT:" + arg)))
+      data .= push(DItem("BFT:" + arg, DRelRo,
+        tableParts([(methodId(!g, "$call"), "BFS:" + arg)])))
+      if ru < 0 then
+        let what = "the builtin `{arg}` as a value"
+        noteNotBuilt(!g, what)
+        return [bugFn(!g, !data, "BFS:" + arg, "not built: " + what)]
+      let fu = unitAt(p, ru)
+      [stub("BFS:" + arg, codeName(p, ru), shapes(fu), words(fu.cls))]
+    "table" =>
+      let un = names.get(arg) orelse -1
+      if un < 0 then return []
+      let fu = unitAt(p, un)
+      var es: List<(Int, Str)> = []
+      var fs: List<MFn> = []
+      if fu.kind == UGiven then
+        fs = superEntries(p, names, un, arg, !g, !es)
+      if fu.kind == UGiven and isDerived(fu) then
+        return fs + derivedTable(p, un, arg, !g, !data, es)
+      if fu.kind == UObj or fu.kind == UGiven then
+        let m = modOf(p, un)
+        for k in m.units
+          if k.parent == fu.n and k.kind == UClause then
+            let nm = if k.name.startsWith(".") then k.name[1..] else k.name
+            es .= push((methodId(!g, nm), codeName(p, p.base[p.unitMod[un]]
+              + k.n)))
+        // a member the given does not write: the
+        // default of its interface
+        if fu.kind == UGiven and fu.sym >= 0 and fu.sym < m.syms.size then
+          let gn = m.syms[fu.sym].name
+          let lt = gn.indexOf("<") orelse gn.byteSize
+          let iface = match fu.result
+            TNamed(sy, _, _) =>
+              if sy >= 0 and sy < m.syms.size then m.syms[sy]
+              else coreType(gn[0..lt])
+            _ => coreType(gn[0..lt])
+          fs = fs + withDefaults(p, !g, arg, iface, !es, un)
+        // an object of a codata type: the
+        // defaults of the type's members
+        if fu.kind == UObj then
+          match form.servedType(m.syms, fu.result)
+            TNamed(sy, _, _) =>
+              if sy >= 0 and sy < m.syms.size then
+                fs = fs + withDefaults(p, !g, arg, m.syms[sy], !es, un)
+            _ => ()
+      else es .= push((methodId(!g, "$call"), arg))
+      let state = keepsState(p, un)
+      if state then
+        for (i, e) in es.indexed
+          // a default member calls the clauses
+          if e.1.startsWith("DF:") then continue
+          let cu = names.get(e.1) orelse -1
+          fs .= push(lockStep(p, un, e.1, unitAt(p, cu)))
+          es[i] = (e.0, "LK:" + e.1)
+      let own = if modOf(p, un).pkg == rtPkg then ownsArgs else 0
+      let nw = 1 + objWords(p, un)
+      data .= push(DItem("T:" + arg, DRelRo,
+        [DWord(es.size + own + (nw << 32) + (if state then stateMark else 0))]
+        + tableParts(es)[1..]))
+      fs
+    "given0" =>
+      want(!g, "table " + arg)
+      data .= push(DItem("GO:" + arg, DRelRo, staticObj("T:" + arg)))
+      [MFn("G0:" + arg, false, [r(Endbr64, []),
+        r(Lea, [reg(0), rip("GO:" + arg)]),
+        r(Xor, [regAt(2, B4), regAt(2, B4)]),
+        r(Ret, [])], [], [], 0, "", false, 0)]
+    "dgiven" =>
+      // a derived given of a type that declares
+      // none, for an argument of a call as data
+      let sp3 = arg.indexOf(" ") orelse 0
+      let dd = p.declIx.get(arg[sp3 + 1..]) orelse -1
+      data .= push(DItem("GD:" + arg, DRelRo, staticObj("T:GD:" + arg)))
+      derivedFor(p, arg[0..sp3], dd, "GD:" + arg, "T:GD:" + arg, !g, !data, [])
+    "hgiven" =>
+      want(!g, "hgiventable 0 " + arg)
+      data .= push(DItem("HG:" + arg, DRelRo, staticObj("HGT0:" + arg)))
+      []
+    "givenobj" =>
+      // a given that holds only fixed data
+      // (fixedGiven): its table, and its words
+      data .= push(DItem("GO:" + arg, DRelRo,
+        [DWord(header(0, kObj, 0, 0))]
+        + arg.split(givenSep).toList.map(w =>
+          if w.startsWith("#") then DWord(parseIntLit(w[1..]))
+          else DAddr(w.replace(" ;;;", " ;;"), 0))))
+      []
+    "hgiventable" =>
+      // the number of words it holds, and its key
+      let sp2 = arg.indexOf(" ") orelse 0
+      let nenv = digits(arg[0..sp2])
+      let k = arg[sp2 + 1..]
+      var es: List<(Int, Str)> = []
+      var fs: List<MFn> = []
+      for m in hostMembers
+        let rf = hostMethod(k, m)
+        if rf == "" then continue
+        let ru = p.unitIx.get("sndl/runtime:" + rf) orelse -1
+        if ru < 0 then
+          noteNotBuilt(!g, "`{rf}` of the runtime")
+          continue
+        let sn = "HGS{nenv}:" + k + "." + m
+        es .= push((methodId(!g, m), sn))
+        // through the table the words are lent:
+        // a function that keeps some goes through
+        // one that counts them first
+        let lf = if countsOn then lentMethod(rf) else ""
+        let lu = if lf == "" then ru
+          else p.unitIx.get("sndl/runtime:" + lf) orelse ru
+        fs .= push(shiftStub(sn, codeName(p, lu), hostArity(m), nenv))
+      // of two captured values: it takes the object
+      if k == "std/core:Eq<Captured<T>>" then
+        let ru = p.unitIx.get("sndl/runtime:rtEqCaptured") orelse -1
+        if ru >= 0 then
+          es .= push((methodId(!g, "eq"), codeName(p, ru)))
+      // the Add of a Monoid of core: itself
+      if k.startsWith("std/core:Monoid<") then
+        let sn = "HGS{nenv}:" + k + ".$super:Add"
+        es .= push((methodId(!g, "$super:Add"), sn))
+        fs .= push(selfCounted(sn))
+      // the Eq of a Hash or an Ord of core: the
+      // Eq of core for the same type
+      // with givens inside: an Eq object of the
+      // Eq of each (rtSuperEqOf)
+      if nenv > 0 and (k.startsWith("std/core:Hash<")
+          or k.startsWith("std/core:Ord<")) then
+        let lt = k.indexOf("<") orelse 0
+        let eqk = "std/core:Eq<" + k[lt + 1..]
+        let ru = p.unitIx.get("sndl/runtime:rtSuperEqOf") orelse -1
+        if hostMethod(eqk, "eq") != "" and ru >= 0 then
+          want(!g, "hgiventable {nenv} " + eqk)
+          let sn = "HGS{nenv}:" + k + ".$super:Eq"
+          es .= push((methodId(!g, "$super:Eq"), sn))
+          fs .= push(MFn(sn, false, [r(Endbr64, []),
+            r(Lea, [reg(6), rip("HGT{nenv}:" + eqk)]),
+            r(Mov, [reg(2), imm(nenv)]),
+            r(Mov, [reg(1), imm(header(1, kObj, 0,
+              if countsOn then heldMask(nenv) else 0))]),
+            r(Mov, [reg(8), imm(keyVars(eqk))]),
+            r(Jmp, [sym(codeName(p, ru))])], [], [], 0, "", false, 0))
+      if nenv == 0 and (k.startsWith("std/core:Hash<")
+          or k.startsWith("std/core:Ord<")) then
+        let lt = k.indexOf("<") orelse 0
+        let eqk = "std/core:Eq<" + k[lt + 1..]
+        if hostMethod(eqk, "eq") != "" then
+          want(!g, "hgiven " + eqk)
+          let sn = "HGS0:" + k + ".$super:Eq"
+          es .= push((methodId(!g, "$super:Eq"), sn))
+          fs .= push(returnAddr(sn, "HG:" + eqk))
+      // a type of core that derives it: as a
+      // derived given of the source
+      let (di, db) = splitGiven(if k.startsWith("std/core:") then k[9..]
+        else k)
+      let dd = if es.isEmpty and nenv == 0 and k.startsWith("std/core:")
+        then p.declIx.get("std/core:" + db) orelse -1 else -1
+      // (a type the compiler supplies has a
+      // declaration with no cases)
+      if dd >= 0 and ["Eq", "Ord", "Hash", "Show"].has(di)
+          and p.decls[dd].d.kind == form.DData
+          and not p.decls[dd].d.cases.isEmpty then
+        return derivedFor(p, di, dd, k, "HGT0:" + k, !g, !data, [])
+      if es.isEmpty then
+        noteNotBuilt(!g, "the given `{k}` of the runtime")
+      else
+        // the members it does not have: the
+        // defaults of its interface
+        let gk = if k.startsWith("std/core:") then k[9..] else k
+        let lt = gk.indexOf("<") orelse gk.byteSize
+        fs = fs + withDefaults(p, !g, "HG{nenv}:" + k, coreType(gk[0..lt]),
+          !es)
+      data .= push(DItem("HGT{nenv}:" + k, DRelRo, tableParts(es)))
+      fs
+    "global" =>
+      let un = names.get(arg) orelse -1
+      if un < 0 then return []
+      let st = "GVS:" + arg
+      // whether it is made, its two words, its lock
+      // (runtime/lock.sndl), then the words from
+      // the third of a record of numbers
+      let k = words(unitAt(p, un).cls)
+      data .= push(DItem(st, DRw, [DZero(if k > 2 then 48 else 32)]))
+      var put: List<MItem> = []
+      var take: List<MItem> = []
+      for w in 2..(if k > 2 then k else 2)
+        let at = MX(x64.ORip(st, 16 + 8 * w, B8))
+        put .= push(r(Mov, [at, reg(resReg(w))]))
+        take .= push(r(Mov, [reg(resReg(w)), at]))
+      // in a runner, the objects of the value are not
+      // those of the test block that is the first to
+      // use it: the live objects that the block is
+      // compared with grow by as many. What the values
+      // made on the way added is counted once
+      let live = threadWord(threadCountAt)
+      let before = threadWord(threadCountAt + 32)
+      let open: List<MItem> = if not g.testing then [] else [
+        r(Sub, [reg(4), imm(16)]),
+        r(Mov, [reg(11), live]), r(Mov, [mem(5, -8), reg(11)]),
+        r(Mov, [reg(11), before]), r(Mov, [mem(5, -16), reg(11)])]
+      let done: List<MItem> = if not g.testing then [] else [
+        r(Mov, [reg(11), live]), r(Sub, [reg(11), mem(5, -8)]),
+        r(Add, [reg(11), mem(5, -16)]), r(Mov, [before, reg(11)]),
+        // the two words go, so that the label below
+        // is reached with one depth of the stack on
+        // both ways: the ARM64 step asks for that
+        r(Add, [reg(4), imm(16)])]
+      [MFn("GV:" + arg, false, [
+        r(Push, [reg(5)]),
+        r(Mov, [reg(5), reg(4)]),
+        r(Lea, [reg(11), rip(st)]),
+        r(x64.LoadAcq, [reg(0), mem(11, 0)]),
+        r(Test, [reg(0), reg(0)]),
+        r(Jcc(CNE), [lbl(0)]),
+        r(Mov, [reg(7), reg(11)]),
+        r(Mov, [reg(6), reg(5)]),
+        r(Call, [sym(rtName("rtOnceEnter"))]),
+        r(Test, [reg(0), reg(0)]),
+        r(Jcc(CE), [lbl(0)])] + open + [
+        r(Call, [sym(arg)]),
+        r(Mov, [MX(x64.ORip(st, 8, B8)), reg(0)]),
+        r(Mov, [MX(x64.ORip(st, 16, B8)), reg(1)])] + put + [
+        r(Lea, [reg(7), rip(st)]),
+        r(Mov, [reg(6), imm(cellMask(unitAt(p, un).cls))]),
+        r(Call, [sym(rtName("rtOnceDone"))])] + done + [
+        MLabel(0),
+        r(Mov, [reg(0), MX(x64.ORip(st, 8, B8))]),
+        r(Mov, [reg(1), MX(x64.ORip(st, 16, B8))])] + take + [
+        r(Xor, [regAt(2, B4), regAt(2, B4)]),
+        r(Mov, [reg(4), reg(5)]),
+        r(Pop, [reg(5)]),
+        r(Ret, [])], [], [], 0, "", false, 0)]
+    "hvalue" =>
+      // hostFs of std/fs and hostProcess of
+      // std/os: the objects of the runtime
+      let rf = if arg.endsWith(":hostFs") then "rtHostFs"
+        else if arg.endsWith(":hostProcess") then "rtHostProcess" else ""
+      if arg == "std/core:build" then
+        // a static object, BuildInfo(Target(os,
+        // arch), ConsoleApp, debug, test,
+        // vars): the target boxed, the variables
+        // an empty object
+        let b = "HVD:" + arg
+        // Windows is the case 1 of Os and MacOs
+        // the case 2, and Arm64 the 1 of Arch
+        data .= push(DItem(b + ".target", DRelRo, [DWord(0),
+          DWord(if g.win then 1 else if g.mac then 2 else 0),
+          DWord(if g.arm then 1 else 0)]))
+        data .= push(DItem(b + ".vars", DRelRo, [DWord(0)]))
+        data .= push(DItem(b, DRelRo, [DWord(0), DAddr(b + ".target", 0),
+          DWord(0), DWord(if g.debug then 1 else 0),
+          DWord(if g.testing then 1 else 0),
+          DAddr(b + ".vars", 0)]))
+        return [MFn("HV:" + arg, false, [r(Lea, [reg(0), rip(b)]),
+          r(Xor, [regAt(2, B4), regAt(2, B4)]), r(Ret, [])], [], [], 0, "",
+          false, 0)]
+      if rf != "" and p.unitIx.has("sndl/runtime:" + rf) then
+        return [MFn("HV:" + arg, false, [r(Jmp, [sym(rtName(rf))])], [], [],
+          0, "", false, 0)]
+      let what = "the value `{arg}` of the runtime"
+      noteNotBuilt(!g, what)
+      [bugFn(!g, !data, "HV:" + arg, "not built: " + what)]
+    "desc" => descItem(p, arg, false, !g, !data)
+    // of a type held as its one field, for a
+    // field that is no object
+    "desc0" => descItem(p, arg, true, !g, !data)
+    _ => []
+
+// The descriptor of a type by its key; a `bare`
+// one says that its values are no objects.
+fn descItem(p: Prog, key: Str, bare: Bool, g: !G, data: !List<DItem>)
+    : List<MFn> =
+  let parts = key.split(":")
+  let text = strLit(!g, !data, parts[parts.size - 1])
+  let nm = (if bare then "D0:" else "D:") + key
+  data .= push(DItem(nm, DRelRo, [DWord(header(0, kDesc, 0, 0)),
+    DAddr(text, 0), DWord(if bare then 0 else descFlag(p, key)),
+    DWord(itemCode(key))]))
+  []
+
+// The members a given of the runtime may have.
+let hostMembers: List<Str> = ["show", "literal", "eq", "less", "hash",
+  "size", "isEmpty", "has", "$items", "index", "neutral", "nearSum", "store",
+  "each"]
+  + arithMembers
+
+// The function of the runtime for a builtin,
+// or -1.
+fn rtUnitFor(p: Prog, k: Str): Int =
+  let cu = p.unitIx.get(k) orelse -1
+  let name = builtinRtOf(p, k, cu)
+  if name == "" then return -1
+  p.unitIx.get("sndl/runtime:" + name) orelse -1
+
+// The words of each parameter of a unit: one
+// for a slot, else those of its class.
+fn shapes(u: FUnit): List<Int> =
+  var out: List<Int> = []
+  for fp in u.params
+    if fp.isSlot then out .= push(1)
+    else out .= push(words(u.vals[fp.n].cls))
+  out
+
+// The same for the stub of a function as a value:
+// less than 0 for the place of a pair or of a
+// record of numbers, whose words the function
+// wants: the address of the word that holds them in
+// an object comes.
+fn valueShapes(u: FUnit): List<Int> =
+  var out = shapes(u)
+  for (i, fp) in u.params.indexed
+    if fp.isSlot and fp.n >= 0 and fp.n < u.slots.size
+        and words(u.slots[fp.n].cls) >= 2 then
+      out[i] = -words(u.slots[fp.n].cls)
+  out
+
+/// The symbol of the type `name` of core.
+pub fn coreType(name: Str): Sym = Sym(form.SCodata, "std/core", "", name)
+
+// Whether two symbols name one type: two modules
+// may each have a private type of the same name.
+fn sameType(p: Prog, a: Sym, b: Sym): Bool =
+  if a.name != b.name then return false
+  let x = declNo(p, a)
+  let y = declNo(p, b)
+  if x >= 0 and y >= 0 then x == y else a.pkg == b.pkg
+
+/// The members of a given's table that its
+/// interface gives a default for and the
+/// given does not write: an entry each, and
+/// the stubs. `un` is the unit of the given or
+/// the object, or -1 for a given of the
+/// runtime.
+pub fn withDefaults(p: Prog, g: !G, nm: Str, iface: Sym,
+                    es: !List<(Int, Str)>, un: Int = -1): List<MFn> =
+  var fs: List<MFn> = []
+  for (mn, du) in defaultsOf(p, iface)
+    let id = methodId(!g, mn)
+    if es.any(e => e.0 == id) then continue
+    let sn = "DF:" + nm + "." + mn
+    es .= push((id, sn))
+    let descs = defaultDescs(p, !g, un, du)
+    fs .= push(defaultStub(sn, codeName(p, du), unitAt(p, du), descs))
+  fs
+
+// Where a stub finds a descriptor: nowhere, where
+// the call put it, by its name, or in a word of
+// the object.
+data DescAt =
+  | NoDesc
+  | DescPassed
+  | DescOf(name: Str)
+  | DescWord(off: Int)
+
+// The descriptors a default takes for the type
+// variables of its interface, by their names:
+// those of the types the given or the object
+// is of. A default of Ord takes none: `larger`
+// gives back what it was lent, for the runtime
+// calls it too.
+fn defaultDescs(p: Prog, g: !G, un: Int, du: Int): List<(Str, DescAt)> =
+  if un < 0 then return []
+  let d = unitAt(p, du)
+  let at = selfAt(d)
+  if at < 0 then return []
+  let fu = unitAt(p, un)
+  var out: List<(Str, DescAt)> = []
+  let iface = match d.vals[d.params[at].n].ty
+    TNamed(sy, _, _) => modOf(p, du).syms[sy]
+    _ => return out
+  if iface.pkg == "std/core" and iface.name == "Ord" then return []
+  let di = declNo(p, iface)
+  if di < 0 then return out
+  match fu.result
+    TNamed(_, args, _) =>
+      for (i, nm) in p.decls[di].d.tvars.indexed
+        if i < args.size then
+          out .= push((nm, descAt(p, !g, un, args[i])))
+    _ => ()
+  // a type variable of the member itself: its call
+  // passes the descriptor, at the default's place
+  for fp in d.params
+    if fp.isSlot or fp.n < 0 or fp.n >= d.vals.size then continue
+    let v = d.vals[fp.n]
+    if not v.name.startsWith("$type") then continue
+    match v.ty
+      TVar(nm) =>
+        if not p.decls[di].d.tvars.has(nm) then out .= push((nm, DescPassed))
+      _ => ()
+  out
+
+fn descAt(p: Prog, g: !G, un: Int, t: FType): DescAt =
+  let mi = p.unitMod[un]
+  let u = unitAt(p, un)
+  let nm = heldVar(p, mi, t)
+  if nm == "" then
+    let k = descKey(p, mi, t)
+    want(!g, "desc " + k)
+    return DescOf("D:" + k)
+  // the word of the object that holds it
+  let outer = if u.parent >= 0 then unitAt(p, p.base[mi] + u.parent) else u
+  var at = 16
+  for c in u.captures
+    if c.kind == CapVal and isDesc(u, c.inner, nm) then return DescWord(at)
+    at += 8 * (if c.kind == CapVal then words(outer.vals[c.outer].cls) else 1)
+  let sh = shapes(u)
+  for (i, fp) in u.params.indexed
+    if not fp.isSlot and isDesc(u, fp.n, nm) then return DescWord(at)
+    at += 8 * sh[i]
+  NoDesc
+
+fn isDesc(u: FUnit, n: Int, nm: Str): Bool =
+  n >= 0 and n < u.vals.size and u.vals[n].name.startsWith("$type")
+    and u.vals[n].ty == TVar(nm)
+
+// The key of the descriptor of a type that is
+// known: of the field, for a record held as it.
+fn descKey(p: Prog, mi: Int, t: FType): Str =
+  match t
+    TNamed(sy, args, _) =>
+      let m = p.mods[mi]
+      if sy < 0 or sy >= m.syms.size then return ":?"
+      let e = m.syms[sy]
+      let k = heldParam(p, e)
+      if k >= 0 and k < args.size then descKey(p, mi, args[k])
+      else if e.pkg == "std/core" then looseKey(e) else form.symKey(e)
+    TUnit => ":()"
+    _ => ":?"
+
+// The defaults of the members of an interface:
+// the functions of its members with a body,
+// which take the given as `$self`; each with
+// the member's name.
+fn defaultsOf(p: Prog, iface: Sym): List<(Str, Int)> =
+  var out: List<(Str, Int)> = []
+  var i = 0
+  while i < p.unitMod.size
+    let u = unitAt(p, i)
+    if u.kind == UFn and selfAt(u) >= 0 then
+      let v = u.vals[u.params[selfAt(u)].n]
+      match v.ty
+        TNamed(sy, _, _) =>
+          let m = modOf(p, i)
+          if sy >= 0 and sy < m.syms.size
+              and sameType(p, m.syms[sy], iface) then
+            // the member's name: of the unit's
+            // symbol when the unit has none
+            var nm = u.name
+            if nm == "" and u.sym >= 0 and u.sym < m.syms.size then
+              nm = m.syms[u.sym].name
+            if nm != "" then out .= push((nm, i))
+        _ => ()
+    i += 1
+  out
+
+// The place of the parameter `$self` of a
+// unit, or -1.
+fn selfAt(u: FUnit): Int =
+  for (k, fp) in u.params.indexed
+    if not fp.isSlot and fp.n >= 0 and fp.n < u.vals.size
+        and u.vals[fp.n].name == "$self" then return k
+  -1
+
+// A member that is the default of its
+// interface, through the object: the object
+// leaves rdi, the member's arguments move
+// down one register, the object comes as
+// `$self`; its needs after it stay where the
+// call put them. Then come the descriptors.
+fn defaultStub(name: Str, target: Str, u: FUnit, descs: List<(Str, DescAt)>)
+    : MFn =
+  let at = selfAt(u)
+  var out: List<MItem> = [r(Endbr64, []), r(Mov, [reg(10), reg(7)]),
+    r(Mov, [reg(0), reg(7)])]
+  // the `self` it was given (rtWithSelf)
+  if at >= 0 then
+    out .= push(r(Mov, [reg(11), mem(10, 0)]))
+    out .= push(r(And, [reg(11), imm(4095)]))
+    out .= push(r(Test, [reg(11), reg(11)]))
+    out .= push(r(Jcc(CE), [lbl(0)]))
+    out .= push(r(Mov, [reg(10), selfWord(10, 11)]))
+    out .= push(MLabel(0))
+  var i = 0
+  while i < at and i < 5
+    out .= push(r(Mov, [reg(argRegs[i]), reg(argRegs[i + 1])]))
+    i += 1
+  if at < 6 then out .= push(r(Mov, [reg(argRegs[at]), reg(10)]))
+  var k = at + 1
+  while k < u.params.size and k < 6
+    let fp = u.params[k]
+    if not fp.isSlot and fp.n >= 0 and fp.n < u.vals.size
+        and u.vals[fp.n].name.startsWith("$type") then
+      var from = NoDesc
+      for (nm, a) in descs
+        if u.vals[fp.n].ty == TVar(nm) then from = a
+      match from
+        DescPassed => ()
+        NoDesc => out .= push(r(Mov, [reg(argRegs[k]), imm(0)]))
+        DescOf(sn) => out .= push(r(Lea, [reg(argRegs[k]), rip(sn)]))
+        DescWord(off) =>
+          out .= push(r(Mov, [reg(argRegs[k]), mem(0, off)]))
+    k += 1
+  out .= push(r(Jmp, [sym(target)]))
+  MFn(name, false, out, [], [], 0, "", false, 0)
+
+// A routine that raises a bug.
+fn bugFn(g: !G, data: !List<DItem>, name: Str, text: Str): MFn =
+  let t = strLit(!g, !data, text)
+  MFn(name, false, [r(Endbr64, []), r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Lea, [reg(7), rip(t)]), r(Call, [sym("sndl_bug")]), r(Ud2, [])],
+    [], [], 0, "", false, 0)
+
+// The type variables a key of core names, as
+// the two of `Eq<Map<K, V>>`: its given holds a
+// given for each, then descriptors.
+fn keyVars(key: Str): Int = key.split(",").size
+
+// A method of a given of the runtime: the
+// object leaves rdi, the arguments move down
+// one register, the words the object holds
+// (its needs and descriptors) come after
+// them, and the runtime's function runs.
+fn shiftStub(name: Str, target: Str, nargs: Int, nenv: Int): MFn =
+  var out: List<MItem> = [r(Endbr64, []), r(Mov, [reg(10), reg(7)])]
+  var i = 0
+  while i < nargs and i < 5
+    out .= push(r(Mov, [reg(argRegs[i]), reg(argRegs[i + 1])]))
+    i += 1
+  var j = 0
+  while j < nenv and nargs + j < 6
+    out .= push(r(Mov, [reg(argRegs[nargs + j]), mem(10, 16 + 8 * j)]))
+    j += 1
+  out .= push(r(Jmp, [sym(target)]))
+  MFn(name, false, out, [], [], 0, "", false, 0)
+
+/// A function called through an object that
+/// calls a function by its natural convention:
+/// one word per argument comes in after the
+/// object; a pair comes boxed and goes as its
+/// two words; a pair result goes back boxed.
+pub fn stub(name: Str, target: Str, shape: List<Int>, result: Int): MFn =
+  stubOf(name, target, shape, result, List.repeat(false, shape.size), 0)
+
+// The parameters of a unit that are pairs, or
+// records of numbers, that it owns: a stub takes
+// their words from the box it is given and drops
+// the box.
+fn ownedPairs(u: FUnit): List<Bool> =
+  var out: List<Bool> = []
+  for fp in u.params
+    out .= push(not fp.isSlot and words(u.vals[fp.n].cls) >= 2
+      and not lentParam(u, fp.n))
+  out
+
+// A stub with the counts of a function that
+// owns its arguments: each pair in `owned`
+// comes boxed with a count, and its words get
+// a count each before the box is dropped; a
+// result of two words is boxed with the
+// counts of `resMask` moved to the box. A record
+// of three or four numbers is boxed the same way,
+// with no counts.
+// The type of the function says that it owns the
+// arguments at `lent`, and it only reads them
+// (lends.sndl): the stub holds those over the call
+// and drops them after it.
+fn stubOf(name: Str, target: Str, shape: List<Int>, result: Int,
+          owned: List<Bool>, resMask: Int, lent: List<Int> = []): MFn =
+  let n = shape.size
+  var out: List<MItem> = []
+  var i = 0
+  if lent.isEmpty and n < 6 and result < 2 and shape.all(x => x == 1) then
+    // the arguments move down one register
+    out .= push(r(Endbr64, []))
+    while i < n
+      out .= push(r(Mov, [reg(argRegs[i]), reg(argRegs[i + 1])]))
+      i += 1
+    out .= push(r(Jmp, [sym(target)]))
+    return MFn(name, false, out, [], [], 0, "", false, 0)
+  while i < n
+    let k = i + 1
+    if k < 6 then out .= push(r(Mov, [tmp(i), reg(argRegs[k])]))
+    else
+      out .= push(r(Mov, [reg(10), mem(5, 16 + 8 * (k - 6))]))
+      out .= push(r(Mov, [tmp(i), reg(10)]))
+    i += 1
+  var temps = n
+  var ws: List<(Int, Int)> = []
+  // the places lent as the word that holds their
+  // object: the object is made the place's own, and
+  // the address of its words goes on
+  let opens = countsOn and shape.any(x => x < 0)
+  for (j, sh) in shape.indexed
+    if sh < 0 then
+      if countsOn then
+        // the note of the object, as pathNote has it
+        out = out + [r(Cmp, [threadWord(224), imm(0)]),
+          r(Jcc(CE), [lbl(10 + j)]),
+          r(Mov, [reg(7), tmp(j)]), r(Mov, [reg(6), imm(-sh)]),
+          r(Mov, [reg(2), reg(5)]),
+          r(Call, [sym(rtName("rtPathOpen"))]), MSite(SkPlain),
+          MLabel(10 + j)]
+      out = out + [r(Mov, [reg(11), tmp(j)]), r(Mov, [reg(7), mem(11, 0)]),
+        r(Mov, [reg(6), imm(-sh)]),
+        r(Call, [sym(rtName("rtCopyOwn"))]), MSite(SkPlain),
+        r(Mov, [reg(11), tmp(j)]), r(Mov, [mem(11, 0), reg(0)]),
+        r(Add, [reg(0), imm(8)]), r(Mov, [tmp(j), reg(0)])]
+  for (j, sh) in shape.indexed
+    if sh < 0 or sh == 1 then ws .= push((j, -1))
+    else if sh > 2 then
+      if countsOn and j < owned.size and owned[j] then
+        out .= push(r(Mov, [reg(11), tmp(j)]))
+        for w in 0..sh
+          out .= push(r(Mov, [reg(0), mem(11, 8 + 8 * w)]))
+          out .= push(r(Mov, [tmp(temps), reg(0)]))
+          ws .= push((temps, -1))
+          temps += 1
+        out .= push(r(Call, [sym("sndl_dec")]))
+      else
+        for w in 0..sh
+          ws .= push((j, 8 + 8 * w))
+    else if sh == 2 and countsOn and j < owned.size and owned[j] then
+      // the words out of the box, then the box
+      // given up for them
+      out = out + [r(Mov, [reg(11), tmp(j)]),
+        r(Mov, [reg(0), mem(11, 8)]), r(Mov, [tmp(temps), reg(0)]),
+        r(Mov, [reg(0), mem(11, 16)]), r(Mov, [tmp(temps + 1), reg(0)]),
+        r(Mov, [reg(7), reg(11)]),
+        r(Call, [sym(rtName("rtUnbox"))]), MSite(SkPlain),
+        r(Mov, [reg(11), reg(0)]),
+        r(Call, [sym("sndl_dec")])]
+      ws .= push((temps, -1))
+      ws .= push((temps + 1, -1))
+      temps += 2
+    else if sh == 2 then
+      ws .= push((j, 8))
+      ws .= push((j, 16))
+  let nstack = if ws.size > 6 then ws.size - 6 else 0
+  let given = if n + 1 > 6 then n + 1 - 6 else 0
+  let held: List<SiteInfo> = if lent.isEmpty then [markOne(siteCall, -1)]
+    else [SiteInfo(siteCall, -1, lent.map(k => LT(k)),
+      Some(lent.map(k => OwnWord(ownObj, LT(k)))))]
+  // with an object that is noted the stub stays, to
+  // end that after the call
+  if opens then
+    out = out + [r(Cmp, [threadWord(224), imm(0)]), r(Jcc(CNE), [lbl(9)])]
+  if lent.isEmpty and countsOn and result < 2 then
+    // the function takes the stub's place, so a
+    // chain of `become` through values takes no
+    // stack
+    let ls = ws.map(w => loadWord(w, 0))
+    out = out + (if nstack > given then stubTail(ls, target, true, 0)
+      else stubJump(ws, target))
+    if not opens then return MFn(name, false, out, [], [], temps, "", true, given)
+  if lent.isEmpty and countsOn and result >= 2 then
+    out = out + stubTail(ws.map(w => loadWord(w, 0)), target, false,
+      if result > 2 then 8 + result else 4 + resMask)
+  if opens then out .= push(MLabel(9))
+  let pad = nstack % 2
+  if pad == 1 then out .= push(r(Sub, [reg(4), imm(8)]))
+  var j = ws.size - 1
+  while j >= 6
+    out = out + loadWord(ws[j], 0)
+    out .= push(r(Push, [reg(0)]))
+    j -= 1
+  j = 0
+  while j < ws.size and j < 6
+    out = out + loadWord(ws[j], argRegs[j])
+    j += 1
+  // the frame holds nothing more there, for a
+  // snapshot of the stack; the walk of a bug drops
+  // what the stub holds
+  out .= push(siteMark(0))
+  out .= push(r(Call, [sym(target)]))
+  out .= push(MSite(SkPlain))
+  if nstack + pad > 0 then
+    out .= push(r(Add, [reg(4), imm(8 * (nstack + pad))]))
+  if result > 2 then
+    out .= push(r(Test, [reg(2), reg(2)]))
+    out .= push(r(Jcc(CNE), [lbl(0)]))
+    for w in 0..result
+      out .= push(r(Mov, [tmp(temps + w), reg(resReg(w))]))
+    out .= push(r(Mov, [reg(7), imm(result)]))
+    out .= push(r(Mov, [reg(6), imm(header(1, kData, 0, 0))]))
+    out .= push(r(Call, [sym(rtName("rtObj"))]))
+    out .= push(MSite(SkPlain))
+    for w in 0..result
+      out .= push(r(Mov, [reg(1), tmp(temps + w)]))
+      out .= push(r(Mov, [mem(0, 8 + 8 * w), reg(1)]))
+    temps += result
+    out .= push(r(Xor, [regAt(2, B4), regAt(2, B4)]))
+    out .= push(MLabel(0))
+  if result == 2 then
+    out .= push(r(Test, [reg(2), reg(2)]))
+    out .= push(r(Jcc(CNE), [lbl(0)]))
+    out .= push(r(Mov, [reg(7), reg(0)]))
+    out .= push(r(Mov, [reg(6), reg(1)]))
+    if resMask != 0 then
+      out .= push(r(Mov, [reg(2), imm(resMask)]))
+      out .= push(r(Call, [sym(rtName("rtBox2m"))]))
+    else out .= push(r(Call, [sym(rtName("rtBox2"))]))
+    out .= push(MSite(SkPlain))
+    out .= push(r(Xor, [regAt(2, B4), regAt(2, B4)]))
+    out .= push(MLabel(0))
+  if opens then
+    out = out + [r(Cmp, [threadWord(threadHeapAt + 2024), imm(0)]),
+      r(Jcc(CE), [lbl(8)]), r(Call, [sym("sndl_open_end")]), MSite(SkPlain),
+      MLabel(8)]
+  // `sndl_dec` keeps every register but r11
+  for k in lent
+    out = out + [r(Mov, [reg(11), tmp(k)]), r(Call, [sym("sndl_dec")]),
+      MSite(SkPlain)]
+  out .= push(r(Mov, [reg(4), reg(5)]))
+  out .= push(r(Pop, [reg(5)]))
+  out .= push(r(Ret, []))
+  MFn(name, false, out, [], [], temps, "", true, given, info: held)
+
+// The end of a stub whose words fit where its own
+// came: they are put there, and the function runs
+// in its place.
+fn stubJump(ws: List<(Int, Int)>, target: Str): List<MItem> =
+  var out: List<MItem> = []
+  var j = 6
+  while j < ws.size
+    out = out + loadWord(ws[j], 0)
+    out .= push(r(Mov, [mem(5, 16 + 8 * (j - 6)), reg(0)]))
+    j += 1
+  j = 0
+  while j < ws.size and j < 6
+    out = out + loadWord(ws[j], argRegs[j])
+    j += 1
+  out + [r(Mov, [reg(4), reg(5)]), r(Pop, [reg(5)]),
+    r(Jmp, [sym(target)])]
+
+fn loadWord(w: (Int, Int), rg: Int): List<MItem> =
+  let (i, off) = w
+  if off < 0 then return [r(Mov, [reg(rg), tmp(i)])]
+  [r(Mov, [reg(rg), tmp(i)]), r(Mov, [reg(rg), mem(rg, off)])]
+
+/// The function that makes a given from its
+/// needs: an object of its table that holds
+/// them, after what it captures (none at the
+/// top of a module).
+pub fn givenMaker(p: Prog, un: Int, g: !G): MFn =
+  let u = unitAt(p, un)
+  let nm = codeName(p, un)
+  want(!g, "table " + nm)
+  let sh = shapes(u)
+  var out: List<MItem> = []
+  var total = 0
+  for k in sh
+    total += k
+  var k = 0
+  while k < total
+    if k < 6 then out .= push(r(Mov, [tmp(k), reg(argRegs[k])]))
+    else
+      out .= push(r(Mov, [reg(10), mem(5, 16 + 8 * (k - 6))]))
+      out .= push(r(Mov, [tmp(k), reg(10)]))
+    k += 1
+  let nw = objWords(p, un)
+  // the words it holds a count of
+  var mask = 0
+  var bit = nw - total + 1
+  for fp in u.params
+    if fp.isSlot then bit += 1
+    else
+      let cls = u.vals[fp.n].cls
+      let parts = match cls
+        CPair(a, b) => [a, b]
+        _ => List.repeat(cls, words(cls))
+      for c in parts
+        if countsOn and c == CPtr and bit < 15 then mask = mask | (1 << bit)
+        bit += 1
+  out .= push(r(Mov, [reg(7), imm(1 + nw)]))
+  out .= push(r(Mov, [reg(6), imm(header(1, kObj, 0, mask))]))
+  out .= push(r(Call, [sym(rtName("rtObj"))]))
+  out .= push(MSite(SkPlain))
+  out .= push(r(Lea, [reg(11), rip("T:" + nm)]))
+  out .= push(r(Mov, [mem(0, 8), reg(11)]))
+  let first = 16 + 8 * (nw - total)
+  k = 0
+  while k < total
+    out .= push(r(Mov, [reg(11), tmp(k)]))
+    out .= push(r(Mov, [mem(0, first + 8 * k), reg(11)]))
+    k += 1
+  out .= push(r(Xor, [regAt(2, B4), regAt(2, B4)]))
+  out .= push(r(Mov, [reg(4), reg(5)]))
+  out .= push(r(Pop, [reg(5)]))
+  out .= push(r(Ret, []))
+  MFn(nm, false, out, [], [], total, modOf(p, un).path, true,
+    if total > 6 then total - 6 else 0)
+
+// A function that gives the address of a
+// static object.
+fn returnAddr(name: Str, obj: Str): MFn =
+  MFn(name, false, [r(Endbr64, []), r(Lea, [reg(0), rip(obj)]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)]), r(Ret, [])], [], [], 0, "",
+    false, 0)
+
+// The step before a clause `code` of a provider that
+// keeps state (unit `un`). The last word of the object
+// is its lock, 0 while no other thread can reach the
+// object: then the clause takes the step's place. Else
+// the clause is called with the lock held
+// (runtime/lock.sndl). A bug or an exit that passes
+// the step gives the lock back.
+fn lockStep(p: Prog, un: Int, code: Str, cu: FUnit): MFn =
+  // the object, then the words of the clause
+  var n = 1
+  for fp in cu.params
+    let self = not fp.isSlot and cu.vals[fp.n].name == "self"
+    // (a record of numbers comes boxed)
+    let k = if fp.isSlot then 1 else words(cu.vals[fp.n].cls)
+    if not self then n += if k > 2 then 1 else k
+  let regs = if n < 6 then n else 6
+  let nst = n - regs
+  let save = [mem(5, -8), mem(5, -16), mem(5, -24), mem(5, -32), mem(5, -40),
+    mem(5, -48)]
+  var out = [
+    r(Mov, [reg(11), mem(7, 8 + 8 * objWords(p, un))]),
+    r(Test, [reg(11), reg(11)]),
+    r(Jcc(CNE), [lbl(0)]),
+    MLabel(1),
+    r(Jmp, [sym(code)]),
+    MLabel(0),
+    r(x64.Cmp, [memAt(11, 4, B4), imm(0)]),
+    r(Jcc(x64.CGE), [lbl(1)]),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Sub, [reg(4), imm(48 + 16 * ((nst + 1) / 2))])]
+  for i in 0..regs
+    out .= push(r(Mov, [save[i], reg(argRegs[i])]))
+  out = out + [r(Mov, [reg(7), reg(11)]), r(Mov, [reg(6), reg(5)]),
+    siteMark(0),
+    r(Call, [sym(rtName("rtStateEnter"))]),
+    MSite(SkPlain)]
+  for i in 0..nst
+    out = out + [r(Mov, [reg(11), mem(5, 16 + 8 * i)]),
+      r(Mov, [mem(4, 8 * i), reg(11)])]
+  for i in 0..regs
+    out .= push(r(Mov, [reg(argRegs[i]), save[i]]))
+  out = out + [r(Call, [sym(code)]),
+    MSite(SkPlain),
+    r(Mov, [save[0], reg(0)]),
+    r(Mov, [save[1], reg(1)]),
+    r(Mov, [save[2], reg(2)]),
+    r(Mov, [reg(7), reg(5)]),
+    r(Call, [sym(rtName("rtHeldLeave"))]),
+    r(Mov, [reg(0), save[0]]),
+    r(Mov, [reg(1), save[1]]),
+    r(Mov, [reg(2), save[2]]),
+    r(Mov, [reg(4), reg(5)]),
+    r(Pop, [reg(5)]),
+    r(Ret, [])]
+  routineWith("LK:" + code, false, out, [markOne(siteCall, -1)])
+
+// The members `$super:X` of a given (the code
+// `super` calls): the given of an interface
+// its own requires, with a count of its own.
+// It is a need the given holds, else the given
+// of that interface for the same type in the
+// same module. A Hash and an Ord bring Eq and
+// a Monoid Add. An interface of a program may
+// bring any other, so its givens have a member
+// for each they can. `key` is the given's code
+// name, `pkg:mod:Hash<T>`.
+fn superEntries(p: Prog, names: Map<Str, Int>, un: Int, key: Str, g: !G,
+                es: !List<(Int, Str)>): List<MFn> =
+  let u = unitAt(p, un)
+  let m = modOf(p, un)
+  if u.sym < 0 or u.sym >= m.syms.size then return []
+  let head = m.syms[u.sym].name
+  let lt = head.indexOf("<") orelse return []
+  let iface = head[0..lt]
+  let cut = key.indexOf(":" + iface + "<") orelse -1
+  let first = heldFrom(p, un)
+  var fs: List<MFn> = []
+  let sups = superNames(p, un, iface)
+  for sup in sups
+    let sn = "SU:" + key + "." + sup
+    // a need of that interface: its word in the
+    // object
+    let at = needAt(p, un, sup)
+    if at >= 0 then
+      es .= push((methodId(!g, "$super:" + sup), sn))
+      fs .= push(lentWord(sn, first + 8 * at))
+      continue
+    if cut < 0 then continue
+    // the type: the text inside the brackets; a named
+    // given has ` as wrap` after them
+    let close = lastAngle(key)
+    let ty = key[cut + iface.byteSize + 2..close]
+    let sib = (if sup == "Add" then
+        key[0..cut] + ":Add<" + ty + ", " + ty + " => " + ty + ">"
+      else key[0..cut] + ":" + sup + "<" + ty + ">") + key[close + 1..]
+    let su = names.get(sib) orelse -1
+    if su < 0 then
+      // a type of core: its given of the runtime
+      let k = "std/core:" + sup + "<" + ty + ">"
+      if sup != "Add" and hostMethod(k, superMember(sup)) != "" then
+        want(!g, "hgiven " + k)
+        es .= push((methodId(!g, "$super:" + sup), sn))
+        fs .= push(returnAddr(sn, "HG:" + k))
+      continue
+    if unitAt(p, su).params.isEmpty then
+      want(!g, "given0 " + sib)
+      es .= push((methodId(!g, "$super:" + sup), sn))
+      fs .= push(MFn(sn, false, [r(Endbr64, []), r(Jmp, [sym("G0:" + sib)])],
+        [], [], 0, "", false, 0))
+      continue
+    match siblingStub(p, un, su, sn, !g)
+      Some(f) =>
+        es .= push((methodId(!g, "$super:" + sup), sn))
+        fs .= push(f)
+      None => ()
+  fs
+
+// Where the last `>` of a key of a given is.
+fn lastAngle(key: Str): Int =
+  let bs = key.bytes
+  var i = bs.size - 1
+  while i > 0 and bs[i] != 62
+    i -= 1
+  i
+
+// The interfaces a given may bring.
+fn superNames(p: Prog, un: Int, iface: Str): List<Str> =
+  let m = modOf(p, un)
+  let u = unitAt(p, un)
+  if iface == "Hash" or iface == "Ord" then return ["Eq"]
+  if iface == "Monoid" then return ["Add"]
+  if ["Eq", "Show", "Add", "Index", "IndexStore", "Seq"].has(iface)
+      or m.pkg == "std/core" then return []
+  var out: List<Str> = ["Eq", "Ord", "Hash", "Show"]
+  for k in m.units
+    if k.kind == UGiven and k.sym >= 0 and k.sym < m.syms.size then
+      let nm = m.syms[k.sym].name
+      let lt = nm.indexOf("<") orelse 0
+      if lt > 0 and not out.has(nm[0..lt]) then out .= push(nm[0..lt])
+  for fp in u.params
+    if not fp.isSlot and fp.n >= 0 and fp.n < u.vals.size then
+      let nm = needHead(m, u.vals[fp.n].ty)
+      if nm != "" and not out.has(nm) then out .= push(nm)
+  out.filter(x => x != iface)
+
+fn superMember(sup: Str): Str =
+  if sup == "Eq" then "eq" else if sup == "Ord" then "less"
+  else if sup == "Hash" then "hash" else "show"
+
+// The name of a declared type.
+fn needHead(m: FModule, t: FType): Str =
+  match t
+    TNamed(sy, _, _) =>
+      if sy >= 0 and sy < m.syms.size then m.syms[sy].name else ""
+    _ => ""
+
+// Where the words a given holds begin, and the
+// place of its need of an interface among them,
+// or -1.
+fn heldFrom(p: Prog, un: Int): Int =
+  var total = 0
+  for k in shapes(unitAt(p, un))
+    total += k
+  16 + 8 * (objWords(p, un) - total)
+
+fn needAt(p: Prog, un: Int, sup: Str): Int =
+  let u = unitAt(p, un)
+  let sh = shapes(u)
+  var at = 0
+  for (i, fp) in u.params.indexed
+    if isNeed(u, fp) and needHead(modOf(p, un), u.vals[fp.n].ty) == sup then
+      return at
+    at += sh[i]
+  -1
+
+fn isNeed(u: FUnit, fp: form.FParam): Bool =
+  not fp.isSlot and fp.n >= 0 and fp.n < u.vals.size
+    and not u.vals[fp.n].name.startsWith("$type")
+
+// Gives the object itself back, counted.
+fn selfCounted(name: Str): MFn =
+  MFn(name, false, [r(Endbr64, []), r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]), r(Mov, [reg(11), reg(7)]),
+    r(Push, [reg(11)]), r(Sub, [reg(4), imm(8)]),
+    r(Call, [sym("sndl_inc")]), r(Mov, [reg(0), mem(5, -8)]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)]), r(Mov, [reg(4), reg(5)]),
+    r(Pop, [reg(5)]), r(Ret, [])], [], [], 0, "", false, 0)
+
+// Gives a word of the object back, counted.
+fn lentWord(name: Str, off: Int): MFn =
+  MFn(name, false, [r(Endbr64, []), r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]), r(Mov, [reg(11), mem(7, off)]),
+    r(Push, [reg(11)]), r(Sub, [reg(4), imm(8)]),
+    r(Call, [sym("sndl_inc")]), r(Mov, [reg(0), mem(5, -8)]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)]), r(Mov, [reg(4), reg(5)]),
+    r(Pop, [reg(5)]), r(Ret, [])], [], [], 0, "", false, 0)
+
+// A given of the same module and type that takes
+// needs: made from the words of this object. A
+// need that this one does not hold itself is
+// brought by one it holds for the same type:
+// `Ord<T>` brings `Eq<T>`.
+fn siblingStub(p: Prog, un: Int, su: Int, name: Str, g: !G): Option<MFn> =
+  let u = unitAt(p, un)
+  let sv = unitAt(p, su)
+  let n = sv.params.size
+  if n > 6 then return None
+  let first = heldFrom(p, un)
+  let sh = shapes(u)
+  // the word for each parameter, and the member
+  // to call on it, or ""
+  var from: List<(Int, Str)> = []
+  for fp in sv.params
+    if fp.isSlot or fp.n < 0 or fp.n >= sv.vals.size then return None
+    let want = sv.vals[fp.n]
+    let isNd = isNeed(sv, fp)
+    var found = (-1, "")
+    var at = 0
+    for (i, up) in u.params.indexed
+      if not up.isSlot and up.n >= 0 and up.n < u.vals.size
+          and isNeed(u, up) == isNd then
+        let have = u.vals[up.n]
+        if have.ty == want.ty then
+          found = (first + 8 * at, "")
+          break
+        if isNd and found.0 < 0 and sameArgs(have.ty, want.ty) then
+          found = (first + 8 * at,
+            "$super:" + needHead(modOf(p, su), want.ty))
+      at += sh[i]
+    if found.0 < 0 then return None
+    from .= push(found)
+  var out: List<MItem> = [r(Endbr64, []), r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]), r(Push, [reg(7)]),
+    r(Sub, [reg(4), imm(8 * n + (if n % 2 == 0 then 8 else 0))])]
+  for (i, (off, mem0)) in from.indexed
+    out .= push(r(Mov, [reg(7), mem(5, -8)]))
+    out .= push(r(Mov, [reg(7), mem(7, off)]))
+    if mem0 != "" then
+      out .= push(r(Mov, [reg(11), reg(7)]))
+      out .= push(r(Mov, [reg(10), imm(methodId(!g, mem0))]))
+      out .= push(r(Call, [sym("sndl_find")]))
+      out .= push(r(x64.CallInd, [reg(11)]))
+      out .= push(r(Mov, [reg(7), reg(0)]))
+    else if countsOn then
+      // the object made holds its words
+      out .= push(r(Mov, [reg(11), reg(7)]))
+      out .= push(r(Call, [sym("sndl_inc")]))
+    out .= push(r(Mov, [mem(5, -16 - 8 * i), reg(7)]))
+  for (i, _) in from.indexed
+    out .= push(r(Mov, [reg(argRegs[i]), mem(5, -16 - 8 * i)]))
+  out .= push(r(Call, [sym(codeName(p, su))]))
+  out .= push(r(Xor, [regAt(2, B4), regAt(2, B4)]))
+  out .= push(r(Mov, [reg(4), reg(5)]))
+  out .= push(r(Pop, [reg(5)]))
+  out .= push(r(Ret, []))
+  Some(MFn(name, false, out, [], [], 0, "", false, 0))
+
+// Whether two needs are of the same types:
+// `Ord<T>` and `Eq<T>`.
+fn sameArgs(a: FType, b: FType): Bool =
+  match a
+    TNamed(_, xs, _) =>
+      match b
+        // `Add<T, T => T>` beside `Monoid<T>`
+        TNamed(_, ys, _) => xs == ys
+          or (xs.size == 1 and ys.all(y => y == xs[0]))
+        _ => false
+    _ => false
+
+// A number written in decimal digits.
+fn digits(t: Str): Int =
+  var n = 0
+  for c in t.bytes
+    n = n * 10 + (c.toInt - 48)
+  n

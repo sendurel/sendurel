@@ -1,0 +1,2161 @@
+// compiler/machine/src/machine/rt.sndl
+// The routines of the machine level, written by
+// hand: the entry of C, the search of a method,
+// bugs, and the few operations that call libc on
+// floats. They use only the registers a call may
+// change, so each keeps the convention of C.
+
+import sndl/form { Pos }
+import sndl/x64
+import sndl/x64 { Cond, Op, Size }
+
+// An instruction of a routine.
+fn r(op: Op, args: List<MOpnd>): MItem = MI(MInsn(op, args), Pos(0, 0))
+
+fn x(n: Int): MOpnd = MX(x64.OXmm(x64.XReg(n)))
+
+fn ripAt(name: Str, add: Int): MOpnd = MX(x64.ORip(name, add, x64.B8))
+
+// The registers C keeps across a call that
+// the code of Sendurel changes (keptRegs): saved
+// where C calls a function of Sendurel, with the
+// stack aligned to 16 again. The register of
+// the thread's words is then set: C may have
+// changed it since the code of Sendurel ran last.
+// Every such call comes on the main thread.
+fn pushSaved(): List<MItem> =
+  var out: List<MItem> = []
+  for rg in keptRegs
+    out .= push(r(Push, [reg(rg)]))
+  out .= push(r(Sub, [reg(4), imm(8)]))
+  out .= push(r(Lea, [reg(threadReg), rip(rtWords)]))
+  out
+
+// The registers of pushSaved back, with rsp
+// at the last of them.
+fn popSaved(): List<MItem> =
+  var out: List<MItem> = []
+  var i = keptRegs.size - 1
+  while i >= 0
+    out .= push(r(Pop, [reg(keptRegs[i])]))
+    i -= 1
+  out
+
+// A routine with no frame of its own.
+fn routine(name: Str, global: Bool, items: List<MItem>): MFn =
+  MFn(name, global, [r(Endbr64, [])] + items, [], [], 0, "", false, 0)
+
+/// A routine with no frame of its own, as
+/// `routine` makes one, with what the walk of
+/// a bug reads at the calls after each mark
+/// (siteMark).
+pub fn routineWith(name: Str, global: Bool, items: List<MItem>,
+                   info: List<SiteInfo>): MFn =
+  MFn(name, global, [r(Endbr64, [])] + items, [], [], 0, "", false, 0,
+    info: info)
+
+// sndl_try(code, arg, arg2): calls code(arg, arg2)
+// under a catcher. rax, rcx and rdx as the call
+// gives them, or as a bug leaves them (rdx -1).
+// Its frame keeps the chain of handlers, put back
+// where a bug lands (label 0).
+fn tryRoutine(name: Str, kind: Int): MFn =
+  routineWith(name, false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Sub, [reg(4), imm(16)]),
+    r(Mov, [reg(0), threadWord(40)]),
+    r(Mov, [mem(5, -8), reg(0)]),
+    r(Mov, [reg(11), reg(7)]),
+    r(Mov, [reg(7), reg(6)]),
+    r(Mov, [reg(6), reg(2)]),
+    siteMark(0),
+    r(x64.CallInd, [reg(11)]),
+    MSite(SkCatch(0)),
+    r(Mov, [reg(4), reg(5)]),
+    r(Pop, [reg(5)]),
+    r(Ret, []),
+    MLabel(0),
+    // the providers of `with` that the bug passed
+    // are dropped
+    r(Lea, [reg(4), mem(5, -16)]),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Call, [sym("sndl_unprovide_bug")]),
+    r(Mov, [reg(4), reg(5)]),
+    r(Pop, [reg(5)]),
+    r(Ret, [])], [markOne(kind, 0)])
+
+/// A mark of a site of kind `k`, landing at
+/// label `l` of the routine.
+pub fn markOne(k: Int, l: Int, own: List<OwnWord> = []): SiteInfo =
+  SiteInfo(k, l, [], Some(own))
+
+/// The word of the runtime's state: argc at 0,
+/// argv at 8, the exit code at 16, the chains
+/// of handlers (40), the default provider
+/// (64); the
+/// stack's limit (72), its current segment
+/// (80), the bytes of all segments (88), their
+/// cap (96); the messages attached
+/// to the bug of a walk (160); the key of
+/// hashes, three words (168 to 184); on Windows
+/// the thread's block (192), the shadow stacks
+/// not in use (200) and the thread's fiber
+/// (208); the continuations that wait in place
+/// (216), the number of handles that may have some
+/// (224), the code of a frame that a snapshot does
+/// not know (232), the number of snapshots (240);
+/// the record of the process's stack
+/// (256 to 328, `systemSegAt`); the records left to be given back
+/// after a walk (336) and the walks that run (344);
+/// whether open calls are done again (352), and
+/// the return address such a call writes (360); the state of the scheduler of
+/// tasks (400); the default providers made so
+/// far (408); the words of an interrupt (416 to
+/// 464, interrupt.sndl of the runtime); the
+/// block of the standard input (472,
+/// input.sndl); which arguments of the operation
+/// performed are objects, one bit each (480);
+/// the message of the walk of a block left
+/// (488); the bugs that wait for an object to be
+/// freed (496, rtContBugs of the runtime); the
+/// test blocks that left objects (504, live.sndl
+/// of the runtime); whether a round of a loop is
+/// a point (512); the bug of a clause called
+/// where its operation was, and the frame of
+/// its handle (520 and 528, walk.sndl of the
+/// runtime); what the last probe of a map or a set
+/// found: the object, the key and the place (560 to
+/// 576, map.sndl of the runtime); the segments kept
+/// for the next stack, and their number (368 and
+/// 376, core.sndl of the runtime). The table has
+/// `rtWordCount` words.
+pub let rtWords: Str = "sndl_rt_words"
+
+/// Added to the count of entries, the low half
+/// of word 0 of the
+/// table of a provider of the runtime: its
+/// clauses drop their arguments themselves.
+pub let ownsArgs: Int = 65536
+
+/// The routines, and the data they need. The
+/// entry of C calls `entry`, the code of
+/// `$entry`.
+pub fn routines(g: !G, data: !List<DItem>, entry: Str): List<MFn> =
+  // the block of the main thread: the words of
+  // the runtime, then those of the small blocks,
+  // of counts and of a call in its caller's place
+  data .= push(DItem(rtWords, DRw, [DZero(threadTailAt + tailBytes)]))
+  // the console's output and its kept error
+  // (host.sndl)
+  data .= push(DItem("sndl_obuf", DBss, [DZero(65568)]))
+  // `maxStack` of the manifest, for the runtime
+  // (`sndl_max_stack`, core.sndl)
+  // where the handlers write a signal that a list
+  // has, by its number (signals.sndl)
+  data .= push(DItem("sndl_signal_to", DRw, [DZero(256)]))
+  data .= push(DItem("sndl_max_stack", DRo, [DWord(g.maxStack)]))
+  hashData(!data)
+  data .= push(gcmTable())
+  data .= push(DItem("sndl_fmt_text", DRo, [DBytes("%.*e".bytes), DZero(1)]))
+  let overflow = strLit(!g, !data, "overflow")
+  let divzero = strLit(!g, !data, "division by zero")
+  let nomethod = strLit(!g, !data, "a method no object has")
+  let unreached = strLit(!g, !data,
+    "not built: an operation whose handler is out of reach: code of its block runs where the handler has stopped, has ended, or is of another task")
+  var fs: List<MFn> = hashRoutines(g.arm) + aesRoutines(g.arm)
+    + kernelRoutines(g.arm)
+  // main(argc, argv): the arguments kept, the
+  // output written at the end, then `$entry`
+  fs .= push(routineWith("main", true, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)])] + pushSaved() + [
+    r(Mov, [rip(rtWords), reg(7)]),
+    r(Mov, [ripAt(rtWords, 8), reg(6)])] + askShadow(g) + [
+    r(Lea, [reg(7), rip("sndl_flush_out")]),
+    r(Call, [sym("atexit")]),
+    // the stack of the process is the first
+    // segment
+    r(Mov, [reg(7), reg(4)]),
+    r(Call, [sym(rtName("rtStackInit"))]),
+    r(Call, [sym("sndl_c_init")]),
+    // the walk of a bug ends here
+    siteMark(0),
+    r(Call, [sym(entry)]),
+    r(Test, [reg(2), reg(2)]),
+    r(Jcc(CNE), [lbl(0)]),
+    r(Mov, [reg(0), ripAt(rtWords, 16)])] + mainEnd(g) + [
+    // an exit main does not take: its name
+    MLabel(0),
+    r(Mov, [reg(7), reg(2)]),
+    r(Call, [sym("sndl_exit_name")]),
+    r(Mov, [reg(7), reg(0)]),
+    r(Call, [sym(rtName("rtUncaught"))]),
+    r(Ud2, [])], [markOne(siteTop, -1)]))
+  // the name of an exit by its number in rdi,
+  // in rax; it changes r10 and r11 only
+  let unknown = strLit(!g, !data, "?")
+  fs .= push(routine("sndl_exit_name", false, [
+    r(Lea, [reg(11), rip("sndl_exit_names")]),
+    r(Mov, [reg(10), mem(11, 0)]),
+    MLabel(0),
+    r(Test, [reg(10), reg(10)]),
+    r(Jcc(CE), [lbl(1)]),
+    r(x64.Cmp, [mem(11, 8), reg(7)]),
+    r(Jcc(CE), [lbl(2)]),
+    r(Add, [reg(11), imm(16)]),
+    r(Sub, [reg(10), imm(1)]),
+    r(Jmp, [lbl(0)]),
+    MLabel(1),
+    r(Lea, [reg(0), rip(unknown)]),
+    r(Ret, []),
+    MLabel(2),
+    r(Mov, [reg(0), mem(11, 16)]),
+    r(Ret, [])]))
+  // the bug of an exit that no one takes, by its
+  // number in rdx
+  fs .= push(routine("sndl_unseen", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Mov, [reg(7), reg(2)]),
+    r(Call, [sym("sndl_exit_name")]),
+    r(Mov, [reg(7), reg(0)]),
+    r(Call, [sym(rtName("rtUnseen"))]),
+    r(Ud2, [])]))
+  if not g.win then fs = fs + signalRoutines(!data)
+  // the entry of a thread that the runtime
+  // starts (thread.sndl), called by the system
+  // with the thread's block: the register of the
+  // thread is the block, and the stack of the
+  // thread is its first segment
+  if not g.win then
+    fs .= push(routineWith("sndl_thread_entry", false, [
+      r(Push, [reg(5)]),
+      r(Mov, [reg(5), reg(4)])] + pushSaved() + [
+      r(Mov, [reg(threadReg), reg(7)]),
+      r(Mov, [reg(7), reg(4)]),
+      siteMark(0),
+      r(Call, [sym(rtName("rtThreadRun"))]),
+      r(Xor, [regAt(0, B4), regAt(0, B4)]),
+      r(Lea, [reg(4), mem(5, -40)])] + popSaved() + [
+      r(Pop, [reg(5)]),
+      r(Ret, [])], [markOne(siteTop, -1)]))
+  else
+    // on Windows the block comes in rcx, or x0,
+    // and the thread ends where its code does,
+    // so no register of Windows is given back
+    let block = if g.arm then 7 else 1
+    fs .= push(routineWith("sndl_thread_entry", false, [
+      r(Push, [reg(5)]),
+      r(Mov, [reg(5), reg(4)]),
+      r(Mov, [reg(threadReg), reg(block)]),
+      r(Mov, [reg(7), reg(4)]),
+      siteMark(0),
+      r(Call, [sym(rtName("rtThreadRun"))]),
+      r(Xor, [regAt(7, B4), regAt(7, B4)]),
+      r(Call, [sym("ExitThread")]),
+      r(Ud2, [])], [markOne(siteTop, -1)]))
+  fs .= push(pollRoutine(if g.arm then armSet else x64Set))
+  fs = fs + growRoutines(if g.arm then armGrowArgs else 40)
+  fs .= push(farRoutine())
+  fs .= push(strangerRoutine())
+  fs .= push(routineWith("sndl_flush_out", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)])] + pushSaved() + [
+    siteMark(0),
+    r(Call, [sym(rtName("rtOutEnd"))]),
+    r(Lea, [reg(4), mem(5, -40)])] + popSaved() + [
+    r(Pop, [reg(5)]),
+    r(Ret, [])], [markOne(siteTop, -1)]))
+  fs .= push(routine("sndl_exit", false, [
+    r(Push, [reg(5)]),
+    r(Call, [sym("exit")]),
+    r(Ud2, [])]))
+  // a bug with the message in rdi. The walk
+  // (rtWalk of the runtime, walk.sndl) goes up
+  // the frames by `rbp` from the frame of
+  // these routines, reads each return address
+  // in the tables of the sites, drops what
+  // each frame holds, and lands at the first
+  // pad or catcher (sndl_land_pad,
+  // sndl_land_catch); with none, it reports the
+  // bug and ends the program with code 101.
+  // `sndl_bug` is a new bug, with nothing
+  // attached (rtWords 160); `sndl_bug_again` the
+  // bug of a walk raised again by a pad.
+  // A bug raised in the walk itself ends at
+  // these routines (a site of the top).
+  fs .= push(routineWith("sndl_bug", false, [
+    r(Mov, [threadWord(160), imm(0)]),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Mov, [reg(6), reg(5)]),
+    r(Mov, [reg(2), segCur()]),
+    r(Xor, [regAt(1, B4), regAt(1, B4)]),
+    siteMark(0),
+    r(Call, [sym(rtName("rtWalk"))]),
+    r(Ud2, [])], [markOne(siteTop, -1)]))
+  // `sndl_bug_take` a new bug whose message the
+  // runtime made: the walk takes its count.
+  fs .= push(routineWith("sndl_bug_take", false, [
+    r(Mov, [threadWord(160), imm(0)]),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Mov, [reg(6), reg(5)]),
+    r(Mov, [reg(2), segCur()]),
+    r(Mov, [reg(1), imm(3)]),
+    siteMark(0),
+    r(Call, [sym(rtName("rtWalk"))]),
+    r(Ud2, [])], [markOne(siteTop, -1)]))
+  fs .= push(routineWith("sndl_bug_again", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Mov, [reg(6), reg(5)]),
+    r(Mov, [reg(2), segCur()]),
+    r(Mov, [reg(1), imm(1)]),
+    siteMark(0),
+    r(Call, [sym(rtName("rtWalk"))]),
+    r(Ud2, [])], [markOne(siteTop, -1)]))
+  // where the walk lands: rdi the code, rsi
+  // the stack, rdx the frame, rcx the bug's
+  // message, r8 the segment of the frame, r9
+  // the shadow stack of the frame, or 0. A
+  // pad takes the message in rax. A catcher
+  // takes it in rax, the messages attached in
+  // rcx (rtWords 160, then 0), and -1 in rdx.
+  // The shadow stack in force goes back first
+  // (shadowBack of the runtime).
+  let goBack = passTo([r(Mov, [reg(10), segCur()]),
+    r(Mov, [reg(10), mem(10, 56)]),
+    r(Mov, [reg(10), mem(10, 0)])], 10, 0, 2)
+  fs .= push(routine("sndl_land_pad", false, goBack + [
+    r(Mov, [reg(11), reg(7)])] + enterSeg(8) + [
+    r(Mov, [reg(0), reg(1)]),
+    // rbp first: from here on the tables of
+    // Windows find the callers by it
+    r(Mov, [reg(5), reg(2)]),
+    r(Mov, [reg(4), reg(6)])] + passFrames(9, 8, 0) + [
+    r(x64.JmpInd, [reg(11)])]))
+  fs .= push(routine("sndl_land_catch", false, goBack + [
+    r(Mov, [reg(11), reg(7)]),
+    r(Mov, [reg(10), reg(2)])] + enterSeg(8) + [
+    r(Mov, [reg(0), reg(1)]),
+    r(Mov, [reg(1), threadWord(160)]),
+    r(Mov, [threadWord(160), imm(0)]),
+    r(Mov, [reg(2), imm(-1)]),
+    r(Mov, [reg(5), reg(10)]),
+    r(Mov, [reg(4), reg(6)])] + passFrames(9, 8, 0) + [
+    r(x64.JmpInd, [reg(11)])]))
+  // the shadow stack of the caller, or 0
+  fs .= push(routine("sndl_ssp", false, [
+    r(Xor, [regAt(0, B4), regAt(0, B4)]),
+    r(x64.Rdssp, [reg(0)]),
+    r(Test, [reg(0), reg(0)]),
+    r(Jcc(CE), [lbl(0)]),
+    r(Add, [reg(0), imm(8)]),
+    MLabel(0),
+    r(Ret, [])]))
+  // under a catcher of the program, that of a test
+  // block, and one of the scheduler of tasks
+  fs .= push(tryRoutine("sndl_try", siteCatch))
+  fs .= push(tryRoutine("sndl_try_test", siteTest))
+  fs .= push(tryRoutine("sndl_try_again", siteAgain))
+  fs .= push(bugWith("sndl_overflow", overflow))
+  fs .= push(bugWith("sndl_divzero", divzero))
+  fs .= push(bugWith("sndl_nomethod", nomethod))
+  fs .= push(bugWith("sndl_nohandler", unreached))
+  // the code of method r10 of the object in
+  // r11, in r11; the table ends with 0
+  fs .= push(routine("sndl_find", false, [
+    r(Mov, [reg(11), mem(11, 8)]),
+    r(Add, [reg(11), imm(8)]),
+    MLabel(0),
+    r(Cmp, [mem(11, 0), reg(10)]),
+    r(Jcc(CE), [lbl(1)]),
+    r(Cmp, [mem(11, 0), imm(0)]),
+    r(Jcc(CE), [lbl(2)]),
+    r(Add, [reg(11), imm(16)]),
+    r(Jmp, [lbl(0)]),
+    MLabel(1),
+    r(Mov, [reg(11), mem(11, 8)]),
+    r(Ret, []),
+    MLabel(2),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Lea, [reg(10), rip("sndl_unreached_t")]),
+    r(Add, [reg(10), imm(8)]),
+    r(Cmp, [reg(11), reg(10)]),
+    r(Jcc(CNE), [lbl(3)]),
+    r(Call, [sym("sndl_nohandler")]),
+    r(Ud2, []),
+    MLabel(3),
+    r(Call, [sym("sndl_nomethod")]),
+    r(Ud2, [])]))
+  // generators: a record (rtGenNew), the
+  // consumer's stack and the generator's.
+  // 0 the next handler, 16 the kind (1), 24
+  // the generator's rsp, 32 the consumer's,
+  // 40 the state (0 an item, 1 the end, 2 an
+  // exit), 48 the value, 56 the exit, 64 its
+  // stack, 72 the closure, 80 the generator's
+  // handlers, -48 whether the exit's value has a
+  // count (rcx, lower.sndl's exitCounted). A switch pushes rbp and the
+  // segment, and saves rsp; the return address
+  // is the one the call pushed.
+  let hs = threadWord(40)
+  fs .= push(routine("sndl_gen_next", false, [
+    r(Push, [reg(5)]),
+    r(Push, [segCur()]),
+    r(Mov, [mem(7, 32), reg(4)])] + leaveSeg(10) + [
+    // it runs: no operation of it waits
+    r(Mov, [mem(7, 40), imm(3)]),
+    r(Mov, [reg(0), mem(7, 80)]),
+    r(Mov, [hs, reg(0)]),
+    r(Mov, [reg(11), mem(7, 24)]),
+    r(Test, [reg(11), reg(11)]),
+    r(Jcc(CE), [lbl(0)]),
+    r(Mov, [reg(4), reg(11)])] + popSeg() + [
+    // the value a `resume` gives to the
+    // operation that waits
+    r(Mov, [reg(0), mem(7, 48)]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)]),
+    r(Pop, [reg(5)]),
+    r(Ret, []),
+    // the first run: on the top of its first
+    // segment, made as a stack that waits, with
+    // a return address of 0, where a walk of
+    // Windows ends; rdi holds the record; a
+    // jump, so no return address is made
+    MLabel(0),
+    r(Mov, [reg(10), mem(7, 64)]),
+    r(Mov, [reg(11), mem(10, 40)])] + firstStack(g.arm) + [
+    r(Jmp, [sym("sndl_gen_entry")])]))
+  // the same, with a bug at the operation that
+  // waits: rdi the record, rsi the message
+  fs .= push(routine("sndl_gen_raise", false, [
+    r(Push, [reg(5)]),
+    r(Push, [segCur()]),
+    r(Mov, [mem(7, 32), reg(4)])] + leaveSeg(10) + [
+    r(Mov, [mem(7, 40), imm(3)]),
+    r(Mov, [reg(0), mem(7, 80)]),
+    r(Mov, [hs, reg(0)]),
+    r(Mov, [reg(4), mem(7, 24)])] + popSeg() + [
+    r(Mov, [reg(7), reg(6)]),
+    r(Pop, [reg(5)]),
+    r(Jmp, [sym("sndl_bug")])]))
+  // an item (rdi) for the generator with the record
+  // in r11
+  fs .= push(routine("sndl_gen_yield", false, [
+    r(Mov, [mem(11, 48), reg(7)]),
+    r(Mov, [mem(11, 40), imm(0)]),
+    r(Mov, [reg(0), hs]),
+    r(Mov, [mem(11, 80), reg(0)]),
+    r(Mov, [reg(0), mem(11, 0)]),
+    r(Mov, [hs, reg(0)]),
+    r(Push, [reg(5)]),
+    r(Push, [segCur()]),
+    r(Mov, [mem(11, 24), reg(4)]),
+    r(Mov, [reg(4), mem(11, 32)])] + popSeg() + [
+    r(Pop, [reg(5)]),
+    r(Ret, [])]))
+  // the first run of a generator, on its own
+  // stack, with its record in rdi, which it keeps
+  // where a frame keeps the rbp of its caller;
+  // it never returns: at its end it goes back to
+  // the consumer
+  fs .= push(routineWith("sndl_gen_entry", false, [
+    r(Push, [reg(7)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Mov, [reg(7), mem(7, 72)]),
+    r(Mov, [reg(11), mem(7, 8)]),
+    r(Mov, [reg(11), mem(11, 16)]),
+    // the walk of a bug goes on at the stack
+    // that resumed this one
+    siteMark(0),
+    r(x64.CallInd, [reg(11)]),
+    r(Mov, [reg(11), mem(5, 0)]),
+    r(Pop, [reg(5)]),
+    r(Mov, [mem(11, 48), reg(0)]),
+    r(Mov, [mem(11, 56), reg(2)]),
+    r(Mov, [mem(11, -48), reg(1)]),
+    r(Mov, [mem(11, 40), imm(1)]),
+    r(Test, [reg(2), reg(2)]),
+    r(Jcc(CE), [lbl(0)]),
+    r(Mov, [mem(11, 40), imm(2)]),
+    MLabel(0),
+    r(Mov, [reg(0), mem(11, 0)]),
+    r(Mov, [hs, reg(0)]),
+    r(Mov, [reg(4), mem(11, 32)])] + popSeg() + [
+    r(Pop, [reg(5)]),
+    r(Ret, [])], [markOne(siteSwitch, -1)]))
+  fs = fs + handlerRoutines(!g, !data)
+  // the order of two floats, a NaN first and
+  // equal to a NaN: -1, 0 or 1
+  fs .= push(routine("sndl_forder", false, [
+    r(Movq, [x(0), reg(7)]),
+    r(Movq, [x(1), reg(6)]),
+    r(Ucomisd, [x(0), x(0)]),
+    r(Jcc(CP), [lbl(0)]),
+    r(Ucomisd, [x(1), x(1)]),
+    r(Jcc(CP), [lbl(2)]),
+    r(Ucomisd, [x(0), x(1)]),
+    r(Jcc(CB), [lbl(1)]),
+    r(Jcc(CA), [lbl(2)]),
+    MLabel(3),
+    r(Xor, [regAt(0, B4), regAt(0, B4)]),
+    r(Ret, []),
+    MLabel(0),
+    r(Ucomisd, [x(1), x(1)]),
+    r(Jcc(CP), [lbl(3)]),
+    MLabel(1),
+    r(Mov, [reg(0), imm(-1)]),
+    r(Ret, []),
+    MLabel(2),
+    r(Mov, [reg(0), imm(1)]),
+    r(Ret, [])]))
+  fs .= push(routine("sndl_frem", false, [
+    r(Push, [reg(5)]),
+    r(Movq, [x(0), reg(7)]),
+    r(Movq, [x(1), reg(6)]),
+    r(Call, [sym("fmod")]),
+    r(Movq, [reg(0), x(0)]),
+    r(Pop, [reg(5)]),
+    r(Ret, [])]))
+  // pow(a, b) of two floats as words
+  fs .= push(routine("sndl_fpow", false, [
+    r(Push, [reg(5)]),
+    r(Movq, [x(0), reg(7)]),
+    r(Movq, [x(1), reg(6)]),
+    r(Call, [sym("pow")]),
+    r(Movq, [reg(0), x(0)]),
+    r(Pop, [reg(5)]),
+    r(Ret, [])]))
+  // snprintf(buf, p + 16, "%.*e", p, d)
+  fs .= push(routine("sndl_fmt_e", false, [
+    r(Push, [reg(5)]),
+    r(Movq, [x(0), reg(2)]),
+    r(Mov, [reg(1), reg(6)]),
+    r(Lea, [reg(2), rip("sndl_fmt_text")]),
+    // the text has at most 9 bytes more than digits
+    r(Add, [reg(6), imm(16)]),
+    r(Mov, [reg(0), imm(1)]),
+    r(Call, [sym("snprintf")]),
+    r(Movsxd, [reg(0), regAt(0, B4)]),
+    r(Pop, [reg(5)]),
+    r(Ret, [])]))
+  fs .= push(routine("sndl_strtod", false, [
+    r(Push, [reg(5)]),
+    r(Xor, [regAt(6, B4), regAt(6, B4)]),
+    r(Call, [sym("strtod")]),
+    r(Movq, [reg(0), x(0)]),
+    r(Pop, [reg(5)]),
+    r(Ret, [])]))
+  fs .= push(routine("sndl_strtof", false, [
+    r(Push, [reg(5)]),
+    r(Xor, [regAt(6, B4), regAt(6, B4)]),
+    r(Call, [sym("strtof")]),
+    r(Cvtss2sd, [x(0), x(0)]),
+    r(Movq, [reg(0), x(0)]),
+    r(Pop, [reg(5)]),
+    r(Ret, [])]))
+  // 0 a number, 1 an infinity, 2 a NaN
+  fs .= push(routine("sndl_fclass", false, [
+    r(Mov, [reg(0), reg(7)]),
+    r(Shr, [reg(0), imm(52)]),
+    r(And, [regAt(0, B4), imm(2047)]),
+    r(Cmp, [regAt(0, B4), imm(2047)]),
+    r(Jcc(CNE), [lbl(0)]),
+    r(Mov, [reg(0), reg(7)]),
+    r(Shl, [reg(0), imm(12)]),
+    r(Jcc(CE), [lbl(1)]),
+    r(Mov, [regAt(0, B4), imm(2)]),
+    r(Ret, []),
+    MLabel(1),
+    r(Mov, [regAt(0, B4), imm(1)]),
+    r(Ret, []),
+    MLabel(0),
+    r(Xor, [regAt(0, B4), regAt(0, B4)]),
+    r(Ret, [])]))
+  fs
+
+// A routine that raises a bug with a text.
+fn bugWith(name: Str, text: Str): MFn =
+  routine(name, false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Lea, [reg(7), rip(text)]),
+    r(Call, [sym("sndl_bug")]),
+    r(Ud2, [])])
+
+/// The table of the names of the exits, for
+/// an exit main does not take: its size, then
+/// a number and a name for each exit.
+pub fn exitNames(g: !G, data: !List<DItem>) =
+  var parts: List<DPart> = [DWord(g.exits.size + 2), DWord(0),
+    DAddr(strLit(!g, !data, "done"), 0), DWord(1),
+    DAddr(strLit(!g, !data, "cancel"), 0)]
+  for k in g.exits.keys.sort
+    let n = g.exits.get(k) orelse 0
+    parts .= push(DWord(n))
+    parts .= push(DAddr(strLit(!g, !data, k), 0))
+  data .= push(DItem("sndl_exit_names", DRelRo, parts))
+
+// ---- handlers ----
+
+// A call of the closure in rdi: its code is
+// word 2 of its table.
+fn callClosure(): List<MItem> =
+  [r(Mov, [reg(10), mem(7, 8)]), r(x64.CallInd, [mem(10, 16)])]
+
+// The block of the record in rax goes on with the
+// word at `v` of the frame, up to its next stop,
+// and gives what the handle gives for it. `sites` are
+// the items after each call that may end by a bug.
+fn runCont(v: Int, sites: List<MItem> = []): List<MItem> =
+  [r(Mov, [reg(10), mem(5, v)]),
+    r(Mov, [mem(0, 48), reg(10)]),
+    r(Mov, [reg(7), reg(0)]),
+    r(Push, [reg(7)]),
+    r(Sub, [reg(4), imm(8)]),
+    r(Call, [sym("sndl_gen_next")])] + sites + [
+    r(Mov, [reg(7), mem(4, 8)]),
+    r(Call, [sym("sndl_co_after")])] + sites
+
+// The chain of handlers kept at rbp - 48, for an
+// exit that goes on from this frame
+// (sndl_co_leave). Uses r11.
+fn keepChain(): List<MItem> =
+  [r(Mov, [reg(11), threadWord(40)]), r(Mov, [mem(5, -48), reg(11)])]
+
+// The stack whose top is in r11, of the segment in
+// r10, for the first run on it: rsp at a return
+// address of 0. On ARM64 that is x30 (94, the
+// registers only ARM64 has): a 0 on the stack
+// would have no signature. It is set before the
+// stack, so no instruction has the new stack with
+// an old return address, which a walk of Windows
+// would follow.
+fn firstStack(arm: Bool): List<MItem> =
+  if arm then
+    return [r(Sub, [reg(11), imm(8)]),
+      r(Mov, [reg(94), imm(0)]),
+      r(Mov, [reg(4), reg(11)])] + enterSeg(10)
+  [r(Sub, [reg(11), imm(24)]),
+    r(Mov, [mem(11, 16), imm(0)]),
+    r(Mov, [reg(4), reg(11)]),
+    r(Mov, [reg(11), reg(10)])] + enterSeg(10) + noFrames(11, 0, 10, 1) + [
+    r(Pop, [reg(11)]),
+    r(Pop, [reg(5)])]
+
+// The way out of a routine with a frame.
+fn leaveRet(): List<MItem> =
+  [r(Mov, [reg(4), reg(5)]), r(Pop, [reg(5)]), r(Ret, [])]
+
+// What the block of a handle gave, by its clause
+// (sndl_co_after), with the record at rbp - 8 and
+// three words free from rbp - 24. A clause that
+// ends while its operation waits in a cleanup of
+// the block makes a bug there, and the block goes
+// on from it; a clause that may keep its `resume`
+// (88) need not. Uses the labels 50 to 52. `sites`
+// are the items after each call that may end by a
+// bug.
+fn clauses(unserved: Str, sites: List<MItem> = []): List<MItem> =
+  [MLabel(50),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Call, [sym("sndl_co_after")])] + sites + [
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Cmp, [mem(7, 40), imm(0)]),
+    r(Jcc(CNE), [lbl(52)]),
+    r(Cmp, [mem(7, 88), imm(0)]),
+    r(Jcc(CNE), [lbl(52)]),
+    r(Mov, [mem(5, -24), reg(0)]),
+    r(Mov, [mem(5, -32), reg(1)]),
+    r(Mov, [mem(5, -40), reg(2)]),
+    r(Call, [sym(rtName("rtInCleanup"))]),
+    r(Test, [reg(0), reg(0)]),
+    r(Jcc(CNE), [lbl(51)]),
+    r(Mov, [reg(0), mem(5, -24)]),
+    r(Mov, [reg(1), mem(5, -32)]),
+    r(Mov, [reg(2), mem(5, -40)]),
+    r(Jmp, [lbl(52)]),
+    MLabel(51),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Lea, [reg(6), rip(unserved)]),
+    r(Call, [sym("sndl_gen_raise")])] + sites + [
+    r(Jmp, [lbl(50)]),
+    MLabel(52)]
+
+// The arguments of an operation (rdx to r9) and
+// which of them are objects (word 480), in the
+// frame of sndl_perform.
+fn keepOpArgs(): List<MItem> =
+  [r(Mov, [mem(5, -24), reg(2)]),
+    r(Mov, [mem(5, -32), reg(1)]),
+    r(Mov, [mem(5, -40), reg(8)]),
+    r(Mov, [mem(5, -48), reg(9)]),
+    r(Mov, [reg(10), threadWord(480)]),
+    r(Mov, [mem(5, -56), reg(10)])]
+
+// From the record of a `with` in r11, whose object
+// stands for a handler (rtToHandler), to the record of
+// that handler, in r11. When the chain in force does not
+// lead there, the block may go on under a new `handle`
+// (`handle k.resume(v)`): then the nearest handler that
+// answers the effect, whose number is in the register
+// `eff`, takes its place. It goes to the label `missing`
+// when there is none. Uses the labels `at` to `at + 6`.
+fn throughHandler(eff: Int, yieldEff: Int, at: Int, missing: Int): List<MItem> =
+  [r(Mov, [reg(10), mem(11, 8)]),
+    r(Mov, [reg(10), mem(10, 16)]),
+    r(Mov, [reg(11), threadWord(40)]),
+    MLabel(at),
+    r(Test, [reg(11), reg(11)]),
+    r(Jcc(CE), [lbl(at + 2)]),
+    r(Cmp, [reg(11), reg(10)]),
+    r(Jcc(CE), [lbl(at + 1)]),
+    r(Mov, [reg(11), mem(11, 0)]),
+    r(Jmp, [lbl(at)]),
+    MLabel(at + 2),
+    r(Mov, [reg(11), threadWord(40)]),
+    MLabel(at + 3),
+    r(Test, [reg(11), reg(11)]),
+    r(Jcc(CE), [lbl(missing)]),
+    r(Mov, [reg(0), mem(11, 16)]),
+    r(Cmp, [reg(0), imm(4)]),
+    r(Jcc(CE), [lbl(at + 6)]),
+    r(Cmp, [reg(0), imm(1)]),
+    r(Jcc(CNE), [lbl(at + 4)]),
+    r(Cmp, [reg(eff), imm(yieldEff)]),
+    r(Jcc(CE), [lbl(at + 1)]),
+    r(Jmp, [lbl(at + 6)]),
+    MLabel(at + 4),
+    r(Mov, [reg(10), mem(11, 104)]),
+    r(Lea, [reg(0), mem(11, 192)]),
+    MLabel(at + 5),
+    r(Test, [reg(10), reg(10)]),
+    r(Jcc(CE), [lbl(at + 6)]),
+    r(Cmp, [mem(0, 0), reg(eff)]),
+    r(Jcc(CE), [lbl(at + 1)]),
+    r(Add, [reg(0), imm(24)]),
+    r(Sub, [reg(10), imm(1)]),
+    r(Jmp, [lbl(at + 5)]),
+    MLabel(at + 6),
+    r(Mov, [reg(11), mem(11, 0)]),
+    r(Jmp, [lbl(at + 3)]),
+    MLabel(at + 1)]
+
+// Of the words of keepOpArgs, those that hold no
+// object are set to 0. Uses the labels `at` to
+// `at + 3`.
+fn objectsOnly(at: Int): List<MItem> =
+  var out: List<MItem> = []
+  for i in 0..4
+    out = out + [
+      r(Mov, [reg(10), mem(5, -56)]),
+      r(x64.And, [reg(10), imm(1 << i)]),
+      r(Jcc(CNE), [lbl(at + i)]),
+      r(Mov, [mem(5, -24 - 8 * i), imm(0)]),
+      MLabel(at + i)]
+  out
+
+// The call of a provider's method: its object in
+// r11, the number of the operation in rdi, the
+// arguments in rdx to r9. A clause is only lent
+// its arguments, so the objects among them are
+// dropped after it. The runtime's own providers
+// take theirs (ownsArgs). The words kept of the
+// others are 0, so that a snapshot of the stack
+// finds the objects alone: `mark` is the call's
+// (opWords). Uses the labels `at` to `at + 5`.
+fn callProvider(at: Int, mark: Int): List<MItem> =
+  var out = [
+    r(Mov, [reg(0), mem(11, 8)]),
+    // the low half: the high one is the size of
+    // the object
+    r(Cmp, [memAt(0, 0, B4), imm(ownsArgs)]),
+    r(Jcc(x64.CL), [lbl(at)]),
+    r(Mov, [mem(5, -56), imm(0)]),
+    MLabel(at)]
+  out = out + objectsOnly(at + 2)
+  out = out + [
+    r(Mov, [reg(10), reg(7)]),
+    r(Mov, [reg(6), reg(2)]),
+    r(Mov, [reg(2), reg(1)]),
+    r(Mov, [reg(1), reg(8)]),
+    r(Mov, [reg(8), reg(9)]),
+    r(Mov, [reg(7), reg(11)]),
+    r(Call, [sym("sndl_find")]),
+    siteMark(mark),
+    r(x64.CallInd, [reg(11)]),
+    MSite(SkPlain),
+    r(Cmp, [mem(5, -56), imm(0)]),
+    r(Jcc(CE), [lbl(at + 1)])]
+  for i in 0..4
+    out = out + [
+      r(Mov, [reg(11), mem(5, -24 - 8 * i)]),
+      r(Call, [sym("sndl_dec")])]
+  out + [MLabel(at + 1)]
+
+// The words of keepOpArgs that hold an object, as
+// a snapshot of the stack reads them.
+fn opWords(): List<OwnWord> =
+  [LT(2), LT(3), LT(4), LT(5)].map(l => OwnWord(ownObj, l))
+
+/// The routines of effects. A handler is a
+/// record on the chain of handlers, as a
+/// generator is (rtHandlerNew): 0 the next,
+/// 8 the object of `resume`, 16 the kind (2
+/// tail, 3 on a stack of its own), 24 to 80 as
+/// a generator, 104 the
+/// number of operations, 112 the entry of the
+/// operation performed, 120 to 144 its
+/// arguments, 152 the `done` clause or 0, 160
+/// the number of `on` clauses, 168 their
+/// entries, 176 the frame of the handle, 192
+/// the entries of the operations: the number
+/// of the effect, of the operation, the
+/// clause. An entry of `on` is the number of
+/// the exit and the clause. A provider of
+/// `with` is a record of kind 4: 8 its object,
+/// 24 the number of its effect.
+fn handlerRoutines(g: !G, data: !List<DItem>): List<MFn> =
+  let hs = threadWord(40)
+  let yieldEff = methodId(!g, "eff:Yield")
+  let nohandler = strLit(!g, !data, "an operation that no handler takes")
+  let unserved = strLit(!g, !data,
+    "a handler did not resume an operation called from cleanup code")
+  // the object of a `resume` of a tail clause:
+  // it gives back its argument
+  data .= push(DItem("sndl_id_resume_t", DRelRo,
+    [DWord(1), DWord(0), DAddr("sndl_id_resume", 0), DWord(0)]))
+  data .= push(DItem("sndl_id_resume_o", DRelRo,
+    [DWord(header(0, kObj, 0, 0)), DAddr("sndl_id_resume_t", 0)]))
+  // a block with the handlers of its caller, and the
+  // provider that stands for a handler it can't reach
+  // (runtime/scope.sndl)
+  data .= push(DItem("sndl_scoped_t", DRelRo,
+    [DWord(1), DWord(0), DAddr("sndl_scoped", 0), DWord(0)]))
+  data .= push(DItem("sndl_unreached_t", DRelRo, [DWord(0), DWord(0)]))
+  data .= push(DItem("sndl_to_handler_t", DRelRo, [DWord(0), DWord(0)]))
+  data .= push(DItem("sndl_unreached_o", DRelRo,
+    [DWord(header(0, kObj, 0, 0)), DAddr("sndl_unreached_t", 0)]))
+  data .= push(DItem("sndl_co_resume_t", DRelRo,
+    [DWord(1), DWord(0), DAddr("sndl_co_resume", 0), DWord(0)]))
+  var fs: List<MFn> = []
+  fs .= push(routine("sndl_id_resume", false, [
+    r(Mov, [reg(0), reg(6)]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)]),
+    r(Ret, [])]))
+  // after a call that took the address of a cell that
+  // threads share, or of an item of an array: the
+  // frame's records end (rtHeldLeave). It keeps the
+  // registers of a result
+  // ("sndl_open_end": the same at the end of a frame, for
+  // the objects that its entry opened)
+  for (nm, by) in [("sndl_lent_end", "rtHeldLeave"),
+      ("sndl_open_end", "rtHeldOpened")]
+    fs .= push(routine(nm, false, [
+      r(Push, [reg(5)]),
+      r(Mov, [reg(5), reg(4)]),
+      r(Sub, [reg(4), imm(48)]),
+      r(Mov, [mem(5, -8), reg(0)]),
+      r(Mov, [mem(5, -16), reg(1)]),
+      r(Mov, [mem(5, -24), reg(2)]),
+      r(Mov, [mem(5, -32), reg(6)]),
+      r(Mov, [mem(5, -40), reg(7)]),
+      r(Mov, [reg(7), mem(5, 0)]),
+      r(Call, [sym(rtName(by))]),
+      r(Mov, [reg(0), mem(5, -8)]),
+      r(Mov, [reg(1), mem(5, -16)]),
+      r(Mov, [reg(2), mem(5, -24)]),
+      r(Mov, [reg(6), mem(5, -32)]),
+      r(Mov, [reg(7), mem(5, -40)])] + leaveRet()))
+  // an operation: rdi the number of its name,
+  // rsi of its effect, rdx to r9 its words.
+  // The nearest record that takes it: a
+  // generator takes a `yield`.
+  let chainOwn = markOne(siteCall, -1, [OwnWord(ownChain, LT(0))])
+  fs .= push(routineWith("sndl_perform", false, [
+    r(Mov, [reg(11), hs]),
+    MLabel(0),
+    r(Test, [reg(11), reg(11)]),
+    r(Jcc(CE), [lbl(9)]),
+    r(Mov, [reg(0), mem(11, 16)]),
+    r(Cmp, [reg(0), imm(1)]),
+    r(Jcc(CNE), [lbl(1)]),
+    r(Cmp, [reg(6), imm(yieldEff)]),
+    r(Jcc(CNE), [lbl(5)]),
+    r(Mov, [reg(7), reg(2)]),
+    r(Jmp, [sym("sndl_gen_yield")]),
+    MLabel(1),
+    r(Cmp, [reg(0), imm(4)]),
+    r(Jcc(CNE), [lbl(2)]),
+    r(Cmp, [mem(11, 24), reg(6)]),
+    r(Jcc(CE), [lbl(8)]),
+    r(Jmp, [lbl(5)]),
+    MLabel(2),
+    r(Mov, [reg(10), mem(11, 104)]),
+    r(Lea, [reg(0), mem(11, 192)]),
+    MLabel(3),
+    r(Test, [reg(10), reg(10)]),
+    r(Jcc(CE), [lbl(5)]),
+    r(Cmp, [mem(0, 0), reg(6)]),
+    r(Jcc(CNE), [lbl(4)]),
+    r(Cmp, [mem(0, 8), reg(7)]),
+    r(Jcc(CE), [lbl(6)]),
+    MLabel(4),
+    r(Add, [reg(0), imm(24)]),
+    r(Sub, [reg(10), imm(1)]),
+    r(Jmp, [lbl(3)]),
+    MLabel(5),
+    r(Mov, [reg(11), mem(11, 0)]),
+    r(Jmp, [lbl(0)]),
+    // found, at the entry in rax
+    MLabel(6),
+    r(Cmp, [mem(11, 16), imm(3)]),
+    r(Jcc(CE), [lbl(7)]),
+    // a tail clause: called here, with the
+    // chain of the handle around it
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Mov, [reg(10), hs]),
+    r(Push, [reg(10)]),
+    r(Push, [reg(11)]),
+    r(Mov, [reg(10), mem(11, 0)]),
+    r(Mov, [hs, reg(10)]),
+    r(Mov, [reg(7), mem(0, 16)]),
+    r(Lea, [reg(6), rip("sndl_id_resume_o")]),
+    siteMark(0)] + callClosure() + [
+    MSite(SkPlain),
+    r(Mov, [reg(10), mem(5, -8)]),
+    r(Mov, [hs, reg(10)])] + leaveRet() + [
+    // on a stack of its own: the operation and
+    // its words kept, then back to the handle;
+    // a `resume` comes back here with its value
+    // in rax
+    MLabel(7),
+    r(Mov, [mem(11, 120), reg(2)]),
+    r(Mov, [mem(11, 128), reg(1)]),
+    r(Mov, [mem(11, 136), reg(8)]),
+    r(Mov, [mem(11, 144), reg(9)]),
+    r(Mov, [mem(11, 112), reg(0)]),
+    r(Mov, [mem(11, 40), imm(0)]),
+    r(Mov, [reg(0), hs]),
+    r(Mov, [mem(11, 80), reg(0)]),
+    r(Mov, [reg(0), mem(11, 0)]),
+    r(Mov, [hs, reg(0)]),
+    r(Push, [reg(5)]),
+    r(Push, [segCur()]),
+    r(Mov, [mem(11, 24), reg(4)]),
+    r(Mov, [reg(4), mem(11, 32)])] + popSeg() + [
+    r(Pop, [reg(5)]),
+    r(Ret, []),
+    // a provider: the method of its object, with
+    // the chain of the `with` around it
+    MLabel(8),
+    r(Mov, [reg(10), mem(11, 8)]),
+    r(Lea, [reg(0), rip("sndl_to_handler_t")]),
+    r(Cmp, [mem(10, 8), reg(0)]),
+    r(Jcc(CE), [lbl(27)]),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Mov, [reg(10), hs]),
+    r(Push, [reg(10)]),
+    r(Push, [reg(11)]),
+    r(Sub, [reg(4), imm(48)])] + keepOpArgs() + [
+    r(Mov, [reg(10), mem(11, 0)]),
+    r(Mov, [hs, reg(10)]),
+    r(Mov, [reg(11), mem(11, 8)])] + callProvider(11, 1) + [
+    r(Mov, [reg(10), mem(5, -8)]),
+    r(Mov, [hs, reg(10)])] + leaveRet() + [
+    // no handler: the default provider, made
+    // once by the function in word 64 of the
+    // runtime (rtDefault), else a bug
+    MLabel(9),
+    siteMark(3),
+    r(Mov, [reg(0), threadWord(64)]),
+    r(Test, [reg(0), reg(0)]),
+    r(Jcc(CE), [lbl(10)]),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Push, [reg(7)]),
+    r(Push, [reg(6)]),
+    r(Sub, [reg(4), imm(48)])] + keepOpArgs() + [
+    r(Mov, [reg(7), reg(0)]),
+    r(Mov, [reg(6), reg(5)]),
+    siteMark(3),
+    r(Call, [sym(rtName("rtDefault"))]),
+    r(Mov, [reg(11), reg(0)]),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Mov, [reg(2), mem(5, -24)]),
+    r(Mov, [reg(1), mem(5, -32)]),
+    r(Mov, [reg(8), mem(5, -40)]),
+    r(Mov, [reg(9), mem(5, -48)])] + callProvider(17, 2) + leaveRet() + [
+    MLabel(10),
+    siteMark(3),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Push, [reg(7)]),
+    r(Push, [reg(6)]),
+    r(Sub, [reg(4), imm(48)])] + keepOpArgs() + objectsOnly(23) + [
+    r(Lea, [reg(7), rip(nohandler)]),
+    // the walk drops the arguments
+    siteMark(2),
+    r(Call, [sym("sndl_bug")]),
+    r(Ud2, []),
+    // one that stands for a handler (rtToHandler):
+    // that one answers
+    MLabel(27)] + throughHandler(6, yieldEff, 28, 35) + [
+    r(Jmp, [lbl(0)]),
+    MLabel(35),
+    siteMark(3),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Push, [reg(7)]),
+    r(Push, [reg(6)]),
+    r(Sub, [reg(4), imm(48)])] + keepOpArgs() + objectsOnly(36) + [
+    siteMark(2),
+    r(Call, [sym("sndl_nohandler")]),
+    r(Ud2, [])], [chainOwn,
+    markOne(siteCall, -1, [OwnWord(ownChain, LT(0))] + opWords()),
+    markOne(siteCall, -1, opWords()),
+    markOne(siteCall, -1)]))
+  // the code of a block given to an operation, in rdi
+  // with its arguments after it: the block with the
+  // handlers of its caller (rtScopeIn). What it gives
+  // passes through. The chain to put back stands over
+  // the words that rtScopeIn wrote, as over the record
+  // of a handler in sndl_perform.
+  fs .= push(routineWith("sndl_scoped", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Sub, [reg(4), imm(96)]),
+    r(Mov, [reg(10), hs]),
+    r(Mov, [mem(5, -8), reg(10)]),
+    r(Lea, [reg(10), mem(5, -40)]),
+    r(Mov, [mem(5, -16), reg(10)]),
+    r(Mov, [mem(5, -48), reg(7)]),
+    r(Mov, [mem(5, -56), reg(6)]),
+    r(Mov, [mem(5, -64), reg(2)]),
+    r(Mov, [mem(5, -72), reg(1)]),
+    r(Mov, [mem(5, -80), reg(8)]),
+    r(Mov, [mem(5, -88), reg(9)]),
+    r(Mov, [reg(6), reg(10)]),
+    r(Call, [sym(rtName("rtScopeIn"))]),
+    r(Mov, [reg(7), mem(5, -48)]),
+    r(Mov, [reg(7), mem(7, 16)]),
+    r(Mov, [reg(6), mem(5, -56)]),
+    r(Mov, [reg(2), mem(5, -64)]),
+    r(Mov, [reg(1), mem(5, -72)]),
+    r(Mov, [reg(8), mem(5, -80)]),
+    r(Mov, [reg(9), mem(5, -88)]),
+    siteMark(0)] + callClosure() + [
+    MSite(SkPlain),
+    r(Mov, [reg(10), mem(5, -40)]),
+    r(Mov, [reg(11), hs]),
+    r(Cmp, [reg(10), reg(11)]),
+    r(Jcc(CE), [lbl(0)]),
+    r(Mov, [mem(5, -48), reg(7)]),
+    r(Mov, [reg(7), reg(10)]),
+    r(Call, [sym("sndl_unprovide")]),
+    r(Mov, [reg(7), mem(5, -48)]),
+    MLabel(0),
+    r(Mov, [reg(10), mem(5, -8)]),
+    r(Mov, [hs, reg(10)])] + leaveRet(), [chainOwn]))
+  // what a handle gives once its block has
+  // stopped (rdi the record): the clause of the
+  // operation, or of `done`, or of `on`; rax
+  // and rdx as a call gives them
+  fs .= push(routineWith("sndl_co_after", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Push, [reg(7)]),
+    r(Sub, [reg(4), imm(40)])] + keepChain() + [
+    r(Mov, [reg(11), reg(7)]),
+    // a tail handle comes here once: an exit
+    // goes on from this frame
+    r(Cmp, [mem(11, 16), imm(2)]),
+    r(Jcc(CNE), [lbl(7)]),
+    r(Mov, [mem(11, 176), reg(5)])] + keepShadow() + [
+    r(Mov, [reg(10), segCur()]),
+    r(Mov, [mem(11, 184), reg(10)]),
+    MLabel(7),
+    r(Mov, [reg(0), mem(11, 40)]),
+    r(Cmp, [mem(11, 16), imm(3)]),
+    r(Jcc(CNE), [lbl(9)]),
+    r(Cmp, [mem(11, 88), imm(0)]),
+    r(Jcc(CNE), [lbl(8)]),
+    MLabel(9),
+    r(Cmp, [reg(0), imm(0)]),
+    r(Jcc(CE), [lbl(53)]),
+    // the block ended: the handle of a block with a
+    // stack of its own gives the stack too, since a
+    // continuation of a block around it names it
+    r(Cmp, [mem(11, 16), imm(3)]),
+    r(Jcc(CE), [lbl(8)]),
+    r(Jmp, [lbl(1)]),
+    MLabel(53),
+    r(Mov, [reg(0), mem(11, 112)]),
+    r(Mov, [reg(7), mem(0, 16)]),
+    r(Mov, [reg(6), mem(11, 8)]),
+    r(Mov, [reg(2), mem(11, 120)]),
+    r(Mov, [reg(1), mem(11, 128)]),
+    r(Mov, [reg(8), mem(11, 136)]),
+    r(Mov, [reg(9), mem(11, 144)]),
+    siteMark(0)] + callClosure() + [
+    MSite(SkCatch(42)),
+    siteMark(1),
+    r(Jmp, [lbl(40)]),
+    MLabel(1),
+    r(Cmp, [reg(0), imm(1)]),
+    r(Jcc(CNE), [lbl(3)]),
+    r(Mov, [reg(7), mem(11, 152)]),
+    r(Test, [reg(7), reg(7)]),
+    r(Jcc(CE), [lbl(2)]),
+    r(Mov, [reg(6), mem(11, 48)])] + callClosure() + [
+    r(Jmp, [lbl(40)]),
+    MLabel(2),
+    r(Mov, [reg(0), mem(11, 48)]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)])] + leaveRet() + [
+    // an exit: its `on` clause, or it goes on
+    MLabel(3),
+    r(Mov, [reg(2), mem(11, 56)]),
+    r(Mov, [reg(10), mem(11, 160)]),
+    r(Mov, [reg(0), mem(11, 168)]),
+    MLabel(4),
+    r(Test, [reg(10), reg(10)]),
+    r(Jcc(CE), [lbl(6)]),
+    r(Cmp, [mem(0, 0), reg(2)]),
+    r(Jcc(CE), [lbl(5)]),
+    r(Add, [reg(0), imm(16)]),
+    r(Sub, [reg(10), imm(1)]),
+    r(Jmp, [lbl(4)]),
+    MLabel(5),
+    r(Mov, [reg(7), mem(0, 8)]),
+    r(Mov, [reg(6), mem(11, 48)])] + callClosure() + [
+    // what a clause gives. An exit of a clause
+    // passes the `on` clauses by and goes on from
+    // the handle, unless the handle is left
+    // already (sndl_co_abort)
+    MLabel(40),
+    r(Test, [reg(2), reg(2)]),
+    r(Jcc(CE), [lbl(41)]),
+    r(Cmp, [reg(2), imm(1)]),
+    r(Jcc(CE), [lbl(41)]),
+    r(Mov, [reg(11), mem(5, -8)]),
+    // the block went on for a `k.resume(v)` since
+    // (88 is 3), which wrote its own frame there:
+    // the frame of the handle is put back
+    r(Cmp, [mem(11, 88), imm(3)]),
+    r(Jcc(CNE), [lbl(54)]),
+    r(Mov, [reg(10), mem(11, -72)]),
+    r(Mov, [mem(11, 176), reg(10)]),
+    r(Mov, [reg(10), mem(11, -80)]),
+    r(Mov, [mem(11, 184), reg(10)]),
+    MLabel(54),
+    r(Cmp, [mem(11, 176), imm(0)]),
+    r(Jcc(CE), [lbl(41)]),
+    r(Mov, [mem(11, 48), reg(0)]),
+    r(Mov, [mem(11, 56), reg(2)]),
+    r(Mov, [mem(11, -48), reg(1)]),
+    r(Jmp, [lbl(6)]),
+    MLabel(41)] + leaveRet() + [
+    // with no `on` clause it goes on from the
+    // handle: out of the clauses that resume,
+    // to the frame of sndl_co_first
+    MLabel(6),
+    r(Mov, [reg(7), reg(11)]),
+    r(Cmp, [mem(11, 16), imm(3)]),
+    r(Jcc(CE), [lbl(11)]),
+    r(Call, [sym("sndl_co_leave")]),
+    r(Ud2, []),
+    MLabel(11),
+    r(Mov, [reg(6), reg(5)]),
+    r(Mov, [reg(2), segCur()]),
+    r(Call, [sym(rtName("rtExitWalk"))]),
+    r(Ud2, []),
+    // a clause may keep its `resume` or resume
+    // more than once (88 is 1), or the block runs
+    // for `k.resume(v)` with no clause (3)
+    MLabel(8),
+    // no code runs on that stack now
+    r(Mov, [reg(10), mem(11, -40)]),
+    r(Mov, [mem(10, 96), imm(0)]),
+    // and another thread may take it (word -64,
+    // runtime/cont.sndl). What the block gave is
+    // read first: a copy of it on that thread
+    // writes the same record. At an operation the
+    // handle that takes it gives the stack, once
+    // its bytes are kept (rtContNew)
+    r(Cmp, [reg(0), imm(0)]),
+    r(Jcc(CE), [lbl(47)]),
+    r(Cmp, [reg(0), imm(1)]),
+    r(Jcc(CNE), [lbl(48)]),
+    r(Cmp, [mem(10, -56), imm(0)]),
+    r(Jcc(CE), [lbl(50)]),
+    r(Mov, [reg(7), reg(11)]),
+    r(Call, [sym(rtName("rtFarEnd"))]),
+    r(Mov, [reg(11), mem(5, -8)]),
+    r(Mov, [reg(10), mem(11, -40)]),
+    MLabel(50),
+    r(Mov, [reg(6), mem(11, 48)]),
+    r(Xor, [regAt(7, B4), regAt(7, B4)]),
+    // so is whether its `done` clause runs: a copy
+    // of it may run with another handler. A block
+    // that went on for `k.resume(v)` (3) has none
+    r(Cmp, [mem(11, 88), imm(3)]),
+    r(Jcc(CE), [lbl(51)]),
+    r(Mov, [reg(7), mem(11, 152)]),
+    MLabel(51),
+    r(Xor, [regAt(2, B4), regAt(2, B4)]),
+    r(Xchg, [mem(10, -64), reg(2)]),
+    r(Test, [reg(7), reg(7)]),
+    r(Jcc(CE), [lbl(49)])] + callClosure() + [
+    r(Jmp, [lbl(40)]),
+    MLabel(49),
+    r(Mov, [reg(0), reg(6)]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)])] + leaveRet() + [
+    // an exit reads the record until it has left:
+    // the stack is given after it (rtStackLater)
+    MLabel(48),
+    r(Mov, [reg(7), reg(11)]),
+    r(Call, [sym(rtName("rtStackLater"))]),
+    r(Mov, [reg(11), mem(5, -8)]),
+    r(Mov, [reg(0), mem(11, 40)]),
+    r(Cmp, [mem(11, 88), imm(3)]),
+    r(Jcc(CNE), [lbl(1)]),
+    r(Mov, [reg(2), mem(11, 56)]),
+    r(Jmp, [lbl(6)]),
+    MLabel(47),
+    r(Cmp, [mem(11, 88), imm(1)]),
+    r(Jcc(CE), [lbl(46)]),
+    r(Mov, [reg(2), mem(11, 56)]),
+    r(Jmp, [lbl(6)]),
+    // the continuation is made here and held by
+    // this frame while the clause runs; rtContNew
+    // gives the stack to other threads
+    MLabel(46),
+    r(Mov, [reg(7), reg(11)]),
+    r(Call, [sym(rtName("rtContNew"))]),
+    r(Mov, [mem(5, -16), reg(0)]),
+    r(Mov, [reg(11), mem(5, -8)]),
+    r(Mov, [reg(6), reg(0)]),
+    // a clause that ends with its one `resume` gives
+    // the value back (32 of word 56), as a tail clause
+    // does, so a block with many operations does not
+    // take stack for each
+    r(Mov, [reg(10), mem(6, 56)]),
+    r(And, [reg(10), imm(32)]),
+    r(Cmp, [reg(10), imm(0)]),
+    r(Jcc(CE), [lbl(55)]),
+    r(Lea, [reg(6), rip("sndl_id_resume_o")]),
+    MLabel(55),
+    r(Mov, [reg(0), mem(11, 112)]),
+    r(Mov, [reg(7), mem(0, 16)]),
+    r(Mov, [reg(2), mem(11, 120)]),
+    r(Mov, [reg(1), mem(11, 128)]),
+    r(Mov, [reg(8), mem(11, 136)]),
+    r(Mov, [reg(9), mem(11, 144)]),
+    siteMark(2)] + callClosure() + [
+    MSite(SkCatch(44)),
+    siteMark(1),
+    r(Mov, [mem(5, -24), reg(0)]),
+    r(Mov, [mem(5, -32), reg(1)]),
+    r(Mov, [mem(5, -40), reg(2)]),
+    r(Mov, [reg(7), mem(5, -16)]),
+    r(Mov, [reg(10), mem(7, 56)]),
+    r(And, [reg(10), imm(32)]),
+    r(Cmp, [reg(10), imm(0)]),
+    r(Jcc(CE), [lbl(57)]),
+    // unless it left by an exit, as the body of a
+    // `for` may
+    r(Test, [reg(2), reg(2)]),
+    r(Jcc(CE), [lbl(56)]),
+    MLabel(57),
+    r(Call, [sym(rtName("rtContLeft"))]),
+    r(Mov, [reg(7), reg(0)]),
+    r(Test, [reg(7), reg(7)]),
+    r(Jcc(CNE), [lbl(45)]),
+    r(Mov, [reg(0), mem(5, -24)]),
+    r(Mov, [reg(1), mem(5, -32)]),
+    r(Mov, [reg(2), mem(5, -40)]),
+    r(Jmp, [lbl(40)]),
+    // an operation of a cleanup that the clause
+    // did not resume: a bug there, then on as the
+    // block stops again
+    MLabel(45),
+    r(Lea, [reg(6), rip(unserved)]),
+    r(Call, [sym("sndl_gen_raise")]),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Mov, [reg(4), reg(5)]),
+    r(Pop, [reg(5)]),
+    r(Jmp, [sym("sndl_co_after")]),
+    // the block goes on with the value that the clause
+    // gave back, then what the handle gives for its
+    // next stop, in the place of this frame
+    MLabel(56),
+    siteMark(2),
+    r(Call, [sym(rtName("rtContDeep"))]),
+    MSite(SkCatch(44)),
+    siteMark(1),
+    r(Mov, [reg(11), mem(5, -16)]),
+    r(Call, [sym("sndl_dec")]),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Mov, [reg(10), mem(5, -24)]),
+    r(Mov, [mem(7, 48), reg(10)]),
+    r(Call, [sym("sndl_gen_next")]),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Mov, [reg(4), reg(5)]),
+    r(Pop, [reg(5)]),
+    r(Jmp, [sym("sndl_co_after")]),
+    // a bug of the clause: the continuation that
+    // it had ends first
+    MLabel(44),
+    siteMark(1),
+    r(Lea, [reg(4), mem(5, -48)]),
+    r(Mov, [mem(5, -24), reg(0)]),
+    r(Mov, [reg(7), mem(5, -16)]),
+    r(Mov, [reg(6), reg(1)]),
+    r(Call, [sym(rtName("rtContBug"))]),
+    r(Mov, [mem(5, -32), reg(0)]),
+    r(Jmp, [lbl(43)]),
+    // a bug of the clause, or a cancel: the block
+    // that waits runs its cleanups, whose bugs
+    // are attached, and the bug goes on
+    MLabel(42),
+    siteMark(1),
+    r(Lea, [reg(4), mem(5, -48)]),
+    r(Mov, [mem(5, -24), reg(0)]),
+    r(Mov, [mem(5, -32), reg(1)]),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Cmp, [mem(7, 40), imm(0)]),
+    r(Jcc(CNE), [lbl(43)]),
+    r(Cmp, [mem(7, 176), imm(0)]),
+    r(Jcc(CE), [lbl(43)]),
+    // an exit out of this handle: the handle runs
+    // them
+    r(Mov, [reg(6), reg(7)]),
+    r(Mov, [reg(7), reg(0)]),
+    r(Call, [sym(rtName("rtExitOf"))]),
+    r(Test, [regAt(0, x64.B1), regAt(0, x64.B1)]),
+    r(Jcc(CNE), [lbl(43)]),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Mov, [mem(7, 40), imm(1)]),
+    r(Call, [sym("sndl_co_abort")]),
+    r(Mov, [reg(7), mem(5, -32)]),
+    r(Mov, [reg(6), reg(1)]),
+    r(Call, [sym(rtName("rtBugJoin"))]),
+    r(Mov, [mem(5, -32), reg(0)]),
+    MLabel(43),
+    r(Mov, [reg(0), mem(5, -32)]),
+    r(Mov, [threadWord(160), reg(0)]),
+    r(Mov, [reg(7), mem(5, -24)]),
+    r(Call, [sym("sndl_bug_again")]),
+    r(Ud2, [])],
+    [markOne(siteAgain, 42), markOne(siteCall, -1),
+      SiteInfo(siteAgain, 44, [], Some([OwnWord(ownObj, LT(1))]))]))
+  // an exit goes on from the frame of its handle
+  // (rdi the record), once what the clauses gave
+  // with `with` is dropped
+  fs .= push(routine("sndl_co_leave", false, [
+    r(Push, [reg(7)]),
+    r(Mov, [reg(7), mem(7, 176)]),
+    r(Mov, [reg(7), mem(7, -48)]),
+    r(Call, [sym("sndl_unprovide_bug")]),
+    r(Pop, [reg(11)]),
+    r(Mov, [reg(2), mem(11, 56)]),
+    r(Mov, [reg(10), mem(11, 184)])] + enterSeg(10) + [
+    r(Mov, [reg(1), mem(11, -48)]),
+    r(Mov, [reg(0), mem(11, 48)]),
+    r(Mov, [reg(5), mem(11, 176)]),
+    r(Mov, [reg(6), mem(5, -16)])] + passFrames(6, 10, 8)
+    + leaveRet()))
+  // `resume(v)` of a clause (sndl_co_resume): the
+  // block of the record rdi goes on, then what the
+  // handle gives. The clause gets back the chain of
+  // handlers it had, with what it gave with `with`,
+  // also when a bug passes (ownChain, which reads
+  // the record one word below the chain).
+  fs .= push(routineWith("sndl_co_start", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Push, [reg(7)]),
+    r(Sub, [reg(4), imm(56)])] + keepChain() + [
+    r(Mov, [mem(5, -56), reg(7)]),
+    siteMark(0),
+    r(Call, [sym("sndl_gen_next")]),
+    MSite(SkPlain)] + clauses(unserved, [MSite(SkPlain)]) + [
+    r(Mov, [reg(10), mem(5, -48)]),
+    r(Mov, [hs, reg(10)])] + leaveRet(),
+    [markOne(siteCall, -1, [OwnWord(ownChain, LT(5))])]))
+  // the same, from the handle: its frame kept
+  // for an exit of the block
+  fs .= push(routine("sndl_co_first", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Push, [reg(7)]),
+    r(Sub, [reg(4), imm(40)])] + keepChain() + [
+    r(Mov, [mem(7, 176), reg(5)])] + keepShadow() + [
+    r(Mov, [reg(10), segCur()]),
+    r(Mov, [mem(7, 184), reg(10)]),
+    r(Call, [sym("sndl_gen_next")])] + clauses(unserved) + leaveRet()))
+  // `resume(v)` of a clause that takes the exits of
+  // the block, at an `on`, an `orelse` or a cleanup
+  // around it (rdi the object of `resume`, rsi v):
+  // while the block runs, an exit of it goes to a
+  // frame of this call (words 176 and 184 of the
+  // record, or 80 and 88 of a continuation, which
+  // sets those), and comes back as one of this
+  // call. Then the frame it had is put back, also
+  // when a bug passes.
+  let putBack = [
+    r(Mov, [reg(11), mem(5, -16)]),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Mov, [reg(7), mem(7, 16)]),
+    r(Mov, [reg(10), mem(5, -24)]),
+    r(Mov, [mem(11, 0), reg(10)]),
+    r(Mov, [mem(7, 176), reg(10)]),
+    r(Mov, [reg(10), mem(5, -32)]),
+    r(Mov, [mem(11, 8), reg(10)]),
+    r(Mov, [mem(7, 184), reg(10)])]
+  fs .= push(routineWith("sndl_co_take", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Sub, [reg(4), imm(48)]),
+    r(Mov, [mem(5, -8), reg(7)]),
+    r(Lea, [reg(2), mem(7, 80)]),
+    r(Lea, [reg(10), rip("sndl_k_deep_t")]),
+    r(Cmp, [mem(7, 8), reg(10)]),
+    r(Jcc(CE), [lbl(1)]),
+    r(Mov, [reg(2), mem(7, 16)]),
+    r(Add, [reg(2), imm(176)]),
+    MLabel(1),
+    r(Mov, [mem(5, -16), reg(2)]),
+    r(Mov, [reg(10), mem(2, 0)]),
+    r(Mov, [mem(5, -24), reg(10)]),
+    r(Mov, [reg(10), mem(2, 8)]),
+    r(Mov, [mem(5, -32), reg(10)]),
+    siteMark(0),
+    r(Call, [sym("sndl_co_taken")]),
+    MSite(SkCatch(0))] + putBack + leaveRet() + [
+    MLabel(0),
+    siteMark(1),
+    r(Lea, [reg(4), mem(5, -48)])] + putBack + [
+    r(Mov, [threadWord(160), reg(1)]),
+    r(Mov, [reg(7), reg(0)]),
+    r(Call, [sym("sndl_bug_again")]),
+    r(Ud2, [])], [markOne(siteAgain, 0), markOne(siteCall, -1)]))
+  // its frame is the one the exit goes to; rdx is
+  // where the two words are
+  fs .= push(routine("sndl_co_taken", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Sub, [reg(4), imm(48)])] + keepChain() + [
+    r(Mov, [mem(2, 0), reg(5)])] + keepShadow() + [
+    r(Mov, [reg(10), segCur()]),
+    r(Mov, [mem(2, 8), reg(10)]),
+    r(Mov, [reg(10), mem(7, 8)]),
+    r(x64.CallInd, [mem(10, 16)])] + leaveRet()))
+  // a block left waiting (rdi its record),
+  // when the clause did not resume it or a
+  // loop left its generator: its cleanups run
+  // and what its frames hold is dropped, as a
+  // bug does, by a walk of its stack. The walk
+  // starts at the frame that waits (24), and
+  // goes on at the stack of this routine (32),
+  // where it lands at a catcher (label 0). rcx
+  // gives the messages of the bugs its cleanups
+  // raised, or 0. An operation in a cleanup comes
+  // back here: its clause runs, and must resume
+  // it; a `yield` in one is a bug.
+  fs .= push(routineWith("sndl_co_abort", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Sub, [reg(4), imm(48)]),
+    r(Mov, [mem(5, -8), reg(7)]),
+    r(Mov, [reg(0), hs]),
+    r(Mov, [mem(5, -16), reg(0)]),
+    r(Cmp, [mem(7, 16), imm(3)]),
+    r(Jcc(CNE), [lbl(3)]),
+    r(Mov, [mem(7, 176), imm(0)]),
+    MLabel(3),
+    r(Xor, [regAt(1, B4), regAt(1, B4)]),
+    r(Cmp, [mem(7, 24), imm(0)]),
+    r(Jcc(CE), [lbl(1)]),
+    siteMark(0),
+    r(Call, [sym("sndl_co_abort_walk")]),
+    MSite(SkCatch(0)),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Cmp, [mem(7, 16), imm(1)]),
+    r(Jcc(CE), [lbl(2)]),
+    // the handle of a `for` (128 in the mark of its one
+    // operation) takes none either
+    r(Cmp, [mem(7, 16), imm(3)]),
+    r(Jcc(CNE), [lbl(4)]),
+    r(Cmp, [mem(7, 40), imm(0)]),
+    r(Jcc(CNE), [lbl(4)]),
+    r(Cmp, [mem(7, 104), imm(1)]),
+    r(Jcc(CNE), [lbl(4)]),
+    r(Cmp, [mem(7, 160), imm(0)]),
+    r(Jcc(CNE), [lbl(4)]),
+    r(Mov, [reg(10), mem(7, 216)]),
+    r(And, [reg(10), imm(128)]),
+    r(Cmp, [reg(10), imm(0)]),
+    r(Jcc(CNE), [lbl(2)]),
+    MLabel(4)] + clauses(unserved) + [
+    MSite(SkCatch(0)),
+    MLabel(2),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Lea, [reg(6), rip(unserved)]),
+    r(Call, [sym("sndl_gen_raise")]),
+    MSite(SkCatch(0)),
+    r(Jmp, [lbl(2)]),
+    // the providers of `with` in the block are
+    // dropped, down to its record
+    MLabel(0),
+    r(Lea, [reg(4), mem(5, -48)]),
+    r(Mov, [reg(7), mem(5, -8)]),
+    r(Call, [sym("sndl_unprovide_bug")]),
+    r(Mov, [reg(0), mem(5, -16)]),
+    r(Mov, [hs, reg(0)]),
+    MLabel(1)] + leaveRet(), [markOne(siteAgain, 0)]))
+  let abortMsg = strLit(!g, !data, "the block is left")
+  fs .= push(routineWith("sndl_co_abort_walk", false, [
+    // where the shadow stack is when this returns
+    r(Xor, [regAt(8, B4), regAt(8, B4)]),
+    r(x64.Rdssp, [reg(8)]),
+    r(Push, [reg(5)]),
+    r(Push, [segCur()]),
+    r(Mov, [mem(7, 32), reg(4)])] + leaveSeg(10) + [
+    r(Sub, [reg(4), imm(8)]),
+    r(Mov, [threadWord(160), imm(0)]),
+    r(Mov, [reg(11), mem(7, 80)]),
+    r(Mov, [hs, reg(11)]),
+    r(Mov, [reg(11), mem(7, 24)]),
+    r(Mov, [reg(2), mem(11, 0)]),
+    r(Lea, [reg(6), mem(11, 8)]),
+    r(Lea, [reg(7), rip(abortMsg)]),
+    r(Mov, [reg(1), imm(2)]),
+    siteMark(0),
+    r(Call, [sym(rtName("rtWalk"))]),
+    r(Ud2, [])], [markOne(siteTop, -1)]))
+  // the same for the runtime (cont.sndl), which
+  // takes the messages as the value of the call
+  fs .= push(routine("sndl_k_abort", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Call, [sym("sndl_co_abort")]),
+    r(Mov, [reg(0), reg(1)])] + leaveRet()))
+  // `resume(x)` of such a handle (rdi its
+  // object, which holds the record at 16):
+  // the block goes on with x
+  // the console's provider (runtime io.sndl,
+  // rtConsoleOut): 1 when a record on the
+  // chain takes `Console` (a provider of
+  // `with`, or a `handle` with an operation of
+  // it), else 0
+  let effC = methodId(!g, "eff:Console")
+  // the provider in force of the effect rdi,
+  // with a count more: the nearest `with`, or
+  // the default provider that the function in
+  // rsi makes (0: there is none)
+  fs .= push(routine("sndl_provider", false, [
+    r(Mov, [reg(11), hs]),
+    MLabel(0),
+    r(Test, [reg(11), reg(11)]),
+    r(Jcc(CE), [lbl(2)]),
+    r(Cmp, [mem(11, 16), imm(4)]),
+    r(Jcc(CNE), [lbl(1)]),
+    r(Cmp, [mem(11, 24), reg(7)]),
+    r(Jcc(CE), [lbl(3)]),
+    MLabel(1),
+    r(Mov, [reg(11), mem(11, 0)]),
+    r(Jmp, [lbl(0)]),
+    MLabel(2),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Test, [reg(6), reg(6)]),
+    r(Jcc(CE), [lbl(5)]),
+    r(Mov, [reg(7), reg(6)]),
+    r(Mov, [reg(6), reg(5)]),
+    r(Call, [sym(rtName("rtDefault"))]),
+    r(Pop, [reg(5)]),
+    r(Jmp, [lbl(4)]),
+    MLabel(3),
+    r(Mov, [reg(10), mem(11, 8)]),
+    r(Lea, [reg(0), rip("sndl_to_handler_t")]),
+    r(Cmp, [mem(10, 8), reg(0)]),
+    r(Jcc(CE), [lbl(6)]),
+    r(Mov, [reg(0), reg(10)]),
+    MLabel(4),
+    r(Mov, [reg(11), reg(0)]),
+    r(Jmp, [sym("sndl_inc")]),
+    MLabel(5),
+    r(Lea, [reg(7), rip(nohandler)]),
+    r(Call, [sym("sndl_bug")]),
+    r(Ud2, []),
+    // it stands for a handler: the first provider
+    // beyond that one
+    MLabel(6)] + throughHandler(7, yieldEff, 7, 14) + [
+    r(Jmp, [lbl(1)]),
+    MLabel(14),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Call, [sym("sndl_nohandler")]),
+    r(Ud2, [])]))
+  // the provider that an object takes for its
+  // clauses, of the effect rdi: as sndl_provider, one
+  // that stands for the handler where a `handle` or a
+  // `for` answers it (rtToHandler), and 0 where nothing
+  // does
+  fs .= push(routine("sndl_scope", false, [
+    r(Mov, [reg(11), hs]),
+    MLabel(0),
+    r(Test, [reg(11), reg(11)]),
+    r(Jcc(CE), [lbl(5)]),
+    r(Mov, [reg(0), mem(11, 16)]),
+    r(Cmp, [reg(0), imm(4)]),
+    r(Jcc(CNE), [lbl(1)]),
+    r(Cmp, [mem(11, 24), reg(7)]),
+    r(Jcc(CE), [lbl(6)]),
+    r(Jmp, [lbl(3)]),
+    MLabel(1),
+    r(Cmp, [reg(0), imm(1)]),
+    r(Jcc(CNE), [lbl(7)]),
+    // a `for` takes the `yield` of its block
+    r(Cmp, [reg(7), imm(yieldEff)]),
+    r(Jcc(CE), [lbl(8)]),
+    r(Jmp, [lbl(3)]),
+    MLabel(7),
+    r(Mov, [reg(10), mem(11, 104)]),
+    r(Lea, [reg(0), mem(11, 192)]),
+    MLabel(2),
+    r(Test, [reg(10), reg(10)]),
+    r(Jcc(CE), [lbl(3)]),
+    r(Cmp, [mem(0, 0), reg(7)]),
+    r(Jcc(CE), [lbl(8)]),
+    r(Add, [reg(0), imm(24)]),
+    r(Sub, [reg(10), imm(1)]),
+    r(Jmp, [lbl(2)]),
+    MLabel(3),
+    r(Mov, [reg(11), mem(11, 0)]),
+    r(Jmp, [lbl(0)]),
+    MLabel(4),
+    r(Xor, [regAt(0, B4), regAt(0, B4)]),
+    r(Ret, []),
+    MLabel(5),
+    r(Test, [reg(6), reg(6)]),
+    r(Jcc(CE), [lbl(4)]),
+    r(Jmp, [sym("sndl_provider")]),
+    MLabel(6),
+    r(Mov, [reg(0), mem(11, 8)]),
+    r(Mov, [reg(11), reg(0)]),
+    r(Jmp, [sym("sndl_inc")]),
+    MLabel(8),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Mov, [reg(7), reg(11)]),
+    r(Call, [sym(rtName("rtToHandler"))])] + leaveRet()))
+  fs .= push(routine("sndl_console_provider", false, [
+    r(Mov, [reg(11), hs]),
+    MLabel(0),
+    r(Test, [reg(11), reg(11)]),
+    r(Jcc(CE), [lbl(5)]),
+    r(Mov, [reg(0), mem(11, 16)]),
+    r(Cmp, [reg(0), imm(4)]),
+    r(Jcc(CNE), [lbl(1)]),
+    r(Cmp, [mem(11, 24), imm(effC)]),
+    r(Jcc(CE), [lbl(4)]),
+    r(Jmp, [lbl(3)]),
+    MLabel(1),
+    r(Cmp, [reg(0), imm(1)]),
+    r(Jcc(CE), [lbl(3)]),
+    r(Mov, [reg(10), mem(11, 104)]),
+    r(Lea, [reg(0), mem(11, 192)]),
+    MLabel(2),
+    r(Test, [reg(10), reg(10)]),
+    r(Jcc(CE), [lbl(3)]),
+    r(Cmp, [mem(0, 0), imm(effC)]),
+    r(Jcc(CE), [lbl(4)]),
+    r(Add, [reg(0), imm(24)]),
+    r(Sub, [reg(10), imm(1)]),
+    r(Jmp, [lbl(2)]),
+    MLabel(3),
+    r(Mov, [reg(11), mem(11, 0)]),
+    r(Jmp, [lbl(0)]),
+    MLabel(4),
+    r(Mov, [reg(0), imm(1)]),
+    r(Ret, []),
+    MLabel(5),
+    r(Xor, [regAt(0, B4), regAt(0, B4)]),
+    r(Ret, [])]))
+  // `write` (fd 1) or `writeError` of the
+  // console's provider, with the text in rsi
+  fs .= push(routine("sndl_console_perform", false, [
+    r(Mov, [reg(2), reg(6)]),
+    r(Mov, [threadWord(480), imm(1)]),
+    r(Mov, [reg(6), imm(effC)]),
+    r(Cmp, [reg(7), imm(2)]),
+    r(Jcc(CE), [lbl(0)]),
+    r(Mov, [reg(7), imm(methodId(!g, "write"))]),
+    r(Jmp, [sym("sndl_perform")]),
+    MLabel(0),
+    r(Mov, [reg(7), imm(methodId(!g, "writeError"))]),
+    r(Jmp, [sym("sndl_perform")])]))
+  // a continuation (the runtime's cont.sndl), rdi,
+  // goes on with rsi: `sndl_k_deep` is `resume(v)`
+  // in the clause, under the same handle;
+  // `sndl_k_kept` is `k.resume(v)`, whose frame is
+  // the one that an exit of the block goes to
+  data .= push(DItem("sndl_k_deep_t", DRelRo,
+    [DWord(1), DWord(0), DAddr("sndl_k_deep", 0), DWord(0),
+      DAddr(rtName("rtContFree"), 0),
+      DAddr(rtName("rtContCross"), 0)]))
+  // the end of the continuation rdi, by a word of
+  // its table: only what makes one names the code
+  // for it; and the same for one that crosses to
+  // another thread
+  for (name, at) in [("sndl_k_end", 32), ("sndl_k_cross", 40)]
+    fs .= push(routine(name, false, [
+      r(Mov, [reg(11), mem(7, 8)]),
+      r(Mov, [reg(11), mem(11, at)]),
+      r(x64.JmpInd, [reg(11)])]))
+  // the chain of the clause at rbp - 16, and the record
+  // that runCont pushes below it, as in sndl_co_start
+  fs .= push(routineWith("sndl_k_deep", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Push, [reg(6)]),
+    r(Mov, [reg(0), hs]),
+    r(Push, [reg(0)]),
+    r(Call, [sym(rtName("rtContDeep"))]),
+    siteMark(0)] + runCont(-8, [MSite(SkPlain)]) + [
+    r(Mov, [reg(10), mem(5, -16)]),
+    r(Mov, [hs, reg(10)])] + leaveRet(),
+    [markOne(siteCall, -1, [OwnWord(ownChain, LT(1))])]))
+  fs .= push(routine("sndl_k_kept", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Push, [reg(6)]),
+    r(Sub, [reg(4), imm(40)])] + keepChain() + [
+    r(Call, [sym(rtName("rtContKept"))]),
+    r(Mov, [mem(0, 176), reg(5)])] + keepShadow() + [
+    r(Mov, [reg(10), segCur()]),
+    r(Mov, [mem(0, 184), reg(10)])] + runCont(-8) + leaveRet()))
+  // the same as the last thing that a unit does,
+  // whose frame it leaves: when that is the block
+  // of a handle, the block of rdi goes on in its
+  // place (rtContJoin)
+  fs .= push(routine("sndl_k_last", false, [
+    r(Push, [reg(7)]),
+    r(Push, [reg(6)]),
+    r(Sub, [reg(4), imm(8)]),
+    r(Mov, [reg(6), reg(5)]),
+    r(Call, [sym(rtName("rtContJoin"))]),
+    r(Add, [reg(4), imm(8)]),
+    r(Pop, [reg(6)]),
+    r(Pop, [reg(7)]),
+    r(Test, [reg(0), reg(0)]),
+    r(Jcc(CNE), [lbl(0)]),
+    r(Jmp, [sym("sndl_k_kept")]),
+    MLabel(0),
+    r(Mov, [mem(0, 48), reg(6)]),
+    r(Mov, [reg(10), mem(0, 80)]),
+    r(Mov, [hs, reg(10)]),
+    r(Mov, [reg(4), mem(0, 24)])] + popSeg() + [
+    r(Pop, [reg(5)]),
+    r(Jmp, [sym("sndl_k_on")])]))
+  // there, with the record in rax: the stack left
+  // is given back, and the value goes to the code
+  // that waits
+  fs .= push(routine("sndl_k_on", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Push, [reg(0)]),
+    r(Sub, [reg(4), imm(8)]),
+    r(Mov, [reg(7), reg(0)]),
+    r(Call, [sym(rtName("rtSegsFree"))]),
+    r(Mov, [reg(10), mem(5, -8)]),
+    r(Mov, [reg(0), mem(10, 48)]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)])] + leaveRet()))
+  fs = fs + redoRoutines(g.arm)
+  // a block that has ended is not resumed: a
+  // second `resume` of one operation is not
+  // built
+  let again = strLit(!g, !data,
+    "not built: a second `resume`, or `resume` in a lambda")
+  fs .= push(routine("sndl_co_resume", false, [
+    r(Mov, [reg(7), mem(7, 16)]),
+    r(Cmp, [mem(7, 40), imm(0)]),
+    r(Jcc(CNE), [lbl(0)]),
+    r(Mov, [mem(7, 48), reg(6)]),
+    r(Jmp, [sym("sndl_co_start")]),
+    MLabel(0),
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Lea, [reg(7), rip(again)]),
+    r(Call, [sym("sndl_bug")]),
+    r(Ud2, [])]))
+  fs
+
+// `sndl_k_redo`: the open calls of a stack done again
+// on segment rsi, whose shadow stack is emptied
+// first (cont.sndl). rdi is their list: 0 the
+// address of the first that is open, 8 their
+// number, from 24 on two words each, the innermost
+// first: the word past the return address, and
+// that address. A call writes the word it had; it
+// returns to the code after it here, which goes on
+// at the true address and keeps what a call gives,
+// rax, rcx and rdx. All of it is one routine with
+// its frame on rbp, for the tables of Windows: at
+// the code after the call rbp is that of the frame
+// returned to, whose place it takes in a walk. On
+// ARM64 there is no shadow stack, so nothing to do.
+fn redoRoutines(arm: Bool): List<MFn> =
+  if arm then
+    return [routine("sndl_k_redo", false, [r(Ret, [])])]
+  [routine("sndl_k_redo", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Push, [segCur()]),
+    r(Sub, [reg(4), imm(8)]),
+    r(Mov, [reg(8), mem(7, 8)]),
+    r(Mov, [reg(9), reg(8)]),
+    r(Shl, [reg(9), imm(4)]),
+    r(Lea, [reg(9), MX(x64.OMem(x64.Mem(7, 9, 1, 24), B8))]),
+    r(Mov, [reg(10), reg(6)])] + enterSeg(10) + noFrames(6, 0, 10, 3) + [
+    MLabel(1),
+    r(Test, [reg(8), reg(8)]),
+    r(Jcc(CE), [lbl(2)]),
+    r(Sub, [reg(8), imm(1)]),
+    r(Sub, [reg(9), imm(16)]),
+    r(Mov, [reg(4), mem(9, 0)]),
+    r(Call, [lbl(1)]),
+    // here a frame returns, to the word before rsp
+    r(Mov, [reg(10), segCur()]),
+    r(Mov, [reg(10), mem(10, 64)]),
+    r(Mov, [reg(11), mem(10, 0)]),
+    MLabel(0),
+    r(Add, [reg(11), imm(16)]),
+    r(Cmp, [mem(11, -16), reg(4)]),
+    r(Jcc(CNE), [lbl(0)]),
+    r(Mov, [mem(10, 0), reg(11)]),
+    r(x64.JmpInd, [mem(11, -8)]),
+    MLabel(2),
+    r(Lea, [reg(4), mem(5, -16)]),
+    r(Mov, [reg(10), mem(5, -8)])] + enterSeg(10) + leaveRet())]
+
+// ---- segments of the stack
+
+// ---- the shadow stack
+//
+// The processor may keep the return addresses
+// a second time, on a stack no program writes,
+// and stop a `ret` that goes elsewhere (SEC 2).
+// Every segment has a shadow stack of its own,
+// where the system gives them: on Windows
+// (host_windows.sndl) and on Linux x64
+// (host.sndl), which switch to it with the
+// segment (win64.sndl). A jump past frames
+// takes their return addresses off. `rdsspq`
+// leaves its register as it was where there is
+// none.
+
+// On Linux x64 `main` asks the kernel for a
+// shadow stack, unless SNDL_SHADOW is 0
+// (rtShadowWanted of the runtime): `arch_prctl`
+// with ARCH_SHSTK_ENABLE and ARCH_SHSTK_SHSTK,
+// by the instruction itself, since no call
+// that began before it may return after it. A
+// kernel or a processor with none refuses, and
+// the program runs without. One that the C
+// library turned on already stays. A program
+// whose manifest says `shadowStack = false`
+// does not ask.
+fn askShadow(g: G): List<MItem> =
+  if not shadowed(g) or not g.shadow then return []
+  [r(Call, [sym(rtName("rtShadowWanted"))]),
+    r(Test, [reg(0), reg(0)]),
+    r(Jcc(CE), [lbl(9)]),
+    r(Mov, [regAt(0, B4), imm(158)]),
+    r(Mov, [regAt(7, B4), imm(20481)]),
+    r(Mov, [regAt(6, B4), imm(1)]),
+    r(x64.Syscall, []),
+    MLabel(9)]
+
+// How `main` ends, with the exit code in rax. The
+// return address of `main` is not on a shadow
+// stack that `main` asked for, so on Linux x64
+// it calls `exit`, as the C library would after
+// the return.
+fn mainEnd(g: G): List<MItem> =
+  if shadowed(g) then
+    return [r(Mov, [reg(7), reg(0)]),
+      r(Call, [sym("exit")]),
+      r(Ud2, [])]
+  [r(Lea, [reg(4), mem(5, -40)])] + popSaved() + [
+    r(Pop, [reg(5)]),
+    r(Ret, [])]
+
+// Takes off the return addresses below the
+// shadow stack `to`: `to` and `by` are changed,
+// labels `l` and `l + 1` used. `incsspq` takes
+// the low 8 bits of its register.
+fn passFrames(to: Int, by: Int, l: Int): List<MItem> =
+  passTo([], to, by, l)
+
+// Takes off every return address, for the first
+// run on segment `seg`: one used before may
+// have been left with some.
+fn noFrames(seg: Int, to: Int, by: Int, l: Int): List<MItem> =
+  passTo([r(Mov, [reg(to), mem(seg, 56)]), r(Mov, [reg(to), mem(to, 16)])],
+    to, by, l)
+
+// `first` gives `to`, when there is a shadow
+// stack.
+fn passTo(first: List<MItem>, to: Int, by: Int, l: Int): List<MItem> =
+  [r(Xor, [regAt(by, B4), regAt(by, B4)]),
+    r(x64.Rdssp, [reg(by)]),
+    r(Test, [reg(by), reg(by)]),
+    r(Jcc(CE), [lbl(l + 21)])] + first + [
+    r(Sub, [reg(to), reg(by)]),
+    r(x64.Shr, [reg(to), imm(3)]),
+    // `incsspq` reads the top of the shadow
+    // stack also when it takes nothing off, and
+    // one of Linux with nothing on it has no
+    // page there
+    r(Jcc(CE), [lbl(l + 21)]),
+    r(x64.Incssp, [reg(to)]),
+    r(x64.Shr, [reg(to), imm(8)]),
+    r(Jcc(CE), [lbl(l + 21)]),
+    r(Add, [reg(to), reg(to)]),
+    r(Mov, [reg(by), imm(128)]),
+    MLabel(l + 20),
+    r(x64.Incssp, [reg(by)]),
+    r(Sub, [reg(to), imm(1)]),
+    r(Jcc(CNE), [lbl(l + 20)]),
+    MLabel(l + 21)]
+
+// The shadow stack of this frame, or 0, kept in
+// its second word; r10 is changed.
+fn keepShadow(): List<MItem> =
+  [r(Xor, [regAt(10, B4), regAt(10, B4)]),
+    r(x64.Rdssp, [reg(10)]),
+    r(Mov, [mem(5, -16), reg(10)])]
+
+// The word of the current segment.
+fn segCur(): MOpnd = threadWord(80)
+
+// The word of the stack's limit.
+fn segLimit(): MOpnd = threadWord(72)
+
+// The segment in register `rg` made current:
+// its limit in force; `rg` is changed. A segment's record: 0
+// the next, 8 the one before, 16 its size, 24
+// its limit, 32 its base, 40 its top, 56 the
+// record of its shadow stack, or 0.
+fn enterSeg(rg: Int): List<MItem> =
+  [r(Mov, [segCur(), reg(rg)]),
+    r(Mov, [reg(rg), mem(rg, 24)]),
+    r(Mov, [segLimit(), reg(rg)])]
+
+// Before a switch to another stack: the top of the one
+// left is kept in its record, for a call of C, which
+// goes on below it when that is the system's
+// (farRoutine). `rg` is changed.
+fn leaveSeg(rg: Int): List<MItem> =
+  [r(Mov, [reg(rg), segCur()]),
+    r(Mov, [mem(rg, segLeftAt), reg(4)])]
+
+// After a switch of stacks: the segment that
+// the stack saved on its top made current.
+fn popSeg(): List<MItem> = [r(Pop, [reg(10)])] + enterSeg(10)
+
+// The handlers of signals (interrupt.sndl of the
+// runtime), called by the system on a stack of
+// their own: they check no stack and touch only
+// the words of the interrupt.
+// `sndl_signal_entry`, with the signal in rdi: the
+// first one keeps its exit code, 128 and its
+// number, passes a terminate signal on to the
+// program that is waited for (416 + 16), and
+// starts the timer that wakes a wait. The next
+// one ends the program at once. A signal that a list
+// has (`sndl_signal_to`) goes there and does none of
+// it: its number is written to the pipe.
+// `sndl_alarm_entry`, for that timer: the wait it
+// ends looks for the interrupt itself.
+fn signalRoutines(data: !List<DItem>): List<MFn> =
+  // struct itimerval: every 50 ms, from now on
+  data .= push(DItem("sndl_alarm_time", DRo,
+    [DWord(0), DWord(50000), DWord(0), DWord(50000)]))
+  [routine("sndl_signal_entry", false, [
+    r(Push, [reg(5)]),
+    r(Mov, [reg(5), reg(4)]),
+    r(Lea, [reg(0), rip("sndl_signal_to")]),
+    r(Mov, [reg(1), reg(7)]),
+    r(Shl, [reg(1), imm(3)]),
+    r(Add, [reg(0), reg(1)]),
+    r(Mov, [reg(0), mem(0, 0)]),
+    r(Test, [reg(0), reg(0)]),
+    r(Jcc(CNE), [lbl(2)]),
+    r(Lea, [reg(0), mem(7, 128)]),
+    r(Cmp, [ripAt(rtWords, 416), imm(0)]),
+    r(Jcc(CNE), [lbl(1)]),
+    r(Mov, [ripAt(rtWords, 416), reg(0)]),
+    r(Mov, [ripAt(rtWords, pollAt), imm(1)]),
+    r(Cmp, [reg(7), imm(15)]),
+    r(Jcc(CNE), [lbl(0)]),
+    r(Mov, [reg(7), ripAt(rtWords, 432)]),
+    r(Test, [reg(7), reg(7)]),
+    r(Jcc(CE), [lbl(0)]),
+    r(Mov, [ripAt(rtWords, 432), imm(0)]),
+    r(Mov, [reg(6), imm(15)]),
+    r(Call, [sym("kill")]),
+    MLabel(0),
+    r(Mov, [reg(7), imm(0)]),
+    r(Lea, [reg(6), rip("sndl_alarm_time")]),
+    r(Mov, [reg(2), imm(0)]),
+    r(Call, [sym("setitimer")]),
+    r(Pop, [reg(5)]),
+    r(Ret, []),
+    MLabel(1),
+    r(Mov, [reg(7), reg(0)]),
+    r(Call, [sym("_exit")]),
+    r(Ud2, []),
+    MLabel(2),
+    r(Push, [reg(7)]),
+    r(Push, [reg(7)]),
+    r(Lea, [reg(7), mem(0, -1)]),
+    r(Mov, [reg(6), reg(4)]),
+    r(Mov, [reg(2), imm(1)]),
+    r(Call, [sym("write")]),
+    r(Mov, [reg(4), reg(5)]),
+    r(Pop, [reg(5)]),
+    r(Ret, [])]),
+    routine("sndl_alarm_entry", false, [r(Ret, [])])]
+
+// `sndl_poll`: a round of a loop found that an
+// interrupt waits. It keeps every register the
+// scan gives, so the check is no call for the
+// scan. When the cancel lands, rtPoll does not
+// come back: a pad finds what it needs in the
+// frame, and what a register held is not given
+// back, as the program ends.
+fn pollRoutine(set: RegSet): MFn =
+  let gen = set.general + set.spare
+  // the calls find the stack at a multiple of 16
+  let room = (gen.size + set.floats.size + 1) / 2 * 16
+  var items: List<MItem> = [r(Push, [reg(5)]), r(Mov, [reg(5), reg(4)]),
+    r(Sub, [reg(4), imm(room)])]
+  let at = (k: Int) => mem(5, -8 - 8 * k)
+  for (k, n) in gen.indexed
+    items .= push(r(Mov, [at(k), reg(n)]))
+  for (k, n) in set.floats.indexed
+    items .= push(r(x64.Movq, [at(gen.size + k), x(n - 16)]))
+  items .= push(r(Call, [sym(rtName("rtPoll"))]))
+  for (k, n) in gen.indexed
+    items .= push(r(Mov, [reg(n), at(k)]))
+  for (k, n) in set.floats.indexed
+    items .= push(r(x64.Movq, [x(n - 16), at(gen.size + k)]))
+  items = items + [r(Mov, [reg(4), reg(5)]), r(Pop, [reg(5)]), r(Ret, [])]
+  routine("sndl_poll", false, items)
+
+// `sndl_grow`: the stack is short for a function
+// (SEC 2, decided: call through on a new
+// segment). The function's stub pushed the
+// bytes its frame needs and the number of
+// words of its arguments on the stack, and
+// put in r11 its entry past the check. The
+// segment comes from rtStackGrow, with the
+// limit at 0 meanwhile; the arguments on the
+// stack are copied to it; the function is
+// called there with the registers it got; at
+// its return the segment before is current
+// again, and `ret` goes back to the stub. No
+// return address is written. `args` is the
+// offset of the first argument on the stack
+// from the frame of `sndl_grow`.
+fn growRoutines(args: Int): List<MFn> =
+  let saved = [7, 6, 2, 1, 8, 9, 0, 10, 11]
+  var items: List<MItem> = [r(Push, [reg(5)]), r(Mov, [reg(5), reg(4)])]
+  for rg in saved
+    items .= push(r(Push, [reg(rg)]))
+  items = items + [
+    r(Mov, [segLimit(), imm(0)]),
+    r(Mov, [reg(7), mem(5, 24)]),
+    r(Mov, [reg(6), mem(5, 16)]),
+    r(Call, [sym(rtName("rtStackGrow"))]),
+    r(Mov, [reg(11), reg(0)])] + leaveSeg(10) + [
+    r(Mov, [segCur(), reg(11)])] + noFrames(11, 10, 0, 2) + [
+    r(Mov, [reg(10), mem(11, 40)]),
+    r(Mov, [reg(1), mem(5, 16)]),
+    r(Lea, [reg(0), mem(1, 1)]),
+    r(And, [reg(0), imm(-2)]),
+    r(Shl, [reg(0), imm(3)]),
+    r(Sub, [reg(10), reg(0)]),
+    r(Xor, [regAt(2, B4), regAt(2, B4)]),
+    MLabel(0),
+    r(Cmp, [reg(2), reg(1)]),
+    r(Jcc(CGE), [lbl(1)]),
+    r(Mov, [reg(0), MX(x64.OMem(x64.Mem(5, 2, 8, args), B8))]),
+    r(Mov, [MX(x64.OMem(x64.Mem(10, 2, 8, 0), B8)), reg(0)]),
+    r(Add, [reg(2), imm(1)]),
+    r(Jmp, [lbl(0)]),
+    MLabel(1),
+    r(Mov, [reg(0), mem(11, 24)]),
+    r(Mov, [segLimit(), reg(0)]),
+    r(Mov, [reg(4), reg(10)])]
+  for (i, rg) in saved.indexed
+    items .= push(r(Mov, [reg(rg), mem(5, -8 - 8 * i)]))
+  items = items + [
+    r(x64.CallInd, [reg(11)]),
+    // back on the segment before, with what
+    // the call gave: rax, rcx, rdx, rsi and rdi
+    r(Mov, [reg(11), segCur()]),
+    r(Mov, [reg(11), mem(11, 8)])] + enterSeg(11) + [
+    r(Mov, [reg(4), reg(5)]),
+    r(Pop, [reg(5)]),
+    r(Ret, [])]
+  [routine("sndl_grow", false, items)]
+
+// `sndl_c_far`: a function of C, whose address is in
+// r11, is called on the stack that the system gave the
+// thread, while the code of Sendurel is on another. The
+// arguments are where C takes them: the registers are
+// kept as they are, and the r10 bytes on the stack, a
+// multiple of 16, are copied. The segment, its limit
+// and its shadow stack are switched as in `sndl_grow`,
+// so a walk by the frames goes on at the caller, on
+// its own stack. The arguments on the stack start past
+// the return address.
+fn farRoutine(): MFn =
+  let saved = [7, 6, 0, 11]
+  var items: List<MItem> = [r(Push, [reg(5)]), r(Mov, [reg(5), reg(4)]),
+    r(Push, [segCur()])]
+  for rg in saved
+    items .= push(r(Push, [reg(rg)]))
+  items = items + [
+    r(Sub, [reg(4), imm(8)]),
+    r(Lea, [reg(11), threadWord(systemSegAt)]),
+    r(Mov, [reg(7), mem(11, segLeftAt)]),
+    r(And, [reg(7), imm(-16)]),
+    r(Sub, [reg(7), reg(10)]),
+    MLabel(0),
+    r(Test, [reg(10), reg(10)]),
+    r(Jcc(CE), [lbl(1)]),
+    r(Sub, [reg(10), imm(8)]),
+    r(Mov, [reg(6), MX(x64.OMem(x64.Mem(5, 10, 1, 16), B8))]),
+    r(Mov, [MX(x64.OMem(x64.Mem(7, 10, 1, 0), B8)), reg(6)]),
+    r(Jmp, [lbl(0)]),
+    MLabel(1)] + enterSeg(11) + [
+    r(Mov, [reg(10), reg(7)])]
+  for (i, rg) in saved.indexed
+    items .= push(r(Mov, [reg(rg), mem(5, -16 - 8 * i)]))
+  items = items + [
+    r(Mov, [reg(4), reg(10)]),
+    r(x64.CallInd, [reg(11)]),
+    r(Mov, [reg(11), mem(5, -8)])] + enterSeg(11) + leaveRet()
+  routine("sndl_c_far", false, items)

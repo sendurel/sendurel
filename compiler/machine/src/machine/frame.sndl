@@ -1,0 +1,640 @@
+// compiler/machine/src/machine/frame.sndl
+// "Assign locations": where each location of a
+// function lives. The linear scan (regs.sndl)
+// gives registers where it can; the others are
+// words of the frame, below `rbp`. With no
+// registers, every location is a word of the
+// frame. Then the emitter makes the
+// processor's items: the frame is made at the
+// entry, and each location becomes its register
+// or `[rbp - k]`. A location with a register and
+// a home (regs.sndl) is written to both.
+
+import sndl/form { Pos }
+import sndl/x64
+import sndl/x64 { Cond, Insn, Item, Mem, Op, Operand, Reg, Size, XReg }
+
+/// Where the locations of a function live.
+/// Every location is in the frame when
+/// `flat`: the offset below `rbp` of the
+/// first word of each value and temporary, and
+/// of the lowest word of each slot. Else, by
+/// the number of a location (`ids`), its
+/// register (`reg`, or -1) or its offset from
+/// `rbp` (`off`). The size of the frame is a
+/// multiple of 16.
+pub data Frame = (
+  vals: List<Int>,
+  slots: List<Int>,
+  temps: Int,
+  size: Int,
+  flat: Bool,
+  ids: LocIds,
+  reg: List<Int>,
+  off: List<Int>,
+  calls: Bool,
+  // where the words that save registers for the
+  // walk of a bug start
+  spill: Int = 0,
+  // the scan, with what has a home beside its
+  // register
+  scan: Option<Scan> = None,
+)
+
+/// Gives each location its place: with
+/// `regs`, the registers of the linear scan
+/// (regs.sndl) and a word of the frame for
+/// the others; else a word of the frame each.
+/// `set` has the registers of the processor.
+pub fn placeLocations(f: MFn, regs: Bool, set: RegSet = x64Set,
+                      late: Int = f.items.size): Frame =
+  let sc = scan(f, regs, set, late)
+  fn framed(id: Int): Bool = sc.used[id] and (sc.reg[id] < 0 or sc.home[id])
+  var at = 0
+  var vs: List<Int> = []
+  for n in f.valWords
+    vs .= push(at)
+    at += 8 * n
+  var ss: List<Int> = []
+  for n in f.slotWords
+    // a slot's words go up from its first, so
+    // its address reads word w at 8 * w
+    at += 8 * (if n < 1 then 1 else n)
+    ss .= push(at)
+  let t = at
+  at += 8 * f.temps
+  if sc.flat then
+    let size = (at + 15) / 16 * 16
+    return Frame(vs, ss, t, size, true, sc.ids, sc.reg, [], sc.calls)
+  // the words of the frame, for the locations
+  // in use with no register; an object whose
+  // address is taken keeps its words together
+  let ids = sc.ids
+  var off: List<Int> = List.repeat(0, ids.count)
+  at = 0
+  for (v, n) in f.valWords.indexed
+    let b = ids.vbase[v]
+    var any = false
+    var w = 0
+    while w < n
+      if sc.pinned[b + w] then any = true
+      w += 1
+    w = 0
+    if any then
+      while w < n
+        off[b + w] = 0 - (at + 8 * w + 8)
+        w += 1
+      at += 8 * n
+    else
+      while w < n
+        if framed(b + w) then
+          at += 8
+          off[b + w] = 0 - at
+        w += 1
+  for (s, _) in f.slotWords.indexed
+    let b = ids.sbase[s]
+    let n = ids.swords[s]
+    var any = false
+    var w = 0
+    while w < n
+      if sc.pinned[b + w] then any = true
+      w += 1
+    w = 0
+    if any then
+      at += 8 * n
+      while w < n
+        off[b + w] = 0 - at + 8 * w
+        w += 1
+    else
+      while w < n
+        if framed(b + w) then
+          at += 8
+          off[b + w] = 0 - at
+        w += 1
+  var anyT = false
+  var k = ids.tbase
+  while k < ids.count
+    if sc.pinned[k] then anyT = true
+    k += 1
+  k = ids.tbase
+  if anyT then
+    let tb = at
+    while k < ids.count
+      off[k] = 0 - (tb + 8 * (k - ids.tbase) + 8)
+      k += 1
+    at += 8 * f.temps
+  else
+    while k < ids.count
+      if framed(k) then
+        at += 8
+        off[k] = 0 - at
+      k += 1
+  let spill = at
+  at += 8 * spillWords(f, ids, sc)
+  let size = (at + 15) / 16 * 16
+  Frame(vs, ss, t, size, false, ids, sc.reg, off, sc.calls, spill,
+    Some(sc))
+
+// The most registers one call that raises a bug
+// has to save for the walk.
+fn spillWords(f: MFn, ids: LocIds, sc: Scan): Int =
+  var most = 0
+  var now = 0
+  for (i, it) in f.items.indexed
+    match it
+      MAlign(k) =>
+        if k < 0 and -1 - k < f.info.size then
+          now = 0
+          for l in walked(f.info[-1 - k])
+            let id = locId(ids, l)
+            if id >= 0 and sc.reg[id] >= 0 and not sc.home[id] then now += 1
+      _ => if now > most and raisesBug(f.items, i) then most = now
+  most
+
+// What the walk drops at a call that raises a
+// bug. A value in a register is moved into a word
+// of the frame just before the call, since the
+// walk reads only the frame. Gives the moves, the
+// offsets as `ESite.drops`, and the pairs.
+fn savedDrops(fr: Frame, si: SiteInfo): (List<Insn>, List<Int>, Int) =
+  var moves: List<Insn> = []
+  var at = fr.spill
+  fn place(l: Loc): Int =
+    if not inRegOnly(fr, l) then return locOffset(fr, l)
+    at += 8
+    let to = OMem(Mem(5, -1, 1, 0 - at), x64.B8)
+    moves .= push(xmmMove(Insn(Mov, [to, operand(fr, ML(l, x64.B8))])))
+    0 - at
+  var out: List<Int> = []
+  for l in si.drops
+    let o = place(l)
+    if o < 0 then out .= push(o)
+  var pairs = 0
+  for (w, d) in si.words
+    let o = place(w)
+    let od = place(d)
+    if o < 0 and od != 0 then
+      out = out + [o, od]
+      pairs += 1
+  (moves, out, pairs)
+
+/// The offset from `rbp` of a location in the
+/// frame.
+pub fn locOffset(fr: Frame, l: Loc): Int =
+  if not fr.flat then
+    let id = locId(fr.ids, l)
+    if id >= 0 then return fr.off[id]
+  match l
+    LV(v, w) => 0 - (fr.vals[v] + 8 * w + 8)
+    LS(v, w) => 0 - fr.slots[v] + 8 * w
+    LT(n) => 0 - (fr.temps + 8 * n + 8)
+
+/// The register of a location, or -1.
+pub fn locReg(fr: Frame, l: Loc): Int =
+  if fr.flat then return -1
+  let id = locId(fr.ids, l)
+  if id < 0 then -1 else fr.reg[id]
+
+/// Whether a location is in a register and has no
+/// word of the frame.
+pub fn inRegOnly(fr: Frame, l: Loc): Bool =
+  if locReg(fr, l) < 0 then return false
+  match fr.scan
+    Some(sc) => not sc.home[locId(fr.ids, l)]
+    None => true
+
+/// An operand of the processor.
+pub fn operand(fr: Frame, o: MOpnd): Operand =
+  match o
+    MX(x) => x
+    ML(l, sz) =>
+      let r = locReg(fr, l)
+      // 16 to 63: a register of floats
+      if r >= 16 and r < 64 then OXmm(XReg(r - 16))
+      else if r >= 0 then OReg(Reg(r), sz)
+      else OMem(Mem(5, -1, 1, locOffset(fr, l)), sz)
+
+/// Whether a function checks the stack on
+/// entry: one that calls or jumps to other
+/// code, or has a frame of more than
+/// `leafFrame` bytes. A function that does
+/// neither uses at most that much of the
+/// margin below the limit, which the
+/// functions of C share.
+pub fn checksStack(fr: Frame): Bool = fr.calls or fr.size > leafFrame
+
+/// The largest frame of a function that calls
+/// nothing and checks no stack.
+pub let leafFrame: Int = 256
+
+/// The word of the runtime that holds the
+/// lowest address the stack may reach in the
+/// current segment (`sndl_rt_words` + 72).
+pub let stackLimitAt: Int = 72
+
+/// The labels the stack check uses: past the
+/// highest label of the function.
+fn checkLabels(f: MFn): (Int, Int) =
+  var top = -1
+  for it in f.items
+    match it
+      MLabel(n) => if n > top then top = n
+      _ => ()
+  (top + 1, top + 2)
+
+/// The symbol of the entry of a function past
+/// its stack check, where a call on a new
+/// segment goes in again.
+pub fn entrySym(name: Str): Str = name + "#entry"
+
+/// The label of that entry, among the
+/// processor's items of the function.
+pub fn entryLabel(f: MFn): Int =
+  let (e, _) = checkLabels(f)
+  e
+
+/// The label of the stub of growth of a
+/// function that checks the stack.
+pub fn growLabel(f: MFn): Int =
+  let (_, grow) = checkLabels(f)
+  grow
+
+fn rspAt(d: Int): Operand = OMem(Mem(4, -1, 1, d), B8)
+
+/// The items before the body of a function
+/// with a frame: the stack checked (when
+/// `check`), then the frame made. When the
+/// stack is short the function goes on at its
+/// stub of growth.
+fn prologue(f: MFn, size: Int, check: Bool): List<Item> =
+  let (entry, grow) = checkLabels(f)
+  var items: List<Item> = []
+  if check then
+    items = [
+      IInsn(Insn(Endbr64, [])),
+      IInsn(Insn(Lea, [OReg(Reg(11), B8), rspAt(0 - size - 16)])),
+      IInsn(Insn(Cmp, [OReg(Reg(11), B8),
+        OMem(Mem(15, -1, 1, stackLimitAt), B8)])),
+      IInsn(Insn(Jcc(CB), [OLabel(grow)])),
+      ILabel(entry)]
+  items = items + [
+    IInsn(Insn(Endbr64, [])),
+    IInsn(Insn(Push, [OReg(Reg(5), B8)])),
+    IInsn(Insn(Mov, [OReg(Reg(5), B8), OReg(Reg(4), B8)]))]
+  if size > 0 then
+    items .= push(IInsn(Insn(Sub, [OReg(Reg(4), B8), OImm(size)])))
+  items
+
+/// The stub of growth, after the body: the
+/// words the frame needs and those of the
+/// arguments on the stack, the entry past the
+/// check, then `sndl_grow`, which calls the
+/// function on a new segment (SEC 2: every
+/// `ret` returns to its own `call`).
+fn growStub(f: MFn, size: Int): List<Item> =
+  let (_, grow) = checkLabels(f)
+  [ILabel(grow),
+    IInsn(Insn(Push, [OImm(size + 16)])),
+    IInsn(Insn(Push, [OImm(f.stackArgs)])),
+    IInsn(Insn(Lea, [OReg(Reg(11), B8), ORip(entrySym(f.name), 0, B8)])),
+    IInsn(Insn(Call, [OSym("sndl_grow")])),
+    IInsn(Insn(Add, [OReg(Reg(4), B8), OImm(16)])),
+    IInsn(Insn(Ret, []))]
+
+/// The word of the runtime that a round of a
+/// loop looks at: not 0 once an interrupt waits
+/// for its point (`sndl_rt_words` + 512).
+pub let pollAt: Int = 512
+
+// The check of a loop: on to the call at label
+// `l` when an interrupt waits. The call comes back
+// to label `l + 1`.
+fn pollCheck(l: Int): List<Item> =
+  [IInsn(Insn(Cmp, [ORip("sndl_rt_words", pollAt, B8), OImm(0)])),
+    IInsn(Insn(Jcc(CNE), [OLabel(l)])),
+    ILabel(l + 1)]
+
+/// The processor's code of a function: its
+/// items, the position of the line of each,
+/// its call sites (the index of the item after
+/// each call, and its kind), whether it checks
+/// the stack (and so has the entry past the
+/// check), the size of its frame, and what the
+/// walk of a bug reads at each call.
+pub data Emitted = (
+  items: List<Item>,
+  pos: List<Pos>,
+  sites: List<(Int, SiteKind)>,
+  checked: Bool,
+  size: Int,
+  calls: List<ESite>,
+)
+
+/// A call as the walk of a bug reads it: the
+/// index of the item after it (its return
+/// address), the position of its line, its
+/// kind (types.sndl, `siteCall` and on), the
+/// label it lands at or -1, and the offsets
+/// from `rbp` of the words that hold a count
+/// of an object there. `marked`: a mark gave
+/// it; a call of a routine with none is left
+/// out of the tables. The last `2 * pairs`
+/// offsets are of words of a type variable,
+/// each with that of its descriptor. `own` is
+/// every word that holds a count there, as the
+/// tables have them (`ownOffsets`), or none when
+/// not known.
+pub data ESite = (at: Int, pos: Pos, kind: Int, land: Int,
+                  drops: List<Int>, marked: Bool,
+                  own: Option<List<Int>> = Some([]), pairs: Int = 0)
+
+// A move with an `xmm` register is `movq`; one
+// of two `xmm` registers is `movapd`, which
+// the processor does not wait for.
+fn xmmMove(i: Insn): Insn =
+  if i.op != Mov and i.op != Movq then return i
+  if i.args.size == 2 and i.args.all(a => a is OXmm(_)) then
+    return Insn(Movapd, i.args)
+  if i.op == Mov and i.args.any(a => a is OXmm(_)) then Insn(Movq, i.args)
+  else i
+
+/// Whether an instruction moves a register to
+/// itself.
+pub fn selfMove(i: Insn): Bool =
+  if i.op == Movapd and i.args.size == 2 then return i.args[0] == i.args[1]
+  if i.op != Mov or i.args.size != 2 then return false
+  match i.args[0]
+    OReg(a, sa) =>
+      match i.args[1]
+        OReg(b, sb) => a == b and isWord(sa) and isWord(sb)
+        _ => false
+    _ => false
+
+// The offsets from `rbp` of locations in the
+// frame; one in a register or with no word is
+// left out (it holds nothing across a call that
+// returns; `savedDrops` has the others).
+fn dropOffsets(fr: Frame, ls: List<Loc>): List<Int> =
+  var out: List<Int> = []
+  for l in ls
+    if inRegOnly(fr, l) then continue
+    let o = locOffset(fr, l)
+    if o < 0 then out .= push(o)
+  out
+
+// The same for words with their descriptors, two
+// offsets for each.
+fn pairOffsets(fr: Frame, ws: List<(Loc, Loc)>): List<Int> =
+  var out: List<Int> = []
+  for (w, d) in ws
+    if inRegOnly(fr, w) or inRegOnly(fr, d) then continue
+    let o = locOffset(fr, w)
+    let od = locOffset(fr, d)
+    if o < 0 and od != 0 then out = out + [o, od]
+  out
+
+// The owned words of a call as the tables have
+// them: the offset from `rbp` with the kind in
+// its low bits, and after one that a descriptor
+// decides the offset of that.
+fn ownOffsets(fr: Frame, ws: Option<List<OwnWord>>): Option<List<Int>> =
+  match ws
+    None => None
+    Some(xs) =>
+      var out: List<Int> = []
+      for x in xs
+        // a word in a register holds nothing
+        // across a call
+        if inRegOnly(fr, x.at) then continue
+        out .= push(locOffset(fr, x.at) + x.kind)
+        if x.kind == ownDesc then out .= push(locOffset(fr, x.desc))
+      Some(out)
+
+/// The processor's code of a function: the
+/// stack checked and the frame made, then each
+/// instruction with its locations in place (a
+/// move of a register to itself left out),
+/// then the stub of growth. With `regs` the
+/// linear scan places the locations; else each
+/// is a word of the frame.
+pub fn emitWith(f: MFn, regs: Bool): Emitted = emitFor(f, regs, x64Set, true)
+
+// The items of a function with each location in
+// its place. A location with a register and a home
+// is written to both, and its register is read
+// again where the scan says. The registers that
+// the walk of a bug drops are saved before the
+// call that raises it.
+fn placed(f: MFn, fr: Frame, sc: Scan): List<MItem> =
+  var out: List<MItem> = []
+  // the last mark, and whether what it drops is in
+  // a register only
+  var mark = 0
+  var held = false
+  // what is read again before the next item that is
+  // not the mark of a call's site
+  var again = -1
+  let twice = not sc.again.isEmpty
+  let p0 = Pos(0, 0)
+  for (n, it) in f.items.indexed
+    if again >= 0 and not (it is MSite(_)) then
+      readAgain(fr, sc, !out, again)
+      again = -1
+    match it
+      MI(i, at) if not isPoll(i) =>
+        if held and raisesBug(f.items, n) then
+          let (ms, _, _) = savedDrops(fr, f.info[mark])
+          for m in ms
+            out .= push(MI(raised(m), at))
+        var args = i.args.map(a => MX(operand(fr, a)))
+        // a word to write to the home as well
+        var to = 0
+        if twice and args.size > 0 and firstUse(i.op) != 1 then
+          match i.args[0]
+            ML(l, _) =>
+              if locReg(fr, l) >= 0 and not inRegOnly(fr, l) then
+                let o = locOffset(fr, l)
+                if sc.homeOnly[n] then args[0] = homeAt(o) else to = o
+            _ => ()
+        let r = if to != 0 then args[0] else MX(OImm(0))
+        out .= push(MI(floatMove(MInsn(i.op, args)), at))
+        if to != 0 then out .= push(MI(floatMove(MInsn(Mov, [homeAt(to), r])), at))
+      MAlign(k) =>
+        if k < 0 and -1 - k < f.info.size then
+          mark = -1 - k
+          held = walked(f.info[mark]).any(l => inRegOnly(fr, l))
+        out .= push(it)
+      _ => out .= push(it)
+    if twice and sc.again[n] >= 0 then again = sc.again[n]
+  if again >= 0 then readAgain(fr, sc, !out, again)
+  out
+
+fn raised(i: Insn): MInsn = MInsn(i.op, i.args.map(a => MX(a)))
+
+fn homeAt(off: Int): MOpnd = MX(OMem(Mem(5, -1, 1, off), B8))
+
+fn floatMove(i: MInsn): MInsn =
+  if i.op != Mov and i.op != Movq then return i
+  let x = i.args.any(a => a is MX(OXmm(_)))
+  if not x then return i
+  if i.args.all(a => a is MX(OXmm(_))) then MInsn(Movapd, i.args)
+  else MInsn(Movq, i.args)
+
+fn readAgain(fr: Frame, sc: Scan, out: !List<MItem>, first: Int) =
+  var k = first
+  while k >= 0
+    let r = sc.reg[sc.loc[k]]
+    if r >= 0 then
+      let to = if r >= 16 and r < 64 then OXmm(XReg(r - 16))
+        else OReg(Reg(r), B8)
+      out .= push(MI(floatMove(MInsn(Mov,
+        [MX(to), homeAt(fr.off[sc.loc[k]])])), Pos(0, 0)))
+    k = sc.next[k]
+
+// Which words of the frame, by their place below
+// rbp, code may write through an address.
+fn fixedWords(fr: Frame, sc: Scan): List<Bool> =
+  var out: List<Bool> = List.repeat(false, fr.size / 8 + 1)
+  for (id, p) in sc.pinned.indexed
+    let k = (0 - fr.off[id]) / 8
+    if p and k > 0 and k < out.size then out[k] = true
+  out
+
+/// The same with the registers of `set`, and
+/// with the stub of growth only when `stub`:
+/// ARM64 has one of its own (arm64.sndl).
+pub fn emitFor(f0: MFn, regs: Bool, set: RegSet, stub: Bool): Emitted =
+  // a routine with no location is written by hand
+  let ours = regs and f0.framed
+    and (not f0.valWords.isEmpty or not f0.slotWords.isEmpty or f0.temps > 0)
+  let (its0, late) = if ours then stubsLast(f0) else (f0.items, f0.items.size)
+  var f = if ours then f0 with (items: its0) else f0
+  let fr = placeLocations(f, regs, set, late)
+  match fr.scan
+    Some(sc) if ours =>
+      let its = placed(f, fr, sc)
+      f = f with (items: tidy(its, fixedWords(fr, sc), f.gives))
+    _ => ()
+  let check = f.framed and (not regs or checksStack(fr))
+  var items: List<Item> = []
+  var pos: List<Pos> = []
+  var sts: List<(Int, SiteKind)> = []
+  var calls: List<ESite> = []
+  // what the calls read, by the mark before
+  // them
+  var kind = siteCall
+  var land = -1
+  var drops: List<Int> = []
+  var pairs = 0
+  var marked = false
+  // the last mark, and whether what it drops is in
+  // a register
+  var mark = 0
+  var held = false
+  // not known before the first mark
+  var own: Option<List<Int>> = None
+  let p0 = Pos(0, 0)
+  if f.framed then
+    for it in prologue(f, fr.size, check)
+      items .= push(it)
+      pos .= push(p0)
+  // the last items that may be joined with the
+  // next (peep.sndl)
+  var run = 0
+  // the checks of the loops: the label of each
+  // call, that it goes back to, and what the walk
+  // reads there
+  var polls: List<(Int, ESite)> = []
+  let (_, lastLabel) = checkLabels(f)
+  for (n, it) in f.items.indexed
+    match it
+      MI(i, at) if isPoll(i) =>
+        let l = lastLabel + 1 + 2 * polls.size
+        for x in pollCheck(l)
+          items .= push(x)
+          pos .= push(at)
+        run = 0
+        polls .= push((l, ESite(0, at, kind, land, drops, marked, own, pairs)))
+      MI(i, at) =>
+        // the registers the walk of a bug reads
+        var ds = drops
+        var np = pairs
+        if held and raisesBug(f.items, n) then
+          // the moves that save them are in place
+          let (_, ws, k) = savedDrops(fr, f.info[mark])
+          ds = ws
+          np = k
+        let x = xmmMove(Insn(i.op, i.args.map(a => operand(fr, a))))
+        if not selfMove(x) then
+          putInsn(!items, !pos, !run, x, at, f.items, n)
+          if x.op == Call or x.op == CallInd then
+            calls .= push(ESite(items.size, at, kind, land, ds, marked, own,
+              np))
+      MLabel(l) =>
+        beforeLabel(!items, !pos, run, l)
+        items .= push(ILabel(l))
+        pos .= push(p0)
+        run = 0
+      MAlign(n) =>
+        run = 0
+        if n < 0 then
+          let k = -1 - n
+          if k < f.info.size then
+            let si = f.info[k]
+            mark = k
+            held = walked(si).any(l => inRegOnly(fr, l))
+            kind = si.kind
+            land = si.land
+            let ws = pairOffsets(fr, si.words)
+            drops = dropOffsets(fr, si.drops) + ws
+            pairs = ws.size / 2
+            own = ownOffsets(fr, si.own)
+            marked = true
+        else
+          items .= push(IAlign(n))
+          pos .= push(p0)
+      MSite(sk) =>
+        sts .= push((items.size, sk))
+        run = 0
+  for (l, site) in polls
+    for x in [ILabel(l), IInsn(Insn(Call, [OSym(pollSym)])),
+        IInsn(Insn(Jmp, [OLabel(l + 1)]))]
+      items .= push(x)
+      pos .= push(site.pos)
+    calls .= push(site with (at: items.size - 1))
+  if check and stub then
+    for it in growStub(f, fr.size)
+      items .= push(it)
+      pos .= push(p0)
+      match it
+        IInsn(x) =>
+          if x.op == Call then
+            calls .= push(ESite(items.size, p0, siteGrow, -1, [], true))
+        _ => ()
+  Emitted(items, pos, sts, check, fr.size, calls)
+
+/// The processor's items of a function and
+/// the position of the line of each, with the
+/// registers of the linear scan.
+pub fn emit(f: MFn): (List<Item>, List<Pos>) =
+  let e = emitWith(f, true)
+  (e.items, e.pos)
+
+/// The call sites of a function, in order:
+/// the index among the processor's items of
+/// the item after each call, and its kind.
+pub fn sites(f: MFn): List<(Int, SiteKind)> = emitWith(f, true).sites
+
+/// A line on the places of a function's
+/// locations, for `mach`: how many are in
+/// registers and how many in the frame, the
+/// size of the frame, and whether every
+/// location is in the frame.
+pub fn placesText(f: MFn): Str =
+  let fr = placeLocations(f, true)
+  var inReg = 0
+  for r in fr.reg
+    if r >= 0 then inReg += 1
+  let flat = if fr.flat then ", all in the frame" else ""
+  let check = if f.framed and checksStack(fr) then "" else ", no check"
+  "; places: {inReg} in registers, frame {fr.size} bytes{flat}{check}"

@@ -1,0 +1,283 @@
+// compiler/machine/src/machine/stubs.sndl
+// The calls that raise a bug, out of the way. The
+// lowering writes a check as a jump over the call:
+//
+//   jno ok
+//   call sndl_overflow
+//   ud2
+// ok:
+//
+// Here it becomes a jump to the call, which goes
+// after the last instruction of the function:
+//
+//   jo ok
+//   ...
+// ok:
+//   call sndl_overflow
+//   ud2
+//
+// So the code that runs has no label there, and
+// the passes that look at one run of
+// instructions (tidy.sndl) see it as one.
+//
+// The call for an item that the code in place
+// does not find goes there too, with a jump back:
+//
+//   jmp done
+// bad:
+//   call rtArrIndex
+// done:
+//
+// and so does the code before it that finds the item
+// in a slice.
+//
+// Before that, a jump to a jump goes to its end,
+// and `jl a; jmp b; a:` becomes `jge b`.
+
+import sndl/x64
+import sndl/x64 { Op }
+
+// How far the end of such a call may be.
+let stubMost: Int = 24
+
+// The same for the code that finds an item.
+let rareMost: Int = 48
+
+// The item after the `ud2` that ends the run from
+// item `k` on, or -1 when a label, a jump or
+// another end comes first.
+fn runEnd(items: List<MItem>, k: Int): Int =
+  var j = k
+  while j < items.size and j < k + stubMost
+    match items[j]
+      MI(i, _) =>
+        match i.op
+          Ud2 => return j + 1
+          Jmp => return -1
+          Jcc(_) => return -1
+          JmpInd => return -1
+          Ret => return -1
+          _ => ()
+      MLabel(_) => return -1
+      MSite(kind) => if kind != SkPlain then return -1
+      MAlign(n) => if n >= 0 then return -1
+    j += 1
+  -1
+
+// Whether an instruction calls a function that
+// gives an item, which `quickCall` (vops.sndl)
+// also reads in place.
+fn findsItem(i: MInsn): Bool =
+  if i.op != Call then return false
+  match i.args[0]
+    MX(OSym(s)) =>
+      s.endsWith(":rtArrIndex") or s.endsWith(":rtArrStore")
+        or s.endsWith(":rtArrStoreIn")
+        or s.endsWith(":rtListIndex") or s.endsWith(":rtBytesIndex")
+    _ => false
+
+// Whether an instruction asks if an object is a
+// slice (`quickSlice` of vops.sndl).
+fn asksSlice(i: MInsn): Bool =
+  if i.op != Cmp then return false
+  match i.args[1]
+    MX(OImm(n)) => n / 4096 == sliceKind
+    _ => false
+
+// The place of label `l`, when from item `k` on up
+// to it the code only gets an item by a call, or
+// from a slice before that; else -1. It is entered
+// only by its labels and left only at its end or by
+// its jumps, so it can move as one piece.
+fn rareEnd(items: List<MItem>, k: Int, l: Int): Int =
+  var found = false
+  var slice = false
+  var j = k
+  while j < items.size and j < k + rareMost
+    match items[j]
+      MI(i, _) =>
+        if findsItem(i) then found = true
+        if asksSlice(i) then slice = true
+        match i.op
+          Ud2 => return -1
+          Jmp =>
+            // the end of the code for a slice
+            if not slice or i.args[0] != lbl(l) or j + 1 >= items.size
+                or not (items[j + 1] is MLabel(_)) then return -1
+            slice = false
+            j += 1
+          Jcc(_) => if not slice then return -1
+          JmpInd => return -1
+          Ret => return -1
+          _ => ()
+      MLabel(m) => return if m == l and found then j else -1
+      MSite(kind) => if kind != SkPlain then return -1
+      MAlign(n) => if n >= 0 then return -1
+    j += 1
+  -1
+
+// Counts what names each label: a jump, an
+// address, or a place where a bug lands.
+fn labelUses(items: List<MItem>, info: List<SiteInfo>, top: Int): List<Int> =
+  var n: List<Int> = List.repeat(0, top + 1)
+  for it in items
+    match it
+      MI(i, _) =>
+        for a in i.args
+          match a
+            MX(OLabel(l)) => if l >= 0 and l <= top then n[l] += 1
+            _ => ()
+      MSite(SkPad(l)) => if l >= 0 and l <= top then n[l] += 2
+      MSite(SkCatch(l)) => if l >= 0 and l <= top then n[l] += 2
+      _ => ()
+  for si in info
+    if si.land >= 0 and si.land <= top then n[si.land] += 2
+  n
+
+// Whether a compare of floats is just before: its
+// flags do not turn the same way on ARM64.
+fn afterFloats(out: List<MItem>): Bool =
+  var k = out.size - 1
+  while k >= 0 and k >= out.size - 4
+    match out[k]
+      MI(i, _) => if i.op == Ucomisd then return true
+      _ => ()
+    k -= 1
+  false
+
+// The label a jump at item `k` goes to, past marks
+// that say nothing of a jump; or -1.
+fn jumpAt(items: List<MItem>, k0: Int): Int =
+  var k = k0
+  while k < items.size
+    match items[k]
+      MI(MInsn(Jmp, [MX(OLabel(l))]), _) => return l
+      MI(_, _) => return -1
+      MSite(_) => return -1
+      _ => ()
+    k += 1
+  -1
+
+// How many jumps in a row are followed.
+let jumpsMost: Int = 8
+
+// The items with each jump to a jump at its end,
+// with no jump over a jump, and without the labels
+// that nothing names then.
+fn straight(items: List<MItem>, info: List<SiteInfo>, top: Int): List<MItem> =
+  let n = items.size
+  // where a jump to each label ends
+  var next: List<Int> = List.repeat(-1, top + 1)
+  for (k, it) in items.indexed
+    match it
+      MLabel(l) => next[l] = jumpAt(items, k + 1)
+      _ => ()
+  fn last(l0: Int): Int =
+    var l = l0
+    var k = 0
+    while k < jumpsMost and next[l] >= 0
+      l = next[l]
+      k += 1
+    if k == jumpsMost then l0 else l
+  var out: List<MItem> = []
+  var i = 0
+  while i < n
+    let it = items[i]
+    match it
+      MI(MInsn(Jcc(c), [MX(OLabel(l))]), at) =>
+        if i + 2 < n and items[i + 2] == MLabel(l) and not afterFloats(out) then
+          match items[i + 1]
+            MI(MInsn(Jmp, [MX(OLabel(m))]), _) =>
+              out .= push(MI(MInsn(Jcc(x64.negate(c)), [lbl(last(m))]), at))
+              i += 2
+              continue
+            _ => ()
+        out .= push(MI(MInsn(Jcc(c), [lbl(last(l))]), at))
+      MI(MInsn(Jmp, [MX(OLabel(l))]), at) =>
+        out .= push(MI(MInsn(Jmp, [lbl(last(l))]), at))
+      _ => out .= push(it)
+    i += 1
+  // a label that nothing names, and a jump that
+  // nothing reaches
+  let named = labelUses(out, info, top)
+  var kept: List<MItem> = []
+  var ended = false
+  for it in out
+    match it
+      MLabel(l) =>
+        if named[l] == 0 then continue
+        ended = false
+      MI(x, _) =>
+        if ended and x.op == Jmp then continue
+        ended = x.op == Jmp
+      _ => ()
+    kept .= push(it)
+  // the highest label stays: the checks of the
+  // stack count on from it (`checkLabels`)
+  if named[top] == 0 then kept .= push(MLabel(top))
+  kept
+
+/// The items of a function with its raising calls
+/// after the rest, and how many come before those.
+pub fn stubsLast(f: MFn): (List<MItem>, Int) =
+  var top = -1
+  for it in f.items
+    match it
+      MLabel(l) => if l > top then top = l
+      _ => ()
+  if top < 0 then return (f.items, f.items.size)
+  let items = straight(f.items, f.info, top)
+  let n = items.size
+  let named = labelUses(items, f.info, top)
+  var out: List<MItem> = []
+  var late: List<MItem> = []
+  // the last mark, which the calls after it read
+  var mark = MAlign(0)
+  var i = 0
+  while i < n
+    let it = items[i]
+    let known = mark != MAlign(0) or f.info.isEmpty
+    match it
+      MI(MInsn(Jcc(c), [MX(OLabel(l))]), at) =>
+        let e = runEnd(items, i + 1)
+        if e > 0 and e < n and items[e] == MLabel(l) and named[l] == 1
+            and known and not afterFloats(out) then
+          out .= push(MI(MInsn(Jcc(x64.negate(c)), [lbl(l)]), at))
+          late .= push(MLabel(l))
+          if mark != MAlign(0) then late .= push(mark)
+          mark = moveLate(items, i + 1, e, mark, !out, !late)
+          i = e + 1
+          continue
+      MI(MInsn(Jmp, [MX(OLabel(l))]), at) =>
+        let e = if known and i + 1 < n and items[i + 1] is MLabel(_) then
+          rareEnd(items, i + 2, l) else -1
+        if e > 0 then
+          late .= push(items[i + 1])
+          if mark != MAlign(0) then late .= push(mark)
+          mark = moveLate(items, i + 2, e, mark, !out, !late)
+          late .= push(it)
+          i = e
+          continue
+      MAlign(k) => if k < 0 then mark = it
+      _ => ()
+    out .= push(it)
+    i += 1
+  let k = out.size
+  (if late.isEmpty then items else out + late, k)
+
+// Puts the items from `k` to `e` after the rest. A
+// mark among them counts where it was, too. Gives
+// the last mark.
+fn moveLate(items: List<MItem>, from: Int, e: Int, mark0: MItem,
+            out: !List<MItem>, late: !List<MItem>): MItem =
+  var mark = mark0
+  var k = from
+  while k < e
+    late .= push(items[k])
+    match items[k]
+      MAlign(_) =>
+        mark = items[k]
+        out .= push(mark)
+      _ => ()
+    k += 1
+  mark

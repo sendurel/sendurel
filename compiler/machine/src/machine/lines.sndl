@@ -1,0 +1,1527 @@
+// compiler/machine/src/machine/lines.sndl
+// The lines of a block: values bound, slots,
+// jumps to labels, branches, switches, and the
+// rounds of a `for`.
+
+import sndl/form
+import sndl/form {
+  APat, Arm, Atom, BParam, BindHow, CapKind, Exits, FClass, FLine, FTarget,
+  FType, FUnit, LabelKind, Lit, Val,
+}
+import sndl/x64
+import sndl/x64 { Cond, Op, Size }
+
+/// Lowers one line.
+pub fn lowerLine(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                 l: FLine) =
+  s.lent = false
+  if s.g.copies then noteLine(ux, !s, !out, !data, l)
+  match l
+    LBind(_, _, x, _, _) => lentBegin(!s, !out, lentCells(ux, x))
+    LCall(x, _, _, _) => lentBegin(!s, !out, lentCells(ux, x))
+    _ => ()
+  lineCode(ux, !s, !out, !data, l)
+  match l
+    LCall(_, _, _, _) => ()
+    LBecome(_, _, _) => ()
+    LStore(n, _, _) => markStored(ux, !s, !out, n)
+    LPut(pl, _, _) =>
+      markStored(ux, !s, !out, pl.slot)
+      lentEnd(!s, !out)
+    _ => lentEnd(!s, !out)
+  s.lent = false
+
+// The place of a line that may copy a value, put in
+// a word of the thread: the runtime counts a copy at
+// the place it finds there. A module of std says
+// none, so a copy in one counts at the line that
+// called it.
+fn noteLine(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, l: FLine) =
+  let may = match l
+    LBind(_, _, _, _, _) => true
+    LCall(_, _, _, _) => true
+    LPut(_, _, _) => true
+    LBecome(_, _, _) => true
+    LFor(_, _, _, _, _, _) => true
+    _ => false
+  let m = ux.p.mods[ux.mi]
+  if not may or s.at.line == 0 or m.pkg.startsWith("std/")
+      or m.pkg == "sndl/runtime" then
+    return
+  let place = strLit(!s.g, !data, "{m.path}:{s.at.line}")
+  ins(s, !out, Lea, [reg(0), rip(place)])
+  ins(s, !out, Mov, [threadWord(copyLineAt), reg(0)])
+
+fn lineCode(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, l: FLine) =
+  s.cfloat = false
+  s.wide = false
+  match l
+    LBind(_, v, x, xs, _) => bindVal(ux, !s, !out, !data, v, x, xs)
+    LSlot(n, a, _) =>
+      if ux.slotInd[n] then
+        // a cell that the units inside share: its
+        // words start at 8
+        let k = words(slotCls(ux, n))
+        // the cell of the last round of a loop:
+        // the frame's count of it dropped; the
+        // cell holds its value (its mask)
+        let own = countsOn and ux.cellTemp.has(n)
+        if own then dropCell(ux, !s, !out, n)
+        let mk = if own then cellMask(slotCls(ux, n)) else 0
+        // two words at least: a snapshot of a
+        // continuation keeps both (cont.sndl), or
+        // the four of a cell of case 1
+        ins(s, !out, Mov, [reg(7), imm(if k < 2 then 2 else if k > 2 then 4
+          else k)])
+        ins(s, !out, Mov, [reg(6), imm(header(1, kCell,
+          if k > 2 then 1 else 0, mk))])
+        callSym(s, !out, rtName("rtObj"))
+        if own then descCellBits(ux, !s, !out, n)
+        if countsOn then noteCell(!s, !out)
+        let ct = ux.cellTemp.get(n) orelse -1
+        if ct >= 0 then ins(s, !out, Mov, [tmp(ct), reg(0)])
+        ins(s, !out, Add, [reg(0), imm(8)])
+        ins(s, !out, Mov, [slotw(n, 0), reg(0)])
+      storeSlotAtom(ux, !s, !out, !data, n, a)
+    LStore(n, a, _) => storeSlotAtom(ux, !s, !out, !data, n, a)
+    LPut(pl, a, _) =>
+      if pl.path.isEmpty then storeSlotAtom(ux, !s, !out, !data, pl.slot, a)
+      else
+        // the value first, then the address of
+        // the place (its holders unshared), and
+        // its words there
+        let x = prep(ux, !s, !out, !data, a)
+        let c = srcCls(ux, x)
+        placeAddr(ux, !s, !out, !data, pl)
+        let ta = newTemp(!s)
+        ins(s, !out, Mov, [tmp(ta), reg(0)])
+        var w = 0
+        while w < words(c)
+          loadSrc(ux, !s, !out, !data, x, w, 1)
+          ins(s, !out, Mov, [reg(11), tmp(ta)])
+          ins(s, !out, Mov, [mem(11, 8 * w), reg(1)])
+          w += 1
+    LWrite(c, addr, off, a, _) =>
+      let sa = prep(ux, !s, !out, !data, a)
+      loadAtom(ux, !s, !out, !data, addr, 0, 11)
+      loadAtom(ux, !s, !out, !data, off, 0, 10)
+      ins(s, !out, Add, [reg(11), reg(10)])
+      loadSrc(ux, !s, !out, !data, sa, 0, 0)
+      ins(s, !out, Mov, [memAt(11, 0, sizeOf(c)), regAt(0, sizeOf(c))])
+    LJoin(j, _) =>
+      // the chain of handlers to put back at
+      // the join
+      keepChainFor(ux, !s, !out, j)
+    LWith(sy, a, _) =>
+      // a provider: a record on the chain of
+      // handlers, of kind 4, with the object
+      // and the number of its effect
+      let m = ux.p.mods[ux.mi]
+      let en = if sy >= 0 and sy < m.syms.size then m.syms[sy].name else "?"
+      let ws = argWords(ux, !s, !out, !data, a, 1)
+        + [WSrc(SAtom(ALit(Lit("int", "{methodId(!s.g, "eff:" + en)}"))), 0)]
+      passAndCall(ux, !s, !out, !data, ws, 0, sym(rtName("rtProvide")), false)
+    LHold(a, _) => holdAtom(ux, !s, !out, !data, a)
+    LRelease(a, _) => releaseAtom(ux, !s, !out, !data, a)
+    LNotBuilt(what, _) =>
+      noteNotBuilt(!s.g, what)
+      // a key path is made, as stage 2 makes it;
+      // what reads it (`get`) is not built
+      if what != "a key path" then
+        raiseText(ux, !s, !out, !data, "not built: " + what)
+    LJump(to, vals, _) =>
+      goto(ux, !s, !out, !data, to, vals.map(a => SAtom(a)))
+    LCall(v, done, xs, _) =>
+      let t0 = newTemps(!s, 2)
+      match callResultCls(ux, !s, !out, !data, v, xs)
+        Some(c) =>
+          let t = keepResult(!s, !out, t0, c)
+          lentEnd(!s, !out)
+          goto(ux, !s, !out, !data, done, [SLoc(LT(t), c)])
+        None =>
+          // not a call: the value of the line
+          let r = newVal(ux, !s, !out, !data, v)
+          lentEnd(!s, !out)
+          goto(ux, !s, !out, !data, done, [r])
+    LBecome(v, done, _) =>
+      // the address of a cell that threads share: the
+      // frame stays, to mark what the call stores
+      let cells = lentCells(ux, v)
+      let stays = newLabel(!s)
+      whenShared(!s, !out, cells, stays)
+      // it stays too for a path that a snapshot of a
+      // continuation has to know (pathNote)
+      let paths = lendsPath(v) or not openSlots(ux).isEmpty
+      if paths then
+        ins(s, !out, Cmp, [threadWord(224), imm(0)])
+        ins(s, !out, Jcc(CNE), [lbl(stays)])
+      s.tails = true
+      let left = tailCall(ux, !s, !out, !data, v, done)
+      s.tails = false
+      if left and cells.isEmpty and not paths then return
+      label(!out, stays)
+      lentBegin(!s, !out, cells)
+      // a function of the runtime or of C: its
+      // frame ends before the next step
+      let t0 = newTemps(!s, 2)
+      // the callee's exits are this function's:
+      // they pass on with their number
+      let px = Exits([], rest: form.labelRest)
+      let c = evalVal(ux, !s, !out, !data, v, px)
+      let t = keepResult(!s, !out, t0, c)
+      lentEnd(!s, !out)
+      goto(ux, !s, !out, !data, done, [SLoc(LT(t), c)])
+    LBr(_, a, yes, no, _) =>
+      let sa = prep(ux, !s, !out, !data, a)
+      loadSrc(ux, !s, !out, !data, sa, 0, 0)
+      ins(s, !out, Test, [regAt(0, x64.B1), regAt(0, x64.B1)])
+      let ln = newLabel(!s)
+      ins(s, !out, Jcc(x64.CE), [lbl(ln)])
+      gotoTarget(ux, !s, !out, !data, yes)
+      label(!out, ln)
+      gotoTarget(ux, !s, !out, !data, no)
+    LSwitch(_, a, arms, _) => lowerSwitch(ux, !s, !out, !data, a, arms)
+    // the value the text has a place for is left
+    // out, as on the interpreter
+    LFail(msg, _, _) => raiseText(ux, !s, !out, !data,
+      msg.replace(" \{}", "").replace("\{}", ""))
+    LLoop(body, inits, _) =>
+      keepChainFor(ux, !s, !out, body)
+      gotoPlain(ux, !s, !out, !data, body, inits.map(a => SAtom(a)))
+    LFor(body, src, end, inits, xs, _) =>
+      keepChainFor(ux, !s, !out, body)
+      lowerFor(ux, !s, !out, !data, body, src, end, inits, xs)
+    LDefer(pads, _) => padPush(ux, !s, !out, pads.bug)
+    LUse(n, a, pads, _) =>
+      let sa = prep(ux, !s, !out, !data, a)
+      copyTo(ux, !s, !out, !data, n, sa)
+      padPush(ux, !s, !out, pads.bug)
+    LCleanup(a, bug, _, _) =>
+      // a `defer` block: its function, called;
+      // on the way out of its region
+      if not bug then
+        let _ = callValue(ux, !s, !out, !data, a, [], form.noExits())
+      else
+        // in the walk of a bug: under a catcher
+        let sa = prep(ux, !s, !out, !data, a)
+        loadSrc(ux, !s, !out, !data, sa, 0, 6)
+        ins(s, !out, Mov, [reg(11), mem(6, 8)])
+        ins(s, !out, Mov, [reg(7), mem(11, 16)])
+        cleanupInWalk(!s, !out)
+    LClose(a, bug, _, _) =>
+      // a resource: its `close`, unless it moved
+      // away (a slot of none)
+      let sa = prep(ux, !s, !out, !data, a)
+      // a resource data or a collection that holds
+      // resources: the closer of its type
+      // (closers.sndl)
+      let cl = closerOf(ux, !s, a)
+      if cl != "" then
+        // (a record of plain numbers holds none)
+        let two = words(srcCls(ux, sa)) == 2
+        let t0 = newTemp(!s)
+        let t1 = newTemp(!s)
+        loadSrc(ux, !s, !out, !data, sa, 0, 0)
+        ins(s, !out, Mov, [tmp(t0), reg(0)])
+        if two then
+          loadSrc(ux, !s, !out, !data, sa, 1, 0)
+          ins(s, !out, Mov, [tmp(t1), reg(0)])
+        closeThrough(!s, !out, cl, two, t0, t1, bug)
+        return
+      // a data that holds none
+      if recordOf(ux, a) is Some(pd) then
+        if pd.d.kind == form.DData then return
+      loadSrc(ux, !s, !out, !data, sa, 0, 0)
+      let skip = newLabel(!s)
+      ins(s, !out, Test, [reg(0), reg(0)])
+      ins(s, !out, Jcc(x64.CE), [lbl(skip)])
+      if not bug then
+        let _ = callDot(ux, !s, !out, !data, a, "close", [], form.noExits())
+      else
+        // in the walk of a bug: under a catcher
+        ins(s, !out, Mov, [reg(6), reg(0)])
+        ins(s, !out, Mov, [reg(11), reg(0)])
+        ins(s, !out, Mov, [reg(10), imm(methodId(!s.g, "close"))])
+        callSym(s, !out, "sndl_find")
+        ins(s, !out, Mov, [reg(7), reg(11)])
+        cleanupInWalk(!s, !out)
+      label(!out, skip)
+    LAbort(a, bug, _, _) =>
+      // a generator that a loop left while it
+      // waits: its cleanups run (sndl_co_abort)
+      let t = genTempOf(ux, a)
+      if bug and t >= 0 then
+        if seqWalk(ux, a) is Some(_) then
+          // a walk of a list drops the list
+          ins(s, !out, Mov, [reg(11), tmp(t + 2)])
+          callSym(s, !out, "sndl_dec")
+        abortInWalk(!s, !out, t)
+      else if t >= 0 then
+        // on the way out of an exit: what the
+        // exit carries (rax, rcx, rdx) is kept
+        let k = newTemp(!s)
+        let _ = newTemp(!s)
+        let _ = newTemp(!s)
+        ins(s, !out, Mov, [tmp(k), reg(0)])
+        ins(s, !out, Mov, [tmp(k + 1), reg(1)])
+        ins(s, !out, Mov, [tmp(k + 2), reg(2)])
+        // the bugs of its cleanups, or 0
+        let bugs = newTemp(!s)
+        ins(s, !out, Mov, [tmp(bugs), imm(0)])
+        let ran = newLabel(!s)
+        let done = newLabel(!s)
+        if seqWalk(ux, a) is Some(_) then
+          // a walk of a list drops the list
+          let gen = newLabel(!s)
+          ins(s, !out, Mov, [reg(11), tmp(t + 2)])
+          ins(s, !out, Test, [reg(11), reg(11)])
+          ins(s, !out, Jcc(x64.CE), [lbl(gen)])
+          callSym(s, !out, "sndl_dec")
+          ins(s, !out, Jmp, [lbl(done)])
+          label(!out, gen)
+        ins(s, !out, Mov, [reg(7), tmp(t)])
+        ins(s, !out, Cmp, [mem(7, 40), imm(0)])
+        ins(s, !out, Jcc(x64.CNE), [lbl(ran)])
+        callSym(s, !out, "sndl_co_abort")
+        ins(s, !out, Mov, [tmp(bugs), reg(1)])
+        label(!out, ran)
+        ins(s, !out, Mov, [reg(7), tmp(t)])
+        callSym(s, !out, rtName("rtGenDrop"))
+        raiseBugs(!s, !out, bugs)
+        label(!out, done)
+        // the frame holds neither now
+        ins(s, !out, Mov, [tmp(t), imm(0)])
+        ins(s, !out, Mov, [tmp(t + 2), imm(0)])
+        ins(s, !out, Mov, [reg(0), tmp(k)])
+        ins(s, !out, Mov, [reg(1), tmp(k + 1)])
+        ins(s, !out, Mov, [reg(2), tmp(k + 2)])
+    _ =>
+      let what = lineWord(l)
+      noteNotBuilt(!s.g, what)
+      raiseText(ux, !s, !out, !data, "not built: " + what)
+
+fn lineWord(l: FLine): Str =
+  match l
+    LUse(_, _, _, _) => "`use`"
+    LDefer(_, _) => "`defer`"
+    LClose(_, _, _, _) => "`close`"
+    LCleanup(_, _, _, _) => "a cleanup"
+    LAbort(_, _, _, _) => "`abort`"
+    LWith(_, _, _) => "`with`"
+    LSupervise(_, _) => "`supervise`"
+    LTaskScope(_, _) => "tasks"
+    _ => "a line"
+
+// The words of an atom into a slot.
+fn storeSlotAtom(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                 n: Int, a: Atom) =
+  let k = words(slotCls(ux, n))
+  let sa = prep(ux, !s, !out, !data, a)
+  let ka = words(srcCls(ux, sa))
+  // a value put in a slot may have other
+  // holders, unless a push in place made it
+  let fresh = match a
+    AVal(v) => ux.pushCalls.has(v) or ux.ownUpdates.has(v)
+    _ => false
+  if k == 1 and ka == 1 and not fresh and isPtr(slotCls(ux, n))
+      and not countsOn then
+    loadSrc(ux, !s, !out, !data, sa, 0, 0)
+    markShared(!s, !out)
+  if ka >= 2 and k == 1 then
+    boxSrcAs(ux, !s, !out, !data, sa, true)
+    storeSlot(ux, s, !out, n, 0, 0)
+    return
+  if k > 2 then return storeSlotWide(ux, !s, !out, !data, n, sa)
+  // a pair that came boxed (the value of an
+  // exit, a word of a type variable): its two
+  // words
+  if ka == 1 and k == 2 and countsOn and exitTemp(ux, sa) >= 0 then
+    // the box of an exit's pair is taken apart
+    loadSrc(ux, !s, !out, !data, sa, 0, 0)
+    unboxResult(!s, !out, 2)
+    callSym(s, !out, "sndl_dec")
+    storeSlot(ux, s, !out, n, 1, 1)
+    storeSlot(ux, s, !out, n, 0, 0)
+    return
+  if ka == 1 and k == 2 then
+    loadSrc(ux, !s, !out, !data, sa, 0, 11)
+    ins(s, !out, Mov, [reg(0), mem(11, 8)])
+    storeSlot(ux, s, !out, n, 0, 0)
+    loadSrc(ux, !s, !out, !data, sa, 0, 11)
+    ins(s, !out, Mov, [reg(0), mem(11, 16)])
+    storeSlot(ux, s, !out, n, 1, 0)
+    return
+  var w = 0
+  while w < k
+    loadSrc(ux, !s, !out, !data, sa, w, 0)
+    storeSlot(ux, s, !out, n, w, 0)
+    w += 1
+
+// A source into a slot of three or four words: a
+// source of one word is the record's object, read
+// where it is, and dropped when an exit gave it.
+fn storeSlotWide(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                 n: Int, x: Src) =
+  let c = slotCls(ux, n)
+  let kx = words(srcCls(ux, x))
+  if kx == 1 then loadSrc(ux, !s, !out, !data, x, 0, 11)
+  // the words of a cell are at the address the
+  // slot holds
+  let ind = ux.slotInd[n]
+  if ind then ins(s, !out, Mov, [reg(10), slotw(n, 0)])
+  var w = 0
+  while w < words(c)
+    let to = if ind then mem(10, 8 * w) else slotw(n, w)
+    match x
+      _ if kx == 0 => ins(s, !out, Mov, [to, imm(0)])
+      _ if kx == 1 =>
+        moveWord(s, !out, to, mem(11, 8 + 8 * w))
+      SAtom(AVal(m)) => moveWord(s, !out, to, val(m, w))
+      SLoc(l, _) =>
+        moveWord(s, !out, to, ML(locWord(l, w), x64.B8))
+      _ =>
+        loadSrc(ux, !s, !out, !data, x, w, 0)
+        ins(s, !out, Mov, [to, reg(0)])
+    w += 1
+  if countsOn and exitTemp(ux, x) >= 0 then
+    ins(s, !out, Mov, [reg(11), tmp(exitTemp(ux, x))])
+    callSym(s, !out, "sndl_dec")
+
+/// The class of the value of a line.
+pub fn valClsOf(ux: Ux, v: Val): FClass =
+  match v
+    VCall(f, _) =>
+      match f
+        AVal(n) =>
+          match ux.u.vals[n].ty
+            TFn(_, r, _, _) =>
+              typeCls(ux, r)
+            _ => CWord
+        ASym(sy) =>
+          match target(ux.p, ux.mi, sy)
+            TgUnit(u) => unitAt(ux.p, u).cls
+            TgGiven(_) => CPtr
+            TgHostGiven(_) => CPtr
+            TgBuiltin(k) =>
+              let cu = ux.p.unitIx.get(k) orelse -1
+              if cu >= 0 then unitAt(ux.p, cu).cls else CWord
+            _ => CWord
+        _ => CWord
+    _ => CWord
+
+/// The class of a type, where it decides;
+/// else a word.
+pub fn typeCls(ux: Ux, t: form.FType): FClass = typeClsIn(ux, ux.mi, t)
+
+/// The class of a type of module `mi`.
+pub fn typeClsIn(ux: Ux, mi: Int, t: form.FType): FClass =
+  let m = ux.p.mods[mi]
+  match form.typeClass(m.syms, t)
+    Some(c) => c
+    None =>
+      match t
+        TNamed(sy, _, _) =>
+          if sy >= 0 and sy < m.syms.size then
+            let d = declNo(ux.p, m.syms[sy])
+            if d >= 0 then
+              // a record of two fields, one of them
+              // of two words itself, is an object
+              let c = ux.p.decls[d].d.cls
+              if words(c) != 2 then return c
+              return match heldForm(ux.p, mi, t)
+                TTuple(_) => c
+                _ => CPtr
+          CWord
+        // a pair with a part of a type of the
+        // program is two words as well
+        TTuple([a, b]) =>
+          if a is TUnknown or b is TUnknown then return CWord
+          let ca = form.partClass(typeClsIn(ux, mi, a))
+          let cb = form.partClass(typeClsIn(ux, mi, b))
+          if form.isWordClass(ca) and form.isWordClass(cb) then CPair(ca, cb)
+          else CPtr
+        TBorrow(x) => typeClsIn(ux, mi, x)
+        TInOut(x) => typeClsIn(ux, mi, x)
+        _ => CWord
+
+// ---- binding a value ----
+
+// Binds a value, and notes one that is fixed data
+// (fixedWord): a descriptor, or a given that the
+// runtime supplies or that is derived.
+fn bindVal(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, v: Int,
+           x: Val, xs: Exits) =
+  s.makes = ""
+  bindMade(ux, !s, !out, !data, v, x, xs)
+  if v < 0 then return
+  let w = match x
+    VOp(op, _, _) => if op == "type" or op == "given" then s.makes else ""
+    VCall(_, _) => s.makes
+    VAtom(a) => fixedWord(ux, s, SAtom(a))
+    _ => ""
+  if w != "" then s.fixed = s.fixed with [v: w]
+
+// Binds a value: a call with its exits, or a
+// value made here.
+fn bindMade(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, v: Int,
+            x: Val, xs: Exits) =
+  s.cfloat = match x
+    VCall(_, _) =>
+      if v >= 0 then
+        match valCls(ux, v)
+          CFloat(b) => b == 8
+          _ => false
+      else false
+    _ => false
+  s.wide = v >= 0 and words(valCls(ux, v)) >= 2
+  match x
+    VArith(op, c, args) =>
+      match c
+        CFloat(fb) =>
+          if floatInPlace(ux, !s, !out, !data, v, op, fb, args) then return
+        _ => ()
+    _ => ()
+  if bindWide(ux, !s, !out, !data, v, x) then return
+  let own = ux.pushCalls.get(v) orelse ""
+  if own != "" then
+    let atoms = match x
+      VCall(_, args) => args.map(a => a.a)
+      VDot(_, _, args) => args.map(a => a.a)
+      _ => []
+    let n = if own == "rtListPushOwn" or own == "rtListAppendOwn" then 2
+      else 3
+    if atoms.size >= n then
+      let c = rtCall(ux, !s, !out, !data, own, atoms.take(n), xs)
+      storeResultConv(ux, !s, !out, !data, v, c)
+      return
+  if ux.ownUpdates.has(v) then
+    match x
+      VUpdate(recv, name, a) =>
+        let c = update(ux, !s, !out, !data, recv, name, a, true)
+        storeResultConv(ux, !s, !out, !data, v, c)
+        return
+      _ => ()
+  let rec = ux.fieldChecks.get(v) orelse -1
+  if rec >= 0 then
+    // the field of a record another holds is
+    // held by that one too
+    let r = newVal(ux, !s, !out, !data, x)
+    copyTo(ux, !s, !out, !data, v, r)
+    let skip = newLabel(!s)
+    ins(s, !out, Mov, [reg(0), val(rec, 0)])
+    ins(s, !out, Cmp, [reg(0), imm(4096)])
+    ins(s, !out, Jcc(x64.CB), [lbl(skip)])
+    ins(s, !out, Mov, [reg(11), mem(0, 0)])
+    ins(s, !out, Shr, [reg(11), imm(32)])
+    ins(s, !out, Cmp, [reg(11), imm(1)])
+    ins(s, !out, Jcc(x64.CE), [lbl(skip)])
+    ins(s, !out, Mov, [reg(0), val(v, 0)])
+    markShared(!s, !out)
+    label(!out, skip)
+    return
+  match x
+    VLoad(n) =>
+      if not ux.pushLoads.has(v) and v >= 0 and isPtr(slotCls(ux, n))
+          and not countsOn then
+        // the object has another holder now
+        let r = newVal(ux, !s, !out, !data, x)
+        copyTo(ux, !s, !out, !data, v, r)
+        ins(s, !out, Mov, [reg(0), val(v, 0)])
+        markShared(!s, !out)
+        return
+    _ => ()
+  match callResultCls(ux, !s, !out, !data, x, xs)
+    Some(c) =>
+      // a call gives a box of a pair with a
+      // count of its own: once the parts have
+      // theirs, the box is dropped
+      // a value read where another holds it
+      // (a field, a slot, a lent result): its
+      // box is read, with no counts
+      let fresh = match x
+        VCall(_, _) => freshVal(ux.p, ux.mi, ux.u, x)
+        VDot(_, _, _) => freshVal(ux.p, ux.mi, ux.u, x)
+        VMake(_, _) => freshVal(ux.p, ux.mi, ux.u, x)
+        VOp(_, _, _) => freshVal(ux.p, ux.mi, ux.u, x)
+        VUpdate(_, _, _) => freshVal(ux.p, ux.mi, ux.u, x)
+        VLoad(_) => false
+        VField(_, _) => false
+        VRead(_, _, _) => false
+        _ => true
+      if fresh then storeResultConvDrop(ux, !s, !out, !data, v, c, true)
+      else storeResultLent(ux, !s, !out, !data, v, c)
+      return
+    None => ()
+  let r = newVal(ux, !s, !out, !data, x)
+  copyTo(ux, !s, !out, !data, v, r)
+
+// rax and rcx, of a class, into a value of its
+// own class: boxed or taken out of a box when
+// one is a pair and the other a word.
+fn storeResultConv(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                   v: Int, c: FClass) =
+  storeResultConvDrop(ux, !s, !out, !data, v, c, false)
+
+// The same for a value with no count of its
+// own: a box is read, its parts get none.
+fn storeResultLent(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                   v: Int, c: FClass) =
+  if v < 0 then return
+  if words(valCls(ux, v)) >= 2 and words(c) == 1 then
+    ins(s, !out, Mov, [reg(11), reg(0)])
+    readBox(s, !out, words(valCls(ux, v)))
+    storeResult(ux, s, !out, v)
+    return
+  storeResultConv(ux, !s, !out, !data, v, c)
+
+// The same; `dropBox`: a box taken apart is
+// dropped (it came with a count of its own).
+fn storeResultConvDrop(ux: Ux, s: !S, out: !List<MItem>,
+                       data: !List<DItem>, v: Int, c: FClass,
+                       dropBox: Bool) =
+  if v < 0 then return
+  let k = words(valCls(ux, v))
+  let kc = words(c)
+  if k >= 2 and kc == 1 then
+    if countsOn then
+      unboxResult(!s, !out, k)
+      // sndl_dec keeps every register but r11
+      if dropBox then callSym(s, !out, "sndl_dec")
+    else
+      ins(s, !out, Mov, [reg(11), reg(0)])
+      readBox(s, !out, k)
+  else if k > 2 and kc == 0 then
+    return copyTo(ux, !s, !out, !data, v, SAtom(ALit(Lit("unit", "()"))))
+  else if k == 1 and kc > 2 then boxRegs(!s, !out, kc)
+  else if k == 2 and kc == 0 then noPair(s, !out)
+  else if k == 1 and kc == 2 then
+    ins(s, !out, Mov, [reg(7), reg(0)])
+    ins(s, !out, Mov, [reg(6), reg(1)])
+    if countsOn then boxResult(ux, !s, !out, c, ux.u.vals[v].ty)
+    else callSym(s, !out, rtName("rtBox2"))
+  storeResult(ux, s, !out, v)
+
+// ---- jumps ----
+
+/// A jump to a branch's label with its
+/// values.
+pub fn gotoTarget(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                  t: FTarget) =
+  goto(ux, !s, !out, !data, t.label, t.vals.map(a => SAtom(a)))
+
+/// A branch on a compare of whole numbers, the
+/// line before it: one `cmp` and a jump.
+pub fn lowerCmpBr(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                  op: Str, c: FClass, a: Atom, b: Atom, yes: FTarget,
+                  no: FTarget) =
+  let ln = newLabel(!s)
+  compareJump(ux, !s, !out, !data, op, c, a, b, ln)
+  gotoTarget(ux, !s, !out, !data, yes)
+  label(!out, ln)
+  gotoTarget(ux, !s, !out, !data, no)
+
+/// A jump to a label of the unit with values.
+pub fn goto(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, to: Int,
+            xs: List<Src>) =
+  if to < 0 or to >= ux.u.labels.size then
+    ins(s, !out, Ud2, [])
+    return
+  match ux.u.labels[to].kind
+    LkBlock(b) =>
+      if ux.forNext[b] >= 0 then
+        // the next round of a `for`: the values it
+        // carries go to the body's parameters after
+        // the element
+        let ps = ux.u.blocks[b].params
+        assign(ux, !s, !out, !data, ps.drop(1), xs)
+        jmp(s, !out, ux.forNext[b])
+        return
+      assign(ux, !s, !out, !data, ux.u.blocks[b].params, xs)
+      jmp(s, !out, b)
+    LkDone => returnWith(ux, !s, !out, !data, xs, 0)
+    LkExit(i) =>
+      let nm = if i < ux.u.exits.size then ux.u.exits[i].name else "?"
+      let id = exitId(!s.g, nm)
+      returnWith(ux, !s, !out, !data, xs, id)
+    LkCancel =>
+      dropCells(ux, !s, !out)
+      restoreChain(ux, !s, !out)
+      ins(s, !out, Xor, [regAt(1, x64.B4), regAt(1, x64.B4)])
+      ins(s, !out, Mov, [reg(2), imm(1)])
+      epilogue(s, !out)
+    LkBug =>
+      if xs.isEmpty then raiseText(ux, !s, !out, !data, "a bug")
+      else
+        // the bug of a walk, raised again: what
+        // is attached to it stays
+        loadSrc(ux, !s, !out, !data, xs[0], 0, 7)
+        callSym(s, !out, "sndl_bug_again")
+    LkRest =>
+      // the exit goes on, with the number kept
+      // where it came (afterCall)
+      let x = newTemp(!s)
+      let o = newTemp(!s)
+      if not xs.isEmpty then
+        loadExit(ux, !s, !out, !data, xs[0])
+        markExit(!s, !out)
+        ins(s, !out, Mov, [tmp(x), reg(0)])
+        ins(s, !out, Mov, [tmp(o), reg(1)])
+      dropCells(ux, !s, !out)
+      restoreChain(ux, !s, !out)
+      if xs.isEmpty then
+        ins(s, !out, Xor, [regAt(1, x64.B4), regAt(1, x64.B4)])
+      else
+        ins(s, !out, Mov, [reg(0), tmp(x)])
+        ins(s, !out, Mov, [reg(1), tmp(o)])
+      if ux.restNo >= 0 then ins(s, !out, Mov, [reg(2), tmp(ux.restNo)])
+      epilogue(s, !out)
+    LkCapture(_) =>
+      noteNotBuilt(!s.g, "a jump to a label of the unit around")
+      raiseText(ux, !s, !out, !data, "not built: a jump to a label of the unit around")
+
+/// A jump to a block that is not the next
+/// round of a `for`: `loop` enters its body.
+pub fn gotoPlain(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                 to: Int, xs: List<Src>) =
+  let b = if to >= 0 and to < ux.labelBlock.size then ux.labelBlock[to]
+    else -1
+  if b < 0 then return goto(ux, !s, !out, !data, to, xs)
+  assign(ux, !s, !out, !data, ux.u.blocks[b].params, xs)
+  jmp(s, !out, b)
+
+// The return of a unit, with the number of its
+// exit in rdx: 0 for the result. The value of
+// an exit is one word, and rcx says whether it
+// is an object with a count (exitCounted).
+fn returnWith(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+              xs: List<Src>, id: Int) =
+  let rc = if id == 0 then ux.u.cls else CWord
+  if id != 0 then
+    if xs.isEmpty then ins(s, !out, Xor, [regAt(1, x64.B4), regAt(1, x64.B4)])
+    else
+      loadExit(ux, !s, !out, !data, xs[0])
+      markExit(!s, !out)
+  else if not xs.isEmpty then
+    let x = xs[0]
+    let kx = words(srcCls(ux, x))
+    let k = words(rc)
+    if k == 2 and not ux.boxed and countsOn and exitTemp(ux, x) >= 0 then
+      // the box of a pair a block returned with
+      loadSrc(ux, !s, !out, !data, x, 0, 0)
+      unboxResult(!s, !out, 2)
+      callSym(s, !out, "sndl_dec")
+    else if k > 2 and not ux.boxed then
+      returnWide(ux, !s, !out, !data, x, k)
+    else if ux.boxed and kx >= 2 or k < 2 and kx >= 2 then
+      // one word: a pair boxed, with the counts
+      // the result has
+      boxSrcAs(ux, !s, !out, !data, x, true)
+    else if k == 2 and kx == 2 then
+      let x2 = match x
+        SAtom(a) => prep(ux, !s, !out, !data, a)
+        _ => x
+      loadSrc(ux, !s, !out, !data, x2, 1, 1)
+      loadSrc(ux, !s, !out, !data, x2, 0, 0)
+    else if kx >= 1 then loadSrc(ux, !s, !out, !data, x, 0, 0)
+    else
+      match x
+        SAtom(AUnit(_)) => loadSrc(ux, !s, !out, !data, x, 0, 0)
+        _ => if k == 2 then noPair(s, !out)
+  dropCells(ux, !s, !out)
+  restoreChain(ux, !s, !out)
+  if id == 0 then ins(s, !out, Xor, [regAt(2, x64.B4), regAt(2, x64.B4)])
+  else ins(s, !out, Mov, [reg(2), imm(id)])
+  epilogue(s, !out)
+
+// Loads the result of a unit that gives three or
+// four words. A source of one word is the
+// record's object: one that a call or a block
+// gave has a count, which is dropped.
+fn returnWide(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, x: Src,
+              k: Int) =
+  let kx = words(srcCls(ux, x))
+  if kx == 0 then
+    var w = 0
+    while w < k
+      ins(s, !out, Mov, [reg(resReg(w)), imm(0)])
+      w += 1
+    return
+  if kx == 1 then
+    loadSrc(ux, !s, !out, !data, x, 0, 0)
+    unboxResult(!s, !out, k)
+    let owned = exitTemp(ux, x) >= 0 or x is SLoc(_, _)
+    if countsOn and owned then callSym(s, !out, "sndl_dec")
+    return
+  let x2 = match x
+    SAtom(a) => prep(ux, !s, !out, !data, a)
+    _ => x
+  loadAll(ux, !s, !out, !data, x2, k)
+
+// Notes the cell in rax while the block of a
+// `handle` runs whose clauses may resume it more
+// than once (rtCellNote): each branch gets its own.
+pub fn noteCell(s: !S, out: !List<MItem>) =
+  let skip = newLabel(!s)
+  ins(s, !out, Cmp, [threadWord(224), imm(0)])
+  ins(s, !out, Jcc(x64.CE), [lbl(skip)])
+  let t = newTemp(!s)
+  ins(s, !out, Mov, [tmp(t), reg(0)])
+  ins(s, !out, Mov, [reg(7), reg(0)])
+  callSym(s, !out, rtName("rtCellNote"))
+  ins(s, !out, Mov, [reg(0), tmp(t)])
+  label(!out, skip)
+
+// The chain of handlers, kept for a join or for
+// the rounds of a loop, by its label.
+fn keepChainFor(ux: Ux, s: !S, out: !List<MItem>, to: Int) =
+  let b = if to >= 0 and to < ux.labelBlock.size then ux.labelBlock[to]
+    else -1
+  if b >= 0 and ux.joinTemp[b] >= 0 then
+    ins(s, !out, Mov, [reg(0), handlerChain()])
+    ins(s, !out, Mov, [tmp(ux.joinTemp[b]), reg(0)])
+
+/// On the way out of a unit with a `with`: the
+/// chain of handlers of its entry. Every register
+/// is kept.
+pub fn restoreChain(ux: Ux, s: !S, out: !List<MItem>) =
+  if ux.withSave < 0 then return
+  ins(s, !out, Mov, [reg(11), tmp(ux.withSave)])
+  unprovide(!s, !out)
+
+/// The chain of handlers put back to r11, the
+/// records of the providers above it freed
+/// (sndl_unprovide). Every register is kept. A
+/// chain that is at r11 already, as after an `if`
+/// whose branches provide nothing, needs no call.
+pub fn unprovide(s: !S, out: !List<MItem>) =
+  let same = newLabel(!s)
+  ins(s, !out, Cmp, [reg(11), handlerChain()])
+  ins(s, !out, Jcc(x64.CE), [lbl(same)])
+  ins(s, !out, Push, [reg(7)])
+  ins(s, !out, Mov, [reg(7), reg(11)])
+  // the stack at 16 for the call
+  ins(s, !out, Sub, [reg(4), imm(8)])
+  ins(s, !out, Call, [sym("sndl_unprovide")])
+  ins(s, !out, Add, [reg(4), imm(8)])
+  ins(s, !out, Pop, [reg(7)])
+  label(!out, same)
+
+/// The same where a bug landed: a pad or a
+/// catcher.
+pub fn unprovideBug(s: S, out: !List<MItem>) =
+  ins(s, !out, Mov, [reg(7), reg(11)])
+  if countsOn then ins(s, !out, Call, [sym("sndl_unprovide_bug")])
+  else ins(s, !out, Mov, [handlerChain(), reg(7)])
+
+// The values of a jump into the parameters of
+// a block. When a source reads a parameter of
+// the block, all go through temporaries first.
+// The value of an exit that no parameter takes
+// is dropped here.
+fn assign(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+          ps: List<BParam>, xs0: List<Src>) =
+  var xs: List<Src> = []
+  for x in xs0
+    match x
+      SAtom(a) => xs .= push(prep(ux, !s, !out, !data, a))
+      _ => xs .= push(x)
+  var targets: Set<Int> = Set([])
+  for p in ps
+    if p.how != form.BDrop and p.val >= 0 then targets .= add(p.val)
+  var hazard = false
+  for x in xs
+    match x
+      SAtom(AVal(n)) => if targets.has(n) then hazard = true
+      _ => ()
+  if hazard then
+    var staged: List<Src> = []
+    for x in xs
+      if exitTemp(ux, x) >= 0 then
+        loadExit(ux, !s, !out, !data, x)
+        let t = newTemp(!s)
+        let o = newTemp(!s)
+        ins(s, !out, Mov, [tmp(t), reg(0)])
+        ins(s, !out, Mov, [tmp(o), reg(1)])
+        staged .= push(SExit(t))
+        continue
+      let c = srcCls(ux, x)
+      let t = newTemps(!s, words(c))
+      var w = 0
+      while w < words(c)
+        loadSrc(ux, !s, !out, !data, x, w, 0)
+        ins(s, !out, Mov, [tmp(t + w), reg(0)])
+        w += 1
+      staged .= push(SLoc(LT(t), c))
+    xs = staged
+  for (i, p) in ps.indexed
+    if i >= xs.size then break
+    if p.how == form.BDrop or p.val < 0 then continue
+    copyTo(ux, !s, !out, !data, p.val, xs[i])
+  if not countsOn then return
+  for (i, x) in xs0.indexed
+    match x
+      SExit(t) =>
+        if i >= ps.size or ps[i].how == form.BDrop or ps[i].val < 0 then
+          ins(s, !out, Mov, [reg(11), tmp(t + 1)])
+          callSym(s, !out, "sndl_dec")
+      _ => ()
+
+// ---- bugs ----
+
+/// A bug with a text known here.
+pub fn raiseText(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                 msg: Str) =
+  let nm = strLit(!s.g, !data, msg)
+  ins(s, !out, Lea, [reg(7), rip(nm)])
+  raiseReg(s, !out)
+
+/// A bug whose message is in rdi.
+pub fn raiseReg(s: S, out: !List<MItem>) =
+  callSym(s, !out, "sndl_bug")
+  ins(s, !out, Ud2, [])
+
+/// A bug when the jump of a condition is not
+/// taken.
+pub fn bugUnless(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                 c: x64.Cond, msg: Str) =
+  let ok = newLabel(!s)
+  ins(s, !out, Jcc(c), [lbl(ok)])
+  raiseText(ux, !s, !out, !data, msg)
+  label(!out, ok)
+
+// ---- switch ----
+
+// The case of a value of a data type in rax:
+// its number in rax.
+fn caseOf(s: S, out: !List<MItem>, ok: Int) =
+  // a small number is its case
+  ins(s, !out, Cmp, [reg(0), imm(4096)])
+  ins(s, !out, Jcc(x64.CB), [lbl(ok)])
+  ins(s, !out, Mov, [reg(0), mem(0, 0)])
+  ins(s, !out, And, [regAt(0, x64.B4), imm(4095)])
+
+fn lowerSwitch(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, a: Atom,
+               arms: List<Arm>) =
+  let sa = prep(ux, !s, !out, !data, a)
+  let c = srcCls(ux, sa)
+  // the value, kept in temporaries
+  let t = newTemps(!s, words(c))
+  var w = 0
+  while w < words(c)
+    loadSrc(ux, !s, !out, !data, sa, w, 0)
+    ins(s, !out, Mov, [tmp(t + w), reg(0)])
+    w += 1
+  // a `Captured` value: its cases by name
+  // (`None` is the exit `none`)
+  let capt = tyName(ux, a) == "Captured"
+  let held = if capt then HObj else heldOfAtom(ux, a, arms)
+  // the case number, when a case is tested
+  let tc = newTemp(!s)
+  var anyCase = false
+  for arm in arms
+    match arm.pat
+      PCase(_, _) => anyCase = true
+      _ => ()
+  if anyCase then
+    ins(s, !out, Mov, [reg(0), tmp(t)])
+    match held
+      HObj =>
+        let ok = newLabel(!s)
+        caseOf(s, !out, ok)
+        label(!out, ok)
+      _ => ()
+    ins(s, !out, Mov, [tmp(tc), reg(0)])
+  for arm in arms
+    let next = newLabel(!s)
+    match arm.pat
+      PCase(sy, parts) =>
+        match target(ux.p, ux.mi, sy)
+          TgCase(_, _, d) if capt or d < 0
+            and ux.p.mods[ux.mi].syms[sy].on == "Captured" =>
+            capturedCase(ux, !s, !out, !data, t, sy, parts, next)
+          TgCase(_, tag, _) =>
+            match held
+              HField => ()
+              HPair => ()
+              HWide => ()
+              _ =>
+                ins(s, !out, Cmp, [tmp(tc), imm(tag)])
+                ins(s, !out, Jcc(x64.CNE), [lbl(next)])
+            bindParts(ux, !s, !out, !data, held, t, sy, parts, c)
+          _ =>
+            // a case of a `Captured` value: `Done`
+            // or an exit's name with a capital; the
+            // object's case is the exit's number
+            // (vops "captured")
+            if ux.p.mods[ux.mi].syms[sy].on == "Captured" then
+              capturedCase(ux, !s, !out, !data, t, sy, parts, next)
+            else
+              noteNotBuilt(!s.g, "a pattern of a captured value")
+              ins(s, !out, Jmp, [lbl(next)])
+      PLit(l) =>
+        // Bytes are laid out as text is
+        if l.kind == "str" or l.kind == "bytes" then
+          ins(s, !out, Mov, [reg(7), tmp(t)])
+          loadAtom(ux, !s, !out, !data, ALit(l), 0, 6)
+          callSym(s, !out, rtName("rtStrEq"))
+          ins(s, !out, Test, [regAt(0, x64.B1), regAt(0, x64.B1)])
+          ins(s, !out, Jcc(x64.CE), [lbl(next)])
+        else if c is CFloat(_) then
+          // `==` of floats: the two zeros are equal
+          ins(s, !out, Mov, [reg(7), tmp(t)])
+          loadAtom(ux, !s, !out, !data, ALit(l), 0, 6)
+          callSym(s, !out, rtName("rtEqFloat"))
+          ins(s, !out, Test, [regAt(0, x64.B1), regAt(0, x64.B1)])
+          ins(s, !out, Jcc(x64.CE), [lbl(next)])
+        else
+          loadAtom(ux, !s, !out, !data, ALit(l), 0, 0)
+          ins(s, !out, Cmp, [tmp(t), reg(0)])
+          ins(s, !out, Jcc(x64.CNE), [lbl(next)])
+      PWild => ()
+      PBind(v) => copyTo(ux, !s, !out, !data, v, SLoc(LT(t), c))
+    gotoTarget(ux, !s, !out, !data, arm.to)
+    label(!out, next)
+  raiseText(ux, !s, !out, !data, "no case fits")
+
+// A case of a `Captured` value, held in
+// temporary t: `Done` or an exit's name with a
+// capital. The object's second word is the
+// exit's number (vops "captured"), its first
+// the value.
+fn capturedCase(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, t: Int,
+                sy: Int, parts: List<Int>, next: Int) =
+  let nm = ux.p.mods[ux.mi].syms[sy].name
+  let ex = if nm == "Done" then ""
+    else nm.takeChars(1).lower + nm.dropChars(1)
+  ins(s, !out, Mov, [reg(11), tmp(t)])
+  ins(s, !out, Mov, [reg(0), mem(11, 16)])
+  ins(s, !out, Cmp, [reg(0), imm(exitId(!s.g, ex))])
+  ins(s, !out, Jcc(x64.CNE), [lbl(next)])
+  if not parts.isEmpty and parts[0] >= 0 then
+    ins(s, !out, Mov, [reg(0), mem(11, 8)])
+    let tw = newTemp(!s)
+    ins(s, !out, Mov, [tmp(tw), reg(0)])
+    copyTo(ux, !s, !out, !data, parts[0], SLoc(LT(tw), CWord))
+
+// How the value of a switch is held: by the
+// type of its first case.
+fn heldOfAtom(ux: Ux, a: Atom, arms: List<Arm>): Held =
+  for arm in arms
+    match arm.pat
+      PCase(sy, _) =>
+        match target(ux.p, ux.mi, sy)
+          TgCase(_, _, d) =>
+            if d >= 0 then return heldAs(ux.p.decls[d].d, atomCls(ux, a))
+          _ => ()
+      _ => ()
+  HObj
+
+// The fields of a case bound to the values of
+// the pattern.
+fn bindParts(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, held: Held,
+             t: Int, sy: Int, parts: List<Int>, c: FClass) =
+  let fields = caseFields(ux, sy)
+  for (j, pv) in parts.indexed
+    if pv < 0 then continue
+    match held
+      HField => copyTo(ux, !s, !out, !data, pv, SLoc(LT(t), c))
+      HPair => copyTo(ux, !s, !out, !data, pv, SLoc(LT(t + j), partCls(c, j)))
+      HWide => copyTo(ux, !s, !out, !data, pv, SLoc(LT(t + j), partCls(c, j)))
+      _ =>
+        // field j of the object: one word, a pair
+        // boxed
+        ins(s, !out, Mov, [reg(11), tmp(t)])
+        ins(s, !out, Mov, [reg(0), mem(11, 8 + 8 * j)])
+        let tw = newTemp(!s)
+        ins(s, !out, Mov, [tmp(tw), reg(0)])
+        let fc = if j < fields.size then heldClass(fields[j].cls) else CWord
+        copyTo(ux, !s, !out, !data, pv, SLoc(LT(tw), fc))
+
+/// The fields of the case a symbol names.
+pub fn caseFields(ux: Ux, sy: Int): List<form.FField> =
+  match target(ux.p, ux.mi, sy)
+    TgCase(_, tag, d) =>
+      if d < 0 then return []
+      let cs = ux.p.decls[d].d.cases
+      if tag < cs.size then cs[tag].fields else []
+    _ => []
+
+// ---- for ----
+
+// The top bit, in r10, when the range at r11
+// is of unsigned items, else 0.
+fn rangeBias(s: S, out: !List<MItem>) =
+  ins(s, !out, Mov, [reg(10), mem(11, 24)])
+  ins(s, !out, Shr, [reg(10), imm(1)])
+  ins(s, !out, Shl, [reg(10), imm(63)])
+
+// A `for`: its state set up, then the rounds.
+// The state is five temporaries: the source,
+// then the next index, or the next value, the
+// end, the step and a mark for a range.
+fn lowerFor(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, body: Int,
+            src: Atom, end: Int, inits: List<Atom>, xs: form.Exits) =
+  let b = if body >= 0 and body < ux.labelBlock.size
+    then ux.labelBlock[body] else -1
+  if b < 0 then
+    ins(s, !out, Ud2, [])
+    return
+  let t = ux.forTemp[b]
+  let kind = ux.forKind[b]
+  let ss = prep(ux, !s, !out, !data, src)
+  let ps = ux.u.blocks[b].params
+  // the values carried, into the body's
+  // parameters after the element
+  assign(ux, !s, !out, !data, ps.drop(1), inits.map(a => SAtom(a)))
+  loadSrc(ux, !s, !out, !data, ss, 0, 0)
+  ins(s, !out, Mov, [tmp(t), reg(0)])
+  if kind == forRange then
+    // a range: the next value, the end, the
+    // step, and whether a step went past the
+    // largest Int. Unsigned ends are kept with
+    // their top bit turned, so the compares and
+    // the step's overflow are the same for both
+    ins(s, !out, Mov, [reg(11), reg(0)])
+    rangeBias(s, !out)
+    ins(s, !out, Mov, [reg(0), mem(11, 8)])
+    ins(s, !out, Xor, [reg(0), reg(10)])
+    ins(s, !out, Mov, [tmp(t + 1), reg(0)])
+    ins(s, !out, Mov, [reg(0), mem(11, 16)])
+    ins(s, !out, Xor, [reg(0), reg(10)])
+    ins(s, !out, Mov, [tmp(t + 2), reg(0)])
+    ins(s, !out, Mov, [reg(0), mem(11, 32)])
+    ins(s, !out, Mov, [tmp(t + 3), reg(0)])
+    ins(s, !out, Mov, [tmp(t + 4), imm(0)])
+  else if kind == forGen then
+    // a walk of a value by its given of Seq: one
+    // the runtime supplies gives its items as a
+    // list, and the loop walks that: its index
+    // at t + 1, and t + 2 says which it is
+    let made = newLabel(!s)
+    // both 0 until they are made, for the pad
+    padPush(ux, !s, !out, xs.bug)
+    ins(s, !out, Mov, [tmp(t), imm(0)])
+    ins(s, !out, Mov, [tmp(t + 2), imm(0)])
+    match seqWalk(ux, src)
+      Some(gc) =>
+        let (g, c) = gc
+        ins(s, !out, Mov, [tmp(t), imm(0)])
+        ins(s, !out, Mov, [tmp(t + 1), imm(0)])
+        passAndCall(ux, !s, !out, !data, [WSrc(SAtom(g), 0), WSrc(SAtom(c), 0),
+          WSrc(SAtom(ALit(form.Lit("int",
+            "{methodId(!s.g, "$items")}"))), 0)], 0,
+          sym(rtName("rtSeqWalk")), false)
+        ins(s, !out, Mov, [tmp(t + 2), reg(0)])
+        let gen = newLabel(!s)
+        ins(s, !out, Test, [reg(0), reg(0)])
+        ins(s, !out, Jcc(x64.CE), [lbl(gen)])
+        // a set or a map may be a tree
+        treeStart(!s, !out, t + 3, t)
+        ins(s, !out, Jmp, [lbl(made)])
+        label(!out, gen)
+      None => ()
+    // a generator: its record, and a stack of
+    // its own (rt.sndl)
+    loadSrc(ux, !s, !out, !data, ss, 0, 7)
+    callSym(s, !out, rtName("rtGenNew"))
+    ins(s, !out, Mov, [tmp(t), reg(0)])
+    label(!out, made)
+  else if kind == forArr then
+    // an array or a slice: the next index, and the
+    // size at t + 2
+    ins(s, !out, Mov, [tmp(t + 1), imm(0)])
+    ins(s, !out, Mov, [reg(7), reg(0)])
+    callSym(s, !out, rtName("rtArrSize"))
+    ins(s, !out, Mov, [tmp(t + 2), reg(0)])
+  else
+    ins(s, !out, Mov, [tmp(t + 1), imm(0)])
+    if kind == forTree then
+      ins(s, !out, Mov, [tmp(t + 2), reg(0)])
+      treeStart(!s, !out, t, t)
+  // the rounds
+  let next = ux.forNext[b]
+  label(!out, next)
+  if ux.joinTemp[b] >= 0 then
+    ins(s, !out, Mov, [reg(11), tmp(ux.joinTemp[b])])
+    unprovide(!s, !out)
+  // a walk of a list or a text ends by itself
+  if ux.polls and (kind == forRange or kind == forGen) then poll(s, !out)
+  let endL = newLabel(!s)
+  // of a tree: the next leaf, and its first item
+  let more = newLabel(!s)
+  let again = newLabel(!s)
+  let elem = if ps.isEmpty or ps[0].how == form.BDrop then -1 else ps[0].val
+  if kind == forRange then
+    // over past the end: above it for a step up,
+    // below it for a step down; at it when the
+    // end is out
+    ins(s, !out, Cmp, [tmp(t + 4), imm(0)])
+    ins(s, !out, Jcc(x64.CNE), [lbl(endL)])
+    ins(s, !out, Mov, [reg(0), tmp(t + 1)])
+    ins(s, !out, Mov, [reg(11), tmp(t)])
+    let down = newLabel(!s)
+    let go = newLabel(!s)
+    let atEnd = newLabel(!s)
+    ins(s, !out, Cmp, [tmp(t + 3), imm(0)])
+    ins(s, !out, Jcc(x64.CL), [lbl(down)])
+    ins(s, !out, Cmp, [reg(0), tmp(t + 2)])
+    ins(s, !out, Jcc(x64.CG), [lbl(endL)])
+    ins(s, !out, Jmp, [lbl(atEnd)])
+    label(!out, down)
+    ins(s, !out, Cmp, [reg(0), tmp(t + 2)])
+    ins(s, !out, Jcc(x64.CL), [lbl(endL)])
+    label(!out, atEnd)
+    ins(s, !out, Mov, [reg(10), mem(11, 24)])
+    ins(s, !out, And, [reg(10), imm(1)])
+    ins(s, !out, Cmp, [reg(10), imm(0)])
+    ins(s, !out, Jcc(x64.CNE), [lbl(go)])
+    ins(s, !out, Cmp, [reg(0), tmp(t + 2)])
+    ins(s, !out, Jcc(x64.CE), [lbl(endL)])
+    label(!out, go)
+    if elem >= 0 then
+      rangeBias(s, !out)
+      ins(s, !out, Mov, [reg(1), reg(0)])
+      ins(s, !out, Xor, [reg(1), reg(10)])
+      ins(s, !out, Mov, [val(elem, 0), reg(1)])
+    ins(s, !out, Add, [reg(0), tmp(t + 3)])
+    ins(s, !out, Mov, [tmp(t + 1), reg(0)])
+    let fine = newLabel(!s)
+    ins(s, !out, Jcc(x64.CNO), [lbl(fine)])
+    ins(s, !out, Mov, [tmp(t + 4), imm(1)])
+    label(!out, fine)
+  else if kind == forStr then
+    // text: the next character, decoded from its
+    // bytes, by the runtime
+    ins(s, !out, Mov, [reg(11), tmp(t)])
+    ins(s, !out, Mov, [reg(0), tmp(t + 1)])
+    ins(s, !out, Cmp, [reg(0), mem(11, 8)])
+    ins(s, !out, Jcc(x64.CGE), [lbl(endL)])
+    ins(s, !out, Mov, [reg(7), reg(11)])
+    ins(s, !out, Mov, [reg(6), reg(0)])
+    callSym(s, !out, rtName("rtCharAtByte"))
+    // the character in rax, its size in rcx
+    ins(s, !out, Add, [tmp(t + 1), reg(1)])
+    if elem >= 0 then ins(s, !out, Mov, [val(elem, 0), reg(0)])
+  else if kind == forGen then
+    let ready = newLabel(!s)
+    if seqWalk(ux, src) is Some(_) then
+      let gen = newLabel(!s)
+      ins(s, !out, Cmp, [tmp(t + 2), imm(0)])
+      ins(s, !out, Jcc(x64.CE), [lbl(gen)])
+      label(!out, again)
+      ins(s, !out, Mov, [reg(11), tmp(t + 3)])
+      // the next item of the list, with a count
+      // of its own, as a generator gives it
+      ins(s, !out, Mov, [reg(0), tmp(t + 1)])
+      ins(s, !out, Cmp, [reg(0), mem(11, 8)])
+      ins(s, !out, Jcc(x64.CGE), [lbl(more)])
+      ins(s, !out, Add, [tmp(t + 1), imm(1)])
+      ins(s, !out, Mov, [reg(1), MX(x64.OMem(x64.Mem(11, 0, 8, 24), x64.B8))])
+      ins(s, !out, Test, [memAt(11, 2, x64.B1), imm(1)])
+      ins(s, !out, Jcc(x64.CE), [lbl(ready)])
+      ins(s, !out, Mov, [reg(11), reg(1)])
+      callSym(s, !out, "sndl_inc")
+      ins(s, !out, Jmp, [lbl(ready)])
+      label(!out, gen)
+    // the generator runs to its next item, or
+    // to its end; 3 while it runs, so a bug it
+    // raises finds that it does not wait
+    ins(s, !out, Mov, [reg(7), tmp(t)])
+    ins(s, !out, Mov, [mem(7, 40), imm(3)])
+    markOwned(!s, !out, [])
+    callSym(s, !out, "sndl_gen_next")
+    markPast(!s, !out)
+    ins(s, !out, Mov, [reg(11), tmp(t)])
+    ins(s, !out, Cmp, [mem(11, 40), imm(0)])
+    let item = newLabel(!s)
+    ins(s, !out, Jcc(x64.CE), [lbl(item)])
+    // at its end its stack is given back
+    let ended = newLabel(!s)
+    ins(s, !out, Cmp, [mem(11, 40), imm(1)])
+    ins(s, !out, Jcc(x64.CE), [lbl(ended)])
+    // it ended by an exit: its number and value
+    ins(s, !out, Mov, [reg(0), mem(11, 48)])
+    ins(s, !out, Mov, [reg(1), mem(11, -48)])
+    ins(s, !out, Mov, [reg(2), mem(11, 56)])
+    afterCall(ux, !s, !out, !data, xs)
+    ins(s, !out, Jmp, [lbl(endL)])
+    label(!out, ended)
+    ins(s, !out, Mov, [reg(7), reg(11)])
+    callSym(s, !out, rtName("rtGenFree"))
+    ins(s, !out, Jmp, [lbl(endL)])
+    label(!out, item)
+    ins(s, !out, Mov, [reg(1), mem(11, 48)])
+    label(!out, ready)
+    if elem >= 0 then
+      let tw = newTemp(!s)
+      ins(s, !out, Mov, [tmp(tw), reg(1)])
+      // a pair comes in a box of its own: its
+      // parts get a count, and the box goes
+      let boxed = countsOn and words(valCls(ux, elem)) >= 2
+      if boxed and not isWide(valCls(ux, elem)) then
+        ins(s, !out, Mov, [reg(7), reg(1)])
+        callSym(s, !out, rtName("rtUnbox"))
+      copyTo(ux, !s, !out, !data, elem, SLoc(LT(tw), CWord))
+      if boxed then
+        ins(s, !out, Mov, [reg(11), tmp(tw)])
+        callSym(s, !out, "sndl_dec")
+  else if kind == forArr then
+    ins(s, !out, Mov, [reg(6), tmp(t + 1)])
+    ins(s, !out, Cmp, [reg(6), tmp(t + 2)])
+    ins(s, !out, Jcc(x64.CGE), [lbl(endL)])
+    ins(s, !out, Add, [tmp(t + 1), imm(1)])
+    ins(s, !out, Mov, [reg(7), tmp(t)])
+    callSym(s, !out, rtName("rtArrAt"))
+    if elem >= 0 then
+      let tw = newTemp(!s)
+      ins(s, !out, Mov, [tmp(tw), reg(0)])
+      copyTo(ux, !s, !out, !data, elem, SLoc(LT(tw), CWord))
+  else if kind == forBytes then
+    ins(s, !out, Mov, [reg(11), tmp(t)])
+    ins(s, !out, Mov, [reg(0), tmp(t + 1)])
+    ins(s, !out, Cmp, [reg(0), mem(11, 8)])
+    ins(s, !out, Jcc(x64.CGE), [lbl(endL)])
+    ins(s, !out, Movzx, [regAt(1, x64.B4), MX(x64.OMem(x64.Mem(11, 0, 1, 16),
+      x64.B1))])
+    ins(s, !out, Add, [tmp(t + 1), imm(1)])
+    if elem >= 0 then ins(s, !out, Mov, [val(elem, 0), reg(1)])
+  else
+    // a list: the next item
+    if kind == forTree then label(!out, again)
+    ins(s, !out, Mov, [reg(11), tmp(t)])
+    ins(s, !out, Mov, [reg(0), tmp(t + 1)])
+    ins(s, !out, Cmp, [reg(0), mem(11, 8)])
+    ins(s, !out, Jcc(x64.CGE), [lbl(if kind == forTree then more else endL)])
+    ins(s, !out, Mov, [reg(1), MX(x64.OMem(x64.Mem(11, 0, 8, 24), x64.B8))])
+    ins(s, !out, Add, [tmp(t + 1), imm(1)])
+    if elem >= 0 then
+      let tw = newTemp(!s)
+      ins(s, !out, Mov, [tmp(tw), reg(1)])
+      copyTo(ux, !s, !out, !data, elem, SLoc(LT(tw), CWord))
+  jmp(s, !out, b)
+  if kind == forTree then treeMore(!s, !out, t, t, more, again, endL)
+  if kind == forGen and seqWalk(ux, src) is Some(_) then
+    treeMore(!s, !out, t + 3, t, more, again, endL)
+  // the end: `end` takes () and the values
+  // carried
+  label(!out, endL)
+  var carried: List<Src> = [SAtom(ALit(form.Lit("unit", "()")))]
+  for p in ps.drop(1)
+    if p.how == form.BDrop or p.val < 0 then
+      carried .= push(SAtom(ALit(form.Lit("unit", "()"))))
+    else carried .= push(SAtom(AVal(p.val)))
+  gotoPlain(ux, !s, !out, !data, end, carried)
+
+// The start of a walk of the list, the set or the
+// map in rax. Temporary `leaf` gets the list to walk
+// first. The temporary t + 4 gets the place of the
+// leaf in a tree (map.sndl of the runtime), or -1.
+fn treeStart(s: !S, out: !List<MItem>, leaf: Int, t: Int) =
+  let plain = newLabel(!s)
+  ins(s, !out, Mov, [tmp(leaf), reg(0)])
+  ins(s, !out, Mov, [tmp(t + 4), imm(-1)])
+  ins(s, !out, Mov, [reg(7), reg(0)])
+  ins(s, !out, Mov, [reg(0), mem(7, 0)])
+  ins(s, !out, Shr, [reg(0), imm(12)])
+  ins(s, !out, And, [reg(0), imm(15)])
+  ins(s, !out, Cmp, [reg(0), imm(11)])
+  ins(s, !out, Jcc(x64.CNE), [lbl(plain)])
+  ins(s, !out, Mov, [tmp(t + 4), imm(0)])
+  ins(s, !out, Mov, [reg(6), imm(0)])
+  callSym(s, !out, rtName("rtTreeLeaf"))
+  ins(s, !out, Mov, [tmp(leaf), reg(0)])
+  label(!out, plain)
+
+// The end of a leaf, at the label `more`: the walk
+// goes on `again` in the next one, or ends. The tree
+// is in t + 2.
+fn treeMore(s: !S, out: !List<MItem>, leaf: Int, t: Int, more: Int,
+            again: Int, end: Int) =
+  label(!out, more)
+  ins(s, !out, Cmp, [tmp(t + 4), imm(0)])
+  ins(s, !out, Jcc(x64.CL), [lbl(end)])
+  ins(s, !out, Mov, [reg(7), tmp(t + 2)])
+  ins(s, !out, Mov, [reg(6), tmp(t + 4)])
+  callSym(s, !out, rtName("rtTreeNext"))
+  ins(s, !out, Mov, [tmp(t + 4), reg(0)])
+  ins(s, !out, Cmp, [reg(0), imm(0)])
+  ins(s, !out, Jcc(x64.CL), [lbl(end)])
+  ins(s, !out, Mov, [reg(7), tmp(t + 2)])
+  ins(s, !out, Mov, [reg(6), reg(0)])
+  callSym(s, !out, rtName("rtTreeLeaf"))
+  ins(s, !out, Mov, [tmp(leaf), reg(0)])
+  ins(s, !out, Mov, [tmp(t + 1), imm(0)])
+  ins(s, !out, Jmp, [lbl(again)])
+
+// ---- the pads of a bug ----
+
+/// A cleanup that the walk of a bug runs: its
+/// code in rdi, called on rsi under a catcher
+/// (sndl_try). A bug it raises, with what is
+/// attached to that, is attached to the bug of
+/// the walk, which goes on (F 65); a bug caught
+/// inside it stays there.
+fn cleanupInWalk(s: !S, out: !List<MItem>) =
+  let atts = bugAtts()
+  let t = newTemp(!s)
+  ins(s, !out, Mov, [reg(0), atts])
+  ins(s, !out, Mov, [tmp(t), reg(0)])
+  callSym(s, !out, "sndl_try")
+  let ok = newLabel(!s)
+  let done = newLabel(!s)
+  ins(s, !out, Cmp, [reg(2), imm(-1)])
+  ins(s, !out, Jcc(x64.CNE), [lbl(ok)])
+  ins(s, !out, Mov, [reg(7), tmp(t)])
+  ins(s, !out, Mov, [reg(6), reg(0)])
+  ins(s, !out, Mov, [reg(2), reg(1)])
+  callSym(s, !out, rtName("rtBugMerge"))
+  ins(s, !out, Mov, [atts, reg(0)])
+  ins(s, !out, Jmp, [lbl(done)])
+  label(!out, ok)
+  ins(s, !out, Mov, [reg(0), tmp(t)])
+  ins(s, !out, Mov, [atts, reg(0)])
+  label(!out, done)
+
+// The word that holds the messages attached to
+// the bug of a walk.
+fn bugAtts(): MOpnd = threadWord(160)
+
+// The bugs that the cleanups of a block left
+// waiting raised (sndl_co_abort), a list in
+// temporary `t`, or 0: the first goes on from
+// here, with the later ones attached.
+fn raiseBugs(s: !S, out: !List<MItem>, t: Int) =
+  let clean = newLabel(!s)
+  ins(s, !out, Mov, [reg(7), tmp(t)])
+  ins(s, !out, Test, [reg(7), reg(7)])
+  ins(s, !out, Jcc(x64.CE), [lbl(clean)])
+  callSym(s, !out, rtName("rtFirstBug"))
+  ins(s, !out, Mov, [reg(7), reg(0)])
+  callSym(s, !out, "sndl_bug_again")
+  ins(s, !out, Ud2, [])
+  label(!out, clean)
+
+// The generator whose record is in temporary
+// `t`, left by a bug: one that waits runs its
+// cleanups, whose bugs are attached to the bug
+// of the walk; one that raised the bug has none
+// left. Its record and stack are given back.
+fn abortInWalk(s: !S, out: !List<MItem>, t: Int) =
+  let none = newLabel(!s)
+  let ran = newLabel(!s)
+  ins(s, !out, Mov, [reg(7), tmp(t)])
+  ins(s, !out, Test, [reg(7), reg(7)])
+  ins(s, !out, Jcc(x64.CE), [lbl(none)])
+  ins(s, !out, Cmp, [mem(7, 40), imm(0)])
+  ins(s, !out, Jcc(x64.CNE), [lbl(ran)])
+  let k = newTemp(!s)
+  ins(s, !out, Mov, [reg(0), bugAtts()])
+  ins(s, !out, Mov, [tmp(k), reg(0)])
+  callSym(s, !out, "sndl_co_abort")
+  ins(s, !out, Mov, [reg(7), tmp(k)])
+  ins(s, !out, Mov, [reg(6), reg(1)])
+  callSym(s, !out, rtName("rtBugJoin"))
+  ins(s, !out, Mov, [bugAtts(), reg(0)])
+  label(!out, ran)
+  ins(s, !out, Mov, [reg(7), tmp(t)])
+  callSym(s, !out, rtName("rtGenDrop"))
+  label(!out, none)
+
+/// A region with a cleanup opens: the chain
+/// of handlers is kept, for its pad's stub.
+/// A bug finds the pad in the tables of the
+/// sites (pads.sndl): no record is made.
+fn padPush(ux: Ux, s: !S, out: !List<MItem>, bug: Int) =
+  if bug < 0 or bug >= ux.padStub.size or ux.padStub[bug] < 0 then return
+  ins(s, !out, Mov, [reg(11), handlerChain()])
+  ins(s, !out, Mov, [tmp(ux.padHs[bug]), reg(11)])
+
+// The temporary that holds the record of the
+// generator of the `for` over `a`, or -1.
+fn genTempOf(ux: Ux, a: Atom): Int =
+  for blk in ux.u.blocks
+    for l in blk.lines
+      match l
+        LFor(body, src, _, _, _, _) =>
+          if src == a and body >= 0 and body < ux.labelBlock.size then
+            let b = ux.labelBlock[body]
+            if b >= 0 and ux.forKind[b] == forGen then return ux.forTemp[b]
+        _ => ()
+  -1
+
+// The given of Seq and the value of a `for`
+// that the lowering of the form made into a
+// generator of `each`: `a` is then a lambda of
+// the one line `g.each(c)`, over a `g` and a
+// `c` it captures. The two as values of this
+// unit, where the lambda, which holds both,
+// lives to the end of the loop.
+fn seqWalk(ux: Ux, a: Atom): Option<(Atom, Atom)> =
+  let n = lambdaOf(ux.u, a)
+  let m = ux.p.mods[ux.mi]
+  if n < 0 or n >= m.units.size then return None
+  let k = m.units[n]
+  if k.blocks.size != 1 or k.blocks[0].lines.size != 2 then return None
+  if not (k.blocks[0].lines[1] is LJump(_, _, _)) then return None
+  match k.blocks[0].lines[0]
+    LBind(_, _, v, _, _) =>
+      match v
+        VDot(g, name, args) =>
+          if name != "each" or args.size != 1 then return None
+          match (outerAtom(k, g), outerAtom(k, args[0].a))
+            (Some(x), Some(y)) =>
+              if words(atomCls(ux, y)) == 1 then Some((x, y)) else None
+            _ => None
+        _ => None
+    _ => None
+
+// The unit of the lambda a value is, or -1.
+fn lambdaOf(u: FUnit, a: Atom): Int =
+  match a
+    AUnit(n) => n
+    AVal(x) =>
+      for b in u.blocks
+        for l in b.lines
+          match l
+            LBind(_, v, y, _, _) =>
+              if v == x then
+                match y
+                  VAtom(z) => if z is AUnit(n) then return n
+                  _ => ()
+            _ => ()
+      -1
+    _ => -1
+
+// An atom of a lambda as one of the unit around
+// it: a value it captures, or a symbol.
+fn outerAtom(k: FUnit, a: Atom): Option<Atom> =
+  match a
+    AVal(n) =>
+      for c in k.captures
+        if c.kind == form.CapVal and c.inner == n then
+          return Some(AVal(c.outer))
+      None
+    ASym(_) => Some(a)
+    _ => None
+
+fn isPtr(c: FClass): Bool =
+  match c
+    CPtr => true
+    _ => false
+
+/// Marks the object in rax as held by more
+/// than one: its count goes from 1 to 2. A
+/// small number, or a static object (a count
+/// of 0), is left. The count is read only by
+/// a push in place (rtListPushOwn).
+pub fn markShared(s: !S, out: !List<MItem>) =
+  let skip = newLabel(!s)
+  ins(s, !out, Cmp, [reg(0), imm(4096)])
+  ins(s, !out, Jcc(x64.CB), [lbl(skip)])
+  ins(s, !out, Mov, [reg(11), mem(0, 0)])
+  ins(s, !out, Shr, [reg(11), imm(32)])
+  ins(s, !out, Cmp, [reg(11), imm(1)])
+  ins(s, !out, Jcc(x64.CNE), [lbl(skip)])
+  ins(s, !out, Mov, [reg(11), imm(4294967296)])
+  ins(s, !out, Add, [mem(0, 0), reg(11)])
+  label(!out, skip)

@@ -1,0 +1,1606 @@
+// compiler/machine/src/machine/arm64.sndl
+// ARM64 from the machine level. The lowering
+// and the runtime's routines write one machine
+// level, in the operations of x86-64; this
+// step gives each instruction of a function,
+// its locations in place (frame.sndl), as
+// instructions of ARM64. The scan has more
+// registers to give there (`armSet`).
+//
+// - The registers of the machine level each
+//   have one of ARM64 (`armReg`). The words of
+//   the arguments are x0 to x5, as in C, and
+//   the first result is x8: a call of C moves
+//   x0 to it. x15, x16 and x17 are scratch in
+//   this step, and x18 is the system's: no
+//   code names it. x19 to x28, which C keeps,
+//   are not used either.
+// - The machine level counts the return address
+//   as a word of the stack. ARM64 has it in
+//   x30, and wants sp at a multiple of 16
+//   whenever it is used. So the step keeps the
+//   depth: the words below the caller's sp,
+//   the return address with them. At depth 1
+//   nothing is on the stack; the first push
+//   puts its word and x30 there as a pair. At
+//   an odd depth above, sp is 8 below the word
+//   the machine level calls the top. So a word
+//   of the frame has the same place as on
+//   x86-64, and [x29], [x29 + 8] are the
+//   caller's x29 and the return address, as
+//   the walk of a bug reads them.
+// - A return address on the stack is signed
+//   (`signs`): `pacibsp` before x30 leaves
+//   depth 1, `autibsp` once it is back. What
+//   signs it is sp at depth 1, which is the
+//   same both times, on whichever stack that
+//   is. In x30 it is never signed. A processor
+//   with no signatures runs both as no-ops.
+//   What reads one from the stack takes the
+//   signature off (`plainRet` of the runtime).
+// - The step also keeps how to find the caller
+//   at each instruction (`ArmHeld`), for the
+//   unwind tables of Windows (armunwind.sndl):
+//   it is the one place that moves sp and x30.
+// - The flags are set only where an
+//   instruction after reads them, and a
+//   condition is read by what set them.
+
+import sndl/arm64
+import sndl/form { Pos }
+import sndl/pe { ArmOp }
+import sndl/x64
+import sndl/x64 { Cond, Insn, Item, Mem, Op, Operand, Reg, Size }
+
+/// The ARM64 register of a register of the
+/// machine level. A number of 64 or more is
+/// a register only ARM64 has, less 64.
+pub fn armReg(n: Int): Int =
+  if n >= 64 then n - 64
+  else match n
+    0 => 8
+    1 => 3
+    2 => 2
+    3 => 11
+    5 => 29
+    6 => 1
+    7 => 0
+    8 => 4
+    9 => 5
+    10 => 9
+    11 => 10
+    12 => 12
+    13 => 13
+    14 => 14
+    15 => 28
+    _ => -1
+
+/// What set the flags last: a compare or a
+/// subtraction, an addition, an operation of
+/// bits, a product, or a compare of floats.
+data Fl = | FNone | FSub | FAdd | FBits | FMul | FFloat
+  derives Eq
+
+// The state of the step in a function.
+// - `d`: the depth of the stack in words;
+//   `exact` false after a switch of stacks to
+//   one whose depth is not known, which is
+//   then taken as even.
+// - `base`: the depth of its body.
+// - `live`: whether the item is reached from
+//   the one before.
+// - `cqo`: whether `cqo` waits for its `idiv`.
+// - `rdx0`: whether rdx is known to be 0, for
+//   `div`.
+// - `os`: the system, whose C may pass a few
+//   arguments in another way;
+// - `sign`: whether return addresses are signed.
+// - `fpAt`: the word of the stack that holds the
+//   caller's x29, counted from 1 below the
+//   return address, or 0.
+// - `frameAt`: the word x29 points to, when the
+//   frame is found by x29, or 0.
+// - `held`: how to find the caller, from each
+//   item where that changes.
+// - `labFp`: `fpAt` and `frameAt` at each label,
+//   as one number, or -1; `lastFp`: those of the
+//   last frame on x29.
+data St = (
+  d: Int,
+  base: Int,
+  framed: Bool,
+  live: Bool,
+  fl: Fl,
+  cqo: Bool,
+  rdx0: Bool,
+  os: Str,
+  sign: Bool,
+  // the next label of this step's own, above
+  // those of the function
+  lab: Int = 0,
+  fpAt: Int = 0,
+  frameAt: Int = 0,
+  held: List<ArmHeld> = [],
+  labFp: List<Int> = [],
+  lastFp: Int = 0,
+)
+
+/// From item `at` of the code on, what undoes
+/// the frame, in the order it is undone: the
+/// codes of Windows' unwind information. None
+/// where the return address is in x30 and
+/// nothing is on the stack.
+pub data ArmHeld = (at: Int, codes: List<ArmOp>) derives Eq, Show
+
+/// The code of a function for ARM64: its
+/// items, and as `Emitted` has them the lines,
+/// the calls with their return addresses, and
+/// the entry past the check of the stack.
+pub data ArmCode = (
+  items: List<arm64.Item>,
+  pos: List<Pos>,
+  calls: List<ESite>,
+  checked: Bool,
+  size: Int,
+  held: List<ArmHeld> = [],
+)
+
+fn a(out: !List<arm64.Item>, op: arm64.Op, args: List<arm64.Operand>) =
+  out .= push(arm64.IInsn(arm64.Insn(op, args)))
+
+fn ox(n: Int): arm64.Operand = arm64.OX(arm64.Reg(n))
+fn ow(n: Int): arm64.Operand = arm64.OW(arm64.Reg(n))
+
+let x16: Int = 16
+let x17: Int = 17
+let x15: Int = 15
+let zr: Int = 31
+let spReg: Int = 32
+
+// A general register at a size: 8 bytes, or
+// the low 4.
+fn sized(n: Int, s: Size): arm64.Operand =
+  match s
+    B8 => ox(n)
+    _ => ow(n)
+
+fn bytesOf(s: Size): Int =
+  match s
+    B1 => 1
+    B2 => 2
+    B4 => 4
+    B8 => 8
+
+// The power of 2 of a size.
+fn log2(n: Int): Int =
+  match n
+    1 => 0
+    2 => 1
+    4 => 2
+    _ => 3
+
+/// Puts a number in a register, in as few
+/// instructions as `movz`, `movn`, `orr` and
+/// `movk` take.
+fn movImm(out: !List<arm64.Item>, rd: Int, v: Int) =
+  if v >= 0 and v < 65536 then
+    a(!out, arm64.Movz, [ox(rd), arm64.OImm(v), arm64.OImm(0)])
+    return
+  if v < 0 and v >= -65536 then
+    a(!out, arm64.Movn, [ox(rd), arm64.OImm(-1 - v), arm64.OImm(0)])
+    return
+  if arm64.bitsField(v, true) >= 0 then
+    a(!out, arm64.Orr, [ox(rd), ox(zr), arm64.OImm(v)])
+    return
+  // the parts of 16 bits that are not all zero
+  // or not all one, whichever leaves fewer
+  var zeros = 0
+  var ones = 0
+  var k = 0
+  while k < 64
+    let h = (v >> k) & 65535
+    if h == 0 then zeros += 1
+    if h == 65535 then ones += 1
+    k += 16
+  let neg = ones > zeros
+  let skip = if neg then 65535 else 0
+  var first = true
+  k = 0
+  while k < 64
+    let h = (v >> k) & 65535
+    if h != skip then
+      if first then
+        if neg then a(!out, arm64.Movn, [ox(rd), arm64.OImm(65535 - h), arm64.OImm(k)])
+        else a(!out, arm64.Movz, [ox(rd), arm64.OImm(h), arm64.OImm(k)])
+      else a(!out, arm64.Movk, [ox(rd), arm64.OImm(h), arm64.OImm(k)])
+      first = false
+    k += 16
+
+// Whether a number is one `add` takes.
+fn addImm(v: Int): Bool =
+  v >= 0 and (v < 4096 or v % 4096 == 0 and v < 16777216)
+
+// rd = rn + v, with `tmp` for a number no
+// `add` takes. rn or rd may be sp.
+fn addTo(out: !List<arm64.Item>, rd: Int, rn: Int, v: Int, tmp: Int) =
+  if v == 0 then
+    if rd != rn then a(!out, arm64.Mov, [ox(rd), ox(rn)])
+  else if addImm(v) then a(!out, arm64.Add, [ox(rd), ox(rn), arm64.OImm(v)])
+  else if v < 0 and addImm(0 - v) then
+    a(!out, arm64.Sub, [ox(rd), ox(rn), arm64.OImm(0 - v)])
+  else
+    movImm(!out, tmp, v)
+    a(!out, arm64.Add, [ox(rd), ox(rn), ox(tmp)])
+
+// What to add to sp for the word the machine
+// level calls the top of the stack.
+fn topOff(st: St): Int =
+  if st.d == 1 then -8 else if st.d % 2 == 1 then 8 else 0
+
+// The bytes sp is below the caller's sp at a
+// depth.
+fn belowAt(d: Int): Int =
+  if d <= 1 then 0 else 8 * (d + d % 2)
+
+// Memory at `[base + off]` for `n` bytes, with
+// `tmp` for an offset no form takes.
+fn memOff(out: !List<arm64.Item>, base: Int, off: Int, n: Int, tmp: Int)
+    : arm64.Operand =
+  if off >= 0 and off % n == 0 and off / n < 4096 or off >= -256 and off < 256
+      then arm64.OMem(arm64.Reg(base), off)
+  else
+    movImm(!out, tmp, off)
+    arm64.OMemX(arm64.Reg(base), arm64.Reg(tmp), 0)
+
+// The operand of memory of the machine level,
+// for `n` bytes; `tmp` is changed when the
+// address needs a register.
+fn memOf(st: St, out: !List<arm64.Item>, m: Mem, n: Int, tmp: Int)
+    : arm64.Operand | bad: Str =
+  if m.index >= 0 then
+    let ix = armReg(m.index)
+    if ix < 0 or m.base == 4 then exit bad("an index of the stack")
+    if m.base < 0 then
+      a(!out, arm64.Lsl, [ox(tmp), ox(ix), arm64.OImm(log2(m.scale))])
+      if m.scale == 1 then exit bad("an index alone at scale 1")
+      return memAdd(!out, tmp, m.disp, n)
+    let b = armReg(m.base)
+    if m.disp == 0 and (m.scale == 1 or m.scale == n) then
+      return arm64.OMemX(arm64.Reg(b), arm64.Reg(ix), if m.scale == 1 then 0 else log2(m.scale))
+    if m.scale == 1 then a(!out, arm64.Add, [ox(tmp), ox(b), ox(ix)])
+    else a(!out, arm64.Add, [ox(tmp), ox(b), arm64.OXShl(arm64.Reg(ix), log2(m.scale))])
+    return memAdd(!out, tmp, m.disp, n)
+  if m.base == 4 then
+    return memOff(!out, spReg, m.disp + topOff(st), n, tmp)
+  if m.base < 0 then exit bad("memory with no base")
+  // a word of the frame out of reach of x29 is
+  // read from sp, when the depth is known
+  if m.base == 5 and st.framed and st.d >= 2 and m.disp < -256 then
+    let off = belowAt(st.d) - 16 + m.disp
+    if off >= 0 and off % n == 0 and off / n < 4096 then
+      return arm64.OMem(arm64.Reg(spReg), off)
+  memOff(!out, armReg(m.base), m.disp, n, tmp)
+
+// `[tmp + off]`, where tmp may be changed.
+fn memAdd(out: !List<arm64.Item>, tmp: Int, off: Int, n: Int): arm64.Operand
+    | bad: Str =
+  if off >= 0 and off % n == 0 and off / n < 4096 or off >= -256 and off < 256
+      then return arm64.OMem(arm64.Reg(tmp), off)
+  if off < 0 or off >= 16777216 then exit bad("an offset of {off}")
+  a(!out, arm64.Add, [ox(tmp), ox(tmp), arm64.OImm(off / 4096 * 4096)])
+  a(!out, arm64.Add, [ox(tmp), ox(tmp), arm64.OImm(off % 4096)])
+  arm64.OMem(arm64.Reg(tmp), 0)
+
+// Memory of a symbol: its page in `tmp`.
+fn memSym(out: !List<arm64.Item>, s: Str, add: Int, tmp: Int): arm64.Operand =
+  a(!out, arm64.Adrp, [ox(tmp), arm64.OSym(s, add)])
+  arm64.OMemLow(arm64.Reg(tmp), s, add)
+
+// The memory an operand names, or bad when it
+// is none.
+fn memArg(st: St, out: !List<arm64.Item>, o: Operand, tmp: Int): arm64.Operand
+    | bad: Str =
+  match o
+    OMem(m, s) => memOf(st, !out, m, bytesOf(s), tmp)
+    ORip(s, add, _) => memSym(!out, s, add, tmp)
+    _ => exit bad("no memory")
+
+fn isMem(o: Operand): Bool =
+  match o
+    OMem(_, _) => true
+    ORip(_, _, _) => true
+    _ => false
+
+fn sizeOf(o: Operand): Size =
+  match o
+    OReg(_, s) => s
+    OMem(_, s) => s
+    ORip(_, _, s) => s
+    _ => B8
+
+// Loads memory of a size, zero extended.
+fn loadMem(out: !List<arm64.Item>, rd: Int, m: arm64.Operand, s: Size) =
+  match s
+    B8 => a(!out, arm64.Ldr, [ox(rd), m])
+    B4 => a(!out, arm64.Ldr, [ow(rd), m])
+    B2 => a(!out, arm64.Ldrh, [ow(rd), m])
+    B1 => a(!out, arm64.Ldrb, [ow(rd), m])
+
+fn storeMem(out: !List<arm64.Item>, rs: Int, m: arm64.Operand, s: Size) =
+  match s
+    B8 => a(!out, arm64.Str, [ox(rs), m])
+    B4 => a(!out, arm64.Str, [ow(rs), m])
+    B2 => a(!out, arm64.Strh, [ow(rs), m])
+    B1 => a(!out, arm64.Strb, [ow(rs), m])
+
+// The register an operand's value is in: its
+// own, or `tmp` once it is loaded there.
+fn valOf(st: St, out: !List<arm64.Item>, o: Operand, tmp: Int): Int
+    | bad: Str =
+  match o
+    OReg(r, _) =>
+      if r.n == 4 then
+        addTo(!out, tmp, spReg, topOff(st), tmp)
+        return tmp
+      let n = armReg(r.n)
+      if n < 0 then exit bad("a register {r.n}")
+      n
+    OImm(v) =>
+      if v == 0 then return zr
+      movImm(!out, tmp, v)
+      tmp
+    _ =>
+      let m = memArg(st, !out, o, tmp) on bad(e) => exit bad(e)
+      loadMem(!out, tmp, m, sizeOf(o))
+      tmp
+
+fn armImm(o: Operand): Option<Int> =
+  match o
+    OImm(v) => Some(v)
+    _ => None
+
+// Whether the flags the instruction at `i`
+// sets are read before others are set.
+fn flagsRead(items: List<Item>, i: Int): Bool =
+  var j = i + 1
+  while j < items.size
+    match items[j]
+      IInsn(n) =>
+        match n.op
+          Jcc(_) => return true
+          Setcc(_) => return true
+          Cmovcc(_) => return true
+          Adc => return true
+          Sbb => return true
+          Mov => ()
+          Movzx => ()
+          Movsx => ()
+          Movsxd => ()
+          Movq => ()
+          Movapd => ()
+          Lea => ()
+          Push => ()
+          Pop => ()
+          Not => ()
+          _ => return false
+      _ => return false
+    j += 1
+  false
+
+// The condition of ARM64 for one of x86-64,
+// by what set the flags.
+fn condOf(fl: Fl, c: Cond): arm64.Cond | bad: Str =
+  if fl == FNone then exit bad("a condition with no flags")
+  if fl == FFloat then
+    // a compare with a NaN sets C and V
+    match c
+      CP => return arm64.Vs
+      CNP => return arm64.Vc
+      CA => return arm64.Gt
+      CAE => return arm64.Ge
+      CB => return arm64.Lt
+      CBE => return arm64.Le
+      _ => exit bad("a condition of floats")
+  if fl == FMul then
+    match c
+      CO => return arm64.Ne
+      CNO => return arm64.CEq
+      _ => exit bad("a condition of a product")
+  match c
+    CE => return arm64.CEq
+    CNE => return arm64.Ne
+    CS => return arm64.Mi
+    CNS => return arm64.Pl
+    CL => return arm64.Lt
+    CGE => return arm64.Ge
+    CLE => return arm64.Le
+    CG => return arm64.Gt
+    _ => ()
+  if fl == FAdd then
+    match c
+      CB => return arm64.Hs
+      CAE => return arm64.Lo
+      CO => return arm64.Vs
+      CNO => return arm64.Vc
+      _ => ()
+  if fl == FSub then
+    match c
+      CB => return arm64.Lo
+      CAE => return arm64.Hs
+      CBE => return arm64.Ls
+      CA => return arm64.Hi
+      CO => return arm64.Vs
+      CNO => return arm64.Vc
+      _ => ()
+  exit bad("a condition these flags do not have")
+
+// ---- the stack
+
+// Whether return addresses can be signed on a
+// system. macOS turns the keys off for programs
+// of the plain kind (`arm64`), so there it would
+// only take room. Key B, since Windows has key A
+// turned off.
+fn signs(os: Str): Bool = os != "MacOs"
+
+fn signed(st: St): List<ArmOp> = if st.sign then [SignLr] else []
+
+// What undoes the frame where sp alone finds
+// it: the return address is the first word
+// below the caller's sp, and x29, when the
+// function pushed it, is word `fpAt`.
+fn heldBySp(st: St): List<ArmOp> =
+  if st.d <= 1 then return []
+  let b = belowAt(st.d)
+  let more = if b > 16 then [AllocStack(b - 16)] else []
+  if st.fpAt == 1 then return more + [SaveFpLrPre(16)] + signed(st)
+  if st.fpAt <= 0 then
+    return more + [SaveX(30, 8), AllocStack(16)] + signed(st)
+  [SaveX(29, b - 8 * (st.fpAt + 1)), SaveX(30, b - 8), AllocStack(b)]
+    + signed(st)
+
+// What undoes the frame at the depth and the
+// frame of the state. With a frame on x29, sp
+// is first set from it, so the depth does not
+// count.
+fn heldAt(st: St): List<ArmOp> =
+  if st.frameAt <= 0 then return heldBySp(st)
+  if st.frameAt == 1 and st.fpAt == 1 then
+    return [SetFp, SaveFpLrPre(16)] + signed(st)
+  let fp = if st.fpAt > 0 and st.fpAt <= st.frameAt
+    then [SaveX(29, 8 * (st.frameAt - st.fpAt))] else []
+  [SetFp] + fp + [SaveX(30, 8 * st.frameAt),
+    AllocStack(8 * (st.frameAt + 1))] + signed(st)
+
+// Notes what undoes the frame from the next item
+// of `n` items on.
+fn note(st: !St, n: Int, codes: List<ArmOp>) =
+  let k = st.held.size
+  if k > 0 and st.held[k - 1].at == n then
+    st.held[k - 1] = ArmHeld(n, codes)
+  else if k == 0 or st.held[k - 1].codes != codes then
+    st.held .= push(ArmHeld(n, codes))
+
+// The same, for a state between two
+// instructions of one step, which a frame on
+// x29 does not see.
+fn noteIn(st: !St, n: Int, codes: List<ArmOp>) =
+  note(!st, n, if st.frameAt > 0 then heldAt(st) else codes)
+
+fn fpCode(st: St): Int = st.fpAt * 4096 + st.frameAt
+
+// x30 signed, before it goes on the stack at
+// depth 1, and checked, back at depth 1.
+fn signRet(st: St, out: !List<arm64.Item>) =
+  if st.sign then a(!out, arm64.Pacibsp, [])
+
+fn checkRet(st: St, out: !List<arm64.Item>) =
+  if st.sign then a(!out, arm64.Autibsp, [])
+
+/// A routine written by hand, for a program
+/// whose functions sign nothing: without the
+/// instructions that sign and check. The others
+/// have the signing written out.
+pub fn unsigned(f: MFn): MFn =
+  var items: List<arm64.Item> = []
+  var held: List<ArmHeld> = []
+  var last: List<ArmOp> = []
+  var k = 0
+  var h = 0
+  for it in f.arm
+    // what holds from this item on, where the
+    // items that stay put it
+    while h < f.armHeld.size and f.armHeld[h].at <= k
+      let codes = f.armHeld[h].codes.filter(c => c != SignLr)
+      if codes != last then held .= push(ArmHeld(items.size, codes))
+      last = codes
+      h += 1
+    let signs = match it
+      arm64.IInsn(i) => i.op == arm64.Pacibsp or i.op == arm64.Autibsp
+      _ => false
+    if not signs then items .= push(it)
+    k += 1
+  f with (arm: items, armHeld: held)
+
+// Moves sp from depth `d` to depth `to`, with
+// x30 put on the stack when it leaves depth 1
+// and taken back when it returns there. The
+// new words hold nothing.
+fn moveDepth(st: !St, out: !List<arm64.Item>, to: Int) | bad: Str =
+  if to < 1 then exit bad("a stack above its return address")
+  if st.d == 1 and to > 1 then
+    signRet(st, !out)
+    noteIn(!st, out.size, signed(st))
+    a(!out, arm64.Stp, [ox(zr), ox(30), arm64.OPre(arm64.sp, -16)])
+    st.d = 2
+    note(!st, out.size, heldAt(st))
+  let last = if to == 1 and st.d > 1 then 2 else to
+  let by = belowAt(st.d) - belowAt(last)
+  addTo(!out, spReg, spReg, by, x17)
+  st.d = last
+  if st.frameAt == 0 and st.fpAt >= st.d then st.fpAt = 0
+  note(!st, out.size, heldAt(st))
+  if to == 1 and last == 2 then
+    a(!out, arm64.Ldp, [ox(x16), ox(30), arm64.OPost(arm64.sp, 16)])
+    st.d = 1
+    if st.frameAt == 0 then st.fpAt = 0
+    noteIn(!st, out.size, signed(st))
+    checkRet(st, !out)
+    note(!st, out.size, heldAt(st))
+
+fn pushReg(st: !St, out: !List<arm64.Item>, r: Int) =
+  if st.d == 1 then
+    signRet(st, !out)
+    noteIn(!st, out.size, signed(st))
+    a(!out, arm64.Stp, [ox(r), ox(30), arm64.OPre(arm64.sp, -16)])
+  else if st.d % 2 == 0 then
+    a(!out, arm64.Stp, [ox(zr), ox(r), arm64.OPre(arm64.sp, -16)])
+  else a(!out, arm64.Str, [ox(r), arm64.OMem(arm64.sp, 0)])
+  // the caller's x29, in the word of this depth
+  if r == 29 and st.fpAt == 0 and st.frameAt == 0 then st.fpAt = st.d
+  st.d += 1
+  note(!st, out.size, heldAt(st))
+
+fn popReg(st: !St, out: !List<arm64.Item>, r: Int) | bad: Str =
+  if st.d < 2 then exit bad("a pop of the return address")
+  // x29 popped: its frame is left
+  let leaves = r == 29 or st.frameAt == 0
+  if st.d == 2 then
+    // the load reads by sp, so the tables may
+    if leaves then note(!st, out.size, heldBySp(st))
+    a(!out, arm64.Ldp, [ox(r), ox(30), arm64.OPost(arm64.sp, 16)])
+    st.d = 1
+    if leaves then
+      st.fpAt = 0
+      st.frameAt = 0
+    noteIn(!st, out.size, signed(st))
+    checkRet(st, !out)
+    note(!st, out.size, heldAt(st))
+    return
+  if st.d % 2 == 0 then a(!out, arm64.Ldr, [ox(r), arm64.OMem(arm64.sp, 0)])
+  else
+    a(!out, arm64.Ldr, [ox(r), arm64.OMem(arm64.sp, 8)])
+    a(!out, arm64.Add, [ox(spReg), ox(spReg), arm64.OImm(16)])
+  st.d -= 1
+  if leaves then
+    if st.frameAt > 0 or st.fpAt >= st.d then st.fpAt = 0
+    st.frameAt = 0
+  note(!st, out.size, heldAt(st))
+
+// The depth of a stack that `mov rsp` at `i`
+// switches to: the one that leaves 1 at the
+// next `ret` or jump out; 2, an even one, when
+// the code goes on in another way.
+fn depthAfter(items: List<Item>, i: Int): Int =
+  var by = 0
+  var j = i + 1
+  while j < items.size
+    match items[j]
+      IInsn(n) =>
+        let toSp = n.args.size == 2 and n.args[0] == OReg(Reg(4), B8)
+        match n.op
+          Push => by += 1
+          Pop => by -= 1
+          Ret => return 1 - by
+          Jmp =>
+            match n.args[0]
+              OSym(_) => return 1 - by
+              _ => return 2
+          Sub => if toSp then by += (armImm(n.args[1]).get orelse 0) / 8
+          Add => if toSp then by -= (armImm(n.args[1]).get orelse 0) / 8
+          Mov => if toSp then return 2
+          Lea => if toSp then return 2
+          Call => return 2
+          CallInd => return 2
+          JmpInd => return 2
+          _ => ()
+      _ => ()
+    j += 1
+  2
+
+// sp set so that the machine level's top of
+// the stack is the address in `r`, at depth
+// `d`.
+fn setTop(st: !St, out: !List<arm64.Item>, r: Int, d: Int) =
+  st.d = d
+  addTo(!out, spReg, r, 0 - topOff(st), x17)
+  // another stack, when no frame on x29 says
+  // where the caller is: one that waits has x29
+  // in its first word (sndl_gen_next of rt.sndl)
+  if st.frameAt == 0 then st.fpAt = if d >= 2 then 1 else 0
+  note(!st, out.size, heldAt(st))
+
+// Keeps `fpAt` and `frameAt` for a label that a
+// jump reaches first.
+fn reachFp(st: !St, n: Int) =
+  if n >= 0 and n < st.labFp.size and st.labFp[n] < 0 then
+    st.labFp[n] = fpCode(st)
+
+// Notes the depth a label is reached at by a
+// jump, or checks it.
+fn reach(st: !St, depths: !List<Int>, n: Int) | bad: Str =
+  if n < 0 or n >= depths.size then exit bad("a label {n}")
+  reachFp(!st, n)
+  if depths[n] < 0 then depths[n] = st.d
+  else if depths[n] != st.d then
+    exit bad("label {n} is reached at depths {depths[n]} and {st.d}")
+
+// ---- instructions
+
+fn bitsOp(op: Op): Bool =
+  match op
+    And => true
+    Or => true
+    Xor => true
+    _ => false
+
+// `add`, `sub`, `and`, `or` and `xor`.
+fn arithInsn(st: !St, out: !List<arm64.Item>, i: Insn, read: Bool)
+    | bad: Str =
+  let dst = i.args[0]
+  let src = i.args[1]
+  let s = sizeOf(dst)
+  // rsp by a number, or rounded down to 16
+  if dst == OReg(Reg(4), B8) then
+    let v = armImm(src).get orelse 0
+    match i.op
+      Sub => if v % 8 == 0 and v > 0 then
+        return moveDepth(!st, !out, st.d + v / 8) on bad(e) => exit bad(e)
+      Add => if v % 8 == 0 and v > 0 then
+        return moveDepth(!st, !out, st.d - v / 8) on bad(e) => exit bad(e)
+      And => if v == -16 then
+        return moveDepth(!st, !out, st.d + st.d % 2) on bad(e) => exit bad(e)
+      _ => ()
+    exit bad("an operation on rsp")
+  let toMem = isMem(dst)
+  var m = arm64.OImm(0)
+  var rd = x16
+  if toMem then
+    m = memArg(st, !out, dst, x17) on bad(e) => exit bad(e)
+    loadMem(!out, x16, m, s)
+  else rd = valOf(st, !out, dst, x16) on bad(e) => exit bad(e)
+  let small = match s
+    B1 => true
+    B2 => true
+    _ => false
+  // a register with itself is 0
+  if i.op == Xor and dst == src and not toMem then
+    a(!out, arm64.Movz, [sized(rd, s), arm64.OImm(0), arm64.OImm(0)])
+    if read then
+      a(!out, arm64.Tst, [ox(rd), ox(rd)])
+      st.fl = FBits
+    return
+  let tmp = if toMem then x15 else x16
+  let d = sized(rd, s)
+  let v = armImm(src)
+  var arg = arm64.OImm(0)
+  // a number below 0 is added by `sub`, unless
+  // the flags are read: they are those of the
+  // number
+  var sub = i.op == Sub
+  match v
+    Some(n) =>
+      let less = n < 0 and not bitsOp(i.op) and not read and addImm(0 - n)
+      let fits = if bitsOp(i.op) then arm64.bitsField(n, s == B8) >= 0
+        else addImm(n)
+      if less then
+        arg = arm64.OImm(0 - n)
+        sub = not sub
+      else if fits then arg = arm64.OImm(n)
+      else
+        movImm(!out, tmp, n)
+        arg = sized(tmp, s)
+    None =>
+      let r = valOf(st, !out, src, tmp) on bad(e) => exit bad(e)
+      arg = sized(r, s)
+  if read and small then exit bad("flags of a narrow operation")
+  match i.op
+    And =>
+      a(!out, if read then arm64.Ands else arm64.And, [d, d, arg])
+      if read then st.fl = FBits
+    Or =>
+      a(!out, arm64.Orr, [d, d, arg])
+      if read then
+        a(!out, arm64.Tst, [d, d])
+        st.fl = FBits
+    Xor =>
+      a(!out, arm64.Eor, [d, d, arg])
+      if read then
+        a(!out, arm64.Tst, [d, d])
+        st.fl = FBits
+    _ =>
+      let op = if sub then (if read then arm64.Subs else arm64.Sub)
+        else if read then arm64.Adds else arm64.Add
+      a(!out, op, [d, d, arg])
+      if read then st.fl = if sub then FSub else FAdd
+  if toMem then storeMem(!out, rd, m, s)
+
+// `cmp` and `test`.
+fn compareInsn(st: !St, out: !List<arm64.Item>, i: Insn) | bad: Str =
+  let s = sizeOf(i.args[0])
+  let ra = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+  let isCmp = i.op == Cmp
+  st.fl = if isCmp then FSub else FBits
+  let v = armImm(i.args[1])
+  let shift = match s
+    B1 => 24
+    B2 => 16
+    _ => 0
+  if shift > 0 then
+    // at the top of 4 bytes, where the flags of
+    // a narrow compare are those of the word
+    a(!out, arm64.Lsl, [ow(x16), ow(ra), arm64.OImm(shift)])
+    match v
+      Some(n) =>
+        let w = (n << shift) & 0xffffffff
+        if isCmp and addImm(w) then
+          a(!out, arm64.Cmp, [ow(x16), arm64.OImm(w)])
+          return
+        movImm(!out, x17, w)
+      None =>
+        let rb = valOf(st, !out, i.args[1], x17) on bad(e) => exit bad(e)
+        a(!out, arm64.Lsl, [ow(x17), ow(rb), arm64.OImm(shift)])
+    a(!out, if isCmp then arm64.Cmp else arm64.Tst, [ow(x16), ow(x17)])
+    return
+  match v
+    Some(n) =>
+      if isCmp and ra != zr then
+        if addImm(n) then
+          a(!out, arm64.Cmp, [sized(ra, s), arm64.OImm(n)])
+          return
+        if n < 0 and addImm(0 - n) then
+          a(!out, arm64.Cmn, [sized(ra, s), arm64.OImm(0 - n)])
+          return
+      if not isCmp and arm64.bitsField(n, s == B8) >= 0 then
+        a(!out, arm64.Tst, [sized(ra, s), arm64.OImm(n)])
+        return
+    None => ()
+  let rb = valOf(st, !out, i.args[1], x17) on bad(e) => exit bad(e)
+  a(!out, if isCmp then arm64.Cmp else arm64.Tst, [sized(ra, s), sized(rb, s)])
+
+// `mov` of general registers, memory and
+// numbers.
+fn movInsn(st: !St, out: !List<arm64.Item>, items: List<Item>, at: Int,
+           i: Insn) | bad: Str =
+  movPlain(!st, !out, items, at, i) on bad(e) => exit bad(e)
+  // x29 set to the frame of a caller
+  // (sndl_land_pad and sndl_co_leave of rt.sndl)
+  if i.args[0] == OReg(Reg(5), B8) and i.args[1] != OReg(Reg(4), B8)
+      and st.frameAt == 0 then
+    st.fpAt = 1
+    st.frameAt = 1
+    note(!st, out.size, heldAt(st))
+
+fn movPlain(st: !St, out: !List<arm64.Item>, items: List<Item>, at: Int,
+            i: Insn) | bad: Str =
+  let dst = i.args[0]
+  let src = i.args[1]
+  let s = sizeOf(dst)
+  match dst
+    OReg(r, _) =>
+      if r.n == 4 then
+        // the stack: back to the frame, or
+        // another stack
+        if src == OReg(Reg(5), B8) and
+            (st.framed or depthAfter(items, at) == 2) then
+          setTop(!st, !out, 29, 2)
+          return
+        let v = valOf(st, !out, src, x16) on bad(e) => exit bad(e)
+        let d = depthAfter(items, at)
+        if d < 0 then exit bad("a stack of depth {d}")
+        setTop(!st, !out, v, d)
+        return
+      let rd = armReg(r.n)
+      if rd < 0 then exit bad("a register {r.n}")
+      match src
+        OImm(v) =>
+          let n = match s
+            B8 => v
+            B4 => v & 0xffffffff
+            _ => exit bad("a number in a narrow register")
+          movImm(!out, rd, n)
+        OReg(q, _) =>
+          if q.n == 4 then
+            addTo(!out, rd, spReg, topOff(st), rd)
+            // the frame is on x29 from here
+            if r.n == 5 and st.d >= 2 then
+              st.frameAt = st.d - 1
+              note(!st, out.size, heldAt(st))
+            return
+          match s
+            B8 => a(!out, arm64.Mov, [ox(rd), ox(armReg(q.n))])
+            B4 => a(!out, arm64.Mov, [ow(rd), ow(armReg(q.n))])
+            _ => exit bad("a move of a narrow register")
+        _ =>
+          match s
+            B8 => ()
+            B4 => ()
+            _ => exit bad("a load of a narrow register")
+          let m = memArg(st, !out, src, x17) on bad(e) => exit bad(e)
+          loadMem(!out, rd, m, s)
+    _ =>
+      let v = valOf(st, !out, src, x16) on bad(e) => exit bad(e)
+      let m = memArg(st, !out, dst, x17) on bad(e) => exit bad(e)
+      storeMem(!out, v, m, s)
+
+// A number of 1, 2 or 4 bytes made a word.
+fn extendInsn(st: St, out: !List<arm64.Item>, i: Insn, signed: Bool)
+    | bad: Str =
+  let rd = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+  if isMem(i.args[0]) then exit bad("a wider number into memory")
+  let s = sizeOf(i.args[1])
+  if signed and sizeOf(i.args[0]) != B8 then
+    exit bad("a signed number made 4 bytes")
+  if isMem(i.args[1]) then
+    let m = memArg(st, !out, i.args[1], x17) on bad(e) => exit bad(e)
+    if not signed then loadMem(!out, rd, m, s)
+    else match s
+      B1 => a(!out, arm64.Ldrsb, [ox(rd), m])
+      B2 => a(!out, arm64.Ldrsh, [ox(rd), m])
+      _ => a(!out, arm64.Ldrsw, [ox(rd), m])
+    return
+  let r = valOf(st, !out, i.args[1], x16) on bad(e) => exit bad(e)
+  match s
+    B1 =>
+      if signed then a(!out, arm64.Sxtb, [ox(rd), ow(r)])
+      else a(!out, arm64.Uxtb, [ow(rd), ow(r)])
+    B2 =>
+      if signed then a(!out, arm64.Sxth, [ox(rd), ow(r)])
+      else a(!out, arm64.Uxth, [ow(rd), ow(r)])
+    _ =>
+      if signed then a(!out, arm64.Sxtw, [ox(rd), ow(r)])
+      else a(!out, arm64.Mov, [ow(rd), ow(r)])
+
+fn leaInsn(st: !St, out: !List<arm64.Item>, i: Insn) | bad: Str =
+  match i.args[1]
+    ORip(s, add, _) =>
+      let rd = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+      a(!out, arm64.Adrp, [ox(rd), arm64.OSym(s, add)])
+      a(!out, arm64.Add, [ox(rd), ox(rd), arm64.OLow(s, add)])
+    OMem(m, _) =>
+      if i.args[0] == OReg(Reg(4), B8) then
+        // the stack at a place of the frame
+        if m.base != 5 or m.index >= 0 or m.disp > 0 or m.disp % 8 != 0 then
+          exit bad("a stack at no place of the frame")
+        let d = 2 - m.disp / 8
+        let was = st with (d: d)
+        addTo(!out, spReg, 29, m.disp - topOff(was), x17)
+        st.d = d
+        note(!st, out.size, heldAt(st))
+        return
+      let rd = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+      if m.index < 0 then
+        if m.base == 4 then
+          addTo(!out, rd, spReg, m.disp + topOff(st), x17)
+          return
+        if m.base < 0 then exit bad("memory with no base")
+        addTo(!out, rd, armReg(m.base), m.disp, x17)
+        return
+      let ix = arm64.OXShl(arm64.Reg(armReg(m.index)), log2(m.scale))
+      if m.base == 4 then exit bad("an index of the stack")
+      let b = if m.base < 0 then zr else armReg(m.base)
+      if m.disp == 0 then a(!out, arm64.Add, [ox(rd), ox(b), ix])
+      else
+        a(!out, arm64.Add, [ox(x16), ox(b), ix])
+        addTo(!out, rd, x16, m.disp, x17)
+    _ => exit bad("no memory")
+
+fn shiftInsn(st: !St, out: !List<arm64.Item>, i: Insn, read: Bool)
+    | bad: Str =
+  let dst = i.args[0]
+  let s = sizeOf(dst)
+  match s
+    B8 => ()
+    B4 => ()
+    _ => exit bad("a shift of a narrow register")
+  let toMem = isMem(dst)
+  var m = arm64.OImm(0)
+  var rd = x16
+  if toMem then
+    m = memArg(st, !out, dst, x17) on bad(e) => exit bad(e)
+    loadMem(!out, x16, m, s)
+  else rd = valOf(st, !out, dst, x16) on bad(e) => exit bad(e)
+  let op = match i.op
+    Shl => arm64.Lsl
+    Shr => arm64.Lsr
+    _ => arm64.Asr
+  let d = sized(rd, s)
+  match i.args[1]
+    OImm(n) => if n != 0 then a(!out, op, [d, d, arm64.OImm(n)])
+    _ =>
+      let c = valOf(st, !out, i.args[1], x15) on bad(e) => exit bad(e)
+      a(!out, op, [d, d, sized(c, s)])
+  if toMem then storeMem(!out, rd, m, s)
+  if read then
+    a(!out, arm64.Tst, [d, d])
+    st.fl = FBits
+
+// `imul` of words. The product overflows when
+// its high word is not the sign of the low.
+fn mulInsn(st: !St, out: !List<arm64.Item>, i: Insn, read: Bool)
+    | bad: Str =
+  if i.args.size < 2 or sizeOf(i.args[0]) != B8 then
+    exit bad("a product of this form")
+  let rd = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+  let ra = if i.args.size == 2 then rd
+    else valOf(st, !out, i.args[1], x16) on bad(e) => exit bad(e)
+  let rb = valOf(st, !out, i.args[i.args.size - 1], x17)
+    on bad(e) => exit bad(e)
+  if not read then
+    a(!out, arm64.Mul, [ox(rd), ox(ra), ox(rb)])
+    return
+  a(!out, arm64.Smulh, [ox(x15), ox(ra), ox(rb)])
+  a(!out, arm64.Mul, [ox(rd), ox(ra), ox(rb)])
+  a(!out, arm64.Asr, [ox(x17), ox(rd), arm64.OImm(63)])
+  a(!out, arm64.Cmp, [ox(x15), ox(x17)])
+  st.fl = FMul
+
+// `mul` of words: both halves of the product
+// of rax and the operand, the high one in rdx.
+// The flags say whether the high one is not 0,
+// as a product that overflows.
+fn wideMulInsn(st: !St, out: !List<arm64.Item>, i: Insn, read: Bool)
+    | bad: Str =
+  if i.args.size != 1 or sizeOf(i.args[0]) != B8 then
+    exit bad("a product of this form")
+  let r = valOf(st, !out, i.args[0], x17) on bad(e) => exit bad(e)
+  a(!out, arm64.Umulh, [ox(x16), ox(8), ox(r)])
+  a(!out, arm64.Mul, [ox(8), ox(8), ox(r)])
+  a(!out, arm64.Mov, [ox(2), ox(x16)])
+  if read then
+    a(!out, arm64.Cmp, [ox(2), arm64.OImm(0)])
+    st.fl = FMul
+
+// `adc` and `sbb` of registers. The carry is
+// the one an addition left, and the borrow the
+// one of a subtraction or a compare: ARM64
+// keeps a borrow as a carry that is not set,
+// and `sbcs` reads it so.
+fn carryInsn(st: !St, out: !List<arm64.Item>, i: Insn) | bad: Str =
+  let add = i.op == Adc
+  if sizeOf(i.args[0]) != B8 or isMem(i.args[0]) then
+    exit bad("a sum with a carry of this form")
+  if add and st.fl != FAdd then exit bad("`adc` after no addition")
+  if not add and st.fl != FSub then exit bad("`sbb` after no subtraction")
+  let rd = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+  let rb = valOf(st, !out, i.args[1], x17) on bad(e) => exit bad(e)
+  a(!out, if add then arm64.Adcs else arm64.Sbcs, [ox(rd), ox(rd), ox(rb)])
+
+// `rol` and `ror` of a register by a number or
+// by `cl`. A turn of 1 or 2 bytes is one of 4
+// bytes that hold the value 4 or 2 times; the
+// bits above it in the register are not kept.
+fn turnInsn(st: !St, out: !List<arm64.Item>, i: Insn) | bad: Str =
+  let dst = i.args[0]
+  if isMem(dst) then exit bad("a turn of memory")
+  let s = sizeOf(dst)
+  let rd = valOf(st, !out, dst, x16) on bad(e) => exit bad(e)
+  let wide = s == B8
+  let w = if wide then 64 else 32
+  let d = if wide then ox(rd) else ow(rd)
+  match s
+    B1 =>
+      a(!out, arm64.Uxtb, [ow(rd), ow(rd)])
+      a(!out, arm64.Add, [ox(rd), ox(rd), arm64.OXShl(arm64.Reg(rd), 8)])
+      a(!out, arm64.Add, [ox(rd), ox(rd), arm64.OXShl(arm64.Reg(rd), 16)])
+    B2 =>
+      a(!out, arm64.Uxth, [ow(rd), ow(rd)])
+      a(!out, arm64.Add, [ox(rd), ox(rd), arm64.OXShl(arm64.Reg(rd), 16)])
+    _ => ()
+  let left = i.op == Rol
+  match i.args[1]
+    OImm(n) =>
+      let k = if left then (w - n % w) % w else n % w
+      if k != 0 then a(!out, arm64.Ror, [d, d, arm64.OImm(k)])
+    _ =>
+      let c = valOf(st, !out, i.args[1], x17) on bad(e) => exit bad(e)
+      if left then
+        a(!out, arm64.Neg, [ox(x17), ox(c)])
+        a(!out, arm64.Ror, [d, d, if wide then ox(x17) else ow(x17)])
+      else a(!out, arm64.Ror, [d, d, if wide then ox(c) else ow(c)])
+
+// `lzcnt`, `tzcnt` and `popcnt` of registers:
+// `clz`, `clz` of the bits in the other order,
+// and the sum of the ones of each byte, which
+// the registers of floats count.
+fn countInsn(st: !St, out: !List<arm64.Item>, i: Insn) | bad: Str =
+  if isMem(i.args[0]) then exit bad("a count into memory")
+  let s = sizeOf(i.args[0])
+  match s
+    B8 => ()
+    B4 => ()
+    _ => exit bad("a count of a narrow register")
+  let rd = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+  let r = valOf(st, !out, i.args[1], x17) on bad(e) => exit bad(e)
+  match i.op
+    Lzcnt => a(!out, arm64.Clz, [sized(rd, s), sized(r, s)])
+    Tzcnt =>
+      a(!out, arm64.Rbit, [sized(rd, s), sized(r, s)])
+      a(!out, arm64.Clz, [sized(rd, s), sized(rd, s)])
+    _ =>
+      var from = r
+      if s == B4 then
+        a(!out, arm64.Mov, [ow(x17), ow(r)])
+        from = x17
+      a(!out, arm64.Fmov, [od(31), ox(from)])
+      a(!out, arm64.Cnt, [od(31), od(31)])
+      a(!out, arm64.Addv, [od(31), od(31)])
+      a(!out, arm64.Fmov, [ox(rd), od(31)])
+
+// `idiv` after `cqo`, or `div` with rdx 0: the
+// quotient in rax, the rest in rdx.
+fn divInsn(st: !St, out: !List<arm64.Item>, i: Insn) | bad: Str =
+  let signed = i.op == Idiv
+  if signed and not st.cqo or not signed and not st.rdx0 then
+    exit bad("a division of two words")
+  if sizeOf(i.args[0]) != B8 then exit bad("a narrow division")
+  st.cqo = false
+  var r = valOf(st, !out, i.args[0], x17) on bad(e) => exit bad(e)
+  a(!out, if signed then arm64.Sdiv else arm64.Udiv,
+    [ox(x16), ox(8), ox(r)])
+  a(!out, arm64.Msub, [ox(2), ox(x16), ox(r), ox(8)])
+  a(!out, arm64.Mov, [ox(8), ox(x16)])
+
+// The register of floats of an operand, or
+// v31 once it is loaded there.
+fn floatOf(st: St, out: !List<arm64.Item>, o: Operand): Int | bad: Str =
+  match o
+    OXmm(x) => x.n
+    OReg(r, _) =>
+      a(!out, arm64.Fmov, [arm64.OD(arm64.FReg(31)), ox(armReg(r.n))])
+      31
+    _ =>
+      let m = memArg(st, !out, o, x17) on bad(e) => exit bad(e)
+      a(!out, arm64.Ldr, [arm64.OD(arm64.FReg(31)), m])
+      31
+
+fn od(n: Int): arm64.Operand = arm64.OD(arm64.FReg(n))
+
+fn floatInsn(st: !St, out: !List<arm64.Item>, i: Insn): Bool
+    | bad: Str =
+  match i.op
+    Movapd =>
+      let r = floatOf(st, !out, i.args[1]) on bad(e) => exit bad(e)
+      let d = floatOf(st, !out, i.args[0]) on bad(e) => exit bad(e)
+      a(!out, arm64.Fmov, [od(d), od(r)])
+      return true
+    Movq =>
+      match (i.args[0], i.args[1])
+        (OXmm(d), OXmm(r)) =>
+          a(!out, arm64.Fmov, [od(d.n), od(r.n)])
+        (OXmm(d), OReg(r, _)) =>
+          a(!out, arm64.Fmov, [od(d.n), ox(armReg(r.n))])
+        (OXmm(d), o) =>
+          let m = memArg(st, !out, o, x17) on bad(e) => exit bad(e)
+          a(!out, arm64.Ldr, [od(d.n), m])
+        (OReg(d, _), OXmm(r)) =>
+          a(!out, arm64.Fmov, [ox(armReg(d.n)), od(r.n)])
+        (o, OXmm(r)) =>
+          let m = memArg(st, !out, o, x17) on bad(e) => exit bad(e)
+          a(!out, arm64.Str, [od(r.n), m])
+        // a float in a general register
+        _ => movInsn(!st, !out, [], 0, i) on bad(e) => exit bad(e)
+      return true
+    Cvtsi2sd =>
+      let r = valOf(st, !out, i.args[1], x16) on bad(e) => exit bad(e)
+      let d = floatOf(st, !out, i.args[0]) on bad(e) => exit bad(e)
+      a(!out, arm64.Scvtf, [od(d), ox(r)])
+      return true
+    Cvttsd2si =>
+      let r = floatOf(st, !out, i.args[1]) on bad(e) => exit bad(e)
+      let d = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+      a(!out, arm64.Fcvtzs, [ox(d), od(r)])
+      return true
+    Cvtsd2ss =>
+      let r = floatOf(st, !out, i.args[1]) on bad(e) => exit bad(e)
+      let d = floatOf(st, !out, i.args[0]) on bad(e) => exit bad(e)
+      a(!out, arm64.Fcvt, [arm64.OS(arm64.FReg(d)), od(r)])
+      return true
+    Cvtss2sd =>
+      let r = floatOf(st, !out, i.args[1]) on bad(e) => exit bad(e)
+      let d = floatOf(st, !out, i.args[0]) on bad(e) => exit bad(e)
+      a(!out, arm64.Fcvt, [od(d), arm64.OS(arm64.FReg(r))])
+      return true
+    Sqrtsd =>
+      let r = floatOf(st, !out, i.args[1]) on bad(e) => exit bad(e)
+      let d = floatOf(st, !out, i.args[0]) on bad(e) => exit bad(e)
+      a(!out, arm64.Fsqrt, [od(d), od(r)])
+      return true
+    Ucomisd =>
+      let r = floatOf(st, !out, i.args[1]) on bad(e) => exit bad(e)
+      let d = floatOf(st, !out, i.args[0]) on bad(e) => exit bad(e)
+      a(!out, arm64.Fcmp, [od(d), od(r)])
+      st.fl = FFloat
+      return true
+    _ => ()
+  let op = match i.op
+    Addsd => arm64.Fadd
+    Subsd => arm64.Fsub
+    Mulsd => arm64.Fmul
+    Divsd => arm64.Fdiv
+    _ => return false
+  let r = floatOf(st, !out, i.args[1]) on bad(e) => exit bad(e)
+  let d = floatOf(st, !out, i.args[0]) on bad(e) => exit bad(e)
+  a(!out, op, [od(d), od(d), od(r)])
+  true
+
+// Moves the arguments that C does not take
+// where the machine level puts them: six words
+// in registers, then the stack.
+// - Windows takes eight in registers, and a
+//   float of a variadic function, which only
+//   `snprintf` is, as a word.
+fn lastArgs(os: Str, out: !List<arm64.Item>, name: Str) =
+  if os == "MacOs" and isVariadic(name) then
+    a(!out, arm64.Sub, [ox(spReg), ox(spReg), arm64.OImm(16)])
+    if name != "snprintf" then a(!out, arm64.Str, [ox(2), arm64.OMem(arm64.sp, 0)])
+    else
+      a(!out, arm64.Str, [ox(3), arm64.OMem(arm64.sp, 0)])
+      a(!out, arm64.Str, [od(0), arm64.OMem(arm64.sp, 8)])
+  if os != "Windows" then return
+  let sp = arm64.sp
+  if name == "snprintf" then
+    a(!out, arm64.Fmov, [ox(4), od(0)])
+    return
+  let more = moreWords(name)
+  if more == 1 then a(!out, arm64.Ldr, [ox(6), arm64.OMem(sp, 0)])
+  if more >= 2 then
+    a(!out, arm64.Ldp, [ox(6), ox(7), arm64.OMem(sp, 0)])
+  if more > 2 then
+    a(!out, arm64.Ldp, [ox(x16), ox(x17), arm64.OMem(sp, 16)])
+    a(!out, arm64.Stp, [ox(x16), ox(x17), arm64.OMem(sp, 0)])
+
+// The functions of C with arguments past the
+// named ones that the runtime calls: `open`
+// and `fcntl` with their third argument, and `snprintf` with the
+// precision fourth and a float.
+fn isVariadic(name: Str): Bool =
+  name == "open" or name == "fcntl" or name == "snprintf"
+
+// The name of a function of C on a system,
+// from the name Linux has for it.
+fn cName(os: Str, name: Str): Str =
+  if os != "MacOs" then return name
+  match name
+    "__errno_location" => "__error"
+    "malloc_usable_size" => "malloc_size"
+    _ => name
+
+// A call. At depth 1, x30 is kept around it.
+// The items after it start at its return
+// address; a call of C then moves its result.
+// Gives the index of the item at the return
+// address.
+fn callInsn(st: !St, out: !List<arm64.Item>, i: Insn, info: Bool): Int
+    | bad: Str =
+  if st.d == 1 then
+    if info then exit bad("a call with no frame, read by the walk of a bug")
+    signRet(st, !out)
+    noteIn(!st, out.size, signed(st))
+    a(!out, arm64.Stp, [ox(29), ox(30), arm64.OPre(arm64.sp, -16)])
+    noteIn(!st, out.size, [SaveFpLrPre(16)] + signed(st))
+  var c = false
+  match i.args[0]
+    OSym(s) =>
+      if i.op != Call then exit bad("a call of this form")
+      c = isCName(s)
+      if c then lastArgs(st.os, !out, s)
+      a(!out, arm64.Bl, [arm64.OSym(cName(st.os, s), 0)])
+      if st.os == "MacOs" and isVariadic(s) then
+        a(!out, arm64.Add, [ox(spReg), ox(spReg), arm64.OImm(16)])
+    o =>
+      let r = valOf(st, !out, o, x16) on bad(e) => exit bad(e)
+      a(!out, arm64.Blr, [ox(r)])
+  let ret = out.size
+  if c then a(!out, arm64.Mov, [ox(8), ox(0)])
+  if st.d == 1 then
+    a(!out, arm64.Ldp, [ox(29), ox(30), arm64.OPost(arm64.sp, 16)])
+    noteIn(!st, out.size, signed(st))
+    checkRet(st, !out)
+    note(!st, out.size, heldAt(st))
+  ret
+
+fn jumpInsn(st: !St, out: !List<arm64.Item>, depths: !List<Int>, i: Insn)
+    | bad: Str =
+  st.live = false
+  match i.args[0]
+    OLabel(n) =>
+      reach(!st, !depths, n) on bad(e) => exit bad(e)
+      a(!out, arm64.B, [arm64.OLabel(n)])
+    OSym(s) =>
+      if st.d != 1 then exit bad("a jump to `{s}` at depth {st.d}")
+      if isCName(s) then
+        let _ = callInsn(!st, !out, Insn(Call, i.args), false)
+          on bad(e) => exit bad(e)
+        a(!out, arm64.Ret, [])
+      else a(!out, arm64.B, [arm64.OSym(s, 0)])
+    _ => exit bad("a jump of this form")
+
+// The label an instruction jumps to, or -1.
+fn jumpTo(i: Insn): Int =
+  let jumps = match i.op
+    Jmp => true
+    Jcc(_) => true
+    _ => false
+  if not jumps then return -1
+  match i.args[0]
+    OLabel(n) => n
+    _ => -1
+
+// Notes what set the flags on one more way to a
+// label: `FNone` when two ways differ.
+fn joinFlags(at: !List<Option<Fl>>, n: Int, fl: Fl) =
+  match at[n]
+    None => at[n] = Some(fl)
+    Some(x) => if x != fl then at[n] = Some(FNone)
+
+// The stub of growth: the words `sndl_grow`
+// reads, [sp] the number of words of the
+// arguments on the stack, [sp + 8] the bytes
+// the frame needs, [sp + 16] the return
+// address, signed, which the walk of a bug
+// reads; and in r11 the entry past the check.
+fn armGrow(st: !St, out: !List<arm64.Item>, f: MFn, size: Int): Int =
+  let (_, grow) = checkLabels(f)
+  note(!st, out.size, [])
+  out .= push(arm64.ILabel(grow))
+  signRet(st, !out)
+  note(!st, out.size, signed(st))
+  a(!out, arm64.Sub, [ox(spReg), ox(spReg), arm64.OImm(32)])
+  note(!st, out.size, [AllocStack(32)] + signed(st))
+  a(!out, arm64.Str, [ox(30), arm64.OMem(arm64.sp, 16)])
+  note(!st, out.size, [SaveX(30, 16), AllocStack(32)] + signed(st))
+  movImm(!out, x16, size + 16)
+  movImm(!out, x17, f.stackArgs)
+  a(!out, arm64.Stp, [ox(x17), ox(x16), arm64.OMem(arm64.sp, 0)])
+  a(!out, arm64.Adrp, [ox(10), arm64.OSym(entrySym(f.name), 0)])
+  a(!out, arm64.Add, [ox(10), ox(10), arm64.OLow(entrySym(f.name), 0)])
+  a(!out, arm64.Bl, [arm64.OSym("sndl_grow", 0)])
+  let ret = out.size
+  a(!out, arm64.Ldr, [ox(30), arm64.OMem(arm64.sp, 16)])
+  note(!st, out.size, [AllocStack(32)] + signed(st))
+  a(!out, arm64.Add, [ox(spReg), ox(spReg), arm64.OImm(32)])
+  note(!st, out.size, signed(st))
+  checkRet(st, !out)
+  note(!st, out.size, [])
+  a(!out, arm64.Ret, [])
+  ret
+
+/// The words from the frame of `sndl_grow` to
+/// the first argument on the stack: the stub
+/// keeps sp at a multiple of 16.
+pub let armGrowArgs: Int = 48
+
+/// The ARM64 code of a function of the machine
+/// level, whose locations the scan places with
+/// the registers of `armSet` when `regs`, for
+/// the system `os`. With `sign`, a function signs
+/// the return address it puts on the stack,
+/// where the system can.
+pub fn emitArm(f: MFn, regs: Bool, os: Str = "Linux", sign: Bool = true)
+    : ArmCode | bad: Str =
+  let e = emitFor(f, regs, armSet, false)
+  let items = e.items
+  var out: List<arm64.Item> = []
+  var pos: List<Pos> = []
+  // the item after each call, by the index of
+  // the item after it in `items`
+  var top = -1
+  for it in items
+    match it
+      ILabel(n) => if n > top then top = n
+      _ => ()
+  var depths: List<Int> = List.repeat(-1, top + 3)
+  var flagsAt: List<Option<Fl>> = List.repeat(None, top + 3)
+  var reads: List<Bool> = List.repeat(false, top + 3)
+  let base = if f.framed then 2 + e.size / 8 else 1
+  var st = St(1, base, f.framed, true, FNone, false, false, os,
+    sign and signs(os), top + 3, labFp: List.repeat(-1, top + 3))
+  var calls: List<ESite> = []
+  var nc = 0
+  var k = 0
+  while k < items.size
+    var ret = -1
+    var dead = false
+    note(!st, out.size, heldAt(st))
+    if st.frameAt > 0 then st.lastFp = fpCode(st)
+    match items[k]
+      ILabel(n) =>
+        // flags that come over a jump, when the
+        // code at the label reads them
+        reads[n] = flagsRead(items, k)
+        if st.live then joinFlags(!flagsAt, n, st.fl)
+        st.fl = if reads[n] then flagsAt[n].get orelse FNone else FNone
+        st.rdx0 = false
+        if depths[n] < 0 then
+          if not st.live then st.d = st.base
+          depths[n] = st.d
+        else
+          if st.live and st.d != depths[n] then
+            exit bad("label {n} is reached at depths {depths[n]} and {st.d}")
+          st.d = depths[n]
+        // the frame at a label is that of the first
+        // jump to it; with none, that of the code
+        // before, or, where that does not go on, so
+        // where a bug lands, the last frame on x29
+        let fp = if st.labFp[n] >= 0 then st.labFp[n]
+          else if st.live then fpCode(st) else st.lastFp
+        st.labFp[n] = fp
+        st.fpAt = fp / 4096
+        st.frameAt = fp % 4096
+        st.live = true
+        out .= push(arm64.ILabel(n))
+      IAlign(n) => out .= push(arm64.IAlign(n))
+      // nothing jumps to the code after a jump or
+      // a return, up to the next label
+      IInsn(_) if not st.live => dead = true
+      IInsn(i) =>
+        let read = flagsRead(items, k)
+        let info = nc < e.calls.size and e.calls[nc].at == k + 1
+          and e.calls[nc].marked
+        let fl = st.fl
+        ret = insn(!st, !out, !depths, items, k, i, read, info, f)
+          on bad(m) => exit bad("{x64.insnText(i)}: {m}")
+        let to = jumpTo(i)
+        if to >= 0 then
+          joinFlags(!flagsAt, to, fl)
+          if reads[to] and flagsAt[to] != Some(fl) then
+            exit bad("label {to} is reached with other flags")
+    if nc < e.calls.size and e.calls[nc].at == k + 1 then
+      if not dead then calls .= push(e.calls[nc] with (at: ret))
+      nc += 1
+    while pos.size < out.size
+      pos .= push(e.pos[k])
+    k += 1
+  note(!st, out.size, heldAt(st))
+  if e.checked then
+    let ret = armGrow(!st, !out, f, e.size)
+    calls .= push(ESite(ret, Pos(0, 0), siteGrow, -1, [], true))
+    while pos.size < out.size
+      pos .= push(Pos(0, 0))
+  ArmCode(out, pos, calls, e.checked, e.size, st.held)
+
+// One instruction. Gives the index of the item
+// at the return address of a call, or -1.
+fn insn(st: !St, out: !List<arm64.Item>, depths: !List<Int>,
+        items: List<Item>, k: Int, i: Insn, read: Bool, info: Bool,
+        f: MFn): Int | bad: Str =
+  let rdx0 = st.rdx0
+  st.rdx0 = false
+  if st.cqo and i.op != Idiv then exit bad("`cqo` with no `idiv` after it")
+  match i.op
+    Mov => movInsn(!st, !out, items, k, i) on bad(e) => exit bad(e)
+    Movzx =>
+      extendInsn(st, !out, i, false) on bad(e) => exit bad(e)
+    Movsx =>
+      extendInsn(st, !out, i, true) on bad(e) => exit bad(e)
+    Movsxd =>
+      extendInsn(st, !out, i, true) on bad(e) => exit bad(e)
+    Lea => leaInsn(!st, !out, i) on bad(e) => exit bad(e)
+    Add => arithInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+    Sub => arithInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+    And => arithInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+    Or => arithInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+    Xor =>
+      arithInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+      match i.args[0]
+        OReg(r, _) => if r.n == 2 and i.args[0] == i.args[1] then
+          st.rdx0 = true
+        _ => ()
+    Cmp => compareInsn(!st, !out, i) on bad(e) => exit bad(e)
+    Test => compareInsn(!st, !out, i) on bad(e) => exit bad(e)
+    Imul => mulInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+    Mul => wideMulInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+    Adc =>
+      carryInsn(!st, !out, i) on bad(e) => exit bad(e)
+      st.fl = FAdd
+    Sbb =>
+      carryInsn(!st, !out, i) on bad(e) => exit bad(e)
+      st.fl = FSub
+    Rol => turnInsn(!st, !out, i) on bad(e) => exit bad(e)
+    Ror => turnInsn(!st, !out, i) on bad(e) => exit bad(e)
+    Lzcnt => countInsn(!st, !out, i) on bad(e) => exit bad(e)
+    Tzcnt => countInsn(!st, !out, i) on bad(e) => exit bad(e)
+    Popcnt => countInsn(!st, !out, i) on bad(e) => exit bad(e)
+    Cqo => st.cqo = true
+    Idiv => divInsn(!st, !out, i) on bad(e) => exit bad(e)
+    Div =>
+      st.rdx0 = rdx0
+      divInsn(!st, !out, i) on bad(e) => exit bad(e)
+      st.rdx0 = false
+    Shl => shiftInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+    Shr => shiftInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+    Sar => shiftInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+    Neg => oneInsn(!st, !out, i, read) on bad(e) => exit bad(e)
+    Not => oneInsn(!st, !out, i, false) on bad(e) => exit bad(e)
+    Setcc(c) =>
+      let cc = condOf(st.fl, c) on bad(e) => exit bad(e)
+      if isMem(i.args[0]) then
+        a(!out, arm64.Cset, [ow(x16), arm64.OCond(cc)])
+        let m = memArg(st, !out, i.args[0], x17) on bad(e) => exit bad(e)
+        storeMem(!out, x16, m, B1)
+      else
+        let r = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+        a(!out, arm64.Cset, [ow(r), arm64.OCond(cc)])
+    // of two registers of 8 bytes only
+    Cmovcc(c) =>
+      let cc = condOf(st.fl, c) on bad(e) => exit bad(e)
+      let d = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+      let r = valOf(st, !out, i.args[1], x17) on bad(e) => exit bad(e)
+      a(!out, arm64.Csel, [ox(d), ox(r), ox(d), arm64.OCond(cc)])
+    Jcc(c) =>
+      let cc = condOf(st.fl, c) on bad(e) => exit bad(e)
+      match i.args[0]
+        OLabel(n) =>
+          reach(!st, !depths, n) on bad(e) => exit bad(e)
+          a(!out, arm64.Bc(cc), [arm64.OLabel(n)])
+        _ => exit bad("a jump of this form")
+    Jmp => jumpInsn(!st, !out, !depths, i) on bad(e) => exit bad(e)
+    JmpInd =>
+      let r = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+      a(!out, arm64.Br, [ox(r)])
+      st.live = false
+    Call =>
+      st.fl = FNone
+      let at = callInsn(!st, !out, i, info) on bad(e) => exit bad(e)
+      return at
+    CallInd =>
+      st.fl = FNone
+      let at = callInsn(!st, !out, i, info) on bad(e) => exit bad(e)
+      return at
+    Ret =>
+      if st.d != 1 then exit bad("a return at depth {st.d}")
+      // C takes the code of `main` in x0
+      if f.name == "main" then a(!out, arm64.Mov, [ox(0), ox(8)])
+      a(!out, arm64.Ret, [])
+      st.live = false
+    Push =>
+      let r = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+      pushReg(!st, !out, r)
+    Pop =>
+      if isMem(i.args[0]) then
+        popReg(!st, !out, x16) on bad(e) => exit bad(e)
+        let m = memArg(st, !out, i.args[0], x17) on bad(e) => exit bad(e)
+        storeMem(!out, x16, m, B8)
+      else
+        let r = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+        popReg(!st, !out, r) on bad(e) => exit bad(e)
+    Ud2 =>
+      a(!out, arm64.Brk, [arm64.OImm(1)])
+      st.live = false
+    Endbr64 => a(!out, arm64.Bti, [])
+    // there is no shadow stack: a read of it
+    // leaves the register as it was
+    Rdssp => ()
+    Incssp => ()
+    Nop => a(!out, arm64.Nop, [])
+    LoadAcq =>
+      let b = baseOf(!out, i.args[1]) on bad(e) => exit bad(e)
+      let s = sizeOf(i.args[0])
+      let r = valOf(st, !out, i.args[0], x16) on bad(e) => exit bad(e)
+      a(!out, arm64.Ldar, [sized(r, s), b])
+    Xchg => atomicInsn(!st, !out, i) on bad(e) => exit bad(e)
+    LockXadd => atomicInsn(!st, !out, i) on bad(e) => exit bad(e)
+    LockCmpxchg => atomicInsn(!st, !out, i) on bad(e) => exit bad(e)
+    Pause => a(!out, arm64.Isb, [])
+    Prefetch =>
+      let b = baseOf(!out, i.args[0]) on bad(e) => exit bad(e)
+      a(!out, arm64.Prfm, [b])
+    // the counter, in the two halves `rdtsc`
+    // gives: the low one in rax, the high one
+    // in rdx
+    Rdtsc =>
+      a(!out, arm64.Cntvct, [ox(8)])
+      a(!out, arm64.Lsr, [ox(2), ox(8), arm64.OImm(32)])
+      a(!out, arm64.Mov, [ow(8), ow(8)])
+      st.fl = FNone
+    _ =>
+      let ok = floatInsn(!st, !out, i) on bad(e) => exit bad(e)
+      if not ok then exit bad("an instruction with no form on ARM64")
+  -1
+
+// The memory of an atomic step: `[b]` with no
+// offset, the only form its instructions
+// take. An address with an offset goes to x17.
+fn baseOf(out: !List<arm64.Item>, o: Operand): arm64.Operand
+    | bad: Str =
+  match o
+    OMem(m, _) =>
+      if m.index >= 0 or m.base < 0 or m.base == 4 or m.base == 5 then
+        exit bad("an atomic step on this memory")
+      let b = armReg(m.base)
+      if b < 0 then exit bad("a register {m.base}")
+      if m.disp == 0 then return arm64.OMem(arm64.Reg(b), 0)
+      addTo(!out, x17, b, m.disp, x17)
+      arm64.OMem(arm64.Reg(x17), 0)
+    _ => exit bad("an atomic step on this memory")
+
+// An atomic step on memory and a register, as
+// a loop: read the word and mark its place,
+// write there, and again when another write
+// came between. The marks hold on every
+// ARM64; the single instructions for it are
+// of ARMv8.1 and later.
+// - `xchg`: the register and the word swap.
+// - `lock xadd`: the word grows by the
+//   register, which gets the word before.
+// - `lock cmpxchg`: when the word is rax, the
+//   register is written; rax gets the word
+//   found, and the flags say whether they
+//   were equal.
+fn atomicInsn(st: !St, out: !List<arm64.Item>, i: Insn) | bad: Str =
+  let s = sizeOf(i.args[1])
+  let b = baseOf(!out, i.args[0]) on bad(e) => exit bad(e)
+  let r = match i.args[1]
+    OReg(q, _) => armReg(q.n)
+    _ => -1
+  if r < 0 or r == x15 or r == x16 or r == x17 then
+    exit bad("an atomic step with this register")
+  let again = st.lab
+  let done = st.lab + 1
+  st.lab += 2
+  out .= push(arm64.ILabel(again))
+  a(!out, arm64.Ldaxr, [sized(x16, s), b])
+  match i.op
+    Xchg =>
+      a(!out, arm64.Stlxr, [ow(x15), sized(r, s), b])
+      a(!out, arm64.Cbnz, [ow(x15), arm64.OLabel(again)])
+      a(!out, arm64.Mov, [sized(r, s), sized(x16, s)])
+    LockXadd =>
+      // the sum is written from the register
+      // itself, which the loop makes whole
+      // again when it must turn
+      a(!out, arm64.Add, [sized(r, s), sized(r, s), sized(x16, s)])
+      a(!out, arm64.Stlxr, [ow(x15), sized(r, s), b])
+      a(!out, arm64.Sub, [sized(r, s), sized(r, s), sized(x16, s)])
+      a(!out, arm64.Cbnz, [ow(x15), arm64.OLabel(again)])
+      a(!out, arm64.Mov, [sized(r, s), sized(x16, s)])
+      st.fl = FNone
+    _ =>
+      a(!out, arm64.Cmp, [sized(x16, s), sized(8, s)])
+      a(!out, arm64.Bc(arm64.Ne), [arm64.OLabel(done)])
+      a(!out, arm64.Stlxr, [ow(x15), sized(r, s), b])
+      a(!out, arm64.Cbnz, [ow(x15), arm64.OLabel(again)])
+      out .= push(arm64.ILabel(done))
+      a(!out, arm64.Mov, [sized(8, s), sized(x16, s)])
+      st.fl = FSub
+
+// `neg` and `not`.
+fn oneInsn(st: !St, out: !List<arm64.Item>, i: Insn, read: Bool)
+    | bad: Str =
+  let dst = i.args[0]
+  let s = sizeOf(dst)
+  let toMem = isMem(dst)
+  var m = arm64.OImm(0)
+  var rd = x16
+  if toMem then
+    m = memArg(st, !out, dst, x17) on bad(e) => exit bad(e)
+    loadMem(!out, x16, m, s)
+  else rd = valOf(st, !out, dst, x16) on bad(e) => exit bad(e)
+  let d = sized(rd, s)
+  if i.op == Not then a(!out, arm64.Mvn, [d, d])
+  else if read then
+    a(!out, arm64.Negs, [d, d])
+    st.fl = FSub
+  else a(!out, arm64.Neg, [d, d])
+  if toMem then storeMem(!out, rd, m, s)

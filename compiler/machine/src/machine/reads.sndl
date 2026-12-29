@@ -1,0 +1,148 @@
+// compiler/machine/src/machine/reads.sndl
+// A value read out of a variable, and only looked
+// at while the variable stays as it is, needs no
+// count: the variable holds it.
+//
+//   $s8 = load s                $s8 = load s
+//   hold $s8                    $s9 = $s8.head
+//   $s9 = $s8.head              $s14 = index($s9, i)
+//   hold $s9               =>
+//   release $s8
+//   $s14 = index($s9, i)
+//   release $s9
+//
+// `s` is a slot, also one that the caller lent. The
+// value is what `s` holds, or a field of it, or of
+// a field. A `hold` goes with its `release` when
+// both are in one block and each line from the load
+// to the `release` is one that runs no code of the
+// program, gives the value to no one and changes
+// nothing in `s`: a load, a field, arithmetic, the
+// size or an item of a list, an array, a text or
+// `Bytes`.
+//
+// It runs before the stores (stores.sndl): with the
+// count of the record gone, a store into an array
+// that is its field is a plain one.
+
+import sndl/form
+import sndl/form { Atom, CapKind, FLine, FModule, FUnit, Val }
+
+/// The program with no counts around such reads.
+pub fn plainReads(p: Prog): Prog =
+  var mods: List<FModule> = []
+  for (mi, m) in p.mods.indexed
+    var us: List<FUnit> = []
+    // the slots that a closure has too
+    var shared: Map<Int, Set<Int>> = [:]
+    for u in m.units
+      if u.parent < 0 then continue
+      var c = shared.get(u.parent) orelse Set.empty
+      for x in u.captures
+        if x.kind == CapSlot then c .= add(x.outer)
+      shared = shared with [u.parent: c]
+    for u in m.units
+      var no = shared.get(u.n) orelse Set.empty
+      for x in u.captures
+        if x.kind == CapSlot then no .= add(x.inner)
+      us .= push(unitReads(p, mi, u, no))
+    mods .= push(m with (units: us))
+  p with (mods: mods)
+
+fn unitReads(p: Prog, mi: Int, u: FUnit, no: Set<Int>): FUnit =
+  if u.slots.isEmpty then return u
+  var hosts: Option<Map<Int, Str>> = None
+  var blocks = u.blocks
+  var changed = false
+  for (b, blk) in u.blocks.indexed
+    if not blk.lines.any(l => slotRead(l) >= 0) then continue
+    let hs = match hosts
+      Some(h) => h
+      None =>
+        let h = hostGivens(p, mi, u)
+        hosts = Some(h)
+        h
+    let gone = readsOf(p, mi, u, hs, no, blk.lines)
+    if gone.isEmpty then continue
+    changed = true
+    var out: List<FLine> = []
+    for (i, l) in blk.lines.indexed
+      if not gone.has(i) then out .= push(l)
+    blocks[b] = blk with (lines: out)
+  if changed then u with (blocks: blocks) else u
+
+// The slot a line loads, or -1.
+fn slotRead(l: FLine): Int =
+  match l
+    LBind(_, v, VLoad(s), _, _) => if v >= 0 then s else -1
+    _ => -1
+
+// The lines of the counts that a block needs not.
+fn readsOf(p: Prog, mi: Int, u: FUnit, hosts: Map<Int, Str>, no: Set<Int>,
+           ls: List<FLine>): Set<Int> =
+  var gone: Set<Int> = Set.empty
+  // the slot that each value was read out of
+  var from: Map<Int, Int> = [:]
+  // the line that held each of them
+  var held: Map<Int, Int> = [:]
+  for (i, l) in ls.indexed
+    match l
+      LBind(_, v, VLoad(s), _, _) =>
+        if v >= 0 and not no.has(s) then from = from with [v: s]
+      LBind(_, v, VField(AVal(r), _), _, _) =>
+        let s = from.get(r) orelse -1
+        if v >= 0 and s >= 0 then from = from with [v: s]
+      LBind(_, _, VField(_, _), _, _) => ()
+      LHold(AVal(x), _) =>
+        // a second one is not looked at
+        if from.has(x) then
+          if held.has(x) then
+            held .= remove(x)
+            from .= remove(x)
+          else held = held with [x: i]
+      LHold(_, _) => ()
+      LRelease(AVal(x), _) =>
+        let h = held.get(x) orelse -1
+        if h >= 0 then
+          gone .= add(h)
+          gone .= add(i)
+          held .= remove(x)
+        else
+          // its last count may be this one
+          from = [:]
+          held = [:]
+      LBind(_, _, VTake(pl), _, _) =>
+        // the record of the slot may be made anew
+        for (v, s) in from
+          if s == pl.slot then
+            from .= remove(v)
+            held .= remove(v)
+      LPut(pl, a, _) =>
+        // the place is empty since its `take`
+        for (v, s) in from
+          if s == pl.slot or a == AVal(v) then
+            from .= remove(v)
+            held .= remove(v)
+      LBind(_, _, v, xs, _) =>
+        if not form.exitsEmpty(xs) or not onlyReads(p, mi, hosts, v) then
+          from = [:]
+          held = [:]
+      _ =>
+        from = [:]
+        held = [:]
+  gone
+
+// Whether a line's value runs no code of the
+// program and keeps none of what it reads.
+fn onlyReads(p: Prog, mi: Int, hosts: Map<Int, Str>, v: Val): Bool =
+  match v
+    VArith(_, _, _) => true
+    VCmp(_, _, _, _) => true
+    VConv(_, _, _) => true
+    VOp(w, _, _) => w == "type"
+    VCall(ASym(sy), _) => target(p, mi, sy) is TgHostGiven(_)
+    VDot(g, name, _) =>
+      ["rtListIndex", "rtListSize", "rtListIsEmpty", "rtArrIndex", "rtArrSize",
+        "rtArrIsEmpty", "rtBytesIndex", "rtStrByteSize"]
+        .has(hostMethod(hostKey(p, mi, hosts, g), name))
+    _ => false

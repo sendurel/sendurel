@@ -1,0 +1,714 @@
+// compiler/machine/src/machine/object.sndl
+// The object file of a program: the code of
+// every function in `.text`, the data in
+// `.rodata`, `.data.rel.ro`, `.data` and `.bss`,
+// and the symbols. Every symbol is local but
+// `main`; a symbol no part defines is a
+// function of C, global and undefined.
+
+import sndl/arm64
+import sndl/elf
+import sndl/elf { Part, Rela, Symbol }
+import sndl/form { Pos }
+import sndl/pe
+import sndl/x64
+import sndl/x64 { RelocKind }
+
+// A relocation before the symbols are
+// numbered: its section, offset, symbol,
+// kind of ELF and addend.
+data PRel = (sect: Int, offset: Int, sym: Str, kind: U32, addend: Int)
+
+fn elfKind(k: RelocKind): U32 =
+  match k
+    RPc32 => elf.rPc32
+    RPlt32 => elf.rPlt32
+    RAbs64 => elf.r64
+    RGotPcRel => 9.wrapU32
+
+// The kind of ELF of a relocation of x64. The
+// address of a function of C, which `lea` takes
+// for a call on the system's stack, is the one of
+// its entry in the table of calls, as a call's is:
+// a linker of the system refuses the plain distance
+// to a function of a shared library in a program
+// that may load anywhere.
+fn kindFor(r: x64.Reloc): U32 =
+  if r.kind == RPc32 and r.sym.startsWith("C:") then
+    return elf.rPlt32
+  elfKind(r.kind)
+
+// The code of a function for a processor: its
+// bytes, its relocations with their kinds of
+// ELF, the offset of each label and of each
+// item, its calls, whether it checks the
+// stack, and the size of its frame.
+data Coded = (
+  bytes: Bytes,
+  relocs: List<PRel>,
+  labels: List<Int>,
+  insnAt: List<Int>,
+  calls: List<ESite>,
+  checked: Bool,
+  size: Int,
+  // how Windows unwinds it, on x64 and on ARM64
+  unwind: List<Stretch> = [],
+  armUnwind: List<ArmStretch> = [],
+)
+
+// `forms` is the table of x64.formTable, made
+// once for an object.
+fn coded(forms: x64.FormTable, f: MFn, regs: Bool, prog: Program,
+         unwind: Bool = false): Coded | bad: Str =
+  let arch = prog.arch
+  var rels: List<PRel> = []
+  if arch == "Arm64" and not f.arm.isEmpty then
+    let f = if prog.sign and signs(prog.os) then f else unsigned(f)
+    let c = arm64.assemble(f.arm) on bad(m) => exit bad("{f.name}: {m}")
+    for r in c.relocs
+      rels .= push(PRel(0, r.offset, r.sym, armKind(r.kind), r.addend))
+    return Coded(c.bytes, rels, c.labels, c.insnAt, [], false, 0,
+      armUnwind: if unwind then armStretches(f.armHeld, f.arm, c) else [])
+  if arch == "Arm64" then
+    let e = emitArm(f, regs, prog.os, prog.sign) on bad(m) => exit bad("{f.name}: {m}")
+    let c = arm64.assemble(e.items) on bad(m) => exit bad("{f.name}: {m}")
+    for r in c.relocs
+      rels .= push(PRel(0, r.offset, cSymName(r.sym, prog.os), armKind(r.kind),
+        r.addend))
+    return Coded(c.bytes, rels, c.labels, c.insnAt, e.calls, e.checked,
+      e.size, armUnwind: if unwind then armStretches(e.held, e.items, c)
+      else [])
+  let e = emitWith(f, regs)
+  let c = x64.assembleWith(forms, e.items) on bad(m) => exit bad("{f.name}: {m}")
+  for r in c.relocs
+    rels .= push(PRel(0, r.offset, cSymName(r.sym, prog.os), kindFor(r),
+      r.addend))
+  Coded(c.bytes, rels, c.labels, c.insnAt, e.calls, e.checked, e.size,
+    if unwind then stretches(f, e, c) else [])
+
+// The machine of ELF, and the kind of an
+// address of 8 bytes.
+fn elfMachine(arch: Str): U16 =
+  if arch == "Arm64" then elf.emAarch64 else elf.emX64
+
+fn absKind(arch: Str): U32 = if arch == "Arm64" then elf.aAbs64 else elf.r64
+
+fn pushBytes(out: !List<U8>, b: Bytes) =
+  for x in b
+    out .= push(x)
+
+fn padTo(out: !List<U8>, n: Int) =
+  while out.size % n != 0
+    out .= push(0.toU8)
+
+fn le(out: !List<U8>, v: Int) =
+  var i = 0
+  while i < 8
+    out .= push(((v >> (8 * i)) & 255).wrapU8)
+    i += 1
+
+// Four bytes, little-endian: the low half of
+// `v`, so a negative offset is its two's
+// complement.
+fn le32(out: !List<U8>, v: Int) =
+  var i = 0
+  while i < 4
+    out .= push(((v >> (8 * i)) & 255).wrapU8)
+    i += 1
+
+/// The tables the walk of a bug reads (the
+/// runtime's walk.sndl), as they grow over
+/// the functions. Every number is 4 bytes.
+/// - `sites`: for each call, by its return
+///   address: the offset of that address in
+///   `.text`, the position of its line (the
+///   line times 1024 plus the column, or 0),
+///   and the index of its record in `extra`,
+///   or 0. In the order of `.text`.
+/// - `fns`: for each function, its start and
+///   end in `.text`, and the offsets in `strs`
+///   of its name and of its file.
+/// - `extra`: records of sites: the kind
+///   (types.sndl), where it lands in `.text`
+///   or 0, the size of the frame, the number
+///   of words to drop, and the offset from
+///   `rbp` of each; then the words that hold a
+///   count there, for a snapshot of the stack:
+///   their number, -1 when they are not known,
+///   -2 when they are those the walk drops, and
+///   each as `ownOffsets` gives it. Index 0 is
+///   no record: nothing dropped, nothing held.
+/// - `strs`: texts, each its size and bytes.
+///
+/// `Tables` counts them. The lists grow in place, so each is a
+/// variable of its own: a list in a field of a
+/// record given with `!` would be copied at
+/// each push.
+data Tables = (
+  nsites: Int,
+  nfns: Int,
+  nextra: Int,
+)
+
+data TabBytes = (
+  sites: List<U8>,
+  fns: List<U8>,
+  extra: List<U8>,
+  strs: List<U8>,
+)
+
+fn tabStr(strs: !List<U8>, strIx: !Map<Str, Int>, x: Str): Int =
+  let k = strIx.get(x) orelse -1
+  if k >= 0 then return k
+  let at = strs.size
+  let b = x.bytes
+  le32(!strs, b.size)
+  pushBytes(!strs, b)
+  strIx = strIx with [x: at]
+  at
+
+fn tabExtra(t: !Tables, extra: !List<U8>, extraIx: !Map<Str, Int>,
+            kind: Int, land: Int, size: Int, drops: List<Int>,
+            own: Option<List<Int>>, pairs: Int): Int =
+  // -1, the frame holds words not known; -2,
+  // the words it holds are those it drops
+  let no = match own
+    None => -1
+    Some(ws) => if ws == drops and pairs == 0 then -2 else ws.size
+  let ws: List<Int> = if no < 0 then [] else own.get orelse []
+  if kind == siteCall and land < 0 and drops.isEmpty and no == -2 then return 0
+  let key = "{kind},{land},{size},{pairs}," + drops.map(d => "{d}").join(",")
+    + ";{no}," + ws.map(d => "{d}").join(",")
+  let k = extraIx.get(key) orelse -1
+  if k >= 0 then return k
+  let at = t.nextra
+  le32(!extra, kind)
+  le32(!extra, if land < 0 then 0 else land)
+  le32(!extra, size)
+  le32(!extra, drops.size - 2 * pairs + 65536 * pairs)
+  for d in drops
+    le32(!extra, d)
+  le32(!extra, no)
+  for d in ws
+    le32(!extra, d)
+  t.nextra += 5 + drops.size + ws.size
+  extraIx = extraIx with [key: at]
+  at
+
+// The position of a line as one number.
+fn posWord(p: Pos): Int =
+  if p.line <= 0 then 0
+  else p.line * 1024 + (if p.col > 1023 then 1023 else if p.col < 0 then 0 else p.col)
+
+// The function and its sites, at `start` of
+// `.text`.
+fn tabFn(t: !Tables, sites: !List<U8>, fns: !List<U8>, extra: !List<U8>,
+         strs: !List<U8>, extraIx: !Map<Str, Int>, strIx: !Map<Str, Int>,
+         f: MFn, code: Coded, start: Int) =
+  le32(!fns, start)
+  le32(!fns, start + code.bytes.size)
+  le32(!fns, tabStr(!strs, !strIx,
+    if f.label != "" then f.label else lastPart(f.name)))
+  le32(!fns, tabStr(!strs, !strIx, f.file))
+  t.nfns += 1
+  let hidden = f.name.startsWith(rtPkg + ":")
+  for c in code.calls
+    if not f.framed and not c.marked then continue
+    let ret = if c.at < code.insnAt.size then code.insnAt[c.at]
+      else code.bytes.size
+    var land = -1
+    if c.land >= 0 and c.land < code.labels.size and code.labels[c.land] >= 0 then
+      land = start + code.labels[c.land]
+    le32(!sites, start + ret)
+    // a function of the runtime is left out of
+    // the trace: it gives no position
+    le32(!sites, if hidden then 0 else posWord(c.pos))
+    le32(!sites, tabExtra(!t, !extra, !extraIx, c.kind, land, code.size,
+      c.drops, c.own, c.pairs))
+    t.nsites += 1
+
+// The items of data of one table, `name`, of
+// the code from symbol `text0`, `textSize`
+// bytes: 0 the start, 8 the size, 16 the
+// sites, 24 their number, 32 the functions,
+// 40 their number, 48 the records of sites,
+// 56 the texts.
+fn tabItems(name: Str, text0: Str, t: Tables, tb: TabBytes, textSize: Int)
+    : List<DItem> =
+  var tail: List<U8> = []
+  le(!tail, 0)
+  [DItem(name + "_sites", DRo, [DBytes(Bytes(tb.sites + tail))]),
+    DItem(name + "_fns", DRo, [DBytes(Bytes(tb.fns + tail))]),
+    DItem(name + "_extra", DRo, [DBytes(Bytes(tb.extra + tail))]),
+    DItem(name + "_strs", DRo, [DBytes(Bytes(tb.strs + tail))]),
+    DItem(name, DRelRo, [DAddr(text0, 0), DWord(textSize),
+      DAddr(name + "_sites", 0), DWord(t.nsites), DAddr(name + "_fns", 0),
+      DWord(t.nfns), DAddr(name + "_extra", 0), DAddr(name + "_strs", 0)])]
+
+/// The directory of the tables the walk of a
+/// bug reads, `sndl_tables`: 0 the number of
+/// tables, 8 whether the walk has sorted them
+/// by their start, 16 the trace, then the
+/// address of each table. It is written to,
+/// so it is in `.data`.
+pub fn dirItems(tables: List<Str>): List<DItem> =
+  [DItem("sndl_trace", DBss, [DZero(8 * 72)]),
+    DItem("sndl_tables", DRw, [DWord(tables.size), DWord(0),
+      DAddr("sndl_trace", 0)] + tables.map(t => DAddr(t, 0)))]
+
+// The table of one function of an object
+// written in parts, from its start.
+fn fnTable(f: MFn, code: Coded): List<DItem> =
+  var tab = Tables(0, 0, 1)
+  var tsites: List<U8> = []
+  var tfns: List<U8> = []
+  var textra: List<U8> = []
+  var tstrs: List<U8> = []
+  var extraIx: Map<Str, Int> = [:]
+  var strIx: Map<Str, Int> = [:]
+  le32(!textra, 0)
+  tabFn(!tab, !tsites, !tfns, !textra, !tstrs, !extraIx, !strIx, f,
+    code, 0)
+  tabItems(tableSym(f.name), cSymName(f.name, ""), tab,
+    TabBytes(tsites, tfns, textra, tstrs), code.bytes.size)
+
+/// The symbol of the table of function `name`
+/// in an object written in parts.
+pub fn tableSym(name: Str): Str = "sndl_tab:" + name
+
+/// A row of the table of sites: the offset of
+/// the return address in `.text`, the position
+/// word and the record in `extra`.
+pub data SiteRow = (ret: Int, pos: Int, extra: Int) derives Eq
+
+fn rd32(b: List<U8>, at: Int): Int =
+  var v = 0
+  var i = 3
+  while i >= 0
+    v = (v << 8) + b[at + i].toInt
+    i -= 1
+  v
+
+/// The table of sites of some functions, laid
+/// out in `.text` as `objectOf` lays them,
+/// with the record of each site: its kind,
+/// where it lands, the frame size and the words
+/// it drops.
+pub fn siteRows(fns: List<MFn>, regs: Bool)
+    : List<(SiteRow, List<Int>)> | bad: Str =
+  var size = 0
+  var tab = Tables(0, 0, 1)
+  var tsites: List<U8> = []
+  var tfns: List<U8> = []
+  var textra: List<U8> = []
+  var tstrs: List<U8> = []
+  var extraIx: Map<Str, Int> = [:]
+  var strIx: Map<Str, Int> = [:]
+  le32(!textra, 0)
+  let forms = x64.formTable()
+  let prog = Program(fns, [], [])
+  for f in fns
+    size += (16 - size % 16) % 16
+    let code = coded(forms, f, regs, prog) on bad(m) => exit bad(m)
+    tabFn(!tab, !tsites, !tfns, !textra, !tstrs, !extraIx, !strIx, f,
+      code, size)
+    size += code.bytes.size
+  var out: List<(SiteRow, List<Int>)> = []
+  var i = 0
+  while i < tab.nsites
+    let row = SiteRow(rd32(tsites, 12 * i),
+      rd32(tsites, 12 * i + 4), rd32(tsites, 12 * i + 8))
+    var rec: List<Int> = []
+    if row.extra > 0 then
+      let at = 4 * row.extra
+      let n = 4 + rd32(textra, at + 12)
+      var j = 0
+      while j < n
+        var w = rd32(textra, at + 4 * j)
+        if w >= 1 << 31 then w -= 1 << 32
+        rec .= push(w)
+        j += 1
+    out .= push((row, rec))
+    i += 1
+  out
+
+/// The site whose return address is at `off`,
+/// or -1: the binary search of the walk
+/// (rtSiteOf in the runtime's walk.sndl).
+pub fn findSite(rows: List<SiteRow>, off: Int): Int =
+  var lo = 0
+  var hi = rows.size - 1
+  while lo <= hi
+    let mid = (lo + hi) / 2
+    let v = rows[mid].ret
+    if v == off then return mid
+    if v < off then lo = mid + 1 else hi = mid - 1
+  -1
+
+// ---- the unwind information of Windows
+
+// An entry of `.pdata`: where its code starts
+// and ends from a symbol, and the place in
+// `.xdata` of how to unwind it.
+data PEntry = (start: Int, end: Int, info: Int)
+
+let xdataSym: Str = ".Lxdata"
+
+// The entries of a function that is `at` bytes
+// after the symbol they are counted from.
+fn pEntries(xb: !List<U8>, xAt: !Map<Bytes, Int>, f: MFn,
+            code: Coded, at: Int): List<PEntry> | bad: Str =
+  var out: List<PEntry> = []
+  for s in code.unwind
+    let k = unwindAt(!xb, !xAt, s.unwind) on bad(m) =>
+      exit bad("{f.name}: unwind: {m}")
+    out .= push(PEntry(at + s.start, at + s.end, k))
+  // on ARM64 the end is in `.xdata`
+  for s in code.armUnwind
+    let b = pe.armUnwindBytes(s.unwind) on bad(m) =>
+      exit bad("{f.name}: unwind: {m}")
+    var k = xAt.get(b) orelse -1
+    if k < 0 then
+      k = xb.size
+      for x in b
+        xb .= push(x)
+      xAt = xAt with [b: k]
+    out .= push(PEntry(at + s.start, 0, k))
+  out
+
+// The size of an entry of `.pdata`: on ARM64 it
+// has no end.
+fn pSize(arm: Bool): Int = if arm then 8 else 12
+
+// The section of `n` entries, with zeros where
+// the relocations go.
+fn pPart(name: Str, n: Int, arm: Bool): Part =
+  Part(name, elf.shtProgbits, elf.shfAlloc, 4.wrapU64,
+    Bytes(List.repeat(0.toU8, pSize(arm) * n)), 0.wrapU64, [])
+
+fn xPart(xb: List<U8>): Part =
+  Part(".xdata", elf.shtProgbits, elf.shfAlloc, 4.wrapU64, Bytes(xb),
+    0.wrapU64, [])
+
+fn xdataSymbol(shn: Int): Symbol =
+  Symbol(xdataSym, 0.wrapU64, 0.wrapU64, elf.stbLocal, elf.sttNotype,
+    0.wrapU8, shn.wrapU32)
+
+// The relocations of the entries: `R_X86_64_32`
+// or `R_AARCH64_ABS32`, which the linker for
+// Windows takes as an address from the base of
+// the program.
+fn pRels(rels: !List<PRel>, sect: Int, sym: Str, es: List<PEntry>,
+         arm: Bool) =
+  for (i, e) in es.indexed
+    if arm then
+      rels .= push(PRel(sect, 8 * i, sym, elf.aAbs32, e.start))
+      rels .= push(PRel(sect, 8 * i + 4, xdataSym, elf.aAbs32, e.info))
+    else
+      rels .= push(PRel(sect, 12 * i, sym, elf.r32, e.start))
+      rels .= push(PRel(sect, 12 * i + 4, sym, elf.r32, e.end))
+      rels .= push(PRel(sect, 12 * i + 8, xdataSym, elf.r32, e.info))
+
+/// The bytes of an object of a program written
+/// in parts (`lowerModule`, `lowerRest`): its
+/// symbols are seen by the other objects, but
+/// the literals (`.L`), and each function and
+/// each item of data has a section of its own,
+/// so the link leaves out what nothing
+/// reaches. Each function has a table of its
+/// own for the walk of a bug, `sndl_tab:<name>`,
+/// which the object of the program lists in
+/// `sndl_tables` when the function is reached
+/// (`tablesOf` in split.sndl). `regs` as for
+/// `objectOf`; with `unwind`, for Windows,
+/// each function also has a section `.pdata`
+/// of its own (winunwind.sndl).
+pub fn partObjectOf(prog: Program, regs: Bool = true, unwind: Bool = false)
+    : Bytes | bad: Str =
+  let tables = unwind
+  let arm = prog.arch == "Arm64"
+  var parts: List<Part> = []
+  var defs: List<Symbol> = []
+  var defIx: Map<Str, Int> = [:]
+  var rels: List<PRel> = []
+  let g = elf.stbGlobal
+  var tabs: List<DItem> = []
+  var pds: List<(Str, List<PEntry>)> = []
+  var xb: List<U8> = []
+  var xAt: Map<Bytes, Int> = [:]
+  let forms = x64.formTable()
+  for f in prog.fns
+    let code = coded(forms, f, regs, prog, tables) on bad(m) =>
+      exit bad(m)
+    tabs = tabs + fnTable(f, code)
+    if tables then
+      let es = pEntries(!xb, !xAt, f, code, 0) on bad(m) => exit bad(m)
+      if not es.isEmpty then
+        pds .= push((cSymName(f.name, prog.os), es))
+    let sect = parts.size
+    let shn = (sect + 1).wrapU32
+    for rl in code.relocs
+      rels .= push(PRel(sect, rl.offset, rl.sym, rl.kind,
+        rl.addend))
+    let own = cSymName(f.name, prog.os)
+    defIx = defIx with [own: defs.size]
+    defs .= push(Symbol(own, 0.wrapU64, code.bytes.size.wrapU64, g,
+      elf.sttFunc, 0.wrapU8, shn))
+    if code.checked then
+      let el = entryLabel(f)
+      if el >= 0 and el < code.labels.size then
+        let nm = entrySym(f.name)
+        defIx = defIx with [nm: defs.size]
+        defs .= push(Symbol(nm, code.labels[el].wrapU64, 0.wrapU64, g,
+          elf.sttNotype, 0.wrapU8, shn))
+    for it in f.items
+      match it
+        MSite(SkPad(l)) =>
+          if l >= 0 and l < code.labels.size then
+            let nm = padSym(f.name, l)
+            defIx = defIx with [nm: defs.size]
+            defs .= push(Symbol(nm, code.labels[l].wrapU64, 0.wrapU64, g,
+              elf.sttNotype, 0.wrapU8, shn))
+        _ => ()
+    parts .= push(Part(".text.{sect}", elf.shtProgbits,
+      elf.shfAlloc | elf.shfExecinstr, 16.wrapU64, code.bytes, 0.wrapU64,
+      []))
+  for d in prog.data + tabs
+    let sect = parts.size
+    let shn = (sect + 1).wrapU32
+    let bind = if d.name.startsWith(".L") then elf.stbLocal else g
+    let a = elf.shfAlloc
+    var b: List<U8> = []
+    var n = 0
+    for pt in d.parts
+      match pt
+        DWord(v) => le(!b, v)
+        DAddr(sy, ad) =>
+          rels .= push(PRel(sect, b.size, sy, absKind(prog.arch), ad))
+          le(!b, 0)
+        DBytes(x) => pushBytes(!b, x)
+        DZero(k) =>
+          n += k
+          var i = 0
+          while i < k
+            b .= push(0.toU8)
+            i += 1
+    let size = if d.sect == DBss then n else b.size
+    defIx = defIx with [d.name: defs.size]
+    defs .= push(Symbol(d.name, 0.wrapU64, size.wrapU64, bind,
+      elf.sttObject, 0.wrapU8, shn))
+    match d.sect
+      DRo => parts .= push(Part(".rodata.{sect}", elf.shtProgbits, a,
+        16.wrapU64, Bytes(b), 0.wrapU64, []))
+      DRelRo => parts .= push(Part(".data.rel.ro.{sect}", elf.shtProgbits,
+        a | elf.shfWrite, 16.wrapU64, Bytes(b), 0.wrapU64, []))
+      DRw => parts .= push(Part(".data.{sect}", elf.shtProgbits,
+        a | elf.shfWrite, 16.wrapU64, Bytes(b), 0.wrapU64, []))
+      DBss => parts .= push(Part(".bss.{sect}", elf.shtNobits,
+        a | elf.shfWrite, 16.wrapU64, Bytes([]), n.wrapU64, []))
+  if tables then
+    for (name, es) in pds
+      parts .= push(pPart(".pdata.{parts.size}", es.size, arm))
+      pRels(!rels, parts.size - 1, name, es, arm)
+    defIx = defIx with [xdataSym: defs.size]
+    defs .= push(xdataSymbol(parts.size + 1))
+    parts .= push(xPart(xb))
+  // the symbols no part defines
+  var syms = defs
+  var symIx = defIx
+  for rl in rels
+    if not symIx.has(rl.sym) then
+      symIx = symIx with [rl.sym: syms.size]
+      syms .= push(Symbol(rl.sym, 0.wrapU64, 0.wrapU64, g, elf.sttNotype,
+        0.wrapU8, 0.wrapU32))
+  var byS: List<List<Rela>> = List.repeat([], parts.size)
+  for rl in rels
+    let k = (symIx.get(rl.sym) orelse 0) + 1
+    byS[rl.sect] = byS[rl.sect] + [Rela(rl.offset.wrapU64, k.wrapU32,
+      rl.kind, rl.addend)]
+  var out: List<Part> = []
+  for (i, pt) in parts.indexed
+    out .= push(pt with (relocations: byS[i]))
+  out .= push(Part(".note.GNU-stack", elf.shtProgbits, 0.wrapU64,
+    1.wrapU64, Bytes([]), 0.wrapU64, []))
+  elf.write(elf.object(out, syms, elfMachine(prog.arch)))
+
+// An item of data at the end of its section:
+// where it starts and ends. `ab` is the kind of
+// an address.
+fn dataItem(b: !List<U8>, rels: !List<PRel>, sect: Int, d: DItem, ab: U32)
+    : (Int, Int) =
+  padTo(!b, 8)
+  let start = b.size
+  for pt in d.parts
+    match pt
+      DWord(v) => le(!b, v)
+      DAddr(s, a) =>
+        rels .= push(PRel(sect, b.size, s, ab, a))
+        le(!b, 0)
+      DBytes(x) => pushBytes(!b, x)
+      DZero(k) =>
+        var i = 0
+        while i < k
+          b .= push(0.toU8)
+          i += 1
+  (start, b.size)
+
+// The relocations of one section, with the
+// number of the symbol of each.
+fn relasOf(rels: List<PRel>, ks: List<Int>, sect: Int): List<Rela> =
+  var out: List<Rela> = []
+  var i = 0
+  while i < rels.size
+    let rl = rels[i]
+    if rl.sect == sect then
+      out .= push(Rela(rl.offset.wrapU64, ks[i].wrapU32, rl.kind, rl.addend))
+    i += 1
+  out
+
+/// The bytes of the object of a program, with
+/// the registers of the linear scan when
+/// `regs`, else every location in the frame.
+/// With `shared` every symbol but
+/// the literals is global. With `unwind`, for
+/// Windows, the sections `.pdata` and `.xdata`
+/// say how to unwind each function
+/// (winunwind.sndl).
+pub fn objectOf(prog: Program, regs: Bool, shared: Bool = false,
+                unwind: Bool = false): Bytes | bad: Str =
+  let tables = unwind
+  let arm = prog.arch == "Arm64"
+  var text: List<U8> = []
+  var defs: List<Symbol> = []
+  var defIx: Map<Str, Int> = [:]
+  var rels: List<PRel> = []
+  // the start of `.text`, which the tables
+  // count from
+  defIx = defIx with ["sndl_text0": 0]
+  defs .= push(Symbol("sndl_text0", 0.wrapU64, 0.wrapU64, elf.stbLocal,
+    elf.sttNotype, 0.wrapU8, 1.wrapU32))
+  var tab = Tables(0, 0, 1)
+  var tsites: List<U8> = []
+  var tfns: List<U8> = []
+  var textra: List<U8> = []
+  var tstrs: List<U8> = []
+  var extraIx: Map<Str, Int> = [:]
+  var strIx: Map<Str, Int> = [:]
+  le32(!textra, 0)
+  var pes: List<PEntry> = []
+  var xb: List<U8> = []
+  var xAt: Map<Bytes, Int> = [:]
+  let forms = x64.formTable()
+  for f in prog.fns
+    // functions start at 16 bytes
+    let gap = (16 - text.size % 16) % 16
+    if gap > 0 then pushBytes(!text,
+      if prog.arch == "Arm64" then arm64.nops(gap) else x64.nops(gap))
+    let code = coded(forms, f, regs, prog, tables) on bad(m) =>
+      exit bad(m)
+    let start = text.size
+    pushBytes(!text, code.bytes)
+    tabFn(!tab, !tsites, !tfns, !textra, !tstrs, !extraIx, !strIx, f,
+      code, start)
+    if tables then
+      let es = pEntries(!xb, !xAt, f, code, start) on bad(m) => exit bad(m)
+      for e in es
+        pes .= push(e)
+    for rl in code.relocs
+      rels .= push(PRel(1, start + rl.offset, rl.sym, rl.kind,
+        rl.addend))
+    let bind = if f.global or shared then elf.stbGlobal else elf.stbLocal
+    let inner = if shared then elf.stbGlobal else elf.stbLocal
+    let own = cSymName(f.name, prog.os)
+    defIx = defIx with [own: defs.size]
+    defs .= push(Symbol(own, start.wrapU64, code.bytes.size.wrapU64,
+      bind, elf.sttFunc, 0.wrapU8, 1.wrapU32))
+    // the entry past the stack check, where a
+    // call on a new segment goes in again
+    if code.checked then
+      let el = entryLabel(f)
+      if el >= 0 and el < code.labels.size then
+        let nm = entrySym(f.name)
+        defIx = defIx with [nm: defs.size]
+        defs .= push(Symbol(nm, (start + code.labels[el]).wrapU64,
+          0.wrapU64, inner, elf.sttNotype, 0.wrapU8, 1.wrapU32))
+    // the stubs of the pads, where a bug lands
+    for it in f.items
+      match it
+        MSite(SkPad(l)) =>
+          if l >= 0 and l < code.labels.size then
+            let nm = padSym(f.name, l)
+            defIx = defIx with [nm: defs.size]
+            defs .= push(Symbol(nm, (start + code.labels[l]).wrapU64,
+              0.wrapU64, inner, elf.sttNotype, 0.wrapU8, 1.wrapU32))
+        _ => ()
+  // the data, by section: 2 .rodata, 3
+  // .data.rel.ro, 4 .data, 5 .bss
+  var ro: List<U8> = []
+  var relro: List<U8> = []
+  var rw: List<U8> = []
+  var bss = 0
+  let tb = TabBytes(tsites, tfns, textra, tstrs)
+  let items = prog.data + tabItems("sndl_tab", "sndl_text0", tab, tb, text.size)
+    + dirItems(["sndl_tab"])
+  for d in items
+    let dbind = if shared and not d.name.startsWith(".L") then elf.stbGlobal
+      else elf.stbLocal
+    let sect = match d.sect
+      DRo => 2
+      DRelRo => 3
+      DRw => 4
+      DBss => 5
+    if sect == 5 then
+      bss = (bss + 15) / 16 * 16
+      var n = 0
+      for pt in d.parts
+        match pt
+          DZero(k) => n += k
+          _ => ()
+      defIx = defIx with [d.name: defs.size]
+      defs .= push(Symbol(d.name, bss.wrapU64, n.wrapU64, dbind,
+        elf.sttObject, 0.wrapU8, 5.wrapU32))
+      bss += n
+      continue
+    let ab = absKind(prog.arch)
+    // each section is filled where it is: a copy
+    // of it for each item would take the square
+    // of its size
+    let (start, end) = if sect == 2 then dataItem(!ro, !rels, sect, d, ab)
+      else if sect == 3 then dataItem(!relro, !rels, sect, d, ab)
+      else dataItem(!rw, !rels, sect, d, ab)
+    defIx = defIx with [d.name: defs.size]
+    defs .= push(Symbol(d.name, start.wrapU64, (end - start).wrapU64,
+      dbind, elf.sttObject, 0.wrapU8, sect.wrapU32))
+  if tables then
+    pRels(!rels, 6, "sndl_text0", pes, arm)
+    defIx = defIx with [xdataSym: defs.size]
+    defs .= push(xdataSymbol(7))
+  // the symbols no part defines
+  var syms = defs
+  var symIx = defIx
+  for rl in rels
+    if not symIx.has(rl.sym) then
+      symIx = symIx with [rl.sym: syms.size]
+      syms .= push(Symbol(rl.sym, 0.wrapU64, 0.wrapU64, elf.stbGlobal,
+        elf.sttNotype, 0.wrapU8, 0.wrapU32))
+  let ks = rels.map(rl => (symIx.get(rl.sym) orelse 0) + 1)
+  let a = elf.shfAlloc
+  let parts = [
+    Part(".text", elf.shtProgbits, a | elf.shfExecinstr, 16.wrapU64,
+      Bytes(text), 0.wrapU64, relasOf(rels, ks, 1)),
+    Part(".rodata", elf.shtProgbits, a, 16.wrapU64, Bytes(ro), 0.wrapU64,
+      relasOf(rels, ks, 2)),
+    Part(".data.rel.ro", elf.shtProgbits, a | elf.shfWrite, 16.wrapU64,
+      Bytes(relro), 0.wrapU64, relasOf(rels, ks, 3)),
+    Part(".data", elf.shtProgbits, a | elf.shfWrite, 16.wrapU64,
+      Bytes(rw), 0.wrapU64, relasOf(rels, ks, 4)),
+    Part(".bss", elf.shtNobits, a | elf.shfWrite, 16.wrapU64, Bytes([]),
+      bss.wrapU64, [])]
+    + (if tables then [pPart(".pdata", pes.size, arm) with (relocations: relasOf(rels, ks, 6)),
+      xPart(xb)]
+      else [])
+    + [Part(".note.GNU-stack", elf.shtProgbits, 0.wrapU64, 1.wrapU64,
+      Bytes([]), 0.wrapU64, [])]
+  elf.write(elf.object(parts, syms, elfMachine(prog.arch)))

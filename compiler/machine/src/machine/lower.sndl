@@ -1,0 +1,2075 @@
+// compiler/machine/src/machine/lower.sndl
+// The lowering of a unit of the form to machine
+// code: its entry, its blocks and its lines. In
+// P6 every value of the form lives in the frame;
+// an operation loads its operands into
+// registers, works there, and stores its result.
+
+import sndl/form
+import sndl/form {
+  Atom, BindHow, CapKind, Capture, FBlock, FClass, FLine, FType, FUnit, LabelKind,
+  Lit, UnitKind, Val,
+}
+import sndl/passes
+import sndl/x64
+import sndl/x64 { Cond, Op, Size }
+
+/// The context of one unit's lowering.
+pub data Ux = (
+  p: Prog,
+  mi: Int,
+  un: Int,
+  u: FUnit,
+  name: Str,
+  // the block of each label, -1 for none
+  labelBlock: List<Int>,
+  // by block: the label of the next round of
+  // a `for` whose body it is, else -1; the
+  // first temporary of its state; its kind
+  forNext: List<Int>,
+  forTemp: List<Int>,
+  forKind: List<Int>,
+  // by slot: whether the frame holds its
+  // address (an in-out parameter, a cell)
+  slotInd: List<Bool>,
+  // whether it is called through an object:
+  // one word per argument, the object first
+  boxed: Bool,
+  // with a `with`: the temporary that keeps
+  // the chain of handlers of the entry, else
+  // -1; by block, the temporary that keeps it
+  // for a join or for the rounds of a loop whose
+  // body it is, else -1
+  withSave: Int,
+  joinTemp: List<Int>,
+  // by label of the form: the stub where a
+  // bug lands for the pad of that label, else
+  // -1
+  padStub: List<Int>,
+  // the values of `xs .= push(x)` on a slot:
+  // the load of the slot and the push, done
+  // in place when the slot alone holds the
+  // list (pushPattern)
+  pushLoads: Set<Int>,
+  pushCalls: Map<Int, Str>,
+  // `r.f .= push(x)` on a slot: the field read
+  // with its record (the list is marked when
+  // the record has another holder), and the
+  // update, done in place when the slot alone
+  // holds the record
+  fieldChecks: Map<Int, Int>,
+  ownUpdates: Set<Int>,
+  // by label of the form: the temporary that
+  // keeps the chain of handlers where the
+  // region of that pad opens, else -1
+  padHs: List<Int> = [],
+  // the temporary with the number of an exit that
+  // passes on by `..` after a cleanup, or -1
+  restNo: Int = -1,
+  // by slot whose cell the unit makes: the
+  // temporary that holds the cell's object, 0
+  // for none; the walk of a bug drops it
+  cellTemp: Map<Int, Int> = [:],
+  // by value that an exit gave
+  // (passes.exitWord): the temporary with the
+  // object whose count the value has, or 0
+  exitObj: Map<Int, Int> = [:],
+  // whether each round of its loops is checked
+  polls: Bool = false,
+)
+
+/// The symbol of a unit's code: its key at
+/// the top, else the one of the unit around
+/// with `$` and its number. A default of a
+/// parameter is `f#k` at the top, so a unit
+/// inside `f` is `f$k`, not the same.
+/// One with no key, as the entry and a test
+/// block, has the path of its file and its
+/// number, after a `$`: a path may begin as
+/// another name does, as `C:/` does.
+pub fn codeName(p: Prog, un: Int): Str =
+  let m = modOf(p, un)
+  let u = unitAt(p, un)
+  if u.parent < 0 then
+    if u.sym >= 0 and u.sym < m.syms.size then
+      return form.symKey(m.syms[u.sym])
+    return "$" + m.path + "#{u.n}"
+  codeName(p, p.base[p.unitMod[un]] + u.parent) + "$" + "{u.n}"
+
+/// The name of a unit in a bug's trace: its
+/// declared name (with its type for a
+/// method), a test by its name; a unit inside
+/// another by its own name or kind, and the
+/// one at the top.
+pub fn traceName(p: Prog, un: Int): Str =
+  let m = modOf(p, un)
+  let u = unitAt(p, un)
+  if u.parent < 0 then
+    if u.kind == UTest then return "test \"" + u.name + "\""
+    if u.sym >= 0 and u.sym < m.syms.size then
+      let sy = m.syms[u.sym]
+      return if sy.on == "" then sy.name else sy.on + "." + sy.name
+    // the entry calls `main`, or holds its
+    // body when the pass `inline` put it there
+    if u.name == "$entry" then return "main"
+    return u.name
+  let top = traceName(p, p.base[p.unitMod[un]] + u.parent)
+  if u.kind == UFn and u.name != "" then u.name + " in " + top
+  else "a lambda in " + top
+
+/// What a call that lands at a pad drops: what
+/// the frame holds there beyond what the pad
+/// holds at its start, or nothing when the
+/// frame does not hold all that (sorted
+/// lists, a value twice for two counts).
+pub fn landDrops(held: List<Int>, pad: List<Int>): List<Int> =
+  var out: List<Int> = []
+  var j = 0
+  for x in held
+    if j < pad.size and pad[j] == x then j += 1
+    else out .= push(x)
+  if j < pad.size then [] else out
+
+// Whether line `i` of a block is a value that the
+// unit gives as it is: what ends it, by a value or
+// by an exit, ends the unit the same way.
+fn isLast(u: FUnit, b: Int, i: Int): Bool =
+  let ls = u.blocks[b].lines
+  match ls[i]
+    LBind(_, v, _, xs, _) =>
+      if i + 2 != ls.size then return false
+      let out = xs.entries.all(e => leaves(u, e.to))
+        and (xs.star < 0 or leaves(u, xs.star))
+      match ls[i + 1]
+        LJump(to, vals, _) =>
+          let same = vals.isEmpty or vals.size == 1 and vals[0] == AVal(v)
+          out and same and to >= 0 and to < u.labels.size
+            and u.labels[to].kind is LkDone
+        _ => false
+    _ => false
+
+fn leaves(u: FUnit, to: Int): Bool =
+  if to < 0 or to >= u.labels.size then return false
+  match u.labels[to].kind
+    LkExit(_) => true
+    LkRest => true
+    LkCancel => true
+    _ => false
+
+// The class and the type of what number `v` of
+// `heldOf` stands for: a value, or a slot.
+fn heldVal(u: FUnit, v: Int): (FClass, FType) =
+  if v < u.vals.size then return (u.vals[v].cls, u.vals[v].ty)
+  let sv = u.slots[v - u.vals.size]
+  (sv.cls, sv.ty)
+
+// The location of word `w` of the same.
+fn heldLoc(u: FUnit, v: Int, w: Int): Loc =
+  if v < u.vals.size then LV(v, w) else LS(v - u.vals.size, w)
+
+/// The words of values that hold a count of an
+/// object: a pointer, or a word of a pair that
+/// is one.
+pub fn dropLocs(ux: Ux, u: FUnit, vs: List<Int>): List<Loc> =
+  var out: List<Loc> = []
+  for v in vs
+    if v < 0 or v >= u.vals.size + u.slots.size then continue
+    match heldVal(u, v).0
+      CPtr => out .= push(heldLoc(u, v, 0))
+      CPair(a, b) =>
+        if a == CPtr then out .= push(heldLoc(u, v, 0))
+        if b == CPtr then out .= push(heldLoc(u, v, 1))
+      _ =>
+        let obj = ux.exitObj.get(v) orelse -1
+        if obj >= 0 then out .= push(LT(obj))
+  out
+
+/// The words of values that are of a type
+/// variable, each with its descriptor.
+pub fn dropWords(u: FUnit, vs: List<Int>): List<(Loc, Loc)> =
+  var out: List<(Loc, Loc)> = []
+  for v in vs
+    if v < 0 or v >= u.vals.size + u.slots.size then continue
+    let (cls, ty) = heldVal(u, v)
+    match cls
+      CWord =>
+        let d = passes.descOf(u, ty)
+        if d >= 0 then out .= push((heldLoc(u, v, 0), LV(d, 0)))
+      CPair(a, b) =>
+        for (i, c) in [a, b].indexed
+          if c != CWord then continue
+          let d = passes.descOf(u, passes.pairPart(u, ty, i))
+          if d >= 0 then out .= push((heldLoc(u, v, i), LV(d, 0)))
+      _ => ()
+  out
+
+// Whether the counts of a unit are all placed by
+// the pass: a function of the runtime counts by
+// hand, but for those written with types.
+fn countsExact(p: Prog, un: Int): Bool =
+  if modOf(p, un).pkg != rtPkg then return true
+  let u = unitAt(p, un)
+  if u.parent >= 0 then
+    return countsExact(p, p.base[p.unitMod[un]] + u.parent)
+  ["rtCollectList", "rtCollectSet", "rtCollectMap", "rtSeqItems",
+    "rtSum"].has(lastPart(codeName(p, un)))
+
+// The words that hold the counts of values and
+// slots: an object, or a word of a type variable
+// with its descriptor.
+fn ownWords(ux: Ux, u: FUnit, vs: List<Int>, slots: List<Int>)
+    : List<OwnWord> =
+  var out: List<OwnWord> = []
+  for v in vs
+    if v < 0 or v >= u.vals.size then continue
+    // the object of a word that is not always one
+    let obj = ux.exitObj.get(v) orelse -1
+    if obj >= 0 then
+      out .= push(OwnWord(ownObj, LT(obj)))
+      continue
+    let x = u.vals[v]
+    out = out + classWords(u, x.cls, x.ty, LV(v, 0), LV(v, 1))
+  for n in slots
+    let x = u.slots[n]
+    out = out + classWords(u, x.cls, x.ty, LS(n, 0), LS(n, 1))
+  out
+
+fn classWords(u: FUnit, c: FClass, t: FType, w0: Loc, w1: Loc)
+    : List<OwnWord> =
+  match c
+    CPtr => [OwnWord(ownObj, w0)]
+    CPair(a, b) =>
+      partWord(u, a, passes.pairPart(u, t, 0), w0)
+        + partWord(u, b, passes.pairPart(u, t, 1), w1)
+    CWord =>
+      let d = passes.descOf(u, t)
+      [if d >= 0 then OwnWord(ownDesc, w0, LV(d, 0)) else OwnWord(ownObj, w0)]
+    _ => []
+
+fn partWord(u: FUnit, c: FClass, t: FType, w: Loc): List<OwnWord> =
+  match c
+    CPtr => [OwnWord(ownObj, w)]
+    CPair(_, _) => [OwnWord(ownObj, w)]
+    CWord =>
+      let d = passes.descOf(u, t)
+      if d >= 0 then [OwnWord(ownDesc, w, LV(d, 0))] else []
+    _ => []
+
+/// Whether a unit is called through an
+/// object: a lambda, a nested function, a
+/// clause, a part.
+pub fn isBoxedConv(u: FUnit): Bool =
+  if u.parent < 0 then return false
+  u.kind == ULam or u.kind == UFn or u.kind == UClause or u.kind == UMu
+
+// ---- emitting ----
+
+/// Adds an instruction.
+pub fn ins(s: S, out: !List<MItem>, op: Op, args: List<MOpnd>) =
+  out .= push(MI(MInsn(op, args), s.at))
+
+/// Adds a label.
+pub fn label(out: !List<MItem>, n: Int) = out .= push(MLabel(n))
+
+/// A jump to a label.
+pub fn jmp(s: S, out: !List<MItem>, n: Int) = ins(s, !out, Jmp, [lbl(n)])
+
+/// A call of a symbol.
+pub fn callSym(s: S, out: !List<MItem>, name: Str) =
+  ins(s, !out, Call, [sym(name)])
+  out .= push(MSite(SkPlain))
+
+/// The check of a round of a loop: a point once an
+/// interrupt waits (regs.sndl, `isPoll`).
+pub fn poll(s: S, out: !List<MItem>) = ins(s, !out, Call, [sym(pollSym)])
+
+// Whether the loops of a package are checked. The
+// runtime runs between the points. The loops of
+// core end by themselves, or with the generator
+// they walk, whose own loop is checked. The
+// interpreter has a point of its own, where the
+// program it runs can go on to its cleanups
+// (`roundPoint` of compiler/eval).
+fn pollsIn(pkg: Str): Bool =
+  pkg != "sndl/runtime" and pkg != "std/core" and pkg != "sndl/eval"
+
+/// The way out of a function: the frame is
+/// given back and it returns.
+pub fn epilogue(s: S, out: !List<MItem>) =
+  ins(s, !out, Mov, [reg(4), reg(5)])
+  ins(s, !out, Pop, [reg(5)])
+  ins(s, !out, Ret, [])
+
+// ---- cells ----
+
+/// Whether slot `n` of unit `un` is a cell, an
+/// object of the heap: one the unit makes for a
+/// `var` a unit inside takes, or one it takes
+/// from the unit around that is a cell there.
+/// An in-out parameter is the address of the
+/// caller's slot, no object.
+pub fn slotIsCell(p: Prog, un: Int, n: Int): Bool =
+  let u = unitAt(p, un)
+  for fp in u.params
+    if fp.isSlot and fp.n == n then return false
+  for c in u.captures
+    if c.kind == CapSlot and c.inner == n then
+      if u.parent < 0 then return false
+      return slotIsCell(p, p.base[p.unitMod[un]] + u.parent, c.outer)
+  ownCell(p, un, n)
+
+// Whether the unit makes slot `n` as a cell:
+// a `slot` line of its own, taken by a unit
+// inside.
+fn ownCell(p: Prog, un: Int, n: Int): Bool =
+  let u = unitAt(p, un)
+  var made = false
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LSlot(k, _, _) => if k == n then made = true
+        _ => ()
+  if not made then return false
+  let m = modOf(p, un)
+  for k in m.units
+    if k.parent == u.n then
+      for c in k.captures
+        if c.kind == CapSlot and c.outer == n then return true
+  false
+
+/// The cells the unit makes, which its frame
+/// holds a count of.
+pub fn ownCells(ux: Ux): List<Int> =
+  var out: List<Int> = []
+  for (n, ind) in ux.slotInd.indexed
+    if ind and ownCell(ux.p, ux.un, n) then out .= push(n)
+  out
+
+/// The mask of a cell's header: the words of
+/// its value that are objects, which the cell
+/// holds.
+pub fn cellMask(c: FClass): Int =
+  match c
+    CPtr => 1
+    CPair(a, b) => (if a == CPtr then 1 else 0) + (if b == CPtr then 2 else 0)
+    _ => 0
+
+/// Drops the count the frame holds of each cell
+/// it made (0 before its `slot` line, which
+/// sndl_dec passes over), on the way out. sndl_dec
+/// keeps every register but r11. Before that, the
+/// objects that the entry opened are lent no more.
+pub fn dropCells(ux: Ux, s: !S, out: !List<MItem>) =
+  if not countsOn then return
+  if not openSlots(ux).isEmpty then heldCheck(!s, !out, "sndl_open_end")
+  for n in ux.cellTemp.keys
+    dropCell(ux, !s, !out, n)
+
+/// Drops the frame's count of cell `n`, when
+/// it has one.
+pub fn dropCell(ux: Ux, s: !S, out: !List<MItem>, n: Int) =
+  let t = ux.cellTemp.get(n) orelse -1
+  if t < 0 then return
+  ins(s, !out, Mov, [reg(11), tmp(t)])
+  ins(s, !out, Mov, [tmp(t), imm(0)])
+  callSym(s, !out, "sndl_dec")
+
+/// The class of a value of the unit.
+pub fn valCls(ux: Ux, n: Int): FClass =
+  if n < 0 or n >= ux.u.vals.size then CWord else ux.u.vals[n].cls
+
+/// The class of a slot of the unit.
+pub fn slotCls(ux: Ux, n: Int): FClass =
+  if n < 0 or n >= ux.u.slots.size then CWord else ux.u.slots[n].cls
+
+/// The class of an atom.
+pub fn atomCls(ux: Ux, a: Atom): FClass =
+  match a
+    AVal(n) => valCls(ux, n)
+    ALit(l) =>
+      match l.kind
+        "int" => CInt(8, true)
+        "float" => CFloat(8)
+        "char" => CInt(4, false)
+        "bool" => CInt(1, false)
+        "unit" => CUnit
+        "none" => CUnit
+        _ => CPtr
+    ASym(s) => symCls(ux, s)
+    AUnit(_) => CPtr
+    APlace(_) => CPtr
+
+// The class of a symbol as a value.
+fn symCls(ux: Ux, s: Int): FClass =
+  match target(ux.p, ux.mi, s)
+    TgCase(_, _, d) =>
+      if d >= 0 then
+        let pd = ux.p.decls[d]
+        match heldOf(pd.d)
+          HEnum => return pd.d.cls
+          _ => ()
+      CPtr
+    TgGlobal(u) =>
+      let gu = unitAt(ux.p, u)
+      gu.cls
+    _ => CPtr
+
+// ---- the frame ----
+
+/// Loads word `w` of a slot into register
+/// `r`.
+pub fn loadSlot(ux: Ux, s: S, out: !List<MItem>, n: Int, w: Int, r: Int) =
+  if ux.slotInd[n] then
+    ins(s, !out, Mov, [reg(11), slotw(n, 0)])
+    ins(s, !out, Mov, [reg(r), mem(11, 8 * w)])
+  else ins(s, !out, Mov, [reg(r), slotw(n, w)])
+
+/// Stores register `r` into word `w` of a
+/// slot.
+pub fn storeSlot(ux: Ux, s: S, out: !List<MItem>, n: Int, w: Int, r: Int) =
+  if ux.slotInd[n] then
+    ins(s, !out, Mov, [reg(11), slotw(n, 0)])
+    ins(s, !out, Mov, [mem(11, 8 * w), reg(r)])
+  else ins(s, !out, Mov, [slotw(n, w), reg(r)])
+
+// ---- cells that threads share
+//
+// A cell of a `var` whose count is below zero is one
+// that threads share, or that was moved to another
+// thread. All it holds is marked the same way
+// (rtCross), so what is stored there is marked
+// (runtime/lock.sndl). A program with one thread
+// pays a test of the count at such a store.
+
+// Whether slot `n` is a cell that may hold an object.
+fn cellOfObjects(ux: Ux, n: Int): Bool =
+  if not countsOn or n < 0 or n >= ux.slotInd.size
+      or not ux.slotInd[n] then return false
+  let may = match slotCls(ux, n)
+    CPtr => true
+    CWord => true
+    CPair(a, b) => a == CPtr or b == CPtr or a == CWord or b == CWord
+    _ => false
+  may and slotIsCell(ux.p, ux.un, n)
+
+// Leaves the address of the cell of slot `n` in rdi
+// and goes on when threads share it, else jumps to
+// `skip`.
+fn ifShared(s: S, out: !List<MItem>, n: Int, skip: Int) =
+  ins(s, !out, Mov, [reg(7), slotw(n, 0)])
+  ins(s, !out, Sub, [reg(7), imm(8)])
+  ins(s, !out, Cmp, [memAt(7, 4, x64.B4), imm(0)])
+  ins(s, !out, Jcc(x64.CGE), [lbl(skip)])
+
+/// What was stored into slot `n` is marked when the
+/// slot is a cell that threads share.
+pub fn markStored(ux: Ux, s: !S, out: !List<MItem>, n: Int) =
+  if not cellOfObjects(ux, n) then return
+  let skip = newLabel(!s)
+  ifShared(s, !out, n, skip)
+  callSym(s, !out, rtName("rtMarkIn"))
+  label(!out, skip)
+
+/// The slots of a unit whose address a value lends,
+/// which may be cells that threads share.
+pub fn lentCells(ux: Ux, v: Val): List<Int> =
+  let atoms = match v
+    VCall(f, args) => [f] + args.map(a => a.a)
+    VDot(recv, _, args) => [recv] + args.map(a => a.a)
+    // two places that stay noted for the next line
+    VOp("twin", _, _) => []
+    VOp(_, _, args) => args
+    _ => []
+  var out: List<Int> = []
+  for a in atoms
+    match a
+      APlace(pl) =>
+        if cellOfObjects(ux, pl.slot) and not out.has(pl.slot) then
+          out .= push(pl.slot)
+      _ => ()
+  out
+
+/// Whether a call lends a field or an item in-out.
+pub fn lendsPath(v: Val): Bool =
+  let args = match v
+    VCall(_, args) => args
+    VDot(_, _, args) => args
+    _ => []
+  let recv = match v
+    VDot(r, _, _) => r
+    VCall(f, _) => f
+    _ => ALit(Lit("unit", ""))
+  let has = (a: Atom) =>
+    match a
+      APlace(pl) => not pl.path.isEmpty
+      _ => false
+  has(recv) or args.any(a => has(a.a))
+
+/// Jumps to `to` when threads share one of the cells.
+pub fn whenShared(s: !S, out: !List<MItem>, cells: List<Int>, to: Int) =
+  for n in cells
+    let skip = newLabel(!s)
+    ifShared(s, !out, n, skip)
+    ins(s, !out, Jmp, [lbl(to)])
+    label(!out, skip)
+
+/// Before a call that takes the address of cells: the
+/// runtime notes those that threads share.
+pub fn lentBegin(s: !S, out: !List<MItem>, cells: List<Int>) =
+  for n in cells
+    let skip = newLabel(!s)
+    ifShared(s, !out, n, skip)
+    ins(s, !out, Mov, [reg(6), reg(5)])
+    callSym(s, !out, rtName("rtLent"))
+    label(!out, skip)
+    s.lent = true
+
+/// After such a call: what the cells hold is marked.
+/// Every register of a result is kept.
+pub fn lentEnd(s: !S, out: !List<MItem>) =
+  if s.lent then heldCheck(!s, !out, "sndl_lent_end")
+
+/// The in-out parameters of a unit called through an
+/// object that have two words or more: the address of
+/// a word that holds them comes, and the entry makes
+/// it that of the words.
+pub fn openSlots(ux: Ux): List<Int> =
+  var out: List<Int> = []
+  if not ux.boxed then return out
+  for fp in ux.u.params
+    if fp.isSlot and words(slotCls(ux, fp.n)) >= 2 then out .= push(fp.n)
+  out
+
+// Calls the routine `by` when the thread holds
+// anything (runtime/lock.sndl).
+fn heldCheck(s: !S, out: !List<MItem>, by: Str) =
+  let skip = newLabel(!s)
+  ins(s, !out, Cmp, [threadWord(threadHeapAt + 2024), imm(0)])
+  ins(s, !out, Jcc(CE), [lbl(skip)])
+  callSym(s, !out, by)
+  label(!out, skip)
+
+/// A source of the words of a value: an
+/// atom, words already in the frame, or the
+/// value of an exit: a word in temporary `t`,
+/// and in `t + 1` the object whose count it has,
+/// or 0.
+pub data Src =
+  | SAtom(a: Atom)
+  | SLoc(base: Loc, cls: FClass)
+  | SExit(t: Int)
+  derives Eq
+
+/// The class of a source.
+pub fn srcCls(ux: Ux, x: Src): FClass =
+  match x
+    SAtom(a) => atomCls(ux, a)
+    SLoc(_, c) => c
+    SExit(_) => CWord
+
+// word w of a location that starts at `base`
+fn locWord(l: Loc, w: Int): Loc =
+  match l
+    LV(v, k) => LV(v, k + w)
+    LS(v, k) => LS(v, k + w)
+    LT(n) => LT(n + w)
+
+/// Loads word `w` of a source into register
+/// `r`. Only a simple atom may be loaded here:
+/// `prep` makes the others simple first.
+pub fn loadSrc(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, x: Src,
+               w: Int, r: Int) =
+  match x
+    SLoc(l, _) => ins(s, !out, Mov, [reg(r), ML(locWord(l, w), x64.B8)])
+    SExit(t) => ins(s, !out, Mov, [reg(r), tmp(t + w)])
+    SAtom(a) => loadAtom(ux, !s, !out, !data, a, w, r)
+
+/// Whether an atom must be made before the
+/// registers of a call are loaded: it calls
+/// code.
+pub fn complexAtom(ux: Ux, a: Atom): Bool =
+  match a
+    AUnit(_) => true
+    ASym(sy) =>
+      match target(ux.p, ux.mi, sy)
+        TgGlobal(_) => true
+        TgHostValue(_) => true
+        TgGiven(u) => unitAt(ux.p, u).params.isEmpty
+        _ => false
+    APlace(pl) => not pl.path.isEmpty
+    _ => false
+
+/// Makes an atom simple: one that calls code
+/// is run now and its words kept in
+/// temporaries.
+pub fn prep(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, a: Atom)
+    : Src =
+  if not complexAtom(ux, a) then return SAtom(a)
+  let c = atomCls(ux, a)
+  let t = newTemps(!s, words(c))
+  loadAtom(ux, !s, !out, !data, a, 0, 0)
+  keepRest(s, !out, t, words(c))
+  ins(s, !out, Mov, [tmp(t), reg(0)])
+  SLoc(LT(t), c)
+
+/// Loads word `w` of an atom into register
+/// `r`. An atom that calls code (a closure
+/// made, a module value read) leaves its
+/// words in the registers of a result
+/// (resReg), whatever `r` is.
+pub fn loadAtom(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                a: Atom, w: Int, r: Int) =
+  match a
+    AVal(n) =>
+      if w < words(valCls(ux, n)) then ins(s, !out, Mov, [reg(r), val(n, w)])
+      else ins(s, !out, Xor, [regAt(r, x64.B4), regAt(r, x64.B4)])
+    ALit(l) =>
+      match l.kind
+        "str" =>
+          let nm = strLit(!s.g, !data, l.text)
+          ins(s, !out, Lea, [reg(r), rip(nm)])
+        "bytes" =>
+          let nm = bytesLitSym(!s.g, !data, bytesLit(l.text))
+          ins(s, !out, Lea, [reg(r), rip(nm)])
+        "desc" =>
+          // a descriptor the runtime reads: P6
+          // keeps no counts, so one of any type
+          let dk = descLitKey(l.text)
+          want(!s.g, "desc " + dk)
+          ins(s, !out, Lea, [reg(r), rip("D:" + dk)])
+        _ =>
+          let v = litWord(l)
+          if v == 0 then ins(s, !out, Xor, [regAt(r, x64.B4), regAt(r, x64.B4)])
+          else ins(s, !out, Mov, [reg(r), imm(v)])
+    ASym(sy) => loadSym(ux, !s, !out, !data, sy, w, r)
+    AUnit(n) =>
+      makeClosure(ux, !s, !out, !data, n, -1)
+      if r != 0 then ins(s, !out, Mov, [reg(r), reg(0)])
+    APlace(pl) =>
+      if not pl.path.isEmpty then
+        placeAddr(ux, !s, !out, !data, pl, not s.tails)
+        if r != 0 then ins(s, !out, Mov, [reg(r), reg(0)])
+        return
+      let n = pl.slot
+      if ux.slotInd[n] then ins(s, !out, Mov, [reg(r), slotw(n, 0)])
+      else ins(s, !out, Lea, [reg(r), slotw(n, 0)])
+
+/// The symbol of a bytes literal.
+pub fn bytesLitSym(g: !G, data: !List<DItem>, b: Bytes): Str =
+  g.nlit += 1
+  let name = ".Lb{g.nlit}"
+  data .= push(DItem(name, DRo, [DWord(header(0, kStr, 0, 0)),
+    DWord(b.size), DBytes(b), DZero(1)]))
+  name
+
+// A symbol as a value.
+fn loadSym(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, sy: Int,
+           w: Int, r: Int) =
+  match target(ux.p, ux.mi, sy)
+    TgCase(_, tag, _) => ins(s, !out, Mov, [reg(r), imm(tag)])
+    TgUnit(u) =>
+      let nm = codeName(ux.p, u)
+      want(!s.g, "fnobj " + nm)
+      ins(s, !out, Lea, [reg(r), rip("F:" + nm)])
+    TgBuiltin(k) =>
+      want(!s.g, "bfnobj " + k)
+      ins(s, !out, Lea, [reg(r), rip("BF:" + k)])
+    TgGiven(u) =>
+      let gu = unitAt(ux.p, u)
+      let nm = codeName(ux.p, u)
+      if gu.params.isEmpty then
+        // a given with no needs: one object,
+        // made at its first use
+        want(!s.g, "given0 " + nm)
+        callSym(s, !out, "G0:" + nm)
+        if r != 0 then ins(s, !out, Mov, [reg(r), reg(0)])
+      else
+        want(!s.g, "fnobj " + nm)
+        ins(s, !out, Lea, [reg(r), rip("F:" + nm)])
+    TgHostGiven(k) =>
+      want(!s.g, "hgiven " + k)
+      ins(s, !out, Lea, [reg(r), rip("HG:" + k)])
+    TgGlobal(u) =>
+      let nm = codeName(ux.p, u)
+      want(!s.g, "global " + nm)
+      callSym(s, !out, "GV:" + nm)
+      if w > 0 then
+        if r != resReg(w) then ins(s, !out, Mov, [reg(r), reg(resReg(w))])
+      else if r != 0 then ins(s, !out, Mov, [reg(r), reg(0)])
+    TgHostValue(k) =>
+      want(!s.g, "hvalue " + k)
+      callSym(s, !out, "HV:" + k)
+      if r != 0 then ins(s, !out, Mov, [reg(r), reg(0)])
+    TgExtern(n, _) =>
+      noteNotBuilt(!s.g, "a function of C as a value: " + n)
+      raiseText(ux, !s, !out, !data, "not built: " + "a function of C as a value: " + n)
+    _ =>
+      // a type, an operation, a member: a word
+      // that names it
+      ins(s, !out, Xor, [regAt(r, x64.B4), regAt(r, x64.B4)])
+
+/// Stores the registers of a result into the
+/// words of value `n`.
+pub fn storeResult(ux: Ux, s: S, out: !List<MItem>, n: Int) =
+  if n < 0 then return
+  let k = words(valCls(ux, n))
+  if k >= 1 then ins(s, !out, Mov, [val(n, 0), reg(0)])
+  var w = 1
+  while w < k
+    ins(s, !out, Mov, [val(n, w), reg(resReg(w))])
+    w += 1
+
+/// Two words of nothing in rax and rcx, for `()`
+/// where a pair is expected: the branch of an
+/// `on` that gives nothing, for a value nobody
+/// reads. The counts of both words are dropped
+/// like any other's, so neither may be what a
+/// register held before.
+pub fn noPair(s: S, out: !List<MItem>) =
+  ins(s, !out, Xor, [regAt(0, x64.B4), regAt(0, x64.B4)])
+  ins(s, !out, Xor, [regAt(1, x64.B4), regAt(1, x64.B4)])
+
+/// What rcx holds when a unit is left by an exit
+/// whose value, in rax, is an object with a
+/// count. Any other word there says that it has
+/// none.
+pub let exitCounted: Int = 1557782039
+
+/// The temporary with the object whose count the
+/// value of an exit has, or -1 for a source that
+/// is no such value.
+pub fn exitTemp(ux: Ux, x: Src): Int =
+  match x
+    SExit(t) => t + 1
+    SAtom(AVal(n)) => ux.exitObj.get(n) orelse -1
+    _ => -1
+
+/// The value a call left with by an exit (rax,
+/// and rcx as `exitCounted` says) as a source.
+/// Keeps every register.
+pub fn takeExit(ux: Ux, s: !S, out: !List<MItem>): Src =
+  let t = newTemp(!s)
+  let o = newTemp(!s)
+  let plain = newLabel(!s)
+  ins(s, !out, Mov, [tmp(t), reg(0)])
+  ins(s, !out, Mov, [tmp(o), imm(0)])
+  ins(s, !out, Cmp, [reg(1), imm(exitCounted)])
+  ins(s, !out, Jcc(x64.CNE), [lbl(plain)])
+  ins(s, !out, Mov, [tmp(o), reg(0)])
+  label(!out, plain)
+  SExit(t)
+
+/// Loads a source as the value of an exit, which
+/// takes its count: one word in rax, a pair
+/// boxed, and in rcx the object whose count it
+/// is, or 0.
+pub fn loadExit(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                x: Src) =
+  let t = exitTemp(ux, x)
+  if t >= 0 then
+    loadSrc(ux, !s, !out, !data, x, 0, 0)
+    ins(s, !out, Mov, [reg(1), tmp(t)])
+    return
+  let c = srcCls(ux, x)
+  let k = words(c)
+  if k >= 2 then boxSrcAs(ux, !s, !out, !data, x, true)
+  else if k == 1 then loadSrc(ux, !s, !out, !data, x, 0, 0)
+  if c == CPtr or k >= 2 then
+    ins(s, !out, Mov, [reg(1), reg(0)])
+    return
+  ins(s, !out, Xor, [regAt(1, x64.B4), regAt(1, x64.B4)])
+  let ty = match x
+    SAtom(AVal(n)) => ux.u.vals[n].ty
+    _ => form.TUnknown
+  if ux.p.mods[ux.mi].pkg == rtPkg and k == 1 then
+    // the runtime writes an object as an Int: a
+    // word that is no number of a case is one
+    let small = newLabel(!s)
+    ins(s, !out, Cmp, [reg(0), imm(4096)])
+    ins(s, !out, Jcc(x64.CB), [lbl(small)])
+    ins(s, !out, Mov, [reg(1), reg(0)])
+    label(!out, small)
+    return
+  let d = if c == CWord then passes.descOf(ux.u, ty) else -1
+  if d < 0 then return
+  // a value of a type variable: its descriptor
+  // says whether it has a count
+  let plain = newLabel(!s)
+  ins(s, !out, Mov, [reg(11), val(d, 0)])
+  ins(s, !out, Test, [reg(11), reg(11)])
+  ins(s, !out, Jcc(x64.CE), [lbl(plain)])
+  ins(s, !out, Cmp, [mem(11, 16), imm(0)])
+  ins(s, !out, Jcc(x64.CE), [lbl(plain)])
+  ins(s, !out, Mov, [reg(1), reg(0)])
+  label(!out, plain)
+
+/// Turns what `loadExit` gave in rcx into what a
+/// caller reads there.
+pub fn markExit(s: !S, out: !List<MItem>) =
+  let plain = newLabel(!s)
+  ins(s, !out, Test, [reg(1), reg(1)])
+  ins(s, !out, Jcc(x64.CE), [lbl(plain)])
+  ins(s, !out, Mov, [reg(1), imm(exitCounted)])
+  label(!out, plain)
+
+/// Copies the words of a source into the
+/// words of value `n`, through rax. The value of
+/// an exit goes with its count.
+pub fn copyTo(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, n: Int,
+              x: Src) =
+  if n < 0 then return
+  let obj = ux.exitObj.get(n) orelse -1
+  if obj >= 0 then
+    loadExit(ux, !s, !out, !data, x)
+    ins(s, !out, Mov, [val(n, 0), reg(0)])
+    ins(s, !out, Mov, [tmp(obj), reg(1)])
+    return
+  let k = words(valCls(ux, n))
+  let kx = words(srcCls(ux, x))
+  if countsOn and k > 2 and exitTemp(ux, x) >= 0 then
+    // the box of a record of numbers
+    loadSrc(ux, !s, !out, !data, x, 0, 0)
+    unboxResult(!s, !out, k)
+    callSym(s, !out, "sndl_dec")
+    storeResult(ux, s, !out, n)
+    return
+  if countsOn and k == 2 and exitTemp(ux, x) >= 0 then
+    // the box of a pair: its parts get a count
+    // each, and the box is dropped
+    loadSrc(ux, !s, !out, !data, x, 0, 0)
+    unboxResult(!s, !out, 2)
+    callSym(s, !out, "sndl_dec")
+    ins(s, !out, Mov, [val(n, 1), reg(1)])
+    ins(s, !out, Mov, [val(n, 0), reg(0)])
+    return
+  if k > 2 then return copyWide(ux, !s, !out, !data, n, x)
+  if kx == 0 and k == 2 then
+    match x
+      SAtom(AUnit(_)) => ()
+      _ =>
+        noPair(s, !out)
+        storeResult(ux, s, !out, n)
+        return
+  if kx == 2 and k == 2 then
+    loadSrc(ux, !s, !out, !data, x, 1, 1)
+    loadSrc(ux, !s, !out, !data, x, 0, 0)
+    ins(s, !out, Mov, [val(n, 1), reg(1)])
+    ins(s, !out, Mov, [val(n, 0), reg(0)])
+    return
+  if k == 0 then
+    match x
+      SAtom(AUnit(_)) => loadSrc(ux, !s, !out, !data, x, 0, 0)
+      _ => ()
+    return
+  // a pair into a word: boxed; a word into a
+  // pair: taken out of its box
+  if kx >= 2 and k == 1 then
+    boxSrc(ux, !s, !out, !data, x)
+    ins(s, !out, Mov, [val(n, 0), reg(0)])
+    return
+  // a float into a float: through xmm0, so two
+  // `xmm` registers (regs.sndl) need no general
+  // one between
+  match x
+    SAtom(AVal(m)) =>
+      if isFloatCls(valCls(ux, m)) and valCls(ux, m) == valCls(ux, n) then
+        ins(s, !out, x64.Movq, [MX(x64.OXmm(x64.XReg(0))), val(m, 0)])
+        ins(s, !out, x64.Movq, [val(n, 0), MX(x64.OXmm(x64.XReg(0)))])
+        return
+    _ => ()
+  loadSrc(ux, !s, !out, !data, x, 0, 0)
+  if kx <= 1 and k == 2 then
+    ins(s, !out, Mov, [reg(11), reg(0)])
+    ins(s, !out, Mov, [reg(0), mem(11, 8)])
+    ins(s, !out, Mov, [reg(1), mem(11, 16)])
+    ins(s, !out, Mov, [val(n, 1), reg(1)])
+  ins(s, !out, Mov, [val(n, 0), reg(0)])
+
+// Copies a source into value `n` of three or four
+// words, one at a time: a float through xmm0. A
+// source of one word is the record's object, read
+// where it is.
+fn copyWide(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, n: Int,
+            x: Src) =
+  let c = valCls(ux, n)
+  let k = words(c)
+  let kx = words(srcCls(ux, x))
+  if kx == 0 then
+    var w = 0
+    while w < k
+      ins(s, !out, Mov, [val(n, w), imm(0)])
+      w += 1
+    return
+  let x2 = match x
+    SAtom(a) => prep(ux, !s, !out, !data, a)
+    _ => x
+  if kx == 1 then loadSrc(ux, !s, !out, !data, x2, 0, 11)
+  var w = 0
+  while w < k
+    let from = if kx == 1 then mem(11, 8 + 8 * w)
+      else match x2
+        SAtom(AVal(m)) => val(m, w)
+        SLoc(l, _) => ML(locWord(l, w), x64.B8)
+        _ => reg(0)
+    moveWord(s, !out, val(n, w), from)
+    w += 1
+
+/// Copies a word of a record of plain numbers to
+/// another: neither is in a vector register, so it
+/// goes through rax.
+pub fn moveWord(s: S, out: !List<MItem>, to: MOpnd, from: MOpnd) =
+  ins(s, !out, Mov, [reg(0), from])
+  ins(s, !out, Mov, [to, reg(0)])
+
+/// Moves a number of a class between two places:
+/// a float through xmm0, so two vector registers
+/// (regs.sndl) need no general one between.
+pub fn moveNumber(s: S, out: !List<MItem>, c: FClass, to: MOpnd,
+                  from: MOpnd) =
+  if isFloatCls(c) then
+    ins(s, !out, x64.Movq, [MX(x64.OXmm(x64.XReg(0))), from])
+    ins(s, !out, x64.Movq, [to, MX(x64.OXmm(x64.XReg(0)))])
+  else
+    ins(s, !out, Mov, [reg(0), from])
+    ins(s, !out, Mov, [to, reg(0)])
+
+fn isFloatCls(c: FClass): Bool =
+  match c
+    CFloat(_) => true
+    _ => false
+
+/// Boxes the words of a source: the box in
+/// rax.
+pub fn boxSrc(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, x: Src) =
+  boxSrcAs(ux, !s, !out, !data, x, false)
+
+/// The same; with `moved` the box takes the
+/// counts the pair has (a result), else each
+/// part gets one of its own.
+pub fn boxSrcAs(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, x: Src,
+                moved: Bool) =
+  if words(srcCls(ux, x)) > 2 then return boxWide(ux, !s, !out, !data, x)
+  let x2 = match x
+    SAtom(a) => prep(ux, !s, !out, !data, a)
+    _ => x
+  loadSrc(ux, !s, !out, !data, x2, 0, 7)
+  loadSrc(ux, !s, !out, !data, x2, 1, 6)
+  if countsOn then
+    boxPair(!s, !out, srcCls(ux, x2), moved)
+    match x
+      SAtom(a) => descBoxBits(ux, !s, !out, a, moved)
+      _ => ()
+  else callSym(s, !out, rtName("rtBox2"))
+
+/// The symbol of a function of the runtime.
+pub fn rtName(n: Str): Str = "sndl/runtime:runtime:" + n
+
+/// The head of the chain of handlers, a word
+/// of the runtime.
+pub fn handlerChain(): MOpnd = threadWord(40)
+
+/// The symbol of the stub of a pad: local, at
+/// its label in the function.
+pub fn padSym(fname: Str, l: Int): Str = fname + "#pad{l}"
+
+// ---- the unit ----
+
+/// The kinds of a `for`.
+pub let forList: Int = 1
+pub let forRange: Int = 2
+pub let forStr: Int = 3
+pub let forBytes: Int = 4
+pub let forArr: Int = 6
+pub let forGen: Int = 5
+/// A set or a map: a list, or a tree of lists.
+pub let forTree: Int = 7
+
+// Whether a block ends with a compare of whole
+// numbers and a branch on it that nothing else
+// reads.
+fn cmpOfBr(blk: FBlock, uses: List<Int>): Bool =
+  let n = blk.lines.size
+  if n < 2 then return false
+  let v = match blk.lines[n - 1]
+    LBr(_, a, _, _, _) =>
+      match a
+        AVal(x) => x
+        _ => return false
+    _ => return false
+  if v < 0 or v >= uses.size or uses[v] != 1 then return false
+  match blk.lines[n - 2]
+    LBind(how, w, x, xs, _) =>
+      if w != v or how == form.BDrop or not form.exitsEmpty(xs) then
+        return false
+      match x
+        VCmp(_, c, _, _) => plainCompare(c)
+        _ => false
+    _ => false
+
+/// Lowers a unit to machine code.
+pub fn lowerUnit(p: Prog, un: Int, g: !G, data: !List<DItem>): MFn =
+  lowerUnitAs(p, un, !g, !data, false)
+
+/// The code of a clause of a given called by
+/// its own layout, `D:` and its name: the
+/// object in the first word, then the words of
+/// each argument, a pair as two; a pair result
+/// in rax and rcx (directClause).
+pub fn lowerDirect(p: Prog, un: Int, g: !G, data: !List<DItem>): MFn =
+  lowerUnitAs(p, un, !g, !data, true)
+
+fn lowerUnitAs(p: Prog, un: Int, g: !G, data: !List<DItem>, direct: Bool)
+    : MFn =
+  let u = unitAt(p, un)
+  let mi = p.unitMod[un]
+  let nb = u.blocks.size
+  var labelBlock: List<Int> = List.repeat(-1, u.labels.size)
+  for (b, blk) in u.blocks.indexed
+    if blk.label >= 0 and blk.label < labelBlock.size then
+      labelBlock[blk.label] = b
+  var slotInd: List<Bool> = List.repeat(false, u.slots.size)
+  for fp in u.params
+    if fp.isSlot and fp.n >= 0 and fp.n < slotInd.size then
+      slotInd[fp.n] = true
+  for c in u.captures
+    if c.kind == CapSlot and c.inner >= 0 and c.inner < slotInd.size then
+      slotInd[c.inner] = true
+  // a slot that a unit inside captures is a
+  // cell
+  let m = p.mods[mi]
+  for k in m.units
+    if k.parent == u.n then
+      for c in k.captures
+        if c.kind == CapSlot and c.outer >= 0 and c.outer < slotInd.size then
+          slotInd[c.outer] = true
+  var s = S(g, nb, 0, u.at, false, false)
+  var forNext: List<Int> = List.repeat(-1, nb)
+  var forTemp: List<Int> = List.repeat(-1, nb)
+  var forKind: List<Int> = List.repeat(0, nb)
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LFor(body, src, _, _, _, _) =>
+          let b = if body >= 0 and body < labelBlock.size
+            then labelBlock[body] else -1
+          if b >= 0 then
+            forNext[b] = newLabel(!s)
+            forTemp[b] = s.temps
+            s.temps += 5
+        _ => ()
+  // a `with` puts a provider on the chain of
+  // handlers up to its join; each join keeps
+  // the chain to put back, and the entry the
+  // one to put back on the way out. A loop keeps
+  // it for each round: a `continue` leaves the
+  // `with` of its round by no join
+  var hasWith = false
+  for blk in u.blocks
+    for l in blk.lines
+      if l is LWith(_, _, _) then hasWith = true
+  var withSave = -1
+  var joinTemp: List<Int> = List.repeat(-1, nb)
+  if hasWith then
+    withSave = newTemp(!s)
+    for blk in u.blocks
+      for l in blk.lines
+        match l
+          LJoin(j, _) =>
+            let b = if j >= 0 and j < labelBlock.size then labelBlock[j]
+              else -1
+            if b >= 0 then joinTemp[b] = newTemp(!s)
+          LLoop(x, _, _) =>
+            let b = if x >= 0 and x < labelBlock.size then labelBlock[x]
+              else -1
+            if b >= 0 then joinTemp[b] = newTemp(!s)
+          LFor(x, _, _, _, _, _) =>
+            let b = if x >= 0 and x < labelBlock.size then labelBlock[x]
+              else -1
+            if b >= 0 then joinTemp[b] = newTemp(!s)
+          _ => ()
+  // the pads of `defer` and `use`
+  var padStub: List<Int> = List.repeat(-1, u.labels.size)
+  for blk in u.blocks
+    for l in blk.lines
+      let pb = match l
+        LDefer(pads, _) => pads.bug
+        LUse(_, _, pads, _) => pads.bug
+        _ => -1
+      if pb >= 0 and pb < padStub.size and padStub[pb] < 0
+          and labelBlock[pb] >= 0 then
+        padStub[pb] = newLabel(!s)
+  var padHs: List<Int> = List.repeat(-1, u.labels.size)
+  for (pl, st) in padStub.indexed
+    if st >= 0 then padHs[pl] = newTemp(!s)
+  let name = if direct then "D:" + codeName(p, un) else codeName(p, un)
+  let boxed = not direct and isBoxedConv(u)
+  var ux = Ux(p, mi, un, u, name, labelBlock, forNext, forTemp, forKind,
+    slotInd, boxed, withSave, joinTemp, padStub, Set([]), [:], [:], Set([]),
+    padHs: padHs, restNo: if u.rest then newTemp(!s) else -1,
+    polls: pollsIn(m.pkg))
+  let noLoads: Set<Int> = Set([])
+  let noCalls: Map<Int, Str> = [:]
+  let noFields: Set<Int> = Set([])
+  let noChecks: Map<Int, Int> = [:]
+  let (pl, pc) = if countsOn then (noLoads, noCalls) else pushPattern(ux)
+  ux = ux with (pushLoads: pl, pushCalls: pc)
+  let (fl, fc, fk, fu) = if countsOn then (noFields, noCalls, noChecks, noLoads)
+    else fieldPattern(ux)
+  var pls = ux.pushLoads
+  for x in fl
+    pls .= add(x)
+  ux = ux with (pushLoads: pls, fieldChecks: fk, ownUpdates: fu)
+  var pcs = ux.pushCalls
+  for (k, v) in fc
+    pcs = pcs with [k: v]
+  ux = ux with (pushCalls: pcs)
+  // the kinds of the `for`s, by the class and
+  // type of what they walk
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LFor(body, src, _, _, _, _) =>
+          let b = if body >= 0 and body < labelBlock.size
+            then labelBlock[body] else -1
+          if b >= 0 then forKind[b] = forKindOf(ux, src)
+        _ => ()
+  // a `for` over a generator is a region too:
+  // its pad leaves the generator
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LFor(body, _, _, _, xs, _) =>
+          let b = if body >= 0 and body < labelBlock.size
+            then labelBlock[body] else -1
+          if b >= 0 and forKind[b] == forGen and xs.bug >= 0
+              and xs.bug < padStub.size and padStub[xs.bug] < 0
+              and labelBlock[xs.bug] >= 0 then
+            padStub[xs.bug] = newLabel(!s)
+            padHs[xs.bug] = newTemp(!s)
+        _ => ()
+  ux = ux with (forKind: forKind, padStub: padStub, padHs: padHs)
+  var out: List<MItem> = []
+  let nargs = entry(ux, !s, !out, !data)
+  // the cells it makes: none yet
+  var cellLocs: List<Loc> = []
+  if countsOn then
+    var ct: Map<Int, Int> = [:]
+    for n in ownCells(ux)
+      let t = newTemp(!s)
+      ct = ct with [n: t]
+      cellLocs .= push(LT(t))
+      ins(s, !out, Mov, [tmp(t), imm(0)])
+    ux = ux with (cellTemp: ct)
+    var eo: Map<Int, Int> = [:]
+    for n in 0..u.vals.size
+      if passes.exitWord(u, n) then
+        let t = newTemp(!s)
+        eo = eo with [n: t]
+        // the walk of a bug may read it
+        ins(s, !out, Mov, [tmp(t), imm(0)])
+    ux = ux with (exitObj: eo)
+    clauseObjs(ux, !s, !out)
+  if withSave >= 0 then
+    ins(s, !out, Mov, [reg(0), handlerChain()])
+    ins(s, !out, Mov, [tmp(withSave), reg(0)])
+  // where a bug goes from each line: the
+  // marks of the sites (pads.sndl)
+  let lp = linePads(u, padStub)
+  // what the frame holds there (held.sndl)
+  var stubbed: List<Int> = []
+  for (pl, st) in padStub.indexed
+    if st >= 0 then stubbed .= push(pl)
+  let hd = if countsOn then heldOf(m, u, machinePolicy(p, mi, u), stubbed)
+    else FrameHeld([], [:], false, [], [])
+  // the frame's own slots with counts, and what
+  // it holds of its generators and cells: for a
+  // snapshot of the stack
+  var ownSlots: List<Int> = []
+  for (n, _) in u.slots.indexed
+    if countsOn and not slotInd[n] and passes.slotCounted(u, n) then
+      ownSlots .= push(n)
+  let sh = slotsHeld(u, ownSlots)
+  let exact = countsOn and countsExact(p, un)
+  for n in sh.zero
+    var w = 0
+    while w < words(slotCls(ux, n))
+      ins(s, !out, Mov, [slotw(n, w), imm(0)])
+      w += 1
+  var always: List<OwnWord> = cellLocs.map(c => OwnWord(ownObj, c))
+  for (b, k) in forKind.indexed
+    if countsOn and k == forGen and forTemp[b] >= 0 then
+      let t = forTemp[b]
+      ins(s, !out, Mov, [tmp(t), imm(0)])
+      ins(s, !out, Mov, [tmp(t + 2), imm(0)])
+      always .= push(OwnWord(ownRec, LT(t)))
+      always .= push(OwnWord(ownObj, LT(t + 2)))
+  let isEntry = u.parent < 0 and u.sym < 0 and u.name == "$entry"
+  var rounds: List<Bool> = List.repeat(false, nb)
+  if ux.polls then
+    for blk in u.blocks
+      for l in blk.lines
+        if l is LLoop(x, _, _) then
+          if x >= 0 and x < labelBlock.size and labelBlock[x] >= 0 then
+            rounds[labelBlock[x]] = true
+  let uses = passes.valUses(m, u)
+  for (b, blk) in u.blocks.indexed
+    label(!out, b)
+    // the code at the start of a block drops
+    // nothing
+    let pe = lp.entry[b]
+    let bi = SiteInfo(siteCall, if pe >= 0 then padStub[pe] else -1, [])
+    markSites(!s, !out, bi)
+    if rounds[b] then poll(s, !out)
+    // a `for` does it before it takes the next item
+    if joinTemp[b] >= 0 and forNext[b] < 0 then
+      ins(s, !out, Mov, [reg(11), tmp(joinTemp[b])])
+      unprovide(!s, !out)
+    // a compare of whole numbers that only the
+    // branch after it reads is one with it
+    let fused = cmpOfBr(blk, uses)
+    var i = 0
+    while i < blk.lines.size
+      let l = blk.lines[i]
+      if fused and i + 2 == blk.lines.size then
+        i += 1
+        continue
+      s.at = form.lineAt(l)
+      // the entry's call of `main` is not a
+      // line of the trace
+      if isEntry and s.at == u.at then s.at = form.noPos()
+      let pl = lp.lines[b][i]
+      var dv: List<Int> = []
+      if hd.ok and not (l is LFun(_, _, _)) then
+        dv = hd.lines[b][i]
+        if pl >= 0 then dv = landDrops(dv, hd.padHolds.get(pl) orelse [])
+      // a bug that leaves the frame drops the
+      // cells it made
+      let land = if pl >= 0 then padStub[pl] else -1
+      let kind = match l
+        LClose(_, _, _, _) => siteCleanup
+        LCleanup(_, _, _, _) => siteCleanup
+        _ => siteCall
+      let si = SiteInfo(kind, land,
+        dropLocs(ux, u, dv)
+        + (if land < 0 then cellLocs else []), words: dropWords(u, dv))
+      markSites(!s, !out, si)
+      let took = if hd.ok then hd.took[b][i] else []
+      s.took = dropLocs(ux, u, took)
+      s.tookWords = dropWords(u, took)
+      s.made = []
+      s.owned = None
+      if hd.ok and exact then
+        match hd.own[b][i]
+          Some(vs) =>
+            s.owned = Some(ownWords(ux, u, vs, sh.lines[b][i]) + always)
+          None => ()
+      s.ends = u.kind == ULam and s.owned == Some([]) and isLast(u, b, i)
+      match l
+        LFun(_, _, _) =>
+          // consecutive `fun` lines see each
+          // other: the objects first, then what
+          // they hold
+          var j = i
+          var funs: List<(Int, Int)> = []
+          while j < blk.lines.size
+            match blk.lines[j]
+              LFun(v, n, _) =>
+                funs .= push((v, n))
+                j += 1
+              _ => break
+          for (v, n) in funs
+            // a function holds itself with no
+            // count: that word is not in the mask
+            allocClosureSelf(ux, !s, !out, !data, n, v)
+            ins(s, !out, Mov, [val(v, 0), reg(0)])
+          for (v, n) in funs
+            fillClosure(ux, !s, !out, !data, n, v)
+          i = j
+          continue
+        LBr(_, _, yes, no, _) =>
+          if fused then
+            match blk.lines[i - 1]
+              LBind(_, _, x, _, _) =>
+                match x
+                  VCmp(op, c, a, y) =>
+                    lowerCmpBr(ux, !s, !out, !data, op, c, a, y, yes, no)
+                  _ => ()
+              _ => ()
+          else lowerLine(ux, !s, !out, !data, l)
+        _ => lowerLine(ux, !s, !out, !data, l)
+      i += 1
+  // the stubs of the pads: the bug's message
+  // in rax goes to the pad's value
+  for (pl, st) in padStub.indexed
+    if st < 0 then continue
+    label(!out, st)
+    out .= push(MSite(SkPad(st)))
+    let pe = match form.blockOf(u, pl)
+      Some(pb) => lp.entry[pb]
+      None => -1
+    s.owned = None
+    s.took = []
+    s.tookWords = []
+    markSites(!s, !out,
+      SiteInfo(siteCall, if pe >= 0 then padStub[pe] else -1, []))
+    let t = newTemp(!s)
+    ins(s, !out, Mov, [tmp(t), reg(0)])
+    // the chain of handlers where the region
+    // opened
+    ins(s, !out, Mov, [reg(11), tmp(padHs[pl])])
+    unprovideBug(s, !out)
+    goto(ux, !s, !out, !data, pl, [SLoc(LT(t), CPtr)])
+  g = s.g
+  var vw: List<Int> = []
+  for v in u.vals
+    vw .= push(words(v.cls))
+  var sw: List<Int> = []
+  for (k, v) in u.slots.indexed
+    sw .= push(if slotInd[k] then 1 else words(v.cls))
+  var fl: List<Bool> = []
+  for v in u.vals
+    fl .= push(match v.cls
+      CFloat(_) => true
+      _ => false)
+  MFn(name, false, out, vw, sw, s.temps, m.path, true,
+    if nargs > 6 then nargs - 6 else 0, info: s.infos, label: traceName(p, un),
+    floats: fl, gives: words(u.cls))
+
+// What a `for` walks, by the type of its
+// source.
+fn forKindOf(ux: Ux, a: Atom): Int =
+  match a
+    ALit(l) =>
+      return if l.kind == "str" then forStr
+        else if l.kind == "bytes" then forBytes
+        else forList
+    _ => ()
+  var mi = ux.mi
+  var ty = form.TUnknown
+  match a
+    AVal(n) => ty = ux.u.vals[n].ty
+    ASym(sy) =>
+      // a module value: its declared type,
+      // read in its own module
+      match target(ux.p, ux.mi, sy)
+        TgGlobal(g) =>
+          ty = unitAt(ux.p, g).result
+          mi = ux.p.unitMod[g]
+        _ => ()
+    _ => ()
+  if ty is TBorrow(t) then ty = t
+  match ty
+    TNamed(sy, _, _) =>
+      let m = ux.p.mods[mi]
+      if sy >= 0 and sy < m.syms.size then
+        let e = m.syms[sy]
+        if e.pkg == "std/core" then
+          if e.name == "Range" then return forRange
+          if e.name == "Str" or e.name == "Chars" then return forStr
+          if e.name == "Bytes" then return forBytes
+          if e.name == "Array" then return forArr
+          if e.name == "List" then return forList
+          if e.name == "Set" or e.name == "Map" then return forTree
+    TFn(_, _, _, _) => return forGen
+    _ => ()
+  forGen
+
+// Reads the words of parameter `v`, a record of
+// numbers, from its object in r11. `objs` with the
+// temporary that holds the object, where it came
+// with a count.
+fn openRecord(ux: Ux, s: !S, out: !List<MItem>, v: Int, objs: List<Int>)
+    : List<Int> =
+  var kept = objs
+  if countsOn and ownedParam(ux, v) then
+    let bt = newTemp(!s)
+    ins(s, !out, Mov, [tmp(bt), reg(11)])
+    kept .= push(bt)
+  for w in 0..words(valCls(ux, v))
+    moveWord(s, !out, val(v, w), mem(11, 8 + 8 * w))
+  kept
+
+// The entry of a unit: the frame, the
+// arguments put in their values, and what a
+// closure holds. Gives the number of words
+// of the arguments.
+fn entry(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>): Int =
+  let u = ux.u
+  // the words of the arguments, in order
+  var k = 0
+  var regs = argRegs
+  if ux.boxed then
+    // the object comes in rdi; the arguments
+    // after it, one word each
+    k = 1
+    var first = true
+    var boxes: List<Int> = []
+    var objs: List<Int> = []
+    // a clause of an operation of more than four
+    // arguments: the fourth word is an object with
+    // the words of those after the third
+    // (`packOpArgs`). `op` counts the arguments, and
+    // `pack` is the temporary of the object
+    let most = opClauseArgs(ux)
+    var op = 0
+    var pack = -1
+    var packBits = -1
+    for fp in u.params
+      let isSelf = u.kind == UClause and not fp.isSlot
+        and fp.n >= 0 and u.vals[fp.n].name == "self"
+      first = false
+      if isSelf then
+        ins(s, !out, Mov, [val(fp.n, 0), reg(7)])
+        if readsVal(ux, fp.n) then givenSelf(ux, !s, !out, fp.n)
+        continue
+      if most > 4 and not fp.isSlot and fp.n >= 0
+          and isResumeName(u.vals[fp.n].name) then
+        argWord(s, !out, k, val(fp.n, 0))
+        k += 1
+        continue
+      if most > 4 and op == 3 then
+        pack = newTemp(!s)
+        argWord(s, !out, k, tmp(pack))
+        // which of its words are objects, for the
+        // parameters of no known type (clauseObjs):
+        // as bits 3 and on of word 480
+        packBits = newTemp(!s)
+        ins(s, !out, Mov, [reg(10), tmp(pack)])
+        ins(s, !out, Mov, [reg(10), mem(10, 0)])
+        ins(s, !out, Shr, [reg(10), imm(16)])
+        ins(s, !out, And, [reg(10), imm(32767)])
+        ins(s, !out, Shl, [reg(10), imm(3)])
+        ins(s, !out, Mov, [tmp(packBits), reg(10)])
+        // the clause of a handler takes it
+        if countsOn and passes.takesResume(u) then boxes .= push(pack)
+        // the runtime's own providers take their
+        // arguments: the counts that the object holds
+        // on its words go to them, so it is dropped
+        // with no word marked as an object
+        if modOf(ux.p, ux.un).pkg == rtPkg
+            and not passes.takesResume(u) then
+          ins(s, !out, Mov, [reg(10), tmp(pack)])
+          ins(s, !out, Mov, [reg(11), mem(10, 0)])
+          ins(s, !out, Mov, [reg(0), reg(11)])
+          ins(s, !out, Shr, [reg(0), imm(16)])
+          ins(s, !out, And, [reg(0), imm(65535)])
+          ins(s, !out, Shl, [reg(0), imm(16)])
+          ins(s, !out, x64.Sub, [reg(11), reg(0)])
+          ins(s, !out, Mov, [mem(10, 0), reg(11)])
+          boxes .= push(pack)
+      let at = op
+      op += 1
+      if fp.isSlot then
+        argWord(s, !out, k, slotw(fp.n, 0))
+        k += 1
+        continue
+      let c = valCls(ux, fp.n)
+      if pack >= 0 then
+        // from the object, as from a register
+        if words(c) == 2 then
+          ins(s, !out, Mov, [reg(10), tmp(pack)])
+          ins(s, !out, Mov, [reg(11), mem(10, 8 + 8 * (at - 3))])
+          if countsOn and ownedParam(ux, fp.n) then
+            let bt = newTemp(!s)
+            ins(s, !out, Mov, [tmp(bt), reg(11)])
+            boxes .= push(bt)
+          ins(s, !out, Mov, [reg(0), mem(11, 8)])
+          ins(s, !out, Mov, [val(fp.n, 0), reg(0)])
+          ins(s, !out, Mov, [reg(0), mem(11, 16)])
+          ins(s, !out, Mov, [val(fp.n, 1), reg(0)])
+        else if words(c) > 2 then
+          ins(s, !out, Mov, [reg(10), tmp(pack)])
+          ins(s, !out, Mov, [reg(11), mem(10, 8 + 8 * (at - 3))])
+          objs = openRecord(ux, !s, !out, fp.n, objs)
+        else if words(c) == 1 then
+          ins(s, !out, Mov, [reg(10), tmp(pack)])
+          ins(s, !out, Mov, [reg(10), mem(10, 8 + 8 * (at - 3))])
+          ins(s, !out, Mov, [val(fp.n, 0), reg(10)])
+        continue
+      if words(c) > 2 then
+        argWord(s, !out, k, reg(0))
+        ins(s, !out, Mov, [reg(11), reg(0)])
+        objs = openRecord(ux, !s, !out, fp.n, objs)
+      else if words(c) == 2 then
+        argWord(s, !out, k, reg(0))
+        // `argWord` into rax leaves the box there
+        ins(s, !out, Mov, [reg(11), reg(0)])
+        if countsOn and ownedParam(ux, fp.n) then
+          let bt = newTemp(!s)
+          ins(s, !out, Mov, [tmp(bt), reg(11)])
+          boxes .= push(bt)
+        ins(s, !out, Mov, [reg(0), mem(11, 8)])
+        ins(s, !out, Mov, [val(fp.n, 0), reg(0)])
+        ins(s, !out, Mov, [reg(0), mem(11, 16)])
+        ins(s, !out, Mov, [val(fp.n, 1), reg(0)])
+      else if words(c) == 1 then argWord(s, !out, k, val(fp.n, 0))
+      k += 1
+    loadCaptures(ux, !s, !out)
+    // the object of the arguments first, then the
+    // boxes it held
+    dropBoxes(!s, !out, boxes)
+    dropArgBoxes(!s, !out, objs)
+    // an in-out parameter of two words or more: the address of
+    // the word that holds them came
+    for n in openSlots(ux)
+      let ta = newTemp(!s)
+      ins(s, !out, Mov, [reg(0), slotw(n, 0)])
+      ins(s, !out, Mov, [tmp(ta), reg(0)])
+      if countsOn then
+        pathNote(!s, !out, "rtPathOpen", ta, words(slotCls(ux, n)))
+      unshareAt(!s, !out, ta, words(slotCls(ux, n)), 8)
+      ins(s, !out, Mov, [slotw(n, 0), reg(0)])
+    if packBits >= 0 then
+      ins(s, !out, Mov, [reg(10), threadWord(480)])
+      ins(s, !out, And, [reg(10), imm(7)])
+      ins(s, !out, Or, [reg(10), tmp(packBits)])
+      ins(s, !out, Mov, [threadWord(480), reg(10)])
+    return k
+  for fp in u.params
+    if fp.isSlot then
+      argWord(s, !out, k, slotw(fp.n, 0))
+      k += 1
+      continue
+    let c = valCls(ux, fp.n)
+    var w = 0
+    while w < words(c)
+      argWord(s, !out, k, val(fp.n, w))
+      k += 1
+      w += 1
+  k
+
+// Whether a parameter is the `resume` of a clause
+// of a `handle`.
+fn isResumeName(n: Str): Bool = n == "resume" or n.startsWith("resume$")
+
+// How many arguments of an operation a unit takes
+// when it is a clause of one: a clause of a
+// `handle`, by its `resume`, or a clause of a
+// provider, by the type of its object. 0 for any
+// other unit.
+fn opClauseArgs(ux: Ux): Int =
+  let u = ux.u
+  var n = 0
+  for fp in u.params
+    if fp.isSlot or fp.n < 0 then
+      n += 1
+      continue
+    let nm = u.vals[fp.n].name
+    if nm == "self" and u.kind == UClause then continue
+    if isResumeName(nm) then continue
+    n += 1
+  if u.kind == ULam and passes.takesResume(u) then return n
+  if u.kind != UClause or u.parent < 0 then return 0
+  let o = modOf(ux.p, ux.un).units[u.parent]
+  if o.kind != UObj then return 0
+  match o.result
+    TNamed(sy, _, _) =>
+      let m = ux.p.mods[ux.mi]
+      if sy < 0 or sy >= m.syms.size then return 0
+      let d = declNo(ux.p, m.syms[sy])
+      if d >= 0 and ux.p.decls[d].d.kind is form.DEffect then n else 0
+    _ => 0
+
+// Whether a line of the unit, or a unit inside
+// it, reads the value `n`.
+fn readsVal(ux: Ux, n: Int): Bool =
+  for b in ux.u.blocks
+    for l in b.lines
+      for a in form.lineAtoms(l)
+        if a is AVal(k) and k == n then return true
+  for k in modOf(ux.p, ux.un).units
+    if k.parent != ux.u.n then continue
+    if k.captures.any(c => c.kind == CapVal and c.outer == n) then return true
+  false
+
+// The `self` of a clause: the object in rdi,
+// or the one it was given by `f(self: self)`
+// (rtWithSelf). The case of the object's
+// header is the place of that word, or 0.
+fn givenSelf(ux: Ux, s: !S, out: !List<MItem>, n: Int) =
+  let skip = newLabel(!s)
+  ins(s, !out, Mov, [reg(11), mem(7, 0)])
+  ins(s, !out, And, [reg(11), imm(4095)])
+  ins(s, !out, Test, [reg(11), reg(11)])
+  ins(s, !out, Jcc(CE), [lbl(skip)])
+  ins(s, !out, Mov, [reg(11), selfWord(7, 11)])
+  ins(s, !out, Mov, [val(n, 0), reg(11)])
+  label(!out, skip)
+
+/// The word of the object in register `o` that
+/// is `ix` words from its header.
+pub fn selfWord(o: Int, ix: Int): MOpnd =
+  MX(x64.OMem(x64.Mem(o, ix, 8, 0), x64.B8))
+
+// Puts the word of argument k in a place: a
+// register of the convention, or the stack of
+// the caller.
+fn argWord(s: S, out: !List<MItem>, k: Int, dst: MOpnd) =
+  if k < 6 then
+    ins(s, !out, Mov, [dst, reg(argRegs[k])])
+    return
+  ins(s, !out, Mov, [reg(10), mem(5, 16 + 8 * (k - 6))])
+  ins(s, !out, Mov, [dst, reg(10)])
+
+// The words of each capture, in order, in the
+// object of a closure: after the header and the
+// table.
+fn capWords(u: FUnit, outer: FUnit, c: Capture): Int =
+  match c.kind
+    CapVal => words(outer.vals[c.outer].cls)
+    _ => 1
+
+/// The capture of a unit's object: for a
+/// clause, the object's capture of the same
+/// thing.
+fn capOffsets(u: FUnit, outer: FUnit): List<Int> =
+  var out: List<Int> = []
+  var at = 16
+  for c in u.captures
+    out .= push(at)
+    at += 8 * capWords(u, outer, c)
+  out
+
+// The values and slots a closure holds, read
+// from its object in rdi.
+fn loadCaptures(ux: Ux, s: !S, out: !List<MItem>) =
+  let u = ux.u
+  if u.captures.isEmpty then return
+  let p = ux.p
+  let base = p.base[ux.mi]
+  let outer = unitAt(p, base + u.parent)
+  if u.kind == UClause and outer.kind == UObj or u.kind == UClause
+      and outer.kind == UGiven then
+    // a clause reads what its object holds: the
+    // object's own captures
+    let og = if outer.parent < 0 then outer
+      else unitAt(p, base + outer.parent)
+    let offs = capOffsets(outer, og)
+    for c in u.captures
+      var found = -1
+      var fk = 0
+      for (j, oc) in outer.captures.indexed
+        if oc.inner == c.outer and sameKind(oc.kind, c.kind) then
+          found = offs[j]
+          fk = j
+      if found < 0 then
+        // a value of the object itself: a need of
+        // a given, kept after its captures
+        found = needOffset(outer, og, c)
+      loadCap(ux, s, !out, c, found)
+    return
+  let offs = capOffsets(u, outer)
+  for (j, c) in u.captures.indexed
+    loadCap(ux, s, !out, c, offs[j])
+
+fn sameKind(a: form.CapKind, b: form.CapKind): Bool = a == b
+
+// Where a given keeps a parameter of its own:
+// after the words of its captures, in the order
+// of its parameters.
+fn needOffset(outer: FUnit, og: FUnit, c: Capture): Int =
+  var at = 16
+  for oc in outer.captures
+    at += 8 * capWords(outer, og, oc)
+  for fp in outer.params
+    if not fp.isSlot and c.kind == CapVal and fp.n == c.outer then return at
+    if fp.isSlot then at += 8
+    else at += 8 * words(outer.vals[fp.n].cls)
+  -1
+
+fn loadCap(ux: Ux, s: S, out: !List<MItem>, c: Capture, off: Int) =
+  if off < 0 then return
+  match c.kind
+    CapVal =>
+      let n = words(valCls(ux, c.inner))
+      var w = 0
+      while w < n
+        ins(s, !out, Mov, [reg(0), mem(7, off + 8 * w)])
+        ins(s, !out, Mov, [val(c.inner, w), reg(0)])
+        w += 1
+    CapSlot =>
+      ins(s, !out, Mov, [reg(0), mem(7, off)])
+      // a cell is held by its object: the slot
+      // has the address of its words
+      if countsOn and slotIsCell(ux.p, ux.un, c.inner) then
+        ins(s, !out, Add, [reg(0), imm(8)])
+      ins(s, !out, Mov, [slotw(c.inner, 0), reg(0)])
+    CapLabel => ()
+
+// ---- closures ----
+
+/// The number of words of the object of a
+/// unit: what it holds, and for a given its
+/// own parameters.
+pub fn objWords(p: Prog, un: Int): Int =
+  let u = unitAt(p, un)
+  let outer = if u.parent >= 0 then unitAt(p, p.base[p.unitMod[un]] + u.parent)
+    else u
+  var n = 0
+  for c in u.captures
+    n += capWords(u, outer, c)
+  if u.kind == UGiven then
+    for fp in u.params
+      if fp.isSlot then n += 1 else n += words(u.vals[fp.n].cls)
+  if keepsState(p, un) then n + 1 else n
+
+/// Whether a unit is an object of an effect type that
+/// keeps state (form/lunit.sndl marks it): it has one
+/// word more, its last, for its lock.
+pub fn keepsState(p: Prog, un: Int): Bool =
+  let u = unitAt(p, un)
+  u.kind == UObj and u.mods.has("@state")
+
+// The word of the lock is 0 in a new object, until
+// the program has threads (rtStateNew of
+// runtime/lock.sndl). The object is in r11.
+fn noLock(ux: Ux, s: !S, out: !List<MItem>, un: Int) =
+  if keepsState(ux.p, un) then
+    ins(s, !out, Mov, [mem(11, 8 + 8 * objWords(ux.p, un)), imm(0)])
+    ins(s, !out, Mov, [reg(7), reg(11)])
+    callSym(s, !out, rtName("rtStateNew"))
+
+/// Allocates the object of a closure of unit
+/// `n` of the module, with its table: rax.
+pub fn allocClosure(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                    n: Int) =
+  allocClosureMask(ux, !s, !out, !data, n, true)
+
+// The same; with `masked` the object's mask
+// marks the captured words it holds counts of,
+// so its last release drops them.
+fn allocClosureMask(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                    n: Int, masked: Bool) =
+  allocClosureOf(ux, !s, !out, !data, n, masked, -1)
+
+// The object of a `fun`, value `v`: masked but
+// for the word that holds itself.
+fn allocClosureSelf(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                    n: Int, v: Int) =
+  allocClosureOf(ux, !s, !out, !data, n, true, v)
+
+fn allocClosureOf(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                  n: Int, masked: Bool, self: Int) =
+  let un = ux.p.base[ux.mi] + n
+  let nm = codeName(ux.p, un)
+  want(!s.g, "table " + nm)
+  let nw = objWords(ux.p, un)
+  ins(s, !out, Mov, [reg(7), imm(1 + nw)])
+  let ku = unitAt(ux.p, un)
+  let withMask = countsOn and masked
+  let (mask, more) = if withMask then
+      capMask(ux, ku, self, if keepsState(ux.p, un) then nw else -1)
+    else (0, 0)
+  ins(s, !out, Mov, [reg(6), imm(header(1, kObj, 0, mask))])
+  callSym(s, !out, rtName("rtObj"))
+  if withMask then
+    orWide(s, !out, more)
+    capWordBits(ux, !s, !out, ku)
+  ins(s, !out, Lea, [reg(11), rip("T:" + nm)])
+  ins(s, !out, Mov, [mem(0, 8), reg(11)])
+
+// The mask of a closure's object: a bit for
+// each word of a captured value that holds an
+// object, which the closure holds a count of.
+// Word 0 is the table. The second is of words 15
+// and on (wideMask).
+// `lock` is the word of a lock, or -1.
+fn capMask(ux: Ux, ku: FUnit, self: Int, lock: Int): (Int, Int) =
+  let offs = capOffsets(ku, ux.u)
+  var bits: List<Int> = if lock >= 0 then [lock] else []
+  for (j, c) in ku.captures.indexed
+    // a cell it takes: the object holds a count
+    if c.kind == CapSlot and slotIsCell(ux.p, ux.un, c.outer) then
+      let b = (offs[j] - 8) / 8
+      bits .= push(b)
+    if c.kind == CapVal and c.outer >= 0 and c.outer < ux.u.vals.size
+        and c.outer != self then
+      let b = (offs[j] - 8) / 8
+      match ux.u.vals[c.outer].cls
+        CPtr => bits .= push(b)
+        CPair(x, y) =>
+          if x == CPtr then bits .= push(b)
+          if y == CPtr then bits .= push(b + 1)
+        _ => ()
+  var m = 0
+  var more = 0
+  for b in bits
+    if b < 15 then m = m | (1 << b)
+    else if b < 79 then more = more | (1 << (b - 15))
+  (m, more)
+
+// The bits of captured words of a type
+// variable whose descriptor the unit has, a word
+// of a pair too: by the descriptor's flag, into
+// the header of the object in rax.
+fn capWordBits(ux: Ux, s: !S, out: !List<MItem>, ku: FUnit) =
+  let offs = capOffsets(ku, ux.u)
+  for (j, c) in ku.captures.indexed
+    if c.kind != CapVal or c.outer < 0 or c.outer >= ux.u.vals.size then
+      continue
+    let b = (offs[j] - 8) / 8
+    for (w, d) in dropWords(ux.u, [c.outer])
+      match (w, d)
+        (LV(_, i), LV(n, _)) => orWordFlag(!s, !out, n, b + i)
+        _ => ()
+
+/// Fills what the closure in value `v` holds.
+pub fn fillClosure(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                   n: Int, v: Int) =
+  let un = ux.p.base[ux.mi] + n
+  let ku = unitAt(ux.p, un)
+  let offs = capOffsets(ku, ux.u)
+  for (j, c) in ku.captures.indexed
+    ins(s, !out, Mov, [reg(11), val(v, 0)])
+    storeCap(ux, s, !out, c, offs[j])
+  ins(s, !out, Mov, [reg(11), val(v, 0)])
+  noLock(ux, !s, !out, un)
+
+// Stores what a capture takes from this unit
+// into the object in r11.
+fn storeCap(ux: Ux, s: S, out: !List<MItem>, c: Capture, off: Int) =
+  match c.kind
+    CapVal =>
+      let k = words(valCls(ux, c.outer))
+      var w = 0
+      while w < k
+        ins(s, !out, Mov, [reg(0), val(c.outer, w)])
+        ins(s, !out, Mov, [mem(11, off + 8 * w), reg(0)])
+        w += 1
+    CapSlot =>
+      ins(s, !out, Mov, [reg(0), slotw(c.outer, 0)])
+      if countsOn and slotIsCell(ux.p, ux.un, c.outer) then
+        // the cell itself, with a count (sndl_inc
+        // keeps every register but r11)
+        ins(s, !out, Sub, [reg(0), imm(8)])
+        ins(s, !out, Mov, [mem(11, off), reg(0)])
+        ins(s, !out, Mov, [reg(10), reg(11)])
+        ins(s, !out, Mov, [reg(11), reg(0)])
+        callSym(s, !out, "sndl_inc")
+        ins(s, !out, Mov, [reg(11), reg(10)])
+      else ins(s, !out, Mov, [mem(11, off), reg(0)])
+    CapLabel => ()
+
+/// Makes the closure of unit `n`: rax. With
+/// `v` >= 0 it is put in value `v` first.
+pub fn makeClosure(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                   n: Int, v: Int) =
+  let un = ux.p.base[ux.mi] + n
+  let ku = unitAt(ux.p, un)
+  if ku.kind == UGiven and not ku.params.isEmpty then
+    // a given with needs is called with them:
+    // as a value it is a function
+    want(!s.g, "fnobj " + codeName(ux.p, un))
+    ins(s, !out, Lea, [reg(0), rip("F:" + codeName(ux.p, un))])
+    return
+  allocClosure(ux, !s, !out, !data, n)
+  let t = newTemp(!s)
+  ins(s, !out, Mov, [tmp(t), reg(0)])
+  let offs = capOffsets(ku, ux.u)
+  for (j, c) in ku.captures.indexed
+    ins(s, !out, Mov, [reg(11), tmp(t)])
+    storeCap(ux, s, !out, c, offs[j])
+  ins(s, !out, Mov, [reg(11), tmp(t)])
+  noLock(ux, !s, !out, un)
+  ins(s, !out, Mov, [reg(0), tmp(t)])
+
+// `xs .= push(x)` on a slot, as the form
+// writes it: `$a = load S`, maybe `let $t =
+// $a`, lines that neither hold the list nor
+// write a place, `$b = op($t, ..)`, `store S,
+// $b`. The op is a push or an add of a list,
+// an add of a set, a store of a map or a list
+// (`with`). The values of each load, and of
+// each op with the runtime's function that
+// does it in place.
+fn pushPattern(ux: Ux): (Set<Int>, Map<Int, Str>) =
+  var loads: Set<Int> = Set([])
+  var calls: Map<Int, Str> = [:]
+  for blk in ux.u.blocks
+    let ls = blk.lines
+    var i = 0
+    while i < ls.size
+      match ls[i]
+        LBind(_, v1, VLoad(sl), _, _) =>
+          var t = v1
+          var j = i + 1
+          if j < ls.size then
+            match ls[j]
+              LBind(_, v2, VAtom(AVal(a)), _, _) =>
+                if a == v1 then
+                  t = v2
+                  j += 1
+              _ => ()
+          let held = [AVal(v1), AVal(t)]
+          var k = j
+          var found = -1
+          var fname = ""
+          while k < ls.size and k < j + 12 and found < 0
+            let l = ls[k]
+            let op = ownOp(ux, l, t, held)
+            if op != "" then
+              match l
+                LBind(_, vp, _, _, _) =>
+                  if k + 1 < ls.size then
+                    match ls[k + 1]
+                      LStore(sl2, AVal(vs), _) =>
+                        if sl2 == sl and vs == vp then
+                          found = vp
+                          fname = op
+                      _ => ()
+                _ => ()
+              k = ls.size
+            else if mayPass(l, held) then k += 1
+            else k = ls.size
+          if found >= 0 then
+            loads .= add(v1)
+            calls = calls with [found: fname]
+        _ => ()
+      i += 1
+  (loads, calls)
+
+// The runtime's function that does a line in
+// place on the list `t`, or "".
+fn ownOp(ux: Ux, l: FLine, t: Int, held: List<Atom>): Str =
+  match l
+    LBind(_, vp, VCall(ASym(sy), args), _, _) =>
+      if vp < 0 or args.isEmpty or args[0].a != AVal(t) then return ""
+      if args.drop(1).any(a => held.has(a.a)) then return ""
+      let res = headName(ux, ux.u.vals[vp].ty)
+      let m = ux.p.mods[ux.mi]
+      if sy < 0 or sy >= m.syms.size then return ""
+      let e = m.syms[sy]
+      if e.pkg != "std/core" then return ""
+      if e.name == "push" and res == "List" and args.size >= 2 then
+        return "rtListPushOwn"
+      if e.name == "add" and res == "Set" and args.size >= 3 then
+        return "rtSetAddOwn"
+      ""
+    LBind(_, vp, VDot(_, name, args), _, _) =>
+      if vp < 0 or args.isEmpty or args[0].a != AVal(t) then return ""
+      if args.drop(1).any(a => held.has(a.a)) then return ""
+      let res = headName(ux, ux.u.vals[vp].ty)
+      if name == "add" and res == "List" and args.size == 2 then
+        return "rtListAppendOwn"
+      if name == "store" and res == "Map" and args.size == 3 then
+        return "rtMapStoreOwn"
+      if name == "store" and res == "List" and args.size == 3 then
+        return "rtListStoreOwn"
+      ""
+    _ => ""
+
+// Whether a line may stand between the load
+// and the op: it does not hold the list, nor
+// write a place.
+fn mayPass(l: FLine, held: List<Atom>): Bool =
+  match l
+    LBind(_, _, VCall(_, args), _, _) =>
+      not args.any(a => held.has(a.a) or isPlaceAtom(a.a))
+    LBind(_, _, VDot(r, _, args), _, _) =>
+      not held.has(r) and not args.any(a => held.has(a.a) or isPlaceAtom(a.a))
+    LBind(_, _, VAtom(a), _, _) => not held.has(a)
+    LBind(_, _, VMake(_, as), _, _) => not as.any(a => held.has(a))
+    LBind(_, _, VOp(_, _, as), _, _) => not as.any(a => held.has(a))
+    LBind(_, _, VLoad(_), _, _) => true
+    LBind(_, _, VField(_, _), _, _) => true
+    LBind(_, _, VArith(_, _, _), _, _) => true
+    _ => false
+
+fn isPushSym(ux: Ux, sy: Int): Bool =
+  let m = ux.p.mods[ux.mi]
+  if sy < 0 or sy >= m.syms.size then return false
+  let e = m.syms[sy]
+  e.pkg == "std/core" and e.name == "push" and (e.on == "" or e.on == "List")
+
+fn isPlaceAtom(a: Atom): Bool =
+  match a
+    APlace(_) => true
+    _ => false
+
+// `r.f .= push(x)` on a slot of a record held
+// as an object: `$a = load S`, `$f = $a.f`,
+// maybe `let $t = $f`, lines that pass, the
+// op on `$t`, maybe `let $u = $b`, `$c = load
+// S`, `$d = update $c.f, $u`, `store S, $d`.
+fn fieldPattern(ux: Ux)
+    : (Set<Int>, Map<Int, Str>, Map<Int, Int>, Set<Int>) =
+  var loads: Set<Int> = Set([])
+  var calls: Map<Int, Str> = [:]
+  var checks: Map<Int, Int> = [:]
+  var updates: Set<Int> = Set([])
+  for blk in ux.u.blocks
+    let ls = blk.lines
+    var i = 0
+    while i + 1 < ls.size
+      match ls[i]
+        LBind(_, va, VLoad(sl), _, _) =>
+          if isPtrCls(slotCls(ux, sl)) then
+            match ls[i + 1]
+              LBind(_, vf, VField(AVal(ra), fname), _, _) =>
+                if ra == va then
+                  let r = fieldOp(ux, ls, i + 2, va, vf, sl, fname)
+                  if r.0 >= 0 then
+                    loads .= add(va)
+                    loads .= add(r.2)
+                    calls = calls with [r.0: r.1]
+                    checks = checks with [vf: va]
+                    updates .= add(r.3)
+              _ => ()
+        _ => ()
+      i += 1
+  (loads, calls, checks, updates)
+
+fn isPtrCls(c: FClass): Bool =
+  match c
+    CPtr => true
+    _ => false
+
+// From line `j` on: the op, the second load
+// and the update of the field pattern, or -1.
+fn fieldOp(ux: Ux, ls: List<FLine>, j0: Int, va: Int, vf: Int, sl: Int,
+           fname: Str): (Int, Str, Int, Int) =
+  let none = (-1, "", -1, -1)
+  var t = vf
+  var j = j0
+  if j < ls.size then
+    match ls[j]
+      LBind(_, v2, VAtom(AVal(a)), _, _) =>
+        if a == vf then
+          t = v2
+          j += 1
+      _ => ()
+  let held = [AVal(va), AVal(vf), AVal(t)]
+  var k = j
+  while k < ls.size and k < j + 12
+    let op = ownOp(ux, ls[k], t, held)
+    if op != "" then
+      let vb = match ls[k]
+        LBind(_, v, _, _, _) => v
+        _ => -1
+      var u = vb
+      var q = k + 1
+      if q < ls.size then
+        match ls[q]
+          LBind(_, v3, VAtom(AVal(a)), _, _) =>
+            if a == vb then
+              u = v3
+              q += 1
+          _ => ()
+      if q + 2 >= ls.size then return none
+      let vc = match ls[q]
+        LBind(_, v, VLoad(s2), _, _) => if s2 == sl then v else -1
+        _ => -1
+      if vc < 0 then return none
+      let vd = match ls[q + 1]
+        LBind(_, v, VUpdate(AVal(c), n2, AVal(x)), _, _) =>
+          if c == vc and n2 == fname and x == u then v else -1
+        _ => -1
+      if vd < 0 then return none
+      match ls[q + 2]
+        LStore(s3, AVal(d), _) =>
+          if s3 == sl and d == vd then return (vb, op, vc, vd)
+        _ => ()
+      return none
+    if not mayPass(ls[k], held) then return none
+    k += 1
+  none

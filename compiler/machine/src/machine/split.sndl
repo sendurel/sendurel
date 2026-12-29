@@ -1,0 +1,401 @@
+// compiler/machine/src/machine/split.sndl
+// A program written as one object per module
+// and one object of the program, so a build
+// can keep the object of a module that did not
+// change.
+//
+// The object of a module holds the code of
+// every unit of the module, whether `main`
+// reaches it or not. What its code asks for
+// that the program shares (objects of
+// functions, tables, givens, descriptors,
+// module values) is listed in its `ModuleOut`
+// and written in the object of the program,
+// which is made again on every build with the
+// routines of the runtime, the entry and the
+// names of the exits. Exits and members are
+// numbered by a hash of their names, so
+// objects made apart agree.
+
+import sndl/form
+import sndl/form {
+  DeclKind, FClass, FModule, FParam, FType, FUnit, FVar, UnitKind,
+}
+
+/// What the object of a module needs from the
+/// rest of the build, besides its bytes:
+/// - `wants`: the things the program object
+///   must write for it;
+/// - `exits` and `methods`: the names it
+///   numbers, to check that no two clash and
+///   to name the exits;
+/// - `edges`: each symbol it defines, with the
+///   symbols its code or data names, to find
+///   what `main` reaches;
+/// - `notBuilt`: a symbol it defines, and a
+///   thing in its code that is not built.
+pub data ModuleOut = (
+  wants: List<Str>,
+  exits: List<Str>,
+  methods: List<Str>,
+  edges: List<(Str, List<Str>)>,
+  notBuilt: List<(Str, Str)>,
+)
+  derives Eq
+
+/// The functions and data of the object of
+/// one module, and what it needs.
+pub data ModuleCode = (prog: Program, out: ModuleOut)
+
+/// Lowers every unit of module `m` of a
+/// program prepared by `prepare`. `testing`
+/// keeps the test blocks; `seed` is the seed
+/// of the numbers of exits and members. `os`
+/// and `arch` are as for `lowerProgram`: for Windows the
+/// functions of C the code calls are among the
+/// `wants`, as `cthunk <name>`, since their
+/// thunks are in the object of the program.
+pub fn lowerModule(p: Prog, m: Int, testing: Bool, seed: Int,
+                   os: Str = "Linux", arch: Str = "X64",
+                   copies: Bool = false): ModuleCode =
+  lowerUnits(p, m, testing, seed, 0, p.mods[m].units.size, os, arch, copies)
+
+/// `lowerModule` for the units numbered from
+/// `lo` to before `hi` only, to find which
+/// unit a fault of the lowering is in.
+pub fn lowerUnits(p: Prog, m: Int, testing: Bool, seed: Int, lo: Int,
+                  hi: Int, os: Str = "Linux", arch: Str = "X64",
+                  copies: Bool = false): ModuleCode =
+  let names = p.codes
+  var g = newG(seed)
+  g.copies = copies
+  g.win = os == "Windows"
+  g.mac = os == "MacOs"
+  g.arm = arch == "Arm64"
+  g.testing = testing
+  var data: List<DItem> = []
+  var fns: List<MFn> = []
+  var nb: List<(Str, Str)> = []
+  for (n, u) in p.mods[m].units.indexed
+    if n < lo or n >= hi then continue
+    if u.kind == UObj then continue
+    if u.kind == UTest and not testing then continue
+    if u.kind == UGiven and u.params.isEmpty then continue
+    let un = unitNo(p, m, n)
+    let nm = codeName(p, un)
+    if (names.get(nm) orelse -1) != un then continue
+    g.notBuilt = []
+    let f = if u.kind == UGiven then givenMaker(p, un, !g)
+      else lowerUnit(p, un, !g, !data)
+    for w in g.notBuilt
+      nb .= push((f.name, w))
+    fns .= push(f)
+  var wants = g.wants
+  if shadowed(g) then fns = shadowFns(fns)
+  if g.win then
+    let (wfns, cs) = winFns(fns, g.arm)
+    fns = wfns
+    wants = wants + cs.sort.map(c => "cthunk " + c)
+  var edges: List<(Str, List<Str>)> = []
+  // what the constants of this object name: their
+  // own names say nothing outside it
+  let named = litSyms(data)
+  for f in fns
+    var to = symsOf(f)
+    for s in to
+      if s.startsWith(".L") then to = to + (named.get(s) orelse [])
+    edges .= push((f.name, to.filter(s => not s.startsWith(".L"))))
+    // its table, which the object of the
+    // program lists when `f` is reached
+    edges .= push((tableSym(f.name), [f.name]))
+  for d in data
+    if not d.name.startsWith(".L") then
+      edges .= push((d.name, dataSyms(d)))
+  let out = ModuleOut(wants, g.exits.keys.sort, g.methods.keys.sort,
+    edges, nb)
+  ModuleCode(Program(fns, data, nb.map(x => x.1), arch, os), out)
+
+// The symbols each constant (`.L...`) names,
+// through the constants it is made of: only
+// those that name one. An item comes after the
+// items it names.
+fn litSyms(data: List<DItem>): Map<Str, List<Str>> =
+  var out: Map<Str, List<Str>> = [:]
+  for d in data
+    if not d.name.startsWith(".L") then continue
+    var to: List<Str> = []
+    for s in dataSyms(d)
+      if not s.startsWith(".L") then to .= push(s)
+      else to = to + (out.get(s) orelse [])
+    if not to.isEmpty then out = out with [d.name: to]
+  out
+
+/// The program prepared for `lowerModule` and
+/// `lowerRest`: its modules linked and
+/// counted, and with `all` the other passes
+/// run.
+pub fn prepare(mods: List<FModule>, all: Bool = true): Prog =
+  countProgram(link(callData(mods)), all)
+
+/// The object of the program, the names of
+/// exits and members it numbered, and the
+/// things not built in what it wrote, by the
+/// symbol they are in.
+pub data RestCode = (prog: Program, exits: List<Str>, methods: List<Str>,
+                     notBuilt: List<(Str, Str)>)
+
+/// The object of the program: the routines of
+/// the runtime, the entry (the unit marked as
+/// it, or the runner of the test blocks of
+/// the files `paths`), and what the modules
+/// want, given by the `ModuleOut` of each.
+/// `os` and `arch` are as for `lowerProgram`.
+/// Without `shadow` the program asks for no
+/// shadow stack, and `maxStack` is the bytes the
+/// stacks of a thread may hold, 0 for the
+/// runtime's own bound. `debug` is the mode of
+/// the build, which `build.debug` gives.
+pub fn lowerRest(p: Prog, outs: List<ModuleOut>, testing: Bool, seed: Int,
+                 paths: List<Str> = [], refused: List<(Str, Str)> = [],
+                 os: Str = "Linux", arch: Str = "X64",
+                 shadow: Bool = true, maxStack: Int = 0,
+                 debug: Bool = true,
+                 reasons: List<(Str, Str)> = [])
+    : RestCode | bad: Str =
+  let names = p.codes
+  var g = newG(seed)
+  g.debug = debug
+  g.shadow = shadow
+  g.maxStack = maxStack
+  g.testing = testing
+  g.win = os == "Windows"
+  g.mac = os == "MacOs"
+  g.arm = arch == "Arm64"
+  for o in outs
+    for x in o.exits
+      let _ = exitId(!g, x)
+  var data: List<DItem> = []
+  var fns: List<MFn> = []
+  if testing then
+    fns = routines(!g, !data, "$testmain") + countRoutines(!data)
+    fns = fns + testMain(p, paths, refused, reasons, !g, !data)
+  else
+    let entry = entryUnit(p)
+    if entry < 0 then exit bad("the program has no `main`")
+    fns = routines(!g, !data, codeName(p, entry)) + countRoutines(!data)
+  if g.win then fns = fns + winRoutines(!g, !data)
+  // the functions of C that need a thunk
+  var cs: Set<Str> = Set([])
+  for o in outs
+    for w in o.wants
+      if w.startsWith("cthunk ") then cs .= add(w[7..])
+      else want(!g, w)
+  // what is not built in a thing wanted
+  // belongs to the symbols it writes
+  let always = g.notBuilt
+  var nb: List<(Str, Str)> = []
+  var wi = 0
+  while wi < g.wants.size
+    let w = g.wants[wi]
+    wi += 1
+    g.notBuilt = []
+    let d0 = data.size
+    let fs = wanted(p, names, w, !g, !data)
+    for x in g.notBuilt
+      for f in fs
+        nb .= push((f.name, x))
+      for d in data.drop(d0)
+        nb .= push((d.name, x))
+    fns = fns + fs
+  fns .= push(dropGlobals(p, names, g))
+  fns .= push(crossGlobals(p, names, g))
+  fns .= push(cInit(g))
+  exitNames(!g, !data)
+  if shadowed(g) then fns = shadowFns(fns)
+  if g.win then
+    let (wfns, more) = winFns(fns, g.arm)
+    for c in more
+      cs .= add(c)
+    fns = wfns + thunksOf(cs.toList)
+  data = data + dirItems(tablesOf(outs, fns, data, g.win))
+  RestCode(Program(fns, data, always, arch, os), g.exits.keys.sort,
+    g.methods.keys.sort, nb)
+
+// The tables of the functions the program
+// reaches, for the walk of a bug: in the order
+// of the objects, so the walk's sort finds
+// them almost in order. A function the link
+// leaves out has none, since a table keeps
+// its function.
+fn tablesOf(outs: List<ModuleOut>, fns: List<MFn>, data: List<DItem>,
+            win: Bool): List<Str> =
+  var edges: Map<Str, List<Str>> = [:]
+  for o in outs
+    for (d, to) in o.edges
+      edges = edges with [d: to]
+  for f in fns
+    edges = edges with [f.name: symsOf(f)]
+  for d in data
+    edges = edges with [d.name: dataSyms(d)]
+  // `sndl_grow` is called by the stub of growth
+  // that the emission adds, which no edge names
+  let roots = ["main", "$testmain", "sndl_grow"]
+    + (if win then ["sndl_winmain"] else [])
+  var seen: Set<Str> = Set(roots)
+  var queue = roots
+  var i = 0
+  while i < queue.size
+    let s = queue[i]
+    i += 1
+    for t in edges.get(s) orelse []
+      if not seen.has(t) then
+        seen .= add(t)
+        queue .= push(t)
+  var out: List<Str> = []
+  for o in outs
+    for (d, _) in o.edges
+      if d.startsWith("sndl_tab:") and seen.has(d[9..]) then out .= push(d)
+  for f in fns
+    if seen.has(f.name) then out .= push(tableSym(f.name))
+  out
+
+/// Two names of exits, or of members, that
+/// have one number under `seed`, as "a b", or
+/// "": those of the modules and of the
+/// program object.
+pub fn clashIn(outs: List<ModuleOut>, rest: RestCode, seed: Int): Str =
+  var xs = rest.exits
+  var ms = rest.methods
+  for o in outs
+    xs = xs + o.exits
+    ms = ms + o.methods
+  let a = clashOf(seed, "x", xs)
+  if a != "" then return a
+  clashOf(seed, "m", ms)
+
+/// What the program reaches from its entry
+/// that is not built, one line each: the
+/// things of the modules' units that `main`
+/// reaches, and those of the program object.
+pub fn reachedNotBuilt(outs: List<ModuleOut>, rest: RestCode): List<Str> =
+  var edges: Map<Str, List<Str>> = [:]
+  for o in outs
+    for (d, to) in o.edges
+      edges = edges with [d: to]
+  for f in rest.prog.fns
+    edges = edges with [f.name: symsOf(f)]
+  for d in rest.prog.data
+    edges = edges with [d.name: dataSyms(d)]
+  var why: Map<Str, List<Str>> = [:]
+  for o in outs
+    for (d, w) in o.notBuilt
+      why = why with [d: (why.get(d) orelse []) + [w]]
+  for (d, w) in rest.notBuilt
+    why = why with [d: (why.get(d) orelse []) + [w]]
+  var seen: Set<Str> = Set(["main", "$testmain"])
+  var queue = ["main", "$testmain"]
+  var out: List<Str> = rest.prog.notBuilt
+  var told: Set<Str> = Set(out)
+  var i = 0
+  while i < queue.size
+    let s = queue[i]
+    i += 1
+    for w in why.get(s) orelse []
+      if not told.has(w) then
+        told .= add(w)
+        out .= push(w)
+    for t in edges.get(s) orelse []
+      if not seen.has(t) then
+        seen .= add(t)
+        queue .= push(t)
+  out
+
+// ---- the surface of a module ----
+
+/// The text of what the lowering of another
+/// module reads of module `m`: each unit at
+/// the top and each clause of one, without
+/// its body (its kind, name, marks,
+/// parameters with the ones it only reads,
+/// result and exits, and whether it only says
+/// that it is not implemented),
+/// and each type declaration. A change to a
+/// body that leaves this text alone leaves
+/// the objects of the other modules alone.
+pub fn surfaceText(m: FModule): Str =
+  var out: List<Str> = ["module {m.path} {m.pkg} {m.module}"]
+  for d in m.decls
+    var t = "decl {declKind(d.kind)} {keyOf(m, d.sym)} {commas(d.mods)} "
+      + "{commas(d.tvars)} "
+      + form.classText(d.cls)
+    for c in d.cases
+      t = t + " case {keyOf(m, c.sym)} {c.num} " + tyKey(m, c.result)
+      for f in c.fields
+        t = t + " field {f.name} " + tyKey(m, f.ty) + " "
+          + form.classText(f.cls)
+    out .= push(t)
+  for u in m.units
+    let top = u.parent < 0
+    let clause = not top and u.kind == UClause
+      and u.parent < m.units.size and m.units[u.parent].parent < 0
+    if not top and not clause then continue
+    var t = "unit {u.n} {u.parent} {unitKind(u.kind)} {keyOf(m, u.sym)} "
+      + "{u.name} {commas(u.mods)} {u.rest} " + form.classText(u.cls) + " "
+      + tyKey(m, u.result)
+    if top and isBuiltinBody(m, u) then t = t + " builtin"
+    for (k, fp) in u.params.indexed
+      let v = paramVar(u, fp)
+      t = t + " param {fp.isSlot} {v.name} " + tyKey(m, v.ty) + " "
+        + form.classText(v.cls) + (if u.lentAt.has(k) then " lent" else "")
+    for x in u.exits
+      t = t + " exit {x.name} " + tyKey(m, x.ty) + " "
+        + form.classText(x.cls)
+    t = t + " captures {u.captures.size}"
+    out .= push(t)
+  out.join("\n")
+
+fn keyOf(m: FModule, s: Int): Str =
+  if s >= 0 and s < m.syms.size then form.symKey(m.syms[s]) else "-"
+
+// A type with the full key of each name.
+fn tyKey(m: FModule, t: FType): Str =
+  match t
+    TNamed(s, args, arrow) =>
+      "(" + keyOf(m, s) + " {arrow}"
+        + args.map(a => " " + tyKey(m, a)).join("") + ")"
+    TVar(n) => "'" + n
+    TTuple(xs) => "(tuple" + xs.map(a => " " + tyKey(m, a)).join("") + ")"
+    TFn(ps, r, xs, rest) =>
+      "(fn" + ps.map(a => " " + tyKey(m, a)).join("") + " -> " + tyKey(m, r)
+        + xs.map(x => " | " + x.name + " " + tyKey(m, x.ty)).join("")
+        + " {rest})"
+    TUnit => "()"
+    TBorrow(x) => "&" + tyKey(m, x)
+    TInOut(x) => "!" + tyKey(m, x)
+    TUnknown => "_"
+
+fn declKind(k: DeclKind): Str =
+  match k
+    DData => "data"
+    DCodata => "codata"
+    DEffect => "effect"
+
+fn unitKind(k: UnitKind): Str =
+  match k
+    UFn => "fn"
+    ULam => "lam"
+    UMu => "mu"
+    UObj => "obj"
+    UClause => "clause"
+    UTest => "test"
+    UGlobal => "global"
+    UGiven => "given"
+
+fn commas(xs: List<Str>): Str = xs.join(",")
+
+// The variable of a parameter.
+fn paramVar(u: FUnit, fp: FParam): FVar =
+  let none = FVar("", TUnknown, CWord)
+  if fp.isSlot then
+    return if fp.n >= 0 and fp.n < u.slots.size then u.slots[fp.n] else none
+  if fp.n >= 0 and fp.n < u.vals.size then u.vals[fp.n] else none

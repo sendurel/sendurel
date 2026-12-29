@@ -1,0 +1,331 @@
+// compiler/machine/src/machine/closers.sndl
+// The close of a value that holds resources: a
+// resource data, a collection of resources, or
+// one inside the other. Each such type has a
+// closer, a function of the program made once
+// for the type (`CL:` and its key). It closes
+// what the value holds, the last first: the
+// fields of a record from the last, a list from
+// its end, a map from its last key, an option or
+// a result its one value.
+//
+// A closer takes one word: the value, or for a
+// value of two words its box (words 1 and 2). An
+// item of a list and a field of an object are
+// held the same way.
+//
+// A bug in one `close` does not stop the others.
+// Each close is a call that lands in the closer
+// when it raises a bug; the closer then closes
+// the rest as the walk of a bug does, under a
+// catcher, and raises the first bug again with
+// the later ones attached. The first bug's trace
+// is the one it had where it was raised.
+
+import sndl/form
+import sndl/form { Atom, FType, Pos, Sym }
+import sndl/x64 { Cond, Op, Size }
+
+/// A type as a closer sees it: a declared type
+/// by its key, with its arguments, a tuple, or
+/// one that holds nothing to close.
+pub data CTy =
+  | CtNamed(key: Str, args: List<CTy>)
+  | CtTuple(items: List<CTy>)
+  | CtNone
+  derives Eq
+
+// A type of module `mi`, with the variables of
+// the declaration it stands in.
+fn ctOf(p: Prog, mi: Int, t: FType, vars: List<Str>, args: List<CTy>): CTy =
+  match t
+    TBorrow(x) => ctOf(p, mi, x, vars, args)
+    TVar(v) =>
+      for (i, n) in vars.indexed
+        if n == v and i < args.size then return args[i]
+      CtNone
+    TTuple(xs) => CtTuple(xs.map(x => ctOf(p, mi, x, vars, args)))
+    TNamed(sy, xs, _) =>
+      let m = p.mods[mi]
+      if sy < 0 or sy >= m.syms.size then return CtNone
+      CtNamed(keyOf(p, m.syms[sy]), xs.map(x => ctOf(p, mi, x, vars, args)))
+    _ => CtNone
+
+// The key of a declared type: with its module
+// when that is known (declNo), as two modules of
+// a package may each have a type of one name.
+fn keyOf(p: Prog, s: Sym): Str =
+  let k = looseKey(s)
+  if k == "std/core:List" or k == "std/core:Map" then return k
+  let full = form.symKey(s)
+  if p.declIx.has(full) then full else k
+
+// The key of a type: each name with the number
+// of its arguments before them, so it can be
+// read back.
+fn ctKey(t: CTy): Str =
+  match t
+    CtNamed(k, xs) => "{k}/{xs.size}" + ctKeys(xs)
+    CtTuple(xs) => "(/{xs.size}" + ctKeys(xs)
+    CtNone => "_/0"
+
+fn ctKeys(xs: List<CTy>): Str = xs.map(x => " " + ctKey(x)).join("")
+
+// The type of the words of a key from word
+// `at`, and the word after it.
+fn ctRead(ws: List<Str>, at: Int): (CTy, Int) =
+  if at >= ws.size then return (CtNone, at)
+  let parts = ws[at].split("/")
+  let n = digits(parts[parts.size - 1])
+  let k = parts.take(parts.size - 1).join("/")
+  var xs: List<CTy> = []
+  var i = at + 1
+  var j = 0
+  while j < n
+    let (x, next) = ctRead(ws, i)
+    xs .= push(x)
+    i = next
+    j += 1
+  if k == "(" then return (CtTuple(xs), i)
+  if k == "_" then return (CtNone, i)
+  (CtNamed(k, xs), i)
+
+// What the value of a type is to a closer.
+data CKind =
+  // it holds nothing to close
+  | CkNone
+  // a resource codata: its own `close`
+  | CkOwn
+  // a closer of its type
+  | CkHeld
+  derives Eq
+
+fn kindOf(p: Prog, t: CTy): CKind = kindIn(p, t, [])
+
+// `seen` holds the types around, as a type may
+// hold itself.
+fn kindIn(p: Prog, t: CTy, seen: List<CTy>): CKind =
+  if seen.has(t) or seen.size > 12 then return CkNone
+  match t
+    CtNone => CkNone
+    CtTuple(xs) => heldBy(p, xs, seen + [t])
+    CtNamed(k, xs) =>
+      if k == "std/core:List" or k == "std/core:Map" then
+        return heldBy(p, xs.drop(xs.size - 1), seen + [t])
+      let d = p.declIx.get(k) orelse -1
+      if d < 0 then return CkNone
+      let pd = p.decls[d]
+      if pd.d.kind == form.DCodata then
+        return if pd.d.mods.has("resource") then CkOwn else CkNone
+      if pd.d.kind != form.DData then return CkNone
+      for c in pd.d.cases
+        let r = heldBy(p, fieldTys(p, pd, c, xs), seen + [t])
+        if r != CkNone then return r
+      CkNone
+
+fn heldBy(p: Prog, xs: List<CTy>, seen: List<CTy>): CKind =
+  for x in xs
+    if kindIn(p, x, seen) != CkNone then return CkHeld
+  CkNone
+
+fn fieldTys(p: Prog, pd: PDecl, c: form.FCase, args: List<CTy>): List<CTy> =
+  c.fields.map(f => ctOf(p, pd.mod, f.ty, pd.d.tvars, args))
+
+/// The symbol of the closer of the type of an
+/// atom, asked for; "" when the atom is no
+/// resource data and no collection that holds a
+/// resource.
+pub fn closerOf(ux: Ux, s: !S, a: Atom): Str =
+  let t = match a
+    AVal(n) => ctOf(ux.p, ux.mi, ux.u.vals[n].ty, [], [])
+    _ => CtNone
+  if kindOf(ux.p, t) != CkHeld then return ""
+  let k = ctKey(t)
+  want(!s.g, "closer " + k)
+  "CL:" + k
+
+/// Closes a value through the closer `name`: its
+/// word in temporary t0, the second in t1 when
+/// it has two, which go as a box on the stack.
+/// In the walk of a bug, under a catcher.
+pub fn closeThrough(s: !S, out: !List<MItem>, name: Str, two: Bool, t0: Int,
+                    t1: Int, bug: Bool) =
+  if two then
+    ins(s, !out, Sub, [reg(4), imm(32)])
+    ins(s, !out, Mov, [reg(0), tmp(t0)])
+    ins(s, !out, Mov, [mem(4, 8), reg(0)])
+    ins(s, !out, Mov, [reg(0), tmp(t1)])
+    ins(s, !out, Mov, [mem(4, 16), reg(0)])
+    ins(s, !out, Mov, [reg(6), reg(4)])
+  else ins(s, !out, Mov, [reg(6), tmp(t0)])
+  if bug then
+    ins(s, !out, Lea, [reg(7), rip(name)])
+    cleanupInWalk(!s, !out)
+  else
+    ins(s, !out, Mov, [reg(7), reg(6)])
+    callSym(s, !out, name)
+  if two then ins(s, !out, Add, [reg(4), imm(32)])
+
+// The state of a closer: its value, the bug
+// that a close raised (0 for none), the chain
+// of handlers at its start, and what its calls
+// read.
+data Cl = (value: Int, bug: Int, chain: Int, infos: List<SiteInfo>)
+
+/// The closer of the type whose key is `key`.
+pub fn closerFn(p: Prog, key: Str, g: !G): MFn =
+  let (t, _) = ctRead(key.split(" "), 0)
+  var s = S(g, 1, 0, Pos(0, 0), false, false)
+  var out: List<MItem> = []
+  var c = Cl(newTemp(!s), newTemp(!s), newTemp(!s), [])
+  // label 0: the end
+  ins(s, !out, Mov, [tmp(c.value), reg(7)])
+  ins(s, !out, Mov, [tmp(c.bug), imm(0)])
+  ins(s, !out, Mov, [reg(0), handlerChain()])
+  ins(s, !out, Mov, [tmp(c.chain), reg(0)])
+  plainSite(!out, !c)
+  match t
+    CtTuple(xs) => closeWords(p, !s, !out, !c, xs, -1)
+    CtNamed(k, xs) =>
+      if k == "std/core:List" or k == "std/core:Map" then
+        closeEach(p, !s, !out, !c, xs[xs.size - 1], k == "std/core:Map")
+      else closeCases(p, !s, !out, !c, p.decls[p.declIx.get(k) orelse 0], xs)
+    CtNone => ()
+  label(!out, 0)
+  // a bug that a close raised goes on
+  let none = newLabel(!s)
+  ins(s, !out, Mov, [reg(7), tmp(c.bug)])
+  ins(s, !out, Test, [reg(7), reg(7)])
+  ins(s, !out, Jcc(CE), [lbl(none)])
+  ins(s, !out, Call, [sym("sndl_bug_again")])
+  ins(s, !out, Ud2, [])
+  label(!out, none)
+  ins(s, !out, Xor, [regAt(2, B4), regAt(2, B4)])
+  ins(s, !out, Mov, [reg(4), reg(5)])
+  ins(s, !out, Pop, [reg(5)])
+  ins(s, !out, Ret, [])
+  g = s.g
+  MFn("CL:" + key, false, out, [], [], s.temps, "", true, 0, info: c.infos)
+
+// The calls after this mark are plain ones.
+fn plainSite(out: !List<MItem>, c: !Cl) =
+  out .= push(siteMark(c.infos.size))
+  c.infos .= push(SiteInfo(siteCall, -1, []))
+
+// The items of a list, or the values of a map
+// (a list of boxes, the value in word 2): the
+// size in word 1, the items from word 3.
+fn closeEach(p: Prog, s: !S, out: !List<MItem>, c: !Cl, item: CTy,
+             map: Bool) =
+  let i = newTemp(!s)
+  // of a map that is a tree, a list of its boxes
+  // made for the walk
+  let whole = newTemp(!s)
+  let end = if map then newLabel(!s) else 0
+  if map then
+    ins(s, !out, Mov, [reg(7), tmp(c.value)])
+    ins(s, !out, Mov, [tmp(whole), reg(7)])
+    callSym(s, !out, rtName("rtItemsLent"))
+    ins(s, !out, Mov, [tmp(c.value), reg(0)])
+  ins(s, !out, Mov, [reg(11), tmp(c.value)])
+  ins(s, !out, Test, [reg(11), reg(11)])
+  ins(s, !out, Jcc(CE), [lbl(end)])
+  ins(s, !out, Mov, [reg(0), mem(11, 8)])
+  ins(s, !out, Mov, [tmp(i), reg(0)])
+  let top = newLabel(!s)
+  label(!out, top)
+  ins(s, !out, Mov, [reg(0), tmp(i)])
+  ins(s, !out, Test, [reg(0), reg(0)])
+  ins(s, !out, Jcc(CE), [lbl(end)])
+  ins(s, !out, Sub, [reg(0), imm(1)])
+  ins(s, !out, Mov, [tmp(i), reg(0)])
+  ins(s, !out, Shl, [reg(0), imm(3)])
+  ins(s, !out, Add, [reg(0), tmp(c.value)])
+  ins(s, !out, Mov, [reg(6), mem(0, 24)])
+  if map then ins(s, !out, Mov, [reg(6), mem(6, 16)])
+  closeWord(p, !s, !out, !c, item)
+  ins(s, !out, Jmp, [lbl(top)])
+  if map then
+    label(!out, end)
+    ins(s, !out, Mov, [reg(11), tmp(c.value)])
+    ins(s, !out, Cmp, [reg(11), tmp(whole)])
+    ins(s, !out, Jcc(CE), [lbl(0)])
+    callSym(s, !out, "sndl_dec")
+
+// The fields of the case a value is of.
+fn closeCases(p: Prog, s: !S, out: !List<MItem>, c: !Cl, pd: PDecl,
+              args: List<CTy>) =
+  let cs = pd.d.cases
+  if cs.size == 1 and cs[0].fields.size == 1 then
+    // a record of one field is the field
+    ins(s, !out, Mov, [reg(6), tmp(c.value)])
+    closeWord(p, !s, !out, !c, fieldTys(p, pd, cs[0], args)[0])
+    return
+  for (tag, k) in cs.indexed
+    let xs = fieldTys(p, pd, k, args)
+    if xs.any(x => kindOf(p, x) != CkNone) then
+      closeWords(p, !s, !out, !c, xs, if cs.size > 1 then tag else -1)
+
+// The words of an object that hold a resource,
+// the last first. With `tag` >= 0, only when
+// the object is of that case; a number below
+// 4096 is a case with no field, or a value that
+// moved away (0).
+fn closeWords(p: Prog, s: !S, out: !List<MItem>, c: !Cl, xs: List<CTy>,
+              tag: Int) =
+  let next = newLabel(!s)
+  ins(s, !out, Mov, [reg(11), tmp(c.value)])
+  ins(s, !out, Cmp, [reg(11), imm(4096)])
+  ins(s, !out, Jcc(CB), [lbl(next)])
+  if tag >= 0 then
+    ins(s, !out, Mov, [reg(0), mem(11, 0)])
+    ins(s, !out, And, [regAt(0, B4), imm(4095)])
+    ins(s, !out, Cmp, [reg(0), imm(tag)])
+    ins(s, !out, Jcc(CNE), [lbl(next)])
+  var j = xs.size - 1
+  while j >= 0
+    if kindOf(p, xs[j]) != CkNone then
+      ins(s, !out, Mov, [reg(11), tmp(c.value)])
+      ins(s, !out, Mov, [reg(6), mem(11, 8 + 8 * j)])
+      closeWord(p, !s, !out, !c, xs[j])
+    j -= 1
+  label(!out, next)
+
+// Closes the value of type `t` in rsi: 0 is one
+// that moved away. Before a bug, a call that
+// lands here when it raises one; after it, a
+// cleanup under a catcher.
+fn closeWord(p: Prog, s: !S, out: !List<MItem>, c: !Cl, t: CTy) =
+  let next = newLabel(!s)
+  let walk = newLabel(!s)
+  let land = newLabel(!s)
+  ins(s, !out, Test, [reg(6), reg(6)])
+  ins(s, !out, Jcc(CE), [lbl(next)])
+  if kindOf(p, t) == CkOwn then
+    ins(s, !out, Mov, [reg(11), reg(6)])
+    ins(s, !out, Mov, [reg(10), imm(methodId(!s.g, "close"))])
+    callSym(s, !out, "sndl_find")
+    ins(s, !out, Mov, [reg(7), reg(11)])
+  else
+    let k = ctKey(t)
+    want(!s.g, "closer " + k)
+    ins(s, !out, Lea, [reg(7), rip("CL:" + k)])
+  ins(s, !out, Cmp, [tmp(c.bug), imm(0)])
+  ins(s, !out, Jcc(CNE), [lbl(walk)])
+  ins(s, !out, Mov, [reg(10), reg(7)])
+  ins(s, !out, Mov, [reg(7), reg(6)])
+  out .= push(siteMark(c.infos.size))
+  c.infos .= push(SiteInfo(siteCall, land, []))
+  ins(s, !out, CallInd, [reg(10)])
+  plainSite(!out, !c)
+  ins(s, !out, Jmp, [lbl(next)])
+  // a bug lands here, its message in rax
+  label(!out, land)
+  out .= push(MSite(SkPad(land)))
+  ins(s, !out, Mov, [tmp(c.bug), reg(0)])
+  ins(s, !out, Mov, [reg(11), tmp(c.chain)])
+  unprovideBug(s, !out)
+  ins(s, !out, Jmp, [lbl(next)])
+  label(!out, walk)
+  cleanupInWalk(!s, !out)
+  label(!out, next)

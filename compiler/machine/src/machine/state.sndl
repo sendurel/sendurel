@@ -1,0 +1,266 @@
+// compiler/machine/src/machine/state.sndl
+// The state of the lowering: what the whole
+// program shares (the numbers of exits and of
+// methods, the literals, the data written), and
+// what one unit has (its labels and
+// temporaries).
+
+import sndl/form { FClass, Pos }
+import sndl/x64
+import sndl/x64 { Size }
+
+/// A part of an item of data: a word, the
+/// address of a symbol, bytes, or zeros.
+pub data DPart =
+  | DWord(v: Int)
+  | DAddr(sym: Str, addend: Int)
+  | DBytes(b: Bytes)
+  | DZero(n: Int)
+  derives Eq
+
+/// The section of an item of data: read
+/// only, read only after the relocations,
+/// written, or zeros not in the file.
+pub data DSect = | DRo | DRelRo | DRw | DBss
+  derives Eq
+
+/// An item of data: its symbol, its section
+/// and its parts. It starts at a multiple of
+/// 8 bytes.
+pub data DItem = (name: Str, sect: DSect, parts: List<DPart>)
+  derives Eq
+
+/// What the program shares while its units
+/// are lowered.
+/// - `exits`: the number of each exit name
+///   met; 0 is the normal end, 1 `cancel`.
+/// - `methods`: the number of each member
+///   met.
+/// - `seed`: the seed of the hash that numbers
+///   exits and members.
+/// - `lits`: the symbol of each text literal.
+/// - `wants`: the things to write once the
+///   units are done: givens, stubs, tables.
+/// - `notBuilt`: what the program reaches
+///   that is not built, one line each.
+/// - `testing`: a program of the test runner.
+/// - `win`: a program for Windows
+///   (win64.sndl).
+/// - `arm`: a program for ARM64
+///   (arm64.sndl).
+pub data G = (
+  exits: Map<Str, Int>,
+  methods: Map<Str, Int>,
+  lits: Map<Str, Str>,
+  nlit: Int,
+  wants: List<Str>,
+  wantSet: Set<Str>,
+  notBuilt: List<Str>,
+  testing: Bool,
+  seed: Int,
+  win: Bool = false,
+  mac: Bool = false,
+  arm: Bool = false,
+  // what the manifest of the program says
+  // (`[build]`): whether `main` asks for a
+  // shadow stack, and the bytes the stacks of a
+  // thread may hold, 0 for the runtime's own
+  shadow: Bool = true,
+  maxStack: Int = 0,
+  // the mode of the build, `build.debug`
+  debug: Bool = true,
+  // whether each line says where it is, for the
+  // report of copies (`sndl run --copies`)
+  copies: Bool = false,
+)
+
+/// A new shared state, whose numbers of exits
+/// and members come from `seed`.
+pub fn newG(seed: Int = 0): G =
+  G([:], [:], [:], 0, [], Set([]), [], false, seed, false)
+
+/// The number of a name of an exit or a
+/// member: a hash of the name and the seed,
+/// from 2 to 2^31 - 1. It depends on nothing
+/// else, so objects made apart agree on it;
+/// two names of one program with one number
+/// are found by `clashOf`.
+pub fn nameId(seed: Int, kind: Str, name: Str): Int =
+  // FNV-1a over 64 bits
+  var h = 1469598103934665603
+  for b in (kind + ":" + name).bytes
+    h = (h ^ b.toInt) *% 1099511628211
+  h = (h ^ seed) *% 1099511628211
+  h = h ^ (h >> 31)
+  (h & 2147483647) % 2147483645 + 2
+
+/// The number of an exit by its name.
+pub fn exitId(g: !G, name: Str): Int =
+  if name == "" or name == "done" then return 0
+  if name == "cancel" then return 1
+  let k = g.exits.get(name) orelse -1
+  if k >= 0 then return k
+  let n = nameId(g.seed, "x", name)
+  g.exits = g.exits with [name: n]
+  n
+
+/// The number of a member by its name.
+pub fn methodId(g: !G, name: Str): Int =
+  let k = g.methods.get(name) orelse -1
+  if k >= 0 then return k
+  let n = nameId(g.seed, "m", name)
+  g.methods = g.methods with [name: n]
+  n
+
+/// Two names of one kind with the same
+/// number, as "a b", or "".
+pub fn clashOf(seed: Int, kind: Str, names: List<Str>): Str =
+  var seen: Map<Int, Str> = [:]
+  for nm in names
+    let n = nameId(seed, kind, nm)
+    let o = seen.get(n) orelse ""
+    if o != "" and o != nm then return "{o} {nm}"
+    seen = seen with [n: nm]
+  ""
+
+/// Asks for a thing to be written once the
+/// units are done, by its key.
+pub fn want(g: !G, key: Str) =
+  if g.wantSet.has(key) then return
+  g.wantSet .= add(key)
+  g.wants .= push(key)
+
+/// Notes something not built.
+pub fn noteNotBuilt(g: !G, what: Str) =
+  if not g.notBuilt.has(what) then g.notBuilt .= push(what)
+
+/// The header word of an object: the count in
+/// the high half; in the low half the case
+/// (12 bits), the kind (4 bits) and the mask
+/// (16 bits). A static object has a count of
+/// 0.
+pub fn header(count: Int, kind: Int, caseNo: Int, mask: Int): Int =
+  (count << 32) | (mask << 16) | (kind << 12) | (caseNo & 4095)
+
+/// The kinds of objects.
+pub let kData: Int = 1
+pub let kStr: Int = 2
+pub let kList: Int = 3
+pub let kObj: Int = 4
+pub let kBox: Int = 5
+pub let kCell: Int = 6
+pub let kTuple: Int = 7
+pub let kRange: Int = 8
+pub let kDesc: Int = 9
+
+/// The symbol of a text literal, as a static
+/// object: a header, the size, the bytes and
+/// a zero.
+pub fn strLit(g: !G, data: !List<DItem>, text: Str): Str =
+  let k = g.lits.get(text) orelse ""
+  if k != "" then return k
+  g.nlit += 1
+  let name = ".Ls{g.nlit}"
+  g.lits = g.lits with [text: name]
+  let b = text.bytes
+  data .= push(DItem(name, DRo, [DWord(header(0, kStr, 0, 0)),
+    DWord(b.size), DBytes(b), DZero(1)]))
+  name
+
+/// The state of one unit's lowering.
+/// - `next`: the next free label; labels 0 to
+///   n-1 are the blocks.
+/// - `temps`: the temporaries in use.
+/// - `at`: the position of the line.
+pub data S = (
+  g: G,
+  next: Int,
+  temps: Int,
+  at: Pos,
+  // the value of the line being lowered is a
+  // float: a call of C gives it in xmm0
+  cfloat: Bool,
+  // the value of the line is a pair (a
+  // `handle` whose value is one runs its block
+  // on a stack of its own)
+  wide: Bool,
+  // what the walks of the stack read at the
+  // calls, by the number of a mark (siteMark),
+  // and the one in force
+  infos: List<SiteInfo> = [],
+  last: SiteInfo = SiteInfo(siteCall, -1, []),
+  // what the line takes (held.sndl), which a walk
+  // drops when a place of the line is not there
+  took: List<Loc> = [],
+  tookWords: List<(Loc, Loc)> = [],
+  // the words the frame owns while the line
+  // runs, when all are known (held.sndl), and
+  // those the line made itself
+  owned: Option<List<OwnWord>> = None,
+  made: List<OwnWord> = [],
+  // the line gives the value of the unit, whose
+  // frame holds nothing
+  ends: Bool = false,
+  // the values that are the address of fixed data,
+  // with its symbol, and the symbol that the value
+  // being made has, or ""
+  fixed: Map<Int, Str> = Map.empty,
+  makes: Str = "",
+  // the line lends the address of a cell or of an
+  // item of an array, which may be one that threads
+  // share: what is stored there is marked after the
+  // call (lentEnd of lower.sndl)
+  lent: Bool = false,
+  // the line ends in a `become` that takes the place
+  // of the frame: no path is noted (pathNote)
+  tails: Bool = false,
+)
+
+/// Marks the calls that follow with what the
+/// walks read there.
+pub fn markSites(s: !S, out: !List<MItem>, si: SiteInfo) =
+  if si == s.last then return
+  out .= push(siteMark(s.infos.size))
+  s.infos .= push(si)
+  s.last = si
+
+/// Marks the next call as one of code of the
+/// program, which may perform an operation: all
+/// the frame owns there is what the line holds
+/// and `more`.
+pub fn markOwned(s: !S, out: !List<MItem>, more: List<OwnWord>) =
+  match s.owned
+    None => ()
+    Some(ws) =>
+      markSites(!s, !out, s.last with (own: Some(ws + s.made + more)))
+
+/// After such a call: what the frame owns is
+/// not known.
+pub fn markPast(s: !S, out: !List<MItem>) =
+  if s.last.own is Some(_) then
+    markSites(!s, !out, s.last with (own: None))
+
+/// A new label.
+pub fn newLabel(s: !S): Int =
+  s.next += 1
+  s.next - 1
+
+/// A new temporary word of the frame.
+pub fn newTemp(s: !S): Int =
+  s.temps += 1
+  s.temps - 1
+
+/// The size of an operand of a class: the
+/// bytes of a whole number, else a word.
+pub fn sizeOf(c: FClass): Size =
+  match c
+    CInt(b, _) =>
+      if b == 1 then x64.B1 else if b == 2 then x64.B2 else if b == 4 then x64.B4
+      else x64.B8
+    CFloat(b) => if b == 4 then x64.B4 else x64.B8
+    _ => x64.B8
+
+/// Whether the program is for Linux x64, where
+/// it asks the kernel for a shadow stack and
+/// each segment has one (SEC 2).
+pub fn shadowed(g: G): Bool = not g.win and not g.mac and not g.arm

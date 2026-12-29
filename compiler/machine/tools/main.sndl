@@ -1,0 +1,567 @@
+// compiler/machine/tools/main.sndl
+// The driver of native code through the proper
+// compiler:
+//   main build -o <out> <file-or-package>
+//   main run <file-or-package> [args...]
+//   main test <file-or-package>...
+//   main mach [--fn <name>] <file-or-package>
+//   main form [--fn <name>] <file-or-package>
+// `--no-passes` after the command runs only the
+// passes `counts` and `place`.
+// `build` checks the program, lowers it to the
+// form, then to machine code with the runtime
+// (compiler/runtime, or $SNDL_RUNTIME), writes
+// `<out>.o` and links `<out>` with sndl.link as a
+// program that loads at any address. What the
+// program reaches and is not built stops the
+// build, unless $SNDL_NOT_BUILT is `run`. `run`
+// builds into `<out>` of $SNDL_RUN_OUT (or
+// out/p6/run) and runs it. `test` builds the
+// test blocks of a file, or of each file under
+// the package's `tests/`, as a runner (into
+// $SNDL_RUN_OUT or out/p6/test) and runs it:
+// one line per block, then the totals, as
+// `stage2 test` writes them. `mach` prints the
+// machine code of each function, or of those
+// whose name has the text of `--fn`. `form` prints
+// the form of the program's own units after the
+// passes, with the counts this machine places.
+// Each command takes `--target <t>`: a system
+// and a processor, `linux-x64` (the default),
+// `linux-arm64`, `windows-x64`,
+// `windows-arm64` or `macos-arm64`. The program is checked for
+// them and linked for them, for Windows with
+// `<out>` its `.exe`. A program of Linux for
+// another processor is run by the command that
+// $SNDL_RUNNER names, such as `qemu-aarch64`. `test
+// --no-run` only builds the runner. A program
+// for Windows runs where `.exe` files start,
+// as in WSL.
+// $SNDL_REGS=frame keeps every location in the
+// frame, with no registers chosen.
+// Run it from the root of the repository, so
+// `std/` is found.
+
+import std/fs
+import std/fs { Fs, path }
+import std/io { IoError }
+import std/os
+import std/os { Env, Output, Process }
+import sndl/check
+import sndl/check { Db, Stop }
+import sndl/eval
+import sndl/form
+import sndl/link
+import sndl/link { Foreign, Job }
+import sndl/machine
+import sndl/source
+import sndl/syntax
+import sndl/syntax { Decl, ExprKind, ExternDecl, FnDecl, TextPart }
+
+fn usage(): Int =
+  printError("usage: main build [--target <t>] [--no-passes] -o <out> <file-or-package>")
+  printError("       main run [--target <t>] <file-or-package> [args...]")
+  printError("       main test [--target <t>] [--no-run] <file-or-package>...")
+  printError("       main mach [--target <t>] [--fn <name>] <file-or-package>")
+  printError("  <t>: linux-x64 (the default), linux-arm64, windows-x64, windows-arm64 or macos-arm64")
+  2
+
+// What a program is built for: the system,
+// "Linux", "Windows" or "MacOs", and the processor,
+// "X64" or "Arm64". `os` is "" for a target
+// not known.
+data Tgt = (os: Str, arch: Str)
+
+fn targetOf(t: Str): Tgt =
+  match t
+    "linux-x64" => Tgt("Linux", "X64")
+    "linux-arm64" => Tgt("Linux", "Arm64")
+    "windows-x64" => Tgt("Windows", "X64")
+    "windows-arm64" => Tgt("Windows", "Arm64")
+    "macos-arm64" => Tgt("MacOs", "Arm64")
+    _ => Tgt("", "")
+
+// The target as the linker has it.
+fn linkTarget(t: Tgt): link.Target =
+  if t.os == "MacOs" then link.MacosArm64
+  else if t.os == "Windows" then
+    if t.arch == "Arm64" then link.WindowsArm64 else link.WindowsX64
+  else if t.arch == "Arm64" then link.LinuxArm64
+  else link.LinuxX64
+
+// The arguments without `--target <t>`, and the
+// target it names.
+fn takeTarget(args: List<Str>): (Tgt, List<Str>) =
+  var t = targetOf("linux-x64")
+  var rest: List<Str> = []
+  var i = 0
+  while i < args.size
+    if args[i] == "--target" and i + 1 < args.size then
+      t = targetOf(args[i + 1])
+      i += 2
+    else
+      rest .= push(args[i])
+      i += 1
+  (t, rest)
+
+// The modules of a program, checked and
+// lowered to the form. A program with errors
+// stops; the runtime's messages are its own.
+// With them come the functions of the C library
+// that the program declares: there is no manifest
+// here, so one of another library stays
+// undefined.
+fn modules(target: Str, strict: Bool, t: Tgt)
+    : (List<form.FModule>, List<Foreign>)
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  if not strict then
+    // the runtime, which has no compile time
+    var rdb = check.checkUnit(target, StopAll, os: t.os, arch: t.arch)
+    let (kept, msgs) = form.keepWhen(rdb, form.lowerProgram(!rdb).modules,
+      false)
+    if not msgs.isEmpty then
+      exit bad("{target}: " + form.whenMessageText(msgs[0]))
+    return (kept, [])
+  var db = eval.checkKnown(target, StopAll, false, os: t.os, arch: t.arch)
+  var errors = 0
+  for d in check.buildErrors(!db)
+    printError(check.renderDiag(db, d))
+    errors += 1
+  if errors > 0 then exit bad("{target}: {errors} errors")
+  // compile time: the `comptime` blocks run, and
+  // `@when` keeps one declaration of a pair
+  let ct = eval.compileTime(db, form.lowerProgram(!db).modules, false,
+    native: true)
+  for m in ct.messages
+    printError(eval.messageText(m))
+  if not ct.messages.isEmpty then
+    exit bad("build: compile time gives {ct.messages.size} messages")
+  (ct.modules, foreignOf(db))
+
+// The functions of C that the files of a program
+// declare with no library, or with a library that
+// every Windows has (`lib "kernel32"`) in a program
+// for Windows. This tool reads no manifest, so it
+// knows no library of a package.
+fn foreignOf(db: Db): List<Foreign> =
+  var out: List<Foreign> = []
+  for f in db.files
+    for d in f.tree.decls
+      match d
+        DExtern(x) =>
+          if x.export then continue
+          var file = ""
+          match x.lib
+            Some(l) =>
+              let lib = testName(l).lower
+              if db.os != "Windows" or not link.windowsLibraries.has(lib) then
+                continue
+              file = lib + ".dll"
+            None => ()
+          for g in x.fns
+            out .= push(Foreign(nameInC(x, g), file))
+        _ => ()
+  out
+
+// The name in C of a foreign function: that of
+// `@symbol`, on it or on its `extern`, or its own.
+fn nameInC(x: ExternDecl, f: FnDecl): Str =
+  for a in f.head.annotations + x.head.annotations
+    if a.name.text == "symbol" and not a.args.isEmpty then
+      return testName(form.argExpr(a.args[0]))
+  f.name.text
+
+// The program lowered to machine code, with
+// the runtime, and its functions of C.
+fn lowered(target: Str, t: Tgt, passes: Bool)
+    : (machine.Program, List<Foreign>)
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  let (own, foreign) = modules(target, true, t) on bad(m) => exit bad(m)
+  let rtDir = link.variable("RUNTIME") orelse "compiler/runtime"
+  let (rt, _) = modules(rtDir, false, t) on bad(m) => exit bad(m)
+  let p = machine.lowerProgram(own + rt, t.os, passes, t.arch)
+    on bad(m) => exit bad(m)
+  (p, foreign)
+
+fn build(target: Str, out: Str, t: Tgt, passes: Bool): Int
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  // one object per module
+  if (link.variable("SPLIT") orelse "") == "1" then
+    return buildSplit(target, out, t, passes) on bad(m) => exit bad(m)
+  let (p, foreign) = lowered(target, t, passes) on bad(m) => exit bad(m)
+  // what the program reaches and is not built
+  // stops the build, unless SNDL_NOT_BUILT=run
+  // asks for a program that raises a bug there
+  if not p.notBuilt.isEmpty
+      and (link.variable("NOT_BUILT") orelse "") != "run" then
+    for w in p.notBuilt
+      printError("not built: " + w)
+    exit bad("build: {p.notBuilt.size} things stop the build")
+  for w in p.notBuilt
+    printError("not built, a bug where it runs: " + w)
+  writeProgram(p, out, t, foreign) on bad(m) => exit bad(m)
+  0
+
+// The stack of a program for Windows: 8 MB,
+// all committed, since the code does not probe
+// the pages of a large frame.
+fn winStack(): Int = 8388608
+
+// A build written as one object per module,
+// `<out>.m<i>.o`, and the object of the
+// program, `<out>.o`.
+fn buildSplit(target: Str, out: Str, t: Tgt, passes: Bool): Int
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  let (own, foreign) = modules(target, true, t) on bad(m) => exit bad(m)
+  let rtDir = link.variable("RUNTIME") orelse "compiler/runtime"
+  let (rt, _) = modules(rtDir, false, t) on bad(m) => exit bad(m)
+  let p = machine.prepare(own + rt, passes)
+  var outs: List<machine.ModuleOut> = []
+  var objs: List<Str> = []
+  let trace = (link.variable("SPLIT_TRACE") orelse "") == "1"
+  for (i, fm) in p.mods.indexed
+    if trace then
+      printError("module {i} {fm.path}")
+      for (n, u) in fm.units.indexed
+        printError("  unit {n} {machine.codeName(p, machine.unitNo(p, i, n))}")
+        let _ = machine.lowerUnits(p, i, false, 0, n, n + 1, t.os,
+          t.arch)
+    let mc = machine.lowerModule(p, i, false, 0, t.os, t.arch)
+    let o = machine.partObjectOf(mc.prog, regsOn(), t.os == "Windows")
+      on bad(m) => exit bad(m)
+    let f = "{out}.m{i}.o"
+    fs.writeBytes(path(f), o)
+      on io(e) => exit bad("{f}: the file cannot be written")
+    objs .= push(f)
+    outs .= push(mc.out)
+  let rest = machine.lowerRest(p, outs, false, 0, os: t.os,
+    arch: t.arch) on bad(m) => exit bad(m)
+  let clash = machine.clashIn(outs, rest, 0)
+  if clash != "" then exit bad("build: two names with one number: {clash}")
+  let nb = machine.reachedNotBuilt(outs, rest)
+  if not nb.isEmpty
+      and (link.variable("NOT_BUILT") orelse "") != "run" then
+    for w in nb
+      printError("not built: " + w)
+    exit bad("build: {nb.size} things stop the build")
+  let obj = machine.partObjectOf(rest.prog, regsOn(), t.os == "Windows")
+    on bad(m) => exit bad(m)
+  fs.writeBytes(path(out + ".o"), obj)
+    on io(e) => exit bad("{out}.o: the file cannot be written")
+  if t.os == "Windows" then
+    link.link(Job(linkTarget(t), objs + [out + ".o"], out, "sndl_winmain",
+      winStack(), true, link.Musl, shadow: true, foreign: foreign)) on bad(e) => exit bad(e.text)
+    return 0
+  let libc = if (link.variable("LIBC") orelse "") == "glibc" then link.Glibc else link.Musl
+  link.link(Job(linkTarget(t), objs + [out + ".o"], out, "", 0, true, libc,
+    foreign: foreign))
+    on bad(e) => exit bad(e.text)
+  0
+
+// The registers of the linear scan, unless
+// SNDL_REGS=frame keeps every location in the
+// frame.
+fn regsOn(): Bool needs Env = (link.variable("REGS") orelse "") != "frame"
+
+// The object of a program, `<out>.o`, linked
+// as `<out>`.
+fn writeProgram(p: machine.Program, out: Str, t: Tgt,
+                foreign: List<Foreign>)
+    | bad: Str needs Fs, Process, Env =
+  let obj = machine.objectOf(p, regsOn(), unwind: t.os == "Windows")
+    on bad(m) => exit bad(m)
+  fs.writeBytes(path(out + ".o"), obj)
+    on io(e) => exit bad("{out}.o: the file cannot be written")
+  if t.os == "Windows" then
+    link.link(Job(linkTarget(t), [out + ".o"], out, "sndl_winmain",
+      winStack(), true, link.Musl, shadow: true, foreign: foreign)) on bad(e) => exit bad(e.text)
+    return
+  // static musl unless SNDL_LIBC=glibc
+  let libc = if (link.variable("LIBC") orelse "") == "glibc" then link.Glibc else link.Musl
+  link.link(Job(linkTarget(t), [out + ".o"], out, "", 0, true, libc,
+    foreign: foreign))
+    on bad(e) => exit bad(e.text)
+
+fn buildCommand(all: List<Str>, passes: Bool): Int
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  let (t, args) = takeTarget(all)
+  if t.os == "" then return usage()
+  var out = ""
+  var target = ""
+  var i = 0
+  while i < args.size
+    if args[i] == "-o" and i + 1 < args.size then
+      out = args[i + 1]
+      i += 2
+    else
+      target = args[i]
+      i += 1
+  if out == "" or target == "" then return usage()
+  build(target, out, t, passes)
+
+// The program a command builds and runs: the
+// folder's variable, else the default; a
+// program for Windows ends in `.exe`.
+fn runOut(dflt: Str, t: Tgt): Str needs Env =
+  let out = link.variable("RUN_OUT") orelse dflt
+  if t.os == "Windows" and not out.endsWith(".exe") then out + ".exe" else out
+
+// Runs a program built for `t`, through the
+// command of $SNDL_RUNNER when `t` is not the
+// machine's own processor.
+fn runBuilt(t: Tgt, out: Str, args: List<Str>)
+    : Output | io: IoError needs Process, Env =
+  let via = (link.variable("RUNNER") orelse "").split(" ").filter(w => w != "")
+  if t.arch == "X64" or via.isEmpty then return run(out, ..args, input: b"")
+  run(via[0], ..via.drop(1), ..[out], ..args, input: b"")
+
+fn runCommand(all: List<Str>, passes: Bool): Int
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  let (t, args) = takeTarget(all)
+  if t.os == "" or args.isEmpty then return usage()
+  let out = runOut("out/p6/run", t)
+  let _ = build(args[0], out, t, passes) on bad(m) => exit bad(m)
+  let r = runBuilt(t, out, args.drop(1))
+    on io(e) => exit bad("{out} did not start")
+  Console.write(r.out.decode orelse "")
+  Console.writeError(r.err.decode orelse "")
+  r.code
+
+fn machCommand(all: List<Str>, passes: Bool): Int
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  let (t, args) = takeTarget(all)
+  if t.os == "" then return usage()
+  var only = ""
+  var target = ""
+  var i = 0
+  while i < args.size
+    if args[i] == "--fn" and i + 1 < args.size then
+      only = args[i + 1]
+      i += 2
+    else
+      target = args[i]
+      i += 1
+  if target == "" then return usage()
+  let (p, _) = lowered(target, t, passes) on bad(m) => exit bad(m)
+  for f in p.fns
+    if only == "" or f.name.contains(only) then
+      print(machine.fnText(f))
+      print(machine.placesText(f))
+  for w in p.notBuilt
+    printError("not built: " + w)
+  0
+
+fn formCommand(all: List<Str>, passes: Bool): Int
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  let (t, args) = takeTarget(all)
+  if t.os == "" then return usage()
+  let only = if args.size == 3 and args[0] == "--fn" then args[1] else ""
+  if args.isEmpty then return usage()
+  let (own, _) = modules(args[args.size - 1], true, t) on bad(m) => exit bad(m)
+  let rtDir = link.variable("RUNTIME") orelse "compiler/runtime"
+  let (rt, _) = modules(rtDir, false, t) on bad(m) => exit bad(m)
+  let p = machine.prepare(own + rt, passes)
+  for m in p.mods
+    if m.pkg != "" and only == "" then continue
+    var on = only == ""
+    for l in form.moduleTextNoPos(m).split("\n")
+      if only != "" and l.startsWith("fn ") then on = l.contains(only)
+      if on then print(l)
+  0
+
+// ---- test ----
+
+// A test block as the syntax has it: its name,
+// its file and its range, to tell which block a
+// message of the checker is in.
+data TestInfo = (name: Str, file: Int, start: Int, end: Int)
+
+fn testName(e: syntax.Expr): Str =
+  match e.kind
+    EText(q, parts) =>
+      var out = ""
+      for p in parts
+        match p
+          Piece(r, raw, value) => out = out + value
+          _ => out = out + "\{}"
+      out
+    _ => ""
+
+fn testInfos(db: Db): List<TestInfo> =
+  var out: List<TestInfo> = []
+  for (fi, f) in db.files.indexed
+    if not check.isOwnFile(db, fi) then continue
+    for d in f.tree.decls
+      match d
+        DTest(t) =>
+          out .= push(TestInfo(testName(t.name), fi, t.range.start,
+            t.range.end))
+        _ => ()
+  out
+
+// How `test` builds and runs: the system,
+// whether the runner is only built, and
+// whether every pass runs.
+data TestHow = (target: Tgt, noRun: Bool, passes: Bool)
+
+// The reasons of the blocks marked `@skip` or
+// `@failing`, by their names, in their order.
+fn markReasons(db: Db): List<(Str, Str)> =
+  var out: List<(Str, Str)> = []
+  for (fi, f) in db.files.indexed
+    if not check.isOwnFile(db, fi) then continue
+    for d in f.tree.decls
+      match d
+        DTest(t) =>
+          let why = check.markReason(t.head)
+          if why != "" then out .= push((testName(t.name), why))
+        _ => ()
+  out
+
+// Builds and runs the blocks of one file or
+// package. Gives the code and the totals:
+// blocks, passed, failed, not built.
+fn testRun(target: Str, how: TestHow): (Int, List<Int>)
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  var db = eval.checkKnown(target, StopAll, true, os: how.target.os,
+    run: check.TestRun(check.OwnLaws), arch: how.target.arch)
+  let infos = testInfos(db)
+  // a message inside a block refuses that block;
+  // one outside stops the file
+  var refused: List<(Str, Str)> = []
+  var errs: List<Str> = []
+  for d in check.buildErrors(!db)
+    let at = d.message.range.start
+    var k = -1
+    for (i, t) in infos.indexed
+      if t.file == d.file and t.start <= at and at < t.end then k = i
+    if k < 0 then errs .= push(check.renderDiag(db, d))
+    else
+      let why = "the checker: " + check.renderDiag(db, d)
+      if not refused.any(r => r.0 == infos[k].name) then
+        refused .= push((infos[k].name, why))
+  if not errs.isEmpty then
+    for e in errs
+      print(e)
+    print("build: the checker gives {errs.size} messages")
+    return (1, [0, 0, 0, 0])
+  var paths: List<Str> = []
+  for (fi, f) in db.files.indexed
+    if check.isOwnFile(db, fi) then paths .= push(f.path)
+  // a message of compile time inside a block
+  // refuses that block; one outside stops the file
+  let ct = eval.compileTime(db, form.lowerProgram(!db).modules, true,
+    native: true)
+  var cerrs: List<Str> = []
+  for msg in ct.messages
+    var k = -1
+    for (i, t) in infos.indexed
+      let f = db.files[t.file]
+      if f.path != msg.file then continue
+      let off = source.offsetOf(f.src, source.LineCol(msg.line, msg.col))
+      if t.start <= off and off < t.end then k = i
+    if k < 0 then cerrs .= push(eval.messageText(msg))
+    else if not refused.any(r => r.0 == infos[k].name) then
+      refused .= push((infos[k].name,
+        "compile time: " + eval.messageText(msg)))
+  if not cerrs.isEmpty then
+    for e in cerrs
+      print(e)
+    print("build: compile time gives {cerrs.size} messages")
+    return (1, [0, 0, 0, 0])
+  let own = ct.modules
+  let rtDir = link.variable("RUNTIME") orelse "compiler/runtime"
+  let (rt, _) = modules(rtDir, false, how.target) on bad(m) => exit bad(m)
+  let p = machine.lowerTests(own + rt, paths, refused, how.target.os, how.passes,
+    how.target.arch, markReasons(db)) on bad(m) => exit bad(m)
+  let out = runOut("out/p6/test", how.target)
+  writeProgram(p, out, how.target, foreignOf(db)) on bad(m) => exit bad(m)
+  if how.noRun then
+    print("built: {out}")
+    return (0, [0, 0, 0, 0])
+  let r = runBuilt(how.target, out, []) on io(e) => exit bad("{out} did not start")
+  let text = r.out.decode orelse ""
+  Console.write(text)
+  Console.writeError(r.err.decode orelse "")
+  (r.code, totalsOf(text))
+
+// The numbers of the line of totals.
+fn totalsOf(text: Str): List<Int> =
+  var out = [0, 0, 0, 0]
+  for line in text.split("\n")
+    if not line.startsWith("tests: ") then continue
+    var ns: List<Int> = []
+    for w in line.split(" ")
+      let n = w.parseInt orelse -1
+      if n >= 0 then ns .= push(n)
+    if ns.size > 4 then out = ns.take(4)
+  out
+
+fn testTarget(target: Str, many: Bool, how: TestHow): Int
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  if source.isSourceFile(target) then
+    if many then print("== {target}")
+    return testRun(target, how).0 on bad(m) => exit bad(m)
+  let dir = if target.endsWith("/") then target + "tests"
+    else target + "/tests"
+  let files = check.filesUnder(dir)
+  if files.isEmpty then
+    let pkg = if target.endsWith("/") then
+      target.takeChars(target.byteSize - 1) else target
+    print("== {pkg}")
+    return testRun(pkg, how).0 on bad(m) => exit bad(m)
+  var sums = [0, 0, 0, 0]
+  var code = 0
+  for f in files
+    print("== {f}")
+    let (c, t) = testRun(f, how) on bad(m) => exit bad(m)
+    if c != 0 then code = 1
+    sums = [sums[0] + t[0], sums[1] + t[1], sums[2] + t[2], sums[3] + t[3]]
+  print("all: {files.size} files, {sums[0]} blocks, {sums[1]} passed, "
+    + "{sums[2]} failed, {sums[3]} not built")
+  code
+
+fn testCommand(all: List<Str>, passes: Bool): Int
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  let (t, rest) = takeTarget(all)
+  if t.os == "" then return usage()
+  let noRun = rest.has("--no-run")
+  var args: List<Str> = []
+  for a in rest
+    if a != "--no-run" then args .= push(a)
+  let how = TestHow(t, noRun, passes)
+  if args.isEmpty then return usage()
+  if args.size == 1 then
+    return testTarget(args[0], false, how) on bad(m) => exit bad(m)
+  var code = 0
+  for t in args
+    let c = testTarget(t, true, how) on bad(m) => exit bad(m)
+    if c != 0 then code = 1
+  code
+
+fn command(args: List<Str>): Int
+    | bad: Str needs Fs, Process, Env, Clock, Console =
+  if args.isEmpty then return usage()
+  // `--no-passes`: only `counts` and `place`
+  let passes = not args.drop(1).has("--no-passes")
+  let rest = args.drop(1).filter(a => a != "--no-passes")
+  if args[0] == "build" then return buildCommand(rest, passes)
+    on bad(m) => exit bad(m)
+  if args[0] == "run" then return runCommand(rest, passes)
+    on bad(m) => exit bad(m)
+  if args[0] == "test" then return testCommand(rest, passes)
+    on bad(m) => exit bad(m)
+  if args[0] == "mach" then return machCommand(rest, passes)
+    on bad(m) => exit bad(m)
+  if args[0] == "form" then return formCommand(rest, passes)
+    on bad(m) => exit bad(m)
+  usage()
+
+fn main(args: List<Str>): U8 =
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  let code = command(args)
+    on bad(e) =>
+      printError(e)
+      1
+  code.toU8
