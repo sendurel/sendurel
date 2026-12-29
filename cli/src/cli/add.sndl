@@ -1,0 +1,267 @@
+// cli/src/cli/add.sndl
+// `sndl add`: writes a line of [dependencies] or
+// [dev-dependencies] of the package in the working
+// folder, and finds the package it names, so the
+// line and `package.lock` are right or nothing
+// changes.
+//
+//   sndl add [name] --git <address>
+//     [--tag <tag> | --rev <commit>]
+//   sndl add [name] --path <folder>
+//   sndl add ext/<name>
+//   sndl add <name> --allow <effect,...>
+//   --dev, --allow <effect,...>,
+//   --grant <grant,...>, --version <version>
+//
+// With no name, the name is the one of the package
+// that is found. With no tag and no rev, it takes
+// the tag of the highest version. A name of the
+// group `ext` with no address is the package that
+// came with the toolchain, and its line has a
+// version alone. A line that is there keeps what
+// the command does not name.
+
+import std/fs
+import std/fs { Fs, path }
+import std/os { Env, Process }
+import std/toml
+import std/toml { Toml }
+import sndl/build
+import sndl/build { Finding, Sources }
+import sndl/manifest
+import sndl/manifest { Dependency, Git, GitRef, Kind }
+
+// The options of `add` that take a value.
+let addOptions: List<Str> = ["--git", "--tag", "--rev", "--path", "--allow",
+  "--grant", "--version"]
+
+fn addUsage(): U8 needs Console =
+  printError("usage: sndl add [group/name] --git <address> [--tag <tag> | "
+    + "--rev <commit>]")
+  printError("       sndl add [group/name] --path <folder>")
+  printError("       sndl add ext/<name>")
+  printError("       sndl add <group/name> --allow <effect,...>")
+  printError("  --dev                for the tests only")
+  printError("  --allow <effect,...> the effects it may use")
+  printError("  --grant <grant,...>  what it may do beyond checking")
+  printError("  --version <version>  the versions the line takes")
+  2.toU8
+
+fn sayAdd(m: Str): U8 needs Console =
+  printError("add: " + m)
+  1.toU8
+
+fn addCommand(args: List<Str>): U8
+    needs Fs, Process, Env, Console, Clock =
+  var given: Map<Str, Str> = [:]
+  var names: List<Str> = []
+  var dev = false
+  var i = 0
+  while i < args.size
+    let a = args[i]
+    if addOptions.has(a) then
+      if i + 1 >= args.size or given.has(a) then return addUsage()
+      given = given with [a: args[i + 1]]
+      i += 2
+      continue
+    if a == "--dev" then dev = true
+    else if a.startsWith("-") and a != "--offline" then return addUsage()
+    else if a != "--offline" then names .= push(a)
+    i += 1
+  if names.size > 1 or (given.has("--git") and given.has("--path"))
+      or (given.has("--tag") and given.has("--rev")) then
+    return addUsage()
+  let st = loadSettings() on bad(c) => return c
+  let s = sourcesOf(args, st)
+  let bytes = fs.readBytes(path("package.toml"))
+    on io(e) =>
+      return sayAdd("there is no package.toml in this folder")
+  let text = bytes.decode orelse return sayAdd("package.toml is not UTF-8")
+  let m = manifest.parse(text)
+    on bad(e) => return sayAdd("package.toml: {e.key}: {e.message}")
+
+  // the line that is there, in either table
+  let asked = if names.isEmpty then "" else names[0]
+  let table = if m.devDependencies.has(asked) then "dev-dependencies"
+    else if m.dependencies.has(asked) or not dev then "dependencies"
+    else "dev-dependencies"
+  if dev and table == "dependencies" then
+    return sayAdd("`{asked}` is under [dependencies], which the tests use "
+      + "too")
+  let old = lineOf(if table == "dependencies" then m.dependencies
+    else m.devDependencies, asked)
+  let ext = extOf(home())
+  let (name, at) = placeAsked(asked, given, old, s, dev or
+    table == "dev-dependencies", ext)
+    on bad(t) => return sayAdd(t)
+  if name == m.package.name then
+    return sayAdd("`{name}` is this package")
+  let line = lineFor(at, given, if name == asked then old else None)
+  let d = toml.document(text)
+    on bad(e) => return sayAdd("package.toml is not TOML")
+  let changed = toml.set(d, [table], name, line)
+    on bad(e) =>
+      return sayAdd("package.toml: `{name}` is written in a form this "
+        + "command does not change; edit the file")
+  let new = toml.render(changed)
+  let _ = manifest.parse(new)
+    on bad(e) => return sayAdd("{e.key}: {e.message}")
+
+  // found first, so a line that does not work is not
+  // written
+  let _ = build.findPackages(".", Finding(s, new, ext: ext)) on bad(t) => return sayAdd(t)
+  fs.writeText(path("package.toml"), new)
+    on io(e) => return sayAdd("package.toml cannot be written")
+  print("{name} = {toml.inline(line)}")
+  let allows = given.has("--allow") or (match old
+    Some(o) => o.allow != None
+    None => false)
+  if not allows then
+    printError("`{name}` may use no effect; `sndl add {name} --allow "
+      + "<effect,...>` changes that")
+  0.toU8
+
+fn lineOf(lines: Map<Str, Dependency>, name: Str): Option<Dependency> =
+  Some(lines.get(name) orelse return None)
+
+// The value of an option of the command.
+fn valueOf(given: Map<Str, Str>, name: Str): Option<Str> =
+  Some(given.get(name) orelse return None)
+
+// Where the package of a line comes from.
+data Place =
+  | InFolder(Str)
+  | InGit(Git)
+  // with the toolchain, and the versions its line
+  // takes when nothing else says
+  | Extra(Str)
+
+// The name of the package a command adds, and where
+// it is. A package with no name in the command is
+// looked for there.
+fn placeAsked(asked: Str, given: Map<Str, Str>, old: Option<Dependency>,
+              s: Sources, dev: Bool, ext: Str): (Str, Place) | bad: Str
+    needs Fs, Process, Console, Clock =
+  if asked != "" and not manifest.isPackageName(asked) then
+    exit bad("`{asked}` is not a package's name: a group and a name joined "
+      + "by `/`, of a to z, 0 to 9 and -")
+  let folder = given.get("--path") orelse ""
+  let was = match old
+    Some(o) => o.git
+    None => None
+  let url = given.get("--git") orelse (match was
+    Some(g) => g.url
+    None => "")
+  if folder != "" then
+    let p = if build.host.os == "Windows" then folder.replace("\\", "/")
+      else folder
+    if p.startsWith("/") or p.contains(":") then
+      exit bad("--path is relative to this folder")
+    let found = nameIn(p, asked, dev) on bad(t) => exit bad("{p}: {t}")
+    return (found, InFolder(p))
+  if given.has("--git") or given.has("--tag") or given.has("--rev") then
+    if url == "" then exit bad("--tag and --rev go with --git")
+    let at = match valueOf(given, "--tag")
+      Some(t) => Tag(t)
+      None => match valueOf(given, "--rev")
+        Some(r) => Rev(r)
+        None => Tag(build.highestTag(url) on bad(t) => exit bad(t))
+    let f = build.fetchCommit(s, url, at, "") on bad(t) => exit bad(t)
+    let found = nameIn(f.dir, asked, dev) on bad(t) => exit bad("{url}: {t}")
+    return (found, InGit(Git(url, at)))
+  // only what the line allows changes
+  let o = match old
+    Some(o) => o
+    None =>
+      if asked.startsWith("ext/") then return (asked, extraAsked(asked, ext))
+      exit bad("give --git or --path: there is no registry yet")
+  match o.path
+    Some(p) => (asked, InFolder(p))
+    None => match o.git
+      Some(g) => (asked, InGit(g))
+      None =>
+        if asked.startsWith("ext/") then (asked, extraAsked(asked, ext))
+        else exit bad("the line of `{asked}` has no `git` and no `path`")
+
+// An extra of the toolchain: its line takes the
+// versions that fit the one that is there, by its
+// first two numbers.
+fn extraAsked(name: Str, ext: Str): Place | bad: Str needs Fs =
+  let v = build.extraVersion(ext, name)
+  if v == "" then
+    let have = build.extras(ext)
+    exit bad("this toolchain has no package `{name}`"
+      + (if have.isEmpty then "; it came with no package of `ext`"
+        else "; it has " + have.map(n => "`{n}`").join(", ")))
+  Extra(v.split(".").take(2).join("."))
+
+// The name of the package in a folder: the one asked
+// for, or the only library there.
+fn nameIn(dir: Str, asked: Str, dev: Bool): Str | bad: Str needs Fs =
+  let all = build.packagesIn(dir) on bad(t) => exit bad(t)
+  if all.isEmpty then exit bad("there is no package")
+  var usable: List<Str> = []
+  for (n, d) in all
+    let b = fs.readBytes(path(d + "/package.toml")) on io(e) => continue
+    let text = b.decode orelse continue
+    let m = manifest.parse(text) on bad(e) => continue
+    if m.package.kind is App then
+      if n == asked then
+        exit bad("`{n}` is an app, and only a library can be used")
+      continue
+    if m.package.kind is Test and not dev then
+      if n == asked then
+        exit bad("`{n}` is a package of kind `test`: add it with --dev")
+      continue
+    usable .= push(n)
+  if asked != "" then
+    if usable.has(asked) then return asked
+    exit bad("there is no package `{asked}`; there is "
+      + all.map(p => "`{p.0}`").join(", "))
+  if usable.size == 1 then return usable[0]
+  if usable.isEmpty then exit bad("there is no library")
+  exit bad("there are {usable.size} packages; name one: "
+    + usable.join(", "))
+
+// The value of the line: what the command says, then
+// what the old line said.
+fn lineFor(at: Place, given: Map<Str, Str>, old: Option<Dependency>): Toml =
+  var out: Map<Str, Toml> = [:]
+  let was = given.get("--version") orelse (match old
+    Some(o) => match o.version
+      Some(r) => manifest.rangeText(r)
+      None => ""
+    None => "")
+  let version = match at
+    Extra(v) => if was == "" then v else was
+    _ => was
+  if version != "" then out = out with ["version": Text(version)]
+  match at
+    InFolder(p) => out = out with ["path": Text(p)]
+    InGit(g) =>
+      out = out with ["git": Text(g.url)]
+      match g.at
+        Tag(t) => out = out with ["tag": Text(t)]
+        Rev(r) => out = out with ["rev": Text(r)]
+    Extra(_) => ()
+  let allow = match valueOf(given, "--allow")
+    Some(t) => Some(listed(t))
+    None => match old
+      Some(o) => o.allow
+      None => None
+  match allow
+    Some(xs) => out = out with ["allow": Items(xs.map(x => Text(x)))]
+    None => ()
+  let grant = match valueOf(given, "--grant")
+    Some(t) => listed(t)
+    None => match old
+      Some(o) => o.grant
+      None => []
+  if not grant.isEmpty then
+    out = out with ["grant": Items(grant.map(x => Text(x)))]
+  // a version alone is written as a text
+  if out.size == 1 and version != "" then return Text(version)
+  Table(out)
+
+fn listed(t: Str): List<Str> =
+  t.split(",").map(x => x.trim).filter(x => x != "")
