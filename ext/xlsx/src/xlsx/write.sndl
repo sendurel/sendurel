@@ -1,0 +1,524 @@
+// ext/xlsx/src/xlsx/write.sndl
+// Writing a workbook.
+
+import std/archive { ArchiveError }
+import std/archive.opc as opc
+import std/io
+import std/io { IoError, Writer }
+import std/time { Date }
+
+let mainSpace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+let tieSpace = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+let typeStart = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+let heading = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+
+// the most a cell holds, in units of UTF-16
+let maxText = 32_767
+let maxFormula = 8_192
+
+// the errors that a sheet knows
+let failures = [
+  "#NULL!", "#DIV/0!", "#VALUE!", "#REF!",
+  "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA",
+  "#SPILL!", "#CALC!", "#FIELD!", "#BLOCKED!",
+  "#CONNECT!", "#UNKNOWN!", "#BUSY!"]
+
+/// Writes sheets as the bytes of an `.xlsx`
+/// file. The same sheets give the same bytes.
+///
+/// ```
+/// writeBytes(path("sales.xlsx"),
+///   xlsx.pack([sheet]))
+/// ```
+///
+/// @param(sheets) The sheets, in the order of
+///   their tabs.
+/// @returns The bytes of the file.
+/// @exit(bad) No file can hold a sheet: there
+///   is none, its name is not one, or a cell
+///   does not fit. It says where.
+pub fn pack(sheets: List<Sheet>): Bytes
+    | bad: XlsxError =
+  if sheets.isEmpty then
+    exit bad(Unwritable("a workbook with no sheet", "the workbook"))
+  var names: Set<Str> = Set.empty
+  var common = Common(Texts([:], [], true), [], Set.empty, 0)
+  var parts: List<(Str, Option<Str>)> = []
+  for s in sheets
+    enter(!names, s.name)
+    parts .= push(sheetText(s, !common))
+  io.collect { w =>
+    let p = opc.writer(w)
+    p.add("/xl/workbook.xml", "{typeStart}.sheet.main+xml",
+      bookPart(&p, sheets.map(s => s.name)))
+    let _ = p.relate("/xl/workbook.xml",
+      "{tieSpace}/sharedStrings", "sharedStrings.xml")
+    var tables = 0
+    for (i, (text, table)) in parts.indexed
+      p.add("/xl/worksheets/sheet{i + 1}.xml",
+        "{typeStart}.worksheet+xml", text.bytes)
+      if table is Some(t) then
+        tables += 1
+        addTable(&p, i + 1, tables, t)
+    p.add("/xl/styles.xml", "{typeStart}.styles+xml",
+      stylesText(common.formats).bytes)
+    p.add("/xl/sharedStrings.xml", "{typeStart}.sharedStrings+xml",
+      sharedText(common.texts).bytes)
+    p.finish()
+  }
+  on io(_) => bug("a writer in memory failed")
+  on bad(e) => exit bad(Package(e))
+
+// the part that lists the sheets, with what
+// ties it to them and to the styles
+fn bookPart(p: &opc.PackageWriter,
+            names: List<Str>): Bytes
+    | bad: ArchiveError =
+  let _ = p.relate("/", opc.officeDocument, "xl/workbook.xml")
+  var list = ""
+  for (i, name) in names.indexed
+    let id = p.relate("/xl/workbook.xml",
+      "{tieSpace}/worksheet", "worksheets/sheet{i + 1}.xml")
+    list += "<sheet name=\"{escaped(name)}\" sheetId=\"{i + 1}\" r:id=\"{id}\"/>"
+  let _ = p.relate("/xl/workbook.xml", "{tieSpace}/styles", "styles.xml")
+  // a formula is written with the result it
+  // has here, and worked out when it is opened
+  (heading + "<workbook xmlns=\"{mainSpace}\" xmlns:r=\"{tieSpace}\">"
+    + "<bookViews><workbookView/></bookViews><sheets>{list}</sheets><calcPr fullCalcOnLoad=\"1\"/></workbook>").bytes
+
+// a table of a sheet, both by their numbers
+fn addTable(p: &opc.PackageWriter, sheet: Int,
+            table: Int, text: Str)
+    | io: IoError
+    | bad: ArchiveError =
+  // the sheet names it `rId1`, the first id that
+  // the writer gives
+  let _ = p.relate("/xl/worksheets/sheet{sheet}.xml",
+    "{tieSpace}/table", "../tables/table{table}.xml")
+  p.add("/xl/tables/table{table}.xml",
+    "{typeStart}.table+xml", text.bytes)
+
+// takes the name of one more sheet
+fn enter(names: !Set<Str>, name: Str)
+    | bad: XlsxError =
+  if not isSheetName(name) then
+    exit bad(Unwritable("a name no sheet can have", name))
+  if names.has(name.lower) then
+    exit bad(Unwritable("two sheets of one name", name))
+  names .= add(name.lower)
+
+// ---- row by row
+
+/// A workbook that is written while its rows
+/// come. No row is held.
+pub unique codata BookWriter =
+  /// Starts a sheet. The rows that follow are
+  /// its rows. The rest is as in a [Sheet].
+  .sheet(name: Str,
+         widths: List<Float> = [],
+         boldHeader: Bool = false,
+         frozenRows: Int = 0,
+         frozenColumns: Int = 0,
+         formats: List<Str> = [],
+         table: Option<Table> = None)
+      | io: IoError
+      | bad: XlsxError
+  /// Writes a row after the last one.
+  .add(cells: List<Cell>)
+      | io: IoError
+      | bad: XlsxError
+  /// Writes a row at its number, as one that
+  /// `rows` gave.
+  .put(row: Row)
+      | io: IoError
+      | bad: XlsxError
+  /// Writes a row by the names of its columns.
+  /// The first such row of a sheet writes a
+  /// bold row with the names before it.
+  .addNamed(fields: List<(Str, Cell)>)
+      | io: IoError
+      | bad: XlsxError
+  /// Ends the workbook. Without it the bytes
+  /// are no file.
+  .finish()
+      | io: IoError
+      | bad: XlsxError
+
+// how many bytes of a sheet are kept before
+// they are packed
+let gather = 65_536
+
+/// A writer of a workbook, row by row. What it
+/// holds does not grow with the rows, so a
+/// text that is there many times is written
+/// each time.
+///
+/// ```
+/// use f = create(path("log.xlsx"))
+/// let book = xlsx.writer(f.writer())
+/// book.sheet("Log")
+/// for e in events()
+///   book.add([Text(e.name), Number(e.size)])
+/// book.finish()
+/// ```
+///
+/// @param(to) Where the file goes.
+/// @returns The writer.
+pub fn writer(to: Writer): BookWriter =
+  let p = opc.writer(to)
+  var names: Set<Str> = Set.empty
+  var list: List<Str> = []
+  var common = Common(Texts([:], [], false), [], Set.empty, 0)
+  var grid = Grid("", [], None, [], 0, 0)
+  var bold = false
+  var columns: Map<Str, Int> = [:]
+  var kept = ""
+  var ended = false
+
+  fn pass(): () | io: IoError | bad: XlsxError =
+    if kept == "" then return
+    let out = kept.bytes
+    kept = ""
+    p.write(out)
+      on bad(e) => exit bad(Package(e))
+
+  fn end() | io: IoError | bad: XlsxError =
+    if list.isEmpty then return
+    let (tail, table) = tailOf(grid, !common)
+    kept += tail
+    pass()
+    if table is Some(t) then
+      addTable(&p, list.size, common.count, t)
+        on bad(e) => exit bad(Package(e))
+
+  fn row(r: Row, isBold: Bool)
+      | io: IoError | bad: XlsxError =
+    if ended then exit io(Closed)
+    if list.isEmpty then
+      bug("a row needs a sheet that sheet began")
+    putRow(r, !grid, isBold, !common, !kept)
+    if kept.byteSize >= gather then pass()
+
+  .sheet(name, widths, boldHeader, frozenRows,
+         frozenColumns, formats, table) =>
+    if ended then exit io(Closed)
+    enter(!names, name)
+    var head = ""
+    let next = begin(Sheet(name, [], widths, boldHeader,
+      frozenRows, frozenColumns, formats, table),
+      !common, !head)
+    end()
+    grid = next
+    list .= push(name)
+    p.start("/xl/worksheets/sheet{list.size}.xml",
+      "{typeStart}.worksheet+xml")
+      on bad(e) => exit bad(Package(e))
+    kept = head
+    bold = boldHeader
+    columns = [:]
+  .add(cells) =>
+    row(Row(grid.last + 1, cells), bold and grid.last == 0)
+  .put(r) => row(r, bold and grid.last == 0)
+  .addNamed(fields) =>
+    if columns.isEmpty then
+      for (i, (key, _)) in fields.indexed
+        if columns.has(key) then
+          exit bad(Unwritable("two columns of one name", "{grid.name}!{key}"))
+        columns[key] = i
+      row(Row(grid.last + 1, fields.map(f => Text(f.0))), true)
+    var cells: List<Cell> = []
+    for (key, c) in fields
+      let at = columns.get(key) orelse
+        exit bad(Unwritable("a column that the first row does not have",
+          "{grid.name}!{key}, in the row {grid.last + 1}"))
+      while cells.size <= at
+        cells .= push(Blank)
+      cells[at] = c
+    row(Row(grid.last + 1, cells), false)
+  .finish() =>
+    if ended then return
+    if list.isEmpty then
+      exit bad(Unwritable("a workbook with no sheet", "the workbook"))
+    end()
+    ended = true
+    finishBook(&p, list, common.formats)
+      on bad(e) => exit bad(Package(e))
+
+fn finishBook(p: &opc.PackageWriter,
+              names: List<Str>, formats: List<Str>)
+    | io: IoError
+    | bad: ArchiveError =
+  p.add("/xl/workbook.xml", "{typeStart}.sheet.main+xml",
+    bookPart(&p, names))
+  p.add("/xl/styles.xml", "{typeStart}.styles+xml",
+    stylesText(formats).bytes)
+  p.finish()
+
+/// Whether a sheet can have a name: 1 to 31
+/// characters, none of `\ / ? * [ ] :`, no `'`
+/// at an end, and not `History`, which Excel
+/// keeps for itself.
+///
+/// @param(name) The name.
+/// @returns Whether it is one.
+pub fn isSheetName(name: Str): Bool =
+  let n = units(name)
+  if n == 0 or n > 31 then return false
+  if name.startsWith("'") or name.endsWith("'") then
+    return false
+  if name.lower == "history" then return false
+  for c in name.chars
+    if c < ' ' or "\\/?*[]:\u{FFFE}\u{FFFF}".contains("{c}") then
+      return false
+  true
+
+// the length of a text in UTF-16, as a sheet
+// counts it
+fn units(s: Str): Int =
+  var n = 0
+  for c in s.chars
+    n += if c.code > 0xFFFF then 2 else 1
+  n
+
+// ---- the texts that the sheets share
+
+data Texts =
+  (places: Map<Str, Int>, list: List<Str>,
+   // whether a cell points at its text, or has
+   // it in itself
+   shared: Bool)
+
+fn placeOf(texts: !Texts, s: Str): Int =
+  texts.places.get(s) orelse
+    let i = texts.list.size
+    texts.places[s] = i
+    texts.list .= push(s)
+    i
+
+fn sharedText(texts: Texts): Str =
+  var out = heading + "<sst xmlns=\"{mainSpace}\" uniqueCount=\"{texts.list.size}\">"
+  for s in texts.list
+    out += textItem("si", s)
+  out += "</sst>"
+  out
+
+// one text, in an element of its own
+fn textItem(tag: Str, s: Str): Str =
+  let kept = if s.trim == s then ""
+    else " xml:space=\"preserve\""
+  "<{tag}><t{kept}>{escaped(s)}</t></{tag}>"
+
+// a text for an element or an attribute, with
+// what XML cannot hold as `_x0001_`
+fn escaped(s: Str): Str =
+  let b = s.bytes
+  var plain = true
+  for c in b
+    // 0xEF starts U+FFFE and U+FFFF
+    if c < b' ' or c == b'&' or c == b'<' or c == b'>'
+        or c == b'"' or c == b'_' or c == 0xEF then
+      plain = false
+      break
+  if plain then return s
+  var out = ""
+  for (at, c) in s.offsets
+    match c
+      '&' => out += "&amp;"
+      '<' => out += "&lt;"
+      '>' => out += "&gt;"
+      '"' => out += "&quot;"
+      '\t' | '\n' => out += "{c}"
+      '_' =>
+        // one that would be read as such a form
+        out += if at + 7 <= b.size and b[at + 1] == b'x'
+            and b[at + 6] == b'_' and codeAt(b, at + 2) >= 0 then
+            "_x005F_"
+          else "_"
+      _ =>
+        out += if c < ' ' or c == '\u{FFFE}' or c == '\u{FFFF}' then
+            "_x{c.code:04X}_"
+          else "{c}"
+  out
+
+// ---- the styles
+
+// The formats of the days and times. The styles
+// are these in order, plain and then bold:
+// none, day, day with time, time, hours past 24.
+// After them each format of a column has two,
+// the plain one and the bold one
+let formatIds = [0, 164, 165, 166, 46]
+let firstId = 167
+
+fn stylesText(formats: List<Str>): Str =
+  var more = ""
+  var styles = styleList(formatIds, 0) + styleList(formatIds, 1)
+  for (i, f) in formats.indexed
+    let id = firstId + i
+    more += "<numFmt numFmtId=\"{id}\" formatCode=\"{escaped(f)}\"/>"
+    styles += styleList([id], 0) + styleList([id], 1)
+  let count = 2 * (formatIds.size + formats.size)
+  heading + "<styleSheet xmlns=\"{mainSpace}\"><numFmts count=\"{3 + formats.size}\">"
+    + "<numFmt numFmtId=\"164\" formatCode=\"yyyy\\-mm\\-dd\"/>"
+    + "<numFmt numFmtId=\"165\" formatCode=\"yyyy\\-mm\\-dd\\ hh:mm:ss\"/>"
+    + "<numFmt numFmtId=\"166\" formatCode=\"hh:mm:ss\"/>{more}</numFmts>"
+    + "<fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>"
+    + "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font></fonts>"
+    + "<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill>"
+    + "<fill><patternFill patternType=\"gray125\"/></fill></fills>"
+    + "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
+    + "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+    + "<cellXfs count=\"{count}\">{styles}</cellXfs>"
+    + "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>"
+    + "</styleSheet>"
+
+fn styleList(ids: List<Int>, font: Int): Str =
+  ids.map(f =>
+    "<xf numFmtId=\"{f}\" fontId=\"{font}\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\"/>")
+    .join("")
+
+// ---- a sheet
+
+// the text of a sheet, and that of its table
+fn sheetText(s: Sheet, common: !Common)
+    : (Str, Option<Str>)
+    | bad: XlsxError =
+  var out = ""
+  var grid = begin(s, !common, !out)
+  for (i, row) in s.rows.indexed
+    putRow(row, !grid, s.boldHeader and i == 0,
+      !common, !out)
+  let (tail, table) = tailOf(grid, !common)
+  (out + tail, table)
+
+// starts a sheet. The rows in `s` are not read
+fn begin(s: Sheet, common: !Common, out: !Str)
+    : Grid | bad: XlsxError =
+  out += sheetHead(s)
+  let looks = looksOf(s, !common)
+  if s.table is Some(t) then enter(!common, t, s.name)
+  Grid(s.name, looks, s.table, [], 0, 0)
+
+// what stands after the rows, and the table. A
+// sheet with no row has none
+fn tailOf(g: Grid, common: !Common)
+    : (Str, Option<Str>) =
+  let end = "</worksheet>"
+  if g.table is Some(t) and g.from > 0 then
+    ("</sheetData><tableParts count=\"1\"><tablePart xmlns:r=\"{tieSpace}\" r:id=\"rId1\"/></tableParts>{end}",
+      Some(tableText(g, t, !common)))
+  else ("</sheetData>{end}", None)
+
+// what stands before the rows
+fn sheetHead(s: Sheet): Str
+    | bad: XlsxError =
+  let widths = s.widths
+  var out = heading + "<worksheet xmlns=\"{mainSpace}\">"
+  out += paneText(s)
+  if widths.size > maxColumns then
+    exit bad(Unwritable("more columns than a sheet has", s.name))
+  if widths.any(w => w != 0.0) then
+    out += "<cols>"
+    for (i, w) in widths.indexed
+      if not (w >= 0.0 and w <= 255.0) then
+        exit bad(Unwritable("a width that is not 0 to 255",
+          "{s.name}!{columnName(i + 1)}"))
+      if w > 0.0 then
+        out += "<col min=\"{i + 1}\" max=\"{i + 1}\" width=\"{numberText(w)}\" customWidth=\"1\"/>"
+    out += "</cols>"
+  out + "<sheetData>"
+
+// writes a row after the last one
+fn putRow(row: Row, grid: !Grid, bold: Bool,
+          common: !Common, out: !Str)
+    | bad: XlsxError =
+  if row.number <= grid.last or row.number > maxRows then
+    exit bad(Unwritable("a row out of order, or past the last one",
+      "{grid.name}!{row.number}"))
+  if row.cells.size > maxColumns then
+    exit bad(Unwritable("more columns than a sheet has",
+      "{grid.name}!{row.number}"))
+  if grid.from == 0 then
+    if grid.table is Some(_) then
+      grid.header = headerOf(row, grid.name)
+    grid.from = row.number
+  grid.last = row.number
+  out += "<row r=\"{row.number}\">"
+  for (j, c) in row.cells.indexed
+    if c is Blank then continue
+    let at = cellName(row.number, j + 1)
+    let look = if j < grid.columns.size then grid.columns[j]
+      else usual
+    putCell(c, at, bold, look, !common.texts, !out)
+      on wrong(message) =>
+        exit bad(Unwritable(message, "{grid.name}!{at}"))
+  out += "</row>"
+
+fn putCell(c: Cell, at: Str, bold: Bool,
+           look: Look, texts: !Texts, out: !Str)
+    | wrong: Str =
+  let (formula, value) = match c
+    Formula(f, r) => (formulaText(f), r)
+    _ => ("", c)
+  let isFormula = formula != ""
+  let (kind, style, v) = match value
+    Blank => ("", 0, "")
+    Text(s) =>
+      if units(s) > maxText then
+        exit wrong("a text of more than {maxText} characters")
+      if isFormula then ("str", 0, escaped(s))
+      else if texts.shared then
+        ("s", 0, "{placeOf(!texts, s)}")
+      else ("inlineStr", 0, textItem("is", s))
+    Number(x) =>
+      if not (x - x == 0.0) then
+        exit wrong("a number with no digits")
+      ("", 0, numberText(x))
+    Flag(b) => ("b", 0, if b then "1" else "0")
+    LocalDate(d) => ("", 1, numberText(dayOf(d)))
+    LocalDateTime(t) =>
+      let time = serial(t.time)
+        orelse exit wrong("no time of day")
+      ("", 2, numberText(dayOf(t.date) + time))
+    LocalTime(t) =>
+      let time = serial(t)
+        orelse exit wrong("no time of day")
+      ("", 3, numberText(time))
+    Elapsed(d) => ("", 4, numberText(daysOf(d)))
+    Failure(s) =>
+      if not failures.has(s) then
+        exit wrong("an error no sheet has")
+      ("e", 0, s)
+    Formula(_, _) =>
+      exit wrong("a formula as the result of a formula")
+  out += "<c r=\"{at}\""
+  // a format of the column goes to what it can
+  // show, and to a formula with no result yet
+  let takes = look.at >= 0 and match value
+    Number(_) => look.shown is Plainly
+    LocalDate(_) | LocalDateTime(_) | LocalTime(_)
+      | Elapsed(_) => look.shown != Plainly
+    Blank => true
+    _ => false
+  let whole =
+    if takes then
+      2 * (formatIds.size + look.at) + (if bold then 1 else 0)
+    else style + (if bold then formatIds.size else 0)
+  if whole != 0 then out += " s=\"{whole}\""
+  if kind != "" then out += " t=\"{kind}\""
+  out += ">"
+  if isFormula then out += "<f>{formula}</f>"
+  if kind == "inlineStr" then out += v
+  else if v != "" or kind == "str" then out += "<v>{v}</v>"
+  out += "</c>"
+
+fn dayOf(d: Date): Float | wrong: Str =
+  serial(d) orelse
+    exit wrong("a day that is not in the years 1900 to 9999")
+
+fn formulaText(f: Str): Str | wrong: Str =
+  if f.startsWith("=") then
+    exit wrong("a formula that starts with =")
+  if units(f) > maxFormula then
+    exit wrong("a formula of more than {maxFormula} characters")
+  escaped(f)

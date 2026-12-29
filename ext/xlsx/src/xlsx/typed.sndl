@@ -1,0 +1,247 @@
+// ext/xlsx/src/xlsx/typed.sndl
+// The rows of a sheet as values of a data type,
+// through its Codec: the first row has the names
+// of the fields.
+
+import std/core.codec {
+  CodecOptions, Coding, coding,
+  fromPlain, plain, plainOptions, under,
+}
+import std/io { IoError }
+
+/// Reads the rows of a sheet as values of `T`.
+/// The first row that holds something is the
+/// header; each one after it is a value.
+///
+/// @param(T) The type of one row.
+/// @param(s) The sheet.
+/// @param(options) The options of core's codec.
+///   A whole number reads as a `Float` whatever
+///   they say.
+/// @returns The values.
+/// @exit(bad) A row does not fit `T`; the path
+///   is the name of the cell, as `B3`.
+/// @needs(Codec) Reads `T` from a plain tree.
+pub fn decode<T>(s: Sheet,
+                 options: CodecOptions = plainOptions)
+    : List<T>
+    | bad: DecodeError
+    needs Codec<T> =
+  let header = s.rows.first orelse return []
+  let names = namesOf(header)
+  var out: List<T> = []
+  for row in s.rows.drop(1)
+    out .= push(decodeRow<T>(row, names, options))
+  out
+
+/// Reads the rows of a sheet as values of `T`,
+/// one after another, with none held. The
+/// header and the fields are as in [decode].
+///
+/// ```
+/// use book = xlsx.open(path("items.xlsx"))
+/// for item in xlsx.decodeRows<Item>(
+///     &book, "Items")
+///   info(item.name)
+/// ```
+///
+/// @param(T) The type of one row.
+/// @param(book) The workbook, borrowed.
+/// @param(name) The name of the sheet.
+/// @param(options) The options of core's codec.
+/// @exit(missing) No sheet has the name.
+/// @exit(io) The file cannot be read.
+/// @exit(bad) The sheet is broken, or above a
+///   limit.
+/// @exit(unfit) A row does not fit `T`; the path
+///   is the name of the cell, as `B3`.
+/// @needs(Codec) Reads `T` from a plain tree.
+/// @needs(Yield) Gives each value.
+pub fn decodeRows<T>(book: &Workbook, name: Str,
+                     options: CodecOptions = plainOptions)
+    | missing
+    | io: IoError
+    | bad: XlsxError
+    | unfit: DecodeError
+    needs Codec<T>, Yield<T> =
+  var names: List<Str> = []
+  var header = true
+  for row in book.rows(name)
+    if header then
+      header = false
+      names = namesOf(row)
+        on bad(e) => exit unfit(e)
+      continue
+    let v = decodeRow<T>(row, names, options)
+      on bad(e) => exit unfit(e)
+    yield(v)
+
+// the names in the first row
+fn namesOf(header: Row): List<Str>
+    | bad: DecodeError =
+  let names = header.cells.map(text)
+  var seen: Set<Str> = Set.empty
+  for (i, name) in names.indexed
+    if name == "" then continue
+    if seen.has(name) then
+      exit bad(DecodeError(
+        "the column {name} is there twice",
+        cellName(header.number, i + 1)))
+    seen .= add(name)
+  names
+
+fn decodeRow<T>(row: Row, names: List<Str>,
+                options: CodecOptions): T
+    | bad: DecodeError
+    needs Codec<T> =
+  var fields: List<(Str, Plain)> = []
+  for (i, name) in names.indexed
+    // a column with no name is a remark
+    if name == "" then continue
+    let c = if i < row.cells.size then row.cells[i]
+      else Blank
+    fields .= push((name, plainOf(c)))
+  with Coding =
+    coding(options with (wholeAsFloat: true))
+  fromPlain<T>(PFields(fields))
+    on bad(e) => exit bad(placed(e, row, names))
+
+// the path of a mistake as the name of its cell.
+// One in no cell, as a column that is missing,
+// has the row before it
+fn placed(e: DecodeError, row: Row,
+          names: List<Str>): DecodeError =
+  for (i, name) in names.indexed
+    if name == e.path and name != "" then
+      let at = cellName(row.number, i + 1)
+      if i < row.cells.size then
+        if valueOf(row.cells[i]) is Failure(s) then
+          return DecodeError("the cell holds {s}", at)
+      return DecodeError(e.message, at)
+  under(e, "row {row.number}")
+
+fn valueOf(c: Cell): Cell =
+  match c
+    Formula(_, r) => valueOf(r)
+    _ => c
+
+fn plainOf(c: Cell): Plain =
+  match c
+    Blank => PNothing
+    Text(s) => PText(s)
+    Number(x) =>
+      let n = wholeOf(x) orelse return PNumber(x)
+      PWhole(n)
+    Flag(b) => PFlag(b)
+    LocalDate(_) | LocalDateTime(_) | LocalTime(_) =>
+      PText(text(c))
+    Elapsed(d) => PNumber(daysOf(d))
+    // no field takes this but one that takes
+    // everything, so it is a mistake only where
+    // the type has the column
+    Failure(s) => PTagged(s, PNothing)
+    Formula(_, r) => plainOf(r)
+
+/// Writes values as a sheet: a bold header with
+/// the names of the fields, and a row for each
+/// value.
+///
+/// It is a `bug` when a value is not a record, or
+/// a field of it is a list, a record or bytes.
+///
+/// @param(T) The type of one row.
+/// @param(values) The values.
+/// @param(name) The name of the sheet.
+/// @param(options) The options of core's codec.
+/// @returns The sheet, for `pack`. With no value
+///   it is empty.
+/// @exit(bad) A whole number is larger than a
+///   cell holds with every digit.
+/// @needs(Codec) Turns `T` into a plain tree.
+pub fn toSheet<T>(values: List<T>,
+                  name: Str = "Sheet1",
+                  options: CodecOptions = plainOptions): Sheet
+    | bad: XlsxError
+    needs Codec<T> =
+  // every field is written, so that a column that
+  // is None everywhere is in the header
+  with Coding = coding(options with (none: WriteNull))
+  var places: Map<Str, Int> = [:]
+  var names: List<Cell> = []
+  var rows: List<Row> = []
+  for (i, v) in values.indexed
+    let fs = fieldsOf(v)
+    var cells: List<Cell> = []
+    for (j, (key, p)) in fs.indexed
+      let at = places.get(key) orelse
+        places[key] = names.size
+        names .= push(Text(key))
+        names.size - 1
+      let c = cellFrom(p, key) on wide =>
+        exit bad(Unwritable(tooWide,
+          "{name}!{cellName(i + 2, at + 1)}"))
+      while cells.size <= at
+        cells .= push(Blank)
+      cells[at] = c
+    rows .= push(Row(i + 2, cells))
+  if rows.isEmpty then return Sheet(name, [])
+  Sheet(name, Row(1, names) :: rows, [], true)
+
+let tooWide =
+  "a whole number that a cell cannot hold with every digit"
+
+fn fieldsOf<T>(v: T): List<(Str, Plain)>
+    needs Codec<T>, Coding =
+  match plain(v)
+    PFields(fs) => fs
+    _ => bug("xlsx: a row is written from a record")
+
+/// Writes a value as the next row of a sheet.
+/// The first one writes a bold header with the
+/// names of the fields before it.
+///
+/// It is a `bug` when the value is not a record,
+/// or a field of it is a list, a record or bytes.
+///
+/// ```
+/// let book = xlsx.writer(f.writer())
+/// book.sheet("Items")
+/// for item in items()
+///   xlsx.addValue(&book, item)
+/// book.finish()
+/// ```
+///
+/// @param(T) The type of one row.
+/// @param(book) The writer, borrowed.
+/// @param(value) The value.
+/// @param(options) The options of core's codec.
+/// @exit(io) The writer failed.
+/// @exit(bad) A cell cannot hold a field, or the
+///   first value of the sheet does not have it.
+/// @needs(Codec) Turns `T` into a plain tree.
+pub fn addValue<T>(book: &BookWriter, value: T,
+                   options: CodecOptions = plainOptions)
+    | io: IoError
+    | bad: XlsxError
+    needs Codec<T> =
+  with Coding = coding(options with (none: WriteNull))
+  var cells: List<(Str, Cell)> = []
+  for (key, p) in fieldsOf(value)
+    let c = cellFrom(p, key) on wide =>
+      exit bad(Unwritable(tooWide, "the column {key}"))
+    cells .= push((key, c))
+  book.addNamed(cells)
+
+fn cellFrom(p: Plain, key: Str): Cell | wide =
+  match p
+    PNothing => Blank
+    PText(s) => Text(s)
+    PFlag(b) => Flag(b)
+    PNumber(x) => Number(x)
+    PWhole(n) =>
+      if n < -exactInts or n > exactInts then exit wide
+      Number(n.toFloat)
+    PWide(_) => exit wide
+    PBlob(_) | PItems(_) | PFields(_)
+      | PTagged(_, _) =>
+      bug("xlsx: the column {key} holds more than one cell can")
