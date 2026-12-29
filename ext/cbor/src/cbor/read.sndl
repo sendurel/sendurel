@@ -1,0 +1,306 @@
+// ext/cbor/src/cbor/read.sndl
+// Reading CBOR, as RFC 8949 has it. The bytes
+// may come from anyone: a count is compared
+// with the bytes that are left before it is
+// used, and the depth has a limit.
+
+import std/core.text { decode as utf8 }
+import std/numerics { BigInt, big }
+
+/// How deep arrays, maps and tags may nest.
+pub let maxDepth: Int = 128
+
+fn wrong(at: Int, message: Str): Never
+    | bad: ParseError =
+  exit bad(Invalid(message, at))
+
+fn endsEarly(b: Bytes): Never
+    | bad: ParseError =
+  wrong(b.size, "the bytes end early")
+
+// the number that belongs to a first byte: in
+// its low five bits, or in the 1, 2, 4 or 8
+// bytes after it
+fn argument(b: Bytes, at: !Int, info: Int): U64
+    | bad: ParseError =
+  if info < 24 then return info.toU64
+  if info > 27 then
+    wrong(at - 1, "a first byte that CBOR does not have")
+  let width = 1 << (info - 24)
+  if b.size - at < width then endsEarly(b)
+  var n = 0
+  for i in at..at + width
+    n = (n << 8) | b[i].toInt
+  at += width
+  n.wrapU64
+
+// a count of things that take `each` bytes or
+// more. One that the bytes left cannot hold is
+// refused here, before anything is made for it
+fn count(b: Bytes, at: !Int, info: Int,
+         each: Int): Int | bad: ParseError =
+  let n = argument(b, !at, info)
+  let left = (b.size - at) / each
+  if n > left.toU64 then endsEarly(b)
+  n.toInt
+
+// a run of bytes with its length before it
+fn run(b: Bytes, at: !Int, info: Int): Bytes
+    | bad: ParseError =
+  let n = count(b, !at, info, 1)
+  let from = at
+  at = from + n
+  b[from..from + n]
+
+fn textRun(b: Bytes, at: !Int, info: Int): Str
+    | bad: ParseError =
+  let start = at - 1
+  let got = run(b, !at, info)
+  utf8(got) orelse
+    wrong(start, "a text is not UTF-8")
+
+// whether the break stands here, which ends
+// what has no count. It is passed over then
+fn ended(b: Bytes, at: !Int): Bool
+    | bad: ParseError =
+  if at >= b.size then endsEarly(b)
+  if b[at].toInt != 0xFF then return false
+  at += 1
+  true
+
+// the first byte of a part of a text or of
+// bytes that come in parts: each part is of the
+// same kind and has its length
+fn part(b: Bytes, at: !Int, major: Int): Int
+    | bad: ParseError =
+  let first = b[at].toInt
+  if first >> 5 != major or first & 31 == 31 then
+    wrong(at, "a part is of another kind")
+  at += 1
+  first & 31
+
+fn blobAt(b: Bytes, at: !Int, info: Int): Bytes
+    | bad: ParseError =
+  if info != 31 then return run(b, !at, info)
+  var parts: List<Bytes> = []
+  while not ended(b, !at)
+    let i = part(b, !at, 2)
+    parts .= push(run(b, !at, i))
+  var out = b""
+  for p in parts
+    out = out + p
+  out
+
+fn textAt(b: Bytes, at: !Int, info: Int): Str
+    | bad: ParseError =
+  if info != 31 then return textRun(b, !at, info)
+  var parts: List<Str> = []
+  while not ended(b, !at)
+    let i = part(b, !at, 3)
+    parts .= push(textRun(b, !at, i))
+  parts.join("")
+
+fn itemsAt(b: Bytes, at: !Int, info: Int,
+           depth: Int): Cbor
+    | bad: ParseError =
+  var out: List<Cbor> = []
+  if info == 31 then
+    while not ended(b, !at)
+      out .= push(value(b, !at, depth + 1))
+    return Items(out)
+  for _ in 0..count(b, !at, info, 1)
+    out .= push(value(b, !at, depth + 1))
+  Items(out)
+
+fn fieldsAt(b: Bytes, at: !Int, info: Int,
+            depth: Int): Cbor
+    | bad: ParseError =
+  let start = at - 1
+  var out: List<(Cbor, Cbor)> = []
+  if info == 31 then
+    while not ended(b, !at)
+      let k = value(b, !at, depth + 1)
+      let v = value(b, !at, depth + 1)
+      out .= push((k, v))
+  else
+    for _ in 0..count(b, !at, info, 2)
+      let k = value(b, !at, depth + 1)
+      let v = value(b, !at, depth + 1)
+      out .= push((k, v))
+  if hasTwice(out) then
+    wrong(start, "a map has the same key twice")
+  Fields(out)
+
+// whether two keys are the same. Few keys are
+// compared with each other, and more are
+// sorted by their bytes
+fn hasTwice(fs: List<(Cbor, Cbor)>): Bool =
+  if fs.size <= 8 then
+    for i in 1..fs.size
+      for j in 0..i
+        if fs[i].0 == fs[j].0 then return true
+    return false
+  var texts: List<Str> = []
+  var others: List<Bytes> = []
+  for (k, _) in fs
+    match k
+      Text(s) => texts .= push(s)
+      _ => others .= push(encode(unsigned(k)))
+  twoSame(texts.sort) or twoSame(others.sort)
+
+// a key with each -0.0 as 0.0, which are one
+// key by `==` and have different bytes
+fn unsigned(k: Cbor): Cbor =
+  match k
+    Number(x) => Number(x + 0.0)
+    Items(xs) => Items(xs.map(unsigned))
+    Fields(fs) => Fields(fs.map(((a, b)) =>
+      (unsigned(a), unsigned(b))))
+    Tagged(tag, v) => Tagged(tag, unsigned(v))
+    _ => k
+
+fn twoSame<T>(sorted: List<T>): Bool
+    needs Eq<T> =
+  for i in 1..sorted.size
+    if sorted[i] == sorted[i - 1] then return true
+  false
+
+fn taggedAt(b: Bytes, at: !Int, info: Int,
+            depth: Int): Cbor
+    | bad: ParseError =
+  let start = at - 1
+  let tag = argument(b, !at, info)
+  let inner = value(b, !at, depth + 1)
+  if tag != 2 and tag != 3 then
+    return Tagged(tag, inner)
+  match inner
+    Blob(digits) =>
+      let n = bigOf(digits, 0, digits.size)
+      wholeOf(if tag == 2 then n else -n - 1)
+    _ => wrong(start, "a large number is not in bytes")
+
+fn wholeOf(n: BigInt): Cbor =
+  let small = n.toInt orelse return Wide(n)
+  Whole(small)
+
+// the number that bytes from `from` to `to`
+// spell, the highest first. Halves are joined,
+// so that a long number takes no square time
+fn bigOf(b: Bytes, from: Int, to: Int): BigInt =
+  if to - from <= 7 then
+    var n = 0
+    for i in from..to
+      n = (n << 8) | b[i].toInt
+    return big(n)
+  let mid = (from + to) / 2
+  (bigOf(b, from, mid) << (8 * (to - mid)))
+    + bigOf(b, mid, to)
+
+fn simpleAt(b: Bytes, at: !Int, info: Int): Cbor
+    | bad: ParseError =
+  let start = at - 1
+  if info == 31 then
+    wrong(start, "a break with nothing to end")
+  let n = argument(b, !at, info)
+  match info
+    20 => Flag(false)
+    21 => Flag(true)
+    22 => Null
+    23 => Undefined
+    24 =>
+      if n < 32 then
+        wrong(start, "a simple value in a long form")
+      Simple(n.toInt)
+    25 => Number(halfFloat(n.toInt))
+    26 => Number(f32FromBits(n.toU32).toFloat)
+    27 => Number(floatFromBits(n))
+    _ => Simple(info)
+
+// one item from `at` on, which is moved past
+// it
+fn value(b: Bytes, at: !Int, depth: Int): Cbor
+    | bad: ParseError =
+  if at >= b.size then endsEarly(b)
+  if depth > maxDepth then
+    wrong(at, "nested too deep")
+  let first = b[at].toInt
+  let info = first & 31
+  at += 1
+  match first >> 5
+    0 =>
+      let n = argument(b, !at, info)
+      let small = n.tryInt orelse
+        return Wide(big(n))
+      Whole(small)
+    1 =>
+      let n = argument(b, !at, info)
+      let small = n.tryInt orelse
+        return Wide(-big(n) - 1)
+      Whole(-1 - small)
+    2 => Blob(blobAt(b, !at, info))
+    3 => Text(textAt(b, !at, info))
+    4 => itemsAt(b, !at, info, depth)
+    5 => fieldsAt(b, !at, info, depth)
+    6 => taggedAt(b, !at, info, depth)
+    _ => simpleAt(b, !at, info)
+
+/// Reads bytes that hold one data item.
+///
+/// @param(b) The bytes.
+/// @returns The item.
+/// @exit(bad) The bytes are not CBOR, a map
+///   has a key twice, or bytes are left after
+///   the item. The error has the offset of the
+///   byte.
+pub fn parse(b: Bytes): Cbor
+    | bad: ParseError =
+  if b.size == 0 then exit bad(Empty)
+  var at = 0
+  let c = value(b, !at, 1)
+  if at < b.size then
+    wrong(at, "bytes are left after the item")
+  c
+
+/// Reads the item that starts at an index, and
+/// moves the index past it.
+///
+/// @param(b) The bytes.
+/// @param(at) The index of the first byte. It
+///   is the index after the item then, and
+///   stays when `bad` is taken.
+/// @returns The item.
+/// @exit(bad) The bytes are not CBOR.
+pub fn next(b: Bytes, at: !Int): Cbor
+    | bad: ParseError =
+  if at < 0 or at > b.size then
+    bug("cbor.next: {at} is outside {b.size} bytes")
+  var i = at
+  let c = value(b, !i, 1)
+  at = i
+  c
+
+/// Reads bytes that hold items one after
+/// another, a CBOR sequence.
+///
+/// @param(b) The bytes, which may be none.
+/// @returns The items.
+/// @exit(bad) The bytes are not CBOR.
+pub fn parseAll(b: Bytes): List<Cbor>
+    | bad: ParseError =
+  var out: List<Cbor> = []
+  var at = 0
+  while at < b.size
+    out .= push(value(b, !at, 1))
+  out
+
+/// Whether bytes are one item in the form that
+/// RFC 8949 calls deterministic: each number
+/// and length as short as it can be, nothing
+/// in parts, and the keys of a map in order.
+///
+/// @param(b) The bytes.
+/// @returns False for any other bytes, also
+///   for some that are not CBOR.
+pub fn isDeterministic(b: Bytes): Bool =
+  let c = parse(b) on bad(_) => return false
+  encode(c, Sorted) == b
