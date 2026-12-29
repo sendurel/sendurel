@@ -1,0 +1,205 @@
+# Builds, targets and native libraries
+
+Build inputs live in the manifest, not in source. There is no preprocessor, and code that exists on one platform only is isolated in its own files.
+
+**Build-time variables** are declared in the manifest with a type and a default. Code reads them as compile-time constants. Not in version 0.1: a build refuses the key, as [The manifest](04-manifest.md) says.
+
+```
+// manifest
+[vars]
+telemetry = false
+apiBase   = "https://api.example.com"
+
+// code
+if build.vars.telemetry then
+  startTelemetry()
+```
+
+- The branch not taken is removed from the binary.
+- Compile-time code has no effects, so it cannot read the environment. Every build input is in the manifest, which keeps builds reproducible.
+- Secrets are runtime configuration, never build variables.
+
+**Target platforms** are handled with providers selected per target.
+
+```
+// src/fs/linux.sndl
+@file:when(build.target.os == Linux)
+
+given Fs =
+  .open(path) => ...
+
+// src/fs/windows.sndl
+@file:when(build.target.os == Windows)
+
+given Fs =
+  .open(path) => ...
+```
+
+A file marked `@file:when(...)` is compiled only for matching targets. It is the same `@when` annotation that tests use, applied to a whole file. Its condition compares `build.target.os` or `build.target.arch` with `==` or `!=`, and `and`, `or` and `not` join such comparisons. Another condition is a compile error. Both files belong to module `fs`, the module that declares the effect `Fs`, and each target gets exactly one `given Fs`.
+
+The example shows the form for an effect with a default provider. `Fs` itself has none: `main` is given `Env` and `Console` only, and installs `Fs` with `with`, as Packages says. The host's provider is the value `fs.hostFs`, marked `@builtin`, so the compiler supplies it for each target.
+
+**Any declaration can differ by target** the same way. Files marked `@file:when` may each declare the same name, a value, a function or a type. Each target compiles exactly one of them, and every one has the same type. The checker checks the set of each target: none or two for one target is a compile error.
+
+```
+// src/term/unix.sndl
+@file:when(build.target.os != Windows)
+
+pub let lineEnd: Str = "\n"
+
+// src/term/windows.sndl
+@file:when(build.target.os == Windows)
+
+pub let lineEnd: Str = "\r\n"
+```
+
+- Application code uses `Fs` and never mentions the operating system.
+- A capability that exists on one platform only, such as the Windows registry, is an effect whose provider file exists only there. Using it elsewhere is a compile error unless a fallback provider is supplied.
+
+**Small differences** need no module. `build.target` is a compile-time constant, so an ordinary `if` or `match` on it works anywhere, and the branch not taken is removed.
+
+```
+let newline = match build.target.os
+  Windows => "\r\n"
+  _       => "\n"
+
+let separator =
+  if build.target.os == Windows then "\\"
+  else "/"
+```
+
+Every branch is type-checked on every target, so a mistake in the Windows branch is caught when building on Linux. The cost of that rule is that a branch can only use things that exist on all platforms. A call to an API that exists on one platform only belongs in a file marked `@file:when`.
+
+**Native libraries** come from a `native` package, and are bound in one wrapper module.
+
+```
+// manifest
+[dependencies]
+"ext/sqlite3" = { version = "3.45",
+  grant = ["native"] }
+
+// module
+extern "C" lib "sqlite3"
+  fn sqlite3_open(path: CStr,
+      db: !Ptr<Sqlite3>): CInt
+
+pub fn open(path: Path): Db
+    | fail: DbError =
+  ...
+```
+
+- The wrapper turns return codes into exits and handles into `use` resources. The rest of the program never sees `unsafe`.
+- A package that depends on one that links native code or uses `unsafe` must grant it, in the line of its manifest.
+- The declarations of a C library are ordinary source. A separate tool may write them from a header, and its output is committed. The toolchain reads no C.
+- The `native` package carries the built files, one folder for each target, under `native/` of its archive, with the library's license. The toolchain builds no C, and the user needs no C compiler. [The manifest](04-manifest.md), "[native]", has its keys.
+- Cross-compiling needs nothing installed. A package serves the targets its author built files for.
+
+**How a library is found.** `lib "NAME"` is looked up among the packages that the declaring package depends on directly: the one of kind `native` whose `[native]` has that `lib`.
+
+| The library | Links on |
+| --- | --- |
+| Shared, of the system | Linux with glibc, Windows, macOS |
+| Static, in the package | Linux, with musl and with glibc |
+
+- **With no `lib`,** a function is one of the C library of the target: musl or glibc, `ucrtbase.dll`, `libSystem`.
+- **The system DLLs of Windows need no package.** `extern "C" lib "kernel32"` is enough, and so for `user32`, `ws2_32`, `advapi32` and the others of the system.
+- **A shared library is not read at the build.** The program names the file, and the system's loader finds it at the start. A name that the library does not have shows then, with the loader's message.
+- **A static library is read at the build.** A declared function that is not in it is an error at the declaration.
+- **A self-contained Linux program loads no shared library.** The build stops and says to build for glibc, or to use a static library.
+- **One name of C is one function in a program.** Two declarations that take it from two libraries are an error.
+- The static library is built as position-independent code. What the linker cannot link is refused by name: a library built without `-fPIC`, one that picks functions at the start of the program (`ifunc`), and C++ with exceptions.
+- On glibc, a static library's own calls into the C library are bound when the program starts. One that uses threads needs glibc 2.34.
+
+```
+src/zlib/zlib.sndl:3:16: no package gives
+the library `z`: it comes from a package of
+kind `native` whose [native] says lib = "z";
+write a line for that package under
+[dependencies] in package.toml [LIB]
+```
+
+## Debug and release
+
+A build has one of two modes, `debug` or `release`.
+
+- **A program means the same in both, and is as safe.** Every check of the language is in both: an index, a whole number that overflows, a division, a cast, a full stack. So are `assert`, the order of evaluation, the results of floats, when memory is freed, and the marks of the program. A test that passes in one mode passes in the other.
+- **The modes differ in what serves the developer:** how long a build takes against how fast the program is, and the data for a debugger.
+- **Code sees the mode as `build.debug`,** and in no other way. Nothing in core or the standard library changes a result by it.
+
+| Command | Mode | Writes to |
+| --- | --- | --- |
+| `sndl build` | release | `out/bin/` |
+| `sndl run` | debug | `out/debug/` |
+| `sndl test` | debug | `out/test/` |
+
+`--release` and `--debug` name the other mode on each of the three. `sndl check` and `sndl eval` are debug.
+
+```
+sndl build            // out/bin/app
+sndl build --debug    // out/debug/app
+sndl run --release
+sndl test --release
+```
+
+```
+@when(build.debug)
+fn checkTree(t: Tree) = assert t.balanced
+
+@when(not build.debug)
+fn checkTree(t: Tree) = ()
+```
+
+- The modes are fixed. A manifest sets up none and adds none, and the keys of `[build]` hold in both.
+- Both modes run the same passes and make the same code. A program that does not read `build.debug` has the same bytes in both.
+- A module that does not read `build.debug` is built once for both.
+
+## Executables and the system interface
+
+An `app` is built in one of two ways, on every platform.
+
+| | Self-contained | On the system |
+| --- | --- | --- |
+| Linux | static, with musl inside | dynamic, on the machine's glibc or musl |
+| Windows | the system DLLs only | the same, and DLLs of the libraries |
+| macOS | `libSystem` only | the same, and dylibs of the libraries |
+| C libraries | linked in | linked in, or shared files |
+| Loading a library by name at run time | not on Linux | yes |
+| Runs in an empty container | yes | no |
+
+```
+[build.linux]
+link = "self-contained"  # or "system"
+```
+
+Version 0.1 refuses `link = "system"`. A program over glibc is built with `--target linux-x64-glibc` or `--target linux-arm64-glibc`.
+
+- **Self-contained is the default.** The result is one file that needs nothing installed.
+- **On the system** is for a program with a GUI, a driver, or a library that exists only as a shared file.
+- The same source builds both ways, and `std` behaves the same in both.
+- If a dependency can only be shared, a self-contained build fails and names it. The tool does not switch by itself.
+- Everything of Sendurel is linked statically in both: the program's packages, its dependencies and the runtime, which holds the scheduler, reference counting and continuation support.
+
+**On macOS the target is arm64,** from macOS 11 on. The program links against `libSystem` and is position independent.
+
+**On Windows the runtime calls the documented system DLLs,** `kernel32` and `ucrtbase`, imported by name, and `bcrypt`, which it loads from the folder of the system. So a DLL that somebody puts beside a program is not taken in place of one of these. It takes a few functions of `ntdll`, the layer below, for the owner and the group of a file; Windows takes that DLL from its own folder too. For a DLL that a program names with `extern "C" lib`, Windows looks beside the program first, but for a few of its own.
+
+**Every Linux program stands on a C library.** A thread that C code runs on must be made by the C library, so the runtime has one bottom layer, over a C library, and a program does not change it when it adds a native dependency. Self-contained, that library is musl, carried inside the file. The runtime makes no raw system calls of its own; that may come back later as a speed-up that changes no behavior.
+
+**The output has one of two shapes.**
+
+| Shape | When |
+| --- | --- |
+| One file | everything is linked in |
+| A folder | a shared library is brought along. It lies beside the program |
+
+A single file that unpacks its shared libraries at first start is not offered.
+
+**Cross-compiling needs only a target setting.** The toolchain carries what each target needs as data: musl built for each Linux target, and the list of glibc's names. A call into a Windows system DLL needs only the names in its `extern` declaration, and a shared library of another system only the file's name in its package. One case does not cross: a `.lib` built with Microsoft's compiler that wants Microsoft's static runtime links only on Windows.
+
+**The linker.** The toolchain has a linker of its own, written in Sendurel. It links every target, and signs a program for macOS itself.
+
+- The variable `SNDL_LINKER=lld` makes LLVM's lld link in its place.
+- lld is the program `SNDL_LLD` names, or `ld.lld`, `lld-link` or `ld64.lld` on the path.
+- musl for a static Linux program is carried under `vendor/`. `SNDL_MUSL` names another folder of it.
+
+**macOS.** A program for macOS is linked by the tool and signed ad hoc, with the hardened runtime. It runs on the Mac that built it and on others, but it carries no name of a developer.

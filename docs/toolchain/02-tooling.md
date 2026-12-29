@@ -1,0 +1,241 @@
+# Tooling
+
+One program provides every tool as a subcommand. It is called `sndl`, after the name of the language.
+
+The compiler, formatter, test runner and package manager share one front end, and the planned language server will too. A single program means they always agree about the language, there is one version to install and pin, and each part can still be run on its own in a build pipeline.
+
+| Area | Commands | What they do |
+| --- | --- | --- |
+| Project | `new`, `init` | Create a package |
+| Build | `check`, `build`, `run`, `clean` | Type-check the package's `src/`, or the file it is given; build for a target (`--target linux-x64-glibc`) and mode; build and run |
+| Interpreter | `repl`, `eval` | An interactive prompt; run a file or an expression without building |
+| Test | `test`, `bench` | Run the tests of a package or a file; replay a seed; compare results with `baselines/`, and take new ones with `--accept`; run benchmarks |
+| Source | `fmt`, `fix`, `doc` | Format; apply automated migrations; build documentation |
+| Inspect | `api`, `explain`, `imports`, `expand` | Print or compare the exported surface; show why a function needs an effect or has an exit; show a file's effective imports; show generated code |
+| Dependencies | `add`, `remove`, `update`, `tree`, `why`, `vendor` | Change and resolve dependencies; show the graph; show the path to one package; copy dependencies into the repository |
+| Trust | `audit`, `approve` | List grants and effects across the tree with known advisories; approve a new grant into the lockfile |
+| Registry | `search`, `publish`, `yank` | Find packages; publish a release; hide a bad one |
+| Toolchain | `toolchain`, `targets`, `config` | Install and pin a toolchain version; add targets; select a distribution; show and change the tool's settings |
+| Editors | `lsp`, `debug` | The language server; the debugger |
+| Deploy | `package` | Bundle an app and generate its service registration |
+
+These commands are there: `new`, `init`, `check`, `build`, `run`, `clean`, `eval`, `test`, `fmt`, `add`, `config`, `version` and `help`. The others are planned, and [the roadmap](../roadmap.md) says in short what each version brings.
+
+**The language server** is planned. It is the same program, started as `sndl lsp`. The editor and the compiler therefore share one front end and cannot disagree. An editor extension is a thin launcher for it and is distributed separately.
+
+**Tests by name or by tag**, and a report of what the tests cover, are planned. `sndl test` runs every test block of what it is given.
+
+**Finding copies.** `sndl run --copies` runs the program and, when `main` has ended, writes to standard error the lines that copied a value because something else held it: a list, a map, a text or a record that was changed. It lists the ten lines with the most bytes, and how often each copied.
+
+```
+sndl run --copies src/app/main.sndl
+```
+
+- A list written in the source, as `[1, 2, 3]`, is part of the program file. The first change of one copies it.
+- A line is one of the program or of a package it depends on. A copy inside the standard library counts for the line that called it.
+- A program that ends by a bug, by `quit` or by a signal writes no list.
+- The program is built apart from the one without `--copies`, and runs a little slower.
+
+**Running without a build.** `sndl eval` runs a program on the interpreter of the Sequent form. With `-e` it takes an expression and prints its value.
+
+```
+sndl eval
+sndl eval src/app/main.sndl -- in.txt
+sndl eval -e '[1, 2].map(x => x * 2)'
+```
+
+**The debugger** is planned. `sndl debug` runs the program in the interpreter of the sequent form and speaks the Debug Adapter Protocol to the editor. This is the first debugger: the interpreter knows every type, handler and task. Debug data for native code comes after it: DWARF on Linux, and on Windows CodeView records in the objects, from which the linker writes a `.pdb` file beside the program.
+
+**The model of a declaration.** `sndl doc --json` writes one model of every declaration: its name, signature, effects, exits and doc comment. The document site, the editor and `sndl doc` itself read it. It comes in version 0.2, and its format may change with any release until version 1.0. The fields are not designed.
+
+**Document pages in the registry** are planned. The registry builds the pages of a package from its archive alone: the hand-written pages of `docs/`, and the declarations with their doc comments from the binary form. It runs no code and no compiler.
+
+**Shared behavior**
+
+- `check`, `build`, `test` and `clean` work on one package or on a whole workspace. `run` and `eval` take one package, and `add` works on the package of the working folder.
+- The exit codes are the same for every command, for build pipelines and for agents. An option `--json` on every command is planned.
+- An option that a command does not take, one with no value, and one word more than it takes are wrong use, and nothing is done. For an option it does not have, the message lists those it takes.
+- `sndl help` prints the commands and the options, and so does `--help` after a command.
+- `sndl --version`, or `sndl version`, prints the version, the commit and the target. A tool built from the source does not know its commit.
+- No command runs code from a dependency during a build, apart from compile-time code, which has no effects. There are no build scripts and no install hooks.
+- `fmt` has no options for the layout. There is one layout, described below.
+- `--offline` uses only the lockfile and the cache. A package that is not there is an error.
+- `--locked` stops when `package.lock` is missing or does not fit the manifests, in place of writing it. A build on a server uses it, so it builds what was committed.
+- The manifest pins the toolchain version, and the tool fetches and uses that version. The same number covers the standard library, so standard packages are not listed as dependencies. Not in version 0.1: a build refuses the key, as [The manifest](04-manifest.md) says.
+
+```
+[package]
+toolchain = "1.4"
+```
+
+| Exit code | Says |
+| --- | --- |
+| 0 | All is well |
+| 1 | A mistake was found: a message of the checker, a test that fails, a file `fmt --check` would change, or an input that is not there |
+| 2 | Wrong use of the command |
+| 101 | The program that `run` or `eval` ran ended in a bug |
+
+Else `run` and `eval` end with the exit code of the program.
+
+**The layout**
+
+`sndl fmt` puts the source files of a package, or the files it is given, in the one layout, and prints the name of each file it changed. `sndl fmt --check` changes nothing: it prints the files that would change and exits with 1 when there is one.
+
+```
+sndl fmt
+sndl fmt src/app/main.sndl
+sndl fmt --check
+```
+
+It enforces no line width and does not rewrap lines: where a long line breaks is the author's choice. It decides how far in each line starts, and the blanks inside a line.
+
+```
+fn send(to: List<Str>,
+        text: Str): Int
+    | refused
+    needs Net =
+  if (to.isEmpty
+      or text.isEmpty) then
+    exit refused
+  post(server, to,
+    encode(text))
+```
+
+- A block goes two further in than the line that opens it.
+- A line that continues a statement goes two further in. In a signature and in the header of an `if`, a `while`, a `for` or a `match` it goes four, to stand apart from the block below.
+- In brackets, a wrapped argument or list item goes two further in than the line of the bracket. Parameters, fields and the parts of a pattern stand under the first one, when it follows the bracket on its line.
+- A binary operator has one blank on each side. A range, a unary sign, a dot and the inside of brackets have none.
+- A comment at the end of a line comes after two blanks.
+- Arrows, `=` and end-of-line comments that are lined up on neighboring lines stay lined up.
+- There is one empty line at most, and none at the start of a block. A file ends with one line feed.
+- Imports are sorted: `std/` first, then other groups, then the package's own modules. An empty line between imports keeps them apart. The names in braces are sorted too.
+- An import nothing in the file uses is removed. A type stays when one of its cases or operations is used, and an import stays when its module is not found.
+- In a doc comment, the lines that go on with a tag stand two further in than the tag. The lines of one tag move together.
+- The words of a comment and the value of a text are never changed.
+- A file with a syntax mistake is left as it is, with its messages.
+- Folders named `out` and `data`, and those with a dot in their name, are passed over.
+
+**The settings file**
+
+The tool reads one file of settings for each user, `config.toml`, in TOML. It holds what belongs to a machine or a person: where things are kept, how much room they take, how output looks. It holds nothing that changes the program a build makes: every build input is in the manifest.
+
+```
+# ~/.config/sndl/config.toml
+[cache]
+max-size = "4 GB"
+
+[new]
+group = "acme"
+```
+
+- The file is `$XDG_CONFIG_HOME/sndl/config.toml`, else `~/.config/sndl/config.toml`, on Linux and macOS, and `%APPDATA%\sndl\config.toml` on Windows. `SNDL_CONFIG` names another file; set to an empty text, no file is read.
+- There is no settings file in a project and none for the whole machine.
+- A flag wins over an environment variable, which wins over the file, which wins over the default.
+- The variable of a key is `SNDL_`, the table and the key, in capitals, with `_` for `.` and `-`: `cache.max-size` is `SNDL_CACHE_MAX_SIZE`.
+- A key the tool does not know is a warning, and the key is skipped, since every toolchain on the machine reads the one file. A value of the wrong type is an error.
+- A path is absolute or starts with `~/`.
+
+| Key | Values | Default | Says |
+| --- | --- | --- | --- |
+| `cache.dir` | a path | by system | The folder of the shared cache |
+| `cache.max-size` | a size, or `0` | `"2 GB"` | The size the cache is pruned to. `0` is no limit |
+| `term.color` | `auto`, `always`, `never` | `auto` | Color in messages. `auto` is color on a terminal. The tool reads the setting, and its messages have no color yet |
+| `new.group` | a group | none | The group `sndl new` and `sndl init` give a bare name. With none, `init` takes `local` and `new` wants a group |
+| `new.license` | a license | none | The `license` key `sndl new` writes |
+
+A size is a number and a unit. `KB`, `MB` and `GB` count in thousands, `KiB`, `MiB` and `GiB` in 1024s. A bare whole number is bytes.
+
+`sndl config` shows every setting, its value and where the value comes from. `set` and `unset` change the file and keep its comments, and `path` prints where the file is.
+
+```
+sndl config
+sndl config cache.max-size
+sndl config set cache.max-size "4 GB"
+sndl config unset cache.max-size
+sndl config path
+```
+
+Some variables are not settings. The tool starts from three of them: `SNDL_CONFIG`, `SNDL_HOME` for the folder of the toolchain, and `SNDL_OUT` for the build folder.
+
+These are for work on the toolchain itself:
+
+| Variable | Does |
+| --- | --- |
+| `SNDL_KEEP_OBJECTS` | Keeps the object files beside the program |
+| `SNDL_NOT_BUILT` | With `run`, builds a program that reaches something native code does not have, which is then a bug where it runs |
+| `SNDL_LINKER` | With `lld`, links with an lld of the machine |
+| `SNDL_LLD` | Names that lld |
+| `SNDL_MUSL` | Names another folder of musl |
+| `SNDL_LINK_MAP` | Names a file for the map of a Linux link |
+
+`run` and `test` start what they build, so they take the machine's own target. With `SNDL_RUNNER` they take another: its words are the command that runs such a program, and the program is its last argument.
+
+```
+SNDL_RUNNER=qemu-aarch64 sndl test \
+  --target linux-arm64-musl
+```
+
+**The build folder.** Everything a build or a test run produces goes under `out/` in the project.
+
+```
+out/
+  bin/app
+  debug/app
+  test/
+  received/
+```
+
+- `out/bin/` holds the programs built for release, and `out/debug/` those built for debug. Beside a program is only `<name>.notices.txt`, the license texts it owes.
+- `out/test/` holds the runners `sndl test` builds, and `out/received/` the results that differ from `baselines/`.
+- Lowering happens in memory. Nothing intermediate is written.
+- An option `--emit core,sequent` is planned. It writes the dump of core and the text of the sequent form, one file for each source file, under `out/emit/`.
+- The intermediate code of dependencies and the native objects stay in the shared cache.
+- `out/` is not committed. `clean` removes it. With `SNDL_OUT` set it removes only `bin`, `debug`, `test` and `received` of that folder, and the folder itself when nothing else is in it.
+
+**Errors in dependencies**
+
+- An error of the checker in a package the program depends on stops `build`, `run`, `test` and `check`, as one in its own files does. The message names the file of the dependency.
+- Warnings of a dependency are not shown. They are for the people who write it.
+- The packages of `std/` are not checked again. They come with the compiler.
+
+**Package manager**
+
+- The manifest states intent. The lockfile records exact versions, content hashes, approved grants and effect limits.
+- A build contains one copy of each package per major version. Two copies of a type would break the rule that a given has one meaning.
+- `update` is planned. It picks the highest compatible versions, and the lockfile then fixes them. The computed version check makes "compatible" a verified claim.
+- A package comes from a git tag or commit, or a local path. The registry is planned, with private registries and mirrors.
+- Package names carry their owner, as in `acme/billing`, which limits name squatting and look-alike names.
+- A published version will never change. `yank` hides a release from new resolutions without removing it.
+- The cache is addressed by content and shared between projects. It is one folder per user: the one the setting `cache.dir` names, else `$XDG_CACHE_HOME/sndl` or `~/.cache/sndl` on Linux, `~/Library/Caches/sndl` on macOS and `%LOCALAPPDATA%\sndl\cache` on Windows. It holds a native object for each module, keyed by the compiler, the target, the surfaces the module reads and its own code, so a change inside a body builds one object again. It also holds the form of each module, so a build lowers again only the modules whose source, or the source of a module they read, changed; a mark for each module of a dependency that the checker found right; and an index of each build, so a build with no change links the last one's objects and checks nothing. Past the size `cache.max-size` gives, 2 GB unless set, a build removes the entries used longest ago. `--no-cache` builds without it. A registry or a team cache that serves compiled objects, keyed by compiler version, target and flags, is planned.
+
+**Adding a dependency**
+
+```
+sndl add --git https://example.org/csv
+sndl add acme/csv --tag v1.3.0
+sndl add acme/money --path ../money
+sndl add acme/csv --allow Fs,Clock
+sndl add ext/events
+```
+
+`sndl add` writes a line into the `package.toml` of the working folder, keeps its comments, and prints the line. It finds the package first and updates the lockfile, so a line that does not work is not written.
+
+- `--git` takes an address, and `--tag` or `--rev` what to build. With neither, it takes the tag of the highest version, as `v1.2.0` or `1.2.0`.
+- `--path` takes a folder, relative to the working folder.
+- A name of the group `ext` with neither is an extended package that came with the toolchain. Its line is a version alone, the first two numbers of the one that is there.
+- With no name, the name is the one of the library found there. A repository with several needs the name.
+- `--allow` and `--grant` take names joined by commas. `--version` writes a `version` beside the rest. `--dev` writes under `[dev-dependencies]`.
+- For a package that has a line, it changes what the command names and keeps the rest.
+- It allows no effect by itself. A build names the effects a package needs and the line does not allow.
+
+**Sources from git** are in the cache, under `git/`: a folder for each repository, and in it one for each commit. They are not counted in `cache.max-size` and not removed by a build. `--no-cache` still uses them.
+
+**What `publish` checks.** The command is planned.
+
+- The version number against the exported surface of the previous release.
+- That the declared grants and effects match the code.
+- That the intermediate code verifies.
+- That tests and documentation examples pass.
+- A signature that ties the release to its publisher.
+
+**Extending the tool** is planned. `sndl name` then runs a program called `sndl-name` if one is installed. Such a program is an ordinary executable with no special trust.
