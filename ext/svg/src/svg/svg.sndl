@@ -1,0 +1,280 @@
+// ext/svg/src/svg/svg.sndl
+//! SVG drawings: read, changed as XML, and drawn
+//! as pictures. A drawing may come from anyone:
+//! it names no file and no address that is opened,
+//! and what it may cost has a limit.
+
+import std/xml
+import std/xml { Xml }
+import ext/image { Image }
+import ext/image.draw { Canvas, Mask, Transform }
+import ext/image.draw { image as shown, still }
+
+/// An SVG drawing.
+pub opaque data Drawing = (
+  top: Xml,
+  wide: Float,
+  high: Float,
+  sheets: List<Sheet>,
+  // how many names the selectors have
+  rules: Int,
+  // the elements that others name
+  named: Map<Str, Named>,
+  left: List<Str>,
+)
+
+// An element with an `id`, the style around it, and
+// what 100% stands for where it is written.
+data Named = (x: Xml, outer: Style,
+              view: (Float, Float))
+
+/// The namespace of the elements of SVG.
+pub let space: Str = "http://www.w3.org/2000/svg"
+
+/// How much work a drawing may be. A small file can
+/// ask for very much, by using one part many times.
+pub data Limits = (
+  /// The most that is read: 1 for each step of a
+  /// path and at least 4 for an element, as often as
+  /// it is drawn. Long attributes and many rules
+  /// of style count too.
+  parts: Int,
+  /// The most pixels that are painted, as often as
+  /// they are. A mask or a group with an opacity
+  /// takes a whole picture, a line about 16 for
+  /// each row that it goes through, and a dash
+  /// 1,600.
+  pixels: Int,
+)
+
+/// The limits that a call takes when none are given:
+/// 4 million parts, and 536,870,912 pixels.
+pub let defaultLimits: Limits =
+  Limits(4_000_000, 1 << 29)
+
+// ---- reading
+
+/// Reads a drawing.
+///
+/// @param(text) The text of an SVG file.
+/// @returns The drawing.
+/// @exit(bad) The text is not XML, or its root is
+///   not `svg`. A mistake in an attribute is not an
+///   error: the attribute then counts as missing.
+pub fn parse(text: Str): Drawing | bad: ParseError =
+  from(xml.parse(text))
+
+/// Reads a drawing from the bytes of a file, in any
+/// encoding that `std/xml` knows.
+///
+/// @param(data) The bytes of an SVG file.
+/// @returns The drawing.
+/// @exit(bad) As for `parse`.
+pub fn decode(data: Bytes): Drawing
+    | bad: ParseError =
+  parse(xml.decodeBytes(data))
+
+/// The drawing of an element that was made or
+/// changed with `std/xml`.
+///
+/// @param(root) An element `svg`.
+/// @returns The drawing.
+/// @exit(bad) The element is not `svg`, or it has
+///   far too many rules of style.
+pub fn from(root: Xml): Drawing | bad: ParseError =
+  if root.name.local != "svg" or not isSvg(root) then
+    exit bad(Invalid("the root is not svg", 0))
+  let (wide, high) = sizeOf(root)
+  var r = Reading([], [:], [], 0, 0)
+  findSheets(root, !r)
+  let rules = r.sheets
+    .map(s => 1 + s.classes.size).sum
+  if rules * r.elements > 50_000_000 then
+    exit bad(Invalid("too many rules of style", 0))
+  let box = boxOf(root)
+  let view = match box
+    Some(v) => (v.width, v.height)
+    None => (wide, high)
+  r.sheets = r.sheets.sortBy(weight)
+  findNamed(root, plainStyle, view, !r)
+  Drawing(root, wide, high, r.sheets, rules,
+    r.named, r.left)
+
+data Reading = (
+  sheets: List<Sheet>,
+  named: Map<Str, Named>,
+  left: List<Str>,
+  elements: Int,
+  // what the sheets say of all elements together
+  ruled: Int,
+)
+
+// An element of another namespace is none of ours. A
+// file with no namespace at all is taken as SVG.
+fn isSvg(x: Xml): Bool =
+  x.name.space.isEmpty or x.name.space == space
+
+fn leftOut(r: !Reading, name: Str) =
+  if not r.left.any(n => n == name) then
+    r.left .= push(name)
+
+fn findSheets(x: Xml, r: !Reading) =
+  r.elements += 1
+  if x.name.local == "style" and isSvg(x) then
+    let (sheets, all) = sheetOf(xml.text(x))
+    r.sheets = r.sheets + sheets
+    if not all then leftOut(!r, "style")
+  for n in x.nodes
+    if n is Element(inner) then
+      findSheets(inner, !r)
+
+fn findNamed(x: Xml, outer: Style,
+             view: (Float, Float), r: !Reading)
+    | bad: ParseError =
+  if not isSvg(x) then return
+  let look = lookOf(x, r.sheets, outer, across(view))
+  r.ruled += look.ruled
+  if r.ruled > 5_000_000 then
+    exit bad(Invalid("too many rules of style", 0))
+  let id = plainAttr(x, "id")
+  if not id.isEmpty and not r.named.has(id) then
+    r.named[id] = Named(x, outer, view)
+  let tag = x.name.local
+  match tag
+    "text" | "image" | "pattern"
+      | "foreignObject" | "animate"
+      | "animateTransform" | "animateMotion"
+      | "set" => leftOut(!r, tag)
+    _ => ()
+  let filter = plainAttr(x, "filter")
+  if not filter.isEmpty and filter != "none" then
+    leftOut(!r, "filter")
+  for s in saidIn(plainAttr(x, "style"))
+    if (s.name == "filter" and s.value != "none")
+        or (s.name == "mix-blend-mode"
+          and s.value != "normal") then
+      leftOut(!r, s.name)
+  let inside = viewIn(x, view, look.style.letters)
+  for n in x.nodes
+    if n is Element(inner) then
+      findNamed(inner, look.style, inside, !r)
+
+// What 100% stands for inside of an element.
+fn viewIn(x: Xml, view: (Float, Float), em: Float)
+    : (Float, Float) =
+  let tag = x.name.local
+  if boxOf(x) is Some(v) then
+    match tag
+      "svg" | "symbol" | "marker" =>
+        return (v.width, v.height)
+      _ => return view
+  if tag != "svg" then return view
+  let (w, h) = view
+  (lengthAt(x, "width", Scale(w, em)) orelse w,
+    lengthAt(x, "height", Scale(h, em)) orelse h)
+
+// The size by the attributes. A side that is missing
+// follows from the `viewBox`.
+fn sizeOf(root: Xml): (Float, Float) =
+  let box = boxOf(root)
+  fn side(name: Str): Option<Float> =
+    let text = plainAttr(root, name)
+    if text.contains("%") then return None
+    let n = length(text, Scale(0.0, 16.0))
+      on none => return None
+    if n > 0.0 then Some(n) else None
+  let ratio = match box
+    Some(v) if v.width > 0.0 and v.height > 0.0 =>
+      v.width / v.height
+    _ => 0.0
+  match (side("width"), side("height"))
+    (Some(w), Some(h)) => (w, h)
+    (Some(w), None) =>
+      (w, if ratio > 0.0 then w / ratio else 150.0)
+    (None, Some(h)) =>
+      (if ratio > 0.0 then h * ratio else 300.0, h)
+    _ => match box
+      Some(v) if ratio > 0.0 => (v.width, v.height)
+      _ => (300.0, 150.0)
+
+/// The element at the top. With `std/xml` it can be
+/// searched, changed and written.
+///
+/// @param(d) The drawing.
+/// @returns The element `svg`.
+pub fn root(d: Drawing): Xml = d.top
+
+/// How wide the drawing asks to be, in pixels.
+///
+/// @param(d) The drawing.
+/// @returns The width.
+pub fn width(d: Drawing): Float = d.wide
+
+/// How high the drawing asks to be, in pixels.
+///
+/// @param(d) The drawing.
+/// @returns The height.
+pub fn height(d: Drawing): Float = d.high
+
+/// What the drawing has that is not drawn, as
+/// `"text"` or `"filter"`. A filter is left out, and
+/// not what it stands on.
+///
+/// @param(d) The drawing.
+/// @returns The names, each of them once.
+pub fn notDrawn(d: Drawing): List<Str> = d.left
+
+// ---- drawing
+
+/// The drawing as a picture, on a clear ground.
+///
+/// @param(d) The drawing.
+/// @param(width) The pixels of a row. With 0, they
+///   follow from the height, or from the size that
+///   the drawing asks for.
+/// @param(height) The rows, with 0 in the same way.
+/// @param(limits) How much work it may be.
+/// @returns The picture.
+/// @exit(tooLarge) The drawing is above a limit.
+pub fn image(d: Drawing, width: Int = 0,
+             height: Int = 0,
+             limits: Limits = defaultLimits): Image
+    | tooLarge =
+  assert width >= 0 and height >= 0
+  let (w, h) =
+    if width > 0 and height > 0 then (width, height)
+    else if width > 0 then
+      (width, pixels(width.toFloat / d.wide * d.high))
+    else if height > 0 then
+      (pixels(height.toFloat / d.high * d.wide), height)
+    else (pixels(d.wide), pixels(d.high))
+  // this also keeps the product in an Int
+  if w > smaller(limits.pixels, heldLimit) / h then exit tooLarge
+  var c = Canvas.clear(w, h)
+  drawAt(!c, d, still, w.toFloat, h.toFloat, limits,
+    w, h)
+  (&c).shown
+
+fn pixels(side: Float): Int | tooLarge =
+  let n = side.ceil.truncate
+    on overflow => exit tooLarge
+  larger(1, n)
+
+/// Draws on a canvas, over what is there.
+///
+/// @param(c) The canvas.
+/// @param(d) The drawing.
+/// @param(x) Where its left side goes.
+/// @param(y) Where its top goes.
+/// @param(width) How wide it becomes.
+/// @param(height) How high it becomes.
+/// @param(limits) How much work it may be.
+/// @exit(tooLarge) The drawing is above a limit. A
+///   part of it may be on the canvas.
+pub fn draw(c: !Canvas, d: Drawing, x: Float,
+            y: Float, width: Float, height: Float,
+            limits: Limits = defaultLimits)
+    | tooLarge =
+  let (w, h) = sides(&c)
+  drawAt(!c, d, Transform.move(x, y), width, height,
+    limits, w, h)
