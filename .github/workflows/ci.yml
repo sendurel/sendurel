@@ -1,0 +1,316 @@
+# .github/workflows/ci.yml
+# tools/ci/README.md says what each job does.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  # a branch with no pull request, by hand
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  REPO: ${{ github.repository }}
+
+jobs:
+  # the tool from the kept compiler, to a fixed point
+  tool:
+    if: github.repository == 'sendurel/sendurel'
+    name: tool ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix: &targets
+        include:
+          - { target: linux-x64-musl, os: ubuntu-24.04 }
+          - { target: linux-x64-glibc, os: ubuntu-24.04 }
+          - { target: linux-arm64-musl, os: ubuntu-24.04-arm }
+          - { target: linux-arm64-glibc, os: ubuntu-24.04-arm }
+          - { target: windows-x64, os: windows-2025 }
+          - { target: windows-arm64, os: windows-11-arm }
+          - { target: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env: &job-env
+      TARGET: ${{ matrix.target }}
+      # Python on Windows may run under emulation and
+      # not name the processor
+      SNDL_HOST: ${{ startsWith(matrix.target, 'linux') && '' || matrix.target }}
+      # Python on Windows writes and reads another
+      # encoding when nobody says so
+      PYTHONUTF8: 1
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - &temp
+        # its own is a short name, RUNNER~1, on another
+        # drive than the repository
+        name: A folder for temporary files on Windows
+        if: runner.os == 'Windows'
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - &lld
+        # the tool links by itself; SNDL_LINKER=lld
+        # tries lld when a program does not start
+        name: LLVM's linker for macOS, to compare
+        if: runner.os == 'macOS'
+        run: |
+          brew install lld
+          echo "SNDL_LLD=$(brew --prefix lld)/bin/lld" >> "$GITHUB_ENV"
+      # while the repository is private, its releases
+      # need a token
+      - name: The kept compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/ci/kept.sh "$TARGET"
+      - name: The tool, to a fixed point
+        run: tools/ci/tool.sh "$TARGET"
+      - &shadow-says
+        # Linux on x64: whether the machine has one
+        name: The shadow stack of this machine
+        if: ${{ !cancelled() }}
+        run: tools/ci/shadow.sh
+      # an artifact keeps no modes, so it is packed. In
+      # Git Bash `sndl` finds sndl.exe too, so the target
+      # says the name
+      - name: Pack the tool
+        run: |
+          case "$TARGET" in windows-*) EXE=.exe ;; *) EXE="" ;; esac
+          tar -cf tool.tar -C out/ci "sndl$EXE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tool-${{ matrix.target }}
+          path: tool.tar
+          retention-days: 3
+          if-no-files-found: error
+
+  # the suite and the tests of each package
+  suite:
+    needs: tool
+    # one target that fails does not stop the others
+    if: ${{ !cancelled() && github.repository == 'sendurel/sendurel' }}
+    name: suite ${{ matrix.target }} ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - linux-x64-musl
+          - linux-x64-glibc
+          - linux-arm64-musl
+          - linux-arm64-glibc
+          - windows-x64
+          - windows-arm64
+          - macos-arm64
+        part: [1/2, 2/2]
+        include:
+          - { target: linux-x64-musl, os: ubuntu-24.04 }
+          - { target: linux-x64-glibc, os: ubuntu-24.04 }
+          - { target: linux-arm64-musl, os: ubuntu-24.04-arm }
+          - { target: linux-arm64-glibc, os: ubuntu-24.04-arm }
+          - { target: windows-x64, os: windows-2025 }
+          - { target: windows-arm64, os: windows-11-arm }
+          - { target: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env: *job-env
+    steps:
+      - *checkout
+      - *temp
+      - *lld
+      - &tool-download
+        uses: actions/download-artifact@v8
+        with:
+          name: tool-${{ matrix.target }}
+      - &tool-unpack
+        name: Unpack the tool
+        run: |
+          mkdir -p out/ci
+          tar -xf tool.tar -C out/ci
+          case "$TARGET" in windows-*) EXE=.exe ;; *) EXE="" ;; esac
+          SNDL=$PWD/out/ci/sndl$EXE
+          "$SNDL" --version
+          echo "SNDL=$SNDL" >> "$GITHUB_ENV"
+      # tests/lang is one target of over 300 files
+      - name: The suite
+        env:
+          LIMIT: 1800
+        # one target keeps freed memory and fills it, so
+        # a later use of it stops the program
+        run: |
+          if [ "$TARGET" = linux-x64-glibc ]; then export SNDL_POISON=1; fi
+          sh tests/check-suite.sh --target "$TARGET" --part ${{ matrix.part }}
+      - name: The programs that must not compile, and the messages
+        if: ${{ !cancelled() }}
+        run: sh compiler/check/scripts/check-outcomes.sh --part ${{ matrix.part }}
+      # each job may get another machine, and some have
+      # no shadow stack, so each one tries
+      - &shadow
+        name: The shadow stack, where the machine has one
+        if: ${{ !cancelled() }}
+        run: tools/ci/shadow.sh check
+
+  # the release archive, made and used on its target
+  archive:
+    needs: tool
+    if: ${{ !cancelled() && github.repository == 'sendurel/sendurel' }}
+    name: archive ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix: *targets
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env: *job-env
+    steps:
+      - *checkout
+      - *temp
+      - *lld
+      - *tool-download
+      - *tool-unpack
+      - name: Make the archive
+        run: dist/release/make-archive.sh --target "$TARGET" --tool "$SNDL"
+      - *shadow-says
+      - name: Use it as a new user does
+        run: dist/release/try-archive.sh out/release/sendurel-*-"$TARGET".[tz]* "$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: archive-${{ matrix.target }}
+          path: out/release/sendurel-*
+          retention-days: 14
+          if-no-files-found: error
+
+  # the checks of the tool and the build that one
+  # system is enough for
+  checks:
+    needs: tool
+    if: ${{ !cancelled() && github.repository == 'sendurel/sendurel' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TARGET: linux-x64-musl
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v8
+        with:
+          name: tool-linux-x64-musl
+      - *tool-unpack
+      - *shadow-says
+      - name: The source is in the layout of `sndl fmt`
+        run: bash tools/ci/fmt.sh
+      - name: THIRD-PARTY-NOTICES names what the archives carry
+        if: ${{ !cancelled() }}
+        run: python3 dist/release/stage.py --notices --check
+      - name: tests/list.md is the list of the programs
+        if: ${{ !cancelled() }}
+        run: python3 tests/list.py --check
+      - if: ${{ !cancelled() }}
+        run: bash cli/scripts/check-tests.sh
+      - if: ${{ !cancelled() }}
+        run: bash cli/scripts/check-fmt.sh
+      - if: ${{ !cancelled() }}
+        run: bash cli/scripts/check-notices.sh
+      - if: ${{ !cancelled() }}
+        run: sh cli/scripts/check-packages.sh
+      - if: ${{ !cancelled() }}
+        run: bash cli/scripts/check-ext.sh
+      - if: ${{ !cancelled() }}
+        run: bash cli/scripts/check-ready.sh
+      - if: ${{ !cancelled() }}
+        run: bash compiler/build/scripts/check-cache.sh
+
+  # the checks of the compiler's libraries that no
+  # test block has. The tool is the same on every
+  # target, so it runs on one
+  internals:
+    needs: tool
+    if: ${{ !cancelled() && github.repository == 'sendurel/sendurel' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TARGET: linux-x64-musl
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v8
+        with:
+          name: tool-linux-x64-musl
+      - *tool-unpack
+      # llvm-mc, which the encoders are compared with
+      - run: sudo apt-get update && sudo apt-get install -y llvm
+      - run: bash tools/ci/internals.sh
+      - *shadow
+
+  # the instructions the compiler takes, against the
+  # approved counts
+  speed:
+    needs: tool
+    if: ${{ !cancelled() && github.repository == 'sendurel/sendurel' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TARGET: linux-x64-musl
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v8
+        with:
+          name: tool-linux-x64-musl
+      - *tool-unpack
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: bash compiler/speed/scripts/check-speed.sh
+      - *shadow-says
+
+  # the one check a branch rule has to name
+  all:
+    needs: [tool, suite, archive, checks, internals, speed]
+    if: ${{ always() && github.repository == 'sendurel/sendurel' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for r in $RESULTS; do [ "$r" = success ]; done
+
+  # a tag v<version> makes a draft of a release with
+  # the seven archives. A person publishes it.
+  release:
+    needs: all
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: archives
+      - name: The version is the tag's, and seven files are there
+        run: |
+          v=$(sed -n 's/^version *= *"\(.*\)"/\1/p' cli/package.toml | head -1)
+          [ "v$v" = "$GITHUB_REF_NAME" ]
+          cd archives
+          cat ./*.sha256 > SHA256SUMS
+          rm ./*.sha256
+          sha256sum --check --strict SHA256SUMS
+          [ "$(wc -l < SHA256SUMS)" -eq 7 ]
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Sendurel ${GITHUB_REF_NAME#v}" --generate-notes archives/*
