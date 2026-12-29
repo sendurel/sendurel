@@ -1,0 +1,310 @@
+// ext/template/src/template/fill.sndl
+// Filling a template with the values of a program.
+
+import std/core.codec {
+  Coding, coding, kind, plain, plainOptions,
+}
+import std/encoding.text { urlEncode }
+import std/json
+
+// The value as a tree, with a None in it as
+// nothing, so that its name is known.
+fn plainWithNothing<T>(value: T): Plain
+    needs Codec<T> =
+  with Coding =
+    coding(plainOptions with (none: WriteNull))
+  plain(value)
+
+// a value a loop gives a name
+data Turn = (
+  name: Str,
+  value: Plain,
+  key: Option<(Str, Str)>,
+  index: Int,
+  size: Int)
+
+// where the filling is
+data Place = (
+  template: TextTemplate,
+  source: Source,
+  top: Map<Str, Plain>,
+  turns: List<Turn>,
+  depth: Int)
+
+fn fill(t: TextTemplate, value: Plain): Str
+    | bad: TemplateError =
+  let fields = match value
+    PFields(fs) => fs
+    _ => bug("render: {kind(value)} has no names")
+  var top: Map<Str, Plain> = [:]
+  for (k, v) in fields
+    top[k] = v
+  var out: List<Str> = []
+  fillParts(Place(t, t.main, top, [], 0),
+    t.main.parts, !out)
+  out.join("")
+
+fn stop(p: Place, at: Int, message: Str): Never
+    | bad: TemplateError =
+  exit bad(mistake(message, p.source.name,
+    p.source.text, at))
+
+fn fillParts(p: Place, parts: List<Part>,
+             out: !List<Str>) | bad: TemplateError =
+  for part in parts
+    match part
+      Words(s) => out .= push(s)
+      Put(e, raw, at) =>
+        let s = textOf(p, valueOf(p, e), at)
+        let safe = raw or p.template.escaping == EscapeNone
+        let said = if safe then s else escapeHtml(s)
+        out .= push(said)
+      If(test, yes, no) =>
+        let on = isTrue(valueOf(p, test))
+        fillParts(p, if on then yes else no, !out)
+      Each(key, name, of, body, none, at) =>
+        let turns =
+          turnsOf(p, key, name, valueOf(p, of), at)
+        if turns.isEmpty then fillParts(p, none, !out)
+        for turn in turns
+          let inner = p with (turns: [turn, ..p.turns])
+          fillParts(inner, body, !out)
+      Include(name, at) =>
+        if p.depth >= maxDepth then
+          stop(p, at,
+            "included more than {maxDepth} deep")
+        let s = p.template.others.get(name) orelse
+          bug("an include was not read")
+        fillParts(p with (source: s, depth: p.depth + 1),
+          s.parts, !out)
+
+fn turnsOf(p: Place, key: Option<Str>, name: Str,
+           value: Plain, at: Int): List<Turn>
+    | bad: TemplateError =
+  match (value, key)
+    (PNothing, _) => []
+    (PItems(xs), None) =>
+      xs.indexed.map(((i, x)) =>
+        Turn(name, x, None, i, xs.size)).toList
+    (PFields(fs), Some(k)) =>
+      fs.indexed.map(((i, (said, x))) =>
+        Turn(name, x, Some((k, said)), i, fs.size)).toList
+    (PItems(_), Some(_)) =>
+      stop(p, at, "a list gives one name to a `for`")
+    (PFields(_), None) =>
+      stop(p, at, "a record gives two names to a `for`")
+    _ => stop(p, at, "a `for` goes over a list, not {kind(value)}")
+
+// `if` asks whether something is there
+fn isTrue(v: Plain): Bool =
+  match v
+    PNothing | PFlag(false) | PText("") => false
+    PItems([]) | PFields([]) => false
+    _ => true
+
+fn textOf(p: Place, v: Plain, at: Int): Str
+    | bad: TemplateError =
+  match v
+    PNothing => ""
+    PFlag(b) => "{b}"
+    PWhole(n) => "{n}"
+    PWide(s) => s
+    PNumber(x) => "{x}"
+    PText(s) => s
+    _ => stop(p, at, "{kind(v)} cannot be written as it is")
+
+fn valueOf(p: Place, e: Expr): Plain
+    | bad: TemplateError =
+  match e
+    Fixed(v) => v
+    Name(name, soft, at) => named(p, name, soft, at)
+    Field(of, name, soft, at) =>
+      fieldOf(p, valueOf(p, of), name, soft, at)
+    Item(of, key, soft, at) =>
+      itemOf(p, valueOf(p, of), valueOf(p, key), soft, at)
+    Not(a) => PFlag(not isTrue(valueOf(p, a)))
+    Both(a, b) =>
+      PFlag(isTrue(valueOf(p, a)) and isTrue(valueOf(p, b)))
+    Either(a, b) =>
+      PFlag(isTrue(valueOf(p, a)) or isTrue(valueOf(p, b)))
+    Compare(op, a, b, at) =>
+      PFlag(compare(p, op, valueOf(p, a), valueOf(p, b), at))
+    Piped(of, name, args, at) =>
+      let v = valueOf(p, of)
+      var values: List<Plain> = []
+      for a in args
+        values .= push(valueOf(p, a))
+      piped(p, name, v, values, at)
+
+fn named(p: Place, name: Str, soft: Bool, at: Int)
+    : Plain | bad: TemplateError =
+  for t in p.turns
+    if t.name == name then return t.value
+    if t.key is Some((k, said)) and k == name then
+      return PText(said)
+    if name == "loop" then
+      return PFields([
+        ("index", PWhole(t.index + 1)),
+        ("first", PFlag(t.index == 0)),
+        ("last", PFlag(t.index == t.size - 1)),
+        ("size", PWhole(t.size)),
+      ])
+  let v = p.top.get(name) orelse
+    if soft then return PNothing
+    stop(p, at, "no value `{name}`")
+  v
+
+fn fieldOf(p: Place, v: Plain, name: Str, soft: Bool,
+           at: Int): Plain | bad: TemplateError =
+  match v
+    PFields(fs) =>
+      for (k, x) in fs
+        if k == name then return x
+      if soft then return PNothing
+      stop(p, at, "no field `{name}`")
+    // a case with fields: the name of another case
+    // is nothing
+    PTagged(k, x) => if k == name then x else PNothing
+    PNothing if soft => PNothing
+    _ => stop(p, at, "{kind(v)} has no field `{name}`")
+
+fn itemOf(p: Place, v: Plain, key: Plain, soft: Bool,
+          at: Int): Plain | bad: TemplateError =
+  match (v, key)
+    (PItems(xs), PWhole(i)) =>
+      if i >= 0 and i < xs.size then return xs[i]
+      if soft then return PNothing
+      stop(p, at, "no item {i} in a list of {xs.size}")
+    (PNothing, _) if soft => PNothing
+    (PFields(_), PText(s)) => fieldOf(p, v, s, soft, at)
+    (PFields(_), PWhole(n)) =>
+      fieldOf(p, v, "{n}", soft, at)
+    _ => stop(p, at,
+      "{kind(v)} has no item by {kind(key)}")
+
+fn compare(p: Place, op: Op, a: Plain, b: Plain,
+           at: Int): Bool | bad: TemplateError =
+  if op == Same or op == Other then
+    let same = match (a, b)
+      (PNothing, PNothing) => true
+      (PNothing, _) | (_, PNothing) => false
+      (PFlag(x), PFlag(y)) => x == y
+      _ => order(p, a, b, at) == 0
+    return if op == Same then same else not same
+  let n = order(p, a, b, at)
+  match op
+    Less => n < 0
+    Most => n <= 0
+    More => n > 0
+    _ => n >= 0
+
+// below, at or above 0
+fn order(p: Place, a: Plain, b: Plain, at: Int): Int
+    | bad: TemplateError =
+  match (a, b)
+    (PWhole(x), PWhole(y)) => sign(x < y, x == y)
+    (PText(x), PText(y)) => sign(x < y, x == y)
+    (PWide(x), PWide(y)) => wideOrder(x, y)
+    (PWide(x), PWhole(y)) => wideOrder(x, "{y}")
+    (PWhole(x), PWide(y)) => wideOrder("{x}", y)
+    _ =>
+      let x = floatOf(a) orelse differ(p, a, b, at)
+      let y = floatOf(b) orelse differ(p, a, b, at)
+      sign(x < y, x == y)
+
+fn sign(less: Bool, same: Bool): Int =
+  if less then -1 else if same then 0 else 1
+
+// the order of two whole numbers by their digits, as
+// one of them is past an `Int`
+fn wideOrder(x: Str, y: Str): Int =
+  let below = x.startsWith("-")
+  if below != y.startsWith("-") then
+    return if below then -1 else 1
+  let (a, b) = (x.byteSize, y.byteSize)
+  let n = if a == b then sign(x < y, x == y)
+    else sign(a < b, false)
+  if below then -n else n
+
+fn floatOf(v: Plain): Float | none =
+  match v
+    PWhole(n) => n.toFloat
+    PWide(s) => parseFloat(s) orelse exit none
+    PNumber(x) => x
+    _ => exit none
+
+fn differ(p: Place, a: Plain, b: Plain, at: Int): Never
+    | bad: TemplateError =
+  stop(p, at,
+    "{kind(a)} and {kind(b)} do not compare")
+
+// -- filters --
+
+// how many arguments a built-in filter takes
+fn argumentsOf(name: Str): Int | none =
+  match name
+    "upper" | "lower" | "trim" | "size" => 0
+    "json" | "url" => 0
+    "join" | "fixed" | "default" => 1
+    _ => exit none
+
+fn piped(p: Place, name: Str, v: Plain,
+         args: List<Plain>, at: Int): Plain
+    | bad: TemplateError =
+  if p.template.filters.has(name) then
+    let f = p.template.filters.get(name) orelse
+      bug("a filter was not checked")
+    return f(v, args)
+      on wrong(said) => stop(p, at, "`{name}`: {said}")
+  match (name, v, args)
+    ("default", PNothing, [d]) => d
+    ("default", _, _) => v
+    ("json", _, _) =>
+      if not hasJson(v) then
+        stop(p, at, "JSON has no such number")
+      PText(jsonOf(v))
+    ("upper", PText(s), _) => PText(s.upper)
+    ("lower", PText(s), _) => PText(s.lower)
+    ("trim", PText(s), _) => PText(s.trim)
+    ("size", PText(s), _) => PWhole(s.charSize)
+    ("size", PItems(xs), _) => PWhole(xs.size)
+    ("size", PFields(fs), _) => PWhole(fs.size)
+    ("url", _, _) => PText(urlEncode(textOf(p, v, at)))
+    ("join", PItems(xs), [PText(sep)]) =>
+      var parts: List<Str> = []
+      for x in xs
+        parts .= push(textOf(p, x, at))
+      PText(parts.join(sep))
+    ("fixed", _, [PWhole(n)]) =>
+      let x = floatOf(v) orelse
+        stop(p, at, "`fixed` takes a number, not {kind(v)}")
+      if n < 0 or n > 20 then
+        stop(p, at, "`fixed` writes 0 to 20 digits")
+      // a whole number keeps all its digits
+      PText(match v
+        PWhole(_) | PWide(_) =>
+          textOf(p, v, at) + (if n == 0 then ""
+            else "." + "0".repeat(n))
+        _ => x.fixed(n))
+    _ =>
+      let said = [v, ..args].map(kind).join(" and ")
+      stop(p, at, "`{name}` does not take {said}")
+
+// JSON has no infinity and nothing for what is not a
+// number.
+fn hasJson(v: Plain): Bool =
+  match v
+    PNumber(x) => not x.isNaN and not x.isInfinite
+    PItems(xs) => xs.all(hasJson)
+    PFields(fs) => fs.all(((_, x)) => hasJson(x))
+    PTagged(_, x) => hasJson(x)
+    _ => true
+
+// JSON that may stand in a script of a page: `<`,
+// `>` and `&` are only in its texts, so they are
+// written as escapes there.
+fn jsonOf(v: Plain): Str =
+  json.encode(v)
+    .replace("<", "\\u003c")
+    .replace(">", "\\u003e")
+    .replace("&", "\\u0026")
