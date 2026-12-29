@@ -1,0 +1,200 @@
+// compiler/pe/src/pe/unwind.sndl
+// The table of functions of a program of x64,
+// `.pdata`, and how to unwind the frame of
+// each, `.xdata`: what Windows reads to walk
+// the stack.
+
+/// A function in the table: where its code
+/// starts and ends (the end is the address
+/// after it), and where its unwind
+/// information is, all relative to the base.
+pub data FunctionEntry = (start: U32, end: U32, info: U32)
+  derives Eq, Show
+
+/// What an instruction of a prologue does to
+/// the frame. A register has its number in
+/// the machine: 5 is rbp.
+/// - `PushReg(reg)`: pushes a register.
+/// - `Alloc(size)`: lowers rsp by `size`
+///   bytes, a multiple of 8.
+/// - `SetFrame`: sets the frame register.
+/// - `SaveReg(reg, at)`: stores a register
+///   `at` bytes above rsp, a multiple of 8.
+/// - `SaveXmm(reg, at)`: stores all of a
+///   vector register `at` bytes above rsp, a
+///   multiple of 16.
+/// - `MachineFrame(code)`: the processor
+///   pushed its own frame, with an error code
+///   or not.
+pub data UnwindOp =
+  | PushReg(reg: Int)
+  | Alloc(size: Int)
+  | SetFrame
+  | SaveReg(reg: Int, at: Int)
+  | SaveXmm(reg: Int, at: Int)
+  | MachineFrame(code: Bool)
+  derives Eq, Show
+
+/// One instruction of a prologue: the offset
+/// of the instruction after it from the start
+/// of the function, and what it does.
+pub data UnwindCode = (after: Int, op: UnwindOp)
+  derives Eq, Show
+
+/// How to unwind a frame: the size of the
+/// prologue in bytes, the frame register (0
+/// for none) and its distance above rsp when
+/// it is set, a multiple of 16 up to 240, and
+/// the instructions of the prologue in their
+/// order.
+pub data Unwind = (
+  prologue: Int,
+  frame: Int,
+  frameAt: Int,
+  codes: List<UnwindCode>,
+)
+  derives Eq, Show
+
+/// The size of an entry of the table of
+/// functions.
+pub let functionSize: Int = 12
+
+/// The bytes of a table of functions, in the
+/// order of their addresses, as Windows
+/// searches it.
+pub fn functionTable(fs: List<FunctionEntry>): Bytes =
+  var out: List<U8> = []
+  for f in fs.sortBy(f => bits(f.start))
+    put(!out, bits(f.start), 4)
+    put(!out, bits(f.end), 4)
+    put(!out, bits(f.info), 4)
+  Bytes(out)
+
+/// The functions in the bytes of a table.
+pub fn readFunctions(b: Bytes): List<FunctionEntry> =
+  var out: List<FunctionEntry> = []
+  var at = 0
+  while at + functionSize <= b.size
+    out .= push(FunctionEntry(rd32(b, at), rd32(b, at + 4),
+      rd32(b, at + 8)))
+    at += functionSize
+  out
+
+/// The bytes of the unwind information of a
+/// frame, a multiple of 4, to be placed at a
+/// multiple of 4; or what does not fit in the
+/// format.
+pub fn unwindBytes(u: Unwind): Bytes | bad: Str =
+  if u.prologue < 0 or u.prologue > 255 then
+    exit bad("a prologue of {u.prologue} bytes; at most 255 fit")
+  if u.frame < 0 or u.frame > 15 then
+    exit bad("no register has the number {u.frame}")
+  if u.frameAt < 0 or u.frameAt > 240 or u.frameAt % 16 != 0 then
+    exit bad("a frame register {u.frameAt} bytes above rsp")
+  // the codes stand last instruction first
+  var slots: List<U8> = []
+  var before = u.prologue
+  for c in u.codes.reverse
+    if c.after < 0 or c.after > before then
+      exit bad("an instruction that ends at {c.after} is out of order")
+    before = c.after
+    putCode(!slots, c) on bad(m) => exit bad(m)
+  let n = slots.size / 2
+  if n > 255 then exit bad("{n} slots of codes; at most 255 fit")
+  var out: List<U8> = []
+  put(!out, 1, 1)
+  put(!out, u.prologue, 1)
+  put(!out, n, 1)
+  put(!out, u.frame | (u.frameAt / 16) << 4, 1)
+  putBytes(!out, Bytes(slots))
+  if n % 2 == 1 then put(!out, 0, 2)
+  Bytes(out)
+
+// One code: the offset, the operation with its
+// four bits, and one or two more slots.
+fn putCode(out: !List<U8>, c: UnwindCode) | bad: Str =
+  match c.op
+    PushReg(r) =>
+      let n = regNumber(r) on bad(m) => exit bad(m)
+      slot2(!out, c.after, 0, n)
+    Alloc(size) =>
+      if size < 8 or size % 8 != 0 or size > 0xfffffff8 then
+        exit bad("a frame of {size} bytes")
+      if size <= 128 then slot2(!out, c.after, 2, size / 8 - 1)
+      else if size <= 8 * 65535 then
+        slot2(!out, c.after, 1, 0)
+        put(!out, size / 8, 2)
+      else
+        slot2(!out, c.after, 1, 1)
+        put(!out, size, 4)
+    SetFrame => slot2(!out, c.after, 3, 0)
+    SaveReg(r, at) =>
+      let n = regNumber(r) on bad(m) => exit bad(m)
+      saved(!out, c.after, 4, n, at, 8) on bad(m) => exit bad(m)
+    SaveXmm(r, at) =>
+      let n = regNumber(r) on bad(m) => exit bad(m)
+      saved(!out, c.after, 8, n, at, 16) on bad(m) => exit bad(m)
+    MachineFrame(code) =>
+      slot2(!out, c.after, 10, if code then 1 else 0)
+
+fn regNumber(r: Int): Int | bad: Str =
+  if r < 0 or r > 15 then exit bad("no register has the number {r}")
+  r
+
+fn slot2(out: !List<U8>, after: Int, op: Int, info: Int) =
+  put(!out, after, 1)
+  put(!out, op | info << 4, 1)
+
+// A register stored: its place in units of
+// `unit` when that fits in 16 bits, else, as
+// the operation after, in 32.
+fn saved(out: !List<U8>, after: Int, op: Int, r: Int, at: Int, unit: Int)
+    | bad: Str =
+  if at < 0 or at % unit != 0 or at > 0xffffffff then
+    exit bad("a register stored {at} bytes above rsp")
+  if at / unit <= 65535 then
+    slot2(!out, after, op, r)
+    put(!out, at / unit, 2)
+  else
+    slot2(!out, after, op + 1, r)
+    put(!out, at, 4)
+
+/// The unwind information at the start of
+/// `b`. One with a handler or chained to
+/// another, or of another version, is `bad`.
+pub fn readUnwind(b: Bytes): Unwind | bad: Str =
+  if b.size < 4 then exit bad("the unwind information is cut short")
+  let head = u8(b, 0)
+  if head & 7 != 1 then exit bad("version {head & 7} of unwind information")
+  if head >> 3 != 0 then
+    exit bad("unwind information with a handler or a chain")
+  let n = u8(b, 2)
+  if b.size < 4 + 2 * n then exit bad("the unwind information is cut short")
+  var codes: List<UnwindCode> = []
+  var i = 0
+  while i < n
+    let at = 4 + 2 * i
+    let after = u8(b, at)
+    let op = u8(b, at + 1) & 15
+    let info = u8(b, at + 1) >> 4
+    // the slots after the first
+    let more = if op == 1 then info + 1
+      else if op == 4 or op == 8 then 1
+      else if op == 5 or op == 9 then 2
+      else 0
+    if i + more >= n then exit bad("a code is cut short")
+    let x = if more == 0 then 0 else num(b, at + 2, 2 * more)
+    let what = if op == 0 then PushReg(info)
+      else if op == 1 then Alloc(if info == 0 then 8 * x else x)
+      else if op == 2 then Alloc(8 * info + 8)
+      else if op == 3 then SetFrame
+      else if op == 4 then SaveReg(info, 8 * x)
+      else if op == 5 then SaveReg(info, x)
+      else if op == 8 then SaveXmm(info, 16 * x)
+      else if op == 9 then SaveXmm(info, x)
+      else if op == 10 then MachineFrame(info == 1)
+      else exit bad("operation {op} of unwind information")
+    codes .= push(UnwindCode(after, what))
+    i += 1 + more
+  let fr = u8(b, 3)
+  Unwind(u8(b, 1), fr & 15, (fr >> 4) * 16, codes.reverse)

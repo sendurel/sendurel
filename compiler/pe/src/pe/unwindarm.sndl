@@ -1,0 +1,285 @@
+// compiler/pe/src/pe/unwindarm.sndl
+// The table of functions of a program of ARM64,
+// `.pdata`, and how to unwind each stretch of
+// code, `.xdata`: what Windows reads to walk
+// the stack. The format is another one than
+// that of x64 (unwind.sndl): an entry has no
+// end, a code stands for one instruction, and
+// the ends of a function are listed, since
+// Windows does not know them by their form.
+
+/// A stretch of code in the table: where it
+/// starts, and where its unwind information
+/// is, both relative to the base.
+pub data ArmFunctionEntry = (start: U32, info: U32)
+  derives Eq, Show
+
+/// What one instruction of a prologue does to
+/// the frame.
+/// - `SignLr`: signs the return address in
+///   x30 (`pacibsp`).
+/// - `AllocStack(size)`: lowers sp by `size`
+///   bytes, a multiple of 16.
+/// - `SaveFpLr(at)`: stores x29 and x30 `at`
+///   bytes above sp, a multiple of 8 up to
+///   504.
+/// - `SaveFpLrPre(size)`: lowers sp by `size`
+///   bytes, a multiple of 8 up to 512, and
+///   stores x29 and x30 there.
+/// - `SaveX(reg, at)`: stores register x19 to
+///   x30 `at` bytes above sp, a multiple of 8
+///   up to 504.
+/// - `SetFp`: sets x29 to sp.
+/// - `NoOp`: an instruction that changes
+///   nothing of the frame.
+pub data ArmOp =
+  | SignLr
+  | AllocStack(size: Int)
+  | SaveFpLr(at: Int)
+  | SaveFpLrPre(size: Int)
+  | SaveX(reg: Int, at: Int)
+  | SetFp
+  | NoOp
+  derives Eq, Show
+
+/// An end of a function: the offset of its
+/// first instruction from the start of the
+/// stretch, and what each of its instructions
+/// undoes, in their order. The last
+/// instruction, a return or a jump out, is
+/// not listed.
+pub data ArmEpilogue = (at: Int, codes: List<ArmOp>)
+  derives Eq, Show
+
+/// How to unwind a stretch of code of `size`
+/// bytes. `codes` are those of its prologue,
+/// last instruction first, which is the order
+/// they are undone in. With `prologue` false
+/// the stretch has no prologue of its own:
+/// all of `codes` hold from its first
+/// instruction on.
+pub data ArmUnwind = (
+  size: Int,
+  prologue: Bool,
+  codes: List<ArmOp>,
+  epilogues: List<ArmEpilogue>,
+)
+  derives Eq, Show
+
+/// The size of an entry of the table of
+/// functions of ARM64.
+pub let armFunctionSize: Int = 8
+
+/// The bytes of a table of functions of ARM64,
+/// in the order of their addresses, as Windows
+/// searches it.
+pub fn armFunctionTable(fs: List<ArmFunctionEntry>): Bytes =
+  var out: List<U8> = []
+  for f in fs.sortBy(f => bits(f.start))
+    put(!out, bits(f.start), 4)
+    put(!out, bits(f.info), 4)
+  Bytes(out)
+
+/// The functions in the bytes of a table of
+/// ARM64.
+pub fn readArmFunctions(b: Bytes): List<ArmFunctionEntry> =
+  var out: List<ArmFunctionEntry> = []
+  var at = 0
+  while at + armFunctionSize <= b.size
+    out .= push(ArmFunctionEntry(rd32(b, at), rd32(b, at + 4)))
+    at += armFunctionSize
+  out
+
+let armEnd: Int = 0xe4
+let armEndC: Int = 0xe5
+
+// The bytes of one code, the first of which
+// tells their number.
+fn putArmOp(out: !List<U8>, op: ArmOp) | bad: Str =
+  match op
+    SignLr => put(!out, 0xfc, 1)
+    AllocStack(size) =>
+      if size <= 0 or size % 16 != 0 or size >= 0x10000000 then
+        exit bad("a frame of {size} bytes")
+      let n = size / 16
+      if n < 32 then put(!out, n, 1)
+      else if n < 2048 then
+        put(!out, 0xc0 | n >> 8, 1)
+        put(!out, n & 255, 1)
+      else
+        put(!out, 0xe0, 1)
+        put(!out, n >> 16, 1)
+        put(!out, (n >> 8) & 255, 1)
+        put(!out, n & 255, 1)
+    SaveFpLr(at) =>
+      if at < 0 or at % 8 != 0 or at > 504 then
+        exit bad("x29 and x30 stored {at} bytes above sp")
+      put(!out, 0x40 | at / 8, 1)
+    SaveFpLrPre(size) =>
+      if size < 8 or size % 8 != 0 or size > 512 then
+        exit bad("x29 and x30 stored {size} bytes below sp")
+      put(!out, 0x80 | (size / 8 - 1), 1)
+    SaveX(reg, at) =>
+      if reg < 19 or reg > 30 then
+        exit bad("no code stores the register x{reg}")
+      if at < 0 or at % 8 != 0 or at > 504 then
+        exit bad("a register stored {at} bytes above sp")
+      let x = reg - 19
+      put(!out, 0xd0 | x >> 2, 1)
+      put(!out, (x & 3) << 6 | at / 8, 1)
+    SetFp => put(!out, 0xe1, 1)
+    NoOp => put(!out, 0xe3, 1)
+
+fn armOpBytes(ops: List<ArmOp>): List<U8> | bad: Str =
+  var out: List<U8> = []
+  for op in ops
+    putArmOp(!out, op) on bad(m) => exit bad(m)
+  out
+
+// Where the bytes `part` stand in `all`, at the
+// start of a code, or -1. `starts` has the
+// index of each code of `all`.
+fn armFind(all: List<U8>, starts: List<Int>, part: List<U8>): Int =
+  for s in starts
+    if s + part.size > all.size then continue
+    var same = true
+    var i = 0
+    while same and i < part.size
+      if all[s + i] != part[i] then same = false
+      i += 1
+    if same then return s
+  -1
+
+/// The bytes of the unwind information of a
+/// stretch, a multiple of 4, to be placed at a
+/// multiple of 4; or what does not fit in the
+/// format. The codes of an end that are the
+/// last codes of another list are written
+/// once.
+pub fn armUnwindBytes(u: ArmUnwind): Bytes | bad: Str =
+  if u.size <= 0 or u.size % 4 != 0 or u.size >= 0x100000 then
+    exit bad("a stretch of {u.size} bytes; less than 1,048,576 fit")
+  var codes: List<U8> = []
+  // the index of each code, so an end can start
+  // in the middle of a list
+  var starts: List<Int> = []
+  if not u.prologue then
+    starts .= push(0)
+    put(!codes, armEndC, 1)
+  for op in u.codes
+    starts .= push(codes.size)
+    putArmOp(!codes, op) on bad(m) => exit bad(m)
+  starts .= push(codes.size)
+  put(!codes, armEnd, 1)
+  var scopes: List<(Int, Int)> = []
+  var last = -1
+  for e in u.epilogues.sortBy(e => e.at)
+    if e.at <= last or e.at % 4 != 0 or e.at + 4 * e.codes.size >= u.size then
+      exit bad("an end at {e.at} is out of order or outside the stretch")
+    last = e.at
+    var part = armOpBytes(e.codes) on bad(m) => exit bad(m)
+    put(!part, armEnd, 1)
+    var k = armFind(codes, starts, part)
+    if k < 0 then
+      k = codes.size
+      for op in e.codes
+        starts .= push(codes.size)
+        putArmOp(!codes, op) on bad(m) => exit bad(m)
+      starts .= push(codes.size)
+      put(!codes, armEnd, 1)
+    if k > 1023 then exit bad("codes of {codes.size} bytes; an end starts in the first 1,024")
+    scopes .= push((e.at / 4, k))
+  // filled as clang fills it, with codes that
+  // do nothing
+  while codes.size % 4 != 0
+    put(!codes, 0xe3, 1)
+  let words = codes.size / 4
+  let n = scopes.size
+  var out: List<U8> = []
+  if n <= 31 and words <= 31 then
+    put(!out, u.size / 4 | n << 22 | words << 27, 4)
+  else
+    if n > 65535 or words > 255 then
+      exit bad("{n} ends and {words} words of codes; 65,535 and 255 fit")
+    put(!out, u.size / 4, 4)
+    put(!out, n | words << 16, 4)
+  for (at, k) in scopes
+    put(!out, at | k << 22, 4)
+  putBytes(!out, Bytes(codes))
+  Bytes(out)
+
+// The codes from `at` to an end, and the index
+// after it.
+fn readArmOps(b: Bytes, from: Int, to: Int): (List<ArmOp>, Int) | bad: Str =
+  var ops: List<ArmOp> = []
+  var at = from
+  while at < to
+    let c = u8(b, at)
+    if c == armEnd then return (ops, at + 1)
+    if c < 0x20 then
+      ops .= push(AllocStack(16 * c))
+      at += 1
+    else if c >= 0x40 and c < 0x80 then
+      ops .= push(SaveFpLr(8 * (c & 63)))
+      at += 1
+    else if c >= 0x80 and c < 0xc0 then
+      ops .= push(SaveFpLrPre(8 * (c & 63) + 8))
+      at += 1
+    else if c >= 0xc0 and c < 0xc8 and at + 1 < to then
+      ops .= push(AllocStack(16 * ((c & 7) << 8 | u8(b, at + 1))))
+      at += 2
+    else if c >= 0xd0 and c < 0xd4 and at + 1 < to then
+      let d = u8(b, at + 1)
+      ops .= push(SaveX(19 + ((c & 3) << 2 | d >> 6), 8 * (d & 63)))
+      at += 2
+    else if c == 0xe0 and at + 3 < to then
+      ops .= push(AllocStack(16 * (u8(b, at + 1) << 16
+        | u8(b, at + 2) << 8 | u8(b, at + 3))))
+      at += 4
+    else if c == 0xe1 then
+      ops .= push(SetFp)
+      at += 1
+    else if c == 0xe3 then
+      ops .= push(NoOp)
+      at += 1
+    else if c == 0xfc then
+      ops .= push(SignLr)
+      at += 1
+    else exit bad("the unwind code {c}")
+  exit bad("codes with no end")
+
+/// The unwind information at the start of
+/// `b`. One with a handler, of another
+/// version, with its one end in the first
+/// word, or with a code this library does not
+/// write is `bad`.
+pub fn readArmUnwind(b: Bytes): ArmUnwind | bad: Str =
+  if b.size < 4 then exit bad("the unwind information is cut short")
+  let head = u32(b, 0)
+  if (head >> 18) & 3 != 0 then
+    exit bad("version {(head >> 18) & 3} of unwind information")
+  if (head >> 20) & 3 != 0 then
+    exit bad("unwind information with a handler or a packed end")
+  var n = (head >> 22) & 31
+  var words = (head >> 27) & 31
+  var at = 4
+  if n == 0 and words == 0 then
+    if b.size < 8 then exit bad("the unwind information is cut short")
+    n = u32(b, 4) & 65535
+    words = (u32(b, 4) >> 16) & 255
+    at = 8
+  let from = at + 4 * n
+  let to = from + 4 * words
+  if b.size < to then exit bad("the unwind information is cut short")
+  let phantom = words > 0 and u8(b, from) == armEndC
+  let (codes, _) = readArmOps(b, if phantom then from + 1 else from, to)
+    on bad(m) => exit bad(m)
+  var ends: List<ArmEpilogue> = []
+  var i = 0
+  while i < n
+    let w = u32(b, at + 4 * i)
+    let (ops, _) = readArmOps(b, from + (w >> 22), to)
+      on bad(m) => exit bad(m)
+    ends .= push(ArmEpilogue(4 * (w & 0x3ffff), ops))
+    i += 1
+  ArmUnwind(4 * (head & 0x3ffff), not phantom, codes, ends)
