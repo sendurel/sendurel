@@ -1,0 +1,368 @@
+// std/yaml/src/yaml/compose.sndl
+// From events to values: which kind a bare
+// text is, what an alias stands for, and what
+// `<<` merges.
+
+import std/core.codec {
+  CodecOptions, plainOptions,
+}
+
+/// What reading does with a tag that YAML's
+/// core does not have, as `!Ref`. No tag ever
+/// makes a value of a type of the program.
+pub data Tags =
+  | RefuseTags
+  | PassOver
+  derives Eq
+
+/// The options of one run.
+pub data Options = (
+  /// Those that the derived `Codec` reads.
+  codec: CodecOptions,
+  /// What an unknown tag does.
+  tags: Tags,
+  /// Whether `<<: *base` puts the entries of
+  /// another map into this one.
+  merge: Bool,
+  /// How much the aliases of a document may
+  /// add to it: the values they stand for,
+  /// each counted again at every alias, and
+  /// one more for each 100 bytes of a text.
+  /// 0 refuses every alias.
+  copies: Int,
+)
+
+/// The options that a call takes when none
+/// are given: the plain codec, an unknown tag
+/// is `bad`, `<<` merges, and the aliases add
+/// at most 100,000 values.
+pub let defaults: Options =
+  Options(plainOptions, RefuseTags, true, 100_000)
+
+// a value with how much it holds, and the
+// text of one that may be a key
+data Made =
+  (value: Yaml, weight: Int, text: Str,
+   isText: Bool, merges: Bool)
+
+data Anchor =
+  | Unfinished
+  | Known(Made)
+
+data Composer =
+  (parts: List<Part>, next: Int, left: Int,
+   options: Options, anchors: Map<Str, Anchor>)
+
+let core: Str = "tag:yaml.org,2002:"
+
+/// Reads a YAML text that holds one document,
+/// or none: an empty text is `Null`.
+///
+/// @exit(bad) The text is not YAML, or holds
+///   more than one document. The error has
+///   the byte offset of the mistake.
+pub fn parse(text: Str,
+             options: Options = defaults): Yaml
+    | bad: ParseError =
+  let parts = eventsOf(partsOf(text))
+  oneDocument(parts)
+  let all = composed(parts, options)
+  if all.isEmpty then Null else all[0]
+
+/// Reads every document of a YAML text, as
+/// `---` divides it.
+///
+/// @exit(bad) The text is not YAML. The error
+///   has the byte offset of the mistake.
+pub fn parseAll(text: Str,
+                options: Options = defaults): List<Yaml>
+    | bad: ParseError =
+  composed(eventsOf(partsOf(text)), options)
+
+fn oneDocument(parts: List<Part>)
+    | bad: ParseError =
+  var n = 0
+  for part in parts
+    if part.event is StartDocument(_) then
+      n += 1
+      if n == 2 then
+        wrong(part.from, "a second document")
+
+fn composed(parts: List<Part>, options: Options)
+    : List<Yaml> | bad: ParseError =
+  var c = Composer(parts, 0, options.copies,
+    options, [:])
+  var out: List<Yaml> = []
+  while c.next < parts.size
+    // the start, the value, the end
+    c.next += 1
+    c.anchors = [:]
+    c.left = options.copies
+    out .= push(composeNext(!c).value)
+    c.next += 1
+  out
+
+fn composeNext(c: !Composer): Made
+    | bad: ParseError =
+  let part = c.parts[c.next]
+  let at = part.from
+  c.next += 1
+  match part.event
+    Scalar(text, style, props) =>
+      let made = scalarOf(at, text, style,
+        props.tag, c.options)
+      keep(!c, props.anchor, made)
+      made
+    Alias(name) => aliased(!c, at, name)
+    StartSequence(props, _) =>
+      begin(!c, props.anchor)
+      checkTag(at, props.tag, "seq", c.options)
+      var xs: List<Yaml> = []
+      var weight = 1
+      while c.parts[c.next].event != EndSequence
+        let x = composeNext(!c)
+        xs .= push(x.value)
+        weight += x.weight
+      c.next += 1
+      let made =
+        Made(Items(xs), weight, "", false, false)
+      keep(!c, props.anchor, made)
+      made
+    StartMapping(props, _) =>
+      begin(!c, props.anchor)
+      checkTag(at, props.tag, "map", c.options)
+      let made = composeMap(!c)
+      keep(!c, props.anchor, made)
+      made
+    _ => bug("yaml: an event with no value")
+
+fn begin(c: !Composer, name: Str) =
+  if name != "" then c.anchors[name] = Unfinished
+
+fn keep(c: !Composer, name: Str, made: Made) =
+  if name != "" then
+    c.anchors[name] = Known(made with (merges: false))
+
+fn aliased(c: !Composer, at: Int, name: Str): Made
+    | bad: ParseError =
+  let found = c.anchors.get(name) orelse
+    wrong(at, "no anchor {name} stands before the alias")
+  match found
+    Unfinished =>
+      wrong(at, "the value {name} holds itself")
+    Known(made) =>
+      if made.weight > c.left then
+        wrong(at, "the aliases of the document stand for too much")
+      c.left -= made.weight
+      made
+
+fn composeMap(c: !Composer): Made
+    | bad: ParseError =
+  var m: Map<Str, Yaml> = [:]
+  var weight = 1
+  var merges: List<Yaml> = []
+  var merged = false
+  while c.parts[c.next].event != EndMapping
+    let at = c.parts[c.next].from
+    let key = composeNext(!c)
+    let valueAt = c.parts[c.next].from
+    let x = composeNext(!c)
+    weight += key.weight + x.weight
+    if key.merges then
+      if merged then wrong(at, "a second << in a map")
+      merged = true
+      merges = toMerge(valueAt, x.value)
+    else
+      if not key.isText then
+        wrong(at, "a key is a list or a map")
+      if m.has(key.text) then
+        wrong(at, "the key {key.text} is there twice")
+      m[key.text] = x.value
+  c.next += 1
+  // the map's own entries win, then those of
+  // the earlier maps
+  for other in merges
+    for (k, v) in fields(other) orelse [:]
+      if not m.has(k) then m[k] = v
+  Made(Fields(m), weight, "", false, false)
+
+fn toMerge(at: Int, y: Yaml): List<Yaml>
+    | bad: ParseError =
+  let all = match y
+    Fields(_) => [y]
+    Items(xs) => xs
+    _ => wrong(at, "<< takes a map or a list of maps")
+  for x in all
+    if not (x is Fields(_)) then
+      wrong(at, "<< takes a map or a list of maps")
+  all
+
+// a list and a map have only their own tag of
+// the core
+fn checkTag(at: Int, tag: Str, own: Str,
+            options: Options) | bad: ParseError =
+  if tag == "" or tag == "!" or tag == core + own then
+    return
+  let name = tag.stripPrefix(core) orelse ""
+  if isCore(name) then
+    wrong(at, "the tag !!{name} does not fit the value")
+  unknownTag(at, tag, options)
+
+fn unknownTag(at: Int, tag: Str, options: Options)
+    | bad: ParseError =
+  if options.tags == RefuseTags then
+    wrong(at, "the tag {tag} is not known")
+
+fn isCore(name: Str): Bool =
+  ["str", "null", "bool", "int", "float", "seq",
+    "map"].has(name)
+
+fn scalarOf(at: Int, text: Str, style: Style,
+            tag: Str, options: Options): Made
+    | bad: ParseError =
+  let weight = 1 + text.byteSize / 100
+  let asText =
+    Made(Text(text), weight, text, true, false)
+  if tag == "!" or tag == core + "str" then
+    return asText
+  let name = tag.stripPrefix(core) orelse ""
+  if name == "merge" and text == "<<" then
+    return asText with (merges: options.merge)
+  if isCore(name) then
+    return asText with (
+      value: ofTag(at, name, text))
+  if tag != "" then unknownTag(at, tag, options)
+  if style != Bare then return asText
+  if text == "<<" then
+    return asText with (merges: options.merge)
+  let n = resolved(text) on large =>
+    wrong(at, "the number is too large")
+  asText with (value: n)
+
+// a value whose tag says its kind
+fn ofTag(at: Int, name: Str, text: Str): Yaml
+    | bad: ParseError =
+  let y = resolved(text) on large =>
+    wrong(at, "the number is too large")
+  let fits = match y
+    Null => name == "null"
+    Flag(_) => name == "bool"
+    Whole(_) => name == "int" or name == "float"
+    Wide(_) => name == "int" or name == "float"
+    Number(_) => name == "float"
+    _ => false
+  if not fits then
+    wrong(at, "the tag !!{name} does not fit the value")
+  if name == "float" then
+    return Number(float(y) orelse 0.0)
+  y
+
+// the kind of a bare text, as the core schema
+// of YAML 1.2 has it
+fn resolved(t: Str): Yaml | large =
+  if t.isEmpty then return Null
+  let c = t.bytes[0]
+  if (c >= b'0' and c <= b'9') or c == b'-'
+      or c == b'+' or c == b'.' then
+    return numberOf(t)
+  match t
+    "~" | "null" | "Null" | "NULL" => Null
+    "true" | "True" | "TRUE" => Flag(true)
+    "false" | "False" | "FALSE" => Flag(false)
+    _ => Text(t)
+
+fn infinity(): Float =
+  let zero = 0.0
+  1.0 / zero
+
+// a text that starts as a number does: a
+// number, or the text
+fn numberOf(t: Str): Yaml | large =
+  let s = t.bytes
+  let base = if t.startsWith("0x") then 16
+    else if t.startsWith("0o") then 8
+    else 10
+  if base != 10 then
+    var n = 0
+    if s.size == 2 then return Text(t)
+    for i in 2..s.size
+      let d = hexDigit(s[i])
+      if d < 0 or d >= base then return Text(t)
+    for i in 2..s.size
+      let d = hexDigit(s[i])
+      if n > (9223372036854775807 - d) / base then
+        exit large
+      n = n * base + d
+    return Whole(n)
+  let signed = s[0] == b'-' or s[0] == b'+'
+  let negative = s[0] == b'-'
+  let from = if signed then 1 else 0
+  let body = t[from..]
+  match body
+    ".inf" | ".Inf" | ".INF" =>
+      return Number(
+        if negative then -infinity() else infinity())
+    ".nan" | ".NaN" | ".NAN" =>
+      if signed then return Text(t)
+      let zero = 0.0
+      return Number(zero / zero)
+    _ => ()
+  let whole = digitsEnd(s, from)
+  var i = whole
+  if i == s.size then
+    if i == from then return Text(t)
+    return wholeOf(negative, body)
+  var digits = whole - from
+  if s[i] == b'.' then
+    let end = digitsEnd(s, i + 1)
+    digits += end - i - 1
+    i = end
+  if digits == 0 then return Text(t)
+  if i < s.size and (s[i] == b'e' or s[i] == b'E') then
+    i += 1
+    if i < s.size and (s[i] == b'+' or s[i] == b'-') then
+      i += 1
+    let end = digitsEnd(s, i)
+    if end == i then return Text(t)
+    i = end
+  if i != s.size then return Text(t)
+  let x = floatOf(negative, body)
+  if x.isInfinite then exit large
+  Number(x)
+
+fn digitsEnd(s: Bytes, start: Int): Int =
+  var i = start
+  while i < s.size and s[i] >= b'0' and s[i] <= b'9'
+    i += 1
+  i
+
+// YAML lets a side of the point be empty, as
+// `.5` and `5.`
+fn floatOf(negative: Bool, body: Str): Float =
+  let start = if body.startsWith(".") then "0" else ""
+  let dot = body.indexOf(".") orelse -1
+  let text = if dot < 0 then body
+    else
+      let after = body[dot + 1..]
+      let first = after.isEmpty
+        or not after.bytes[0].isDigitByte
+      start + body[..dot + 1]
+        + (if first then "0" else "") + after
+  let x = parseFloat(text) orelse
+    bug("yaml: not a number: {text}")
+  if negative then -x else x
+
+fn isDigitByte(c: U8): Bool =
+  c >= b'0' and c <= b'9'
+
+// digits in base ten; those that no `Int`
+// holds stay digits
+fn wholeOf(negative: Bool, digits: Str): Yaml =
+  var i = 0
+  let s = digits.bytes
+  while i < s.size - 1 and s[i] == b'0'
+    i += 1
+  let text = if negative then "-" + digits[i..]
+    else digits[i..]
+  let n = parseInt(text) orelse return Wide(text)
+  Whole(n)

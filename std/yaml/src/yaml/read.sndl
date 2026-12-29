@@ -1,0 +1,495 @@
+// std/yaml/src/yaml/read.sndl
+// Reading YAML text, as YAML 1.2 has it, into
+// events. A list or a map is a block, by its
+// indentation, or stands in brackets, a flow.
+
+/// Lists and maps nest at most this deep.
+/// Deeper is `bad`.
+pub let maxDepth: Int = 128
+
+// a key with a colon after it takes at most
+// this many bytes
+let longestKey: Int = 1024
+
+// the prefix that a line %TAG gives a handle
+// takes at most this many bytes. Each tag holds
+// it in full, so a long one would make a short
+// text take much memory.
+let longestPrefix: Int = 1024
+
+// ---- blocks
+
+// whether there is no value at this place,
+// under a parent at column n. In a map, a
+// list may stand at the column of its key.
+fn isLeftOut(p: &Scan, n: Int, sameList: Bool): Bool =
+  if atEnd(p) then return true
+  if not p.fresh or p.indent > n then return false
+  not (sameList and p.indent == n and not p.tab
+    and isMark(p, p.pos, b'-'))
+
+// one value of a block. `compact` says that a
+// list or a map may start on this line, as
+// after `- `.
+fn blockValue(p: !Scan, n: Int, compact: Bool,
+              sameList: Bool) | bad: ParseError =
+  skip(!p)
+  // what stands on lines before the value is
+  // the value's. What stands on its line is
+  // the first key's when it is a map.
+  var outer = noProps
+  var inner = noProps
+  if isLeftOut(p, n, sameList) then
+    addEmpty(!p, noProps)
+    return
+  var starts = true
+  var start = p.pos
+  loop
+    starts = if p.fresh then not p.tab
+      else compact and not p.tab
+    start = p.pos
+    if not hasProps(p) then break
+    inner = properties(!p, false)
+    skip(!p)
+    if not p.fresh and not atEnd(p) then break
+    outer = merged(start, outer, inner)
+    inner = noProps
+    if isLeftOut(p, n, sameList) then
+      addEmpty(!p, outer)
+      return
+  let column = start - p.lineStart
+  let c = byteAt(p, p.pos)
+  if isMark(p, p.pos, b'-') then
+    if not starts or inner != noProps then
+      wrong(p.pos, "a list may not start here")
+    blockList(!p, column, outer)
+    return
+  if isMark(p, p.pos, b'?') then
+    if not starts or inner != noProps then
+      wrong(p.pos, "a map may not start here")
+    let gap = addGap(!p)
+    fillGap(!p, gap, outer, false)
+    blockMap(!p, column, false)
+    return
+  if c == b'|' or c == b'>' then
+    let props = merged(start, outer, inner)
+    blockText(!p, n, props)
+    return
+  let line = p.lineStart
+  let gap = addGap(!p)
+  if isMark(p, p.pos, b':') then
+    addEmpty(!p, inner)
+  else
+    value(!p, n, false, false, inner)
+  if p.lineStart == line and isColon(!p) then
+    if not starts then
+      wrong(p.pos, "a map may not start here")
+    if p.pos - start > longestKey then
+      wrong(start, "a key is too long")
+    p.parts[gap] = p.parts[gap] with (
+      from: start, column: column)
+    fillGap(!p, gap, outer, false)
+    blockMap(!p, column, true)
+  else if outer != noProps then
+    let part = p.parts[gap + 1]
+    p.parts[gap + 1] = part with (
+      event: withProps(start, part.event, outer))
+
+// an event with more properties than it has
+fn withProps(at: Int, e: Event, more: Props)
+    : Event | bad: ParseError =
+  match e
+    Scalar(text, style, props) =>
+      Scalar(text, style, merged(at, more, props))
+    StartSequence(props, flow) =>
+      StartSequence(merged(at, more, props), flow)
+    StartMapping(props, flow) =>
+      StartMapping(merged(at, more, props), flow)
+    Alias(_) =>
+      wrong(at, "an alias has no anchor and no tag")
+    _ => e
+
+// goes over the blanks to a colon that ends a
+// key, and says whether it is there
+fn isColon(p: !Scan): Bool =
+  let i = afterBlanks(p, p.pos)
+  if not isMark(p, i, b':') then return false
+  if i > p.pos then took(!p, i)
+  true
+
+// after an entry of a block at `column`:
+// whether there is another
+fn hasNext(p: !Scan, column: Int): Bool
+    | bad: ParseError =
+  skip(!p)
+  if atEnd(p) then return false
+  if not p.fresh then
+    wrong(p.pos, "a line break is expected")
+  if p.tab then
+    wrong(p.pos, "a tab in the indentation")
+  if p.indent > column then
+    wrong(p.pos, "the line is indented too much")
+  p.indent == column
+
+fn blockList(p: !Scan, column: Int, props: Props)
+    | bad: ParseError =
+  let start = p.pos
+  add(!p, StartSequence(props, false), start, start)
+  deeper(!p)
+  loop
+    mark(!p, IsDash)
+    blockValue(!p, column, true, false)
+    if not hasNext(!p, column) then break
+    if not isMark(p, p.pos, b'-') then break
+  p.depth -= 1
+  let end = p.pos
+  add(!p, EndSequence, end, end)
+
+// the entries of a map whose start is written
+// already; `keyRead` says that the first key
+// is too, up to its colon
+fn blockMap(p: !Scan, column: Int, keyRead: Bool)
+    | bad: ParseError =
+  deeper(!p)
+  var known = keyRead
+  loop
+    if not known and isMark(p, p.pos, b'?') then
+      mark(!p, IsQuestion)
+      blockValue(!p, column, true, true)
+      if hasNext(!p, column)
+          and isMark(p, p.pos, b':') then
+        mark(!p, IsColon)
+        blockValue(!p, column, true, true)
+      else addEmpty(!p, noProps)
+    else
+      if not known then blockKey(!p)
+      mark(!p, IsColon)
+      blockValue(!p, column, false, true)
+    known = false
+    if not hasNext(!p, column) then break
+  p.depth -= 1
+  let end = p.pos
+  add(!p, EndMapping, end, end)
+
+// a key on one line, up to its colon
+fn blockKey(p: !Scan) | bad: ParseError =
+  let start = p.pos
+  let line = p.lineStart
+  var props = noProps
+  if hasProps(p) then
+    props = properties(!p, false)
+    let next = afterBlanks(p, p.pos)
+    took(!p, next)
+  if isMark(p, p.pos, b':') then
+    addEmpty(!p, props)
+  else
+    value(!p, -1, false, true, props)
+  if p.lineStart != line or not isColon(!p) then
+    wrong(p.pos, "a colon is expected")
+  if p.pos - start > longestKey then
+    wrong(start, "a key is too long")
+
+// a value that is no block: a text on one or
+// more lines, an alias, or one in brackets
+fn value(p: !Scan, n: Int, flow: Bool, key: Bool,
+         props: Props) | bad: ParseError =
+  let c = byteAt(p, p.pos)
+  if c == b'*' then
+    if props != noProps then
+      wrong(p.pos, "an alias has no anchor and no tag")
+    alias(!p)
+  else if c == b'"' or c == b'\'' then
+    quotedText(!p, n, props)
+  else if c == b'[' then flowList(!p, n, props)
+  else if c == b'{' then flowMap(!p, n, props)
+  else bare(!p, n, flow, key, props)
+
+// ---- brackets
+
+// whether a bracket that closes starts this
+// line at the column n of its key. YAML wants
+// it indented; many files have it there.
+fn closesAt(p: &Scan, n: Int): Bool =
+  let c = byteAt(p, p.pos)
+  (c == b']' or c == b'}')
+    and p.pos - p.lineStart == n and p.indent == n
+
+fn flowSkip(p: !Scan, n: Int) | bad: ParseError =
+  skip(!p)
+  if p.pos >= p.src.size then
+    wrong(p.pos, "a bracket is not closed")
+  if p.fresh then
+    if atEnd(p) then
+      wrong(p.pos, "a document ends inside brackets")
+    if p.indent <= n and not closesAt(p, n) then
+      wrong(p.pos, "a line in brackets is not indented")
+
+// whether a colon here ends a key. After a
+// quoted key it needs no blank.
+fn isFlowColon(p: &Scan, quoted: Bool): Bool =
+  if byteAt(p, p.pos) != b':' then return false
+  let d = byteAt(p, p.pos + 1)
+  quoted or isSpace(d) or isFlowMark(d)
+
+fn isFlowKeyMark(p: &Scan): Bool =
+  if byteAt(p, p.pos) != b'?' then return false
+  let d = byteAt(p, p.pos + 1)
+  isSpace(d) or isFlowMark(d)
+
+// one value in brackets, or none
+fn flowValue(p: !Scan, n: Int) | bad: ParseError =
+  flowSkip(!p, n)
+  var props = noProps
+  if hasProps(p) then
+    props = properties(!p, true)
+    flowSkip(!p, n)
+    if hasProps(p) then
+      let at = p.pos
+      let more = properties(!p, true)
+      props = merged(at, props, more)
+      flowSkip(!p, n)
+  let c = byteAt(p, p.pos)
+  if c == b',' or c == b']' or c == b'}'
+      or isFlowColon(p, false) then
+    addEmpty(!p, props)
+    p.quoted = false
+  else value(!p, n, true, false, props)
+
+fn flowList(p: !Scan, n: Int, props: Props)
+    | bad: ParseError =
+  let start = p.pos
+  add(!p, StartSequence(props, true), start, start)
+  deeper(!p)
+  took(!p, start + 1)
+  loop
+    flowSkip(!p, n)
+    let c = byteAt(p, p.pos)
+    if c == b']' then break
+    if c == b',' then
+      wrong(p.pos, "a value is expected")
+    let gap = addGap(!p)
+    if isFlowKeyMark(p) then
+      fillGap(!p, gap, noProps, true)
+      mark(!p, IsQuestion)
+      flowPair(!p, n)
+      let end = p.pos
+      add(!p, EndMapping, end, end)
+    else
+      let at = p.pos
+      let line = p.lineStart
+      flowValue(!p, n)
+      let quoted = p.quoted
+      flowSkip(!p, n)
+      if isFlowColon(p, quoted) then
+        // one pair with no braces
+        if p.lineStart != line then
+          wrong(p.pos, "a key is not on one line")
+        if p.pos - at > longestKey then
+          wrong(at, "a key is too long")
+        fillGap(!p, gap, noProps, true)
+        mark(!p, IsColon)
+        flowValue(!p, n)
+        let end = p.pos
+        add(!p, EndMapping, end, end)
+    flowComma(!p, n, b']')
+  closed(!p, EndSequence)
+
+fn flowMap(p: !Scan, n: Int, props: Props)
+    | bad: ParseError =
+  let start = p.pos
+  add(!p, StartMapping(props, true), start, start)
+  deeper(!p)
+  took(!p, start + 1)
+  loop
+    flowSkip(!p, n)
+    let c = byteAt(p, p.pos)
+    if c == b'}' then break
+    if c == b',' then
+      wrong(p.pos, "a key is expected")
+    if isFlowKeyMark(p) then
+      mark(!p, IsQuestion)
+    flowPair(!p, n)
+    flowComma(!p, n, b'}')
+  closed(!p, EndMapping)
+
+// a key, and its value when a colon follows
+fn flowPair(p: !Scan, n: Int) | bad: ParseError =
+  flowValue(!p, n)
+  let quoted = p.quoted
+  flowSkip(!p, n)
+  if isFlowColon(p, quoted) then
+    mark(!p, IsColon)
+    flowValue(!p, n)
+  else addEmpty(!p, noProps)
+
+// a comma after an entry, or the bracket
+// that closes
+fn flowComma(p: !Scan, n: Int, close: U8)
+    | bad: ParseError =
+  flowSkip(!p, n)
+  let c = byteAt(p, p.pos)
+  if c == b',' then
+    let after = p.pos + 1
+    took(!p, after)
+  else if c != close then
+    wrong(p.pos, "a comma or a closing bracket is expected")
+
+fn closed(p: !Scan, event: Event) =
+  let end = p.pos + 1
+  p.depth -= 1
+  add(!p, event, end, end)
+  p.quoted = true
+  took(!p, end)
+
+// ---- documents
+
+let coreTags: Map<Str, Str> =
+  ["!": "!", "!!": "tag:yaml.org,2002:"]
+
+fn scanOf(text: Str): Scan | bad: ParseError =
+  let src = text.bytes
+  var odd = false
+  for i in 0..src.size
+    let c = src[i]
+    if c < 32 and not isBreak(c) and c != b'\t' then
+      wrong(i, "a control character")
+    // the bytes that a character of `isOdd`
+    // starts with
+    if c == 127 or c == 0xC2 or c == 0xEF then
+      odd = true
+  Scan(text, src, 0, 0, 0, true, false, false,
+    0, odd, coreTags, [])
+
+fn hasOrderMark(p: &Scan, i: Int): Bool =
+  byteAt(p, i) == 0xEF
+    and byteAt(p, i + 1) == 0xBB
+    and byteAt(p, i + 2) == 0xBF
+
+// goes to the first part of a document
+fn toDocument(p: !Scan) =
+  skip(!p)
+  if p.pos == p.lineStart and hasOrderMark(p, p.pos) then
+    p.pos += 3
+    p.lineStart = p.pos
+    skip(!p)
+
+fn restOfLine(p: !Scan) | bad: ParseError =
+  let line = p.lineStart
+  skip(!p)
+  if p.pos < p.src.size and p.lineStart == line then
+    wrong(p.pos, "a line break is expected")
+
+// the lines that start with `%`
+fn directives(p: !Scan) | bad: ParseError =
+  var version = false
+  var declared: Set<Str> = Set.empty
+  while byteAt(p, p.pos) == b'%'
+    if p.pos != p.lineStart then
+      wrong(p.pos, "a value is expected")
+    let start = p.pos
+    let end = lineEnd(p, start)
+    var words: List<Str> = []
+    var i = start + 1
+    while i < end
+      let from = i
+      while i < end and not isBlank(p.src[i])
+        i += 1
+      words .= push(p.text[from..i])
+      i = afterBlanks(p, i)
+      if byteAt(p, i) == b'#' then break
+    let name = words.first orelse ""
+    if name == "YAML" then
+      if version then
+        wrong(start, "a second %YAML line")
+      if words.size != 2 or not isVersion(words[1]) then
+        wrong(start, "a version 1.x is expected")
+      version = true
+    else if name == "TAG" then
+      if words.size != 3 or not isHandle(words[1]) then
+        wrong(start, "a handle and a prefix are expected")
+      if declared.has(words[1]) then
+        wrong(start, "a tag handle is declared twice")
+      if words[2].byteSize > longestPrefix then
+        wrong(start, "the prefix of a tag is too long")
+      declared .= add(words[1])
+      p.handles[words[1]] = words[2]
+    took(!p, end)
+    skip(!p)
+  if not (atEnd(p) and isMark3(p)) then
+    wrong(p.pos, "--- is expected after a % line")
+
+fn isMark3(p: &Scan): Bool =
+  byteAt(p, p.pos) == b'-'
+
+fn isVersion(s: Str): Bool =
+  let rest = s.stripPrefix("1.") orelse return false
+  not rest.isEmpty and rest.chars.all(isDigit)
+
+fn isHandle(s: Str): Bool =
+  if s == "!" or s == "!!" then return true
+  if s.byteSize < 3 then return false
+  s.startsWith("!") and s.endsWith("!")
+    and not s[1..s.byteSize - 1].contains("!")
+
+// every document of the text
+fn stream(p: !Scan) | bad: ParseError =
+  // whether a document may start with no `---`
+  var open = true
+  loop
+    toDocument(!p)
+    if p.pos >= p.src.size then return
+    let from = p.pos
+    p.handles = coreTags
+    if byteAt(p, p.pos) == b'%' then
+      if not open then
+        wrong(p.pos, "a % line needs ... before it")
+      directives(!p)
+    let marked = atEnd(p)
+    if marked and byteAt(p, p.pos) == b'.' then
+      let after = p.pos + 3
+      took(!p, after)
+      restOfLine(!p)
+      open = true
+      continue
+    if not marked and not open then
+      wrong(p.pos, "text after the document")
+    add(!p, StartDocument(marked), from, from)
+    if marked then
+      let after = p.pos + 3
+      took(!p, after)
+    blockValue(!p, -1, false, false)
+    skip(!p)
+    if not atEnd(p) then
+      wrong(p.pos, if p.fresh and p.tab
+        then "a tab in the indentation"
+        else "text after the value")
+    let end = p.pos
+    open = byteAt(p, end) == b'.'
+    add(!p, EndDocument(open), end, end)
+    if open then
+      took(!p, end + 3)
+      restOfLine(!p)
+
+fn partsOf(text: Str): List<Part>
+    | bad: ParseError =
+  var p = scanOf(text)
+  stream(!p)
+  p.parts
+
+fn eventsOf(parts: List<Part>): List<Part> =
+  parts.filter(q => q.role == IsEvent)
+
+/// The events of every document of a text, in
+/// the order of the text.
+///
+/// An event shows what a value does not keep:
+/// the names of anchors, the aliases, the
+/// tags, how a text was quoted, and a key
+/// that is a list or a map. Nothing is looked
+/// up: an alias may name no anchor.
+///
+/// @exit(bad) The text is not YAML. The error
+///   has the byte offset of the mistake.
+pub fn textEvents(text: Str): List<Event>
+    | bad: ParseError =
+  eventsOf(partsOf(text)).map(q => q.event)
