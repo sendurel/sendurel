@@ -1,0 +1,252 @@
+# build
+
+The build of a program: it checks a package or a file, lowers it with the runtime, writes one object for each module, or takes it from the cache, writes the object of the program, and links them. The `sndl` tool (`cli/`) is a program over it.
+
+```
+import sndl/build
+```
+
+```
+// src/app/make.sndl
+import std/fs { Fs }
+import std/os { Env, Process }
+import sndl/build
+import sndl/build { Options }
+
+fn make(dir: Str)
+    | bad: Str
+    needs Fs, Process, Env, Clock,
+      Console =
+  let o = Options(dir, "out/bin/app",
+    cache: "/home/me/.cache/sndl")
+  let r = build.build(o)
+    on bad(f) => exit bad(f.text)
+  print("{r.made} made, {r.kept} kept")
+```
+
+## Options
+
+```
+pub data Options = (
+  input: Str,
+  output: Str,
+  target: Target = host,
+  cache: Str = "",
+  compiler: Str = "",
+  runtime: Str = "compiler/runtime",
+  std: Str = "",
+  ready: Str = "",
+  testing: Bool = false,
+  notBuiltRun: Bool = false,
+  more: List<Str> = [],
+  bound: Int = defaultBound,
+  times: Bool = false,
+  run: TestRun = TestRun(),
+  packages: Map<Str, Str> = [:],
+  git: Str = "",
+  release: Bool = false,
+  ext: Str = "",
+  keepObjects: Bool = false,
+)
+```
+
+- `input` is a package's folder or a file.
+- `output` is the program. Its object is beside it, as `<output>.o`, until it is linked.
+- `target` is what the program runs on. `targetNamed` gives one by its name, as `linux-x64-glibc`; `host` is the machine's own, as `linux-x64-musl`.
+- `cache` is the folder of the cache. With `""` each module's object is made again, and is beside the output as `<output>.m<i>.o` until it is linked.
+- `compiler` names the compiler in every key, so another build of the compiler makes objects of its own. The tool gives the hash of its own program.
+- `std` is the folder of the standard library. With `""` it is `std/` under the working folder.
+- `ready` is the folder of what a toolchain carries ready-built, or `""` for none. A build with no cache does not read it.
+- `testing` builds a runner of the test blocks of the input's files instead of `main`. A block the checker refuses is refused alone.
+- `notBuiltRun` makes what the program reaches and is not built a bug where it runs, instead of a reason to stop.
+- `keepObjects` leaves those objects beside the output, to look at them.
+- `bound` is the size of the cache in bytes past which it is pruned; 0 is none. `sizeOf` reads a size as `"2 GB"`.
+- `times` prints how long each part of the build took.
+- `run` says which laws a runner of tests tries, and how it generates values.
+- `packages` has the folder of each package the input depends on, by name, as `findPackages` gives them. A dependency with a `path` that is not in it is found by its path.
+- `git` is the folder of the sources from git repositories, `<cache>/git`. A program names a file of one from there, so no path of the machine is in it.
+- `release` is the mode of the build, release or else debug. `build.debug` says it to the program, and nothing else differs.
+- `ext` is the folder of the extras, as `extPlace` gives it, or `""` for none. A program names a file of one from there.
+
+`targetFor(target, input)` gives a target with what the manifest of the input's package says for it under `[build]`: `signReturns`, `shadowStack`, `symbols` and `maxStack`. `build` does not read them itself.
+
+`build` gives a `Report`: the number of modules, how many objects it made and how many it took from the cache, how many forms of modules it lowered and read, the warnings, the blocks refused, and the file of notices when there is one. It stops with a `Failure`: the checker's messages, or another reason.
+
+## Notices
+
+A build writes `<output>.notices.txt` when the program owes the texts of others: musl's for a static program, the `NOTICE` of each package with a module in it, and the license and the `NOTICE` of each static library of C. With nothing owed it removes an older one. `notices.sndl` has the rule.
+
+## The packages
+
+```
+pub data Sources =
+  (cache: Str, offline: Bool)
+pub data Finding =
+  (sources: Sources,
+   manifest: Str = "",
+   locked: Bool = false,
+   ext: Str = "")
+
+pub fn findPackages(target: Str,
+    f: Finding): Map<Str, Str>
+    | bad: Str
+    needs Fs, Process, Clock, Console
+pub fn members(dir: Str): List<Str>
+    | bad: Str needs Fs
+```
+
+- `findPackages` reads the manifest of the target's package and of every package it depends on, fetches those from git repositories that are not in the cache, and gives the folder of each. It writes `package.lock` when it changes, beside the manifest or beside the `workspace.toml` the package is a member of.
+- `manifest` is a text to take in place of the target's own `package.toml`, which `sndl add` tries before it writes.
+- `locked` makes a `package.lock` that would change an error, for a build on a server.
+- `ext` is the folder of the extras that come with the toolchain, or `""` for none.
+- `members` gives the folders of the packages of a workspace.
+
+A commit is kept under the cache, its files as git holds them:
+
+```
+<cache>/git/<name>-<hash>/<commit>/
+<cache>/git/<name>-<hash>/<commit>.hash
+```
+
+`<name>` is the last part of the address, and `<hash>` a hash of all of it. The file `.hash` is written last, so a commit is there when it is. Pruning leaves these alone. [The manifest page](../../docs/toolchain/04-manifest.md), "Dependencies by git", has the rules.
+
+## Libraries of C
+
+`foreign.sndl` finds the library of each function that an `extern "C"` declares. The files of the program say `lib "z"`, and a package of kind `native` with `lib = "z"` says what the library's file is called. The package of the file must list that package under `[dependencies]`.
+
+- A function with no `lib` is one of the target's C library.
+- A DLL that every Windows has, as `user32`, needs no package. `windowsLibraries` of [`sndl/link`](../link/README.md) lists them.
+- A shared library is one of the system (`provider = "system"`). The build does not read its file. A self-contained program for Linux cannot load one, so it needs a target with glibc.
+- A static library is a file of its package, `native/<target>/lib<name>.a`, and goes into the program. Only a program for Linux links one. The static libraries of the packages it depends on come with it.
+- One name of C is one function in a program, so two libraries with one name are an error. So is a name that the runtime calls, when it comes from another library or from an `export "C"`.
+
+A message about a library has the rule `LIB`. [The manifest page](../../docs/toolchain/04-manifest.md), "[native]", has the keys.
+
+## Targets
+
+```
+linux-x64-musl
+linux-x64-glibc
+linux-arm64-musl
+linux-arm64-glibc
+macos-arm64
+windows-x64
+windows-arm64
+```
+
+`linux-x64` alone is `linux-x64-musl`, and `linux-arm64` is `linux-arm64-musl`. The default, `host`, is the target of the machine the tool runs on, with musl on Linux. `targetNames` has the list.
+
+A Linux program's objects are the same for both C libraries; only the link differs. A program for Windows is checked and lowered for Windows, so it has objects of its own. A module's object calls a function of Windows through its thunk, `sndl_w_<name>`, and asks for the thunk; the object of the program has one of each.
+
+## The objects
+
+Each module of the program has one object. It holds the code of every unit of the module, whether `main` reaches it or not, so it does not depend on the program it is in. What its code asks for that the program shares is written in the object of the program, which is made on every build: the objects of functions, the tables of givens and objects, the descriptors, the module values, the routines of the runtime, the entry and the names of the exits.
+
+Exits and members are numbered by a hash of their names, so objects made apart agree. When two names of one program have one number, the build tries the next seed of the hash, and every object is made again under it.
+
+## The cache
+
+The cache is a folder of objects, each kept under its key:
+
+```
+<cache>/obj/<k0k1>/<key>.o
+<cache>/obj/<k0k1>/<key>.meta
+```
+
+The key of a module's object is a hash of:
+
+- the compiler,
+- the system and the processor of the target,
+- whether its functions sign their return addresses,
+- whether its test blocks are kept, when it has some,
+- the seed of the numbers,
+- the surface of each module the module names, of core and of the runtime,
+- the hash of the module's binary form, after the pass `counts`.
+
+A `comptime` block runs before the keys are made, and its value is in the form of its module. So a change to a function the block calls makes the object again when the value changes, also when the module's own files did not.
+
+The surface of a module is what another module's lowering reads of it: each unit at the top and each clause, without its body, and each type declaration. A change inside a body changes only the key of its own module. The binary form keeps positions, so a line added above a function makes its module's object again, and no other.
+
+The `.meta` file holds what the program object needs from the module: the things it wants, the names of its exits and members, the symbols each of its symbols names, and what is not built in each. A key is in the cache when its `.meta` file is. Each file is written under another name, then renamed.
+
+## The forms
+
+The cache also keeps the form of each module of the checker, in the binary form (`.sndf`), so a build lowers again only the modules that changed:
+
+```
+<cache>/forms/<k0k1>/<key>
+```
+
+The key of a module's forms is a hash of the compiler, the system, the manifests of the unit, and the answers of the interpreter to the known calls of its derives, and the text of every file of the module and of each module it reads: those it imports, again and again, those of its own package, and core. So a change to a file lowers again its module and the modules that read it, and no other. An entry also lists the modules its lowering reached, so the order of the modules is the one a full lowering gives. A name the lowering made unique by its number in the whole table, as `#<n>`, holds only while that module's first entry has the same number; the entry says so, and is not read otherwise. A module that calls `embed` is not kept. An entry is a few lines of text, then each form after a line `file <bytes>`. A form that is damaged, or of another version of the format, is not read, and its module is lowered again. `formBytes` and `formOf` are the only functions that know the format. The tool of `compiler/form` prints an entry as text, with `main print <entry>`.
+
+## The dependencies
+
+An error of the checker in a dependency stops a build, as one in the unit's own files does. Its warnings are not shown, and a package of `std/` is not checked. The cache keeps an empty file for each module of a dependency that has no error:
+
+```
+<cache>/checked/<k0k1>/<key>
+```
+
+The key is that of the module's forms, for the files it reads. So a module is checked when a build first meets it, and again when a file it reads has changed. `dependencyLines` gives the errors to a tool that builds nothing, as `sndl check`.
+
+## The index
+
+Two indexes let a build skip the checker:
+
+```
+<cache>/front/<k0k1>/<key>
+<cache>/unit/<k0k1>/<key>
+```
+
+- The front index keeps the forms of the runtime, as binary forms, with the files and folders its check read. While none changed, the runtime is not checked.
+- The unit index of a build keeps the objects it linked and its program object, under a key of the options, of what `[build]` in the manifest changes, and of the working folder. While no file or folder the build read has changed, the next build links them and checks nothing.
+
+A file is known by the hash of its text, a folder by the names in it, from the folder of each file up to its package's root, so a new file or module is seen. A unit whose files call `embed` has no index.
+
+## Ready-built files
+
+A toolchain can carry the first entries of the cache, so the first build on a machine does not make them:
+
+```
+<ready>/linux-x64/index
+<ready>/linux-x64/front
+<ready>/linux-x64/obj/<key>.o
+<ready>/linux-x64/obj/<key>.meta
+```
+
+- `front` is the front index: the forms of the runtime.
+- `obj/` has the objects of the runtime and of the library, under the keys of the cache.
+- `index` names the compiler that made them, and the hash of each file. Its last line is the hash of the index itself.
+
+There is one folder for each system and processor. Linux has one for both C libraries.
+
+A build looks in the cache first, then here, and copies what it uses into the cache. It never writes here.
+
+Nothing stale is used:
+
+- The folder is refused as a whole when another compiler made it.
+- The front holds only while every file and folder it was made from is the same.
+- An object is found by its key, which holds the text of its module's form and the surfaces it reads.
+- A file that does not have its hash is left out.
+
+What is not used is made, as with no such folder, and the program has the same bytes. `--verbose` says how much of a build was ready-built, or why nothing was.
+
+The hashes find damage, not an attacker. The folder is trusted as the compiler beside it is.
+
+The paths in it are those of the toolchain, as `runtime/src/...` and `std/...`, so it holds wherever the toolchain is put. A program names the files of the runtime in the same way.
+
+`makeReady` makes the folder of a target.
+
+## Pruning
+
+Past the bound, at most once an hour, a build removes the entries used longest ago until the cache is three quarters of the bound. An entry is the files of one key. A build that uses an entry writes its meta file again when it is more than an hour old, so the time of an entry is when it was last used. A temporary file older than a day goes too.
+
+## Checks
+
+`compiler/build/scripts/check-cache.sh` builds a small app and a library after each of a list of edits: a body, a new function, a field, a line in core. Each time the program built with the cache must have the same bytes as the one built with none, and print what it should. It prints how many objects each build made.
+
+`compiler/build/scripts/check-options.sh` checks the keys of `[build]` in a manifest on Linux x64: what each one changes in a program, that a target's section wins, and that a changed key builds again with the same cache.
+
+`cli/scripts/check-ready.sh` checks the ready-built files with the tool.
+
+`sndl test compiler/build` runs the tests of the hash, the meta files, the index of the ready-built files, the names of targets, the files of notices, the index of a build, and the addresses, commits and paths of packages from git.

@@ -1,0 +1,525 @@
+// compiler/build/src/build/build.sndl
+// The build of a program or of a runner of test
+// blocks: check the target, lower it to the
+// form with the runtime, then write one object
+// per module, or take it from the cache when
+// its key is there, write the object of the
+// program, and link them.
+
+import std/fs
+import std/fs { Fs, path }
+import std/os
+import std/os { Env, Process }
+import sndl/check
+import sndl/check { Db, Stop }
+import sndl/eval
+import sndl/form
+import sndl/form { FModule }
+import sndl/link
+import sndl/link { Foreign, Job }
+import sndl/machine
+import sndl/machine { ModuleOut }
+
+/// How to build.
+/// - `input`: a file or a package's folder.
+/// - `target`: what the program runs on
+///   (target.sndl).
+/// - `output`: the program to write. Its
+///   object is beside it, `<output>.o`, until
+///   it is linked.
+/// - `cache`: the folder of the cache, or ""
+///   for none: each module's object is then
+///   made again and written beside the output,
+///   until it is linked.
+/// - `compiler`: what names this compiler in
+///   every key, as a hash of its program.
+/// - `runtime`: the folder of `sndl/runtime`.
+/// - `std`: the folder of the standard
+///   library, or "" for `std/` under the
+///   working folder.
+/// - `ready`: the folder of what the toolchain
+///   carries ready-built (ready.sndl), or "" for
+///   none. It is read only, and only with a
+///   cache, which takes a copy of what is used.
+/// - `testing`: a runner of the test blocks of
+///   the target's files instead of `main`.
+/// - `notBuiltRun`: what the program reaches
+///   that is not built becomes a bug where it
+///   runs, instead of stopping the build. A
+///   test runner never stops for it.
+/// - `more`: more test files of the package of
+///   a target that is a test file, in the same
+///   runner.
+/// - `bound`: the size in bytes past which the
+///   cache is pruned (prune.sndl).
+/// - `packages`: the folder of each package the
+///   target depends on, by name, as
+///   `findPackages` gives them.
+/// - `git`: the folder of the sources from git
+///   repositories, or "".
+/// - `times`: print how long each part of the
+///   build took.
+/// - `ext`: the folder of the extended packages, as
+///   `extPlace` gives it, or "".
+/// - `release`: the mode of the build, release
+///   or else debug. `build.debug` says it to
+///   the program; nothing else differs.
+/// - `copies`: the program reports the lines that
+///   copied the most when it ends
+///   (`sndl run --copies`).
+/// - `keepObjects`: leave the objects beside
+///   the output.
+pub data Options = (
+  input: Str,
+  output: Str,
+  target: Target = host,
+  cache: Str = "",
+  compiler: Str = "",
+  runtime: Str = "compiler/runtime",
+  std: Str = "",
+  ready: Str = "",
+  testing: Bool = false,
+  notBuiltRun: Bool = false,
+  more: List<Str> = [],
+  bound: Int = defaultBound,
+  times: Bool = false,
+  run: check.TestRun = check.TestRun(),
+  packages: Map<Str, Str> = [:],
+  git: Str = "",
+  release: Bool = false,
+  ext: Str = "",
+  keepObjects: Bool = false,
+  copies: Bool = false,
+)
+
+/// What a build did: the modules, how many
+/// objects it made and how many it took from
+/// the cache, the messages of the checker
+/// that are not errors, and the things not
+/// built that the program reaches.
+pub data Report = (
+  modules: Int,
+  made: Int,
+  kept: Int,
+  warnings: List<Str>,
+  notBuilt: List<Str>,
+  // the test blocks the checker refused, by
+  // name, with the message
+  refused: List<(Str, Str)>,
+  // the forms of modules lowered, and those
+  // read from the cache
+  lowered: Int = 0,
+  read: Int = 0,
+  // whether the build linked what the index
+  // of the last one kept
+  indexed: Bool = false,
+  // whether ready-built files are there for this
+  // compiler; how many of the objects kept, and
+  // whether the runtime's forms, were such; and
+  // why the files there are not used
+  readyThere: Bool = false,
+  ready: Int = 0,
+  readyFront: Bool = false,
+  readyNot: Str = "",
+  // the file of the notices the program owes, or
+  // "" for none
+  notices: Str = "",
+)
+
+/// Why a build stopped: the messages of the
+/// checker, one each, or another reason.
+pub data Failure = (messages: List<Str>, text: Str)
+
+/// The seeds tried for the numbers of exits
+/// and members, the next when two names clash.
+let seeds: List<Int> = [0, 1, 2, 3]
+
+/// Builds a program, or a runner of test
+/// blocks, as the options say.
+pub fn build(o: Options): Report | bad: Failure
+    needs Fs, Process, Env, Clock, Console =
+  // the index of the last build with these
+  // options: when nothing it read changed, its
+  // objects are linked as they are
+  let ufile = if o.cache != "" then unitFile(o) else ""
+  if ufile != "" then
+    match keptUnit(ufile)
+      Some(u) =>
+        let rep = linkKept(o, u) on bad(f) => exit bad(f)
+        touch(ufile)
+        for f in u.objs + [u.rest]
+          touch(f[0..f.byteSize - 2] + ".meta")
+        let _ = pruneIfDue(o.cache, o.bound)
+        return rep
+      None => ()
+  // the target, checked
+  let tm = o.times
+  var t0 = Clock.now().unixMs
+  var db = eval.checkKnown(o.input, StopAll, o.testing, os: o.target.os,
+    std: o.std, more: o.more, run: o.run, arch: o.target.arch,
+    given: o.packages, debug: not o.release)
+  if tm then
+    printError("check {(Clock.now().unixMs - t0)} ms")
+    t0 = Clock.now().unixMs
+  var errors: List<Str> = []
+  var warnings: List<Str> = []
+  var refused: List<(Str, Str)> = []
+  let infos = if o.testing then testInfos(db) else []
+  let reasons = if o.testing then markReasons(db) else []
+  for d in check.buildMessages(db)
+    let text = check.renderDiag(db, d)
+    if d.message.rule.startsWith("W") then
+      warnings .= push(text)
+      continue
+    // a message inside a test block refuses
+    // that block; one outside stops the build
+    let k = if o.testing then blockOf(infos, d) else -1
+    if k < 0 then errors .= push(text)
+    else if not refused.any(r => r.0 == infos[k].name) then
+      refused .= push((infos[k].name, "the checker: " + text))
+  if not errors.isEmpty then
+    exit bad(Failure(errors, "the checker gives {errors.size} messages"))
+  var paths: List<Str> = []
+  for (fi, f) in db.files.indexed
+    if check.isOwnFile(db, fi) then
+      paths .= push(portable(placesOf(o), f.path))
+  let fdir = o.cache
+  let ownInputs = if fdir != "" then inputLines([db], o.std) else []
+  let salt = saltOf(o, ownInputs) + knownText(db)
+  // the dependencies: an error in one stops the
+  // build as one in the unit does
+  let derrs = checkedDeps(!db, fdir, salt)
+  if tm then
+    printError("dependencies {(Clock.now().unixMs - t0)} ms")
+    t0 = Clock.now().unixMs
+  if not derrs.isEmpty then
+    exit bad(Failure(derrs, "the checker gives {derrs.size} messages in "
+      + "dependencies"))
+  // the libraries of the functions of C
+  let clibs = foreignOf(db, o)
+  if not clibs.errors.isEmpty then
+    exit bad(Failure(clibs.errors,
+      "{clibs.errors.size} messages about C libraries"))
+  let (all, st) = lowerCached(!db, fdir, salt)
+  if tm then
+    printError("lower {(Clock.now().unixMs - t0)} ms: {st.lowered} lowered, "
+      + "{st.read} read")
+    t0 = Clock.now().unixMs
+  // compile time: one declaration of each pair
+  // under `@when` is kept, and each `comptime`
+  // block runs and leaves its value. The value is
+  // in the module's form, and so in the key of its
+  // object.
+  let ct = eval.compileTime(db, all, o.testing, native: true,
+    debug: not o.release)
+  var cerrs: List<Str> = []
+  for m in ct.messages
+    // as the checker's: a message inside a test
+    // block refuses that block
+    let k = if o.testing then blockAt(db, infos, m) else -1
+    let text = eval.messageText(m)
+    if k < 0 then cerrs .= push(text)
+    else if not refused.any(r => r.0 == infos[k].name) then
+      refused .= push((infos[k].name, "compile time: " + text))
+  if not cerrs.isEmpty then
+    exit bad(Failure(cerrs, "compile time gives {cerrs.size} messages"))
+  let own = ct.modules
+  // the checked program is read here for the last time,
+  // so its memory is free for the objects and the link
+  let mayIndex = ufile != "" and indexable([db])
+  if tm then
+    printError("compile time {(Clock.now().unixMs - t0)} ms")
+    t0 = Clock.now().unixMs
+  // the runtime, checked as a unit of its own,
+  // or its forms as the cache keeps them
+  let (rd, rdNot) = readyFor(o)
+  let (rt, rtInputs, rst, rtReady) = runtimeForms(o, rd)
+  if tm then
+    printError("runtime {(Clock.now().unixMs - t0)} ms")
+    t0 = Clock.now().unixMs
+  let p = machine.prepare(portableForms(placesOf(o), own) + rt)
+  if tm then
+    printError("prepare {(Clock.now().unixMs - t0)} ms")
+    t0 = Clock.now().unixMs
+  let surfaces = surfacesOf(p)
+  if tm then
+    printError("surfaces {(Clock.now().unixMs - t0)} ms")
+  let count = p.mods.size
+  for seed in seeds
+    let r = buildWith(o, p, surfaces, seed, paths, refused, reasons, rd, clibs)
+      on bad(f) =>
+        dropObjects(o, count)
+        exit bad(f)
+    match r
+      Some(bw) =>
+        // a runner of tests is not given away
+        let owed: List<Notice> = if o.testing then []
+          else noticesOf(o.target, p.mods, placesOf(o), parentOf(o.std))
+          + clibs.notices
+        // `p` is read above for the last time: the link
+        // does not hold the program's form
+        linkBuilt(o, bw, clibs) on bad(f) =>
+          dropObjects(o, count)
+          exit bad(f)
+        dropObjects(o, count)
+        let rep = bw.report with (warnings: warnings, refused: refused,
+          lowered: st.lowered + rst.lowered, read: st.read + rst.read,
+          readyThere: isThere(rd), readyFront: rtReady, readyNot: rdNot)
+        if mayIndex then
+          keepUnit(o, ufile, ownInputs + clibs.inputs + rtInputs, rep, bw,
+            owed, clibs)
+            on bad(t) => exit bad(Failure([], t))
+        let done = withNotices(o, rep, owed) on bad(f) => exit bad(f)
+        if o.cache != "" then
+          let _ = pruneIfDue(o.cache, o.bound)
+        return done
+      None =>
+        dropObjects(o, count)
+        continue
+  exit bad(Failure([], "two names of exits or members clash under every seed"))
+
+// What a build with one seed made: its report,
+// the objects of the modules, and the bytes of
+// the program object.
+data Built = (report: Report, objs: List<Str>, rest: Bytes)
+
+// The objects of a build with one seed; None when
+// two names clash under it.
+fn buildWith(o: Options, p: machine.Prog, surfaces: List<Str>, seed: Int,
+             paths: List<Str>, refused: List<(Str, Str)>,
+             reasons: List<(Str, Str)>, rd: Option<Ready>,
+             clibs: CLibs)
+    : Option<Built> | bad: Failure needs Fs, Clock, Console =
+  var outs: List<ModuleOut> = []
+  var objs: List<Str> = []
+  var made = 0
+  var kept = 0
+  var ready = 0
+  let dir = if o.cache != "" then o.cache + "/obj" else ""
+  let tm = o.times
+  var t0 = Clock.now().unixMs
+  for (i, m) in p.mods.indexed
+    let testing = o.testing and hasTests(m)
+    let key = objectKey(o, m, surfaces[i], testing, seed)
+    let file = if dir != "" then "{dir}/{key[0..2]}/{key}"
+      else "{o.output}.m{i}"
+    var cached = if dir != "" then readCached(file) else None
+    if dir != "" and cached == None then
+      cached = takeReady(rd, key, file)
+      if cached != None then ready += 1
+    match cached
+      Some(mo) =>
+        outs .= push(mo)
+        kept += 1
+      None =>
+        let (bytes, mo) = makeObject(o, p, i, testing, seed)
+          on bad(t) => exit bad(Failure([], t))
+        writeCached(file, bytes, metaText(mo))
+          on bad(t) => exit bad(Failure([], t))
+        outs .= push(mo)
+        made += 1
+    objs .= push(file + ".o")
+  if tm then
+    printError("objects {(Clock.now().unixMs - t0)} ms")
+    t0 = Clock.now().unixMs
+  let rest = if o.testing then
+      machine.lowerRest(p, outs, true, seed, paths, refused,
+        o.target.os, o.target.arch, o.target.shadow, o.target.maxStack,
+        not o.release, reasons)
+        on bad(t) => exit bad(Failure([], t))
+    else machine.lowerRest(p, outs, false, seed, os: o.target.os,
+      arch: o.target.arch, shadow: o.target.shadow,
+      maxStack: o.target.maxStack, debug: not o.release)
+    on bad(t) => exit bad(Failure([], t))
+  if machine.clashIn(outs, rest, seed) != "" then return None
+  // a test block that reaches something not
+  // built fails when it runs; it does not stop
+  // the others
+  let nb: List<Str> = if o.testing then []
+    else machine.reachedNotBuilt(outs, rest)
+  if not nb.isEmpty and not o.notBuiltRun then
+    exit bad(Failure(nb.map(w => "not built: " + w),
+      "{nb.size} things stop the build"))
+  let obj = machine.partObjectOf(rest.prog with (sign: o.target.sign),
+    unwind: o.target.os == "Windows")
+    on bad(t) => exit bad(Failure([], t))
+  if tm then
+    printError("rest {(Clock.now().unixMs - t0)} ms")
+  Some(Built(Report(p.mods.size, made, kept, [], nb, [], ready: ready),
+    objs, obj))
+
+// Writes the object of the program and links it with
+// those of the modules.
+fn linkBuilt(o: Options, bw: Built, clibs: CLibs) | bad: Failure
+    needs Fs, Process, Env, Clock, Console =
+  let t0 = Clock.now().unixMs
+  makeDirs(parentOf(o.output))
+  fs.writeBytes(path(o.output + ".o"), bw.rest)
+    on io(e) => exit bad(Failure([], "{o.output}.o: the file cannot be written"))
+  link.link(jobOf(o, bw.objs + [o.output + ".o"], clibs.functions,
+    clibs.archives))
+    on bad(e) => exit bad(Failure([], e.text))
+  if o.times then
+    printError("link {(Clock.now().unixMs - t0)} ms")
+
+// The key of a module's object.
+fn objectKey(o: Options, m: FModule, surface: Str, testing: Bool,
+             seed: Int): Str =
+  hashText("sndl-object 4\n" + o.compiler + "\n" + objectKind(o.target)
+    + signKey(o.target) + copiesKey(o, m)
+    + "\n{testing}\n{seed}\n" + surface + "\n"
+    + form.sndfHashOf(form.moduleSndf(m)))
+
+// A program that reports its copies has other objects
+// for the modules that are not of std.
+fn copiesKey(o: Options, m: FModule): Str =
+  if o.copies and not m.pkg.startsWith("std/") then " copies" else ""
+
+// The object of a module, and what it needs.
+fn makeObject(o: Options, p: machine.Prog, i: Int, testing: Bool,
+              seed: Int): (Bytes, ModuleOut) | bad: Str =
+  let mc = machine.lowerModule(p, i, testing, seed, o.target.os,
+    o.target.arch, o.copies)
+  let bytes = machine.partObjectOf(mc.prog with (sign: o.target.sign),
+    unwind: o.target.os == "Windows")
+    on bad(t) => exit bad("{p.mods[i].path}: {t}")
+  (bytes, mc.out)
+
+// The surfaces each module's object reads, as
+// one text for each module: the hash of the
+// surface of each module it names, of core and
+// of the runtime's modules.
+fn surfacesOf(p: machine.Prog): List<Str> =
+  var hashes: Map<Str, Str> = [:]
+  var always: List<Str> = []
+  for m in p.mods
+    let k = m.pkg + ":" + m.module
+    let h = hashText(machine.surfaceText(m))
+    hashes = hashes with [k: (hashes.get(k) orelse "") + h]
+    if (m.pkg == "sndl/runtime" or m.pkg == "std/core")
+        and not always.has(k) then
+      always .= push(k)
+  var out: List<Str> = []
+  for m in p.mods
+    var ks: Set<Str> = Set(always)
+    ks .= add(m.pkg + ":" + m.module)
+    for sy in m.syms
+      ks .= add(sy.pkg + ":" + sy.module)
+    var lines: List<Str> = []
+    for k in ks.toList.sort
+      lines .= push(k + " " + (hashes.get(k) orelse "-"))
+    out .= push(lines.join("\n"))
+  out
+
+// Whether a module has test blocks.
+fn hasTests(m: FModule): Bool =
+  m.units.any(u => u.kind == form.UTest)
+
+// The objects of a module are the same for
+// every C library: the kind of object in a
+// key.
+fn objectKind(t: Target): Str =
+  t.os + " " + t.arch
+
+// What a key has more when return addresses are
+// not signed: an object with signing never goes
+// into a program without it, nor the other way
+// round. The forms are the same for both.
+fn signKey(t: Target): Str = if t.sign then "" else " unsigned"
+
+// The link of a program from its objects. A
+// program for Windows starts at the runtime's
+// `sndl_winmain`, with a stack of 8 MB, all
+// committed, as the code does not probe the
+// pages of a large frame.
+fn jobOf(o: Options, objs: List<Str>, foreign: List<Foreign>,
+         archives: List<Str>): Job =
+  // musl is in the toolchain, beside `std/`
+  let home = parentOf(o.std)
+  if o.target.os == "Windows" then
+    Job(o.target.link, objs, o.output, "sndl_winmain", 8388608, true,
+      o.target.libc, shadow: o.target.shadow, foreign: foreign)
+  else Job(o.target.link, objs, o.output, "", 0, true, o.target.libc,
+    home: home, foreign: foreign, archives: archives,
+    symbols: o.target.symbols)
+
+// ---- the cache ----
+
+/// The errors in the dependencies of a checked
+/// unit, as lines, for a tool that checks and
+/// builds nothing. The cache of the options
+/// says what is known to be free of errors.
+pub fn dependencyLines(db: !Db, o: Options): List<Str> needs Fs, Clock =
+  let inputs = if o.cache != "" then inputLines([db], o.std) else []
+  checkedDeps(!db, o.cache, saltOf(o, inputs) + knownText(db))
+
+// What the forms of a unit depend on besides
+// their files: the compiler, the system and
+// the manifests of the unit, from its lines of
+// inputs.
+fn saltOf(o: Options, inputs: List<Str>): Str =
+  var t = "sndl-salt 1\n" + o.compiler + "\n" + objectKind(o.target) + "\n"
+  for l in inputs
+    if l.startsWith("file\t") and l.endsWith("package.toml") then
+      t = t + l + "\n"
+  hashText(t)
+
+// The values of the calls the derives of a unit
+// asked for, for the key of its forms: such a
+// value is in the code a derive makes, and the
+// files of its module do not show it.
+fn knownText(db: Db): Str =
+  if db.dvKnown.keys.isEmpty then return ""
+  hashText(db.dvKnown.keys.sort.map(k =>
+    k + " = " + check.dvLit(db.dvKnown.get(k)
+      orelse check.KnownUnit)).join("\n"))
+
+// The forms of the runtime, and the lines of
+// the files it read. When nothing the last
+// check of the runtime read has changed, the
+// forms are read from the cache and nothing
+// is checked; else the runtime is checked and
+// lowered, with the forms of its modules from
+// the cache where they are.
+fn runtimeForms(o: Options, rd: Option<Ready>)
+    : (List<FModule>, List<Str>, FormStats, Bool) needs Fs, Clock =
+  let at = placesOf(o)
+  let file = if o.cache == "" then "" else frontFile(o)
+  if file != "" then
+    match keptFront(file, at)
+      Some((inputs, fms)) =>
+        touch(file)
+        return (fms, inputs, FormStats(0, 1), false)
+      None => ()
+    match rd
+      Some(r) =>
+        match readyFront(r, at)
+          Some((inputs, fms, b)) =>
+            // the cache's own index has the same text
+            writeKeyed(file, b) on bad(t) => ()
+            return (fms, inputs, FormStats(0, 1), true)
+          None => ()
+      None => ()
+  var rdb = check.checkUnit(o.runtime, StopAll, os: o.target.os,
+    std: o.std, arch: o.target.arch)
+  let inputs = inputLines([rdb], o.std)
+  let (raw, st) = lowerCached(!rdb, o.cache, saltOf(o, inputs))
+  let fms = portableForms(at, raw)
+  if file != "" then
+    writeKeyed(file, frontBytes(inputs, fms, at)) on bad(t) => ()
+  (fms, inputs, st, false)
+
+// Where the runtime and the standard library of
+// a build are.
+fn placesOf(o: Options): Places =
+  Places(o.runtime, o.std, o.git, o.ext)
+
+// The report of a build after its notices are
+// written beside the program. One that is not
+// found is a warning.
+fn withNotices(o: Options, rep: Report, owed: List<Notice>): Report
+    | bad: Failure needs Fs =
+  if o.testing then return rep
+  let (file, missing) = writeNotices(o.output, owed)
+    on bad(t) => exit bad(Failure([], t))
+  rep with (notices: file, warnings: rep.warnings + missing)

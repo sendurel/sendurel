@@ -1,0 +1,270 @@
+// compiler/build/src/build/forms.sndl
+// The form of each module, kept in the cache,
+// so a build lowers again only the modules
+// whose source, or the source of a module they
+// read, changed.
+//
+// A module's entry is kept under a key: a hash
+// of the compiler, the system, every manifest
+// of the unit, and the text of each file of the
+// module and of each module it reads: those it
+// imports, again and again, those of its own
+// package, and core. The entry holds the form
+// of each of its files and the modules its
+// lowering reached:
+//
+//   sndl-forms 4
+//   reached  <pkg|module>...
+//   first    <pkg|module> <n>
+//   file     <bytes>
+//   <the form of a file, that many bytes>
+//
+// A name the lowering made unique by the
+// number of its entry in the whole table, as
+// `#<n>`, holds only while the module of that
+// entry starts at the same number: each such
+// module is written as a line `first`, and the
+// entry is read only when it still starts
+// there.
+//
+// The form is kept in the binary form (`.sndf`),
+// which reads several times faster than the
+// text; `formBytes` and `formOf` are the only
+// places that know it. The tool of
+// `compiler/form` prints an entry as text
+// (`main print <entry>`).
+
+import std/fs
+import std/fs { Fs, path }
+import sndl/check
+import sndl/check { Db }
+import sndl/core
+import sndl/form
+import sndl/form { FModule }
+import sndl/syntax { Decl }
+
+/// The bytes of a module's form in the cache.
+pub fn formBytes(m: FModule): Bytes = form.moduleSndf(m)
+
+/// A module's form from its bytes in the
+/// cache, or `bad` when they are not one.
+pub fn formOf(b: Bytes): FModule | bad: Str =
+  let m = form.readSndf(b)
+    on bad(why) => exit bad("the form does not read: " + why)
+  m
+
+/// What lowering a unit did with the cache:
+/// the modules lowered and those read.
+pub data FormStats = (lowered: Int, read: Int)
+
+/// The modules of the form of a checked unit,
+/// as `form.lowerProgram` gives them, in the
+/// same order: a module whose entry is in the
+/// cache at `dir` is read from it, the others
+/// are lowered and kept. `salt` is the
+/// compiler and the system; `tomls` the hash
+/// of the unit's manifests. With `dir` ""
+/// every module is lowered.
+pub fn lowerCached(db: !Db, dir: Str, salt: Str)
+    : (List<FModule>, FormStats) needs Fs, Clock =
+  let keys = form.lwSymTable(db)
+  let ks: List<Str> = if dir == "" then [] else moduleKeys(db, salt)
+  var byKey: Map<Str, Int> = [:]
+  for (i, md) in db.mods.indexed
+    byKey = byKey with [md.pkg + "|" + md.name: i]
+  let firsts = firstEntries(db)
+  var queue: List<Int> = []
+  for (fi, f) in db.files.indexed
+    if check.isOwnFile(db, fi) and not queue.has(f.module) then
+      queue .= push(f.module)
+  var seen = List.repeat(false, db.mods.size)
+  for m in queue
+    seen = seen with [m: true]
+  var mods: List<FModule> = []
+  var lowered = 0
+  var read = 0
+  var i = 0
+  var coreAdded = false
+  while i < queue.size
+    let m = queue[i]
+    i += 1
+    let file = if dir == "" or ks[m] == "" then ""
+      else "{dir}/forms/{ks[m][0..2]}/{ks[m]}"
+    var reached: List<Int> = []
+    match readForms(file, byKey, firsts)
+      Some((fms, rs)) =>
+        mods = mods + fms
+        reached = rs
+        touch(file)
+        read += 1
+      None =>
+        let cu = core.lowerModule(!db, m)
+        var fms: List<FModule> = []
+        var rs = List.repeat(false, db.mods.size)
+        let consts = form.lwConsts(cu)
+        for cf in cu.files
+          let (fm, nbs, r) = form.lwFile(db, keys, cf, consts)
+          fms .= push(fm)
+          for (k, b) in r.indexed
+            if b then rs = rs with [k: true]
+        for (k, b) in rs.indexed
+          if b then reached .= push(k)
+        mods = mods + fms
+        lowered += 1
+        if file != "" then
+          let names = reached.map(k => db.mods[k].pkg + "|" + db.mods[k].name)
+          var fixed: List<Str> = []
+          for k in numbered(db, fms)
+            let l = db.mods[k].pkg + "|" + db.mods[k].name + "\t{firsts[k]}"
+            if not fixed.has(l) then fixed .= push(l)
+          writeForms(file, fms, names, fixed) on bad(t) => ()
+    for k in reached
+      if not seen[k] then
+        seen = seen with [k: true]
+        queue .= push(k)
+    if not coreAdded and i == queue.size and not seen[0] then
+      seen = seen with [0: true]
+      queue .= push(0)
+    coreAdded = true
+  (mods, FormStats(lowered, read))
+
+// The modules of the entries whose names the
+// forms make unique by their number (`#<n>`).
+fn numbered(db: Db, fms: List<FModule>): List<Int> =
+  var out: List<Int> = []
+  for m in fms
+    for s in m.syms
+      let at = s.on.indexOf("#") orelse continue
+      let n = parseInt(s.on[at + 1..]) orelse continue
+      if n >= 0 and n < db.entries.size then
+        let k = db.entries[n].module
+        if not out.has(k) then out .= push(k)
+  out
+
+// The number of the first entry of each
+// module, or -1 for one with none.
+fn firstEntries(db: Db): List<Int> =
+  var out = List.repeat(-1, db.mods.size)
+  for (i, e) in db.entries.indexed
+    if e.module >= 0 and e.module < out.size and out[e.module] < 0 then
+      out = out with [e.module: i]
+  out
+
+// Whether a file of a module has a test block.
+fn hasTests(db: Db, files: List<Int>): Bool =
+  files.any(fi => db.files[fi].tree.decls.any(d => d is DTest(_)))
+
+/// The key of each module of a unit, or "" for
+/// one that is not kept: one whose files call
+/// `embed`, which reads files the key does not
+/// see. With `all` those have a key too.
+pub fn moduleKeys(db: Db, salt: Str, all: Bool = false): List<Str> =
+  // the hash of each module's own files
+  var own: List<Str> = []
+  var embeds: List<Bool> = []
+  for md in db.mods
+    var t = md.pkg + "|" + md.name + "\n"
+    // a run of tests puts the tests that generate
+    // values under `forAll`
+    if md.own then t = t + check.runText(db.run) + "\n"
+    // and one that leaves blocks out has other code
+    // where there are blocks
+    if hasTests(db, md.files) then t = t + check.pickText(db.run.pick) + "\n"
+    var e = false
+    for fi in md.files
+      let f = db.files[fi]
+      t = t + f.path + "\n" + hashText(f.src.text) + "\n"
+      if not all and md.pkg != "std/core" and callsEmbed(f.src.text) then e = true
+    own .= push(hashText(t))
+    embeds .= push(e)
+  // the modules each module names
+  var deps: List<List<Int>> = []
+  for (m, md) in db.mods.indexed
+    var ds: List<Int> = []
+    for (k, other) in db.mods.indexed
+      if k != m and (other.pkg == md.pkg or other.pkg == "std/core") then
+        ds .= push(k)
+    for fi in md.files
+      for imp in check.importsOf(db.files[fi].tree)
+        let k = db.index.get(check.importKey(md.pkg, imp.path.text)) orelse -1
+        if k >= 0 and not ds.has(k) then ds .= push(k)
+    deps .= push(ds)
+  var out: List<Str> = []
+  for (m, md) in db.mods.indexed
+    if embeds[m] then
+      out .= push("")
+      continue
+    var seen = Set([m])
+    var stack = [m]
+    var bad = false
+    while not stack.isEmpty
+      let k = stack[stack.size - 1]
+      stack = stack[0..stack.size - 1]
+      if embeds[k] then bad = true
+      for d in deps[k]
+        if not seen.has(d) then
+          seen .= add(d)
+          stack .= push(d)
+    if bad then
+      out .= push("")
+      continue
+    var lines = ["sndl-forms 4", salt, own[m]]
+    for k in seen.toList.sort
+      lines .= push(own[k])
+    out .= push(hashText(lines.join("\n")))
+  out
+
+// The forms of an entry and the modules it
+// reached, when the entry is in the cache and
+// reads.
+fn readForms(file: Str, byKey: Map<Str, Int>, firsts: List<Int>)
+    : Option<(List<FModule>, List<Int>)> needs Fs =
+  if file == "" then return None
+  let b = fs.readBytes(path(file)) on io(e) => return None
+  // the lines of the head, then the forms
+  var at = 0
+  var fms: List<FModule> = []
+  var reached: List<Int> = []
+  var first = true
+  while at < b.size
+    var end = at
+    while end < b.size and b[end].toInt != 10
+      end += 1
+    let line = b[at..end].decode orelse return None
+    at = end + 1
+    if first then
+      if line != "sndl-forms 4" then return None
+      first = false
+      continue
+    let xs = line.split("\t")
+    match xs[0]
+      "reached" =>
+        for k in xs.drop(1)
+          reached .= push(byKey.get(k) orelse return None)
+      "first" =>
+        let k = byKey.get(xs[1]) orelse return None
+        if "{firsts[k]}" != xs[2] then return None
+      "file" =>
+        let n = parseInt(xs[1]) orelse return None
+        if at + n > b.size then return None
+        let fm = formOf(b[at..at + n]) on bad(t) => return None
+        fms .= push(fm)
+        at += n
+      _ => return None
+  Some((fms, reached))
+
+// Writes an entry: the modules reached, then
+// each form.
+fn writeForms(file: Str, fms: List<FModule>, reached: List<Str>,
+              fixed: List<Str>) | bad: Str needs Fs, Clock =
+  var head = "sndl-forms 4\nreached"
+  for r in reached
+    head = head + "\t" + r
+  head = head + "\n"
+  for f in fixed
+    head = head + "first\t" + f + "\n"
+  var out = head.bytes
+  for m in fms
+    let b = formBytes(m)
+    out = out + "file\t{b.size}\n".bytes + b
+  writeKeyed(file, out) on bad(t) => exit bad(t)
