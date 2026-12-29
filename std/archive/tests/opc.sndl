@@ -1,0 +1,314 @@
+// std/archive/tests/opc.sndl
+
+import std/archive
+import std/archive { ArchiveError, Limits }
+import std/archive.opc as opc
+import std/archive.zip as zip
+import std/io
+import std/io { IoError }
+
+let imageType = "image/png"
+let mainType = "application/vnd.test.main+xml"
+let styleKind = "urn:test:styles"
+let linkKind = "urn:test:link"
+
+// a small package: a main part, a style
+// part, a picture and an address outside
+fn sample(): Bytes =
+  io.collect { w =>
+    let p = opc.writer(w)
+    let _ = p.relate("/", opc.officeDocument, "word/document.xml")
+    p.add("/word/document.xml", mainType, b"<doc>a &amp; b</doc>")
+    p.add("/word/styles.xml", "application/xml", b"<styles/>")
+    p.add("/word/media/a.png", imageType, b"\x89PNG")
+    let _ = p.relate("/word/document.xml", styleKind, "styles.xml")
+    let _ = p.relate("/word/document.xml", styleKind, "/word/media/a.png")
+    let _ = p.relateExternal("/word/document.xml", linkKind, "https://example.org/?a=1&b=2")
+    p.finish()
+  }
+  on io(_) => bug("a writer in memory failed")
+  on bad(e) => bug(archive.text(e))
+
+// a package with a list of content types
+// and other files as they are given
+fn raw(types: Str, files: List<(Str, Str)> = []): Bytes =
+  var all = [("[Content_Types].xml", types.bytes)]
+  for (name, text) in files
+    all = all + [(name, text.bytes)]
+  zip.pack(all)
+    on bad(e) => bug(archive.text(e))
+
+fn typesOf(inside: Str): Str =
+  "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">{inside}</Types>"
+
+fn tiesOf(inside: Str): Str =
+  "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{inside}</Relationships>"
+
+let xmlDefault = "<Default Extension=\"XML\" ContentType=\"application/xml\"/>"
+
+test "what is written is read back" {
+  use pkg = opc.read(sample())
+
+  assert pkg.parts().map(.name) ==
+    ["/word/document.xml", "/word/styles.xml", "/word/media/a.png"]
+  assert pkg.parts().map(.contentType) == [mainType, "application/xml", imageType]
+  assert pkg.parts()[2].size == 4
+  assert pkg.read("/word/document.xml") == b"<doc>a &amp; b</doc>"
+}
+
+test "relationships are read in their order" {
+  use pkg = opc.read(sample())
+
+  let ties = pkg.relationships("/word/document.xml")
+
+  assert ties.map(.id) == ["rId1", "rId2", "rId3"]
+  assert ties.map(.external) == [false, false, true]
+  assert ties[2].target == "https://example.org/?a=1&b=2"
+  assert pkg.relationships("/word/styles.xml") == []
+  assert capture { pkg.relationships("/word/none.xml") } is Missing
+}
+
+test "the parts of one kind are found" {
+  use pkg = opc.read(sample())
+
+  let main = opc.related(&pkg, "/", opc.officeDocument)
+  let styles = opc.related(&pkg, "/WORD/Document.xml", styleKind)
+
+  assert main == ["/word/document.xml"]
+  assert styles == ["/word/styles.xml", "/word/media/a.png"]
+  assert opc.related(&pkg, "/word/document.xml", linkKind) == []
+}
+
+test "a name is found in any case of its letters" {
+  use pkg = opc.read(sample())
+
+  assert (pkg.part("/WORD/DOCUMENT.XML") orelse bug("no part")).name
+    == "/word/document.xml"
+  assert pkg.read("/Word/Styles.xml") == b"<styles/>"
+  assert (pkg.part("/word") orelse opc.Part("none", "", 0)).name == "none"
+  assert capture { pkg.read("/word") } is Missing
+}
+
+test "a part is read piece by piece" {
+  use pkg = opc.read(sample())
+  let r = pkg.open("/word/styles.xml")
+
+  var all = b""
+  loop
+    let piece = r.read(3) on end => break
+    assert piece.size <= 3
+    all = all + piece
+  assert all == b"<styles/>"
+}
+
+test "the same package gives the same bytes" {
+  assert sample() == sample()
+}
+
+test "a package is read and written back" {
+  use pkg = opc.read(sample())
+
+  let again = io.collect { w =>
+    let p = opc.writer(w)
+    for part in pkg.parts()
+      let data = pkg.read(part.name) on missing => bug("gone")
+      p.add(part.name, part.contentType, data)
+    for source in ["/"] + pkg.parts().map(.name)
+      let ties = pkg.relationships(source) on missing => bug("gone")
+      for tie in ties
+        p.put(source, tie)
+    p.finish()
+  }
+
+  assert again == sample()
+}
+
+test "a part name has rules" {
+  let good = ["/a", "/word/document.xml", "/a%20b/c.png", "/%C3%A9/x", "/a:b"]
+  let bad = ["", "/", "a", "/a/", "//a", "/a//b", "/a/.", "/a/..", "/a.",
+    "/a\\b", "/a?b", "/a#b", "/[trash]/x", "/a%2Fb", "/a%5cb", "/a\n",
+    "/a b", "/é", "/a%", "/a%2", "/a%zz", "/a%41", "/a%2e"]
+
+  assert good.all(n => opc.isPartName(n))
+  assert bad.all(n => not opc.isPartName(n))
+}
+
+test "a name with a space or beyond ASCII is read, not written" {
+  let data = raw(typesOf(xmlDefault), [("a b.xml", ""), ("é.xml", ""), ("c%41.xml", "")])
+
+  use pkg = opc.read(data)
+
+  assert pkg.parts().map(.name) == ["/a b.xml", "/é.xml"]
+  assert opc.follow("/", "a b.xml") == "/a b.xml"
+  let _ = io.collect { w =>
+    let p = opc.writer(w)
+    assert capture { p.add("/a b.xml", mainType, b"") } is Bad(Unsafe(_))
+    assert capture { p.relate("/", linkKind, "_rels/.rels") } is Bad(Unsafe(_))
+  }
+}
+
+test "a target is followed from the folder of its source" {
+  let from = "/word/document.xml"
+
+  assert opc.follow(from, "styles.xml") == "/word/styles.xml"
+  assert opc.follow(from, "./media/a.png") == "/word/media/a.png"
+  assert opc.follow(from, "../docProps/core.xml") == "/docProps/core.xml"
+  assert opc.follow(from, "/xl/workbook.xml") == "/xl/workbook.xml"
+  assert opc.follow("/", "word/document.xml") == "/word/document.xml"
+  assert opc.follow(from, "#top") == from
+  assert opc.follow(from, "styles.xml#a") == "/word/styles.xml"
+}
+
+test "a target that is no part is refused" {
+  let from = "/word/document.xml"
+  let bad = ["../../up", "..", "media/..", "https://example.org/", "//host/a",
+    "media/", "a\\b", "a?b", ""]
+
+  for t in bad
+    let source = if t == "" then "/" else from
+    assert capture { opc.follow(source, t) } is Bad(Unsafe(_))
+}
+
+test "the writer refuses what is no package" {
+  let _ = io.collect { w =>
+    let p = opc.writer(w)
+    p.add("/a.xml", mainType, b"")
+
+    assert capture { p.add("a.xml", mainType, b"") } is Bad(Unsafe(_))
+    assert capture { p.add("/x/_rels/a.rels", mainType, b"") } is Bad(Unsafe(_))
+    assert capture { p.add("/[Content_Types].xml", mainType, b"") } is Bad(Unsafe(_))
+    assert capture { p.add("/A.XML", mainType, b"") } is Bad(Corrupt(_))
+    assert capture { p.add("/b", "", b"") } is Bad(Corrupt(_))
+    assert capture { p.add("/b", "a\u{1}", b"") } is Bad(Corrupt(_))
+    assert capture { p.relate("/", "", "a.xml") } is Bad(Corrupt(_))
+    assert capture { p.relate("/", linkKind, "../a.xml") } is Bad(Unsafe(_))
+    assert capture { p.put("/", opc.Relationship("1a", linkKind, "a.xml", false)) }
+      is Bad(Corrupt(_))
+    p.put("/", opc.Relationship("rId1", linkKind, "a.xml", false))
+    assert capture { p.put("/", opc.Relationship("rId1", linkKind, "a.xml", false)) }
+      is Bad(Corrupt(_))
+    assert p.relate("/", linkKind, "a.xml") == "rId2"
+    p.finish()
+    assert capture { p.add("/c", mainType, b"") } is Io(Closed)
+  }
+}
+
+test "relationships of a part that was not added are found at the end" {
+  let _ = io.collect { w =>
+    let p = opc.writer(w)
+    let _ = p.relate("/gone.xml", linkKind, "a.xml")
+
+    assert capture { p.finish() } is Bad(Corrupt(_))
+  }
+}
+
+test "a part may not lie in another" {
+  let _ = io.collect { w =>
+    let p = opc.writer(w)
+    p.add("/a", mainType, b"")
+    p.add("/a.b", mainType, b"")
+    p.add("/a/b", mainType, b"")
+
+    assert capture { p.finish() } is Bad(Corrupt(_))
+  }
+  let data = raw(typesOf(xmlDefault), [("a.xml", ""), ("a.xml-b.xml", ""), ("A.XML/b.xml", "")])
+
+  assert capture { opc.read(data) } is Bad(Corrupt(_))
+}
+
+test "a zip archive with no content types is no package" {
+  let data = zip.pack([("a.xml", b"<a/>")])
+
+  assert capture { opc.read(data) } is Bad(Corrupt(_))
+  assert capture { opc.read(b"not a zip") } is Bad(Corrupt(_))
+}
+
+test "what has no part name or no content type is left out" {
+  let data = raw(typesOf(xmlDefault),
+    [("a.xml", ""), ("b.bin", ""), ("[trash]/0.xml", ""), ("c./d.xml", "")])
+
+  use pkg = opc.read(data)
+
+  assert pkg.parts().map(.name) == ["/a.xml"]
+}
+
+test "an override wins over a default" {
+  let over = "<Override PartName=\"/A.xml\" ContentType=\"text/plain\"/>"
+  let data = raw(typesOf(xmlDefault + over), [("a.xml", ""), ("b.Xml", "")])
+
+  use pkg = opc.read(data)
+
+  assert pkg.parts().map(.contentType) == ["text/plain", "application/xml"]
+}
+
+test "a broken list of content types is refused" {
+  let lists = [
+    "", "<Types/>", typesOf("<Default Extension=\"a\"/>"),
+    typesOf(xmlDefault + xmlDefault),
+    "<!DOCTYPE Types []>" + typesOf(xmlDefault),
+    typesOf("<Override ContentType=\"a/b\"/>"),
+  ]
+
+  for list in lists
+    assert capture { opc.read(raw(list)) } is Bad(Corrupt(_))
+}
+
+test "a broken list of relationships is refused when it is read" {
+  let one = "<Relationship Id=\"r\" Type=\"t\" Target=\"a.xml\"/>"
+  let lists = [
+    "<a/>", tiesOf(one + one), tiesOf("<Relationship Id=\"r\" Type=\"t\"/>"),
+    tiesOf("<Relationship Id=\"r\" Type=\"t\" Target=\"a\" TargetMode=\"x\"/>"),
+    "<!DOCTYPE Relationships []>" + tiesOf(one),
+  ]
+
+  for list in lists
+    let data = raw(typesOf(xmlDefault), [("a.xml", ""), ("_rels/.rels", list)])
+    use pkg = opc.read(data)
+    assert capture { pkg.relationships("/") } is Bad(Corrupt(_))
+}
+
+test "a target out of the package is found when it is followed" {
+  let tie = "<Relationship Id=\"r\" Type=\"urn:test:link\" Target=\"../../etc/passwd\"/>"
+  let data = raw(typesOf(xmlDefault), [("_rels/.rels", tiesOf(tie))])
+
+  use pkg = opc.read(data)
+
+  assert pkg.relationships("/").size == 1
+  assert capture { opc.related(&pkg, "/", linkKind) } is Bad(Unsafe(_))
+}
+
+test "the limits of the archive hold" {
+  let data = sample()
+
+  assert capture { opc.read(data, limits: Limits(1 << 30, 1 << 30, 2)) }
+    is Bad(TooLarge(2))
+}
+
+test "a list of more than 16 MiB is refused" {
+  var spaces = " "
+  for i in 0..24
+    spaces = spaces + spaces
+
+  let data = raw(typesOf(spaces))
+
+  assert capture { opc.read(data) } is Bad(TooLarge(_))
+}
+
+test "a part is written piece by piece" {
+  let data = io.collect { w =>
+    let p = opc.writer(w)
+    p.start("/data/a.xml", mainType)
+    for i in 0..100
+      p.write("<a>{i}</a>".bytes)
+    assert capture { p.start("/data/A.xml", mainType) } is Bad(Corrupt(_))
+    p.write(b"<b/>")
+    p.add("/data/c.xml", mainType, b"<c/>")
+    p.finish()
+  }
+  use pkg = opc.read(data)
+
+  assert pkg.parts().map(.name) == ["/data/a.xml", "/data/c.xml"]
+  assert pkg.parts()[0].contentType == mainType
+  assert pkg.read("/data/a.xml").size == 894
+  assert pkg.read("/data/c.xml") == b"<c/>"
+}

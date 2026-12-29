@@ -1,0 +1,702 @@
+// std/archive/src/archive/opc/opc.sndl
+//! The Open Packaging Conventions, the base
+//! of `.docx`, `.xlsx` and `.pptx`: a zip
+//! archive of parts, each with a content
+//! type, and relationships that say how the
+//! parts belong together. What a part holds
+//! is not read here.
+
+import std/archive {
+  ArchiveError, Limits, defaultLimits }
+import std/archive.zip as zip
+import std/compress { Level, defaultLevel }
+import std/fs { Fs, Path }
+import std/io
+import std/io { IoError, Reader, Writer }
+import std/xml
+
+/// A part of a package.
+pub data Part = (
+  /// Its name, as `/word/document.xml`.
+  name: Str,
+  /// Its content type, as `image/png`.
+  contentType: Str,
+  /// The size of its bytes.
+  size: Int,
+) derives Eq, Show
+
+/// A tie from the package, or from a part,
+/// to a part or to something outside.
+pub data Relationship = (
+  /// Its id, one of a kind among those of
+  /// one source. The source's own text
+  /// names it by this.
+  id: Str,
+  /// What the tie means, as a URI.
+  kind: Str,
+  /// Where it leads, as it is written: a
+  /// part name, a path from the source, or
+  /// an address outside. `resolve` gives
+  /// the part name.
+  target: Str,
+  /// Whether it leads outside the package.
+  external: Bool,
+) derives Eq, Show
+
+/// The kind of the tie from a package to
+/// its main part: the document of a
+/// `.docx`, the workbook of an `.xlsx`, the
+/// presentation of a `.pptx`. A file saved
+/// as strict Open XML has another.
+pub let officeDocument: Str =
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+
+/// The content type of a part that holds
+/// relationships.
+pub let relationshipsType: Str =
+  "application/vnd.openxmlformats-package.relationships+xml"
+
+let typesSpace =
+  "http://schemas.openxmlformats.org/package/2006/content-types"
+let tiesSpace =
+  "http://schemas.openxmlformats.org/package/2006/relationships"
+let typesName = "[content_types].xml"
+
+// the most bytes of a list of content types
+// or of relationships: they are read whole,
+// as a tree
+let listLimit = 16 << 20
+
+// ---- names
+
+/// Whether a text is a part name as the
+/// standard writes one: it starts with `/`,
+/// has no empty segment and none that ends
+/// in a dot, holds only printable ASCII
+/// that a path of a URI may hold, and uses
+/// `%` only to write what it could not
+/// hold as it is.
+///
+/// @param(name) The text.
+/// @returns Whether it is one.
+pub fn isPartName(name: Str): Bool =
+  isHeld(name)
+    and name.bytes.toList.all(b => b > b' ' and b < 127)
+
+// the names that are read: a part name, and
+// one with spaces or letters beyond ASCII
+// left as they are, which some tools write
+fn isHeld(name: Str): Bool =
+  if not name.startsWith("/") or not xml.isText(name)
+      then return false
+  for c in name.chars
+    if c < ' ' or "\\?#[]<>\"|^`\{}".contains("{c}")
+        then return false
+  if not escapesHold(name) then return false
+  var first = true
+  for seg in name.split("/")
+    // the text before the first `/`
+    if first then
+      first = false
+      continue
+    if seg == "" or seg.endsWith(".") then
+      return false
+  true
+
+// each `%` has two hex digits after it, and
+// stands for no `/`, no `\` and nothing that
+// needs no escape
+fn escapesHold(name: Str): Bool =
+  let text = name.bytes
+  for i in 0..text.size
+    if text[i] != b'%' then continue
+    if i + 2 >= text.size then return false
+    let high = hex(text[i + 1])
+    let low = hex(text[i + 2])
+    if high < 0 or low < 0 then return false
+    let c = high * 16 + low
+    let plain = (c >= 48 and c <= 57)
+      or (c >= 65 and c <= 90)
+      or (c >= 97 and c <= 122)
+      or c == 45 or c == 46 or c == 95 or c == 126
+    if plain or c == 47 or c == 92 then
+      return false
+  true
+
+fn hex(b: U8): Int =
+  if b >= b'0' and b <= b'9' then (b - b'0').toInt
+  else if b >= b'A' and b <= b'F' then (b - b'A').toInt + 10
+  else if b >= b'a' and b <= b'f' then (b - b'a').toInt + 10
+  else -1
+
+/// The part name that the target of a
+/// relationship leads to. A target that
+/// starts with `/` is a name; any other is
+/// a path from the folder of the source. A
+/// fragment is left off.
+///
+/// ```
+/// opc.follow("/word/document.xml",
+///             "media/a.png")
+/// // "/word/media/a.png"
+/// ```
+///
+/// @param(source) The part the relationship
+///   is from, or `/` for the package.
+/// @param(target) The target, of one that
+///   is not external.
+/// @returns The part name.
+/// @exit(bad) The target rises above the
+///   package or is no part name: `Unsafe`
+///   with the target.
+pub fn follow(source: Str, target: Str)
+    : Str | bad: ArchiveError =
+  let path = target.split("#")[0]
+  if path == "" then
+    if source == "/" then exit bad(Unsafe(target))
+    return source
+  var segs = path.split("/")
+  var out: List<Str> = []
+  if path.startsWith("/") then
+    segs = segs[1..segs.size]
+  else
+    let from = source.split("/")
+    if from.size > 2 then
+      out = from[1..from.size - 1]
+  for i in 0..segs.size
+    let seg = segs[i]
+    if seg == "." or seg == ".." then
+      // a path that ends here names a folder
+      if i == segs.size - 1 then
+        exit bad(Unsafe(target))
+      if seg == ".." then
+        if out.size == 0 then
+          exit bad(Unsafe(target))
+        out = out[0..out.size - 1]
+    else out = out + [seg]
+  let name = "/" + out.join("/")
+  // `:` in the first segment of a path is a
+  // scheme: an address, not a part
+  if not path.startsWith("/")
+      and segs[0].contains(":") then
+    exit bad(Unsafe(target))
+  if not isHeld(name) then
+    exit bad(Unsafe(target))
+  name
+
+// two names are one name when they differ
+// only in the case of ASCII letters
+fn lower(s: Str): Str =
+  var out: List<U8> = []
+  var changed = false
+  for b in s.bytes
+    if b >= b'A' and b <= b'Z' then
+      out = out + [b + 32]
+      changed = true
+    else out = out + [b]
+  if not changed then return s
+  Bytes(out).decode orelse bug("lower broke a text")
+
+// the name of the part with the
+// relationships of a source
+fn tiesOf(source: Str): Str =
+  if source == "/" then return "/_rels/.rels"
+  let segs = source.split("/")
+  let n = segs.size - 1
+  (segs[0..n] + ["_rels", segs[n] + ".rels"])
+    .join("/")
+
+fn isTies(name: Str): Bool =
+  let segs = lower(name).split("/")
+  let n = segs.size
+  n >= 3 and segs[n - 2] == "_rels"
+    and segs[n - 1].endsWith(".rels")
+
+fn extensionOf(name: Str): Str =
+  let segs = name.split("/")
+  let dots = segs[segs.size - 1].split(".")
+  if dots.size < 2 then ""
+  else dots[dots.size - 1]
+
+// no part may lie in another: not both `/a`
+// and `/a/b`
+fn checkNesting(keys: List<Str>)
+    | bad: ArchiveError =
+  // with `/` as the least character, what
+  // lies in a name comes right after it
+  let sorted = keys.map(k => k.split("/").join("\0")).sort
+  for i in 1..sorted.size
+    if sorted[i].startsWith(sorted[i - 1] + "\0") then
+      exit bad(Corrupt("a part that lies in another part"))
+
+// ---- reading
+
+// what is known of a package once it is open
+data Index = (
+  parts: List<Part>,
+  // the zip name of each part, the
+  // relationship parts among them, by its
+  // name in lower case
+  items: Map<Str, Str>,
+  sizes: Map<Str, Int>,
+  // the parts by their name in lower case
+  byName: Map<Str, Part>,
+)
+
+/// An open package.
+pub resource codata Package =
+  /// The parts, in the order of the
+  /// archive. The parts that hold
+  /// relationships are not among them.
+  .parts(): List<Part>
+  /// The part with a name, in any case of
+  /// its letters.
+  .part(name: Str): Part | none
+  /// The bytes of a part, checked.
+  .read(name: Str): Bytes
+      | missing
+      | io: IoError
+      | bad: ArchiveError
+  /// A part as a reader, for a large one.
+  /// A broken one takes `io` with
+  /// `Invalid`.
+  .open(name: Str): Reader
+      | missing
+      | io: IoError
+      | bad: ArchiveError
+  /// The relationships of a part, or of the
+  /// package for `/`, in their order.
+  .relationships(source: Str): List<Relationship>
+      | missing
+      | io: IoError
+      | bad: ArchiveError
+  .close()
+
+/// Opens a package in a file.
+///
+/// @param(p) The file.
+/// @param(limits) How much it may hold.
+/// @returns The package, a resource.
+/// @exit(io) The file cannot be read.
+/// @exit(bad) It is no package, it is
+///   broken, or it is above a limit.
+/// @needs(Fs) Opens the file.
+pub fn open(p: Path,
+            limits: Limits = defaultLimits)
+    : Package
+    | io: IoError
+    | bad: ArchiveError
+    needs Fs =
+  use ar = zip.open(p, limits: limits)
+  let index = indexOf(&ar)
+  .parts() => index.parts
+  .part(name) =>
+    partOf(index, name)
+      orelse exit none
+  .read(name) =>
+    let item = index.items.get(lower(name))
+      orelse exit missing
+    ar.read(item)
+      on missing => exit missing
+  .open(name) =>
+    let item = index.items.get(lower(name))
+      orelse exit missing
+    ar.open(item)
+      on missing => exit missing
+  .relationships(source) =>
+    if source != "/" then
+      let _ = partOf(index, source)
+        orelse exit missing
+    let key = lower(tiesOf(source))
+    let item = index.items.get(key)
+      orelse return []
+    checkList(index.sizes.get(key) orelse 0)
+    let data = ar.read(item)
+      on missing => exit missing
+    tiesFrom(data)
+  .close() => ar.close()
+
+/// Reads a package that is in memory.
+///
+/// @param(data) The bytes of the package.
+/// @param(limits) How much it may hold.
+/// @returns The package. Its `close` does
+///   nothing.
+/// @exit(bad) It is no package, it is
+///   broken, or it is above a limit.
+pub fn read(data: Bytes,
+            limits: Limits = defaultLimits)
+    : Package | bad: ArchiveError =
+  use ar = zip.read(data, limits: limits)
+  let index = indexOf(&ar)
+    on io(_) => bug("an archive in memory failed")
+  .parts() => index.parts
+  .part(name) =>
+    partOf(index, name)
+      orelse exit none
+  .read(name) =>
+    let item = index.items.get(lower(name))
+      orelse exit missing
+    ar.read(item)
+      on missing => exit missing
+  .open(name) =>
+    let item = index.items.get(lower(name))
+      orelse exit missing
+    ar.open(item)
+      on missing => exit missing
+  .relationships(source) =>
+    if source != "/" then
+      let _ = partOf(index, source)
+        orelse exit missing
+    let key = lower(tiesOf(source))
+    let item = index.items.get(key)
+      orelse return []
+    checkList(index.sizes.get(key) orelse 0)
+    let data = ar.read(item)
+      on missing => exit missing
+    tiesFrom(data)
+  .close() => ar.close()
+
+/// The parts that the relationships of one
+/// kind lead to. A relationship that leads
+/// outside is left out. A part that is
+/// named may not be there.
+///
+/// ```
+/// let main = opc.related(&pkg, "/",
+///   opc.officeDocument)
+/// ```
+///
+/// @param(pkg) The package, borrowed.
+/// @param(source) The part they are from,
+///   or `/` for the package.
+/// @param(kind) The kind.
+/// @returns The part names, in the order of
+///   the relationships.
+/// @exit(missing) There is no such source.
+/// @exit(io) The file cannot be read.
+/// @exit(bad) The relationships are broken,
+///   or a target is no part name.
+pub fn related(pkg: &Package, source: Str,
+               kind: Str)
+    : List<Str>
+    | missing
+    | io: IoError
+    | bad: ArchiveError =
+  // the source as it is written in the
+  // package, to take its folder from
+  var from = source
+  if source != "/" then
+    let p = pkg.part(source)
+      orelse exit missing
+    from = p.name
+  var out: List<Str> = []
+  for r in pkg.relationships(source)
+    if r.kind == kind and not r.external then
+      out = out + [follow(from, r.target)]
+  out
+
+fn partOf(index: Index, name: Str)
+    : Part | none =
+  index.byName.get(lower(name))
+    orelse exit none
+
+fn checkList(size: Int) | bad: ArchiveError =
+  if size > listLimit then
+    exit bad(TooLarge(listLimit))
+
+fn indexOf(ar: &zip.Archive): Index
+    | io: IoError
+    | bad: ArchiveError =
+  var items: Map<Str, Str> = [:]
+  var sizes: Map<Str, Int> = [:]
+  var found: List<(Str, Int)> = []
+  var types: Option<(Str, Int)> = None
+  for e in ar.entries()
+    if not (e.kind is Regular) then continue
+    if lower(e.name) == typesName then
+      if types is Some(_) then
+        exit bad(Corrupt("two lists of content types"))
+      types = Some((e.name, e.size))
+      continue
+    let name = "/" + e.name
+    // what is no part name is no part, as a
+    // folder of things that were removed
+    if not isHeld(name) then continue
+    let key = lower(name)
+    if items.has(key) then
+      exit bad(Corrupt("two parts of one name: {name}"))
+    items = items with [key: e.name]
+    sizes = sizes with [key: e.size]
+    found = found + [(name, e.size)]
+  let Some((item, size)) = types
+    orelse exit bad(Corrupt("no list of content types: not a package"))
+  checkList(size)
+  let data = ar.read(item)
+    on missing => bug("an entry that was listed is gone")
+  let (defaults, overrides) = typesFrom(data)
+  var parts: List<Part> = []
+  var byName: Map<Str, Part> = [:]
+  var keys: List<Str> = []
+  for (name, size) in found
+    if isTies(name) then continue
+    let key = lower(name)
+    // what has no content type is no part
+    let t = overrides.get(key)
+      orelse defaults.get(lower(extensionOf(name)))
+      orelse continue
+    let part = Part(name, t, size)
+    parts = parts + [part]
+    byName = byName with [key: part]
+    keys = keys + [key]
+  checkNesting(keys)
+  Index(parts, items, sizes, byName)
+
+// a list of a package, as a tree
+fn listFrom(data: Bytes, root: Str, space: Str)
+    : xml.Xml | bad: ArchiveError =
+  let text = xml.decodeBytes(data)
+    on bad(_) => exit bad(Corrupt("a list that is no text"))
+  let doc = xml.document(text)
+    on bad(_) => exit bad(Corrupt("a list that is not XML"))
+  if doc.before.any(n => n is xml.Node.Doctype(_)) then
+    exit bad(Corrupt("a list with a DOCTYPE"))
+  if doc.root.name.local != root
+      or doc.root.name.space != space then
+    exit bad(Corrupt("a list that is no {root}"))
+  doc.root
+
+fn need(x: xml.Xml, name: Str): Str
+    | bad: ArchiveError =
+  let v = x.attr(name) orelse ""
+  if v == "" then
+    exit bad(Corrupt("a {x.name.local} with no {name}"))
+  v
+
+// the content types: by extension, and by
+// part name
+fn typesFrom(data: Bytes)
+    : (Map<Str, Str>, Map<Str, Str>)
+    | bad: ArchiveError =
+  let root = listFrom(data, "Types", typesSpace)
+  var defaults: Map<Str, Str> = [:]
+  var overrides: Map<Str, Str> = [:]
+  for x in root.children(space: typesSpace)
+    if x.name.local == "Default" then
+      let ext = lower(need(x, "Extension"))
+      if defaults.has(ext) then
+        exit bad(Corrupt("two content types for one extension"))
+      defaults = defaults with [ext: need(x, "ContentType")]
+    else if x.name.local == "Override" then
+      let name = lower(need(x, "PartName"))
+      if overrides.has(name) then
+        exit bad(Corrupt("two content types for one part"))
+      overrides = overrides with [name: need(x, "ContentType")]
+  (defaults, overrides)
+
+fn tiesFrom(data: Bytes)
+    : List<Relationship> | bad: ArchiveError =
+  let root = listFrom(data, "Relationships", tiesSpace)
+  var out: List<Relationship> = []
+  var ids: Set<Str> = Set([])
+  for x in root.children("Relationship", tiesSpace)
+    let id = need(x, "Id")
+    if ids.has(id) then
+      exit bad(Corrupt("two relationships with one id"))
+    ids .= add(id)
+    let mode = x.attr("TargetMode") orelse "Internal"
+    if mode != "Internal" and mode != "External" then
+      exit bad(Corrupt("a TargetMode that is neither"))
+    out = out + [Relationship(id, need(x, "Type"),
+      need(x, "Target"), mode == "External")]
+  out
+
+// ---- writing
+
+/// Writes a package, part by part. `finish`
+/// writes the content types and the
+/// relationships, without which it is no
+/// package.
+pub unique codata PackageWriter =
+  /// Adds a part.
+  .add(name: Str, contentType: Str, data: Bytes)
+      | io: IoError
+      | bad: ArchiveError
+  /// Starts a part whose bytes come in pieces,
+  /// through `write`. The next `start`, `add`
+  /// or `finish` ends it.
+  .start(name: Str, contentType: Str)
+      | io: IoError
+      | bad: ArchiveError
+  /// Adds bytes to the part that was started.
+  /// They are packed and written on, and not
+  /// held. With no part started it is a `bug`.
+  .write(data: Bytes)
+      | io: IoError
+      | bad: ArchiveError
+  /// Ties a part of the package to a
+  /// source, which is a part name or `/`.
+  /// Gives the id it chose. The part may be
+  /// added later.
+  .relate(source: Str, kind: Str, target: Str): Str
+      | bad: ArchiveError
+  /// Ties an address outside the package to
+  /// a source. Gives the id it chose.
+  .relateExternal(source: Str, kind: Str, target: Str): Str
+      | bad: ArchiveError
+  /// Adds a relationship with its own id,
+  /// as one that was read.
+  .put(source: Str, r: Relationship)
+      | bad: ArchiveError
+  .finish()
+      | io: IoError
+      | bad: ArchiveError
+
+// the relationships of one source
+data Ties = (
+  source: Str, list: List<Relationship>,
+  ids: Set<Str>, next: Int)
+
+/// A writer of a package.
+///
+/// @param(to) Where the package goes.
+/// @param(level) How hard it packs.
+/// @returns The writer.
+pub fn writer(to: Writer,
+              level: Level = defaultLevel)
+    : PackageWriter =
+  let z = zip.writer(to, level)
+  var types: List<xml.Node> = [
+    typeEntry("Default", "Extension", "rels",
+      relationshipsType),
+    typeEntry("Default", "Extension", "xml",
+      "application/xml")]
+  var names: Set<Str> = Set([])
+  var keys: List<Str> = []
+  var ties: Map<Str, Ties> = [:]
+  var sources: List<Str> = []
+  var ended = false
+
+  fn tie(source: Str, r: Relationship): Str
+      | bad: ArchiveError =
+    if source != "/" and
+        (not isPartName(source) or isTies(source))
+        then exit bad(Unsafe(source))
+    if not isId(r.id) or r.kind == "" or r.target == ""
+        or not xml.isText(r.kind)
+        or not xml.isText(r.target) then
+      exit bad(Corrupt("a relationship that cannot be written"))
+    // nothing is tied to the parts of
+    // relationships
+    if not r.external then
+      if isTies(follow(source, r.target)) then
+        exit bad(Unsafe(r.target))
+    let key = lower(source)
+    let t = ties.get(key)
+      orelse Ties(source, [], Set([]), 1)
+    if t.ids.has(r.id) then
+      exit bad(Corrupt("two relationships with one id"))
+    if not ties.has(key) then
+      sources = sources + [key]
+    ties = ties with [key: t with (
+      list: t.list + [r], ids: t.ids.add(r.id))]
+    r.id
+
+  // checks the name of a new part, and notes it
+  // for the lists that `finish` writes
+  fn enter(name: Str, contentType: Str)
+      | io: IoError
+      | bad: ArchiveError =
+    if ended then exit io(Closed)
+    // the parts of relationships are written
+    // by `finish`
+    if not isPartName(name) or isTies(name) then
+      exit bad(Unsafe(name))
+    if contentType == "" or not xml.isText(contentType)
+        then exit bad(Corrupt("a content type that cannot be written"))
+    let key = lower(name)
+    if names.has(key) then
+      exit bad(Corrupt("two parts of one name: {name}"))
+    names .= add(key)
+    keys = keys + [key]
+    let plain =
+      lower(extensionOf(name)) == "xml"
+        and contentType == "application/xml"
+    if not plain then
+      types = types + [typeEntry("Override",
+        "PartName", name, contentType)]
+
+  fn freeId(source: Str): Str =
+    let key = lower(source)
+    let t = ties.get(key)
+      orelse return "rId1"
+    var n = t.next
+    while t.ids.has("rId{n}")
+      n += 1
+    ties = ties with [key: t with (next: n)]
+    "rId{n}"
+
+  .add(name, contentType, data) =>
+    enter(name, contentType)
+    z.add(name[1..name.byteSize], data)
+  .start(name, contentType) =>
+    enter(name, contentType)
+    z.start(name[1..name.byteSize])
+  .write(data) =>
+    if ended then exit io(Closed)
+    z.write(data)
+  .relate(source, kind, target) =>
+    tie(source, Relationship(freeId(source), kind, target, false))
+  .relateExternal(source, kind, target) =>
+    tie(source, Relationship(freeId(source), kind, target, true))
+  .put(source, r) =>
+    let _ = tie(source, r)
+  .finish() =>
+    if ended then return
+    checkNesting(keys)
+    for key in sources
+      let t = ties.get(key) orelse continue
+      if key != "/" and not names.has(key) then
+        exit bad(Corrupt("relationships of a part that is not there: {t.source}"))
+    ended = true
+    for key in sources
+      let t = ties.get(key) orelse continue
+      z.add(tiesOf(t.source)[1..tiesOf(t.source).byteSize],
+        listBytes("Relationships", tiesSpace,
+          t.list.map(tieEntry)))
+    z.add("[Content_Types].xml",
+      listBytes("Types", typesSpace, types))
+    z.finish()
+
+// an id is a name of XML with no colon
+fn isId(s: Str): Bool =
+  var first = true
+  for c in s.chars
+    let start = (c >= 'a' and c <= 'z')
+      or (c >= 'A' and c <= 'Z') or c == '_'
+    let more = (c >= '0' and c <= '9')
+      or c == '.' or c == '-'
+    if not start and (first or not more) then
+      return false
+    first = false
+  not first
+
+fn typeEntry(tag: Str, key: Str, value: Str,
+             contentType: Str): xml.Node =
+  xml.Node.Element(xml.element(tag,
+    [(key, value), ("ContentType", contentType)],
+    space: typesSpace))
+
+fn tieEntry(r: Relationship): xml.Node =
+  var attrs = [("Id", r.id), ("Type", r.kind),
+    ("Target", r.target)]
+  if r.external then
+    attrs = attrs + [("TargetMode", "External")]
+  xml.Node.Element(xml.element("Relationship",
+    attrs, space: tiesSpace))
+
+fn listBytes(root: Str, space: Str,
+             nodes: List<xml.Node>): Bytes =
+  let x = xml.element(root, nodes: nodes, space: space)
+  xml.render(xml.wrap(x) with (standalone: Some(true)))
+    .bytes

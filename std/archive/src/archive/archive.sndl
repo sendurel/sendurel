@@ -1,0 +1,531 @@
+// std/archive/src/archive/archive.sndl
+//! What the formats of `std/archive` share:
+//! an entry, the error of a broken archive,
+//! the limits, and the check of a name.
+
+import std/fs
+import std/fs {
+  File, FileInfo, FileKind, Fs, Mode, Path }
+import std/io
+import std/io { IoError, Reader, Writer }
+
+/// What every archive says of one file,
+/// directory or link. `zip.Entry` and
+/// `tar.Entry` say more, and `item` of each
+/// gives this.
+pub data Item = (
+  /// Its path in the archive, with `/`
+  /// between the parts. A directory has
+  /// none at its end.
+  name: Str,
+  /// What it is.
+  kind: EntryKind,
+  /// The size of its bytes, unpacked.
+  size: Int,
+  /// The permission bits, as `0o644`, or 0
+  /// when the archive does not say.
+  mode: Int,
+  /// The time of its last change.
+  modified: Instant,
+) derives Eq
+
+/// What an entry is.
+pub data EntryKind =
+  | Regular
+  | Directory
+  /// A symbolic link, with the path it
+  /// names.
+  | Link(target: Str)
+  /// Anything else: a device, a pipe, a
+  /// hard link.
+  | Special
+  derives Eq, Show
+
+/// Why an archive could not be read or
+/// written.
+pub data ArchiveError =
+  /// The archive breaks the rules of its
+  /// format.
+  | Corrupt(message: Str)
+  /// An entry, all entries together or
+  /// their number is above a limit.
+  | TooLarge(limit: Int)
+  /// The bytes of an entry do not fit its
+  /// check.
+  | Checksum
+  /// A name that would leave the folder
+  /// the archive is unpacked into.
+  | Unsafe(name: Str)
+  /// A feature this reader does not have,
+  /// such as a way of packing that it was
+  /// not given.
+  | Unsupported(what: Str)
+  derives Eq, Show
+
+/// The error as a sentence.
+///
+/// @param(e) The error.
+/// @returns The text.
+pub fn text(e: ArchiveError): Str =
+  match e
+    Corrupt(message) => message
+    TooLarge(limit) =>
+      "the archive holds more than its limit of {limit}"
+    Checksum =>
+      "the bytes of an entry do not fit its check"
+    Unsafe(name) =>
+      "the name {name} would leave the folder"
+    Unsupported(what) =>
+      "this reader does not have {what}"
+
+/// How much an archive may hold. An archive
+/// from outside may be made to fill the
+/// memory or the disk.
+pub data Limits = (
+  /// The most bytes of one entry, unpacked.
+  entry: Int,
+  /// The most bytes of all entries.
+  total: Int,
+  /// The most entries.
+  entries: Int,
+)
+
+/// The limits a reader takes when none are
+/// named: 1 GiB an entry, 4 GiB in all, and
+/// 65,535 entries.
+pub let defaultLimits: Limits =
+  Limits(1 << 30, 4 << 30, 65535)
+
+/// A regular file as an entry, for a
+/// writer.
+///
+/// @param(name) Its path in the archive.
+/// @param(size) The size of its bytes.
+/// @returns The entry, with mode `0o644`
+///   and the time zero.
+pub fn file(name: Str, size: Int): Item =
+  Item(name, Regular, size, 0o644,
+    fromUnix(0))
+
+/// A directory as an entry, for a writer.
+///
+/// @param(name) Its path in the archive.
+/// @returns The entry, with mode `0o755`
+///   and the time zero.
+pub fn directory(name: Str): Item =
+  Item(name, Directory, 0, 0o755,
+    fromUnix(0))
+
+/// The name of an entry as a path that
+/// stays inside the folder it is unpacked
+/// into. Parts that are `.` or empty are
+/// dropped.
+///
+/// @param(name) The name in the archive.
+/// @returns The parts, joined with `/`.
+/// @exit(bad) The name is empty or
+///   absolute, has a part `..`, a part of
+///   dots and spaces alone, a backslash, a
+///   colon or a zero byte: `Unsafe` with
+///   the name.
+pub fn safeName(name: Str): Str
+    | bad: ArchiveError =
+  if name.startsWith("/")
+      or name.contains("\\")
+      or name.contains(":")
+      or name.contains("\0") then
+    exit bad(Unsafe(name))
+  var parts: List<Str> = []
+  for part in name.split("/")
+    if part == "" or part == "." then continue
+    // Windows drops the dots and spaces at the
+    // end of a part, so `.. ` may be `..` there
+    if part.chars.all(c => c == '.' or c == ' ')
+        then
+      exit bad(Unsafe(name))
+    parts = parts + [part]
+  if parts.size == 0 then
+    exit bad(Unsafe(name))
+  parts.join("/")
+
+/// The target of a link, when it stays
+/// inside the folder the archive is
+/// unpacked into: it is relative, and from
+/// the folder of the link it does not rise
+/// above the top. A `..` may stand only at
+/// its front. After a name it would rise
+/// from where that name leads, and the name
+/// may be a link itself.
+///
+/// The folder of the link is taken from its
+/// name. When a part of the name is a link,
+/// the file is somewhere else, so [place]
+/// gives the name with its links followed.
+///
+/// @param(name) The name of the link in the
+///   archive.
+/// @param(target) What it points to.
+/// @returns The target, as it is.
+/// @exit(bad) The target is empty or
+///   absolute, has a backslash, a colon or
+///   a zero byte, has a `..` after a name,
+///   or leaves the folder: `Unsafe` with
+///   the name of the link.
+pub fn safeLink(name: Str, target: Str): Str
+    | bad: ArchiveError =
+  if target == "" or target.startsWith("/")
+      or target.contains("\\")
+      or target.contains(":")
+      or target.contains("\0") then
+    exit bad(Unsafe(name))
+  // how deep the link lies; each `..` at the
+  // front of the target goes up from there
+  let own = safeName(name).split("/")
+  var depth = own.size - 1
+  var named = false
+  for part in target.split("/")
+    if part == ".." then
+      depth -= 1
+      if named or depth < 0 then
+        exit bad(Unsafe(name))
+    else if part != "" and part != "." then
+      named = true
+  target
+
+/// Writes one entry of an archive under a
+/// folder. The folders above it are made. A
+/// file gets its mode when the archive says
+/// one. A link is made when its target
+/// stays inside the folder, by [safeLink];
+/// what was at its place is removed. A
+/// special entry is left out. So is an
+/// entry for the folder itself, `./`.
+///
+/// @param(to) The folder.
+/// @param(e) The entry.
+/// @param(data) The bytes of a file.
+/// @exit(io) The file cannot be written.
+/// @exit(bad) The name would leave the
+///   folder: `Unsafe`.
+/// @needs(Fs) Writes the file. Give it
+///   `fs.rooted(to)` for an archive from
+///   outside, which also refuses a path
+///   that leaves through a link.
+pub fn place(to: Path, e: Item, data: Bytes)
+    | io: IoError
+    | bad: ArchiveError
+    needs Fs =
+  // an archive of a folder may list the
+  // folder itself, as `./`
+  if e.kind is Directory
+      and e.name.split("/").all(
+        p => p == "" or p == ".") then
+    return
+  let target = fs.join(to, safeName(e.name))
+  match e.kind
+    Directory => fs.makeDir(target)
+    Regular =>
+      let up = fs.parent(target) orelse to
+      fs.makeDir(up)
+      clearLink(target)
+      fs.writeBytes(target, data)
+      if e.mode != 0 then
+        fs.setMode(target,
+          Mode.fromBits(e.mode & modeBits))
+    Link(t) =>
+      let _ = safeLink(e.name, t)
+      let up = fs.parent(target) orelse to
+      fs.makeDir(up)
+      let own = realName(to, target)
+        orelse exit bad(Unsafe(e.name))
+      let safe = safeLink(own, t)
+        on bad(_) => exit bad(Unsafe(e.name))
+      // a second entry of the name takes the
+      // place of the first, as for a file
+      let there = fs.linkInfo(target)
+        on io(_) => FileInfo(Special, 0, fromUnix(0))
+      if there.kind is FileKind.Link
+          or there.kind is FileKind.Regular then
+        fs.remove(target)
+      fs.makeLink(fs.path(safe), target)
+    _ => ()
+
+/// The bits of a mode that an entry gives to
+/// its file. The archive cannot make a file
+/// that others may write.
+pub let modeBits: Int = 0o755
+
+// the name of an entry under the folder with
+// the links of its own folders followed: with
+// `x` a link to `.`, `x/l` is `l`. None when
+// they lead out of the folder.
+fn realName(to: Path, target: Path): Str
+    | none | io: IoError needs Fs =
+  let top = "{fs.resolve(to)}"
+  let up = fs.parent(target) orelse to
+  let at = "{fs.resolve(up)}"
+  let own = fs.name(target)
+  if at == top then return own
+  let start =
+    if top.endsWith("/") then top else top + "/"
+  at.stripPrefix(start) + "/" + own
+
+/// Removes a link at a path, so that a
+/// file written there takes its place and
+/// is not written through it. Anything
+/// else, or nothing, stays.
+///
+/// @param(target) The path.
+/// @exit(io) The link cannot be removed.
+/// @needs(Fs) Looks at the path.
+pub fn clearLink(target: Path)
+    | io: IoError needs Fs =
+  let there = fs.linkInfo(target)
+    on io(_) => return
+  if there.kind is FileKind.Link then
+    fs.remove(target)
+
+// ---- an archive as a file system
+
+/// The entries of an archive as a provider
+/// of `Fs` that only reads. The root `/`
+/// is the top of the archive, and a path
+/// with no `/` before it starts there too.
+/// A folder is there when an entry names
+/// it or lies under it. Writing takes `io`
+/// with `Denied`. An entry whose name
+/// would leave the archive's top cannot be
+/// reached, and neither can a link or a
+/// special entry.
+///
+/// @param(entries) The entries.
+/// @param(read) Gives the bytes of the
+///   entry with a name, as the archive has
+///   it. It is called when a file is
+///   opened.
+/// @returns The file system.
+pub fn readOnlyFs(entries: List<Item>,
+                  read: keep Str -> Bytes | io: IoError)
+    : Fs =
+  var found: Map<Str, Item> = [:]
+  var seen: Set<Str> = Set([""])
+  var links: Map<Str, Str> = [:]
+  for e in entries
+    let key = safeName(e.name) orelse continue
+    if e.kind is Regular then
+      found = found with [key: e]
+    else if e.kind is Directory then
+      seen .= add(key)
+    else if e.kind is Link(target) then
+      if target != "" then
+        links = links with [key: target]
+      continue
+    else continue
+    var up = above(key)
+    while up != ""
+      seen .= add(up)
+      up = above(up)
+  let files = found
+  let dirs = seen
+  let linked = links
+  .open(p) =>
+    let k = keyOf(p)
+    let e = files.get(k)
+      orelse exit io(NotFound)
+    bytesFile(read(e.name))
+  .create(p) => exit io(Denied)
+  .createNew(p) => exit io(Denied)
+  .append(p) => exit io(Denied)
+  .exists(p) =>
+    let k = keyOf(p) orelse return false
+    files.has(k) or dirs.has(k)
+  .info(p) =>
+    let k = keyOf(p)
+    if dirs.has(k) then
+      return FileInfo(Directory, 0, fromUnix(0))
+    let e = files.get(k)
+      orelse exit io(NotFound)
+    FileInfo(Regular, e.size, e.modified)
+  .list(d) =>
+    let k = keyOf(d)
+    if not dirs.has(k) then exit io(NotFound)
+    let names = (files.keys + dirs.toList)
+      .filter(n => n != "" and above(n) == k)
+      .sort
+    names.map(n => fs.path("/" + n))
+  .makeDir(d) => exit io(Denied)
+  .remove(p) => exit io(Denied)
+  .rename(from, to) => exit io(Denied)
+  .workDir() => fs.path("/")
+  .tempRoot() => fs.path("/")
+  .createTemp(prefix, suffix) =>
+    exit io(Denied)
+  .makeTempDir(prefix) => exit io(Denied)
+  .resolve(p) =>
+    let k = keyOf(p)
+    if not files.has(k) and not dirs.has(k)
+        then exit io(NotFound)
+    fs.path("/" + k)
+  .mode(p) =>
+    let k = keyOf(p)
+    if dirs.has(k) then
+      return Mode.fromBits(0o555)
+    let e = files.get(k)
+      orelse exit io(NotFound)
+    // nobody may write into an archive
+    Mode.fromBits(
+      (if e.mode == 0 then 0o444 else e.mode)
+      & 0o555)
+  .setMode(p, m) => exit io(Denied)
+  // the entries keep no owner
+  .owner(p) => exit io(Denied)
+  .setOwner(p, user, group) => exit io(Denied)
+  .makeLink(target, at) => exit io(Denied)
+  .makeHardLink(file, at) => exit io(Denied)
+  .readLink(p) =>
+    let k = keyOf(p)
+    let t = linked.get(k)
+      orelse exit io(NotFound)
+    fs.path(t)
+  .linkInfo(p) =>
+    let k = keyOf(p)
+    let t = linked.get(k) orelse ""
+    if t != "" then
+      return FileInfo(FileKind.Link, t.byteSize,
+        fromUnix(0))
+    if dirs.has(k) then
+      return FileInfo(FileKind.Directory, 0,
+        fromUnix(0))
+    let e = files.get(k)
+      orelse exit io(NotFound)
+    FileInfo(FileKind.Regular, e.size, e.modified)
+
+// the name of the folder a name lies in; the
+// top is the empty name
+fn above(name: Str): Str =
+  let parts = name.split("/")
+  parts.take(parts.size - 1).join("/")
+
+// a path as the name of an entry: `.` and
+// `..` are worked out, and a path that would
+// leave the top is not found
+fn keyOf(p: Path): Str | io: IoError =
+  var parts: List<Str> = []
+  for part in "{p}".split("/")
+    if part == ".." then
+      if parts.size == 0 then exit io(NotFound)
+      parts = parts.take(parts.size - 1)
+    else if part != "" and part != "." then
+      parts = parts + [part]
+  parts.join("/")
+
+/// A file that reads bytes in memory. It
+/// has no writer.
+///
+/// @param(data) The bytes.
+/// @returns The file. Its `close` does
+///   nothing.
+pub fn bytesFile(data: Bytes): File =
+  let rest = Shared(data)
+  .reader() => onward(rest)
+  .writer() =>
+    bug("a file of an archive has no writer")
+  .readAt(offset, max) =>
+    if offset < 0 or max < 0 then
+      bug("readAt at {offset} for {max} bytes")
+    if offset >= data.size then return b""
+    let stop =
+      if max > data.size - offset then data.size
+      else offset + max
+    data[offset..stop]
+  .size() => data.size
+  .close() => ()
+
+// a reader of what is left: all readers of one
+// file go on from the same place
+fn onward(rest: Shared<Bytes>): Reader =
+  .read(max) =>
+    if max <= 0 then
+      bug("read needs a count above zero, not {max}")
+    var out = b""
+    rest.update(b =>
+      out = b.take(max)
+      b.drop(max))
+    if out.size == 0 then exit end
+    out
+
+// ---- numbers in bytes
+
+/// Two bytes at an offset as a number, the
+/// low byte first.
+///
+/// @param(b) The bytes.
+/// @param(at) The offset.
+/// @returns The number.
+pub fn le16(b: Bytes, at: Int): Int =
+  b[at].toInt | (b[at + 1].toInt << 8)
+
+/// Four bytes at an offset as a number, the
+/// low byte first.
+///
+/// @param(b) The bytes.
+/// @param(at) The offset.
+/// @returns The number.
+pub fn le32(b: Bytes, at: Int): Int =
+  le16(b, at) | (le16(b, at + 2) << 16)
+
+/// Eight bytes at an offset as a number,
+/// the low byte first. A number above the
+/// largest `Int` comes out negative.
+///
+/// @param(b) The bytes.
+/// @param(at) The offset.
+/// @returns The number.
+pub fn le64(b: Bytes, at: Int): Int =
+  le32(b, at) | (le32(b, at + 4) << 32)
+
+/// Adds a number to a list of bytes, the low
+/// byte first.
+///
+/// @param(out) The list.
+/// @param(x) The number.
+/// @param(n) How many bytes it takes.
+pub fn putLe(out: !List<U8>, x: Int, n: Int) =
+  for i in 0..n
+    out = out + [((x >> (8 * i)) & 255).toU8]
+
+// ---- days and dates
+
+/// The days from 1970-01-01 to a date.
+///
+/// @param(y) The year.
+/// @param(m) The month, from 1.
+/// @param(d) The day, from 1.
+/// @returns The number of days.
+pub fn daysOf(y: Int, m: Int, d: Int): Int =
+  let yy = if m <= 2 then y - 1 else y
+  let era = yy / 400
+  let yoe = yy - era * 400
+  let mp = if m > 2 then m - 3 else m + 9
+  let doy = (153 * mp + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+
+/// The date of a number of days from
+/// 1970-01-01.
+///
+/// @param(days) The number of days.
+/// @returns The year, the month and the
+///   day.
+pub fn dateOf(days: Int): (Int, Int, Int) =
+  let z = days + 719468
+  let era = z / 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524
+    - doe / 146096) / 365
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = if mp < 10 then mp + 3 else mp - 9
+  let y = yoe + era * 400
+  (if m <= 2 then y + 1 else y, m, d)

@@ -1,0 +1,767 @@
+// std/archive/src/archive/tar/tar.sndl
+//! Tar archives: reading one entry after
+//! the other from a reader, and writing
+//! one. It reads the ustar format, the long
+//! names of GNU tar and the extended
+//! headers of pax, and writes ustar with a
+//! pax header for a name that does not fit.
+
+import std/archive {
+  ArchiveError, EntryKind, Item, Limits,
+  clearLink, defaultLimits, modeBits,
+  place, safeName }
+import std/compress { Packer }
+import std/fs
+import std/fs { Fs, Path }
+import std/io
+import std/io { IoError, Reader, Writer }
+
+/// One file, directory or link of a tar
+/// archive.
+pub data Entry = (
+  /// Its path in the archive, with `/`
+  /// between the parts. A directory has
+  /// none at its end.
+  name: Str,
+  /// What it is.
+  kind: EntryKind,
+  /// The size of its bytes.
+  size: Int,
+  /// The permission bits, as `0o644`.
+  mode: Int,
+  /// The time of its last change.
+  modified: Instant,
+  /// The number of its owner.
+  owner: Int,
+  /// The number of its group.
+  group: Int,
+  /// The name of its owner, or "".
+  ownerName: Str,
+  /// The name of its group, or "".
+  groupName: Str,
+) derives Eq
+
+/// What every archive says of an entry.
+///
+/// @param(e) The entry.
+/// @returns Its name, kind, size, mode and
+///   time.
+pub fn item(e: Entry): Item =
+  Item(e.name, e.kind, e.size, e.mode,
+    e.modified)
+
+/// An entry of a tar archive from what
+/// every archive says, with the owner and
+/// the group 0 and no names.
+///
+/// @param(i) The name, kind, size, mode and
+///   time.
+/// @returns The entry.
+pub fn entry(i: Item): Entry =
+  Entry(i.name, i.kind, i.size, i.mode,
+    i.modified, 0, 0, "", "")
+
+/// Reads a tar archive from its start to
+/// its end.
+pub unique codata TarReader =
+  /// The next entry. What was not read of
+  /// the one before is passed over. A sparse
+  /// file and a part of an archive in several
+  /// are `Unsupported`.
+  .next(): Entry
+      | end
+      | io: IoError
+      | bad: ArchiveError
+  /// The bytes of the entry `next` gave.
+  /// A second call gives none.
+  .data(): Bytes
+      | io: IoError
+      | bad: ArchiveError
+  /// Up to `max` of the bytes of the entry
+  /// `next` gave that were not read yet,
+  /// so that a large entry is read piece
+  /// by piece. The limit of an entry does
+  /// not hold for it.
+  .read(max: PositiveInt): Bytes
+      | end
+      | io: IoError
+      | bad: ArchiveError
+
+// the most bytes of a long name or of an
+// extended header
+let noteLimit = 1048576
+
+/// A reader of a tar archive. For a
+/// `.tar.gz`, give it the plain reader of
+/// a gzip unpacker.
+///
+/// @param(src) The bytes of the archive.
+/// @param(limits) How much it may hold.
+/// @returns The reader.
+pub fn reader(src: Reader,
+              limits: Limits = defaultLimits)
+    : TarReader =
+  noting(src, limits, Shared(Note(b"", b"")))
+
+// what `extract` needs of the entry `next`
+// gave, beside the entry: the bytes of its
+// name, and of the name a hard link points
+// to, empty for any other entry
+data Note = (name: Bytes, hard: Bytes)
+
+fn noting(src: Reader, limits: Limits,
+          note: Shared<Note>): TarReader =
+  var left = 0  // bytes of the entry
+  var pad = 0   // and after them
+  var count = 0
+  var total = 0
+  var done = false
+  var kept = b""
+
+  // exactly n bytes, or fewer at the end
+  fn most(n: Int): Bytes | io: IoError =
+    var parts = kept
+    kept = b""
+    while parts.size < n
+      let chunk = src.read(n - parts.size)
+        on end => break
+      parts = parts + chunk
+    if parts.size > n then
+      kept = parts.drop(n)
+      return parts.take(n)
+    parts
+
+  fn exactly(n: Int): Bytes
+      | io: IoError | bad: ArchiveError =
+    let b = most(n)
+    if b.size != n then
+      exit bad(Corrupt("an archive that ends inside an entry"))
+    b
+
+  fn skip(n: Int)
+      | io: IoError | bad: ArchiveError =
+    var rest = n
+    while rest > 0
+      let step = if rest > 65536 then 65536 else rest
+      let _ = exactly(step)
+      rest -= step
+
+  .next() =>
+    if done then exit end
+    skip(left + pad)
+    left = 0
+    pad = 0
+    var longName = b""
+    var longLink = b""
+    var paxSize = -1
+    var paxTime: Option<Int> = None
+    var paxOwner = -1
+    var paxGroup = -1
+    var paxOwnerName = ""
+    var paxGroupName = ""
+    loop
+      let head = most(512)
+      if head.size == 0 or isZero(head) then
+        done = true
+        exit end
+      if head.size != 512 then
+        exit bad(Corrupt("an archive that ends inside a header"))
+      if not sumFits(head) then
+        exit bad(Corrupt("a header whose check is wrong"))
+      let size = number(head, 124, 12)
+      let flag = head[156]
+      let padding = (512 - size % 512) % 512
+      if flag == b'L' or flag == b'K'
+          or flag == b'x' or flag == b'g' then
+        if size > noteLimit then
+          exit bad(TooLarge(noteLimit))
+        let note = exactly(size)
+        skip(padding)
+        if flag == b'L' then
+          longName = trimmed(note)
+        else if flag == b'K' then
+          longLink = trimmed(note)
+        else if flag == b'x' then
+          for (key, raw) in records(note)
+            let value = textOf(raw)
+            // GNU tar keeps a sparse file as
+            // a map and its data, under
+            // another name
+            if key.startsWith("GNU.sparse.") then
+              exit bad(Unsupported("a sparse file"))
+            else if key == "path" then
+              longName = trimmed(raw)
+            else if key == "linkpath" then
+              longLink = trimmed(raw)
+            else if key == "size" then
+              paxSize = parseInt(value)
+                orelse exit bad(Corrupt("a size that is no number"))
+            else if key == "mtime" then
+              paxTime = Some(seconds(value))
+            else if key == "uid" then
+              paxOwner = parseInt(value)
+                orelse exit bad(Corrupt("an owner that is no number"))
+            else if key == "gid" then
+              paxGroup = parseInt(value)
+                orelse exit bad(Corrupt("a group that is no number"))
+            else if key == "uname" then
+              paxOwnerName = value
+            else if key == "gname" then
+              paxGroupName = value
+        continue
+      if flag == b'S' then
+        exit bad(Unsupported("a sparse file"))
+      if flag == b'M' then
+        exit bad(Unsupported("an archive in several parts"))
+      if size < 0 then
+        exit bad(Corrupt("a size below zero"))
+      count += 1
+      if count > limits.entries then
+        exit bad(TooLarge(limits.entries))
+      let full = if paxSize >= 0 then paxSize else size
+      var raw = longName
+      if raw.size == 0 then
+        // GNU's own format keeps times where
+        // ustar keeps the front of a name
+        let prefix =
+          if head[257..263] == b"ustar\0"
+              then field(head, 345, 155) else b""
+        raw =
+          if prefix.size == 0 then field(head, 0, 100)
+          else prefix + b"/" + field(head, 0, 100)
+      let name = textOf(raw)
+      let linkRaw =
+        if longLink.size > 0 then longLink
+        else field(head, 157, 100)
+      let link = textOf(linkRaw)
+      let seenNote = Note(raw,
+        if flag == b'1' then linkRaw else b"")
+      // `D` is a folder in an incremental
+      // archive of GNU tar, with a list of
+      // its files as its bytes
+      let isDir = flag == b'5' or flag == b'D'
+        or (flag == b'0' and name.endsWith("/"))
+      let kind =
+        if isDir then Directory
+        else if flag == b'0' or flag == 0.toU8
+            or flag == b'7' then Regular
+        else if flag == b'2' then Link(link)
+        else Special
+      // a link, a device, a folder and a pipe
+      // have no bytes after their header. A
+      // file has, and so has a type that is
+      // not known
+      let bare = flag >= b'1' and flag <= b'6'
+      left = if bare then 0 else full
+      // compared this way round, a size near
+      // the largest number is no overflow
+      if left > limits.total - total then
+        exit bad(TooLarge(limits.total))
+      pad = (512 - left % 512) % 512
+      total += left
+      // a folder's list is passed over with
+      // what follows it
+      if isDir then
+        pad += left
+        left = 0
+      let time =
+        match paxTime
+          Some(t) => t
+          None => number(head, 136, 12)
+      note.update(_ => seenNote)
+      return Entry(
+        name.stripSuffix("/") orelse name,
+        kind, left,
+        number(head, 100, 8) & 0o7777,
+        fromUnix(time),
+        if paxOwner >= 0 then paxOwner
+        else number(head, 108, 8),
+        if paxGroup >= 0 then paxGroup
+        else number(head, 116, 8),
+        if paxOwnerName != "" then paxOwnerName
+        else if isUstar(head)
+            then textOf(field(head, 265, 32)) else "",
+        if paxGroupName != "" then paxGroupName
+        else if isUstar(head)
+            then textOf(field(head, 297, 32)) else "")
+  .read(max) =>
+    if left == 0 or max <= 0 then exit end
+    let n = if max < left then max else left
+    let b = exactly(
+      if n > 65536 then 65536 else n)
+    left -= b.size
+    b
+  .data() =>
+    if left > limits.entry then
+      exit bad(TooLarge(limits.entry))
+    let b = exactly(left)
+    left = 0
+    b
+
+fn isZero(b: Bytes): Bool =
+  for i in 0..b.size
+    if b[i].toInt != 0 then return false
+  true
+
+// the sum of a header's bytes, with spaces
+// where the sum itself stands
+fn sumFits(head: Bytes): Bool =
+  var sum = 0
+  for i in 0..512
+    sum += if i >= 148 and i < 156 then 32
+      else head[i].toInt
+  let want = number(head, 148, 8)
+    orelse return false
+  sum == want
+
+// a field: up to its first zero byte
+fn field(head: Bytes, at: Int, n: Int): Bytes =
+  var stop = at
+  while stop < at + n and head[stop].toInt != 0
+    stop += 1
+  head[at..stop]
+
+// without the zero bytes at the end
+fn trimmed(b: Bytes): Bytes =
+  var stop = b.size
+  while stop > 0 and b[stop - 1].toInt == 0
+    stop -= 1
+  b[0..stop]
+
+fn textOf(b: Bytes): Str =
+  let t = trimmed(b)
+  t.decode orelse t.decodeLossy
+
+fn isUstar(head: Bytes): Bool =
+  head[257..262] == b"ustar"
+
+// a number of a header: octal digits, or,
+// with the high bit of the first byte set,
+// the bytes of the number itself. A first
+// byte 0xFF starts a number below zero
+fn number(head: Bytes, at: Int, n: Int)
+    : Int | bad: ArchiveError =
+  if head[at].toInt & 0x80 != 0 then
+    // of a number below zero the bytes are
+    // taken turned over
+    let flip =
+      if head[at].toInt == 0xFF then 0xFF else 0
+    var x = (head[at].toInt ^ flip) & 0x7F
+    for i in at + 1..at + n
+      if x >> 55 != 0 then
+        exit bad(Corrupt("a number that is too large"))
+      x = (x << 8) | (head[i].toInt ^ flip)
+    return if flip == 0 then x else -x - 1
+  var x = 0
+  var i = at
+  while i < at + n and head[i] == b' '
+    i += 1
+  while i < at + n
+    let c = head[i].toInt
+    if c == 0 or c == 32 then break
+    if c < 48 or c > 55 then
+      exit bad(Corrupt("a number with a character that is no digit"))
+    x = x * 8 + (c - 48)
+    i += 1
+  x
+
+// the whole seconds of a pax time, which
+// may have a fraction
+fn seconds(value: Str): Int
+    | bad: ArchiveError =
+  let whole = value.split(".")[0]
+  parseInt(whole)
+    orelse exit bad(Corrupt("a time that is no number"))
+
+// the records of an extended header: each
+// is its own length, a space, key=value and
+// a line feed
+fn records(note: Bytes): List<(Str, Bytes)>
+    | bad: ArchiveError =
+  var out: List<(Str, Bytes)> = []
+  var at = 0
+  while at < note.size
+    var sp = at
+    while sp < note.size and note[sp] != b' '
+      sp += 1
+    let n = parseInt(textOf(note[at..sp]))
+      orelse exit bad(Corrupt("a broken extended header"))
+    if n <= sp - at + 1 or n > note.size - at then
+      exit bad(Corrupt("a broken extended header"))
+    let body = note[sp + 1..at + n - 1]
+    let eq = body.indexOf(b'=')
+      orelse exit bad(Corrupt("a broken extended header"))
+    out = out + [(textOf(body[0..eq]),
+      body[eq + 1..])]
+    at += n
+  out
+
+/// Reads a tar archive that is in memory.
+///
+/// @param(data) The bytes of the archive.
+/// @param(limits) How much it may hold.
+/// @returns Each entry with its bytes.
+/// @exit(bad) The archive is broken or
+///   above a limit.
+pub fn read(data: Bytes,
+            limits: Limits = defaultLimits)
+    : List<(Entry, Bytes)>
+    | bad: ArchiveError =
+  let r = reader(io.reader(data), limits)
+  var out: List<(Entry, Bytes)> = []
+  loop
+    let e = r.next()
+      on end => break
+      on io(_) => exit bad(Corrupt("the archive cannot be read"))
+    let body = r.data()
+      on io(_) => exit bad(Corrupt("the archive cannot be read"))
+    out = out + [(e, body)]
+  out
+
+/// Unpacks every entry of a tar archive
+/// under a folder, which is made when it is
+/// not there. No entry is written outside
+/// it: a name or a link that would leave it
+/// stops the work. A file is never made
+/// writable for others than its owner.
+/// A hard link is written as a copy of the
+/// file it names, which an earlier entry
+/// wrote. The copy counts toward the limit
+/// of all entries. Special entries are left
+/// out.
+///
+/// @param(src) The bytes of the archive.
+/// @param(to) The folder.
+/// @param(limits) How much it may hold.
+/// @exit(io) The archive cannot be read, or
+///   a file cannot be written.
+/// @exit(bad) The archive is broken or
+///   above a limit, or a name is not safe,
+///   or a hard link names no earlier entry.
+///   A hard link to what is no file, and two
+///   names that are one only because they
+///   are not UTF-8, are `Unsupported`.
+/// @needs(Fs) Writes the files.
+pub fn extract(src: Reader, to: Path,
+               limits: Limits = defaultLimits)
+    | io: IoError
+    | bad: ArchiveError
+    needs Fs =
+  fs.makeDir(to)
+  with Fs = fs.rooted(to)
+  let note = Shared(Note(b"", b""))
+  let r = noting(src, limits, note)
+  // by safe name, the mode of the file the
+  // last entry of the name wrote, or -1 for
+  // an entry that is no file
+  var made: Map<Str, Int> = [:]
+  var written = 0
+  var seen: Map<Str, Bytes> = [:]
+  loop
+    let e = r.next() on end => break
+    let raw = note.value
+    if clashes(!seen, e.name, raw.name) then
+      exit bad(Unsupported(clash(e.name)))
+    if raw.hard.size > 0 then
+      let linked = textOf(raw.hard)
+      if clashes(!seen, linked, raw.hard) then
+        exit bad(Unsupported(clash(e.name)))
+      let source = safeName(linked)
+      let mode = made.get(source) orelse
+        exit bad(Corrupt("a hard link to a file that is not before it: {e.name}"))
+      if mode < 0 then
+        exit bad(Unsupported("a hard link to what is no file: {e.name}"))
+      let key = safeName(e.name)
+      // `tar -cf x.tar a a` links a to itself
+      if key != source then
+        let from = fs.join(to, source)
+        let size = fs.info(from).size
+        if size > limits.total - written then
+          exit bad(TooLarge(limits.total))
+        written += size
+        copyFile(from, fs.join(to, key), mode)
+      made = made with [key: mode]
+      continue
+    if not (e.kind is Regular) then
+      place(to, item(e), b"")
+      let key = safeName(e.name) orelse continue
+      made = made with [key: -1]
+      continue
+    let key = safeName(e.name)
+    let target = fs.join(to, key)
+    fs.makeDir(fs.parent(target) orelse to)
+    clearLink(target)
+    use out = fs.create(target)
+    let w = out.writer()
+    loop
+      let b = r.read(65536) on end => break
+      w.write(b)
+    w.flush()
+    setMode(target, e.mode)
+    written += e.size
+    made = made with [key: e.mode]
+
+fn setMode(target: Path, mode: Int)
+    | io: IoError needs Fs =
+  if mode != 0 then
+    fs.setMode(target,
+      fs.Mode.fromBits(mode & modeBits))
+
+// a second file with the bytes of one that
+// is there
+fn copyFile(from: Path, target: Path,
+            mode: Int)
+    | io: IoError needs Fs =
+  fs.makeDir(fs.parent(target) orelse from)
+  clearLink(target)
+  if fs.exists(target) then
+    // one file under two names: a link to a
+    // folder can make it so
+    if "{fs.resolve(target)}"
+        == "{fs.resolve(from)}" then
+      return
+    // a new file, not the old one written
+    // over: that one may have other names
+    let there = fs.linkInfo(target)
+    if there.kind is fs.FileKind.Regular then
+      fs.remove(target)
+  use source = fs.open(from)
+  use out = fs.create(target)
+  let w = out.writer()
+  let r = source.reader()
+  let _ = io.copy(&r, &w)
+  w.flush()
+  setMode(target, mode)
+
+fn clash(name: Str): Str =
+  "a way to keep apart two names that are not UTF-8: {name}"
+
+// whether a name, or a folder of it, reads
+// as one that was seen with other bytes.
+// Only a name with the mark U+FFFD can
+fn clashes(seen: !Map<Str, Bytes>,
+           name: Str, raw: Bytes): Bool =
+  if not name.contains("\u{FFFD}") then
+    return false
+  let parts = name.split("/").filter(
+    p => p != "" and p != ".")
+  let bytes = rawParts(raw)
+  var key = ""
+  var id = b""
+  for i in 0..parts.size
+    if i >= bytes.size then break
+    key = key + "/" + parts[i]
+    id = id + b"/" + bytes[i]
+    if key.contains("\u{FFFD}") then
+      let other = seen.get(key) orelse id
+      if other != id then return true
+      seen = seen with [key: id]
+  false
+
+// the parts of a name between its slashes,
+// without the empty ones and `.`
+fn rawParts(raw: Bytes): List<Bytes> =
+  var out: List<Bytes> = []
+  var from = 0
+  for i in 0..raw.size + 1
+    if i == raw.size or raw[i] == b'/' then
+      let part = raw[from..i]
+      if part.size > 0 and part != b"." then
+        out = out + [part]
+      from = i + 1
+  out
+
+// ---- writing
+
+/// Writes a tar archive, entry by entry.
+/// `finish` writes its end mark.
+pub unique codata TarWriter =
+  /// Adds a file with mode `0o644`.
+  .add(name: Str, data: Bytes)
+      | io: IoError
+      | bad: ArchiveError
+  /// Adds what the entry says: a file, a
+  /// directory or a link. Its size is
+  /// taken from `data`.
+  .addEntry(e: Entry, data: Bytes)
+      | io: IoError
+      | bad: ArchiveError
+  .finish() | io: IoError
+
+/// A writer of a tar archive.
+///
+/// @param(to) Where the archive goes.
+/// @returns The writer.
+pub fn writer(to: Writer): TarWriter =
+  var ended = false
+
+  fn put(e: Entry, data: Bytes)
+      | io: IoError | bad: ArchiveError =
+    if ended then exit io(Closed)
+    let clean = safeName(e.name)
+    let isDir = e.kind is Directory
+    let name = if isDir then clean + "/" else clean
+    let link =
+      if e.kind is Link(t) then t else ""
+    let body =
+      if e.kind is Regular then data else b""
+    if body.size >= 1 << 33 then
+      exit bad(TooLarge((1 << 33) - 1))
+    // a name of up to 100 bytes fits; a
+    // longer one may fit in two parts; any
+    // other goes in an extended header
+    var short = name
+    var prefix = ""
+    var extra = b""
+    if name.byteSize > 100 then
+      let cut = splitAt(name)
+      if cut > 0 then
+        prefix = name[0..cut]
+        short = name[cut + 1..]
+      else
+        extra = extra + record("path", name)
+        short = name.bytes.take(100).decodeLossy
+    if link.byteSize > 100 then
+      extra = extra + record("linkpath", link)
+    // a number above seven digits of eight
+    // goes in an extended header too
+    if e.owner > 0o7777777 then
+      extra = extra + record("uid", "{e.owner}")
+    if e.group > 0o7777777 then
+      extra = extra + record("gid", "{e.group}")
+    if e.ownerName.byteSize > 31 then
+      extra = extra + record("uname", e.ownerName)
+    if e.groupName.byteSize > 31 then
+      extra = extra + record("gname", e.groupName)
+    // eleven digits of eight, from 1970
+    let time = e.modified.unixSeconds
+    if time < 0 or time >= 1 << 33 then
+      extra = extra + record("mtime", "{time}")
+    if extra.size > 0 then
+      to.write(header("PaxHeader", "", b'x',
+        extra.size, 0o644, 0, "", 0, 0, "", ""))
+      to.write(padded(extra))
+    let flag =
+      if isDir then b'5'
+      else if e.kind is Link(_) then b'2'
+      else b'0'
+    to.write(header(short, prefix, flag,
+      body.size, e.mode, e.modified.unixSeconds,
+      link, e.owner, e.group, e.ownerName,
+      e.groupName))
+    if body.size > 0 then
+      to.write(padded(body))
+
+  .add(name, data) =>
+    put(Entry(name, Regular, data.size, 0o644,
+      fromUnix(0), 0, 0, "", ""), data)
+  .addEntry(e, data) => put(e, data)
+  .finish() =>
+    if ended then return
+    ended = true
+    to.write(Bytes.repeat(0.toU8, 1024))
+    to.flush()
+
+/// A writer of a tar archive that is packed
+/// as it is written, as a `.tar.gz` is:
+/// `tar.packedWriter(gzip.writer(w))`. Each
+/// entry goes through the packer when it is
+/// added. `finish` writes the end mark of
+/// the archive and finishes the packer.
+///
+/// @param(to) The packer the archive goes
+///   through.
+/// @returns The writer.
+pub fn packedWriter(to: Packer): TarWriter =
+  writer(throughPacker(to))
+
+// a packer as the writer of an archive: the
+// archive is flushed once, at its end
+fn throughPacker(to: Packer): Writer =
+  .write(data) => to.write(data)
+  .flush() => to.finish()
+
+// where a long name is cut at a slash, so
+// that the part before has at most 155
+// bytes and the part after at most 100;
+// zero when there is no such place
+fn splitAt(name: Str): Int =
+  let b = name.bytes
+  var i = if b.size - 1 > 155 then 155 else b.size - 1
+  while i > 0
+    if b[i] == b'/' and b.size - i - 1 <= 100
+        and b.size - i - 1 > 0 then
+      return i
+    i -= 1
+  0
+
+fn padded(data: Bytes): Bytes =
+  let rest = (512 - data.size % 512) % 512
+  data + Bytes.repeat(0.toU8, rest)
+
+// one record of an extended header; its
+// length counts its own digits
+fn record(key: Str, value: Str): Bytes =
+  let body = " {key}={value}\n".bytes
+  var n = body.size + 1
+  while "{n}".byteSize + body.size != n
+    n += 1
+  "{n}".bytes + body
+
+fn octal(x: Int, digits: Int): Bytes =
+  var out: List<U8> = []
+  for i in 0..digits
+    let d = (x >> (3 * (digits - 1 - i))) & 7
+    out = out + [(48 + d).toU8]
+  Bytes(out) + Bytes([0])
+
+fn fit(text: Str, n: Int): Bytes =
+  let b = text.bytes.take(n)
+  b + Bytes.repeat(0.toU8, n - b.size)
+
+// the 512 bytes of a ustar header
+fn header(name: Str, prefix: Str, flag: U8,
+          size: Int, mode: Int, time: Int,
+          link: Str, owner: Int, group: Int,
+          ownerName: Str, groupName: Str)
+    : Bytes =
+  let seconds =
+    if time < 0 or time >= 1 << 33 then 0 else time
+  let uid =
+    if owner < 0 or owner > 0o7777777 then 0
+    else owner
+  let gid =
+    if group < 0 or group > 0o7777777 then 0
+    else group
+  let before = fit(name, 100)
+    + octal(mode & 0o7777, 7)
+    + octal(uid, 7) + octal(gid, 7)
+    + octal(size, 11) + octal(seconds, 11)
+  let after = Bytes([flag]) + fit(link, 100)
+    + b"ustar\x0000"
+    + fit(ownerName.bytes.take(31).decodeLossy, 32)
+    + fit(groupName.bytes.take(31).decodeLossy, 32)
+    + octal(0, 7) + octal(0, 7)
+    + fit(prefix, 155) + fit("", 12)
+  var sum = 8 * 32
+  for i in 0..before.size
+    sum += before[i].toInt
+  for i in 0..after.size
+    sum += after[i].toInt
+  before + octal(sum, 6) + b" " + after
+
+/// Packs files into a tar archive in
+/// memory.
+///
+/// @param(files) Each name with its bytes.
+/// @returns The bytes of the archive.
+/// @exit(bad) A name is not safe.
+pub fn pack(files: List<(Str, Bytes)>)
+    : Bytes | bad: ArchiveError =
+  io.collect { w =>
+    let t = writer(w)
+    for (name, data) in files
+      t.add(name, data)
+    t.finish()
+  }
+  on io(_) => bug("a writer in memory failed")

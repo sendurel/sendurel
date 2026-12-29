@@ -1,0 +1,226 @@
+// std/archive/tests/hostile.sndl
+// Archives made to do harm: links that together
+// lead out of the folder, and numbers near the
+// largest one. Each ends with `bad`, never with a
+// bug.
+
+import std/archive
+import std/archive { ArchiveError, EntryKind, Item, putLe, safeLink, safeName }
+import std/archive.tar as tar
+import std/archive.zip as zip
+import std/fs
+import std/fs { Fs, memoryFs, path }
+import std/io
+
+let most = 9223372036854775807
+
+fn link(name: Str, target: Str): Item =
+  Item(name, Link(target), 0, 0o777, fromUnix(0))
+
+fn tarOf(items: List<Item>): Bytes | bad: ArchiveError =
+  io.collect { w =>
+    let t = tar.writer(w)
+    for i in items
+      t.addEntry(tar.entry(i), if i.kind is Regular then b"x" else b"")
+    t.finish()
+  }
+  on io(_) => bug("a writer in memory failed")
+
+test "a target goes up only at its front" {
+  assert safeLink("a/b/l", "../../c/d") == "../../c/d"
+  assert safeLink("l", "a/./b") == "a/./b"
+  assert capture { safeLink("a/b/l", "x/../y") } is Bad(Unsafe("a/b/l"))
+  assert capture { safeLink("l", "a/b/up/../secret") } is Bad(Unsafe("l"))
+}
+
+test "a link through another link does not leave the folder" {
+  with Fs = memoryFs([path("/secret"): b"s"])
+  let data = tarOf([link("a/b/up", "../.."), link("s", "a/b/up/../secret")])
+
+  let r = capture { tar.extract(io.reader(data), path("/out")) }
+
+  assert r is Bad(Unsafe("s"))
+  assert not fs.exists(path("/out/s"))
+}
+
+test "a link is judged from the folder it really lies in" {
+  with Fs = memoryFs([path("/secret"): b"s"])
+  let data = tarOf([link("x", "."), link("x/l", "../secret")])
+
+  let r = capture { tar.extract(io.reader(data), path("/out")) }
+
+  assert r is Bad(Unsafe("x/l"))
+  assert not fs.exists(path("/out/l"))
+}
+
+test "a link in a folder reached through a link is made" {
+  with Fs = memoryFs([:])
+  let data = tarOf([
+    Item("usr/lib/f", Regular, 1, 0o644, fromUnix(0)),
+    link("lib", "usr/lib"),
+    link("lib/l", "../lib/f")])
+
+  tar.extract(io.reader(data), path("/out"))
+
+  assert fs.readBytes(path("/out/usr/lib/l")) == b"x"
+}
+
+test "a file is not made writable for others" {
+  with Fs = memoryFs([:])
+  let data = tarOf([Item("f", Regular, 1, 0o4777, fromUnix(0))])
+  use ar = zip.read(zipOf([Item("g", Regular, 1, 0o666, fromUnix(0))]))
+
+  tar.extract(io.reader(data), path("/out"))
+  zip.extract(&ar, path("/out"))
+
+  assert fs.mode(path("/out/f")).bits == 0o755
+  assert fs.mode(path("/out/g")).bits == 0o644
+}
+
+fn zipOf(items: List<Item>): Bytes | bad: ArchiveError =
+  io.collect { w =>
+    let z = zip.writer(w)
+    for i in items
+      z.addEntry(i, if i.kind is Regular then b"x" else b"")
+    z.finish()
+  }
+  on io(_) => bug("a writer in memory failed")
+
+test "a name of dots and spaces alone is refused" {
+  assert capture { safeName("a/.. /b") } is Bad(Unsafe("a/.. /b"))
+  assert capture { safeName("...") } is Bad(Unsafe("..."))
+  assert safeName("a/..b/.c") == "a/..b/.c"
+}
+
+// ---- numbers
+
+// a header of a tar entry; a number of 8 bytes in
+// binary for the size
+fn header(name: Str, flag: U8, size: Int): Bytes =
+  var h: List<U8> = List.repeat(0.toU8, 512)
+  fn put(at: Int, b: Bytes) =
+    for (i, x) in b.indexed
+      h[at + i] = x
+  put(0, name.bytes)
+  put(100, b"0000644")
+  put(108, b"0000000")
+  put(116, b"0000000")
+  h[124] = 0x80.toU8
+  for i in 0..8
+    h[128 + i] = ((size >> (8 * (7 - i))) & 255).toU8
+  put(136, b"00000000000")
+  h[156] = flag
+  put(257, b"ustar")
+  put(263, b"00")
+  put(148, b"        ")
+  var sum = 0
+  for x in h
+    sum += x.toInt
+  for i in 0..6
+    h[148 + i] = (48 + ((sum >> (3 * (5 - i))) & 7)).toU8
+  h[154] = 0.toU8
+  Bytes(h)
+
+fn padded(b: Bytes): Bytes =
+  b + Bytes(List.repeat(0.toU8, (512 - b.size % 512) % 512))
+
+test "tar sizes that add up past the largest number" {
+  let data = header("a", b'0', 1) + padded(b"x") + header("b", b'0', most)
+
+  assert capture { tar.read(data) } is Bad(TooLarge(_))
+}
+
+test "a pax record longer than any number" {
+  let note = b"5 a=\n9223372036854775807 path=x\n"
+  let data = header("p", b'x', note.size) + padded(note)
+    + header("a", b'0', 1) + padded(b"x")
+
+  assert capture { tar.read(data) } is Bad(Corrupt(_))
+}
+
+// a zip archive whose zip64 records say what the
+// arguments say
+fn zip64(offset: Int, listSize: Int, listAt: Int, endAt: Int): Bytes =
+  var out: List<U8> = []
+  putLe(!out, 0x04034B50, 4)
+  out = out + List.repeat(0.toU8, 27)
+  // the list: one entry, its offset in a zip64
+  // field
+  putLe(!out, 0x02014B50, 4)
+  out = out + List.repeat(0.toU8, 24)
+  putLe(!out, 1, 2)
+  putLe(!out, 12, 2)
+  out = out + List.repeat(0.toU8, 10)
+  putLe(!out, 0xFFFFFFFF, 4)
+  putLe(!out, 97, 1)
+  putLe(!out, 1, 2)
+  putLe(!out, 8, 2)
+  putLe(!out, offset, 8)
+  let real = out.size
+  putLe(!out, 0x06064B50, 4)
+  putLe(!out, 44, 8)
+  out = out + List.repeat(0.toU8, 12)
+  putLe(!out, 1, 8)
+  putLe(!out, 1, 8)
+  putLe(!out, listSize, 8)
+  putLe(!out, listAt, 8)
+  putLe(!out, 0x07064B50, 4)
+  putLe(!out, 0, 4)
+  putLe(!out, if endAt == 0 then real else endAt, 8)
+  putLe(!out, 1, 4)
+  Bytes(out) + end64()
+
+fn end64(): Bytes =
+  var out: List<U8> = []
+  putLe(!out, 0x06054B50, 4)
+  putLe(!out, 0, 4)
+  putLe(!out, 0xFFFF, 2)
+  putLe(!out, 0xFFFF, 2)
+  putLe(!out, 0xFFFFFFFF, 4)
+  putLe(!out, 0xFFFFFFFF, 4)
+  putLe(!out, 0, 2)
+  Bytes(out)
+
+// how an archive in a file is opened: there a
+// place below zero is a bug
+fn opened(data: Bytes): Str =
+  with Fs = memoryFs([path("/a.zip"): data])
+  use ar = zip.open(path("/a.zip"))
+    on io(_) => return "io"
+    on bad(e) => return archive.text(e)
+  "{ar.entries().size} entries"
+
+test "a zip64 archive with numbers that fit" {
+  assert opened(zip64(0, 59, 31, 0)) == "1 entries"
+}
+
+test "zip64 numbers near the largest are refused" {
+  let list = "a list of entries that is not inside the archive"
+  assert opened(zip64(0, most, most, 0)) == list
+  assert opened(zip64(0, most, 31, 0)) == list
+  assert opened(zip64(most, 59, 31, 0))
+    == "an entry that is not inside the archive"
+  let gone = "a zip64 end record that is not there"
+  assert opened(zip64(0, 59, 31, most)) == gone
+  assert opened(zip64(0, 59, 31, -5)) == gone
+}
+
+test "a zip archive of its end record alone" {
+  assert opened(end64()) == "a list of entries that is not inside the archive"
+    or opened(end64()).startsWith("the archive holds more")
+}
+
+test "of files with one name the later one is written" {
+  with Fs = memoryFs([:])
+  let data = io.collect { w =>
+    let z = zip.writer(w)
+    z.add("a", b"first")
+    z.add("a", b"second")
+    z.finish()
+  } on io(_) => bug("a writer in memory failed")
+  use ar = zip.read(data)
+
+  zip.extract(&ar, path("/out"))
+
+  assert fs.readBytes(path("/out/a")) == b"second"
+}
