@@ -1,0 +1,351 @@
+// compiler/form/src/form/lhandle.sndl
+// Lowering of `handle` and `resume`: a unit for each
+// clause, and which clauses resume once, last or many
+// times.
+
+import sndl/check { Db, Ty }
+import sndl/core
+import sndl/core {
+  Expr, ExprKind, LocalKind, OnClause, OpClause, StmtKind,
+}
+
+// ---- handlers ----
+
+/// The uses of `resume` in an expression: 100 for
+/// one in a lambda or a loop, or one as a value,
+/// which may run more than once.
+pub fn lwResumes(e: Expr, many: Bool): Int =
+  var k = 0
+  match e.kind
+    EResume(_) => k = if many then 100 else 1
+    ELocal(l, _) =>
+      if l.name == "resume" or l.name.startsWith("resume$") then k = 100
+    _ => ()
+  let inner = match e.kind
+    ELambda(_, _, _) => true
+    ELoop(_) => true
+    EWhile(_, _) => true
+    EFor(_, _, _, _) => true
+    _ => many
+  for x in core.exprKids(e)
+    k += lwResumes(x, inner)
+  k
+
+// Whether an operation is marked `@multishot`.
+fn lwIsMany(lw: LW, op: Int): Bool =
+  lw.db.uses.any(u => u.name == "multishot" and u.prefix == ""
+    and u.entry == op)
+
+// Whether a clause's value is a `resume`, and
+// nothing of the clause is left to run after it:
+// a `defer` or a `use` of the clause runs when
+// the rest of the block is over.
+fn lwEndsWithResume(e: Expr): Bool =
+  match e.kind
+    EResume(_) => true
+    EBlock(ss) =>
+      if ss.isEmpty then return false
+      for s in ss
+        match s.kind
+          SDefer(_) => return false
+          SUse(_, _) => return false
+          _ => ()
+      match ss[ss.size - 1].kind
+        SExpr(v) => lwEndsWithResume(v)
+        _ => false
+    _ => false
+
+// Whether a clause may leave by an exit or a
+// `return`, and so not come to its `resume`.
+// `caught` names the exits an `on` around the
+// expression takes; `*` is every exit.
+fn lwLeaves(e: Expr, caught: List<Str>): Bool =
+  match e.kind
+    ELambda(_, _, _) => return false
+    EExit(_, _) => return true
+    EReturn(_) => return true
+    EBecome(_) => return true
+    EOrElse(s, f) =>
+      return lwLeaves(s, ["*"]) or lwLeaves(f, caught)
+    EOn(s, cs) =>
+      return lwLeaves(s, caught + cs.map(c => c.name))
+        or cs.any(c => lwLeaves(c.body, caught))
+    ECapture(b) => return lwLeaves(b, ["*"])
+    ECall(_, _, xs, rest) => if lwPasses(xs, rest, caught) then return true
+    EValue(_, xs, rest) => if lwPasses(xs, rest, caught) then return true
+    _ => ()
+  core.exprKids(e).any(x => lwLeaves(x, caught))
+
+fn lwPasses(xs: List<Str>, rest: Bool, caught: List<Str>): Bool =
+  if caught.has("*") then return false
+  rest or xs.any(x => not caught.has(x))
+
+/// The outer names that an expression uses: the slots,
+/// and the functions that may write one, each with
+/// whether it is a parameter. A number read out of a
+/// slot is no use: it takes no part of the object.
+/// `all` has the slots with a number read or lent in
+/// them too, and `names` the values that are such
+/// functions.
+pub data Uses = (slots: List<Int> = [], params: Bool = false,
+                 funs: Bool = false, all: List<Int> = [],
+                 names: List<Int> = [])
+
+pub fn lwUsesOf(lw: !LW, e: Expr, us: !Uses) =
+  match e.kind
+    ELocal(l, _) => lwMayUse(!lw, l.name, l.kind, e.ty, !us)
+    EBlock(ss) =>
+      for s in ss
+        match s.kind
+          SAssign(n, v) => lwMayUse(!lw, n, LSlot, v.ty, !us)
+          _ => ()
+    EField(r, _) =>
+      if lwIsNumber(lw.db, e.ty) then
+        match r.kind
+          ELocal(l, _) =>
+            if l.kind == LSlot then
+              if lwLookup(!lw, l.name) is Some(b) then us.all .= push(b.n)
+            return
+          _ => ()
+    _ => ()
+  for x in core.exprKids(e)
+    lwUsesOf(!lw, x, !us)
+
+fn lwMayUse(lw: !LW, name: Str, kind: LocalKind, t: Ty, us: !Uses) =
+  let isFn = match t
+    YFn(_, _, _, _, _) => true
+    YBlock(_, _, _, _) => true
+    _ => false
+  if kind == LSlot then
+    if not lwIsNumber(lw.db, t) then
+      match lwLookup(!lw, name)
+        Some(b) =>
+          if b.slot and not us.slots.has(b.n) then
+            us.slots .= push(b.n)
+            us.all .= push(b.n)
+        None => ()
+  else if kind == LFunc or isFn then
+    let Some(b) = lwLookup(!lw, name) orelse return
+    if not b.slot then us.names .= push(b.n)
+    // the `resume` of a clause around runs its block
+    if kind == LParam and not name.startsWith("resume") then us.params = true
+    else us.funs = true
+
+// A type variable may be any type.
+fn lwIsNumber(db: Db, t: Ty): Bool = isNumberClass(lwClass(db, t))
+
+// Whether a clause may use, while the block waits, a
+// variable that the block has lent to a call as an
+// in-out argument. The address points into the object
+// of the variable, and the clause may give it another
+// one, or that one to another holder. `bun` is the unit
+// of the block. A function made outside of both may use
+// any variable. One that is a parameter uses none that
+// this function can name (U10), but two parameters may
+// use the same.
+fn lwMeets(lw: !LW, bun: Int, block: Expr, ops: List<OpClause>): Bool =
+  var cl = Uses()
+  for c in ops
+    lwUsesOf(!lw, c.body, !cl)
+  if cl.slots.isEmpty and not cl.params and not cl.funs then return false
+  var bl = Uses()
+  lwUsesOf(!lw, block, !bl)
+  if bl.funs or bl.params and (cl.params or cl.funs) then return true
+  for c in lw.m.units[bun].captures
+    if c.kind == CapSlot and bl.all.has(c.outer)
+        and (cl.funs or cl.slots.has(c.outer))
+        and lwLends(lw.m, bun, c.inner) then
+      return true
+  false
+
+// Whether the unit `un`, or one inside it, lends a part
+// of its slot `n` to a call.
+fn lwLends(m: FModule, un: Int, n: Int): Bool =
+  let u = m.units[un]
+  for b in u.blocks
+    for l in b.lines
+      if lineAtoms(l).any(a => a is APlace(Place(s, _)) and s == n) then
+        return true
+  for k in un + 1..m.units.size
+    if m.units[k].parent == un then
+      for c in m.units[k].captures
+        if c.kind == CapSlot and c.outer == n and lwLends(m, k, c.inner) then
+          return true
+  false
+
+/// `handle`: the block, the clauses, `done`,
+/// the `on` clauses, each a unit, and one
+/// line that starts the handler (contract:
+/// "Handlers").
+pub fn lwHandle(lw: !LW, e: Expr, s: Expr, ops: List<OpClause>,
+                done: Option<OnClause>, ons: List<OnClause>): Atom =
+  let at = lwPos(lw, e.at)
+  // the mode: `tail` when each clause always ends
+  // with its one `resume`; `multi` when a clause may resume
+  // more than once or keeps it; else `co`. The word
+  // `lent` follows when a clause may use a variable
+  // that the block has lent in-out (lwMeets)
+  var tail = true
+  var multi = false
+  for c in ops
+    let k = lwResumes(c.body, false)
+    if k > 1 then multi = true
+    if k != 1 or not lwEndsWithResume(c.body)
+        or lwLeaves(c.body, []) then tail = false
+  // the block, with the exits it passes on
+  let bun = reserveUnit(!lw.m)
+  let bt = lwValF(!lw, lwTemp(!lw, "$s"), TFn([], lwType(!lw, s.ty), [],
+    true), CPtr)
+  lwEmit(!lw, LBind(BTemp, bt, VAtom(AUnit(bun)), noExits(), at))
+  lwBegin(!lw, bun, ULam, -1, "", lwTemp(!lw, "r"), lwType(!lw, s.ty),
+    lwClass(lw.db, s.ty), [], true, s.at)
+  let bv = lwExpr(!lw, s)
+  lwDone(!lw, bv, s.at)
+  lwFinish(!lw)
+  let bunit = lw.m.units[bun]
+  // a `return`, `break` or `continue` of the block
+  // (`$break`) goes with the rest: the unit it
+  // leaves takes it there (`lwCallExits`)
+  let bexits = bunit.exits.map(x => x.name).filter(n => not n.startsWith("$"))
+  let brest = bunit.rest or bexits.size < bunit.exits.size
+  let mode = if multi then "multi" else if tail then "tail" else "co"
+  var atoms: List<Atom> = [AVal(bt)]
+  var spec = mode
+  if not multi and lwMeets(!lw, bun, s, ops) then spec = spec + " lent"
+  let (exits0, rest0) = (lw.resumeExits, lw.resumeRest)
+  lw.resumeExits = bexits.filter(n => not ons.any(o => o.name == n))
+  lw.resumeRest = brest
+  // the `resume` of a tail clause gives back its
+  // argument
+  if mode == "tail" then
+    lw.resumeExits = []
+    lw.resumeRest = false
+  // the units of the clauses
+  var units: List<Int> = []
+  for c in ops
+    let un = reserveUnit(!lw.m)
+    units .= push(un)
+    let ct = lwValF(!lw, lwTemp(!lw, "$s"), TFn([], TUnknown, [], false),
+      CPtr)
+    lwEmit(!lw, LBind(BTemp, ct, VAtom(AUnit(un)), noExits(),
+      lwPos(lw, c.body.at)))
+    let rt = if mode == "tail" then c.body.ty else e.ty
+    lwBegin(!lw, un, ULam, -1, c.name, lwTemp(!lw, "r"), lwType(!lw, rt),
+      lwClass(lw.db, rt), [], false, c.body.at)
+    let later = lwParams(!lw, c.params)
+    // the first parameter is the clause's
+    // `resume`, which core may have renamed
+    if not c.params.isEmpty then
+      match lwLookup(!lw, c.params[0].name)
+        Some(b) =>
+          lwBind(!lw, "resume", b)
+          // it is an object, though its type is
+          // left open here: a copy that is kept
+          // as a value is counted
+          if not b.slot then lw.u.vals[b.n].cls = CPtr
+        None => ()
+    lwTestParams(!lw, later, c.body.at)
+    let cv = lwExpr(!lw, c.body)
+    lwDone(!lw, cv, c.body.at)
+    lwFinish(!lw)
+    atoms .= push(AVal(ct))
+    let key = if c.op >= 0 and c.op < lw.keys.size then symKey(lw.keys[c.op])
+      else c.name
+    spec = spec + " " + key
+  lw.resumeExits = exits0
+  lw.resumeRest = rest0
+  if mode == "multi" then
+    for (i, c) in ops.indexed
+      if lwIsMany(lw, c.op) then spec = spec + " many:{i}"
+      else if lwResumes(c.body, false) > 1 then spec = spec + " again:{i}"
+  match done
+    Some(d) =>
+      units .= push(lw.m.units.size)
+      atoms .= push(AVal(lwOnUnit(!lw, d, s.ty, e.ty, false)))
+      spec = spec + " done"
+    None => ()
+  var handled: List<Str> = []
+  for o in ons
+    units .= push(lw.m.units.size)
+    atoms .= push(AVal(lwOnUnit(!lw, o, YHole, e.ty, true)))
+    spec = spec + " on:" + o.name
+    handled .= push(o.name)
+  var names = bexits.filter(n => not handled.has(n))
+  // a clause, `done` and an `on` clause leave by
+  // the exits of this line too, also by one that
+  // the handler's own `on` takes from the block
+  var rest = brest
+  for un in units
+    let u = lw.m.units[un]
+    if u.rest then rest = true
+    for x in u.exits
+      if x.name.startsWith("$") then rest = true
+      else if not names.has(x.name) then names .= push(x.name)
+  let xs = lwCallExits(!lw, names, rest)
+  lwBindX(!lw, VOp("handle", spec, atoms), xs, e.ty, e.at)
+
+// The unit of `done` or of an `on` clause of a
+// handler: it takes the value, tests its
+// pattern, and gives the handler's value. A value
+// that does not fit an `on` clause's pattern
+// passes the exit on.
+fn lwOnUnit(lw: !LW, o: OnClause, pt: Ty, rt: Ty, isOn: Bool): Int =
+  let at = lwPos(lw, o.body.at)
+  let un = reserveUnit(!lw.m)
+  let v = lwValF(!lw, lwTemp(!lw, "$s"), TFn([], TUnknown, [], false), CPtr)
+  lwEmit(!lw, LBind(BTemp, v, VAtom(AUnit(un)), noExits(), at))
+  lwBegin(!lw, un, ULam, -1, if isOn then "on:" + o.name else "done",
+    lwTemp(!lw, "r"), lwType(!lw, rt), lwClass(lw.db, rt), [], false,
+    o.body.at)
+  let pty = match o.pat
+    Some(p) => p.ty
+    None => pt
+  let x = addParam(!lw.u, lwTemp(!lw, "$d"), lwType(!lw, pty),
+    lwClass(lw.db, pty))
+  match o.pat
+    Some(p) =>
+      let tag = core.patView(p).tag
+      if tag == "name" or tag == "wild" then lwTestPat(!lw, AVal(x), p, -1)
+      else
+        let miss = lwDropLabel(!lw, "F")
+        lwEmit(!lw, LJoin(miss, at))
+        lwTestPat(!lw, AVal(x), p, miss)
+        let go = lwLabel(!lw, "L")
+        lwEnd(!lw, LJump(go, [], at))
+        lwStart(!lw, miss)
+        if isOn and not lwTakesAll(lw, p) then lwExitTo(!lw, o.name, AVal(x), o.body.at)
+        else lwEnd(!lw, LFail("no case of `{o.name}` fits \{}", Some(AVal(x)),
+          at))
+        lwStart(!lw, go)
+    None => ()
+  let r = lwExpr(!lw, o.body)
+  lwDone(!lw, r, o.body.at)
+  lwFinish(!lw)
+  v
+
+/// `resume(v)`: a call of the clause's
+/// continuation.
+pub fn lwResume(lw: !LW, e: Expr, v: Option<Expr>): Atom =
+  let a = match v
+    Some(x) => lwExpr(!lw, x)
+    None => unitLit()
+  match lwLookup(!lw, "resume")
+    Some(b) =>
+      if b.slot then return lwNb(!lw, "`resume` in a slot", e.at)
+      let args: List<FArg> = if v is None then [] else [FArg("", a)]
+      // an exit of the block is one of this call when
+      // an `on`, an `orelse` or a cleanup is around
+      // it, else it passes the clause by
+      var names = lw.resumeExits
+      if lw.resumeRest then
+        // a rest may hold any exit that is taken here
+        for f in lw.frames
+          if f.uid == lw.uid then
+            names = names + f.names.filter(n => not names.has(n))
+      let around = lw.regions.size > lwRegionStart(lw)
+        or names.any(n => lwFrameFor(lw, n) >= 0)
+        or lw.resumeRest and lwFrameFor(lw, "*") >= 0
+      let xs = if around then lwCallExits(!lw, names, lw.resumeRest)
+        else noExits()
+      lwEmitCall(!lw, VCall(AVal(b.n), args), xs, e.ty, e.at)
+    None => lwNb(!lw, "`resume` outside a handler", e.at)

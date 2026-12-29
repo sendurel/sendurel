@@ -1,0 +1,493 @@
+// compiler/form/src/form/lower.sndl
+// The lowering from Sequent core to the form: a
+// module of the form for each file of the
+// program's modules and of every module they
+// reach. Each declaration of core becomes a unit,
+// a type declaration, or nothing (a builtin, which
+// the interpreter answers by its symbol).
+
+import sndl/check
+import sndl/check { Db, Ty }
+import sndl/core
+import sndl/core { CoreFile, CoreUnit, Decl, DeclView, Expr, ExprKind, Param,
+  StmtKind }
+
+/// The program in the form: a module for
+/// each file, and what was not built, by its
+/// reason, with how many times.
+pub data FProgram = (
+  modules: List<FModule>,
+  notBuilt: List<(Str, Int)>,
+)
+
+/// Lowers a checked program: the unit's own
+/// modules, then every module an entry of
+/// them reaches, std/core first among those.
+/// `db` must have its bodies checked.
+pub fn lowerProgram(db: !Db): FProgram =
+  let keys = lwSymTable(db)
+  var queue: List<Int> = []
+  for (fi, f) in db.files.indexed
+    if check.isOwnFile(db, fi) and not queue.has(f.module) then
+      queue .= push(f.module)
+  var seen = List.repeat(false, db.mods.size)
+  for m in queue
+    seen = seen with [m: true]
+  var mods: List<FModule> = []
+  var reasons: List<Str> = []
+  var i = 0
+  var coreAdded = false
+  while i < queue.size
+    let m = queue[i]
+    i += 1
+    let cu = core.lowerModule(!db, m)
+    let consts = lwConsts(cu)
+    for cf in cu.files
+      let (fm, nbs, reached) = lwFile(db, keys, cf, consts)
+      mods .= push(fm)
+      reasons = reasons + nbs
+      for (k, r) in reached.indexed
+        if r and not seen[k] then
+          seen = seen with [k: true]
+          queue .= push(k)
+    if not coreAdded and i == queue.size and not seen[0] then
+      seen = seen with [0: true]
+      queue .= push(0)
+    coreAdded = true
+  FProgram(mods, lwCount(reasons))
+
+/// The module values of a module that are a
+/// number written out, with or without a minus
+/// sign: `let half = 0.5`. A read of one in the
+/// module is lowered as the number, with no
+/// call of the value's unit.
+pub fn lwConsts(cu: CoreUnit): Map<Int, Expr> =
+  var out: Map<Int, Expr> = [:]
+  for cf in cu.files
+    for d in cf.decls
+      let v = core.declView(d)
+      if v.tag != "value" or v.mutable or v.entry < 0 then continue
+      match v.body
+        Some(b0) =>
+          let b = onlyExpr(b0)
+          if litWord(b) != "" or negFloat(b) then
+            out = out with [v.entry: b]
+        None => ()
+  out
+
+// the expression of a block that is one
+// expression, else the block
+fn onlyExpr(e: Expr): Expr =
+  match e.kind
+    EBlock(ss) =>
+      if ss.size != 1 then return e
+      match ss[0].kind
+        SExpr(x) => x
+        _ => e
+    _ => e
+
+// "float" or "int" for such a literal
+fn litWord(e: Expr): Str =
+  match e.kind
+    ELit(kind, _) =>
+      if kind == "float" or kind == "int" then kind else ""
+    _ => ""
+
+// a float written out behind a minus sign
+fn negFloat(e: Expr): Bool =
+  match e.kind
+    EPrim(op, xs) =>
+      op == "neg" and xs.size == 1 and litWord(xs[0]) == "float"
+    _ => false
+
+/// The reasons counted, in the order they
+/// come.
+pub fn lwCount(rs: List<Str>): List<(Str, Int)> =
+  var names: List<Str> = []
+  var counts: List<Int> = []
+  var at: Map<Str, Int> = [:]
+  for r in rs
+    if at.has(r) then
+      let k = at.get(r) orelse 0
+      counts = counts with [k: counts[k] + 1]
+    else
+      at = at with [r: names.size]
+      names .= push(r)
+      counts .= push(1)
+  var out: List<(Str, Int)> = []
+  for (k, n) in names.indexed
+    out .= push((n, counts[k]))
+  out
+
+/// Lowers one file of core to a module of
+/// the form, numbered as its text reads.
+/// Gives the module, the reasons of what was
+/// not built, and the modules its symbols
+/// reach.
+pub fn lwFile(db: Db, keys: List<Sym>, cf: CoreFile,
+              consts: Map<Int, Expr> = [:])
+    : (FModule, List<Str>, List<Bool>) =
+  let f = db.files[cf.file]
+  let md = db.mods[f.module]
+  let m = newModule(cf.path, md.pkg, md.name)
+  var lw = LW(db, keys, m, f.src, cf.file,
+    reached: List.repeat(false, db.mods.size),
+    consts: consts)
+  for d in cf.decls
+    lwDecl(!lw, d)
+  (renumber(keptNames(lw.m)), lw.nbs, lw.reached)
+
+// ---- declarations ----
+
+/// Empties the frames and names of the unit the
+/// lowering is in, before the next unit.
+pub fn lwReset(lw: !LW) =
+  lw.frames = []
+  lw.loops = []
+  lw.regions = []
+  lw.rets = []
+  lw.env = [:]
+  lw.ntemp = 0
+  lw.nlabel = 0
+
+fn lwEntryAt(lw: LW, id: Int): Int =
+  if id < 0 or id >= lw.db.entries.size then 0 else lw.db.entries[id].at
+
+/// Lowers one declaration.
+pub fn lwDecl(lw: !LW, d: Decl) =
+  lwReset(!lw)
+  let v = core.declView(d)
+  let tag = v.tag
+  if tag == "func" then
+    lwFuncDecl(!lw, v)
+    return
+  if tag == "data" then
+    lwDataDecl(!lw, v)
+    return
+  if tag == "refine" then
+    lwRefineDecl(!lw, v)
+    return
+  if tag == "codata" or tag == "effect" then
+    lwCodataDecl(!lw, v, tag == "effect")
+    return
+  if tag == "given" then
+    lwGivenDecl(!lw, v)
+    return
+  if tag == "value" then
+    lwValueDecl(!lw, v)
+    return
+  if tag == "test" then
+    lwTestDecl(!lw, v)
+    return
+  if tag == "main" then
+    lwMainDecl(!lw, v)
+    return
+  if tag == "unsupported" then
+    lw.nbs .= push("core: " + v.reason)
+    return
+  // `builtin`, `extern`: the interpreter answers
+  // them by their symbol
+  if v.entry >= 0 then
+    let _ = lwSym(!lw, v.entry)
+
+// The exits of an entry as the exits of its unit,
+// with the types the signature gives them.
+fn lwEntryExits(lw: !LW, id: Int, names: List<Str>): List<FExit> =
+  var out: List<FExit> = []
+  let row = if id >= 0 then lw.db.entries[id].row else check.emptyRow()
+  for n in names
+    var t: Ty = YHole
+    var found = false
+    for x in row.exits
+      if x.name == n and not found then
+        found = true
+        t = match x.ty
+          Some(xt) => xt
+          None => YUnit
+    out .= push(FExit(n, lwType(!lw, t), lwClass(lw.db, t)))
+  out
+
+// A function: its unit, and a unit for each
+// default of a parameter.
+fn lwFuncDecl(lw: !LW, v: DeclView) =
+  let at = lwEntryAt(lw, v.entry)
+  let un = reserveUnit(!lw.m)
+  let xs = lwEntryExits(!lw, v.entry, v.exits)
+  lwBegin(!lw, un, UFn, lwSym(!lw, v.entry), v.name, "done",
+    lwType(!lw, v.ty), lwClass(lw.db, v.ty), xs, v.rest, at)
+  // `@inline`, `@noinline`
+  lw.u.mods = lw.db.entries[v.entry].annots
+    .filter(a => a == "inline" or a == "noinline")
+    .map(a => "@" + a)
+  let later = lwParams(!lw, v.params)
+  lw.rets .= push(LwRet(lw.uid, labelDone, 0))
+  lwTestParams(!lw, later, at)
+  match v.body
+    Some(b) =>
+      let r = lwExpr(!lw, b)
+      lwDone(!lw, r, b.at)
+    None => ()
+  lw.rets = []
+  lwFinish(!lw)
+  lwDefaultUnits(!lw, v.entry, v.name, v.params)
+
+// The defaults of the parameters of a function or
+// an operation: `f#k` takes the parameters before k
+// and the hidden ones.
+fn lwDefaultUnits(lw: !LW, id: Int, name: Str, params: List<Param>) =
+  let hidden = params.filter(p => core.isHiddenKind(p.kind))
+  for (k, p) in params.indexed
+    match p.dflt
+      Some(dv) =>
+        lwReset(!lw)
+        let s = lw.keys[id]
+        let ds = addSym(!lw.m, Sym(SFn, s.pkg, s.module, s.name + "#{k}",
+          s.on))
+        let du = reserveUnit(!lw.m)
+        lwBegin(!lw, du, UFn, ds, name + "#{k}", "done", lwType(!lw, p.ty),
+          lwClass(lw.db, p.ty), [], false, dv.at)
+        let ps = params.take(k).filter(q => not core.isHiddenKind(q.kind))
+        // the givens the default asks beyond the
+        // function's, as the call passes them
+        var m = 0
+        for h in hidden
+          if h.name.startsWith("$g") then m += 1
+        var goals: List<Param> = []
+        for (j, g) in p.goals.indexed
+          goals .= push(core.hiddenParam("$g{m + j}", g))
+        let hg = hidden.filter(h => h.name.startsWith("$g"))
+        let ht = hidden.filter(h => not h.name.startsWith("$g"))
+        let later2 = lwParams(!lw, ps + hg + goals + ht)
+        lwTestParams(!lw, later2, dv.at)
+        let r = lwExpr(!lw, dv)
+        lwDefaultExits(!lw, dv.at)
+        lwDone(!lw, r, dv.at)
+        lwFinish(!lw)
+      None => ()
+
+// A default that leaves by an exit. The exit is the
+// caller's, and a call of the unit `f#k` passes none.
+fn lwDefaultExits(lw: !LW, at: Int) =
+  if lw.u.exits.isEmpty then return
+  if not lw.open then
+    let l = lwLabel(!lw, "L")
+    lwStart(!lw, l)
+  lwNotBuilt(!lw, "a default that leaves by an exit, here "
+    + "`{lw.u.exits[0].name}`", at)
+
+// A data type: its declaration, with its cases
+// and their fields.
+fn lwDataDecl(lw: !LW, v: DeclView) =
+  let e = lw.db.entries[v.entry]
+  let sym = lwSym(!lw, v.entry)
+  var cases: List<FCase> = []
+  for c in v.cases
+    var fs: List<FField> = []
+    for f in c.fields
+      fs .= push(FField(f.name, lwType(!lw, f.ty), lwClass(lw.db, f.ty)))
+    let num = if c.entry >= 0 then lw.db.entries[c.entry].num else ""
+    cases .= push(FCase(lwSym(!lw, c.entry), fs, num: num))
+  let tvars = e.tvars.filter(t => not t.rest).map(t => t.name)
+  let self = YNamed(v.entry, tvars.map(n => YVar(n, false)), -1,
+    check.emptyRow())
+  lw.m.decls .= push(FDecl(DData, sym, e.mods, tvars, lwClass(lw.db, self),
+    cases, lwPos(lw, e.at)))
+  if lwIsNumbered(lw, v.entry) then lwNumUnits(!lw, v.entry)
+  // the default of field k of a case: a unit
+  // `Case#k` of the fields before it, as the
+  // default of a parameter
+  for c in v.cases
+    if c.entry < 0 or c.entry >= lw.keys.size then continue
+    for (k, f) in c.fields.indexed
+      match f.dflt
+        Some(dv) =>
+          lwReset(!lw)
+          let s = lw.keys[c.entry]
+          let ds = addSym(!lw.m, Sym(SFn, s.pkg, s.module, s.name + "#{k}",
+            s.on))
+          let du = reserveUnit(!lw.m)
+          lwBegin(!lw, du, UFn, ds, c.name + "#{k}", "done",
+            lwType(!lw, f.ty), lwClass(lw.db, f.ty), [], false, dv.at)
+          var ps: List<Param> = []
+          for (j, q) in c.fields.take(k).indexed
+            ps .= push(q with (name: if q.name == "" then "_{j}" else q.name,
+              dflt: None))
+          var d = 0
+          var n = 0
+          for t in e.tvars
+            if t.rest then continue
+            if t.isConst then
+              ps .= push(core.hiddenParam("$const{n}",
+                check.constTy(lw.db, t)))
+              n += 1
+            else
+              ps .= push(core.hiddenParam("$type{d}", YVar(t.name, false)))
+              d += 1
+          let later = lwParams(!lw, ps)
+          lwTestParams(!lw, later, dv.at)
+          let r = lwExpr(!lw, dv)
+          lwDefaultExits(!lw, dv.at)
+          lwDone(!lw, r, dv.at)
+          lwFinish(!lw)
+        None => ()
+
+// A refinement: a declaration with no case, and a
+// unit of its predicate, of `it`.
+fn lwRefineDecl(lw: !LW, v: DeclView) =
+  let e = lw.db.entries[v.entry]
+  let sym = lwSym(!lw, v.entry)
+  lw.m.decls .= push(FDecl(DData, sym, e.mods, [], lwClass(lw.db, v.ty), [],
+    lwPos(lw, e.at)))
+  match v.body
+    Some(pred) =>
+      let un = reserveUnit(!lw.m)
+      lwBegin(!lw, un, UFn, sym, v.name, "done", lwType(!lw, pred.ty),
+        lwClass(lw.db, pred.ty), [], false, e.at)
+      // the predicate only reads the value
+      let n = addParam(!lw.u, "it", TBorrow(lwType(!lw, v.ty)),
+        lwClass(lw.db, v.ty))
+      lwBind(!lw, "it", LwBind(false, n))
+      let r = lwExpr(!lw, pred)
+      lwDone(!lw, r, pred.at)
+      lwFinish(!lw)
+    None => ()
+
+// A codata type or an effect: its members, and a
+// unit for each member's default.
+fn lwCodataDecl(lw: !LW, v: DeclView, isEffect: Bool) =
+  let e = lw.db.entries[v.entry]
+  let sym = lwSym(!lw, v.entry)
+  var cases: List<FCase> = []
+  for mb in v.members
+    var fs: List<FField> = []
+    for p in mb.params
+      fs .= push(FField(p.name, lwType(!lw, p.ty), lwClass(lw.db, p.ty)))
+    cases .= push(FCase(lwSym(!lw, mb.entry), fs,
+      result: lwType(!lw, mb.result)))
+  let tvars = e.tvars.filter(t => not t.rest).map(t => t.name)
+  lw.m.decls .= push(FDecl(if isEffect then DEffect else DCodata, sym, e.mods,
+    tvars, CPtr, cases, lwPos(lw, e.at)))
+  for mb in v.members
+    lwDefaultUnits(!lw, mb.entry, mb.name, mb.params + mb.hidden)
+    match mb.default
+      Some(dv) =>
+        lwReset(!lw)
+        let un = reserveUnit(!lw.m)
+        lwBegin(!lw, un, UFn, lwSym(!lw, mb.entry), mb.name, "done",
+          lwType(!lw, mb.result), lwClass(lw.db, mb.result), [], false, dv.at)
+        let later = lwParams(!lw, mb.params)
+        let selfTy = YNamed(v.entry, [], -1, check.emptyRow())
+        let s = addParam(!lw.u, "$self", lwType(!lw, selfTy), CPtr)
+        lwBind(!lw, "$self", LwBind(false, s))
+        lwBind(!lw, "self", LwBind(false, s))
+        let _ = lwParams(!lw, mb.hidden)
+        lw.selfIface = v.name
+        lw.rets .= push(LwRet(lw.uid, labelDone, 0))
+        lwTestParams(!lw, later, dv.at)
+        let r = lwExpr(!lw, dv)
+        lwDone(!lw, r, dv.at)
+        lw.rets = []
+        lwFinish(!lw)
+        lw.selfIface = ""
+      None => ()
+
+// A given: a unit of its clauses, or a function
+// that gives its value. A given of std/core with
+// neither is the interpreter's.
+fn lwGivenDecl(lw: !LW, v: DeclView) =
+  let e = lw.db.entries[v.entry]
+  let sym = lwSym(!lw, v.entry)
+  let at = e.at
+  if v.clauses.isEmpty and v.body is None then return
+  if not v.clauses.isEmpty then
+    let un = reserveUnit(!lw.m)
+    lwBegin(!lw, un, UGiven, sym, v.name, "done", lwType(!lw, v.ty), CPtr, [],
+      false, at)
+    let _ = lwParams(!lw, v.params)
+    for c in v.clauses
+      lwClause(!lw, c)
+    lwFinish(!lw)
+    for c in v.clauses
+      if lwIsStore(lw.db, v.entry, c.name) then lwStoreUnit(!lw, v, c)
+    return
+  match v.body
+    Some(b) =>
+      let un = reserveUnit(!lw.m)
+      lwBegin(!lw, un, UFn, sym, v.name, "done", lwType(!lw, v.ty), CPtr, [],
+        false, at)
+      let _ = lwParams(!lw, v.params)
+      lw.rets .= push(LwRet(lw.uid, labelDone, 0))
+      let r = lwExpr(!lw, b)
+      lwDone(!lw, r, b.at)
+      lw.rets = []
+      lwFinish(!lw)
+    None => ()
+
+// The function for `store` of a given: what its clause
+// does, as a function of the clause's parameters and of
+// what the given needs (lwIsStore).
+fn lwStoreUnit(lw: !LW, v: DeclView, c: core.OpClause) =
+  lwReset(!lw)
+  let sym = lwStoreSym(!lw, v.entry)
+  let un = reserveUnit(!lw.m)
+  lwBegin(!lw, un, UFn, sym, v.name + "$store", "done",
+    lwType(!lw, c.body.ty), lwClass(lw.db, c.body.ty), [], false, c.body.at)
+  let later = lwParams(!lw, c.params + v.params)
+  lw.rets .= push(LwRet(lw.uid, labelDone, 0))
+  lwTestParams(!lw, later, c.body.at)
+  let r = lwExpr(!lw, c.body)
+  lwDone(!lw, r, c.body.at)
+  lw.rets = []
+  lwFinish(!lw)
+
+// A module value: a unit whose value goes to
+// `done`; an exit its value takes is a bug.
+fn lwValueDecl(lw: !LW, v: DeclView) =
+  let e = lw.db.entries[v.entry]
+  let at = lwPos(lw, e.at)
+  let un = reserveUnit(!lw.m)
+  lwBegin(!lw, un, UGlobal, lwSym(!lw, v.entry), v.name, "done",
+    lwType(!lw, v.ty), lwClass(lw.db, v.ty), [], false, e.at)
+  if v.mutable then lw.u.mods = ["@var"]
+  let bad = lwDropLabel(!lw, "F")
+  lwEmit(!lw, LJoin(bad, at))
+  lw.frames .= push(LwFrame(lw.uid, true, [], [], bad, 0))
+  match v.body
+    Some(b) =>
+      let r = lwExpr(!lw, b)
+      lwDone(!lw, r, b.at)
+    None => ()
+  lw.frames = []
+  lwStart(!lw, bad)
+  lwEnd(!lw, LFail("the value of `{v.name}` took an exit", None, at))
+  lwFinish(!lw)
+
+// A test block: a unit whose value goes to `done`.
+fn lwTestDecl(lw: !LW, v: DeclView) =
+  match v.body
+    Some(b) =>
+      let un = reserveUnit(!lw.m)
+      lwBegin(!lw, un, UTest, -1, v.name, lwTemp(!lw, "k"),
+        lwType(!lw, b.ty), lwClass(lw.db, b.ty), [], false, b.at)
+      // `@skip`, `@failing`
+      lw.u.mods = v.marks.map(m => "@" + m)
+      lw.rets .= push(LwRet(lw.uid, labelDone, 0))
+      let r = lwExpr(!lw, b)
+      lwDone(!lw, r, b.at)
+      lw.rets = []
+      lwFinish(!lw)
+    None => ()
+
+// The entry of the program: `$entry`, which calls
+// `main`.
+fn lwMainDecl(lw: !LW, v: DeclView) =
+  match v.body
+    Some(b) =>
+      let un = reserveUnit(!lw.m)
+      lwBegin(!lw, un, UFn, -1, "$entry", "done", TUnit, CUnit, [], false,
+        b.at)
+      lw.u.mods = ["@entry"]
+      let _ = lwExpr(!lw, b)
+      lwDone(!lw, unitLit(), b.at)
+      lwFinish(!lw)
+    None => ()

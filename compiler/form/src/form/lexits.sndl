@@ -1,0 +1,513 @@
+// compiler/form/src/form/lexits.sndl
+// Where an exit, a `return`, a `break` and a
+// `continue` go, the cleanups on the way, and the
+// forms that take exits where they are made: `on`,
+// `orelse`, `capture` (page 08, "use and defer").
+// A jump the lowering makes runs the cleanups it
+// leaves inline, before it jumps; a continuation
+// passed at a call that leaves a region is a pad: a
+// block that runs them and jumps on.
+
+import sndl/check { Ty }
+import sndl/core
+import sndl/core { Expr, ExprKind, OnClause }
+
+// ---- regions ----
+
+/// The index in `regions` where the current
+/// unit's regions start.
+pub fn lwRegionStart(lw: LW): Int =
+  var i = lw.regions.size
+  while i > 0 and lw.regions[i - 1].uid == lw.uid
+    i -= 1
+  i
+
+/// The cleanup lines of a region, for the
+/// value that leaves it. A `use` whose value
+/// moves on has a slot `own` that holds it,
+/// `none` once it moved: the line loads it,
+/// and closes what it holds.
+pub fn lwCleanupLines(lw: !LW, r: LwRegion, bug: Bool, v: Atom): List<FLine> =
+  if r.kind == 1 then
+    if r.own >= 0 then
+      let s = lw.u.slots[r.own]
+      let t = lwValF(!lw, lwTemp(!lw, "$o"), s.ty, s.cls)
+      return [LBind(BTemp, t, VLoad(r.own), noExits(), noPos()),
+        LClose(AVal(t), bug, v, noPos())]
+    return [LClose(r.a, bug, v, noPos())]
+  if r.kind == 2 then return [LAbort(r.a, bug, v, noPos())]
+  [LCleanup(r.a, bug, v, noPos())]
+
+/// A read of `a` that moves it: a `use` of
+/// this unit that holds `a` in a slot no longer
+/// closes it.
+pub fn lwMoved(lw: !LW, a: Atom, at: Int) =
+  if not lw.open then return
+  var i = lw.regions.size - 1
+  while i >= 0 and lw.regions[i].uid == lw.uid
+    let r = lw.regions[i]
+    if r.kind == 1 and r.own >= 0 and r.a == a then
+      lwEmit(!lw, LStore(r.own, ALit(Lit("none", "none")), lwPos(lw, at)))
+    i -= 1
+
+/// The cleanups of the regions from the top
+/// down to `downTo`, inline.
+pub fn lwCleanupsTo(lw: !LW, downTo: Int, v: Atom) =
+  var i = lw.regions.size - 1
+  while i >= downTo and i >= 0
+    let r = lw.regions[i]
+    if r.uid == lw.uid then
+      for l in lwCleanupLines(!lw, r, false, v)
+        lwEmit(!lw, l)
+    i -= 1
+
+// A value of a pad: the value that leaves.
+fn lwPadVal(lw: !LW): Int =
+  lwValF(!lw, lwTemp(!lw, "$v"), lwBugTy(!lw), CPtr)
+
+/// The type `Bug`.
+pub fn lwBugTy(lw: !LW): FType = lwCoreTy(!lw, "Bug")
+
+/// Opens a region with a cleanup: its pads
+/// of `bug` and `cancel` clean it, then go
+/// to those of the region outside, or out.
+pub fn lwOpenRegion(lw: !LW, kind: Int, a: Atom, at: Pos, own: Int = -1)
+    : Pads =
+  var outerBug = labelBug
+  var outerCancel = labelCancel
+  let i = lw.regions.size - 1
+  if i >= 0 and lw.regions[i].uid == lw.uid then
+    outerBug = lw.regions[i].bugPad
+    outerCancel = lw.regions[i].cancelPad
+  let r0 = LwRegion(lw.uid, kind, a, -1, -1, own)
+  let pb = lwLabel(!lw, "P")
+  let vb = lwPadVal(!lw)
+  lwParam(!lw, pb, BTemp, vb)
+  lwPutLines(!lw, pb, lwCleanupLines(!lw, r0, true, AVal(vb))
+    + [LJump(outerBug, [AVal(vb)], noPos())])
+  let pc = lwLabel(!lw, "P")
+  let vc = lwPadVal(!lw)
+  lwParam(!lw, pc, BTemp, vc)
+  lwPutLines(!lw, pc, lwCleanupLines(!lw, r0, false, AVal(vc))
+    + [LJump(outerCancel, [AVal(vc)], noPos())])
+  lwEmit(!lw, LJoin(pb, at))
+  lwEmit(!lw, LJoin(pc, at))
+  lw.regions .= push(LwRegion(lw.uid, kind, a, pb, pc, own))
+  Pads(pb, pc, -1)
+
+/// Closes the regions opened since `mark`,
+/// at the normal end of their block, inline.
+pub fn lwCloseRegions(lw: !LW, mark: Int, v: Atom) =
+  if lw.regions.size <= mark then return
+  if lw.open then lwCleanupsTo(!lw, mark, v)
+  lw.regions = lw.regions.take(mark)
+
+// ---- frames that take exits ----
+
+/// The innermost frame of the unit that
+/// takes the exit `name`, or -1.
+pub fn lwFrameFor(lw: LW, name: Str): Int =
+  var i = lw.frames.size - 1
+  while i >= 0
+    let f = lw.frames[i]
+    if f.uid != lw.uid then return -1
+    if f.catchAll then return i
+    if f.names.has(name) then return i
+    i -= 1
+  -1
+
+/// The label an exit of a call goes to, with
+/// a pad when cleanups lie between. `name`
+/// ".." is the rest.
+pub fn lwRouteExit(lw: !LW, name: Str): Int =
+  let fi = if name == ".." then lwFrameFor(lw, "*") else lwFrameFor(lw, name)
+  var target = -1
+  var downTo = lwRegionStart(lw)
+  if fi >= 0 then
+    let f = lw.frames[fi]
+    downTo = f.regions
+    if f.catchAll then
+      target = if name == ".." then f.all else lwCaptureLabel(!lw, f.all, name)
+    else
+      for (k, n) in f.names.indexed
+        if n == name then target = f.labels[k]
+  else if name == ".." then
+    lw.u.rest = true
+    target = labelRest
+  else target = lwExitLabel(!lw, name, TUnknown, CWord)
+  if lw.regions.size <= downTo then return target
+  // a pad: the cleanups, then on
+  let pad = lwLabel(!lw, "P")
+  let v = lwValF(!lw, lwTemp(!lw, "$v"), TUnknown, CWord)
+  lwParam(!lw, pad, BTemp, v)
+  var ls: List<FLine> = []
+  var i = lw.regions.size - 1
+  while i >= downTo
+    if lw.regions[i].uid == lw.uid then
+      ls = ls + lwCleanupLines(!lw, lw.regions[i], false, AVal(v))
+    i -= 1
+  ls .= push(LJump(target, [AVal(v)], noPos()))
+  lwPutLines(!lw, pad, ls)
+  pad
+
+// A label that takes the value of the exit
+// `name`, makes it a `Captured` value and goes
+// to `target`, a catch-all.
+fn lwCaptureLabel(lw: !LW, target: Int, name: Str): Int =
+  let l = lwLabel(!lw, "C")
+  let v = lwValF(!lw, lwTemp(!lw, "$v"), TUnknown, CWord)
+  lwParam(!lw, l, BTemp, v)
+  let c = lwValF(!lw, lwTemp(!lw, "$c"), TUnknown, CWord)
+  lwPutLines(!lw, l, [
+    LBind(BTemp, c, VOp("captured", name, [AVal(v)]), noExits(), noPos()),
+    LJump(target, [AVal(c)], noPos())])
+  l
+
+/// The continuations of a call that can take
+/// these exits, and a rest when `rest`.
+pub fn lwCallExits(lw: !LW, names: List<Str>, rest: Bool): Exits =
+  var es: List<XEntry> = []
+  var star = -1
+  // an entry for each exit, by position, also
+  // for one a catch-all takes
+  for n in names
+    es .= push(XEntry(n, lwRouteExit(!lw, n)))
+  var r = -1
+  if rest then
+    // a `return`, `break` or `continue` of a block
+    // that leaves this unit
+    for o in lw.outers
+      if o.uid == lw.uid and lwOuterLive(lw, o) and not names.has(o.name) then
+        es .= push(XEntry(o.name, lwOuterLabel(!lw, o)))
+    let (s, r1) = lwRest(!lw)
+    star = s
+    r = r1
+  Exits(es, star: star, rest: r)
+
+// Where a call's rest goes: to a catch-all, or on.
+fn lwRest(lw: !LW): (Int, Int) =
+  let fi = lwFrameFor(lw, "*")
+  let l = lwRouteExit(!lw, "..")
+  if fi >= 0 and lw.frames[fi].catchAll then (l, -1) else (-1, l)
+
+/// `exit name(v)` written in the source.
+pub fn lwExitTo(lw: !LW, name: Str, v: Atom, at: Int) =
+  let fi = lwFrameFor(lw, name)
+  let p = lwPos(lw, at)
+  let vals: List<Atom> = if v == unitLit() then [] else [v]
+  if fi >= 0 then
+    let f = lw.frames[fi]
+    var target = f.all
+    var out = vals
+    if f.catchAll then
+      // the exit as a `Captured` value
+      let c = lwValF(!lw, lwTemp(!lw, "$c"), TUnknown, CWord)
+      lwEmit(!lw, LBind(BTemp, c, VOp("captured", name, vals), noExits(), p))
+      out = [AVal(c)]
+    else
+      for (k, n) in f.names.indexed
+        if n == name then target = f.labels[k]
+    lwCleanupsTo(!lw, f.regions, v)
+    lwEnd(!lw, LJump(target, out, p))
+    return
+  let l = lwExitLabel(!lw, name, TUnknown, CWord)
+  lwCleanupsTo(!lw, lwRegionStart(lw), v)
+  lwEnd(!lw, LJump(l, vals, p))
+
+/// The name of the exit that a jump of a block takes:
+/// `kind`, the file, and the unit and the label that it
+/// goes to. No other loop or function has it, so a call
+/// takes only what goes to a place of its own unit: a
+/// `$break` of the caller's block passes through a loop
+/// here.
+pub fn lwJumpName(lw: LW, kind: Str, uid: Int, target: Int): Str =
+  let file = lw.m.path.split("/").last orelse ""
+  "{kind}:{lw.m.pkg}:{lw.m.module}:{file}:{uid}.{target}"
+
+// Whether a `break` or `continue` of a block
+// still has its loop open.
+fn lwOuterLive(lw: LW, o: LwOuter): Bool =
+  if o.name.startsWith("$return:") then return true
+  lw.loops.any(l => l.uid == o.uid and l.brk == o.target
+    or l.cuid == o.uid and l.cont == o.target)
+
+// The label of a call's entry for an exit of a
+// block: the cleanups, then the jump.
+fn lwOuterLabel(lw: !LW, o: LwOuter): Int =
+  let l = lwLabel(!lw, "O")
+  let v = lwValF(!lw, lwTemp(!lw, "$v"), TUnknown, CWord)
+  lwParam(!lw, l, BTemp, v)
+  var ls: List<FLine> = []
+  var i = lw.regions.size - 1
+  while i >= o.regions and i >= 0
+    if lw.regions[i].uid == lw.uid then
+      ls = ls + lwCleanupLines(!lw, lw.regions[i], false, AVal(v))
+    i -= 1
+  let vals: List<Atom> = if o.value and lw.u.cls != CUnit then [AVal(v)]
+    else []
+  ls .= push(LJump(o.target, vals, noPos()))
+  if o.marked then
+    lwMarked(!lw, l, o, AVal(v), ls)
+    return l
+  lwPutLines(!lw, l, ls)
+  l
+
+// The entry of a call for an exit whose block sets a
+// mark. With the mark set, the exit leaves this very
+// call, and `ls` runs. If not, it is one of the same
+// name that leaves a call further out: it goes on as
+// it came.
+fn lwMarked(lw: !LW, l: Int, o: LwOuter, v: Atom, ls: List<FLine>) =
+  let slot = lwMarkSlot(lw, o.uid)
+  let mine = lwLabel(!lw, "O")
+  let past = lwLabel(!lw, "O")
+  let m = lwValF(!lw, lwTemp(!lw, "$m"), lwCoreTy(!lw, "Bool"), boolClass())
+  lwPutLines(!lw, l, [
+    LBind(BTemp, m, VLoad(slot), noExits(), noPos()),
+    LBr("", AVal(m), FTarget(mine, []), FTarget(past, []), noPos())])
+  lwPutLines(!lw, mine, [LStore(slot, boolLit(false), noPos())] + ls)
+  let c = lwValF(!lw, lwTemp(!lw, "$c"), lwCoreTy(!lw, "Captured"), CPtr)
+  let (star, rest) = lwRest(!lw)
+  lwPutLines(!lw, past, [
+    LBind(BTemp, c, VOp("captured", o.name, [v]), noExits(), noPos()),
+    LBind(BDrop, -1, VDot(AVal(c), "value", []), Exits([], star: star,
+      rest: rest), noPos()),
+    LFail("unreachable", None, noPos())])
+
+fn lwMarkSlot(lw: LW, uid: Int): Int =
+  for (u, n) in lw.marks
+    if u == uid then return n
+  -1
+
+/// A `return`, `break` or `continue` in a block
+/// in braces that leaves the unit `uid`: the
+/// block takes the exit `name`, which the calls
+/// of `uid` take (`lwCallExits`).
+pub fn lwOuterExit(lw: !LW, o0: LwOuter, v: Atom, at: Int) =
+  let o = o0 with (marked: lwMayReturn(lw, o0.uid))
+  if not lw.outers.any(x => x.uid == o.uid and x.name == o.name
+      and x.target == o.target) then
+    lw.outers .= push(o)
+  let vals: List<Atom> = if v == unitLit() then [] else [v]
+  let l = lwExitLabel(!lw, o.name, TUnknown, CWord)
+  lwCleanupsTo(!lw, lwRegionStart(lw), v)
+  if o.marked then
+    let name = lwMarkOf(!lw, o.uid)
+    if lwLookup(!lw, name) is Some(b) then
+      lwEmit(!lw, LStore(b.n, boolLit(true), lwPos(lw, at)))
+  lwEnd(!lw, LJump(l, vals, lwPos(lw, at)))
+
+/// `return v`.
+pub fn lwReturn(lw: !LW, v: Atom, at: Int) =
+  if lw.rets.isEmpty then
+    lwNotBuilt(!lw, "`return` out of a lambda", at)
+    return
+  if lw.rets[lw.rets.size - 1].uid != lw.uid then
+    // a block in braces: it leaves the function
+    let r = lw.rets[lw.rets.size - 1]
+    lwOuterExit(!lw, LwOuter(r.uid,
+      lwJumpName(lw, "$return", r.uid, r.done), r.done, r.regions,
+      v != unitLit()), v, at)
+    return
+  let r = lw.rets[lw.rets.size - 1]
+  lwCleanupsTo(!lw, r.regions, v)
+  let vals: List<Atom> =
+    if lw.u.cls == CUnit or v == unitLit() then [] else [v]
+  lwEnd(!lw, LJump(r.done, vals, lwPos(lw, at)))
+
+/// `become f(a)`: the call is the last line,
+/// a tail call with the continuation the
+/// unit was entered with. A `for` over a
+/// generator around it is left first: the call
+/// comes after the generator's end.
+pub fn lwBecome(lw: !LW, c: Expr, at: Int): Atom =
+  let a = lwExpr(!lw, c)
+  let r0 = lwRegionStart(lw)
+  if lw.open and not lw.lines.isEmpty
+      and lw.regions.drop(r0).all(r => r.kind == 2)
+      and not lw.rets.isEmpty and lw.rets[lw.rets.size - 1].uid == lw.uid then
+    let last = lw.lines[lw.lines.size - 1]
+    match last
+      LBind(_, n, v, xs, p) =>
+        if (v is VCall(_, _) or v is VDot(_, _, _))
+            and lwOwnExits(lw, lwExitsAt(!lw, xs, r0)) then
+          lw.lines = lw.lines.take(lw.lines.size - 1)
+          // the value of the call is gone; a call that
+          // gives none has -1
+          if n >= 0 and n == lw.u.vals.size - 1 then
+            lw.u.vals = lw.u.vals.take(n)
+          lwCleanupsTo(!lw, r0, unitLit())
+          lwEnd(!lw, LBecome(v, lw.rets[lw.rets.size - 1].done, p))
+          return unitLit()
+      _ => ()
+  lwReturn(!lw, a, at)
+  unitLit()
+
+// The exits of a call as they are where only the
+// first `r0` regions are open.
+fn lwExitsAt(lw: !LW, xs: Exits, r0: Int): Exits =
+  if lw.regions.size == r0 or xs.star >= 0
+      or xs.entries.any(e => e.name.startsWith("$")) then return xs
+  let open = lw.regions
+  lw.regions = open.take(r0)
+  let ys = lwCallExits(!lw, xs.entries.map(e => e.name), xs.rest >= 0)
+  lw.regions = open
+  ys
+
+/// Whether a call passes only the unit's own
+/// continuations: each entry the unit's exit of
+/// that name, the rest its own `..`, no pad.
+/// Then a `become` of it keeps no frame.
+fn lwOwnExits(lw: LW, xs: Exits): Bool =
+  if xs.star >= 0 or xs.bug >= 0 or xs.cancel >= 0 then return false
+  if xs.rest >= 0 and xs.rest != labelRest then return false
+  for e in xs.entries
+    if e.to < 0 or e.to >= lw.u.labels.size then return false
+    match lw.u.labels[e.to].kind
+      LkExit(i) =>
+        if i >= lw.u.exits.size or lw.u.exits[i].name != e.name then
+          return false
+      _ => return false
+  true
+
+// ---- forms that take exits ----
+
+/// `x orelse y`: every exit of x, or `None`
+/// of an `Option`, goes to the label of y.
+pub fn lwOrElse(lw: !LW, e: Expr, s: Expr, fb: Expr): Atom =
+  let at = lwPos(lw, e.at)
+  let (j, v) = lwJoinLabel(!lw, "j", e.ty)
+  let f = lwDropLabel(!lw, "j")
+  lwEmit(!lw, LJoin(j, at))
+  lwEmit(!lw, LJoin(f, at))
+  lw.frames .= push(LwFrame(lw.uid, true, [], [], f, lw.regions.size))
+  let a = match s.kind
+    EOn(_, _) => lwOn(!lw, s, true)
+    _ => lwExpr(!lw, s)
+  lw.frames = lw.frames.take(lw.frames.size - 1)
+  if lw.open then
+    if lwIsCore(lw.db, s.ty, "Option") and not lwIsCore(lw.db, e.ty, "Option")
+        then
+      // `None` goes to y
+      let some = lwOptionCase(!lw, "Some")
+      let x = lwVal(!lw, lwTemp(!lw, "$p"), e.ty)
+      lwEnd(!lw, LSwitch("", a, [Arm(PCase(some, [x]), FTarget(j, [AVal(x)])),
+        Arm(PWild, FTarget(f, []))], at))
+    else lwGoto(!lw, j, a, e.ty, at)
+  lwStart(!lw, f)
+  let b = lwExpr(!lw, fb)
+  lwGoto(!lw, j, b, e.ty, at)
+  lwStart(!lw, j)
+  v
+
+/// The symbol of a case of `Option`.
+pub fn lwOptionCase(lw: !LW, name: Str): Int =
+  let t = lwCoreType(lw.db, "Option")
+  if t >= 0 then
+    for k in lw.db.entries[t].kids
+      if lw.db.entries[k].name == name then return lwSym(!lw, k)
+  let md = lw.db.mods[0]
+  addSym(!lw.m, Sym(SCase, md.pkg, md.name, name, "Option"))
+
+/// `x on e(v) => y`: each exit named is a
+/// label that takes the exit's value; its
+/// clauses are tried in order, and a value
+/// no clause fits passes the exit on. With
+/// `inner`, the frame around (an `orelse`)
+/// does not take the exits of the clauses.
+pub fn lwOn(lw: !LW, e: Expr, inner: Bool): Atom =
+  match e.kind
+    EOn(s, cs) => lwOnClauses(!lw, e, s, cs, inner)
+    _ => lwExpr(!lw, e)
+
+fn lwOnClauses(lw: !LW, e: Expr, s: Expr, clauses: List<OnClause>,
+               inner: Bool): Atom =
+  let at = lwPos(lw, e.at)
+  let (j, v) = lwJoinLabel(!lw, "j", e.ty)
+  lwEmit(!lw, LJoin(j, at))
+  var names: List<Str> = []
+  var labels: List<Int> = []
+  var vals: List<Int> = []
+  for c in clauses
+    if names.has(c.name) then continue
+    let l = lwLabel(!lw, "j")
+    let x = lwValF(!lw, lwTemp(!lw, "$v"), TUnknown, CWord)
+    lwParam(!lw, l, BTemp, x)
+    lwEmit(!lw, LJoin(l, at))
+    names .= push(c.name)
+    labels .= push(l)
+    vals .= push(x)
+  lw.frames .= push(LwFrame(lw.uid, false, names, labels, -1,
+    lw.regions.size))
+  let a = lwExpr(!lw, s)
+  lw.frames = lw.frames.take(lw.frames.size - 1)
+  lwGoto(!lw, j, a, e.ty, at)
+  let saved = lw.frames
+  if inner and not lw.frames.isEmpty then
+    lw.frames = lw.frames.take(lw.frames.size - 1)
+  for (i, name) in names.indexed
+    lwStart(!lw, labels[i])
+    let x = AVal(vals[i])
+    var closed = false
+    for c in clauses
+      if closed or c.name != name then continue
+      match c.pat
+        None =>
+          lwOnBody(!lw, c, j, e.ty)
+          closed = true
+        Some(p) =>
+          let tag = core.patView(p).tag
+          if tag == "wild" then
+            lwOnBody(!lw, c, j, e.ty)
+            closed = true
+          else if tag == "name" then
+            lwTestPat(!lw, x, p, -1)
+            lwOnBody(!lw, c, j, e.ty)
+            closed = true
+          else
+            let miss = lwDropLabel(!lw, "F")
+            lwEmit(!lw, LJoin(miss, at))
+            lwTestPat(!lw, x, p, miss)
+            lwOnBody(!lw, c, j, e.ty)
+            lwStart(!lw, miss)
+            // no value comes here
+            if lwTakesAll(lw, p) then
+              lwEnd(!lw, LFail("no clause fits", None, at))
+              closed = true
+    if not closed then
+      // the exit itself, which no clause fits
+      let innerF = lw.frames
+      lw.frames = saved
+      lwExitTo(!lw, name, x, e.at)
+      lw.frames = innerF
+  lw.frames = saved
+  lwStart(!lw, j)
+  v
+
+fn lwOnBody(lw: !LW, c: OnClause, j: Int, t: Ty) =
+  let r = lwExpr(!lw, c.body)
+  lwGoto(!lw, j, r, t, lwPos(lw, c.body.at))
+
+/// `capture { b }`: the block runs where it
+/// stands; its value, or any exit of it, is
+/// a `Captured` value.
+pub fn lwCapture(lw: !LW, e: Expr, b: Expr): Atom =
+  let at = lwPos(lw, e.at)
+  let j = lwLabel(!lw, "j")
+  let t = lwVal(!lw, lwTemp(!lw, "$s"), e.ty)
+  lwParam(!lw, j, BTemp, t)
+  let f = lwLabel(!lw, "j")
+  let x = lwVal(!lw, lwTemp(!lw, "$e"), e.ty)
+  lwParam(!lw, f, BTemp, x)
+  lwEmit(!lw, LJoin(j, at))
+  lwEmit(!lw, LJoin(f, at))
+  lw.frames .= push(LwFrame(lw.uid, true, [], [], f, lw.regions.size))
+  let a = lwExpr(!lw, b)
+  lw.frames = lw.frames.take(lw.frames.size - 1)
+  if lw.open then
+    let c = lwBindV(!lw, VOp("captured", "", [a]), e.ty, e.at)
+    lwEnd(!lw, LJump(j, [c], at))
+  lwStart(!lw, f)
+  lwEnd(!lw, LJump(j, [AVal(x)], at))
+  lwStart(!lw, j)
+  AVal(t)

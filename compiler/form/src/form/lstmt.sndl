@@ -1,0 +1,231 @@
+// compiler/form/src/form/lstmt.sndl
+// Blocks and statements of core. A block's value is
+// the value of its last statement; the regions of
+// `defer` and `use` it opened are cleaned at its
+// end, inline.
+
+import sndl/check { Db, Ty }
+import sndl/core
+import sndl/core { Expr, ExprKind, Pat, Stmt, StmtKind }
+
+/// A block: its statements in order; its
+/// value is the last one's when that is an
+/// expression.
+pub fn lwBlock(lw: !LW, ss: List<Stmt>, t: Ty, at: Int): Atom =
+  let mark = lw.regions.size
+  var v = unitLit()
+  var i = 0
+  while i < ss.size
+    let s = ss[i]
+    match s.kind
+      SFunc(_, _, _, _) =>
+        // local functions see each other: those of
+        // the block up to the last one that no
+        // statement between them uses are one
+        // group, made after those statements
+        var names: List<Str> = []
+        var last = i
+        for (j, x) in ss.indexed
+          if j >= i and x.kind is SFunc(_, _, _, _) then last = j
+        var end = i
+        var k = i
+        var stop = false
+        while k <= last and not stop
+          match ss[k].kind
+            SFunc(n, _, _, _) =>
+              names .= push(n)
+              end = k
+            _ => stop = lwStmtUses(ss[k], names + lwFunNames(ss, k, last))
+          k += 1
+        var fns: List<Stmt> = []
+        for j in i..end + 1
+          match ss[j].kind
+            SFunc(_, _, _, _) => fns .= push(ss[j])
+            SUse(p, x) =>
+              let a = lwExpr(!lw, x)
+              lwUse(!lw, p, a, ss[j].at, ss.drop(j + 1))
+            _ => lwStmt(!lw, ss[j])
+        lwFunGroup(!lw, fns)
+        v = unitLit()
+        i = end + 1
+        continue
+      SExpr(x) => v = lwExpr(!lw, x)
+      SUse(p, x) =>
+        let a = lwExpr(!lw, x)
+        lwUse(!lw, p, a, s.at, ss.drop(i + 1))
+        v = unitLit()
+      _ =>
+        lwStmt(!lw, s)
+        v = unitLit()
+    i += 1
+  lwCloseRegions(!lw, mark, v)
+  v
+
+// The names of the local functions of ss[from..to].
+fn lwFunNames(ss: List<Stmt>, from: Int, to: Int): List<Str> =
+  var out: List<Str> = []
+  for j in from..to + 1
+    match ss[j].kind
+      SFunc(n, _, _, _) => out .= push(n)
+      _ => ()
+  out
+
+// Whether a statement names one of `names`.
+fn lwStmtUses(s: Stmt, names: List<Str>): Bool =
+  for x in core.stmtKids(s)
+    if lwExprUses(x, names) then return true
+  false
+
+fn lwExprUses(e: Expr, names: List<Str>): Bool =
+  match e.kind
+    ELocal(l, _) => if names.has(l.name) then return true
+    _ => ()
+  for x in core.exprKids(e)
+    if lwExprUses(x, names) then return true
+  false
+
+// Whether a statement moves the local `name`: a
+// use of it does, or an object of a resource type
+// that captures it.
+fn lwStmtMoves(db: Db, s: Stmt, name: Str): Bool =
+  for x in core.stmtKids(s)
+    if lwExprMoves(db, x, name) then return true
+  false
+
+fn lwExprMoves(db: Db, e: Expr, name: Str): Bool =
+  match e.kind
+    ELocal(l, moved) => if moved and l.name == name then return true
+    EObject(_, _) =>
+      if lwHolds(db, e.ty) and lwExprUses(e, [name]) then return true
+    _ => ()
+  for x in core.exprKids(e)
+    if lwExprMoves(db, x, name) then return true
+  false
+
+/// A statement that gives no value.
+pub fn lwStmt(lw: !LW, s: Stmt) =
+  let at = lwPos(lw, s.at)
+  match s.kind
+    SExpr(x) =>
+      let _ = lwExpr(!lw, x)
+    SLet(p, x) =>
+      let a = lwExpr(!lw, x)
+      // `let P = v orelse r`: a value that does not
+      // fit P goes to r too
+      let fb = match x.kind
+        EOrElse(_, f) => Some(f)
+        _ => None
+      let again = x.kind is EPrim("scoped", _)
+      lwLet(!lw, p, a, s.at, fb, again)
+    SVar(name, t, x) =>
+      let a = lwExpr(!lw, x)
+      let n = addSlot(!lw.u, name, lwType(!lw, t), lwClass(lw.db, t))
+      lwEmit(!lw, LSlot(n, a, at))
+      lwBind(!lw, name, LwBind(true, n))
+    SAssign(name, x) =>
+      let a = lwExpr(!lw, x)
+      match lwLookup(!lw, name)
+        Some(b) =>
+          if b.slot then lwEmit(!lw, LStore(b.n, a, at))
+          else lwNotBuilt(!lw, "an assignment of a value that is not a slot",
+            s.at)
+        None => lwNotBuilt(!lw, "an assignment of a local with no binding",
+          s.at)
+    SSetGlobal(id, _, x) =>
+      let a = lwExpr(!lw, x)
+      lwEmit(!lw, LBind(BDrop, -1, VOp("set", "", [ASym(lwSym(!lw, id)), a]),
+        noExits(), at))
+    SUse(p, x) =>
+      let a = lwExpr(!lw, x)
+      lwUse(!lw, p, a, s.at, [])
+    SDefer(b) => lwDefer(!lw, b, s.at)
+    SFunc(_, _, _, _) => lwFunGroup(!lw, [s])
+    SUnsupported(r) => lwNotBuilt(!lw, "core: " + r, s.at)
+
+// A name that no value of the unit has. Core gives each
+// local a name of its own, but a function that an object
+// keeps is bound again under its own (`keptFns`), so the
+// second one is `f$2` in the form.
+fn lwOwnName(u: FUnit, name: Str): Str =
+  var out = name
+  var k = 1
+  while u.vals.any(v => v.name == out)
+    k += 1
+    out = "{name}${k}"
+  out
+
+/// `let p = a`: a name binds; another
+/// pattern is tested, and a value that does
+/// not fit it runs `fb` (the `orelse` of the
+/// let), or is a bug. `again`: the name may be one that
+/// the unit has already.
+pub fn lwLet(lw: !LW, p: Pat, a: Atom, at0: Int, fb: Option<Expr> = None,
+             again: Bool = false) =
+  let at = lwPos(lw, at0)
+  let pv = core.patView(p)
+  if pv.tag == "name" then
+    let name = if again then lwOwnName(lw.u, pv.name) else pv.name
+    let n = lwVal(!lw, name, p.ty)
+    lwBind(!lw, pv.name, LwBind(false, n))
+    lwEmit(!lw, LBind(BLet, n, VAtom(a), noExits(), at))
+    return
+  if pv.tag == "wild" then return
+  let bad = lwDropLabel(!lw, "F")
+  lwEmit(!lw, LJoin(bad, at))
+  lwTestPat(!lw, a, p, bad)
+  let go = lwLabel(!lw, "L")
+  lwEnd(!lw, LJump(go, [], at))
+  lwStart(!lw, bad)
+  if fb is Some(f) then
+    let _ = lwExpr(!lw, f)
+  if lw.open then
+    lwEnd(!lw, LFail("the value does not fit the pattern of the let \{}",
+      Some(a), at))
+  lwStart(!lw, go)
+
+/// `use p = a`: the resource is bound, and
+/// the region after it closes it. Each part of a
+/// tuple that is a resource has a region of its
+/// own. `rest` is the statements after it: when
+/// one moves the value, a slot holds it.
+fn lwUse(lw: !LW, p: Pat, a: Atom, at0: Int, rest: List<Stmt>) =
+  let at = lwPos(lw, at0)
+  let pv = core.patView(p)
+  if pv.tag == "tuple" then
+    var parts: List<(Pat, Atom)> = []
+    for (i, it) in pv.kids.indexed
+      parts .= push((it, lwBindV(!lw, VField(a, "{i}"), it.ty, at0)))
+    for (it, x) in parts
+      if lwHolds(lw.db, it.ty) then lwUse(!lw, it, x, at0, rest)
+      else lwLet(!lw, it, x, at0)
+    return
+  let name = if pv.tag == "name" then pv.name else lwTemp(!lw, "$u")
+  let n = lwVal(!lw, name, p.ty)
+  lwBind(!lw, name, LwBind(false, n))
+  var own = -1
+  if pv.tag == "name" and rest.any(r => lwStmtMoves(lw.db, r, name)) then
+    // `$own = slot a`: `none` once the value moved
+    own = addSlot(!lw.u, lwTemp(!lw, "$own"), lwType(!lw, p.ty),
+      lwClass(lw.db, p.ty))
+    lwEmit(!lw, LSlot(own, a, at))
+  let pads = lwOpenRegion(!lw, 1, AVal(n), at, own)
+  lwEmit(!lw, LUse(n, a, pads, at))
+  if pv.tag != "name" and pv.tag != "wild" then
+    lwLet(!lw, p, AVal(n), at0)
+
+/// `defer { b }`: the block is a function
+/// bound once, which each pad and the end of
+/// the region call.
+fn lwDefer(lw: !LW, b: Expr, at0: Int) =
+  let at = lwPos(lw, at0)
+  let un = reserveUnit(!lw.m)
+  let fty = TFn([], TUnit, [], false)
+  let c = lwValF(!lw, lwTemp(!lw, "$c"), fty, CPtr)
+  lwEmit(!lw, LBind(BTemp, c, VAtom(AUnit(un)), noExits(), at))
+  lwBegin(!lw, un, ULam, -1, "", lwTemp(!lw, "r"), TUnit, CUnit, [], false,
+    at0)
+  let _ = lwExpr(!lw, b)
+  if lw.open then lwEnd(!lw, LJump(labelDone, [], at))
+  lwFinish(!lw)
+  let pads = lwOpenRegion(!lw, 0, AVal(c), at)
+  lwEmit(!lw, LDefer(pads, at))

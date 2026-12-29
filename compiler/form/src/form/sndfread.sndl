@@ -1,0 +1,1131 @@
+// compiler/form/src/form/sndfread.sndl
+// The reader of the binary form (`.sndf`): the
+// bytes `moduleSndf` writes, back to an equal
+// tree. It refuses what it cannot read and
+// never stops on a damaged file: every read is
+// inside its section, every count is at most
+// the bytes that are left, and every number of
+// a string, a type, an entry, a unit, a value,
+// a slot or a label is inside its table. The
+// first mistake ends the reading, by the exit
+// `bad`.
+//
+// Where the reader is in a section is a
+// parameter of its own, `at: !Int`.
+
+import std/encoding.binary { nextUvarint, unzigzag }
+
+// What every part of the reader reads: the
+// tables read so far, the sizes of the tables
+// of names and units, and where the section
+// being read, the positions and the names of
+// locals end.
+data SC = (
+  strs: List<Str>,
+  types: List<FType>,
+  nsyms: Int,
+  nunits: Int,
+  end: Int,
+  pend: Int,
+  lend: Int,
+  prims: List<Str>,
+  rows: List<Int>,
+)
+
+// The sizes of the tables of the unit being
+// read: its values, slots and labels.
+data Lim = (nv: Int, ns: Int, nl: Int)
+
+// Whether the bytes start with these.
+fn startsWithAll(b: Bytes, xs: List<Int>): Bool =
+  for (i, x) in xs.indexed
+    if b[i].toInt != x then return false
+  true
+
+/// The module of a binary form.
+///
+/// @exit(bad) The bytes are not a file of
+///   this version, or are damaged: why.
+pub fn readSndf(b: Bytes): FModule | bad: Str =
+  if b.size < sndfHeaderSize then exit bad("too short for a header")
+  if not startsWithAll(b, sndfMagic) then
+    exit bad("not a binary form")
+  let major = fixed(b, 4, 2)
+  let minor = fixed(b, 6, 2)
+  if major != sndfMajor or minor != sndfMinor then
+    exit bad("version {major}.{minor} of the format; this reader "
+      + "reads {sndfMajor}.{sndfMinor}")
+  if fixed(b, 8, 4) != 0 then exit bad("a feature this reader lacks")
+  if fixed(b, 12, 4) != sndfLocal then exit bad("not a file of the build")
+  let nsec = fixed(b, 48, 4)
+  if nsec > 64 or sndfHeaderSize + nsec * sndfEntrySize > b.size then
+    exit bad("the directory does not fit")
+  let (h1, h2) = sndfHashBytes(b, sndfHeaderSize)
+  if fixed(b, 16, 8) != h1 or fixed(b, 24, 8) != h2 then
+    exit bad("the bytes do not have their hash")
+  // the sections, by kind
+  var from = List.repeat(-1, 9)
+  var to = List.repeat(-1, 9)
+  var i = 0
+  while i < nsec
+    let e = sndfHeaderSize + i * sndfEntrySize
+    let kind = fixed(b, e, 4)
+    let off = fixed(b, e + 8, 8)
+    let len = fixed(b, e + 16, 8)
+    if off < 0 or len < 0 or off > b.size or len > b.size - off then
+      exit bad("a section outside the file")
+    if kind >= 1 and kind <= 8 then
+      if from[kind] >= 0 then exit bad("a section twice")
+      from = from with [kind: off]
+      to = to with [kind: off + len]
+    else if fixed(b, e + 4, 4) & secRequired != 0 then
+      exit bad("a section of a kind this reader does not know")
+    i += 1
+  i = 1
+  while i <= 8
+    if from[i] < 0 then exit bad("a section is missing")
+    i += 1
+  let strs = readStrings(b, from[secStrings], to[secStrings])
+  var cx = SC(strs, [], 0, 0, to[secNames], to[secPositions], to[secLocals],
+    sndfPrims(), sndfRows())
+  // the names
+  var at = from[secNames]
+  let path = str(b, cx, !at)
+  let pkg = str(b, cx, !at)
+  let module = str(b, cx, !at)
+  var syms: List<Sym> = []
+  var n = count(b, !at, cx.end)
+  i = 0
+  while i < n
+    let k = symKindAt(b, !at, cx.end)
+    let p = str(b, cx, !at)
+    let md = str(b, cx, !at)
+    let name = str(b, cx, !at)
+    let on = str(b, cx, !at)
+    syms .= push(Sym(k, p, md, name, on: on))
+    i += 1
+  // the table of units says how many there are
+  let ut = from[secUnits]
+  if to[secUnits] - ut < 4 then exit bad("the table of units is cut")
+  let nunits = fixed(b, ut, 4)
+  if nunits < 0 or nunits > (to[secUnits] - ut - 4) / 4 then
+    exit bad("the table of units is cut")
+  // the types
+  cx = SC(strs, [], syms.size, nunits, to[secTypes], to[secPositions],
+    to[secLocals], cx.prims, cx.rows)
+  at = from[secTypes]
+  let types = readTypes(b, cx, !at)
+  // the declarations
+  cx = SC(strs, types, syms.size, nunits, to[secDecls], to[secPositions],
+    to[secLocals], cx.prims, cx.rows)
+  at = from[secDecls]
+  var pat = from[secPositions]
+  var lat = from[secLocals]
+  var decls: List<FDecl> = []
+  n = count(b, !at, cx.end)
+  i = 0
+  while i < n
+    decls .= push(readDeclSndf(b, cx, !at, !pat))
+    i += 1
+  // the code
+  cx = SC(strs, types, syms.size, nunits, to[secCode], to[secPositions],
+    to[secLocals], cx.prims, cx.rows)
+  at = from[secCode]
+  var units: List<FUnit> = []
+  n = count(b, !at, cx.end)
+  if n != nunits then exit bad("the table of units has another count")
+  i = 0
+  while i < n
+    if fixed(b, ut + 4 + 4 * i, 4) != at - from[secCode] then
+      exit bad("a unit does not start where the table says")
+    units .= push(readUnitSndf(b, cx, !at, !pat, !lat))
+    i += 1
+  FModule(path, pkg, module, syms, decls, units)
+
+// A number of `n` bytes at `at`, little end
+// first. The caller has checked the room.
+fn fixed(b: Bytes, at: Int, n: Int): Int =
+  var x = 0
+  var i = n - 1
+  while i >= 0
+    x = (x << 8) | b[at + i].toInt
+    i -= 1
+  x
+
+// A byte before `end`.
+fn byte(b: Bytes, at: !Int, end: Int): Int | bad: Str =
+  if at >= end then exit bad("a section ends too early")
+  let c = b[at].toInt
+  at = at + 1
+  c
+
+// A number before `end`.
+fn num(b: Bytes, at: !Int, end: Int): Int | bad: Str =
+  let x = nextUvarint(b, !at) on bad(e) => exit bad(numFault(e, b.size))
+  if at > end then exit bad("a section ends too early")
+  x.wrapI64
+
+// What is wrong with a number, from the fault
+// of encoding.binary: it ends with the bytes,
+// or has more than 64 bits.
+fn numFault(e: ParseError, size: Int): Str =
+  match e
+    Invalid(_, k) =>
+      if k >= size then "a section ends too early"
+      else "a number is too long"
+    _ => "a number is too long"
+
+// A count of things that each take a byte or
+// more: at most the bytes that are left.
+fn count(b: Bytes, at: !Int, end: Int): Int | bad: Str =
+  let n = num(b, !at, end)
+  if n < 0 or n > end - at then
+    exit bad("a count is larger than its section")
+  n
+
+// A number written one higher, so -1 is 0: at
+// most `size - 1`.
+fn ix(b: Bytes, at: !Int, end: Int, size: Int): Int | bad: Str =
+  let n = num(b, !at, end) - 1
+  if n < -1 or n >= size then
+    exit bad("a number is outside its table")
+  n
+
+fn strOf(cx: SC, n: Int): Str | bad: Str =
+  if n < 0 or n >= cx.strs.size then
+    exit bad("the number of a string is outside its table")
+  cx.strs[n]
+
+fn str(b: Bytes, cx: SC, at: !Int): Str | bad: Str =
+  strOf(cx, num(b, !at, cx.end))
+
+fn strList(b: Bytes, cx: SC, at: !Int): List<Str> | bad: Str =
+  var out: List<Str> = []
+  let n = count(b, !at, cx.end)
+  var i = 0
+  while i < n
+    out .= push(str(b, cx, !at))
+    i += 1
+  out
+
+fn flag(b: Bytes, at: !Int, end: Int): Bool | bad: Str =
+  let c = byte(b, !at, end)
+  if c > 1 then exit bad("a flag that is not 0 or 1")
+  c == 1
+
+fn ty(b: Bytes, cx: SC, at: !Int): FType | bad: Str =
+  let n = num(b, !at, cx.end)
+  if n < 0 or n >= cx.types.size then
+    exit bad("the number of a type is outside its table")
+  cx.types[n]
+
+// The strings: how many, where each ends, and
+// the bytes.
+fn readStrings(b: Bytes, from: Int, to: Int): List<Str> | bad: Str =
+  if to - from < 4 then exit bad("the strings are cut")
+  let n = fixed(b, from, 4)
+  if n < 0 or n > (to - from - 4) / 4 then exit bad("the strings are cut")
+  let base = from + 4 + 4 * n
+  var out: List<Str> = []
+  var start = 0
+  var i = 0
+  while i < n
+    let e = fixed(b, from + 4 + 4 * i, 4)
+    if e < start or base + e > to then
+      exit bad("a string is outside the strings")
+    if e == start then out .= push("")
+    else
+      let s = b[base + start..base + e].decode orelse ""
+      if s == "" then exit bad("a string is not a text")
+      out .= push(s)
+    start = e
+    i += 1
+  out
+
+// The types: each row names only the types
+// before it.
+fn readTypes(b: Bytes, cx: SC, at: !Int): List<FType> | bad: Str =
+  let n = count(b, !at, cx.end)
+  var out: List<FType> = []
+  var i = 0
+  while i < n
+    let k = byte(b, !at, cx.end)
+    if k == 0 then out .= push(TUnit)
+    else if k == 1 then out .= push(TUnknown)
+    else if k == 2 then
+      let s = ix(b, !at, cx.end, cx.nsyms)
+      let targs = tysFrom(b, cx, !at, out)
+      let arrow = num(b, !at, cx.end) - 1
+      out .= push(TNamed(s, targs, arrow: arrow))
+    else if k == 3 then out .= push(TVar(str(b, cx, !at)))
+    else if k == 4 then
+      let items = tysFrom(b, cx, !at, out)
+      out .= push(TTuple(items))
+    else if k == 5 then
+      let ps = tysFrom(b, cx, !at, out)
+      let r = tyFrom(b, cx, !at, out)
+      var xs: List<FExitTy> = []
+      let nx = count(b, !at, cx.end)
+      var j = 0
+      while j < nx
+        let name = str(b, cx, !at)
+        xs .= push(FExitTy(name, tyFrom(b, cx, !at, out)))
+        j += 1
+      let rest = flag(b, !at, cx.end)
+      out .= push(TFn(ps, r, xs, rest))
+    else if k == 6 then
+      let inner = tyFrom(b, cx, !at, out)
+      out .= push(TBorrow(inner))
+    else if k == 7 then
+      let inner = tyFrom(b, cx, !at, out)
+      out .= push(TInOut(inner))
+    else exit bad("a kind of type this reader does not know")
+    i += 1
+  out
+
+// A type by its number, of the types read so
+// far.
+fn tyFrom(b: Bytes, cx: SC, at: !Int, had: List<FType>): FType | bad: Str =
+  let n = num(b, !at, cx.end)
+  if n < 0 or n >= had.size then
+    exit bad("the number of a type is outside its table")
+  had[n]
+
+fn tysFrom(b: Bytes, cx: SC, at: !Int, had: List<FType>)
+    : List<FType> | bad: Str =
+  var out: List<FType> = []
+  let n = count(b, !at, cx.end)
+  var i = 0
+  while i < n
+    out .= push(tyFrom(b, cx, !at, had))
+    i += 1
+  out
+
+fn symKindAt(b: Bytes, at: !Int, end: Int): SymKind | bad: Str =
+  let c = byte(b, !at, end)
+  if c == 0 then SFn
+  else if c == 1 then SCase
+  else if c == 2 then SGiven
+  else if c == 3 then SValue
+  else if c == 4 then SData
+  else if c == 5 then SCodata
+  else if c == 6 then SEffect
+  else if c == 7 then SOp
+  else if c == 8 then SMember
+  else if c == 9 then SExtern
+  else exit bad("a kind of entry this reader does not know")
+
+fn cls(b: Bytes, at: !Int, end: Int, depth: Int = 0): FClass | bad: Str =
+  let c = byte(b, !at, end)
+  if c == 1 then CInt(1, true)
+  else if c == 2 then CInt(2, true)
+  else if c == 3 then CInt(4, true)
+  else if c == 4 then CInt(8, true)
+  else if c == 5 then CInt(1, false)
+  else if c == 6 then CInt(2, false)
+  else if c == 7 then CInt(4, false)
+  else if c == 8 then CInt(8, false)
+  else if c == 9 then CFloat(4)
+  else if c == 10 then CFloat(8)
+  else if c == 11 then CPtr
+  else if c == 12 then CWord
+  else if c == 13 then CUnit
+  else if c == 14 then
+    if depth > 64 then exit bad("a class nested too deep")
+    let x = cls(b, !at, end, depth + 1)
+    let y = cls(b, !at, end, depth + 1)
+    CPair(x, y)
+  else if c == 15 then
+    let k = byte(b, !at, end)
+    let n = num(b, !at, end)
+    if k == 2 then CFloat(n) else CInt(n, k == 1)
+  else if c == 16 then
+    let n = num(b, !at, end)
+    if n < 3 or n > 4 then exit bad("a record of {n} words")
+    var ps: List<FClass> = []
+    for _ in 0..n
+      let x = cls(b, !at, end, depth + 1)
+      if not (isIntClass(x) or isFloatClass(x)) then
+        exit bad("a record of words with a part that is no number")
+      ps .= push(x)
+    CWide(ps)
+  else exit bad("a class this reader does not know")
+
+// A position: see `putPos`. `line` is the
+// line of the position before.
+fn posAt(b: Bytes, pat: !Int, pend: Int, line: !Int): Pos | bad: Str =
+  let z = num(b, !pat, pend)
+  if z == 0 then return Pos(0, 0)
+  let u = z - 1
+  let d = ((u >> 1) & 9223372036854775807) ^ (0 - (u & 1))
+  line = line + d
+  Pos(line, num(b, !pat, pend))
+
+fn readDeclSndf(b: Bytes, cx: SC, at: !Int, pat: !Int): FDecl | bad: Str =
+  var line = 0
+  let pos = posAt(b, !pat, cx.pend, !line)
+  let k = byte(b, !at, cx.end)
+  if k > 2 then exit bad("a kind of declaration this reader does not know")
+  let kind = if k == 0 then DData else if k == 1 then DCodata else DEffect
+  let sym = ix(b, !at, cx.end, cx.nsyms)
+  let mods = strList(b, cx, !at)
+  let tvars = strList(b, cx, !at)
+  let c = cls(b, !at, cx.end)
+  var cases: List<FCase> = []
+  let n = count(b, !at, cx.end)
+  var i = 0
+  while i < n
+    let cs = ix(b, !at, cx.end, cx.nsyms)
+    var fields: List<FField> = []
+    let nf = count(b, !at, cx.end)
+    var j = 0
+    while j < nf
+      let name = str(b, cx, !at)
+      let t = ty(b, cx, !at)
+      fields .= push(FField(name, t, cls(b, !at, cx.end)))
+      j += 1
+    let result = ty(b, cx, !at)
+    cases .= push(FCase(cs, fields, result: result, num: str(b, cx, !at)))
+    i += 1
+  FDecl(kind, sym, mods, tvars, c, cases, pos)
+
+fn unitKindAt(b: Bytes, at: !Int, end: Int): UnitKind | bad: Str =
+  let c = byte(b, !at, end)
+  if c == 0 then UFn
+  else if c == 1 then ULam
+  else if c == 2 then UMu
+  else if c == 3 then UObj
+  else if c == 4 then UClause
+  else if c == 5 then UTest
+  else if c == 6 then UGlobal
+  else if c == 7 then UGiven
+  else exit bad("a kind of unit this reader does not know")
+
+fn vars(b: Bytes, cx: SC, at: !Int, lat: !Int): List<FVar> | bad: Str =
+  var out: List<FVar> = []
+  let n = count(b, !at, cx.end)
+  var i = 0
+  while i < n
+    let t = ty(b, cx, !at)
+    let c = cls(b, !at, cx.end)
+    out .= push(FVar(strOf(cx, num(b, !lat, cx.lend)), t, c))
+    i += 1
+  out
+
+fn readUnitSndf(b: Bytes, cx: SC, at: !Int, pat: !Int, lat: !Int)
+    : FUnit | bad: Str =
+  var line = 0
+  let pos = posAt(b, !pat, cx.pend, !line)
+  let n = num(b, !at, cx.end) - 1
+  let parent = num(b, !at, cx.end) - 2
+  if parent < -2 or parent >= cx.nunits then
+    exit bad("a number is outside its table")
+  let kind = unitKindAt(b, !at, cx.end)
+  let sym = ix(b, !at, cx.end, cx.nsyms)
+  let name = str(b, cx, !at)
+  let mods = strList(b, cx, !at)
+  var params: List<FParam> = []
+  let np = count(b, !at, cx.end)
+  var i = 0
+  while i < np
+    let isSlot = flag(b, !at, cx.end)
+    params .= push(FParam(isSlot, num(b, !at, cx.end) - 1))
+    i += 1
+  let result = ty(b, cx, !at)
+  let c = cls(b, !at, cx.end)
+  var exits: List<FExit> = []
+  let nx = count(b, !at, cx.end)
+  i = 0
+  while i < nx
+    let xn = str(b, cx, !at)
+    let xt = ty(b, cx, !at)
+    exits .= push(FExit(xn, xt, cls(b, !at, cx.end)))
+    i += 1
+  let rest = flag(b, !at, cx.end)
+  var captures: List<Capture> = []
+  let nc = count(b, !at, cx.end)
+  i = 0
+  while i < nc
+    let k = byte(b, !at, cx.end)
+    if k > 2 then exit bad("a kind of capture this reader does not know")
+    let ck = if k == 0 then CapVal else if k == 1 then CapSlot else CapLabel
+    let outer = num(b, !at, cx.end) - 1
+    captures .= push(Capture(ck, outer, num(b, !at, cx.end) - 1))
+    i += 1
+  let vals = vars(b, cx, !at, !lat)
+  let slots = vars(b, cx, !at, !lat)
+  for p in params
+    let size = if p.isSlot then slots.size else vals.size
+    if p.n < -1 or p.n >= size then
+      exit bad("a parameter is outside its table")
+  var labels: List<FLabel> = []
+  let nlab = count(b, !at, cx.end)
+  i = 0
+  while i < nlab
+    let ln = strOf(cx, num(b, !lat, cx.lend))
+    let k = byte(b, !at, cx.end)
+    if k == 0 then labels .= push(FLabel(ln, LkDone))
+    else if k == 1 then labels .= push(FLabel(ln, LkBug))
+    else if k == 2 then labels .= push(FLabel(ln, LkCancel))
+    else if k == 3 then labels .= push(FLabel(ln, LkRest))
+    else if k == 4 then
+      labels .= push(FLabel(ln, LkExit(num(b, !at, cx.end) - 1)))
+    else if k == 5 then
+      labels .= push(FLabel(ln, LkBlock(num(b, !at, cx.end) - 1)))
+    else if k == 6 then
+      labels .= push(FLabel(ln, LkCapture(num(b, !at, cx.end) - 1)))
+    else exit bad("a kind of label this reader does not know")
+    i += 1
+  let lm = Lim(vals.size, slots.size, labels.size)
+  for cp in captures
+    let size = match cp.kind
+      CapVal => lm.nv
+      CapSlot => lm.ns
+      CapLabel => lm.nl
+    if cp.inner < -1 or cp.inner >= size then
+      exit bad("a capture is outside its table")
+  let nb = count(b, !at, cx.end)
+  for l in labels
+    match l.kind
+      LkBlock(bi) =>
+        if bi < 0 or bi >= nb then
+          exit bad("a label names a block that is not there")
+      LkExit(xi) =>
+        if xi < 0 or xi >= exits.size then
+          exit bad("a label names an exit that is not there")
+      LkCapture(ci) =>
+        if ci < 0 or ci >= captures.size then
+          exit bad("a label names a capture that is not there")
+      _ => ()
+  var blocks: List<FBlock> = []
+  let mode = byte(b, !at, cx.end)
+  if mode == 1 then
+    // block after block
+    var fs = List.repeat(0, regCount)
+    i = 0
+    while i < nb
+      let label = ix(b, !at, cx.end, lm.nl)
+      let bps = paramsAt(b, cx, lm, !fs, !at)
+      var lines: List<FLine> = []
+      let nlines = count(b, !at, cx.end)
+      var j = 0
+      while j < nlines
+        let lpos = posAt(b, !pat, cx.pend, !line)
+        let k = byte(b, !at, cx.end)
+        lines .= push(readLineSndf(b, cx, lm, !fs, !at, lpos, k))
+        j += 1
+      blocks .= push(FBlock(label, bps, lines))
+      i += 1
+  else if mode == 0 then
+    // the tree
+    let total = regCount + 2 * lm.nv + 2 * lm.ns + 3 * lm.nl + nb
+    var sc = List.repeat(-1, total)
+    i = 0
+    while i < regCount
+      sc[i] = 0
+      i += 1
+    sc[rMode] = 1
+    sc[rVLast] = -1
+    sc[rSLast] = -1
+    sc[rLLast] = -1
+    sc[rVD] = regCount
+    sc[rVS] = regCount + lm.nv
+    sc[rSD] = regCount + 2 * lm.nv
+    sc[rSS] = sc[rSD] + lm.ns
+    sc[rLD] = sc[rSS] + lm.ns
+    sc[rLS] = sc[rLD] + lm.nl
+    sc[rLB] = sc[rLS] + lm.nl
+    sc[rFB] = sc[rLB] + lm.nl
+    sc[rNV] = lm.nv
+    sc[rNS] = lm.ns
+    sc[rNL] = lm.nl
+    sc[rLine] = line
+    for (l, lab) in labels.indexed
+      match lab.kind
+        LkBlock(bi) => sc[sc[rLB] + l] = bi
+        _ => ()
+    let olen = count(b, !at, cx.end)
+    sc[rOrd] = at
+    sc[rOEnd] = at + olen
+    at = at + olen
+    loadRun(b, !sc)
+    for p in params
+      if p.isSlot then preSlot(!sc, p.n) else preVal(!sc, p.n)
+    for cp in captures
+      match cp.kind
+        CapVal => preVal(!sc, cp.inner)
+        CapSlot => preSlot(!sc, cp.inner)
+        CapLabel => ()
+    if nb > 0 then
+      blocks = List.repeat(FBlock(-1, [], []), nb)
+      let label = ix(b, !at, cx.end, lm.nl)
+      let bps = paramsAt(b, cx, lm, !sc, !at)
+      readTree(b, cx, lm, !sc, !at, !pat, !blocks, 0, label, bps)
+    if sc[rDone] != nb then exit bad("a block of a unit is not there")
+    if sc[rOrd] != sc[rOEnd] then
+      exit bad("the numbers of a unit do not end with it")
+  else exit bad("a way to write blocks this reader does not know")
+  FUnit(n, parent, kind, sym, name, mods, params, result, c, exits, rest,
+    captures, vals, slots, labels, blocks, pos)
+
+// How many numbers are the next one of their
+// kind before the first that is not, or a
+// count no unit reaches at the end.
+fn loadRun(b: Bytes, sc: !List<Int>) | bad: Str =
+  var o = sc[rOrd]
+  if o < sc[rOEnd] then sc[rRun] = num(b, !o, sc[rOEnd])
+  else sc[rRun] = 1152921504606846976
+  if sc[rRun] < 0 then exit bad("a count is larger than its section")
+  sc[rOrd] = o
+
+// How far the number bound here is from the
+// one after the last of its kind.
+fn nextDelta(b: Bytes, sc: !List<Int>): Int | bad: Str =
+  if sc[rRun] > 0 then
+    sc[rRun] = sc[rRun] - 1
+    return 0
+  var o = sc[rOrd]
+  let u = num(b, !o, sc[rOEnd])
+  sc[rOrd] = o
+  loadRun(b, !sc)
+  ((u >> 1) & 9223372036854775807) ^ (0 - (u & 1))
+
+// The value a number of the file names.
+fn valOf(lm: Lim, sc: List<Int>, x: Int): Int | bad: Str =
+  if sc[rMode] == 0 then
+    if x < -1 or x >= lm.nv then exit bad("a number is outside its table")
+    return x
+  if x < 0 or x >= sc[rVTop] then exit bad("a value is not in scope")
+  sc[sc[rVS] + sc[rVTop] - 1 - x]
+
+fn slotAt(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int)
+    : Int | bad: Str =
+  let x = num(b, !at, cx.end) - 1
+  if sc[rMode] == 0 then
+    if x < -1 or x >= lm.ns then exit bad("a number is outside its table")
+    return x
+  if x < 0 or x >= sc[rSTop] then exit bad("a slot is not in scope")
+  sc[sc[rSS] + sc[rSTop] - 1 - x]
+
+// The label a number of the file names; -1 is
+// none.
+fn labelOf(lm: Lim, sc: List<Int>, x: Int): Int | bad: Str =
+  if sc[rMode] == 0 then
+    if x < -1 or x >= lm.nl then exit bad("a number is outside its table")
+    return x
+  if x == -1 then return -1
+  let n = (x >> 1) & 4611686018427387903
+  if x < 0 then exit bad("a number is outside its table")
+  if x & 1 == 1 then
+    if n >= lm.nl then exit bad("a number is outside its table")
+    if sc[sc[rLB] + n] >= 0 then exit bad("a label is not in scope")
+    return n
+  if n >= sc[rLTop] then exit bad("a label is not in scope")
+  sc[sc[rLS] + sc[rLTop] - 1 - n]
+
+// A label or none: written one higher.
+fn labelOr(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int)
+    : Int | bad: Str =
+  labelOf(lm, sc, num(b, !at, cx.end) - 1)
+
+// A label that is there: written as it is.
+fn labelIn(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int)
+    : Int | bad: Str =
+  let x = num(b, !at, cx.end)
+  if x < 0 then exit bad("a number is outside its table")
+  labelOf(lm, sc, x)
+
+// A value bound here.
+fn bindVal(b: Bytes, cx: SC, lm: Lim, sc: !List<Int>, at: !Int)
+    : Int | bad: Str =
+  if sc[rMode] == 0 then return ix(b, !at, cx.end, lm.nv)
+  let n = sc[rVLast] + 1 + nextDelta(b, !sc)
+  if n < 0 or n >= lm.nv then exit bad("a number is outside its table")
+  let d = sc[rVD] + n
+  if sc[d] >= 0 then exit bad("a value is bound twice")
+  sc[rVLast] = n
+  let t = sc[rVTop]
+  sc[sc[rVS] + t] = n
+  sc[d] = t
+  sc[rVTop] = t + 1
+  n
+
+fn bindSlot(b: Bytes, cx: SC, lm: Lim, sc: !List<Int>, at: !Int)
+    : Int | bad: Str =
+  if sc[rMode] == 0 then return ix(b, !at, cx.end, lm.ns)
+  let n = sc[rSLast] + 1 + nextDelta(b, !sc)
+  if n < 0 or n >= lm.ns then exit bad("a number is outside its table")
+  let d = sc[rSD] + n
+  if sc[d] >= 0 then exit bad("a slot is bound twice")
+  sc[rSLast] = n
+  let t = sc[rSTop]
+  sc[sc[rSS] + t] = n
+  sc[d] = t
+  sc[rSTop] = t + 1
+  n
+
+// The label of a block written where it is
+// used.
+fn noteLabel(b: Bytes, cx: SC, lm: Lim, sc: !List<Int>, at: !Int)
+    : Int | bad: Str =
+  if sc[rMode] == 0 then return ix(b, !at, cx.end, lm.nl)
+  let n = sc[rLLast] + 1 + nextDelta(b, !sc)
+  if n < 0 or n >= lm.nl then exit bad("a number is outside its table")
+  if sc[sc[rLB] + n] < 0 then exit bad("a label that is not of a block")
+  sc[rLLast] = n
+  n
+
+// A label bound here.
+fn bindLabel(b: Bytes, cx: SC, lm: Lim, sc: !List<Int>, at: !Int)
+    : Int | bad: Str =
+  if sc[rMode] == 0 then return ix(b, !at, cx.end, lm.nl)
+  let n = noteLabel(b, cx, lm, !sc, !at)
+  let d = sc[rLD] + n
+  if sc[d] >= 0 then exit bad("a label is bound twice")
+  let t = sc[rLTop]
+  sc[sc[rLS] + t] = n
+  sc[d] = t
+  sc[rLTop] = t + 1
+  n
+
+// The values a block takes.
+fn paramsAt(b: Bytes, cx: SC, lm: Lim, sc: !List<Int>, at: !Int)
+    : List<BParam> | bad: Str =
+  var bps: List<BParam> = []
+  let n = count(b, !at, cx.end)
+  var j = 0
+  while j < n
+    let how = howAt(b, !at, cx.end)
+    if how == BDrop then bps .= push(BParam(how, ix(b, !at, cx.end, lm.nv)))
+    else bps .= push(BParam(how, bindVal(b, cx, lm, !sc, !at)))
+    j += 1
+  bps
+
+// Where a branch goes, in a tree.
+fn treeTargetAt(b: Bytes, cx: SC, lm: Lim, sc: !List<Int>, at: !Int,
+                pat: !Int, blocks: !List<FBlock>): FTarget | bad: Str =
+  let c = byte(b, !at, cx.end)
+  if c == 88 then
+    let len = count(b, !at, cx.end)
+    let start = at
+    let vt = sc[rVTop]
+    let stp = sc[rSTop]
+    let lt = sc[rLTop]
+    let label = noteLabel(b, cx, lm, !sc, !at)
+    readTree(b, cx, lm, !sc, !at, !pat, !blocks, sc[sc[rLB] + label], label,
+      [])
+    popTo(!sc, vt, stp, lt)
+    if at != start + len then
+      exit bad("a block is not as long as it says")
+    return FTarget(label, [])
+  if c != 89 then exit bad("a target expected")
+  let l = labelOr(b, cx, lm, sc, !at)
+  FTarget(l, atoms(b, cx, lm, sc, !at))
+
+// The block `bi` of a tree and the blocks
+// under it.
+fn readTree(b: Bytes, cx: SC, lm: Lim, sc: !List<Int>, at: !Int, pat: !Int,
+            blocks: !List<FBlock>, bi: Int, label: Int, params: List<BParam>)
+    | bad: Str =
+  sc[rDepth] = sc[rDepth] + 1
+  if sc[rDepth] > sndfDepth then exit bad("blocks nested too deep")
+  if sc[sc[rFB] + bi] >= 0 then exit bad("a block is there twice")
+  sc[sc[rFB] + bi] = 1
+  sc[rDone] = sc[rDone] + 1
+  var lines: List<FLine> = []
+  var pend: List<Int> = []
+  var open = true
+  while open
+    let c = byte(b, !at, cx.end)
+    if c == 24 then
+      pend .= push(bindLabel(b, cx, lm, !sc, !at))
+      pend .= push(sc[rVTop])
+      pend .= push(sc[rSTop])
+      pend .= push(sc[rLTop])
+      pend .= push(0)
+    else
+      var line = sc[rLine]
+      let lpos = posAt(b, !pat, cx.pend, !line)
+      sc[rLine] = line
+      let vt0 = sc[rVTop]
+      let st0 = sc[rSTop]
+      let lt0 = sc[rLTop]
+      if c == 38 then
+        let tag = tagAt(b, cx, !at)
+        let a = atom(b, cx, lm, sc, !at)
+        let yes = treeTargetAt(b, cx, lm, !sc, !at, !pat, !blocks)
+        let no = treeTargetAt(b, cx, lm, !sc, !at, !pat, !blocks)
+        lines .= push(LBr(tag, a, yes, no, lpos))
+        open = false
+      else if c == 39 then
+        let tag = tagAt(b, cx, !at)
+        let a = atom(b, cx, lm, sc, !at)
+        var arms: List<Arm> = []
+        let n = count(b, !at, cx.end)
+        var i = 0
+        while i < n
+          let vt = sc[rVTop]
+          let stp = sc[rSTop]
+          let lt = sc[rLTop]
+          let p = patAt(b, cx, lm, !sc, !at)
+          arms .= push(Arm(p,
+            treeTargetAt(b, cx, lm, !sc, !at, !pat, !blocks)))
+          popTo(!sc, vt, stp, lt)
+          i += 1
+        lines .= push(LSwitch(tag, a, arms, lpos))
+        open = false
+      else
+        let l = readLineSndf(b, cx, lm, !sc, !at, lpos, c)
+        lines .= push(l)
+        match l
+          LJoin(j, _) =>
+            pend .= push(j)
+            pend .= push(sc[rVTop])
+            pend .= push(sc[rSTop])
+            pend .= push(sc[rLTop])
+            pend .= push(0)
+          LLoop(body, _, _) =>
+            let bps = paramsAt(b, cx, lm, !sc, !at)
+            readTree(b, cx, lm, !sc, !at, !pat, !blocks, sc[sc[rLB] + body],
+              body, bps)
+            open = false
+          LFor(body, _, _, _, _, _) =>
+            let bps = paramsAt(b, cx, lm, !sc, !at)
+            readTree(b, cx, lm, !sc, !at, !pat, !blocks, sc[sc[rLB] + body],
+              body, bps)
+            open = false
+          LUse(_, _, _, _) =>
+            fixScope(!pend, l, sc[rVTop], sc[rSTop], sc[rLTop])
+          _ => if isJump(l) then open = false
+      if not pend.isEmpty then
+        fixScope(!pend, lines[lines.size - 1], vt0, st0, lt0)
+  blocks[bi] = FBlock(label, params, lines)
+  var k = pend.size - 5
+  while k >= 0
+    popTo(!sc, pend[k + 1], pend[k + 2], pend[k + 3])
+    let j = pend[k]
+    let bps = paramsAt(b, cx, lm, !sc, !at)
+    readTree(b, cx, lm, !sc, !at, !pat, !blocks, sc[sc[rLB] + j], j, bps)
+    k -= 5
+  sc[rDepth] = sc[rDepth] - 1
+
+fn howAt(b: Bytes, at: !Int, end: Int): BindHow | bad: Str =
+  let c = byte(b, !at, end)
+  if c == 0 then BTemp
+  else if c == 1 then BLet
+  else if c == 2 then BDrop
+  else exit bad("a way to bind this reader does not know")
+
+// Whether `c` is the first byte of a literal.
+fn isLitByte(c: Int): Bool =
+  (c >= 128 and c <= 143) or (c >= 67 and c <= 70) or (c >= 72 and c <= 76)
+    or c == 255
+
+// The literal whose first byte is `c`.
+fn litOf(b: Bytes, cx: SC, at: !Int, c: Int): Lit | bad: Str =
+  if c >= 128 and c <= 143 then return Lit("int", "{c - 129}")
+  if c == 72 then
+    let n = unzigzag(num(b, !at, cx.end).wrapU64)
+    return Lit("int", "{n}")
+  if c == 76 then return Lit("int", str(b, cx, !at))
+  if c == 74 then return Lit("str", str(b, cx, !at))
+  if c == 75 then return Lit("char", str(b, cx, !at))
+  if c == 73 then return Lit("float", str(b, cx, !at))
+  if c == 67 then return Lit("none", "")
+  if c == 68 then return Lit("unit", "")
+  if c == 69 then return Lit("bool", "true")
+  if c == 70 then return Lit("bool", "false")
+  if c == 255 then
+    if byte(b, !at, cx.end) != 2 then
+      exit bad("a byte after FF this reader does not know")
+    let kind = str(b, cx, !at)
+    return Lit(kind, str(b, cx, !at))
+  exit bad("a literal expected")
+
+// Whether `c` is the first byte of an atom.
+fn isAtomByte(c: Int): Bool =
+  (c >= 160 and c <= 191) or c == 64 or c == 65 or c == 80 or c == 78
+    or isLitByte(c)
+
+// The atom whose first byte is `c`.
+fn atomOf(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int, c: Int,
+          depth: Int): Atom | bad: Str =
+  if c >= 160 and c <= 191 then return AVal(valOf(lm, sc, c - 160))
+  if c == 64 then return AVal(valOf(lm, sc, num(b, !at, cx.end) - 1))
+  if c == 65 then return ASym(ix(b, !at, cx.end, cx.nsyms))
+  if c == 80 then return AUnit(ix(b, !at, cx.end, cx.nunits))
+  if c == 78 then return APlace(placeAt(b, cx, lm, sc, !at, depth))
+  ALit(litOf(b, cx, !at, c))
+
+fn atom(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int, depth: Int = 0)
+    : Atom | bad: Str =
+  let c = byte(b, !at, cx.end)
+  atomOf(b, cx, lm, sc, !at, c, depth)
+
+fn placeAt(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int, depth: Int)
+    : Place | bad: Str =
+  if depth > 64 then exit bad("a place nested too deep")
+  let slot = slotAt(b, cx, lm, sc, !at)
+  var path: List<PStep> = []
+  let n = count(b, !at, cx.end)
+  var i = 0
+  while i < n
+    let k = byte(b, !at, cx.end)
+    if k == 0 then path .= push(PField(str(b, cx, !at)))
+    else if k == 1 then path .= push(PIndex(atom(b, cx, lm, sc, !at, depth + 1)))
+    else exit bad("a step of a place this reader does not know")
+    i += 1
+  Place(slot, path)
+
+fn atoms(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int): List<Atom> | bad: Str =
+  var out: List<Atom> = []
+  let n = count(b, !at, cx.end)
+  var i = 0
+  while i < n
+    out .= push(atom(b, cx, lm, sc, !at))
+    i += 1
+  out
+
+fn args(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int): List<FArg> | bad: Str =
+  var out: List<FArg> = []
+  let n = count(b, !at, cx.end)
+  var i = 0
+  while i < n
+    let k = byte(b, !at, cx.end)
+    if k > 1 then exit bad("a kind of argument this reader does not know")
+    let name = if k == 1 then str(b, cx, !at) else ""
+    out .= push(FArg(name, atom(b, cx, lm, sc, !at)))
+    i += 1
+  out
+
+// A primitive: its number, then what its row
+// says.
+fn primAt(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int): Val | bad: Str =
+  let n = num(b, !at, cx.end)
+  if n == primLoad then return VLoad(slotAt(b, cx, lm, sc, !at))
+  if n == primMake then
+    let s = ix(b, !at, cx.end, cx.nsyms)
+    return VMake(s, atoms(b, cx, lm, sc, !at))
+  if n == primUpdate then
+    let r = atom(b, cx, lm, sc, !at)
+    let name = str(b, cx, !at)
+    return VUpdate(r, name, atom(b, cx, lm, sc, !at))
+  if n == primConv or n == primWrap then
+    let c = cls(b, !at, cx.end)
+    return VConv(c, n == primWrap, atom(b, cx, lm, sc, !at))
+  if n == primRead then
+    let c = cls(b, !at, cx.end)
+    let a = atom(b, cx, lm, sc, !at)
+    return VRead(c, a, atom(b, cx, lm, sc, !at))
+  if n == primTakeField then
+    let r = atom(b, cx, lm, sc, !at)
+    return VTakeField(r, str(b, cx, !at))
+  var word = ""
+  var row = -1
+  if n == primOther then
+    row = byte(b, !at, cx.end)
+    word = str(b, cx, !at)
+  else if n >= 0 and n < cx.rows.size then
+    row = cx.rows[n]
+    word = cx.prims[n]
+  if row == rowOp then
+    let text = str(b, cx, !at)
+    return VOp(word, text, atoms(b, cx, lm, sc, !at))
+  if row == rowArith then
+    let c = cls(b, !at, cx.end)
+    return VArith(word, c, atoms(b, cx, lm, sc, !at))
+  if row == rowCmp then
+    let c = cls(b, !at, cx.end)
+    let a = atom(b, cx, lm, sc, !at)
+    return VCmp(word, c, a, atom(b, cx, lm, sc, !at))
+  exit bad("a primitive this reader does not know")
+
+fn val(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int): Val | bad: Str =
+  let c = byte(b, !at, cx.end)
+  if c == 48 then
+    let f = atom(b, cx, lm, sc, !at)
+    return VCall(f, args(b, cx, lm, sc, !at))
+  if c == 49 then
+    let r = atom(b, cx, lm, sc, !at)
+    let name = str(b, cx, !at)
+    return VDot(r, name, args(b, cx, lm, sc, !at))
+  if c == 50 then
+    let r = atom(b, cx, lm, sc, !at)
+    return VField(r, str(b, cx, !at))
+  if c == 51 then return primAt(b, cx, lm, sc, !at)
+  if c == 52 then return VTake(placeAt(b, cx, lm, sc, !at, 0))
+  if c == 53 then return VOnly(atom(b, cx, lm, sc, !at))
+  if not isAtomByte(c) then exit bad("a value expected")
+  VAtom(atomOf(b, cx, lm, sc, !at, c, 0))
+
+fn exitsAt(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int): Exits | bad: Str =
+  var entries: List<XEntry> = []
+  let n = count(b, !at, cx.end)
+  var i = 0
+  while i < n
+    let name = str(b, cx, !at)
+    entries .= push(XEntry(name, labelOr(b, cx, lm, sc, !at)))
+    i += 1
+  let f = byte(b, !at, cx.end)
+  if f == 0 and n == 0 then return Exits([])
+  if f > 15 then exit bad("the flags of a call's exits are not known")
+  var star = -1
+  var rest = -1
+  var bug = -1
+  var cancel = -1
+  if f & 1 != 0 then star = labelIn(b, cx, lm, sc, !at)
+  if f & 2 != 0 then rest = labelIn(b, cx, lm, sc, !at)
+  if f & 4 != 0 then bug = labelIn(b, cx, lm, sc, !at)
+  if f & 8 != 0 then cancel = labelIn(b, cx, lm, sc, !at)
+  Exits(entries, star: star, rest: rest, bug: bug, cancel: cancel)
+
+fn padsAt(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int): Pads | bad: Str =
+  let f = byte(b, !at, cx.end)
+  if f > 7 then exit bad("the flags of the pads are not known")
+  var bug = -1
+  var cancel = -1
+  var rest = -1
+  if f & 1 != 0 then bug = labelIn(b, cx, lm, sc, !at)
+  if f & 2 != 0 then cancel = labelIn(b, cx, lm, sc, !at)
+  if f & 4 != 0 then rest = labelIn(b, cx, lm, sc, !at)
+  Pads(bug: bug, cancel: cancel, rest: rest)
+
+fn target(b: Bytes, cx: SC, lm: Lim, sc: List<Int>, at: !Int): FTarget | bad: Str =
+  let l = labelOr(b, cx, lm, sc, !at)
+  FTarget(l, atoms(b, cx, lm, sc, !at))
+
+fn tagAt(b: Bytes, cx: SC, at: !Int): Str | bad: Str =
+  let c = byte(b, !at, cx.end)
+  if c == 0 then ""
+  else if c == 1 then "guard"
+  else if c == 2 then "while"
+  else if c == 3 then "and"
+  else if c == 4 then "or"
+  else if c == 5 then "is"
+  else if c == 255 then str(b, cx, !at)
+  else exit bad("a tag this reader does not know")
+
+fn patAt(b: Bytes, cx: SC, lm: Lim, sc: !List<Int>, at: !Int)
+    : APat | bad: Str =
+  let c = byte(b, !at, cx.end)
+  if c == 96 then return PWild
+  if c == 97 then return PBind(bindVal(b, cx, lm, !sc, !at))
+  if c == 99 then
+    let k = byte(b, !at, cx.end)
+    return PLit(litOf(b, cx, !at, k))
+  if c == 101 then
+    let s = ix(b, !at, cx.end, cx.nsyms)
+    var parts: List<Int> = []
+    let n = count(b, !at, cx.end)
+    var i = 0
+    while i < n
+      let k = byte(b, !at, cx.end)
+      if k == 96 then parts .= push(-1)
+      else if k == 97 then parts .= push(bindVal(b, cx, lm, !sc, !at))
+      else exit bad("a part of a pattern this reader does not know")
+      i += 1
+    return PCase(s, parts)
+  exit bad("a pattern expected")
+
+// The line whose first byte is `c`, with its
+// position `pos`. What a line binds is in
+// scope after it.
+fn readLineSndf(b: Bytes, cx: SC, lm: Lim, sc: !List<Int>, at: !Int, pos: Pos,
+                c: Int): FLine | bad: Str =
+  if c == 1 or c == 21 or c == 2 then
+    let how = if c == 1 then BTemp else if c == 21 then BLet else BDrop
+    let v = val(b, cx, lm, sc, !at)
+    let xs = exitsAt(b, cx, lm, sc, !at)
+    if c == 2 then return LBind(how, ix(b, !at, cx.end, lm.nv), v, xs, pos)
+    return LBind(how, bindVal(b, cx, lm, !sc, !at), v, xs, pos)
+  if c == 22 then
+    let a = atom(b, cx, lm, sc, !at)
+    return LSlot(bindSlot(b, cx, lm, !sc, !at), a, pos)
+  if c == 3 then
+    let s = slotAt(b, cx, lm, sc, !at)
+    return LStore(s, atom(b, cx, lm, sc, !at), pos)
+  if c == 23 then
+    let k = cls(b, !at, cx.end)
+    let a = atom(b, cx, lm, sc, !at)
+    let off = atom(b, cx, lm, sc, !at)
+    return LWrite(k, a, off, atom(b, cx, lm, sc, !at), pos)
+  if c == 6 then return LJoin(bindLabel(b, cx, lm, !sc, !at), pos)
+  if c == 5 then
+    let k = ix(b, !at, cx.end, cx.nunits)
+    return LFun(bindVal(b, cx, lm, !sc, !at), k, pos)
+  if c == 18 then return LHold(atom(b, cx, lm, sc, !at), pos)
+  if c == 19 then return LRelease(atom(b, cx, lm, sc, !at), pos)
+  if c == 20 then
+    let p = placeAt(b, cx, lm, sc, !at, 0)
+    return LPut(p, atom(b, cx, lm, sc, !at), pos)
+  if c == 9 then
+    let a = atom(b, cx, lm, sc, !at)
+    let pads = padsAt(b, cx, lm, sc, !at)
+    return LUse(bindVal(b, cx, lm, !sc, !at), a, pads, pos)
+  if c == 10 then return LDefer(padsAt(b, cx, lm, sc, !at), pos)
+  if c == 11 or c == 12 or c == 13 then
+    let a = atom(b, cx, lm, sc, !at)
+    let bug = flag(b, !at, cx.end)
+    let v = atom(b, cx, lm, sc, !at)
+    if c == 11 then return LClose(a, bug, v, pos)
+    if c == 12 then return LCleanup(a, bug, v, pos)
+    return LAbort(a, bug, v, pos)
+  if c == 14 then
+    let s = ix(b, !at, cx.end, cx.nsyms)
+    return LWith(s, atom(b, cx, lm, sc, !at), pos)
+  if c == 16 then return LSupervise(labelOr(b, cx, lm, sc, !at), pos)
+  if c == 17 then return LTaskScope(bindVal(b, cx, lm, !sc, !at), pos)
+  if c == 255 then
+    if byte(b, !at, cx.end) != 1 then
+      exit bad("a byte after FF this reader does not know")
+    return LNotBuilt(str(b, cx, !at), pos)
+  if c == 32 then
+    let to = labelOr(b, cx, lm, sc, !at)
+    return LJump(to, atoms(b, cx, lm, sc, !at), pos)
+  if c >= 224 and c <= 239 and sc[rMode] != 0 then
+    let to = labelOf(lm, sc, (c - 224) << 1)
+    return LJump(to, atoms(b, cx, lm, sc, !at), pos)
+  if c == 33 and sc[rMode] != 0 then
+    let to = labelOf(lm, sc, (labelDone << 1) | 1)
+    return LJump(to, atoms(b, cx, lm, sc, !at), pos)
+  if c == 37 then
+    let v = val(b, cx, lm, sc, !at)
+    let k = labelOr(b, cx, lm, sc, !at)
+    return LCall(v, k, exitsAt(b, cx, lm, sc, !at), pos)
+  if c == 38 then
+    if sc[rMode] != 0 then exit bad("a branch outside the tree")
+    let tag = tagAt(b, cx, !at)
+    let a = atom(b, cx, lm, sc, !at)
+    let yes = target(b, cx, lm, sc, !at)
+    return LBr(tag, a, yes, target(b, cx, lm, sc, !at), pos)
+  if c == 39 then
+    if sc[rMode] != 0 then exit bad("a branch outside the tree")
+    let tag = tagAt(b, cx, !at)
+    let a = atom(b, cx, lm, sc, !at)
+    var arms: List<Arm> = []
+    let n = count(b, !at, cx.end)
+    var i = 0
+    while i < n
+      let p = patAt(b, cx, lm, !sc, !at)
+      arms .= push(Arm(p, target(b, cx, lm, sc, !at)))
+      i += 1
+    return LSwitch(tag, a, arms, pos)
+  if c == 36 then
+    let msg = str(b, cx, !at)
+    let k = byte(b, !at, cx.end)
+    if k > 1 then exit bad("a flag that is not 0 or 1")
+    if k == 1 then return LFail(msg, Some(atom(b, cx, lm, sc, !at)), pos)
+    return LFail(msg, None, pos)
+  if c == 7 then
+    let inits = atoms(b, cx, lm, sc, !at)
+    return LLoop(bindLabel(b, cx, lm, !sc, !at), inits, pos)
+  if c == 8 then
+    let src = atom(b, cx, lm, sc, !at)
+    let end = labelOr(b, cx, lm, sc, !at)
+    let inits = atoms(b, cx, lm, sc, !at)
+    let xs = exitsAt(b, cx, lm, sc, !at)
+    return LFor(bindLabel(b, cx, lm, !sc, !at), src, end, inits, xs, pos)
+  if c == 40 then
+    let v = val(b, cx, lm, sc, !at)
+    return LBecome(v, labelOr(b, cx, lm, sc, !at), pos)
+  exit bad("a kind of line this reader does not know")

@@ -1,0 +1,221 @@
+// compiler/form/src/form/ltask.sndl
+// `par`, `race`, `scope` and `supervise`: each
+// block is a unit of its own, a closure that the
+// runtime runs as a task or in its own way, and
+// one line `task "par" a, b` hands them over.
+// An exit a block takes is an exit of its unit;
+// the line passes the continuations of those
+// exits, so the exit leaves the form where it
+// stands. A `return` or a `break` of the
+// function around goes the same way.
+//
+// `restart` in a clause of `supervise` is the
+// exit `$restart` of the clause's unit, which the
+// runtime takes.
+//
+// `select` makes no unit: its arms run where they
+// stand. Its operations are values, `arm "send" c,
+// x`, one line `task "select"` waits on them, and
+// the arms are a switch on the number it gives.
+
+import sndl/check { Ty }
+import sndl/core {
+  Expr, ExprKind, LocalKind, OnClause, Param, Role, SelectArm,
+}
+
+/// A block lowered as a unit: the closure, the
+/// exits it takes, and whether it takes others
+/// by its rest.
+pub data LwThunk = (a: Atom, exits: List<Str>, rest: Bool)
+
+/// Lowers a block as a nested unit with the
+/// parameters `ps`, made here as a closure.
+pub fn lwThunk(lw: !LW, body: Expr, ps: List<Param>, at0: Int): LwThunk =
+  let at = lwPos(lw, at0)
+  let un = reserveUnit(!lw.m)
+  let v = lwValF(!lw, lwTemp(!lw, "$s"), TUnknown, CPtr)
+  lwEmit(!lw, LBind(BTemp, v, VAtom(AUnit(un)), noExits(), at))
+  lwBegin(!lw, un, ULam, -1, "", lwTemp(!lw, "r"), lwType(!lw, body.ty),
+    lwClass(lw.db, body.ty), [], false, at0)
+  let later = lwParams(!lw, ps)
+  lwTestParams(!lw, later, at0)
+  let r = lwExpr(!lw, body)
+  lwDone(!lw, r, body.at)
+  var names: List<Str> = []
+  var rest = lw.u.rest
+  for x in lw.u.exits
+    if x.name.startsWith("$") then
+      if x.name != "$restart" then rest = true
+    else names .= push(x.name)
+  lwFinish(!lw)
+  LwThunk(AVal(v), names, rest)
+
+/// The line `task "what"` over the closures,
+/// with the continuations of their exits.
+fn lwTaskLine(lw: !LW, what: Str, ts: List<LwThunk>, t: Ty, at: Int): Atom =
+  var names: List<Str> = []
+  var rest = false
+  for x in ts
+    for n in x.exits
+      if not names.has(n) then names .= push(n)
+    if x.rest then rest = true
+  let xs = lwCallExits(!lw, names.sort, rest)
+  lwEmitCall(!lw, VOp("task", what, ts.map(x => x.a)), xs, t, at)
+
+/// `par` and `race`: a closure for each branch.
+pub fn lwBranches(lw: !LW, what: Str, bs: List<Expr>, t: Ty, at: Int): Atom =
+  var ts: List<LwThunk> = []
+  for b in bs
+    ts .= push(lwThunk(!lw, b, [], b.at))
+  lwTaskLine(!lw, what, ts, t, at)
+
+/// `scope s`: the block takes the scope as
+/// its parameter.
+pub fn lwScope(lw: !LW, name: Str, body: Expr, t: Ty, at: Int): Atom =
+  let p = Param(name, YHole, LParam)
+  lwTaskLine(!lw, "scope", [lwThunk(!lw, body, [p], body.at)], t, at)
+
+/// `supervise`: the block, and the first `on
+/// bug` clause, which takes the bug.
+pub fn lwSupervise(lw: !LW, body: Expr, ons: List<OnClause>, t: Ty,
+                   at: Int): Atom =
+  var ts = [lwThunk(!lw, body, [], body.at)]
+  if not ons.isEmpty then
+    let c = ons[0]
+    let bt = lwCoreNamed(lw, "Bug")
+    let p = match c.pat
+      Some(pat) => Param("$bug", bt, LParam, pat: Some(pat))
+      None => Param("$bug", bt, LParam)
+    ts .= push(lwThunk(!lw, c.body, [p], c.body.at))
+  lwTaskLine(!lw, "supervise", ts, t, at)
+
+/// `restart` in a clause of `supervise`.
+pub fn lwRestart(lw: !LW, at: Int): Atom =
+  lwExitTo(!lw, "$restart", unitLit(), at)
+  unitLit()
+
+// The operands of an operation, in the order of its
+// parameters; they run in the order as written.
+fn lwOperands(lw: !LW, op: Expr): List<Atom> =
+  match op.kind
+    ECall(_, args, _, _) =>
+      var xs: List<(Int, Atom)> = []
+      for a in args
+        match a.role
+          RParam(k) => xs .= push((k, lwExpr(!lw, a.value)))
+          _ => ()
+      xs.sortBy(x => x.0).map(x => x.1)
+    _ =>
+      lwNotBuilt(!lw, "an arm of `select` that is no wait", op.at)
+      []
+
+// The operation of an arm as a value. An exit of an
+// operand goes to `f`, the arm's `orelse`, when it
+// has one.
+fn lwArmOp(lw: !LW, a: SelectArm, f: Int): Atom =
+  if f >= 0 then
+    lw.frames .= push(LwFrame(lw.uid, true, [], [], f, lw.regions.size))
+  let xs = lwOperands(!lw, a.op)
+  if f >= 0 then lw.frames = lw.frames.take(lw.frames.size - 1)
+  let n = lwValF(!lw, lwTemp(!lw, "$a"), TUnknown, CPtr)
+  lwEmit(!lw, LBind(BTemp, n, VOp("arm", a.word, xs), noExits(),
+    lwPos(lw, a.op.at)))
+  AVal(n)
+
+/// `select`: the guards and the operands of
+/// every arm from the top, the wait, then the
+/// arm it chose.
+pub fn lwSelect(lw: !LW, e: Expr, arms: List<SelectArm>): Atom =
+  let at = lwPos(lw, e.at)
+  let (j, v) = lwJoinLabel(!lw, "j", e.ty)
+  lwEmit(!lw, LJoin(j, at))
+  // the joins of the arms stand here, since an
+  // operand's exit goes to them from before the
+  // wait: the `orelse` of each, or -1, and where its
+  // value goes
+  var fs: List<Int> = []
+  var js: List<(Int, Atom)> = []
+  for a in arms
+    var f = -1
+    let k = lwJoinLabel(!lw, "j", a.op.ty)
+    lwEmit(!lw, LJoin(k.0, at))
+    if a.fallback is Some(_) then
+      f = lwDropLabel(!lw, "j")
+      lwEmit(!lw, LJoin(f, at))
+    fs .= push(f)
+    js .= push(k)
+  var ops: List<Atom> = []
+  for (i, a) in arms.indexed
+    match a.guard
+      None => ops .= push(lwArmOp(!lw, a, fs[i]))
+      Some(g) =>
+        // an arm its guard leaves out is `none`, and
+        // its operands do not run
+        let k = lwLabel(!lw, "j")
+        let n = lwValF(!lw, lwTemp(!lw, "$a"), TUnknown, CPtr)
+        lwParam(!lw, k, BTemp, n)
+        lwEmit(!lw, LJoin(k, at))
+        let yes = lwLabel(!lw, "L")
+        let no = lwLabel(!lw, "L")
+        lwCond(!lw, g, yes, no)
+        lwStart(!lw, no)
+        lwEnd(!lw, LJump(k, [ALit(Lit("none", "none"))], at))
+        lwStart(!lw, yes)
+        let x = lwArmOp(!lw, a, fs[i])
+        lwEnd(!lw, LJump(k, [x], at))
+        lwStart(!lw, k)
+        ops .= push(AVal(n))
+  let intT = lwIntTy(lw)
+  let boolT = lwBoolTy(lw)
+  let r = lwBindV(!lw, VOp("task", "select", ops),
+    YTuple([intT, boolT, YHole]), e.at)
+  let n = lwBindV(!lw, VField(r, "0"), intT, e.at)
+  var labels: List<Int> = []
+  var cases: List<Arm> = []
+  for (i, a) in arms.indexed
+    let l = lwLabel(!lw, "L")
+    labels .= push(l)
+    let p = if i + 1 < arms.size then PLit(Lit("int", "{i}")) else PWild
+    cases .= push(Arm(p, FTarget(l, [])))
+  lwEnd(!lw, LSwitch("", n, cases, at))
+  for (i, a) in arms.indexed
+    lwStart(!lw, labels[i])
+    let x = lwArmValue(!lw, a, fs[i], js[i], r)
+    match a.pat
+      Some(p) => lwLet(!lw, p, x, p.at)
+      None => ()
+    let b = lwExpr(!lw, a.body)
+    lwGoto(!lw, j, b, e.ty, lwPos(lw, a.body.at))
+  lwStart(!lw, j)
+  v
+
+// What the operation of the arm chosen gives: its
+// value, or on a closed channel its `orelse`, with
+// none the exit `closed`. `wait` and `sleep` give
+// `()`.
+fn lwArmValue(lw: !LW, a: SelectArm, f: Int, join: (Int, Atom),
+              r: Atom): Atom =
+  let at = lwPos(lw, a.op.at)
+  let t = a.op.ty
+  let (k, v) = join
+  if a.word == "receive" or a.word == "send" then
+    let c = lwBindV(!lw, VField(r, "1"), lwBoolTy(lw), a.op.at)
+    let shut = lwLabel(!lw, "L")
+    let ok = lwLabel(!lw, "L")
+    lwEnd(!lw, LBr("", c, FTarget(shut, []), FTarget(ok, []), at))
+    lwStart(!lw, shut)
+    if f >= 0 then lwEnd(!lw, LJump(f, [], at))
+    else lwExitTo(!lw, "closed", unitLit(), a.op.at)
+    lwStart(!lw, ok)
+  if lwIsUnit(lw.db, t) then lwGoto(!lw, k, unitLit(), t, at)
+  else
+    let x = lwBindV(!lw, VField(r, "2"), t, a.op.at)
+    lwGoto(!lw, k, x, t, at)
+  match a.fallback
+    Some(y) =>
+      lwStart(!lw, f)
+      let z = lwExpr(!lw, y)
+      lwGoto(!lw, k, z, t, at)
+    None => ()
+  lwStart(!lw, k)
+  v

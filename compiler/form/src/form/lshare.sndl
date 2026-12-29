@@ -1,0 +1,155 @@
+// compiler/form/src/form/lshare.sndl
+// The calls that the arms of a match share (Opaque
+// types and views): a view and a function in a
+// pattern run when a case reaches them, once for a
+// match.
+// - A call has a key: the place of the value it
+//   reads, as the pattern names it from the matched
+//   value on, and the call with its literals. A call
+//   with another argument has none, and is not shared.
+// - Only a key that two arms have is kept.
+// - A call that the first arm with it makes before
+//   anything can fail stands before the label of that
+//   arm's failure, so every later arm sees its value.
+// - Another is kept in a slot, `None` until an arm
+//   makes the call.
+// - A call that can exit is kept as an `Option`, which
+//   is `None` where the call took its exit.
+
+import sndl/check
+import sndl/check { Db }
+import sndl/core
+import sndl/core { Callee, ExprKind, Pat, PatView, Role }
+
+/// The calls of one match: the values known where
+/// the lines stand, and the slots of the others.
+pub data LwShared = (vals: Map<Str, Atom> = [:],
+                     slots: Map<Str, Int> = [:])
+
+/// A place below another: "" stays "", the pattern
+/// of no match.
+pub fn lwBelow(path: Str, step: Str): Str =
+  if path == "" then "" else path + step
+
+/// The key of the call of a view or of a function in
+/// a pattern, "" for one that is not shared.
+pub fn lwCallKey(db: Db, pv: PatView, path: Str): Str =
+  if path == "" then return ""
+  let t = check.tyKey(db, pv.kids[0].ty)
+  if pv.tag == "view" then return "{path}(view {t})"
+  let call = pv.given.get orelse return ""
+  match call.kind
+    ECall(FEntry(entry, _, tys), args, _, _) =>
+      var out = "{path}({entry}"
+      for x in tys
+        out = out + " " + check.tyKey(db, x)
+      for a in args
+        let k = match a.role
+          RParam(i) => i
+          _ => return ""
+        let v = match a.value.kind
+          ELit(kind, text) => "{kind} {text}"
+          EStr(text) => "text {text.byteSize} {text}"
+          EGlobal(id, _, _) => "global {id}"
+          ELocal(l, _) =>
+            if l.name != pv.name then return ""
+            "it"
+          _ => return ""
+        out = out + ", {k} {v}"
+      out + ")"
+    _ => ""
+
+/// Whether the call of a pattern can take an exit,
+/// which means no match.
+pub fn lwCallExits(pv: PatView): Bool =
+  let call = pv.given.get orelse return false
+  match call.kind
+    ECall(_, _, xs, rest) => rest or not xs.isEmpty
+    _ => true
+
+/// The parts of a pattern, each with its place; the
+/// place of a call's value is its key.
+pub fn lwPartsAt(db: Db, p: Pat, path: Str): List<(Pat, Str)> =
+  let pv = core.patView(p)
+  let tag = pv.tag
+  if tag == "view" or tag == "call" then
+    let key = lwCallKey(db, pv, path)
+    return if key == "" then [] else [(pv.kids[0], key)]
+  if tag == "as" or tag == "record" or tag == "alt" then
+    return pv.kids.map(k => (k, path))
+  if tag == "field" then
+    return [(pv.kids[0], lwBelow(path, "." + pv.name))]
+  if tag == "case" then
+    return pv.kids.indexed.map(((i, k)) =>
+      (k, lwBelow(path, lwCaseStep(pv, i)))).toList
+  if tag == "tuple" then
+    return pv.kids.indexed.map(((i, k)) =>
+      (k, lwBelow(path, ".{i}"))).toList
+  []
+
+/// The step to a part of a case.
+pub fn lwCaseStep(pv: PatView, i: Int): Str =
+  "#{pv.entry} {pv.name}.{i}"
+
+/// The calls in a pattern, each with its key.
+pub fn lwCallsAt(db: Db, p: Pat, path: Str): List<(PatView, Str)> =
+  let pv = core.patView(p)
+  var out: List<(PatView, Str)> = []
+  if pv.tag == "view" or pv.tag == "call" then
+    let key = lwCallKey(db, pv, path)
+    if key != "" then out .= push((pv, key))
+  for (k, at) in lwPartsAt(db, p, path)
+    out = out + lwCallsAt(db, k, at)
+  out
+
+// The keys of the calls that a pattern makes before
+// anything in it can fail; whether that goes on after
+// it.
+fn frontOf(db: Db, p: Pat, path: Str, out: !List<Str>): Bool =
+  let pv = core.patView(p)
+  let tag = pv.tag
+  if tag == "wild" or tag == "name" then return true
+  if tag == "view" or tag == "call" then
+    let key = lwCallKey(db, pv, path)
+    if key == "" then return false
+    if not out.has(key) then out .= push(key)
+    if tag == "call" and lwCallExits(pv) then return false
+    return frontOf(db, pv.kids[0], key, !out)
+  if not ["as", "record", "field", "tuple"].has(tag) then return false
+  for (k, at) in lwPartsAt(db, p, path)
+    if not frontOf(db, k, at, !out) then return false
+  true
+
+/// The keys that more than one of the patterns has:
+/// those of `front`, by the number of the pattern
+/// that makes the call first, and those kept in a
+/// slot.
+pub fn lwSharedKeys(db: Db, ps: List<Pat>, path: Str)
+    : (List<List<Str>>, List<Str>) =
+  var counts: Map<Str, Int> = [:]
+  var all: List<List<Str>> = []
+  for p in ps
+    var ks: List<Str> = []
+    for (_, k) in lwCallsAt(db, p, path)
+      if not ks.has(k) then ks .= push(k)
+    all .= push(ks)
+    for k in ks
+      counts[k] = (counts.get(k) orelse 0) + 1
+  var front: List<List<Str>> = []
+  var known: List<Str> = []
+  var slots: List<Str> = []
+  for (i, p) in ps.indexed
+    var fs: List<Str> = []
+    if all[i].any(k => (counts.get(k) orelse 0) > 1) then
+      let _ = frontOf(db, p, path, !fs)
+    var mine: List<Str> = []
+    for k in fs
+      if (counts.get(k) orelse 0) > 1 and not known.has(k)
+          and not slots.has(k) then
+        known .= push(k)
+        mine .= push(k)
+    front .= push(mine)
+    for k in all[i]
+      if (counts.get(k) orelse 0) > 1 and not known.has(k)
+          and not slots.has(k) then slots .= push(k)
+  (front, slots)

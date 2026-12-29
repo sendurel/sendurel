@@ -1,0 +1,687 @@
+// compiler/form/src/form/lstate.sndl
+// The state of the lowering from core: the module
+// being made, the unit being built with its open
+// block, the units around it (saved while a nested
+// one is built), the names of core in each unit,
+// and the frames that exits, loops, `return` and
+// cleanups go to.
+
+import sndl/check { Db, Ty }
+import sndl/core { Expr }
+import sndl/source
+import sndl/source { Source }
+
+/// What a name of core is in a unit: a value
+/// or a slot, by its number.
+pub data LwBind = (slot: Bool, n: Int)
+
+/// A frame that takes exits in a unit: an
+/// `on` (a label for each name) or a
+/// catch-all (`orelse`, `capture`: `all`).
+pub data LwFrame = (
+  uid: Int,
+  catchAll: Bool,
+  names: List<Str>,
+  labels: List<Int>,
+  all: Int,
+  // the regions open when it was made
+  regions: Int,
+)
+
+/// A loop: where `break` and `continue` go. When
+/// its body is a unit of its own (lwForUnit),
+/// `continue` goes to the end of that unit, `cuid`,
+/// and leaves the regions down to `cregions`.
+pub data LwLoop = (uid: Int, brk: Int, cont: Int, regions: Int,
+                   cuid: Int, cregions: Int)
+
+/// A `return`, `break` or `continue` of a block
+/// in braces that leaves the unit `uid` around
+/// it: the block takes the exit `name`
+/// (`$return`, `$break` or `$continue` with the
+/// place it goes to, `lwJumpName`), and each
+/// call of `uid` that passes on a rest takes it
+/// to `target`, after the cleanups down to
+/// `regions`.
+///
+/// `marked`: another call of the function may pass an
+/// exit of the same name through `uid`, so the block
+/// sets the mark of the call it leaves (`lwMarkOf`),
+/// and the entry looks at it.
+pub data LwOuter = (uid: Int, name: Str, target: Int, regions: Int,
+                    value: Bool, marked: Bool = false)
+
+/// A region with a cleanup: a `defer` (kind
+/// 0, `a` its block), a `use` (kind 1, `a`
+/// the resource) or a `for` over a generator
+/// (kind 2, `a` the generator), with its
+/// pads.
+pub data LwRegion = (uid: Int, kind: Int, a: Atom, bugPad: Int,
+                     cancelPad: Int, own: Int = -1)
+
+/// What `return` goes to.
+pub data LwRet = (uid: Int, done: Int, regions: Int)
+
+/// A unit being built, saved while a nested
+/// one is.
+pub data LwUB = (
+  uid: Int,
+  u: FUnit,
+  cur: Int,
+  lines: List<FLine>,
+  open: Bool,
+  dead: Bool,
+  env: Map<Str, LwBind>,
+)
+
+/// The state of the lowering of one file.
+pub data LW = (
+  db: Db,
+  // the symbol of each entry of the checker
+  keys: List<Sym>,
+  m: FModule,
+  src: Source,
+  // the file, by its number in the checker
+  file: Int,
+  // the current unit and its open block
+  uid: Int = 0,
+  u: FUnit = newUnit(-1, -1, UFn, -1, "", "done", TUnit, CUnit, [], false,
+    noPos()),
+  cur: Int = -1,
+  lines: List<FLine> = [],
+  open: Bool = false,
+  dead: Bool = false,
+  env: Map<Str, LwBind> = [:],
+  saved: List<LwUB> = [],
+  nuid: Int = 0,
+  ntemp: Int = 0,
+  // how many patterns with alternatives are
+  // around the one that is tested
+  alts: Int = 0,
+  nlabel: Int = 0,
+  // the matches so far, and the calls that the arms
+  // of one share (lshare.sndl)
+  nmatch: Int = 0,
+  shared: LwShared = LwShared(),
+  frames: List<LwFrame> = [],
+  loops: List<LwLoop> = [],
+  regions: List<LwRegion> = [],
+  rets: List<LwRet> = [],
+  outers: List<LwOuter> = [],
+  // the units with a mark, and its slot there
+  marks: List<(Int, Int)> = [],
+  // what was not built, once per line
+  nbs: List<Str> = [],
+  // the receiver of `.` in a dot function
+  selfs: List<Atom> = [],
+  // the modules whose entries the module names
+  reached: List<Bool> = [],
+  // the module values that are a number written
+  // out, by entry: a read of one is the number
+  consts: Map<Int, Expr> = [:],
+  // in the default of a member: the name of its
+  // interface, whose given is the `$self` param
+  selfIface: Str = "",
+  // in a clause of a handler: the exits its
+  // block leaves by, and whether by a rest too
+  resumeExits: List<Str> = [],
+  resumeRest: Bool = false,
+  // the variable of each tuple that a call has its
+  // value in (linout.sndl), and the units with a line
+  // `twin`
+  twinOf: Map<Str, Expr> = [:],
+  twins: Set<Int> = Set([]),
+)
+
+// ---- places ----
+
+/// The position of an offset of the file.
+pub fn lwPos(lw: LW, at: Int): Pos =
+  if at < 0 then return noPos()
+  let lc = source.lineCol(lw.src, at)
+  Pos(lc.line, lc.col)
+
+/// The text of an `assert` at `at`, as a failure
+/// prints it: its condition as written, with no
+/// `assert`, no comment and nothing of the line
+/// around it.
+pub fn lwAssertText(lw: LW, at: Int): Str =
+  lwCondText(lw.src.text, at)
+
+// Whether the bytes at i are those of `word`.
+// Bytes are compared, since i + word's size may
+// be inside a character.
+fn lwWordAt(bs: Bytes, i: Int, word: Str): Bool =
+  let w = word.bytes
+  if i < 0 or i + w.size > bs.size then return false
+  for k in 0..w.size
+    if bs[i + k].toInt != w[k].toInt then return false
+  true
+
+// The end of the text literal that opens at i:
+// the place after its closing quote, or the end
+// of its line. An insertion's braces are walked,
+// with the texts inside them.
+fn lwTextEnd(bs: Bytes, i: Int): Int =
+  var j = i + 1
+  var depth = 0
+  while j < bs.size
+    let c = bs[j].toInt
+    if c == 10 then return j
+    if c == 92 then
+      j += 2
+      continue
+    if c == 34 then
+      if depth == 0 then return j + 1
+      j = lwTextEnd(bs, j)
+      continue
+    if c == 123 then depth += 1
+    else if c == 125 and depth > 0 then depth -= 1
+    j += 1
+  bs.size
+
+// The end of the character literal that opens
+// at i, or i + 1 when no quote closes it.
+fn lwCharEnd(bs: Bytes, i: Int): Int =
+  var j = i + 1
+  if j < bs.size and bs[j].toInt == 92 then j += 1
+  j += 1
+  while j < bs.size and j < i + 12
+    let c = bs[j].toInt
+    if c == 39 then return j + 1
+    if c == 10 then return i + 1
+    j += 1
+  i + 1
+
+/// The text of the condition of the `assert`
+/// whose word is at `at` in `t`. It ends where
+/// the condition does: at the end of the line, at
+/// a comment, a `;` or an `else`, or at the bracket that
+/// closes what the `assert` stands in. Inside its
+/// own brackets it goes on over the lines, each
+/// joined with one space.
+pub fn lwCondText(t: Str, at: Int): Str =
+  let bs = t.bytes
+  let n = bs.size
+  if at < 0 or at >= n then return ""
+  var i = at
+  // the word, then the blanks after it
+  if lwWordAt(bs, i, "assert ") then i += 6
+  while i < n and bs[i].toInt == 32
+    i += 1
+  var out = ""
+  var from = i
+  var depth = 0
+  while i < n
+    let c = bs[i].toInt
+    if c == 34 then
+      i = lwTextEnd(bs, i)
+      continue
+    if c == 39 then
+      i = lwCharEnd(bs, i)
+      continue
+    let note = c == 47 and i + 1 < n and bs[i + 1].toInt == 47
+    if note or c == 10 then
+      if depth == 0 then break
+      // inside a bracket: the next line goes on
+      let seg = t[from..i].trim()
+      if seg != "" then out = out + seg + " "
+      while i < n and bs[i].toInt != 10
+        i += 1
+      while i < n and bs[i].toInt <= 32
+        i += 1
+      from = i
+      continue
+    if c == 59 and depth == 0 then break
+    // the `else` of an `if` on the line
+    if c == 32 and depth == 0 and (lwWordAt(bs, i, " else ")
+        or lwWordAt(bs, i, " else\n")) then
+      break
+    if c == 40 or c == 91 or c == 123 then depth += 1
+    else if c == 41 or c == 93 or c == 125 then
+      if depth == 0 then break
+      depth -= 1
+    i += 1
+  (out + t[from..i]).trim()
+
+// ---- names ----
+
+/// A new name of a temporary.
+pub fn lwTemp(lw: !LW, prefix: Str): Str =
+  lw.ntemp += 1
+  "{prefix}{lw.ntemp}"
+
+/// A new value of the current unit, of a
+/// type of the checker.
+pub fn lwVal(lw: !LW, name: Str, t: Ty): Int =
+  let ft = lwType(!lw, t)
+  addVal(!lw.u, name, ft, lwClass(lw.db, t))
+
+/// A new temporary value.
+pub fn lwTmpVal(lw: !LW, t: Ty): Int =
+  let name = lwTemp(!lw, "$s")
+  lwVal(!lw, name, t)
+
+/// A new value of a type of the form, with
+/// its class.
+pub fn lwValF(lw: !LW, name: Str, t: FType, c: FClass): Int =
+  addVal(!lw.u, name, t, c)
+
+/// A new label of a block of the current
+/// unit.
+pub fn lwLabel(lw: !LW, prefix: Str): Int =
+  lw.nlabel += 1
+  addBlock(!lw.u, "{prefix}{lw.nlabel}")
+
+/// Binds a name of core to a value or a slot
+/// of the current unit.
+pub fn lwBind(lw: !LW, name: Str, b: LwBind) =
+  lw.env = lw.env with [name: b]
+
+// ---- blocks and lines ----
+
+/// Adds a line to the open block. With no
+/// open block, the line starts a block that
+/// nothing reaches.
+pub fn lwEmit(lw: !LW, l: FLine) =
+  if not lw.open then
+    let lab = lwLabel(!lw, "D")
+    lw.cur = lab
+    lw.lines = []
+    lw.open = true
+    lw.dead = true
+  lw.lines .= push(l)
+
+// Puts the lines of the open block in its block.
+fn lwFlush(lw: !LW) =
+  match blockOf(lw.u, lw.cur)
+    Some(b) =>
+      let blk = lw.u.blocks[b]
+      lw.u.blocks = lw.u.blocks with [b: FBlock(blk.label, blk.params,
+        blk.lines + lw.lines)]
+    None => ()
+  lw.lines = []
+
+/// Ends the open block with a line that
+/// jumps.
+pub fn lwEnd(lw: !LW, l: FLine) =
+  lwEmit(!lw, l)
+  lwFlush(!lw)
+  lw.open = false
+  lw.dead = false
+
+/// Starts the block of a label. An open
+/// block falls into it.
+pub fn lwStart(lw: !LW, label: Int) =
+  if lw.open then
+    match blockOf(lw.u, label)
+      Some(b) =>
+        let n = lw.u.blocks[b].params.size
+        let vals: List<Atom> = if n == 0 then [] else List.repeat(unitLit(), n)
+        lwEnd(!lw, LJump(label, vals, noPos()))
+      None => lwEnd(!lw, LJump(label, [], noPos()))
+  lw.cur = label
+  lw.lines = []
+  lw.open = true
+  lw.dead = false
+
+/// Adds a parameter to a block: a new value,
+/// or `drop`.
+pub fn lwParam(lw: !LW, label: Int, how: BindHow, val: Int) =
+  addBlockParam(!lw.u, label, how, val)
+
+/// A block made whole while another is open:
+/// a pad. Its lines are given.
+pub fn lwPutLines(lw: !LW, label: Int, ls: List<FLine>) =
+  match blockOf(lw.u, label)
+    Some(b) =>
+      let blk = lw.u.blocks[b]
+      lw.u.blocks = lw.u.blocks with [b: FBlock(blk.label, blk.params,
+        blk.lines + ls)]
+    None => ()
+
+/// Notes what is not built and emits its
+/// line.
+pub fn lwNotBuilt(lw: !LW, what: Str, at: Int) =
+  lw.nbs .= push(what)
+  lwEmit(!lw, LNotBuilt(what, lwPos(lw, at)))
+
+/// Binds a value to a new temporary, unless
+/// it is an atom already.
+pub fn lwBindV(lw: !LW, v: Val, t: Ty, at: Int): Atom =
+  match v
+    VAtom(a) => a
+    _ =>
+      let n = lwTmpVal(!lw, t)
+      lwEmit(!lw, LBind(BTemp, n, v, noExits(), lwPos(lw, at)))
+      AVal(n)
+
+/// Binds a value with exits to a new
+/// temporary.
+pub fn lwBindX(lw: !LW, v: Val, xs: Exits, t: Ty, at: Int): Atom =
+  let n = lwTmpVal(!lw, t)
+  lwEmit(!lw, LBind(BTemp, n, v, xs, lwPos(lw, at)))
+  AVal(n)
+
+/// A join label of the current unit that
+/// takes one value of a type: a new value,
+/// or `drop` for `()`. It gives the label
+/// and the atom of its value.
+pub fn lwJoinLabel(lw: !LW, prefix: Str, t: Ty): (Int, Atom) =
+  let j = lwLabel(!lw, prefix)
+  if lwIsUnit(lw.db, t) then
+    lwParam(!lw, j, BDrop, -1)
+    return (j, unitLit())
+  let n = lwTmpVal(!lw, t)
+  lwParam(!lw, j, BTemp, n)
+  (j, AVal(n))
+
+/// A label that takes one value and drops
+/// it.
+pub fn lwDropLabel(lw: !LW, prefix: Str): Int =
+  let j = lwLabel(!lw, prefix)
+  lwParam(!lw, j, BDrop, -1)
+  j
+
+// ---- units ----
+
+/// Starts a nested unit (or a top one, with
+/// no unit open): the current one is saved.
+pub fn lwBegin(lw: !LW, n: Int, kind: UnitKind, sym: Int, name: Str,
+               doneName: Str, result: FType, cls: FClass,
+               exits: List<FExit>, rest: Bool, at: Int) =
+  let parent = if lw.u.n >= 0 then lw.u.n else -1
+  lw.saved .= push(LwUB(lw.uid, lw.u, lw.cur, lw.lines, lw.open, lw.dead,
+    lw.env))
+  lw.nuid += 1
+  lw.uid = lw.nuid
+  lw.u = newUnit(n, parent, kind, sym, name, doneName, result, cls, exits,
+    rest, lwPos(lw, at))
+  lw.env = [:]
+  lw.lines = []
+  if kind == UObj or kind == UGiven then
+    lw.cur = -1
+    lw.open = false
+  else
+    lw.cur = entryLabel(lw.u)
+    lw.open = true
+  lw.dead = false
+
+/// Ends the current unit: an open block that
+/// nothing reaches ends in `fail`; the exits
+/// are put in their places. The unit is put
+/// in the module and the one around it comes
+/// back.
+pub fn lwFinish(lw: !LW) =
+  if lw.open then
+    lwEnd(!lw, LFail("unreachable", None, noPos()))
+  for (uid, slot) in lw.marks
+    if uid == lw.uid then lwMarkMade(!lw, slot)
+  var u = lwOrderBlocks(lwFixExits(lwTextHead(lw.u)))
+  if lw.twins.has(u.n) then u = lwTwins(lw, u)
+  putUnit(!lw.m, u)
+  let s = lw.saved[lw.saved.size - 1]
+  lw.saved = lw.saved.take(lw.saved.size - 1)
+  lw.uid = s.uid
+  lw.u = s.u
+  lw.cur = s.cur
+  lw.lines = s.lines
+  lw.open = s.open
+  lw.dead = s.dead
+  lw.env = s.env
+
+// The mark of a unit is a slot, `false` from its first
+// line on.
+fn lwMarkMade(lw: !LW, slot: Int) =
+  match blockOf(lw.u, entryLabel(lw.u))
+    Some(b) =>
+      let blk = lw.u.blocks[b]
+      lw.u.blocks = lw.u.blocks with [b: blk with (lines:
+        [LSlot(slot, boolLit(false), noPos())] + blk.lines)]
+    None => ()
+
+/// The name of the mark of the unit `uid`, which is
+/// around the current one. The mark is made when it is
+/// first asked for.
+pub fn lwMarkOf(lw: !LW, uid: Int): Str =
+  let name = "$left{uid}"
+  if lw.marks.any(m => m.0 == uid) then return name
+  for (d, s) in lw.saved.indexed
+    if s.uid != uid then continue
+    var ub = s
+    let n = addSlot(!ub.u, name, lwCoreTy(!lw, "Bool"), boolClass())
+    ub.env = ub.env with [name: LwBind(true, n)]
+    lw.saved = lw.saved with [d: ub]
+    lw.marks .= push((uid, n))
+  name
+
+/// Whether a unit around the current one, from `uid`
+/// outwards, is given a function: a block of another
+/// call of the same function may then come back to it.
+pub fn lwMayReturn(lw: LW, uid: Int): Bool =
+  for s in lw.saved
+    if s.u.params.any(p => not p.isSlot and holdsFn(s.u.vals[p.n].ty)) then
+      return true
+    if s.uid == uid then return false
+  false
+
+fn holdsFn(t: FType): Bool =
+  match t
+    TFn(_, _, _, _) => true
+    TNamed(_, args, _) => args.any(holdsFn)
+    TTuple(items) => items.any(holdsFn)
+    TBorrow(i) => holdsFn(i)
+    TInOut(i) => holdsFn(i)
+    _ => false
+
+// A unit without the lines `twin` of a variable that
+// no other unit has: nobody else reads or writes it
+// while a call runs. The cleanup that gives it its
+// value back runs after the call.
+fn lwTwins(lw: LW, u: FUnit): FUnit =
+  var seen: Set<Int> = Set([])
+  for p in u.params
+    if p.isSlot then seen = seen.add(p.n)
+  for c in u.captures
+    if c.kind == CapSlot then seen = seen.add(c.inner)
+  for k in u.n + 1..lw.m.units.size
+    if lw.m.units[k].parent == u.n and not givesBack(lw.m.units[k]) then
+      for c in lw.m.units[k].captures
+        if c.kind == CapSlot then seen = seen.add(c.outer)
+  u with (blocks: u.blocks.map(b => b with (lines: b.lines.filter(l =>
+    match l
+      LBind(_, _, VOp("twin", _, [APlace(p), .._]), _, _) => seen.has(p.slot)
+      _ => true))))
+
+// The head of a unit as the text keeps it: a
+// unit at the top of kind `fn`, `global` or
+// `given` is named by its symbol alone; a unit
+// inside one by its name alone; `lam`, `mu`,
+// `obj`, `clause` and `test` have no symbol.
+fn lwTextHead(u: FUnit): FUnit =
+  var v = u
+  match u.kind
+    UFn =>
+      if u.parent >= 0 then v.sym = -1
+      else if u.sym >= 0 then v.name = ""
+    UGlobal => v.name = ""
+    UGiven =>
+      v.name = ""
+      v.labels = v.labels with [0: FLabel("", LkDone)]
+    ULam =>
+      v.sym = -1
+      v.name = ""
+    UMu =>
+      v.sym = -1
+      v.name = ""
+    UObj =>
+      v.sym = -1
+      v.name = ""
+      v.labels = v.labels with [0: FLabel("", LkDone)]
+    UClause => v.sym = -1
+    UTest => v.sym = -1
+  v
+
+/// The label of an exit of the current unit
+/// by its name; the exit is added when the
+/// unit does not list it yet.
+pub fn lwExitLabel(lw: !LW, name: Str, t: FType, c: FClass): Int =
+  for (i, x) in lw.u.exits.indexed
+    if x.name == name then
+      for (k, l) in lw.u.labels.indexed
+        if l.kind == LkExit(i) then return k
+  let i = lw.u.exits.size
+  lw.u.exits .= push(FExit(name, t, c))
+  lw.u.labels .= push(FLabel(name, LkExit(i)))
+  lw.u.labels.size - 1
+
+// The exits of a unit sorted by name, with their
+// labels in their places: labels 0 to 3, then the
+// exits in order, then the others as they were.
+fn lwFixExits(u: FUnit): FUnit =
+  let names = u.exits.map(x => x.name).sort
+  var exits: List<FExit> = []
+  for n in names
+    for x in u.exits
+      if x.name == n then exits .= push(x)
+  var order: List<Int> = [0, 1, 2, 3]
+  for n in names
+    for (i, x) in u.exits.indexed
+      if x.name == n then
+        for (k, l) in u.labels.indexed
+          if l.kind == LkExit(i) then order .= push(k)
+  for (k, l) in u.labels.indexed
+    if k < 4 then continue
+    match l.kind
+      LkExit(_) => ()
+      _ => order .= push(k)
+  var same = true
+  for (i, k) in order.indexed
+    if i != k then same = false
+  if same and exits == u.exits then return u
+  var newOf = List.repeat(-1, u.labels.size)
+  for (i, k) in order.indexed
+    newOf = newOf with [k: i]
+  var labels: List<FLabel> = []
+  for (i, k) in order.indexed
+    let l = u.labels[k]
+    if i >= 4 and i < 4 + exits.size then
+      labels .= push(FLabel(l.name, LkExit(i - 4)))
+    else labels .= push(l)
+  let r = Renum(lwIota(u.vals.size), lwIota(u.slots.size), newOf)
+  let blocks = u.blocks.map(b =>
+    FBlock(r.labels[b.label], b.params, b.lines.map(l => reLine(r, l))))
+  let caps = u.captures.map(c =>
+    if c.kind == CapLabel then Capture(c.kind, c.outer, r.labels[c.inner])
+    else c)
+  FUnit(u.n, u.parent, u.kind, u.sym, u.name, u.mods, u.params, u.result,
+    u.cls, exits, u.rest, caps, u.vals, u.slots, labels, blocks, u.at)
+
+/// The numbers from 0 to n - 1.
+pub fn lwIota(n: Int): List<Int> =
+  var out: List<Int> = []
+  for i in 0..n
+    out .= push(i)
+  out
+
+// The block of a label, or -1.
+fn lwBlockNo(u: FUnit, label: Int): Int =
+  match blockOf(u, label)
+    Some(b) => b
+    None => -1
+
+// The blocks of a unit with the body of each
+// `loop` and `for` right after the block it ends.
+fn lwOrderBlocks(u: FUnit): FUnit =
+  let n = u.blocks.size
+  var placed = List.repeat(false, n)
+  var order: List<Int> = []
+  for b in 0..n
+    var cur = b
+    while cur >= 0 and not placed[cur]
+      placed = placed with [cur: true]
+      order .= push(cur)
+      let blk = u.blocks[cur]
+      cur = -1
+      if not blk.lines.isEmpty then
+        match blk.lines[blk.lines.size - 1]
+          LLoop(body, _, _) => cur = lwBlockNo(u, body)
+          LFor(body, _, _, _, _, _) => cur = lwBlockNo(u, body)
+          _ => ()
+  var same = true
+  for (i, b) in order.indexed
+    if i != b then same = false
+  if same then return u
+  var newOf = List.repeat(-1, n)
+  for (i, b) in order.indexed
+    newOf = newOf with [b: i]
+  let labels = u.labels.map(l =>
+    match l.kind
+      LkBlock(b) => FLabel(l.name, LkBlock(newOf[b]))
+      _ => l)
+  let blocks = order.map(b => u.blocks[b])
+  FUnit(u.n, u.parent, u.kind, u.sym, u.name, u.mods, u.params, u.result,
+    u.cls, u.exits, u.rest, u.captures, u.vals, u.slots, labels, blocks, u.at)
+
+// ---- names of core ----
+
+/// What a name of core is in the current
+/// unit: found here, or in a unit around,
+/// which every unit between then captures.
+pub fn lwLookup(lw: !LW, name: Str): Option<LwBind> =
+  if lw.env.has(name) then return Some(lw.env.get(name) orelse LwBind(false,
+    -1))
+  // the innermost saved unit that binds it
+  var d = lw.saved.size - 1
+  var found = -1
+  while d >= 0 and found < 0
+    if lw.saved[d].u.n < 0 then break
+    if lw.saved[d].env.has(name) then found = d
+    else d -= 1
+  if found < 0 then return None
+  var b = lw.saved[found].env.get(name) orelse LwBind(false, -1)
+  // each unit from found+1 to the last saved one
+  // captures it from the one around it
+  var k = found + 1
+  while k < lw.saved.size
+    let outer = lw.saved[k - 1].u
+    var ub = lw.saved[k]
+    let n = if b.slot then captureSlot(!ub.u, outer, b.n)
+      else captureVal(!ub.u, outer, b.n)
+    b = LwBind(b.slot, n)
+    ub.env = ub.env with [name: b]
+    lw.saved = lw.saved with [k: ub]
+    k += 1
+  let outer = lw.saved[lw.saved.size - 1].u
+  let n = if b.slot then captureSlot(!lw.u, outer, b.n)
+    else captureVal(!lw.u, outer, b.n)
+  let nb = LwBind(b.slot, n)
+  lw.env = lw.env with [name: nb]
+  Some(nb)
+
+/// Marks what `name` is as kept, in the unit that
+/// binds it: this one, or one around it.
+pub fn lwKeepName(lw: !LW, name: Str) =
+  if lw.env.has(name) then
+    let b = lw.env.get(name) orelse return
+    let taken = lwTaken(lw.u, b)
+    if not taken then
+      if b.slot then keepSlot(!lw.u, b.n) else keepVal(!lw.u, b.n)
+      return
+  var d = lw.saved.size - 1
+  while d >= 0
+    var ub = lw.saved[d]
+    if ub.u.n < 0 then return
+    d -= 1
+    if not ub.env.has(name) then continue
+    let b = ub.env.get(name) orelse return
+    if lwTaken(ub.u, b) then continue
+    if b.slot then keepSlot(!ub.u, b.n) else keepVal(!ub.u, b.n)
+    lw.saved = lw.saved with [d + 1: ub]
+    return
+
+// Whether a unit takes what a name is from the unit
+// around it.
+fn lwTaken(u: FUnit, b: LwBind): Bool =
+  let kind = if b.slot then CapSlot else CapVal
+  u.captures.any(c => c.kind == kind and c.inner == b.n)
