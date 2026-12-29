@@ -1,0 +1,236 @@
+# FFI and unsafe code
+
+A program calls functions of C through a declaration in an `extern`. Foreign code knows nothing about exits or captured continuations, so the boundary translates both.
+
+```
+extern "C"
+  @lastError
+  fn open(path: CStr, flags: CInt,
+          ...): CInt
+  fn close(fd: CInt): CInt
+
+fn openFile(path: Str): CInt
+    | io: IoError =
+  let (fd, err) = unsafe open(path, 0)
+  if fd < 0 then exit io(fromErrno(err))
+  fd
+
+export "C" fn lib_init(): CInt =
+  init() orelse return -1
+  0
+```
+
+- Foreign functions have no exits. A wrapper turns return codes into exits, and exported functions turn exits back into codes.
+- A foreign declaration states its effects, as any signature does: `needs Fs` after it, and nothing for a pure function. The compiler cannot check the claim, so it must cover every call. There is no effect for foreign code as such.
+- Only native code calls C. The interpreter and compile time stop at a foreign call with a bug that names the function.
+
+## unsafe
+
+`unsafe` is a prefix of an operand, at the level of `-` and `!`. It marks one step that the compiler cannot check.
+
+```
+let n = unsafe strlen(text)
+let b = unsafe p.offset(2).load()
+let c = unsafe crc32(0, a.ptr, 16)
+```
+
+- These need it: a call of a foreign function, `a.ptr`, the functions `load`, `store`, `offset`, `cast` and `Ptr.at`, `Bytes.fromPtr` and `Str.fromCStr`. Without it the call is an error.
+- One `unsafe` covers its whole operand: the call, its receiver and its arguments.
+- It is not a reserved word: it is the prefix only where an operand follows it on its line, and elsewhere it is a name.
+- `unsafe` needs a grant in the build manifest, and so does a function of an `extern`. The grants are the trace of foreign code through the tree of dependencies. [Packages](../toolchain/03-packages.md) has them.
+
+## What a declaration holds
+
+```
+extern "C" lib "sqlite3"
+  fn sqlite3_open(path: CStr,
+      db: !Ptr<Sqlite3>): CInt
+      needs Fs
+
+  @symbol("sqlite3_close")
+  fn closeDb(db: Ptr<Sqlite3>): CInt
+
+var db = nullPtr<Sqlite3>()
+let rc = unsafe sqlite3_open(path, !db)
+```
+
+- **`lib "NAME"`** names the library. A package of kind `native` among the dependencies provides it. With no `lib`, the functions are those of the C library of the target. [Builds and targets](../toolchain/06-builds-and-targets.md) has the linking.
+- **What crosses:** numbers, `Bool`, `Ptr<T>`, and a `CStr` as a parameter. A `Bool` is one byte, 0 or 1. Any other type in a declaration is an error.
+- **An out-parameter is in-out.** C gets the address of a raw word, and the word is copied back after the call. It is written as any in-out parameter, and passed with `!`.
+- **`@symbol("name")`** gives the C name when the Sendurel name differs, so a wrapper can keep the name its users expect. The name is written exactly, on Windows too: `@symbol("CreateFileW")`.
+- **A name that begins with `sndl_` is a function of the runtime.** Only the runtime and the packages of `std` may declare one. A C library with such a name needs a small wrapper in C.
+- **A foreign name stands alone.** It does not join the functions of the same name in core or anywhere else. A call of it is always the call into C. It is not a value: it cannot be passed or kept.
+- **`@lastError`** on a declaration, or before the `extern` for all its functions, makes a call give the pair of the result and the thread's error number, a `CInt`. The number is cleared before the call and read right after it, on the same thread. A function with no result gives the number alone. It is the C library's `errno` on every system.
+- **`@systemError`** does the same with the last error of the Windows system, which `GetLastError` gives, as a `CUInt`. It stands where `@lastError` does. A function has one of the two at most, and on a target that is not Windows the annotation is an error, so the declaration is in a file for Windows.
+- **A `CStr` is made at the call** from a `Str`. C gets the address of its bytes, which end in a zero, and may not keep it past the call. A `Str` with a zero byte in it is a `bug` at the call. `CStr` is a parameter's type only.
+
+```
+@file:when(build.target.os == Windows)
+
+@systemError
+extern "C" lib "kernel32"
+  @symbol("CloseHandle")
+  fn closeHandle(h: Ptr<U8>): CInt
+
+let (ok, err) = unsafe closeHandle(h)
+```
+
+## The number types of C
+
+```
+CChar   CUChar     char
+CShort  CUShort    short
+CInt    CUInt      int
+CLong   CULong     long
+CLongLong
+CULongLong         long long
+CSize              size_t
+```
+
+- Each is C's type on the target. `CLong` is 64 bits on Linux and macOS and 32 on Windows, so a binding that writes a fixed width is right on one of them only.
+- `CChar` is signed on every target.
+- They are number types of their own, with arithmetic, comparison and `Show`. A literal takes the type where one is expected.
+- Each converts to and from `Int`: `n.toInt`, `k.toCInt`, and `tryCInt` and `wrapCInt` as the sized types have. A conversion to a sized type goes through `Int`.
+
+```
+let fd: CInt = 3
+let size = (unsafe strlen(s)).toInt
+```
+
+## Pointers
+
+`Ptr<T>` is a typed address. A pointer to a database and one to a statement are different types. A binding declares an opaque type for each C struct it only names, and marks it `@pinned` when the library ties its values to one thread.
+
+```
+var a = Array<CInt>(3)
+let p = unsafe a.ptr
+unsafe p.offset(1).store(20)
+let second = unsafe p.offset(1).load()
+
+let bytes = unsafe p.cast<U8>()
+let same = unsafe Ptr.at<CInt>(p.address)
+if p.isNull then ...
+```
+
+| Function | Gives | `unsafe` |
+| --- | --- | --- |
+| `p.load()` | The `T` at the address | yes |
+| `p.store(v)` | Writes a `T` there | yes |
+| `p.offset(n)` | The address `n` items of `T` on | yes |
+| `p.cast<U>()` | The same address as a `Ptr<U>` | yes |
+| `Ptr.at<T>(address)` | A pointer from a `USize` | yes |
+| `p.address` | The address as a `USize` | no |
+| `p.isNull` | Whether it is zero | no |
+| `nullPtr<T>()` | The zero pointer | no |
+
+- There are no operators on a `Ptr`. `offset` counts items, as C does, and takes a negative count.
+- `T` is a number, a `Bool`, a `Char`, a pointer or a data type with C's layout, each of its own width.
+- **An array lives while its address is in use.** `unsafe a.ptr` gives the address of the first item of an array or a slice. The array then lives to the end of the scope of `a`, or until `a` gets another value, also when the code does not use `a` again. An array with no name lives to the end of the block. The address is not valid after that.
+- **C writes into a buffer through `a.ptr`.** There is no other way to lend an array to C.
+- **A `Bytes` is not lent to C.** `b.toArray` copies it into an array, as one block, and the array is lent. It needs no `unsafe`.
+
+```
+let from = data.toArray
+let sum = unsafe crc32(0, from.ptr,
+  data.size.toCUInt)
+```
+
+- `unsafe Bytes.fromPtr(p, n)` copies `n` bytes at the address into a `Bytes`. `unsafe Str.fromCStr(p)` copies the bytes up to the first zero into a `Str`; bytes that are not UTF-8 become U+FFFD, and a null pointer is a `bug`.
+
+**Who frees.** Sendurel never frees what a `Ptr` points at, and a declaration does not say who does. The wrapper holds a pointer that C gave in a `resource`, and its `close` calls the library's function.
+
+```
+resource codata Db =
+  .exec(sql: Str) | fail: DbError
+  .close()
+
+// close calls sqlite3_close
+```
+
+## Structs
+
+A data type marked `@layout(C)` has the layout of a C struct with the same fields in the same order.
+
+```
+@layout(C)
+data Timeval = (sec: CLong, usec: CLong)
+
+extern "C"
+  fn gettimeofday(t: Ptr<Timeval>,
+                  zone: Ptr<U8>): CInt
+
+var buf = Array<U8>(sizeOf<Timeval>())
+let t = unsafe buf.ptr.cast<Timeval>()
+let rc = unsafe gettimeofday(t,
+  nullPtr<U8>())
+let now = unsafe t.load()
+print(now.sec)
+```
+
+- A struct crosses by pointer. A foreign function that takes or returns one by value is an error.
+- The type has one record shape and no type parameters. A field is a number, a `Bool`, a `Ptr<T>` or another type with C's layout.
+- In Sendurel it is an ordinary value. `unsafe p.load()` reads every field from C's layout, and `unsafe p.store(v)` writes them.
+- `sizeOf<T>()` and `alignOf<T>()` give the size and the alignment in bytes.
+- The bytes of an array start at a multiple of 8, which is enough for every field type.
+
+## Variadic functions
+
+A function of C that takes a variable number of arguments is declared with `...` as its last parameter.
+
+```
+extern "C"
+  fn snprintf(to: Ptr<CChar>, n: CSize,
+              fmt: CStr, ...): CInt
+
+let n = unsafe snprintf(to, 200,
+  "%d %s", count, name)
+```
+
+- An argument after the declared ones is a number, a `Ptr<T>` or a `Str`, which is passed as a `CStr`.
+- C's rule for them holds: a whole number narrower than `CInt` is widened to it, and an `F32` to a `Float`.
+- A literal there is an `Int` or a `Float`. Where C reads another width, give a value of that type.
+- A declaration with fixed parameters for such a function is wrong on some targets, so `...` is always written.
+
+## Functions that C calls
+
+C may call back into a function it was given. Only a top-level `export "C"` function can be given.
+
+```
+export "C" fn byValue(a: Ptr<CInt>,
+    b: Ptr<CInt>): CInt =
+  unsafe a.load() - unsafe b.load()
+
+extern "C"
+  fn qsort(base: Ptr<CInt>, n: CSize,
+    size: CSize,
+    cmp: Ptr<(Ptr<CInt>, Ptr<CInt>)
+             -> CInt>)
+
+unsafe qsort(xs.ptr, 5, 4, byValue)
+```
+
+- The name of an `export "C"` function, used as a value, is its address: a `Ptr` of its function type.
+- It captures nothing. Its state travels in the pointer that the C function takes and passes back.
+- Its parameters and result are types that cross, with no `CStr`, no out-parameter and no `...`.
+- It is also an ordinary function, and Sendurel code may call it. A `Ptr` of a function type cannot be called from Sendurel.
+- Two exported functions of one C name in a program are an error, and so is the name `main`. So is the name of a function that the runtime calls, such as `write`: `@symbol` gives the function another name in C.
+- `export "C"` stands before one function. It takes no `lib` and no `blocking`, which are for an `extern`. A function of an `extern` has no body, and every other function has one, but below `@builtin`.
+- A dependency with an `export "C"` needs the grant `native`, as one with an `extern` does.
+- Four limits hold inside it, because a continuation cannot be captured across a foreign frame and nothing can unwind one: no exit leaves it, no effect leaves it unhandled, it cannot suspend, and a `bug` in it ends the process. So its signature has no exits and no `needs`.
+- C calls it on the thread that made the foreign call. A call on a thread that C started ends the process with a message.
+
+## Tasks and threads
+
+- **A foreign call holds its thread** until C returns. No other task of that thread runs meanwhile, and a cancel waits for the call.
+- **`blocking`** after `extern "C"` marks the calls that may take long: a read, a wait, a query. The scheduler may then run the thread's other tasks elsewhere. A call that is not marked and takes long stalls the tasks of one thread, and nothing else. `background` of `std/sync` around such a call gives it a thread of its own.
+- **C runs on the system stack of its thread,** not on the small stack of a task. A call from a task switches to it and back.
+- **A function that C calls may run tasks of its own.** It gives itself `Async` with a provider, and those tasks end before it returns. The other tasks of its thread wait meanwhile, as they do for the foreign call around it.
+- **On the main thread, beside a `threadPool`, it may not wait.** While other threads run tasks, a wait or a task in a function that C called on the main thread is a `bug`. On a thread of the pool it is allowed.
+- **It may not be the first to start a `threadPool` on the main thread.** That is a `bug` too: start the pool before the call of C.
+
+```
+extern "C" blocking
+  fn sleep(seconds: CUInt): CUInt
+```
+
+Not in version 0.1: a call of a C function through a pointer found at run time; a struct by value, a union, a bit field and a fixed array inside a struct; a closure as a callback, and a callback on a thread that C started; loading a library by name at run time.

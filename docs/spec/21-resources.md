@@ -1,0 +1,223 @@
+# Resources
+
+Mutation and resource ownership both require uniqueness. That one rule gives deterministic cleanup and rules out data races.
+
+**Resources.** `use` makes a binding linear. It is closed on every way out of the scope: normal return, a named exit, a `bug`, or an aborted continuation. It binds a resource only: a value of a resource type, or one that holds a resource. `use n = 5` is a compile error.
+
+```
+import std/fs { Fs, Path }
+import std/io { IoError }
+
+fn copy(src: Path, dst: Path)
+    | io: IoError needs Fs =
+  use a = open(src)
+  use b = create(dst)
+  b.writer().write(a.reader().readAll())
+```
+
+A `File` of `std/fs` gives a `reader()` and a `writer()`, and those read and write.
+
+- Cleanup code cannot take a named exit. It must run to completion.
+- A `use` inside a multi-shot handler, such as a search block, is a compile error. So is a `defer`. The compiler knows from the effect: an operation that may be resumed more than once is marked `@multishot` in its declaration, and a block that may call it holds no cleanup.
+- The body of a `for` runs while the generator waits, and a clause of a `handle` while its block waits. So neither may call such an operation when a `use` or `defer` of what waits is pending. `for x in gen()` with a `choose` in its body is refused when `gen` yields after a `use`.
+
+**Cleanup in practice.** A type declared `resource` has a `.close()` observation with no parameters and no exits, and its values must be bound with `use`. Anything that can fail meaningfully is a separate operation, called before the scope ends. The `File` below is a small one of its own, for the example.
+
+```
+resource codata File =
+  .write(b: Bytes) | io: IoError
+  .flush()         | io: IoError
+  .close()         // no exits
+
+fn save(path: Path, data: Bytes)
+    | io: IoError =
+  use f = create(path)
+  f.write(data)
+  f.flush()   // may exit io
+// f.close() runs on every path
+```
+
+Inside `.close()`, a failure is either handled on the spot or raised as a bug. Taking a named exit is a compile error.
+
+```
+fn fileOf(fd: I32): File =
+  ...
+  .close() =>
+    let r = unsafe c_close(fd)
+    if r < 0 then
+      bug("close failed: {errno()}")
+
+// rejected by the compiler:
+  .close() =>
+    flush()   // exit io in cleanup
+
+// allowed: handle it locally
+  .close() =>
+    flush() orelse warn("flush lost")
+    unsafe c_close(fd)
+```
+
+- Resources close in reverse order of their `use` bindings.
+- Cleanup code may call an effect operation, for example to write a log line. The operation must be resumed exactly once. A handler that does not resume it, or resumes it twice, raises a `bug` in that cleanup.
+- When a handler aborts a block by not resuming, it stays installed while the block's cleanups run. An operation of that effect in a cleanup reaches the same clause, and if the clause does not resume it once, it is a `bug`. So a `yield` in the `defer` of a generator that a `for` left by `break` is a `bug`. Handlers and generators has the example.
+- Where a clause calls `resume` inside a lambda, "exactly once" is checked at run time.
+- A bug raised during cleanup does not stop the remaining cleanups. They still run, and the task is then torn down and reported at the nearest `supervise`.
+- A second bug during that teardown is attached to the first instead of aborting the process. The first is the one raised first in time, and it lists the others in `b.attached`, a `List<Bug>`.
+
+**Cleanup that is not a resource** is written with `defer`. The block runs when the innermost block that holds the `defer` is left, by any way out.
+
+```
+fn export(path: Path) | io: IoError =
+  status("exporting")
+  defer { status("idle") }
+  use f = create(path)
+  f.writer().write(render())
+```
+
+- `defer` blocks and `use` cleanups run together, in reverse order of the lines that set them up. Here the file closes first and the status is reset after it.
+- The block follows the rule for cleanup code: no named exit may leave it.
+- A resource still belongs in `use`. `defer` is for the rest: a status line, a counter, a flag.
+- What follows `defer` is a block in braces, a single expression, as `defer status("idle")`, or a block indented under the `defer` line.
+
+```
+defer
+  status("idle")
+  count -= 1
+```
+
+**The block of a `defer` or a `use`.** A `defer` and a `use` belong to the innermost block. In a loop body they run at the end of each round, also on `continue`.
+
+```
+for job in jobs
+  status("running {job.name}")
+  defer { status("idle") }
+  if job.skip then continue
+  run(job)
+// "idle" is set at the end of each round
+```
+
+A `defer` block reads a `var` when it runs, not when the `defer` line is reached. The function may go on changing the `var`.
+
+```
+var step = "parse"
+defer { info("stopped at {step}") }
+let ast = parse(text)
+step = "check"
+check(ast)
+// on an exit from check: "stopped at check"
+```
+
+Only its end leaves a `defer` block. A `return`, `break` or `continue` that would leave it is a compile error. `become` leaves the function, so it is refused there too.
+
+```
+for x in xs
+  defer { if stop then break }  // error
+  step(x)
+```
+
+
+
+**Resource types.** A type declared `resource` is linear. Its values cannot be copied and cannot be dropped. Each one must be closed exactly once, and the compiler checks every path.
+
+```
+resource codata Subscription =
+  .close()
+
+saved.subscribe(h)         // error: dropped
+// error: not owned
+let s = saved.subscribe(h)
+use s = saved.subscribe(h) // ok
+```
+
+A resource value must end up in exactly one of five places:
+
+- A `use` binding, which closes it on every path out of the scope.
+- The result of the function, which hands the duty to the caller.
+- An argument to a parameter that takes ownership, written without `&`. The function, the lambda or the clause with that parameter owns the value then, and the same rule holds there.
+- A field of another resource, whose `close` then closes it. An object of a resource type that captures a resource holds it the same way: the resource moves in, and the object's `close` closes it. An object of any other type, and a kept function, may not capture one.
+- A `with` line, for a provider that owns a resource. It closes the provider at the end of the lines it covers.
+
+**A provider that owns a resource.** An object of an effect captures no resource. `resource Db`, for an effect `Db`, is the type of a provider that does. It is a resource like any other: not copied, not dropped, and closed once.
+
+```
+fn openDb(url: Str): resource Db =
+  use c = connect(url)
+  .find(id) => c.query(id)
+
+fn report(url: Str): Int =
+  with Db = openDb(url)
+  find(1) + find(2)
+// c is closed here, on every way out
+```
+
+- `resource` stands before the name of an effect, where the type is used. The effect does not change, and a provider of type `Db` still owns nothing.
+- The object has no `close` clause. The compiler writes it: it closes what the object captured, the last captured first.
+- `with Db = p` takes `p` over and closes it when its lines end: on a normal end, an exit, a `bug` and a cancel. `with` and `use` lines close together, in reverse order.
+- A `with` that closes is a cleanup, so it is refused where a `use` is, as in a search block.
+- A plain `Db` fits where a `resource Db` is expected, and closing it does nothing. The other way is an error: a function that takes a `Db` does not close it.
+- An effect with an operation named `close` has no `resource` form.
+
+Something may still hold a provider after its `with` has ended, such as a value read from the effect's name. A call on it is a bug:
+
+```
+fn leaked(url: Str): Db =
+  with Db = openDb(url)
+  Db
+
+leaked(url).find(1)
+// bug: `Db` is used after its provider
+// was closed
+```
+
+A data type that holds a resource is a resource too, and says so. Without the word it is a compile error.
+
+```
+resource data Session =
+  (conn: Connection, id: Int)
+```
+
+Closing a `resource data` closes each field that is a resource, the last field first.
+
+A collection of resources is a resource too: a `List<Conn>`, a `Map<Str, Conn>`, an `Option<Conn>`. A function that owns one closes it, returns it or passes it on.
+
+Closing a collection closes its items the last first, as `use` lines and the fields of a record close. A list closes from its end, a map from its last key, and an `Option` or a `Result` closes its one value. A bug in one item's `close` does not stop the others.
+
+```
+use conns = [open(a), open(b)]
+// closed on every path: b, then a
+```
+
+A `resource data` has no `close` of its own. A resource that needs its own cleanup, as one over a pointer of C, is a `resource codata` with a `.close()`.
+
+`use` closes the value only on the paths where it is still owned, so a function can open, prepare and return a resource safely.
+
+**A resource inside a tuple.** `use` takes a tuple pattern. Each part that is a resource is a `use` binding of its own.
+
+```
+use (p, f) = createTemp("obj", ".o")
+f.writer().write(code)
+// f is closed on every path
+```
+
+```
+fn openLog(dir: Path): File | io: IoError =
+  use f = create(dir / "app.log")
+  // on exit io, f is closed
+  f.writer().write(header)
+  f   // returned: the caller owns it
+```
+
+There are three kinds of value:
+
+| Kind | Can be copied | Can be dropped | Examples |
+| --- | --- | --- | --- |
+| Plain data | Yes | Yes | `User`, `List<Int>` |
+| Unique | No, moved only | Yes | An object that captured a `var` |
+| Resource | No, moved only | No, must be closed | `File`, `Subscription`, a transaction |
+
+- A type with a resource field must itself be declared `resource`.
+- Calling an observation on a `use` binding borrows the resource.
+- `close` can be called early. It consumes the value, and any later use is a compile error.
+- Many resources are held by an owning collection that is itself a resource: `use subs = Subscriptions()`, then `subs.add(saved.subscribe(h))`. A core collection holds resources too, since its type variable is marked `pinned`; State and borrowing has the rule.
+
+Local state, borrowing and in-out arguments rest on the same rule. They are described under State and borrowing.
