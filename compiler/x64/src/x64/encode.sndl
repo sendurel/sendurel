@@ -1,0 +1,309 @@
+// compiler/x64/src/x64/encode.sndl
+// Choosing the form of an instruction and
+// writing its bytes: prefixes, REX, opcode,
+// ModRM, SIB, displacement, number and
+// distance.
+
+// Whether `v` fits a signed field of `bits`.
+fn fitsS(v: Int, bits: Int): Bool =
+  let lim = 1 << (bits - 1)
+  v >= 0 - lim and v < lim
+
+// Whether `v` fits `bits` read either way:
+// from the lowest signed to the highest
+// unsigned.
+fn fitsU(v: Int, bits: Int): Bool =
+  v >= 0 - (1 << (bits - 1)) and v < (1 << bits)
+
+fn goodReg(n: Int): Bool = n >= 0 and n < 16
+
+fn goodMem(m: Mem): Bool =
+  let s = m.scale
+  let scaleOk = s == 1 or s == 2 or s == 4 or s == 8
+  let baseOk = m.base == -1 or goodReg(m.base) or
+    (m.base == ripBase and m.index == -1)
+  let indexOk = m.index == -1 or
+    (goodReg(m.index) and m.index != 4)
+  scaleOk and baseOk and indexOk and fitsS(m.disp, 32)
+
+// Memory of `n` bytes for a form: 0 and 16
+// take memory of any size.
+fn memFits(n: Int, s: Size): Bool =
+  n == 0 or n == 16 or bytesOf(s) == n
+
+fn isMemOf(n: Int, a: Operand): Bool =
+  match a
+    OMem(m, s) => memFits(n, s) and goodMem(m)
+    ORip(_, _, s) => memFits(n, s)
+    _ => false
+
+fn isReg(s: Size, a: Operand): Bool =
+  match a
+    OReg(r, rs) => rs == s and goodReg(r.n)
+    _ => false
+
+fn isXmm(a: Operand): Bool =
+  match a
+    OXmm(x) => goodReg(x.n)
+    _ => false
+
+fn isImm(a: Operand, lo: Int, hi: Int): Bool =
+  match a
+    OImm(v) => v >= lo and v <= hi
+    _ => false
+
+/// Whether operand `a` fits the kind `p`.
+pub fn fits(p: Pat, a: Operand): Bool =
+  match p
+    PR(s) => isReg(s, a)
+    PRM(s) => isReg(s, a) or isMemOf(bytesOf(s), a)
+    PM(n) => isMemOf(n, a)
+    PAcc(s) => isReg(s, a) and numOf(a) == 0
+    PCl => isReg(B1, a) and numOf(a) == 1
+    POne => isImm(a, 1, 1)
+    PI8 => isImm(a, -128, 127)
+    PB8 => isImm(a, -128, 255)
+    PU8 => isImm(a, 0, 255)
+    PI16 => isImm(a, -32768, 65535)
+    PU32 => isImm(a, -2147483648, 4294967295)
+    PI32 => isImm(a, -2147483648, 2147483647)
+    PI64 => isImm(a, 0 - 9223372036854775807 - 1,
+      9223372036854775807)
+    PX => isXmm(a)
+    PXM(n) => isXmm(a) or isMemOf(n, a)
+    PRel8 => isImm(a, -128, 127)
+    PRel32 =>
+      match a
+        OLabel(_) => true
+        OSym(_) => true
+        OImm(v) => fitsS(v, 32)
+        _ => false
+
+/// The bytes of the number a kind of operand
+/// takes, or 0.
+pub fn immBytes(p: Pat): Int =
+  match p
+    PI8 => 1
+    PB8 => 1
+    PU8 => 1
+    PI16 => 2
+    PU32 => 4
+    PI32 => 4
+    PI64 => 8
+    PRel8 => 1
+    PRel32 => 4
+    _ => 0
+
+// The number of a register operand, or -1.
+fn numOf(a: Operand): Int =
+  match a
+    OReg(r, _) => r.n
+    OXmm(x) => x.n
+    _ => -1
+
+// Whether operand `a` fits kind `p` of form
+// `f`. A number of 8 bits in an operation of
+// 2 or 4 bytes is read at that width, as
+// llvm-mc does: 65535 in an operation of 2
+// bytes is -1.
+fn fitsIn(f: Form, p: Pat, a: Operand): Bool =
+  if p == PI8 and a is OImm(v) then
+    let w = 8 * formBytes(f)
+    if w == 16 or w == 32 then
+      return fitsU(v, w) and fitsS(wrapS(v, w), 8)
+  fits(p, a)
+
+// `v` cut to `bits` and read with its sign.
+fn wrapS(v: Int, bits: Int): Int =
+  let m = v & ((1 << bits) - 1)
+  if m >= (1 << (bits - 1)) then m - (1 << bits)
+  else m
+
+/// The width in bytes of the operation of a
+/// form: that of its first general register
+/// or memory operand, or 0.
+pub fn formBytes(f: Form): Int =
+  for p in f.pats
+    match p
+      PR(s) => return bytesOf(s)
+      PRM(s) => return bytesOf(s)
+      PAcc(s) => return bytesOf(s)
+      _ => ()
+  0
+
+/// The first form of `i.op` whose operands
+/// fit `i.args`.
+pub fn formOf(i: Insn): Form | bad: Str =
+  firstOf(forms(i.op), i)
+
+/// The same, with the forms of a table.
+pub fn formFrom(t: FormTable, i: Insn): Form | bad: Str =
+  firstOf(formsIn(t, i.op), i)
+
+fn firstOf(fs: List<Form>, i: Insn): Form | bad: Str =
+  for f in fs
+    if f.pats.size == i.args.size then
+      var ok = true
+      var k = 0
+      while ok and k < f.pats.size
+        ok = fitsIn(f, f.pats[k], i.args[k])
+        k += 1
+      if ok then return f
+  exit bad("no form takes {rawText(i)}")
+
+// Adds `x` in `n` bytes, little end first.
+fn putN(out: !List<U8>, x: Int, n: Int) =
+  var i = 0
+  while i < n
+    out .= push(((x >> (8 * i)) & 255).toU8)
+    i += 1
+
+fn known(labels: List<Int>, l: Int): Bool =
+  if l < 0 or l >= labels.size then false
+  else labels[l] >= 0
+
+fn scaleBits(s: Int): Int =
+  if s == 8 then 3
+  else if s == 4 then 2
+  else if s == 2 then 1
+  else 0
+
+/// Writes the bytes of instruction `args` in
+/// form `f`, at offset `at` of the code.
+/// `labels` holds the offsets of the labels
+/// known; a relocation's offset counts from
+/// the start of the code.
+pub fn emit(f: Form, args: List<Operand>, at: Int,
+            labels: List<Int>, out: !List<U8>,
+            rs: !List<Reloc>) | bad: Str =
+  let start = out.size
+  var regField = if f.ext >= 0 then f.ext else 0
+  var rex = 0
+  var force = false
+  for a in args
+    if a is OReg(r, s) and s == B1 and r.n >= 4
+        and r.n < 8 then
+      force = true
+  if f.w then rex = rex | 8
+  if f.reg >= 0 then
+    regField = numOf(args[f.reg])
+    if regField >= 8 then rex = rex | 4
+  var mem = Mem(-1, -1, 1, 0)
+  var isMem = false
+  var ripSym = ""
+  var ripAdd = 0
+  var rmNum = 0
+  if f.rm >= 0 then
+    match args[f.rm]
+      OMem(m, _) =>
+        mem = m
+        isMem = true
+      ORip(sym, add, _) =>
+        mem = Mem(ripBase, -1, 1, 0)
+        isMem = true
+        ripSym = sym
+        ripAdd = add
+      a =>
+        rmNum = numOf(a)
+    if isMem then
+      if mem.base >= 8 and mem.base < 16 then
+        rex = rex | 1
+      if mem.index >= 8 then rex = rex | 2
+    else if rmNum >= 8 then
+      rex = rex | 1
+  var low = 0
+  if f.oreg >= 0 then
+    let n = numOf(args[f.oreg])
+    low = n & 7
+    if n >= 8 then rex = rex | 1
+  if f.pfx != 0 then out .= push(f.pfx.toU8)
+  if rex != 0 or force then
+    out .= push((0x40 | rex).toU8)
+  var k = 0
+  while k < f.opc.size
+    let last = k == f.opc.size - 1
+    out .= push((f.opc[k] + (if last then low else 0))
+      .toU8)
+    k += 1
+  var ripAt = -1
+  let r3 = (regField & 7) << 3
+  if f.rm >= 0 then
+    if not isMem then
+      out .= push((0xc0 | r3 | (rmNum & 7)).toU8)
+    else if mem.base == ripBase then
+      out .= push((0x05 | r3).toU8)
+      if ripSym != "" then ripAt = out.size
+      putN(!out, mem.disp, 4)
+    else if mem.base < 0 then
+      let ix = if mem.index < 0 then 4
+        else mem.index & 7
+      out .= push((0x04 | r3).toU8)
+      out .= push(((scaleBits(mem.scale) << 6)
+        | (ix << 3) | 5).toU8)
+      putN(!out, mem.disp, 4)
+    else
+      let b = mem.base & 7
+      let md = if mem.disp == 0 and b != 5 then 0
+        else if fitsS(mem.disp, 8) then 1
+        else 2
+      if mem.index < 0 and b != 4 then
+        out .= push(((md << 6) | r3 | b).toU8)
+      else
+        let ix = if mem.index < 0 then 4
+          else mem.index & 7
+        let ss = if mem.index < 0 then 0
+          else scaleBits(mem.scale)
+        out .= push(((md << 6) | r3 | 4).toU8)
+        out .= push(((ss << 6) | (ix << 3) | b).toU8)
+      if md == 1 then putN(!out, mem.disp, 1)
+      if md == 2 then putN(!out, mem.disp, 4)
+  k = 0
+  while k < f.pats.size
+    let p = f.pats[k]
+    let n = immBytes(p)
+    if n > 0 then
+      match args[k]
+        OImm(v) => putN(!out, v, n)
+        OLabel(l) =>
+          if not known(labels, l) then
+            exit bad("label {l} is not defined")
+          let end = at + (out.size - start) + n
+          let d = labels[l] - end
+          if n == 1 and not fitsS(d, 8) then
+            exit bad("label {l} is too far for a "
+              + "short jump")
+          putN(!out, d, n)
+        OSym(sym) =>
+          rs .= push(Reloc(at + (out.size - start), sym,
+            RPlt32, -4))
+          putN(!out, 0, n)
+        _ => exit bad("operand {k} is not a number")
+    k += 1
+  if ripAt >= 0 then
+    rs .= push(Reloc(at + (ripAt - start), ripSym,
+      RPc32, ripAdd - (out.size - ripAt)))
+
+/// The bytes of one instruction. A target of
+/// a jump is a distance or a symbol, not a
+/// label; a symbol or memory at `rip + sym`
+/// leaves zero bytes where the relocation
+/// goes.
+pub fn encode(i: Insn): Bytes | bad: Str =
+  let f = formOf(i)
+  var out: List<U8> = []
+  var rs: List<Reloc> = []
+  for a in i.args
+    if a is OLabel(n) then
+      exit bad("a label needs assemble")
+  emit(f, i.args, 0, [], !out, !rs)
+  Bytes(out)
+
+/// The bytes of one instruction and its
+/// relocations, at offset 0.
+pub fn encodeRelocs(i: Insn)
+    : (Bytes, List<Reloc>) | bad: Str =
+  let f = formOf(i)
+  var out: List<U8> = []
+  var rs: List<Reloc> = []
+  emit(f, i.args, 0, [], !out, !rs)
+  (Bytes(out), rs)

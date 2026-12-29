@@ -1,0 +1,207 @@
+// compiler/x64/src/x64/assemble.sndl
+// Assembling a list of items: instructions,
+// labels and alignment. A jump to a label
+// takes the short form when its target is
+// near enough: every jump starts short, and
+// a jump that cannot reach grows, until none
+// grows. The same items give the same bytes.
+
+// How an item is laid out.
+data Kind =
+  | KFixed
+  | KJump(target: Int)
+  | KCall(target: Int)
+  | KLabel(n: Int)
+  | KAlign(n: Int)
+
+/// The no-ops that fill `n` bytes, as
+/// llvm-mc writes them: the longest no-op
+/// of up to 15 bytes, then the rest.
+pub fn nops(n: Int): Bytes =
+  let ten = [0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0,
+    0, 0]
+  let short = [
+    [0x90],
+    [0x66, 0x90],
+    [0x0f, 0x1f, 0x00],
+    [0x0f, 0x1f, 0x40, 0x00],
+    [0x0f, 0x1f, 0x44, 0x00, 0x00],
+    [0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+    [0x0f, 0x1f, 0x80, 0, 0, 0, 0],
+    [0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
+    [0x66, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
+    ten]
+  var out: List<U8> = []
+  var left = n
+  while left > 0
+    let k = if left > 15 then 15 else left
+    if k > 10 then
+      var j = 0
+      while j < k - 10
+        out .= push(0x66.toU8)
+        j += 1
+      for x in ten
+        out .= push(x.toU8)
+    else
+      for x in short[k - 1]
+        out .= push(x.toU8)
+    left -= k
+  Bytes(out)
+
+// The form of a jump of `op` with a distance
+// of 1 byte, or 4 when `wide`.
+fn relForm(op: Op, wide: Bool): Form | none =
+  let want = if wide then PRel32 else PRel8
+  for f in forms(op)
+    if f.pats.size == 1 and f.pats[0] == want then
+      return f
+  exit none
+
+// The bytes of such a jump, or 0 when `op` has
+// none.
+fn relSize(op: Op, wide: Bool): Int =
+  match op
+    Jmp => if wide then 5 else 2
+    Jcc(_) => if wide then 6 else 2
+    Call => if wide then 5 else 0
+    _ => 0
+
+fn labelOf(i: Insn): Int =
+  if i.args.size == 1 and i.args[0] is OLabel(n) then n
+  else -1
+
+/// Assembles items into code. Labels are
+/// numbers from 0; each is defined once. A
+/// label is an operand of `jmp`, a `j`cc or
+/// `call` only.
+pub fn assemble(items: List<Item>): Code | bad: Str =
+  assembleWith(formTable(), items)
+
+/// The same with a table of the forms, which a
+/// caller with many functions makes once.
+pub fn assembleWith(t: FormTable, items: List<Item>)
+    : Code | bad: Str =
+  var kinds: List<Kind> = []
+  // the bytes of the instructions with no label,
+  // one after another, and how many each has
+  var fixed: List<U8> = []
+  var sizes: List<Int> = []
+  // their relocations, each with its item
+  var frel: List<Reloc> = []
+  var fitem: List<Int> = []
+  var top = -1
+  for (n, it) in items.indexed
+    var kind = KFixed
+    let start = fixed.size
+    match it
+      IInsn(i) =>
+        let l = labelOf(i)
+        if l >= 0 then
+          if i.op == Call then kind = KCall(l)
+          else if relSize(i.op, false) > 0 then
+            kind = KJump(l)
+          else
+            exit bad("a label is not an operand of "
+              + insnText(i))
+          if l > top then top = l
+        else
+          for a in i.args
+            if a is OLabel(_) then
+              exit bad("a label is not an operand of "
+                + insnText(i))
+          let f = formFrom(t, i)
+          emit(f, i.args, 0, [], !fixed, !frel)
+          while fitem.size < frel.size
+            fitem .= push(n)
+      ILabel(n) =>
+        if n < 0 then exit bad("label {n} is below 0")
+        kind = KLabel(n)
+        if n > top then top = n
+      IAlign(n) =>
+        if n < 1 then exit bad("alignment {n} is below 1")
+        kind = KAlign(n)
+    kinds .= push(kind)
+    sizes .= push(fixed.size - start)
+  var labels = List.repeat(-1, top + 1)
+  for k in kinds
+    if k is KLabel(n) then
+      if labels[n] >= 0 then
+        exit bad("label {n} is defined twice")
+      labels[n] = 0
+  for k in kinds
+    let t = match k
+      KJump(t) => t
+      KCall(t) => t
+      _ => -1
+    if t >= 0 and labels[t] < 0 then
+      exit bad("label {t} is not defined")
+  var long = List.repeat(false, items.size)
+  var at = List.repeat(0, items.size)
+  loop
+    var off = 0
+    var k = 0
+    while k < items.size
+      at[k] = off
+      match kinds[k]
+        KFixed => off += sizes[k]
+        KJump(_) =>
+          let op = opOf(items[k])
+          off += relSize(op, long[k])
+        KCall(_) =>
+          off += relSize(opOf(items[k]), true)
+        KLabel(n) => labels[n] = off
+        KAlign(n) => off += pad(off, n)
+      k += 1
+    var grew = false
+    k = 0
+    while k < items.size
+      if kinds[k] is KJump(t) and not long[k] then
+        let end = at[k] + relSize(opOf(items[k]), false)
+        if not fitsS(labels[t] - end, 8) then
+          long[k] = true
+          grew = true
+      k += 1
+    if not grew then break
+  var out: List<U8> = []
+  var relocs: List<Reloc> = []
+  var k = 0
+  // the next byte of `fixed` and the next
+  // relocation of `frel`
+  var fb = 0
+  var fr = 0
+  while k < items.size
+    match kinds[k]
+      KFixed =>
+        let stop = fb + sizes[k]
+        while fb < stop
+          out .= push(fixed[fb])
+          fb += 1
+        while fr < frel.size and fitem[fr] == k
+          let r = frel[fr]
+          relocs .= push(r with (offset: r.offset + at[k]))
+          fr += 1
+      KJump(t) =>
+        let i = insnOf(items[k])
+        let f = relForm(i.op, long[k])
+          on none => exit bad("no jump form")
+        emit(f, i.args, at[k], labels, !out, !relocs)
+      KCall(t) =>
+        let i = insnOf(items[k])
+        let f = relForm(i.op, true)
+          on none => exit bad("no call form")
+        emit(f, i.args, at[k], labels, !out, !relocs)
+      KLabel(_) => ()
+      KAlign(n) =>
+        for x in nops(pad(out.size, n))
+          out .= push(x)
+    k += 1
+  Code(Bytes(out), relocs, labels, at)
+
+fn pad(off: Int, n: Int): Int = (n - off % n) % n
+
+fn insnOf(it: Item): Insn =
+  match it
+    IInsn(i) => i
+    _ => Insn(Nop, [])
+
+fn opOf(it: Item): Op = insnOf(it).op
