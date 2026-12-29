@@ -1,0 +1,309 @@
+// compiler/link/src/link/relocs.sndl
+// The relocations of ELF for x64 and arm64: their
+// numbers, and the bytes each changes.
+
+import sndl/elf
+import sndl/elf { File, Section }
+
+// the relocations of x86-64 that are handled
+let rk64: Int = 1
+let rkPc32: Int = 2
+let rkPlt32: Int = 4
+let rkGotPcRel: Int = 9
+let rk32: Int = 10
+let rk32s: Int = 11
+let rkPc64: Int = 24
+let rkGotPcRelX: Int = 41
+let rkRexGotPcRelX: Int = 42
+// those of a variable of a thread, by the four
+// ways to reach one. `rkGotTp` reads a slot;
+// the last four are of a call that finds the
+// variable, which becomes a plain sum
+let rkTp32: Int = 23
+let rkTp64: Int = 18
+let rkDtp32: Int = 21
+let rkGotTp: Int = 22
+let rkTlsGd: Int = 19
+let rkTlsLd: Int = 20
+let rkTlsDesc: Int = 34
+let rkTlsDescCall: Int = 35
+// the two that a loader applies
+let rkGlobDat: Int = 6
+let rkRelative: Int = 8
+
+// The relocations of ARM64 that are handled.
+// Their numbers are 257 and up, so none is one
+// of x86-64.
+let akAbs64: Int = 257
+let akAbs32: Int = 258
+let akPrel64: Int = 260
+let akPrel32: Int = 261
+let akAdr: Int = 274
+let akAdrPage: Int = 275
+let akAddLow: Int = 277
+let akLdst8: Int = 278
+let akTstbr14: Int = 279
+let akCondbr19: Int = 280
+let akJump26: Int = 282
+let akCall26: Int = 283
+let akLdst16: Int = 284
+let akLdst32: Int = 285
+let akLdst64: Int = 286
+let akLdst128: Int = 299
+let akGotPage: Int = 311
+let akGotLow: Int = 312
+// a slot by its distance from the page of the
+// table (-fpic)
+let akGotPageLow: Int = 313
+// those of a variable of a thread: a slot, and
+// the parts of a call that finds the variable
+let akTpPage: Int = 541
+let akTpLow: Int = 542
+let akTpHigh12: Int = 549
+let akTpLow12: Int = 551
+let akDescPage: Int = 562
+let akDescLoad: Int = 563
+let akDescAdd: Int = 564
+let akDescCall: Int = 569
+// and the two that a loader applies
+let akGlobDat: Int = 1025
+let akRelative: Int = 1027
+
+fn isGotKind(k: Int): Bool =
+  k == rkGotPcRel or k == rkGotPcRelX or k == rkRexGotPcRelX
+    or k == akGotPage or k == akGotLow or k == akGotPageLow
+    or k == rkGotTp or k == akTpPage or k == akTpLow
+
+// Whether a kind reaches a variable of a thread
+// with no slot.
+fn isTlsKind(k: Int): Bool =
+  k == rkTp32 or k == rkTp64 or k == rkDtp32 or k == rkTlsGd
+    or k == rkTlsLd or k == rkTlsDesc or k == rkTlsDescCall
+    or (k >= akTpHigh12 and k <= 559) or (k >= akDescPage and k <= akDescCall)
+
+// Whether a kind is an address of 8 bytes.
+fn isAbs64(k: Int): Bool = k == rk64 or k == akAbs64
+
+// The power of 2 of the memory that a kind
+// with the offset in a page reads: the field
+// holds the offset less these bits. -1 for
+// another kind.
+fn lowScale(k: Int): Int =
+  if k == akAddLow or k == akLdst8 then 0
+  else if k == akLdst16 then 1
+  else if k == akLdst32 then 2
+  else if k == akLdst64 or k == akGotLow or k == akTpLow then 3
+  else if k == akLdst128 then 4
+  else -1
+
+// The bits of an instruction of ARM64 at place
+// `p` that reaches address `v` by a kind, or
+// what stops it.
+fn armField(k: Int, v: Int, p: Int): Int | bad: Str =
+  let low = lowScale(k)
+  if low >= 0 then
+    let off = v & 4095
+    if off % (1 << low) != 0 then exit bad("an address is not aligned")
+    return (off >> low) << 10
+  if k == akAdrPage or k == akGotPage or k == akTpPage or k == akAdr then
+    let d = if k == akAdr then v - p else (v >> 12) - (p >> 12)
+    if d < -0x100000 or d > 0xfffff then exit bad("a page is out of reach")
+    return ((d & 3) << 29) | (((d >> 2) & 0x7ffff) << 5)
+  let d = v - p
+  if d % 4 != 0 then exit bad("a branch to no instruction")
+  if k == akJump26 or k == akCall26 then
+    if d < -0x8000000 or d > 0x7fffffc then exit bad("a call does not reach")
+    return (d >> 2) & 0x3ffffff
+  if k == akCondbr19 then
+    if d < -0x100000 or d > 0xffffc then exit bad("a branch does not reach")
+    return ((d >> 2) & 0x7ffff) << 5
+  if k == akTstbr14 then
+    if d < -0x8000 or d > 0x7ffc then exit bad("a branch does not reach")
+    return ((d >> 2) & 0x3fff) << 5
+  exit bad("relocation {k} is not handled")
+
+// Applies the relocations of table `rs` to
+// the bytes of its section, which sit at
+// `at` of `buf` and at `addr` in memory.
+// `vals`, `mvs` and `slots` give each
+// symbol of the object its address, whether
+// it moves, and its slot. A field that must
+// be set at load gets an entry in `dyn`. For a
+// member of a static library (`lib`), `imps`
+// gives the place of each symbol that a shared
+// library has among the dynamic ones, or 0, and
+// an address of one gets an entry in `late`.
+fn relocate(buf: !List<U8>, dyn: !List<U8>, late: !List<U8>, f: File,
+            rs: Section, at: Int, addr: Int, size: Int,
+            alloc: Bool, writable: Bool, pie: Bool,
+            vals: List<Int>, mvs: List<Bool>, slots: List<Int>,
+            gotAddr: Int, lib: Bool, imps: List<Int>, tls: Tls, what: Str)
+    | bad: LinkError =
+  // what most often helps with an object of C
+  let pic = if lib then "; build the library with -fPIC" else ""
+  // the end of a call that is gone
+  var skip = -1
+  for r in elf.relocations(f, rs)
+    let off = bits(r.offset)
+    let k = bits(r.kind)
+    let si = bits(r.symbol)
+    let a = bits(r.addend)
+    if si >= vals.size or off < 0 or off + 4 > size then
+      exit bad(LinkError("{what}: a relocation lies outside its section", []))
+    let s = vals[si]
+    let p = addr + off
+    if off == skip then continue
+    if alloc and lib and imps[si] > 0 then
+      if isAbs64(k) then
+        if not writable or off + 8 > size then
+          exit bad(LinkError("{what}: an address in read-only data cannot be set at load{pic}", []))
+        put(!late, p, 8)
+        put(!late, (imps[si] << 32) | k, 8)
+        put(!late, a, 8)
+        continue
+      if not isGotKind(k) and not isCallKind(k) then
+        exit bad(LinkError("{what}: the address of {elf.symbols(f)[si].name}, which a shared library has, is asked for as one of the program{pic}", []))
+    if isTlsKind(k) then
+      skip = relaxTls(!buf, at + off, at + size, k, s - tls.less + a)
+        on bad(t) => exit bad(LinkError("{what}: {t}", []))
+      if skip >= 0 then skip -= at
+      continue
+    if isAbs64(k) then
+      if off + 8 > size then
+        exit bad(LinkError("{what}: a relocation lies outside its section", []))
+      set(!buf, at + off, s + a, 8)
+      if pie and alloc and mvs[si] then
+        if not writable then
+          exit bad(LinkError("{what}: an address in read-only data cannot be set at load{pic}", []))
+        put(!dyn, p, 8)
+        put(!dyn, if k == akAbs64 then akRelative else rkRelative, 8)
+        put(!dyn, s + a, 8)
+    else if k == rkPc32 or k == rkPlt32 or k == akPrel32 then
+      let v = s + a - p
+      if v < -0x80000000 or v > 0x7fffffff then
+        exit bad(LinkError("{what}: a call or a reference does not reach", []))
+      set(!buf, at + off, v, 4)
+    else if isGotKind(k) then
+      if slots[si] < 0 then
+        exit bad(LinkError("{what}: a symbol has no slot", []))
+      if k >= akAbs64 then
+        let v = gotAddr + 8 * slots[si] + a
+        if k == akGotPageLow then
+          let d = v - (gotAddr & ~4095)
+          if d > 32760 then
+            exit bad(LinkError("{what}: a slot is out of reach{pic}", []))
+          orWord(!buf, at + off, (d >> 3) << 10)
+          continue
+        let w = armField(k, v, p) on bad(t) =>
+          exit bad(LinkError("{what}: {t}", []))
+        orWord(!buf, at + off, w)
+        continue
+      let v = gotAddr + 8 * slots[si] + a - p
+      if v < -0x80000000 or v > 0x7fffffff then
+        exit bad(LinkError("{what}: a slot is out of reach", []))
+      set(!buf, at + off, v, 4)
+    else if k == rk32 or k == rk32s or k == akAbs32 then
+      let v = s + a
+      if pie and alloc and mvs[si] then
+        exit bad(LinkError("{what}: an address of 32 bits, in a program that loads anywhere{pic}", []))
+      if (k != rk32s and (v < 0 or v > 0xffffffff)) or
+          (k == rk32s and (v < -0x80000000 or v > 0x7fffffff)) then
+        exit bad(LinkError("{what}: an address does not fit 32 bits", []))
+      set(!buf, at + off, v, 4)
+    else if k == rkPc64 or k == akPrel64 then
+      if off + 8 > size then
+        exit bad(LinkError("{what}: a relocation lies outside its section", []))
+      set(!buf, at + off, s + a - p, 8)
+    else if k > akAbs64 then
+      let w = armField(k, s + a, p) on bad(t) =>
+        exit bad(LinkError("{what}: {t}", []))
+      orWord(!buf, at + off, w)
+    else if k != 0 then
+      exit bad(LinkError("{what}: relocation {k} is not handled", []))
+
+// Whether a kind is a call or a jump, which a
+// stub can stand for.
+fn isCallKind(k: Int): Bool =
+  k == rkPlt32 or k == akCall26 or k == akJump26
+    or k == akCondbr19 or k == akTstbr14
+
+// Reaches a variable of a thread at distance
+// `v` from the thread's pointer. The variables
+// of a program are at a place fixed at the
+// link, so a call that finds one becomes a sum,
+// written over it. `i` is the place of the field
+// in `buf`, where the section ends at `end`. The
+// result is the place of the field of the call
+// that is gone, or -1.
+fn relaxTls(buf: !List<U8>, i: Int, end: Int, k: Int, v: Int): Int
+    | bad: Str =
+  if v < -0x80000000 or v > 0x7fffffff then
+    exit bad("a variable of a thread does not reach")
+  if k == rkTp32 or k == rkDtp32 then
+    set(!buf, i, v, 4)
+    return -1
+  if k == rkTp64 then
+    if i + 8 > end then exit bad("a relocation lies outside its section")
+    set(!buf, i, v, 8)
+    return -1
+  if k == rkTlsGd then
+    // lea x@tlsgd(%rip), %rdi and a call, in 16
+    // bytes: mov %fs:0, %rax; lea x(%rax), %rax
+    if i < 4 or i + 12 > end or buf[i - 4].toInt != 0x66
+        or buf[i - 2].toInt != 0x8d then
+      exit bad("a call for a variable of a thread in a form not known")
+    let t = [0x64, 0x48, 0x8b, 4, 0x25, 0, 0, 0, 0, 0x48, 0x8d, 0x80]
+    setBytes(!buf, i - 4, bytesOf(t))
+    set(!buf, i + 8, v + 4, 4)
+    return i + 8
+  if k == rkTlsLd then
+    // the same for the first of all variables, in
+    // 12 bytes, or 13 for a call through a slot:
+    // mov %fs:0, %rax with prefixes
+    if i < 3 or i + 10 > end or buf[i - 2].toInt != 0x8d
+        or (buf[i + 4].toInt != 0xe8 and buf[i + 4].toInt != 0xff) then
+      exit bad("a call for the variables of a thread in a form not known")
+    let far = buf[i + 4].toInt == 0xff
+    let t = [0x66, 0x66, 0x66, 0x64, 0x48, 0x8b, 4, 0x25, 0, 0, 0, 0]
+    setBytes(!buf, i - 3, bytesOf(if far then [0x66] + t else t))
+    return if far then i + 6 else i + 5
+  if k == rkTlsDesc then
+    // lea x@tlsdesc(%rip), %reg: mov $x, %reg
+    if i < 3 or buf[i - 2].toInt != 0x8d then
+      exit bad("a call for a variable of a thread in a form not known")
+    let long = buf[i - 3].toInt & 4 != 0
+    let reg = (buf[i - 1].toInt >> 3) & 7
+    setBytes(!buf, i - 3, bytesOf([if long then 0x49 else 0x48, 0xc7,
+      0xc0 | reg]))
+    set(!buf, i, v + 4, 4)
+    return -1
+  if k == rkTlsDescCall then
+    // call *(%rax): two bytes that do nothing
+    setBytes(!buf, i, bytesOf([0x66, 0x90]))
+    return -1
+  // ARM64, where the distance is not negative
+  if k == akDescPage then set(!buf, i, 0xd2a00000 | ((v >> 16) << 5), 4)
+  else if k == akDescLoad then
+    set(!buf, i, 0xf2800000 | ((v & 0xffff) << 5), 4)
+  else if k == akDescAdd or k == akDescCall then
+    set(!buf, i, 0xd503201f, 4)
+  else if k == akTpHigh12 then
+    if v >= 1 << 24 then exit bad("a variable of a thread does not reach")
+    orWord(!buf, i, ((v >> 12) & 4095) << 10)
+  else if k <= akTpLow12 then orWord(!buf, i, (v & 4095) << 10)
+  else if k <= 559 then
+    // a load or a store of 1, 2, 4 or 8 bytes
+    let scale = (k - 552) / 2
+    if (v & 4095) % (1 << scale) != 0 then
+      exit bad("an address is not aligned")
+    orWord(!buf, i, ((v & 4095) >> scale) << 10)
+  else exit bad("relocation {k} is not handled")
+  -1
+
+// Puts bits into a word of 4 bytes whose field
+// is zero.
+fn orWord(buf: !List<U8>, at: Int, w: Int) =
+  var k = 0
+  while k < 4
+    buf[at + k] = buf[at + k] | ((w >> (8 * k)) & 255).toU8
+    k += 1

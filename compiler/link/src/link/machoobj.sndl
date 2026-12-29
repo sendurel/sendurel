@@ -1,0 +1,168 @@
+// compiler/link/src/link/machoobj.sndl
+// An ELF object of ARM64 as a Mach-O object, so
+// a program for macOS links from the objects
+// that the proper compiler writes for Linux.
+// The loaded sections become sections of
+// Mach-O; each symbol gets the `_` of C before
+// its name; each relocation becomes one of
+// Mach-O, with one for its addend before it
+// when it has one.
+
+import sndl/elf
+import sndl/macho
+
+// The section of Mach-O for a loaded section of
+// ELF: its segment, its name and its flags.
+// Data that is read only once relocated goes to
+// `__DATA_CONST`, which dyld makes read only.
+fn machoSection(name: Str, flags: Int, bss: Bool): (Str, Str, Int) =
+  if flags & 4 != 0 then
+    // S_REGULAR, only instructions
+    return ("__TEXT", "__text", 0x80000400)
+  if bss then return ("__DATA", "__bss", 1)
+  if name == ".data.rel.ro" or name.startsWith(".data.rel.ro.") then
+    return ("__DATA_CONST", "__const", 0)
+  if flags & 1 == 0 then ("__TEXT", "__const", 0)
+  else ("__DATA", "__data", 0)
+
+// The power of two of an alignment.
+fn log2(a: Int): Int =
+  var n = 0
+  var k = 1
+  while k < a
+    k = k * 2
+    n += 1
+  n
+
+// The most sections an object of Mach-O has: a
+// symbol names its section in one byte.
+let mostSections: Int = 255
+
+// The loaded sections of an ELF object in groups,
+// each one section of Mach-O. A group is one
+// section, unless there are too many: then a group
+// takes several of the same kind, in order. ld64
+// keeps or drops a section whole, so small groups
+// leave out more of what no one uses.
+fn groupsOf(f: elf.File, keep: List<Int>): List<List<Int>> =
+  if keep.size <= mostSections then return keep.map(si => [si])
+  let most = keep.size / 200 + 1
+  var out: List<List<Int>> = []
+  // the group of each kind that is being filled
+  var open: Map<Str, Int> = [:]
+  for si in keep
+    let s = f.sections[si]
+    let (seg, name, _) = machoSection(s.name, bits(s.flags),
+      s.kind == elf.shtNobits)
+    let k = seg + name
+    let g = open.get(k) orelse -1
+    if g >= 0 and out[g].size < most then
+      out[g] = out[g] + [si]
+    else
+      open = open with [k: out.size]
+      out .= push([si])
+  out
+
+/// The Mach-O object of an ELF object of ARM64.
+/// Sections that are not loaded are left out.
+/// The sections of the object stay whole: a
+/// table of the compiler holds offsets between
+/// its functions. An object with more sections
+/// than Mach-O counts has several of a kind
+/// joined in one.
+pub fn machoOf(b: Bytes): macho.File | bad: Str =
+  let f = elf.read(b) on bad(e) => exit bad(e.text)
+  if f.machine != elf.emAarch64 or f.kind != elf.etRel then
+    exit bad("not an ELF object of ARM64")
+  let syms = elf.symbols(f)
+  var keep: List<Int> = []
+  for (si, s) in f.sections.indexed
+    if bits(s.flags) & 2 != 0 and (s.kind == elf.shtProgbits
+        or s.kind == elf.shtNobits) and bits(s.size) > 0 then
+      keep .= push(si)
+  // the section of Mach-O of each of ELF,
+  // counted from 1, or 0, and where in it the
+  // section of ELF starts
+  let groups = groupsOf(f, keep)
+  var partOf = List.repeat(0, f.sections.size)
+  var startOf = List.repeat(0, f.sections.size)
+  for (gi, g) in groups.indexed
+    var end = 0
+    for si in g
+      let s = f.sections[si]
+      let a = if bits(s.align) > 1 then bits(s.align) else 1
+      let start = (end + a - 1) / a * a
+      partOf[si] = gi + 1
+      startOf[si] = start
+      end = start + bits(s.size)
+  var out: List<macho.Symbol> = []
+  var symOf = List.repeat(-1, syms.size)
+  for (k, s) in syms.indexed
+    if k == 0 or s.kind == elf.sttSection or s.kind == elf.sttFile
+        or s.name == "" then continue
+    let sec = bits(s.section)
+    let part = if sec > 0 and sec < partOf.size then partOf[sec] else 0
+    if sec > 0 and part == 0 then continue
+    let ext = if s.bind == elf.stbLocal then 0 else macho.nExt.toInt
+    let kind = if part == 0 then macho.nUndf.toInt else macho.nSect.toInt
+    symOf[k] = out.size
+    out .= push(macho.Symbol("_" + s.name, (kind | ext).wrapU8,
+      part.wrapU8, 0,
+      if part == 0 then s.value else (bits(s.value) + startOf[sec]).wrapU64))
+  var relas: List<List<Int>> = List.repeat([], f.sections.size)
+  for (ri, r) in f.sections.indexed
+    let to = bits(r.info)
+    if r.kind == elf.shtRela and to >= 0 and to < relas.size then
+      relas[to] = relas[to] + [ri]
+  var parts: List<macho.Part> = []
+  for g in groups
+    let first = f.sections[g[0]]
+    let isBss = first.kind == elf.shtNobits
+    let (seg, name, flags) = machoSection(first.name, bits(first.flags), isBss)
+    var data: List<U8> = []
+    var size = 0
+    var align = 0
+    var rels: List<macho.Reloc> = []
+    for ix in g
+      let s = f.sections[ix]
+      if log2(bits(s.align)) > align then align = log2(bits(s.align))
+      size = startOf[ix] + bits(s.size)
+      if isBss then continue
+      var own: List<U8> = s.data.toList
+      for ri in relas[ix]
+        for rl in elf.relocations(f, f.sections[ri])
+          let at = bits(rl.offset)
+          let sn = bits(rl.symbol)
+          let a = bits(rl.addend)
+          let kd = bits(rl.kind)
+          if sn <= 0 or sn >= syms.size or symOf[sn] < 0 then
+            exit bad("{s.name}: a relocation names no symbol")
+          let to = symOf[sn].wrapU32
+          let place = (startOf[ix] + at).wrapU32
+          if kd == akAbs64 then
+            if at + 8 > own.size then
+              exit bad("{s.name}: a relocation is broken")
+            set(!own, at, a, 8)
+            rels .= push(macho.Reloc(place, to, false, 3, true,
+              macho.arm64RelocUnsigned))
+            continue
+          var kind = macho.arm64RelocPageoff12
+          if kd == akCall26 or kd == akJump26 then
+            kind = macho.arm64RelocBranch26
+          else if kd == akAdrPage then kind = macho.arm64RelocPage21
+          else if lowScale(kd) < 0 or kd == akGotLow then
+            exit bad("{s.name}: relocation {kd} of ELF is not taken")
+          if a != 0 then
+            if a < -0x800000 or a > 0x7fffff then
+              exit bad("{s.name}: an addend of {a}")
+            rels .= push(macho.Reloc(place, (a & 0xffffff).wrapU32,
+              false, 2, false, macho.arm64RelocAddend))
+          rels .= push(macho.Reloc(place, to,
+            kind != macho.arm64RelocPageoff12, 2, true, kind))
+      while data.size < startOf[ix]
+        data .= push(0.toU8)
+      for x in own
+        data .= push(x)
+    parts .= push(macho.Part(seg, name, flags.wrapU32, align.wrapU32,
+      if isBss then b"" else Bytes(data), size.wrapU64, rels))
+  macho.object(macho.cpuTypeArm64, parts, out, whole: true)

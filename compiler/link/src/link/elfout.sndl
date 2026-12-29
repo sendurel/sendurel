@@ -1,0 +1,987 @@
+// compiler/link/src/link/elfout.sndl
+// The second half of the own linker for Linux:
+// the sections of the objects placed in a
+// program, the tables a loader reads, each
+// relocation applied, and the file written
+// with sndl.elf. One of four programs comes
+// out: static with musl or dynamic with
+// glibc, each fixed or position independent.
+
+import sndl/elf
+import sndl/elf { Section, Segment, Symbol }
+
+/// The files of the C library that a static
+/// link reads, as bytes: the start file
+/// (`rcrt1.o` for a position independent
+/// program, else `crt1.o`), `crti.o`,
+/// `crtn.o` and the archive `libc.a`.
+pub data LibcFiles = (
+  start: Bytes,
+  crti: Bytes,
+  crtn: Bytes,
+  archive: Bytes,
+) derives Eq, Show
+
+/// No files, for a link that needs none.
+pub let noFiles: LibcFiles = LibcFiles(b"", b"", b"", b"")
+
+// A section of the program. `rank` orders
+// the sections and says which segment one
+// is in.
+data Out = (
+  name: Str,
+  kind: Int,
+  flags: Int,
+  align: Int,
+  size: Int,
+  addr: Int,
+  offset: Int,
+  rank: Int,
+  entsize: Int,
+)
+
+// Section `sec` of object `obj`, at `at` of
+// output section `out`.
+data Chunk = (out: Int, obj: Int, sec: Int, at: Int)
+
+// A slot of the table of addresses: of a
+// name, or of local symbol `sym` of `obj`.
+// `tls` says that the symbol is a variable of
+// a thread: the slot then has its distance
+// from the thread's pointer.
+data Slot = (glob: Int, obj: Int, sym: Int, tls: Bool = false)
+
+// Where a program has the variables of its
+// threads: the address of their first values,
+// and the number that an address of a variable
+// loses to give its distance from the thread's
+// pointer. On x64 the variables end at the
+// pointer, on ARM64 they start 16 bytes after
+// it, both rounded to the alignment.
+data Tls = (addr: Int, less: Int)
+
+// An entry of the search table of frames.
+data Fde = (pc: Int, at: Int)
+
+// The largest page of a processor: a segment
+// starts at a multiple of it. A Linux for ARM64
+// may have pages of 64 KB.
+fn pageOf(arm: Bool): Int = if arm then 65536 else 4096
+
+let fixedBase: Int = 0x400000
+let shtNote: Int = 7
+let shtNobits: Int = 8
+let shtDynamic: Int = 6
+let shtDynsym: Int = 11
+let shtGnuHash: Int = 0x6ffffff6
+let shtVerneed: Int = 0x6ffffffe
+let shtVersym: Int = 0x6fffffff
+let shfTls: Int = 0x400
+let ptTls: U32 = 7
+let ptDynamic: U32 = 2
+let ptInterp: U32 = 3
+let ptGnuEhFrame: U32 = 0x6474e550
+let ptGnuRelro: U32 = 0x6474e552
+
+// The output section that an input section
+// goes into, or "" when it is left out.
+// The lines of a static library for a debugger
+// are left out: they are larger than its code.
+fn outName(s: Section, lib: Bool): Str | bad: Str =
+  let kind = bits(s.kind)
+  let flags = bits(s.flags)
+  if kind == 0 or kind == 2 or kind == 3 or kind == 4
+      or kind == 9 or kind == shtGroup then return ""
+  if flags & 2 == 0 then
+    return if s.name.startsWith(".debug_") and not lib then s.name else ""
+  if kind == shtNote then return ""
+  if flags & shfTls != 0 then
+    return if kind == shtNobits then ".tbss" else ".tdata"
+  if s.name == ".ctors" or s.name == ".dtors"
+      or s.name.startsWith(".ctors.") or s.name.startsWith(".dtors.") then
+    exit bad("a table of constructors of an old form, which is not linked")
+  for p in [".text", ".rodata", ".data.rel.ro", ".data",
+      ".bss", ".init_array", ".fini_array",
+      ".preinit_array"]
+    if s.name == p or s.name.startsWith(p + ".") then
+      return p
+  s.name
+
+// The place of an output section in the
+// program: 10 to 29 read only, 30 to 39
+// code, 40 to 49 written only at start, 50
+// to 69 data, 70 and up not loaded.
+fn rankOf(name: Str, kind: Int, flags: Int): Int =
+  if flags & 2 == 0 then return 70
+  if flags & 4 != 0 then
+    return if name == ".init" then 30
+      else if name == ".text" then 31
+      else if name == ".fini" then 33
+      else if name == ".plt" then 34
+      else 32
+  if flags & 1 == 0 then
+    return if name == ".interp" then 10
+      else if name == ".gnu.hash" then 11
+      else if name == ".dynsym" then 12
+      else if name == ".dynstr" then 13
+      else if name == ".gnu.version" then 14
+      else if name == ".gnu.version_r" then 15
+      else if name == ".rela.dyn" then 16
+      else if name == ".rodata" then 20
+      else if name == ".eh_frame_hdr" then 22
+      else if name == ".eh_frame" then 23
+      else 21
+  // the first values of a thread's variables,
+  // which each thread copies
+  if name == ".tdata" then return 40
+  if name == ".tbss" then return 41
+  if kind == shtNobits then return 60
+  if name == ".preinit_array" then 42
+  else if name == ".init_array" then 43
+  else if name == ".fini_array" then 44
+  else if name == ".data.rel.ro" then 45
+  else if name == ".dynamic" then 46
+  else if name == ".got" then 47
+  else if name == ".data" then 50
+  else 51
+
+// Adds an output section, or finds it.
+fn outOf(outs: !List<Out>, index: !Map<Str, Int>,
+         name: Str, kind: Int, flags: Int): Int =
+  let k = index.get(name) orelse -1
+  if k >= 0 then return k
+  let n = outs.size
+  outs .= push(Out(name, kind, flags, 1, 0, 0, 0,
+    rankOf(name, kind, flags), 0))
+  index = index with [name: n]
+  n
+
+// Adds a section that the linker makes.
+fn made(outs: !List<Out>, index: !Map<Str, Int>,
+        name: Str, kind: Int, flags: Int, align: Int,
+        size: Int, entsize: Int) =
+  let k = outOf(!outs, !index, name, kind, flags)
+  outs[k] = outs[k] with (align: align, size: size,
+    entsize: entsize)
+
+// The address and size of a named section,
+// or `other` and 0 when the program has
+// none.
+fn span(outs: List<Out>, index: Map<Str, Int>,
+        name: Str, other: Int): (Int, Int) =
+  let k = index.get(name) orelse -1
+  if k < 0 then return (other, 0)
+  (outs[k].addr, outs[k].size)
+
+fn addrOf(outs: List<Out>, index: Map<Str, Int>,
+          name: Str): Int =
+  let (a, n) = span(outs, index, name, 0)
+  a
+
+fn sizeOf(outs: List<Out>, index: Map<Str, Int>,
+          name: Str): Int =
+  let (a, n) = span(outs, index, name, 0)
+  n
+
+// Whether the value of symbol `si` of an
+// object moves with the program: not an
+// absolute one, and not a weak one that is
+// zero.
+fn moves(objs: List<Obj>, globs: List<Glob>,
+         oi: Int, si: Int): Bool =
+  let o = objs[oi]
+  let gi = o.glob[si]
+  if gi < 0 then
+    return o.syms[si].section != elf.shnAbs
+  let g = globs[gi]
+  if g.state == gZero or g.state == gUndef then return false
+  if g.state != gDef then return true
+  objs[g.obj].syms[g.sym].section != elf.shnAbs
+
+// The address of a symbol that its own
+// object defines.
+fn placeOf(outs: List<Out>, o: Obj, s: Symbol): Int =
+  if s.section == elf.shnAbs then return bits(s.value)
+  let sec = bits(s.section)
+  if sec <= 0 or sec >= o.out.size or o.out[sec] < 0 then
+    return 0
+  outs[o.out[sec]].addr + o.at[sec] + bits(s.value)
+
+/// The program of a link for Linux, as
+/// bytes, made with no other tool. `objects`
+/// are the job's objects in order. With
+/// musl, `files` has the C library, and
+/// only the members a name needs go in;
+/// with glibc each name that no object
+/// defines comes from the table of system
+/// names, and the program asks for its
+/// library at run time. Of `libs`, the static
+/// libraries of the program, the members that
+/// a name needs go in too; they may use every
+/// name of the C library.
+pub fn linuxImage(job: Job, objects: List<Bytes>,
+                  files: LibcFiles, libs: List<Library> = [])
+    : Bytes | bad: LinkError =
+  let (b, m) = linuxLinked(job, objects, files, libs, false)
+    on bad(e) => exit bad(e)
+  b
+
+// The program and, when `wantMap`, the map
+// of the link: a line for each section,
+// symbol and slot of the job's objects.
+//   S <object> <section> <address>
+//   Y <object> <symbol> <address>
+//   G <object> <symbol> <address of slot>
+// with the object counted from 1 and the
+// addresses in hexadecimal.
+fn linuxLinked(job: Job, objects: List<Bytes>,
+               files: LibcFiles, statics: List<Library>, wantMap: Bool)
+    : (Bytes, Str) | bad: LinkError =
+  let musl = job.libc == Musl
+  let arm = job.target == LinuxArm64
+  let machine = if arm then elf.emAarch64 else elf.emX64
+  let page = pageOf(arm)
+  let interp = interpOf(arm)
+  let pie = job.pie
+  let dynamic = not musl
+  let hasDynamic = dynamic or pie
+  var objs: List<Obj> = []
+  var globs: List<Glob> = []
+  var names: Map<Str, Int> = [:]
+  var groups: Set<Str> = Set([])
+  if musl then
+    if files.archive.size == 0 then
+      exit bad(LinkError("a link with musl needs its files", []))
+    addObject(!objs, !globs, !names, !groups,
+      if pie then "rcrt1.o" else "crt1.o", files.start, machine)
+      on bad(e) => exit bad(e)
+    addObject(!objs, !globs, !names, !groups, "crti.o", files.crti, machine)
+      on bad(e) => exit bad(e)
+    addObject(!objs, !globs, !names, !groups, "start.o",
+      if arm then muslStartArm() else muslStart(), machine)
+      on bad(e) => exit bad(e)
+  else
+    addObject(!objs, !globs, !names, !groups, "start.o",
+      if arm then linuxStartArm() else linuxStart(), machine)
+      on bad(e) => exit bad(e)
+  var i = 0
+  while i < objects.size
+    addObject(!objs, !globs, !names, !groups, "object {i + 1}",
+      objects[i], machine) on bad(e) => exit bad(e)
+    i += 1
+  // the program's libraries come before the C
+  // library, and each may need another
+  var shelves: List<Shelf> = []
+  for l in statics
+    shelves .= push(shelfOf(l.name, l.data, true) on bad(e) => exit bad(e))
+  if musl then
+    shelves .= push(shelfOf("libc.a", files.archive, false)
+      on bad(e) => exit bad(e))
+  takeMembers(!objs, !globs, !names, !groups, shelves, machine)
+    on bad(e) => exit bad(e)
+  if musl then
+    addObject(!objs, !globs, !names, !groups, "crtn.o", files.crtn, machine)
+      on bad(e) => exit bad(e)
+  let table = namesOf(job) on bad(e) => exit bad(e)
+  placeCommons(!objs, !globs, !names, !groups, machine)
+    on bad(e) => exit bad(e)
+  let missing = settle(!globs, table, dynamic, hasDynamic, objs, arm)
+  if missing.size > 0 then
+    exit bad(LinkError("undefined: " + missing.join(", ")
+      + (if statics.isEmpty then "" else missingHelp(missing)), missing))
+
+  // what nothing reaches of the own objects
+  // is left out (gc.sndl)
+  let live = liveSections(objs, globs, [])
+
+  // each section of each object into its
+  // output section
+  var outs: List<Out> = []
+  var index: Map<Str, Int> = [:]
+  var chunks: List<Chunk> = []
+  let placed = byPriority(objs)
+  var oi = 0
+  while oi < objs.size
+    let o = objs[oi]
+    let n = o.file.sections.size
+    var out = List.repeat(-1, n)
+    var at = List.repeat(0, n)
+    var si = 1
+    while si < n
+      let s = o.file.sections[si]
+      let name = outName(s, o.lib) on bad(t) =>
+        exit bad(LinkError("{o.name}: {s.name} is {t}", []))
+      let given = placed.get((oi, si)) orelse -1
+      if name != "" and live[oi][si] and given >= 0 then
+        // a table in the order of its priorities
+        let k = outOf(!outs, !index, name, bits(s.kind), 3)
+        out[si] = k
+        at[si] = given
+        outs[k] = outs[k] with (align: 8,
+          size: larger(outs[k].size, given + bits(s.size)))
+        chunks .= push(Chunk(k, oi, si, given))
+      else if name != "" and live[oi][si] then
+        var kind = bits(s.kind)
+        if kind != shtNobits and kind != 14 and kind != 15
+            and kind != 16 then kind = 1
+        let k = outOf(!outs, !index, name, kind,
+          bits(s.flags) & (7 | shfTls))
+        let u = outs[k]
+        let al = if bits(s.align) < 1 then 1 else bits(s.align)
+        let pos = alignUp(u.size, al)
+        out[si] = k
+        at[si] = pos
+        outs[k] = u with (size: pos + bits(s.size),
+          align: if al > u.align then al else u.align)
+        chunks .= push(Chunk(k, oi, si, pos))
+      si += 1
+    objs[oi] = o with (out: out, at: at)
+    oi += 1
+
+  // a first pass over the relocations: the
+  // slots and stubs needed, and how many
+  // addresses are set at load
+  var slots: List<Slot> = []
+  var localSlot: Map<Str, Int> = [:]
+  var stubs: List<Int> = []
+  var relative = 0
+  // the addresses of names of shared libraries
+  // in data, which only a static library has
+  var bound = 0
+  oi = 0
+  while oi < objs.size
+    let o = objs[oi]
+    for rs in o.file.sections
+      if rs.kind != elf.shtRela then continue
+      let target = bits(rs.info)
+      if target >= o.out.size or o.out[target] < 0 then continue
+      if outs[o.out[target]].flags & 2 == 0 then continue
+      let frames = o.file.sections[target].name == ".eh_frame"
+      for r in elf.relocations(o.file, rs)
+        let k = bits(r.kind)
+        let si = bits(r.symbol)
+        if si >= o.glob.size then
+          exit bad(LinkError("{o.name}: a relocation names no symbol", []))
+        let gi = o.glob[si]
+        let isVar = bits(o.syms[si].kind) == sttTls
+        if gi >= 0 and isVar and globs[gi].state != gDef
+            and globs[gi].state != gLinker then
+          exit bad(LinkError("{o.name}: {o.syms[si].name} is a variable of "
+            + "a thread that no object defines", []))
+        if gi < 0 and not frames and not o.drop.isEmpty then
+          let sec = bits(o.syms[si].section)
+          if sec < o.drop.size and o.drop[sec] then
+            exit bad(LinkError("{o.name}: {o.file.sections[target].name} "
+              + "uses a part of a group that another object gives", []))
+        if isGotKind(k) then
+          if gi >= 0 then
+            if globs[gi].got < 0 then
+              globs[gi] = globs[gi] with (got: slots.size)
+              slots .= push(Slot(gi, -1, 0, isVar))
+          else
+            let key = "{oi}:{si}"
+            if not localSlot.has(key) then
+              localSlot = localSlot with [key: slots.size]
+              slots .= push(Slot(-1, oi, si, isVar))
+        else if isAbs64(k) and o.lib and gi >= 0
+            and globs[gi].state == gImport then
+          bound += 1
+          continue
+        else if gi >= 0 and globs[gi].state == gImport then
+          if globs[gi].plt < 0 then
+            var g = globs[gi] with (plt: stubs.size)
+            stubs .= push(gi)
+            if g.got < 0 then
+              g = g with (got: slots.size)
+              slots .= push(Slot(gi, -1, 0))
+            globs[gi] = g
+        if isAbs64(k) and pie and moves(objs, globs, oi, si) then
+          relative += 1
+    oi += 1
+  for sl in slots
+    if sl.tls then continue
+    if sl.glob >= 0 and globs[sl.glob].state == gImport then
+      bound += 1
+    else if pie then
+      let mv = if sl.glob >= 0 then
+          globs[sl.glob].state != gZero and
+            (globs[sl.glob].state != gDef or
+              objs[globs[sl.glob].obj].syms[globs[sl.glob].sym]
+              .section != elf.shnAbs)
+        else moves(objs, globs, sl.obj, sl.sym)
+      if mv then relative += 1
+
+  // the sections that the linker makes
+  var imports: List<Int> = []
+  var libs: List<Str> = []
+  var versions: List<Str> = []
+  // whether a function of the C library has no
+  // version
+  var loose = false
+  var gi = 0
+  while gi < globs.size
+    let g = globs[gi]
+    if g.state == gImport then
+      imports .= push(gi)
+      globs[gi] = g with (dyn: imports.size)
+      if not libs.has(g.lib) then libs .= push(g.lib)
+      if g.version != "" and not versions.has(g.version) then
+        versions .= push(g.version)
+      if g.version == "" and g.lib == "libc.so.6" then loose = true
+    gi += 1
+  libs = ordered(table, withMath(libs, loose))
+  // the texts of .dynstr: the libraries, the
+  // imported names, the versions
+  var texts: List<Str> = []
+  for l in libs
+    texts .= push(l)
+  for g in imports
+    texts .= push(globs[g].name)
+  for v in versions
+    texts .= push(v)
+  let (dynstr, textAt) = elf.stringTable(texts)
+  var needed: List<Int> = []
+  var k = 0
+  while k < libs.size
+    needed .= push(bits(textAt[k]))
+    k += 1
+  // a library's versions follow its header
+  var verneedSize = 0
+  var verneeds = 0
+  for l in libs
+    var c = 0
+    for v in versions
+      if versionOf(globs, imports, l, v) then c += 1
+    if c > 0 then
+      verneeds += 1
+      verneedSize += 16 + 16 * c
+  if dynamic then
+    made(!outs, !index, ".interp", 1, 2, 1,
+      interp.byteSize + 1, 0)
+    made(!outs, !index, ".gnu.hash", shtGnuHash, 2, 8, 28, 0)
+    made(!outs, !index, ".dynsym", shtDynsym, 2, 8,
+      24 * (imports.size + 1), 24)
+    made(!outs, !index, ".dynstr", 3, 2, 1, dynstr.size, 0)
+    made(!outs, !index, ".gnu.version", shtVersym, 2, 2,
+      2 * (imports.size + 1), 2)
+    if verneeds > 0 then
+      made(!outs, !index, ".gnu.version_r", shtVerneed, 2, 8,
+        verneedSize, 0)
+  if hasDynamic and relative + bound > 0 then
+    made(!outs, !index, ".rela.dyn", 4, 2, 8,
+      24 * (relative + bound), 24)
+  if slots.size > 0 then
+    made(!outs, !index, ".got", 1, 3, 8, 8 * slots.size, 8)
+  if stubs.size > 0 then
+    made(!outs, !index, ".plt", 1, 6, 16, 16 * stubs.size, 16)
+  if hasDynamic then
+    let d = dynamicEntries(outs, index, needed, pie,
+      relative, verneeds)
+    made(!outs, !index, ".dynamic", shtDynamic, 3, 8,
+      8 * d.size, 16)
+  let ehOut = index.get(".eh_frame") orelse -1
+  if ehOut >= 0 then
+    var fdes = 0
+    for c in chunks
+      if c.out == ehOut then
+        fdes += countFdes(objs[c.obj].file.sections[c.sec].data)
+    made(!outs, !index, ".eh_frame_hdr", 1, 2, 4,
+      12 + 8 * fdes, 0)
+
+  // the layout: the sections in the order of
+  // their ranks, a new page where the kind of
+  // memory changes
+  var order: List<Int> = []
+  k = 0
+  while k < outs.size
+    order .= push(k)
+    k += 1
+  let ranks = outs
+  order = order.sortBy(x => ranks[x].rank)
+  var hasRelro = false
+  var hasData = false
+  var hasCode = false
+  for u in outs
+    if u.rank >= 30 and u.rank < 40 then hasCode = true
+    if u.rank >= 40 and u.rank < 50 then hasRelro = true
+    if u.rank >= 50 and u.rank < 70 then hasData = true
+  var nph = 3
+  if dynamic then nph += 1
+  if hasCode then nph += 1
+  if hasRelro or hasData then nph += 1
+  if hasDynamic then nph += 1
+  if hasRelro then nph += 1
+  if index.has(".eh_frame_hdr") then nph += 1
+  // the variables of threads start at the
+  // alignment of the largest
+  let tdata = index.get(".tdata") orelse -1
+  let tbss = index.get(".tbss") orelse -1
+  let hasTls = tdata >= 0 or tbss >= 0
+  var tlsAlign = 1
+  for x in [tdata, tbss]
+    if x >= 0 then tlsAlign = larger(tlsAlign, outs[x].align)
+  if hasTls then
+    nph += 1
+    let x = if tdata >= 0 then tdata else tbss
+    outs[x] = outs[x] with (align: tlsAlign)
+  let base = if pie then 0 else fixedBase
+  var pos = 64 + 56 * nph
+  var fileEnd = pos
+  var cur = 1
+  // the ends of the four kinds of memory
+  var roEnd = pos
+  var rxStart = 0
+  var rxEnd = 0
+  var rwStart = 0
+  var relroEnd = 0
+  var rwFileEnd = 0
+  var rwEnd = 0
+  for x in order
+    let u = outs[x]
+    if u.rank >= 70 then continue
+    let c = u.rank / 10
+    let cls = if c >= 5 then 5 else c
+    if cls != cur then
+      pos = alignUp(pos, page)
+      if cls == 3 then rxStart = pos
+      if cls >= 4 and cur < 4 then rwStart = pos
+      cur = cls
+    if x == tbss then
+      // it takes no memory of the program, only
+      // of each thread
+      let start = alignUp(pos, u.align)
+      outs[x] = u with (addr: base + start, offset: start)
+      continue
+    pos = alignUp(pos, u.align)
+    outs[x] = u with (addr: base + pos, offset: pos)
+    if u.kind != shtNobits then
+      pos += u.size
+      fileEnd = pos
+    else
+      pos += u.size
+    if cls <= 2 then roEnd = pos
+    if cls == 3 then rxEnd = pos
+    if cls == 4 then relroEnd = pos
+    if cls >= 4 then
+      rwEnd = pos
+      if u.kind != shtNobits then rwFileEnd = pos
+
+  var tls = Tls(0, 0)
+  var tlsSize = 0
+  if hasTls then
+    let first = outs[if tdata >= 0 then tdata else tbss].addr
+    let last = outs[if tbss >= 0 then tbss else tdata]
+    tlsSize = last.addr + last.size - first
+    tls = Tls(first, if arm then first - alignUp(16, tlsAlign)
+      else first + alignUp(tlsSize, tlsAlign))
+
+  // the address of each symbol of each
+  // object, and of each name
+  let gotAddr = addrOf(outs, index, ".got")
+  let pltAddr = addrOf(outs, index, ".plt")
+  gi = 0
+  while gi < globs.size
+    let g = globs[gi]
+    var a = 0
+    if g.state == gDef then
+      a = placeOf(outs, objs[g.obj], objs[g.obj].syms[g.sym])
+    else if g.state == gImport then
+      a = if g.plt >= 0 then pltAddr + 16 * g.plt else 0
+    else if g.state == gLinker then
+      let n = g.name
+      if n == "_DYNAMIC" then a = addrOf(outs, index, ".dynamic")
+      else if n == "_GLOBAL_OFFSET_TABLE_" then
+        let (x, y) = span(outs, index, ".got", base)
+        a = x
+      else if n.endsWith("_array_start") or
+          n.endsWith("_array_end") then
+        let sec = if n.startsWith("__init") then ".init_array"
+          else if n.startsWith("__fini") then ".fini_array"
+          else ".preinit_array"
+        let (x, y) = span(outs, index, sec, base)
+        a = if n.endsWith("_end") then x + y else x
+      else if boundOf(n) != "" then
+        let (x, y) = span(outs, index, boundOf(n), base)
+        a = if n.startsWith("__stop_") then x + y else x
+      else if n == "_TLS_MODULE_BASE_" then a = tls.addr
+      else if n == "_etext" then a = base + rxEnd
+      else if n == "_edata" or n == "__bss_start" then
+        a = base + rwFileEnd
+      else if n == "_end" then a = base + rwEnd
+      else a = base
+    globs[gi] = g with (addr: a)
+    gi += 1
+  var vals: List<List<Int>> = []
+  var mvs: List<List<Bool>> = []
+  var slotOf: List<List<Int>> = []
+  var impOf: List<List<Int>> = []
+  oi = 0
+  while oi < objs.size
+    let o = objs[oi]
+    var v = List.repeat(0, o.syms.size)
+    var m = List.repeat(false, o.syms.size)
+    var sl = List.repeat(-1, o.syms.size)
+    var im = if o.lib then List.repeat(0, o.syms.size) else []
+    var si = 1
+    while si < o.syms.size
+      let g = o.glob[si]
+      if g >= 0 then
+        v[si] = globs[g].addr
+        sl[si] = globs[g].got
+        if o.lib and globs[g].state == gImport then im[si] = globs[g].dyn
+      else
+        v[si] = placeOf(outs, o, o.syms[si])
+        sl[si] = localSlot.get("{oi}:{si}") orelse -1
+      m[si] = moves(objs, globs, oi, si)
+      si += 1
+    vals .= push(v)
+    mvs .= push(m)
+    slotOf .= push(sl)
+    impOf .= push(im)
+    oi += 1
+
+  var map: List<Str> = []
+  if wantMap then
+    oi = 0
+    while oi < objs.size
+      let o = objs[oi]
+      if o.name.startsWith("object ") then
+        let n = o.name[7..o.name.byteSize]
+        var si = 1
+        while si < o.out.size
+          if o.out[si] >= 0 then
+            map .= push("S {n} {si} " +
+              hex(outs[o.out[si]].addr + o.at[si]))
+          si += 1
+        si = 1
+        while si < o.syms.size
+          map .= push("Y {n} {si} " + hex(vals[oi][si]))
+          if slotOf[oi][si] >= 0 then
+            map .= push("G {n} {si} " +
+              hex(gotAddr + 8 * slotOf[oi][si]))
+          si += 1
+      oi += 1
+
+  // the bytes of each section that comes from
+  // the objects, with its relocations applied
+  var datas: List<Bytes> = List.repeat(b"", outs.size)
+  var dyn: List<U8> = []
+  // the addresses that a shared library has
+  var late: List<U8> = []
+  var ehBytes: List<U8> = []
+  // for each object, its relocation sections
+  // by the section they patch
+  var relas: List<List<List<Int>>> = []
+  for o in objs
+    var by: List<List<Int>> = List.repeat([], o.file.sections.size)
+    for (ri, r) in o.file.sections.indexed
+      let to = bits(r.info)
+      if r.kind == elf.shtRela and to >= 0 and to < by.size then
+        by[to] = by[to] + [ri]
+    relas .= push(by)
+  k = 0
+  while k < outs.size
+    let u = outs[k]
+    var has = false
+    for c in chunks
+      if c.out == k then
+        has = true
+        break
+    if not has or u.kind == shtNobits then
+      k += 1
+      continue
+    var buf = List.repeat(0.toU8, u.size)
+    for c in chunks
+      if c.out != k then continue
+      let o = objs[c.obj]
+      let s = o.file.sections[c.sec]
+      if s.kind == elf.shtNobits then continue
+      setBytes(!buf, c.at, s.data)
+      for ri in relas[c.obj][c.sec]
+        let rs = o.file.sections[ri]
+        relocate(!buf, !dyn, !late, o.file, rs, c.at,
+          u.addr + c.at, bits(s.size), u.flags & 2 != 0,
+          u.flags & 1 != 0, pie, vals[c.obj], mvs[c.obj],
+          slotOf[c.obj], gotAddr, o.lib, impOf[c.obj], tls,
+          "{o.name}, {s.name}")
+          on bad(e) => exit bad(e)
+    if k == ehOut then ehBytes = buf
+    datas[k] = Bytes(buf)
+    k += 1
+
+  // the table of addresses
+  if slots.size > 0 then
+    var got = List.repeat(0.toU8, 8 * slots.size)
+    k = 0
+    while k < slots.size
+      let sl = slots[k]
+      let at = gotAddr + 8 * k
+      if sl.tls then
+        let v = if sl.glob >= 0 then globs[sl.glob].addr
+          else placeOf(outs, objs[sl.obj], objs[sl.obj].syms[sl.sym])
+        set(!got, 8 * k, v - tls.less, 8)
+      else if sl.glob >= 0 and globs[sl.glob].state == gImport then
+        put(!late, at, 8)
+        put(!late, (globs[sl.glob].dyn << 32) |
+          (if arm then akGlobDat else rkGlobDat), 8)
+        put(!late, 0, 8)
+      else
+        var a = 0
+        var mv = false
+        if sl.glob >= 0 then
+          let g = globs[sl.glob]
+          a = g.addr
+          mv = g.state != gZero and (g.state != gDef or
+            objs[g.obj].syms[g.sym].section != elf.shnAbs)
+        else
+          a = vals[sl.obj][sl.sym]
+          mv = mvs[sl.obj][sl.sym]
+        set(!got, 8 * k, a, 8)
+        if pie and mv then
+          put(!dyn, at, 8)
+          put(!dyn, if arm then akRelative else rkRelative, 8)
+          put(!dyn, a, 8)
+      k += 1
+    datas[index.get(".got") orelse 0] = Bytes(got)
+  // the addresses that only move come first
+  putBytes(!dyn, Bytes(late))
+  if index.has(".rela.dyn") then
+    let want = sizeOf(outs, index, ".rela.dyn")
+    if dyn.size != want then
+      exit bad(LinkError("the linker counted {want / 24} addresses to set at load and wrote {dyn.size / 24}", []))
+    datas[index.get(".rela.dyn") orelse 0] = Bytes(dyn)
+  else if dyn.size > 0 then
+    exit bad(LinkError("the linker wrote addresses to set at load in a program that has none", []))
+
+  // a stub for each imported function: a jump
+  // through its slot
+  if stubs.size > 0 then
+    var plt: List<U8> = []
+    k = 0
+    while k < stubs.size
+      let slot = gotAddr + 8 * globs[stubs[k]].got
+      if arm then
+        // adrp x16; ldr x17, [x16]; br x17; nop
+        let p = pltAddr + 16 * k
+        put(!plt, 0x90000010 | (armField(akAdrPage, slot, p) on bad(t) =>
+          exit bad(LinkError("a stub: {t}", []))), 4)
+        put(!plt, 0xf9400211 | ((slot & 4095) >> 3 << 10), 4)
+        put(!plt, 0xd61f0220, 4)
+        put(!plt, 0xd503201f, 4)
+        k += 1
+        continue
+      plt .= push(0xff.toU8)
+      plt .= push(0x25.toU8)
+      put(!plt, slot - (pltAddr + 16 * k + 6), 4)
+      var j = 0
+      while j < 10
+        plt .= push(0xcc.toU8)
+        j += 1
+      k += 1
+    datas[index.get(".plt") orelse 0] = Bytes(plt)
+
+  // what the loader reads
+  if dynamic then
+    var t: List<U8> = []
+    putText0(!t, interp)
+    datas[index.get(".interp") orelse 0] = Bytes(t)
+    // a hash table with no name in it: the
+    // program defines none for others
+    var h: List<U8> = []
+    put(!h, 1, 4)
+    put(!h, imports.size + 1, 4)
+    put(!h, 1, 4)
+    put(!h, 26, 4)
+    put(!h, 0, 8)
+    put(!h, 0, 4)
+    datas[index.get(".gnu.hash") orelse 0] = Bytes(h)
+    var ds: List<U8> = List.repeat(0.toU8, 24)
+    var vs: List<U8> = [0.toU8, 0.toU8]
+    k = 0
+    while k < imports.size
+      let g = globs[imports[k]]
+      put(!ds, bits(textAt[libs.size + k]), 4)
+      // a weak one, which only a static library
+      // has, may be in no library
+      put(!ds, if g.version == "" and not g.strong then 0x22 else 0x12, 1)
+      put(!ds, 0, 1)
+      put(!ds, 0, 2)
+      put(!ds, 0, 8)
+      put(!ds, 0, 8)
+      put(!vs, if g.version == "" then 1
+        else 2 + (versions.indexOf(g.version) orelse 0), 2)
+      k += 1
+    datas[index.get(".dynsym") orelse 0] = Bytes(ds)
+    datas[index.get(".dynstr") orelse 0] = dynstr
+    datas[index.get(".gnu.version") orelse 0] = Bytes(vs)
+    if verneeds > 0 then
+      var vn: List<U8> = []
+      var seen = 0
+      var li = 0
+      while li < libs.size
+        var mine: List<Int> = []
+        var vi = 0
+        while vi < versions.size
+          if versionOf(globs, imports, libs[li], versions[vi]) then
+            mine .= push(vi)
+          vi += 1
+        if mine.size > 0 then
+          seen += 1
+          put(!vn, 1, 2)
+          put(!vn, mine.size, 2)
+          put(!vn, bits(textAt[li]), 4)
+          put(!vn, 16, 4)
+          put(!vn, if seen == verneeds then 0
+            else 16 + 16 * mine.size, 4)
+          var j = 0
+          while j < mine.size
+            let v = versions[mine[j]]
+            put(!vn, elfHash(v), 4)
+            put(!vn, 0, 2)
+            put(!vn, 2 + mine[j], 2)
+            put(!vn, bits(textAt[libs.size + imports.size
+              + mine[j]]), 4)
+            put(!vn, if j == mine.size - 1 then 0 else 16, 4)
+            j += 1
+        li += 1
+      datas[index.get(".gnu.version_r") orelse 0] = Bytes(vn)
+  if hasDynamic then
+    let d = dynamicEntries(outs, index, needed, pie,
+      relative, verneeds)
+    var db: List<U8> = []
+    for x in d
+      put(!db, x, 8)
+    datas[index.get(".dynamic") orelse 0] = Bytes(db)
+  if ehOut >= 0 then
+    let hk = index.get(".eh_frame_hdr") orelse 0
+    datas[hk] = frameHeader(ehBytes, outs[ehOut].addr,
+      outs[hk].addr, outs[hk].size)
+
+  // the entry
+  let entryName = if job.entry == "" then "_start"
+    else job.entry
+  let eg = names.get(entryName) orelse -1
+  if eg < 0 or globs[eg].state != gDef then
+    exit bad(LinkError("the entry {entryName} is not defined", [entryName]))
+
+  // the segments
+  let r = elf.pfR
+  let w = elf.pfW
+  var segs: List<Segment> = []
+  let phSize = 56 * nph
+  segs .= push(seg(elf.ptPhdr, r, 64, base, phSize, phSize, 8))
+  if dynamic then
+    let u = outs[index.get(".interp") orelse 0]
+    segs .= push(seg(ptInterp, r, u.offset, base, u.size,
+      u.size, 1))
+  segs .= push(seg(elf.ptLoad, r, 0, base, roEnd, roEnd, page))
+  if hasCode then
+    segs .= push(seg(elf.ptLoad, r | elf.pfX, rxStart, base,
+      rxEnd - rxStart, rxEnd - rxStart, page))
+  if hasRelro or hasData then
+    let filesz = if rwFileEnd > rwStart then rwFileEnd - rwStart
+      else 0
+    segs .= push(seg(elf.ptLoad, r | w, rwStart, base,
+      filesz, rwEnd - rwStart, page))
+  if hasDynamic then
+    let u = outs[index.get(".dynamic") orelse 0]
+    segs .= push(seg(ptDynamic, r | w, u.offset, base, u.size,
+      u.size, 8))
+  if hasRelro then
+    let end = alignUp(relroEnd, page)
+    let filesz = if rwFileEnd < end then rwFileEnd - rwStart
+      else end - rwStart
+    segs .= push(seg(ptGnuRelro, r, rwStart, base,
+      filesz, end - rwStart, 1))
+  if index.has(".eh_frame_hdr") then
+    let u = outs[index.get(".eh_frame_hdr") orelse 0]
+    segs .= push(seg(ptGnuEhFrame, r, u.offset, base, u.size,
+      u.size, 4))
+  if hasTls then
+    let u = outs[if tdata >= 0 then tdata else tbss]
+    segs .= push(seg(ptTls, r, u.offset, base,
+      if tdata >= 0 then u.size else 0, tlsSize, tlsAlign))
+  segs .= push(Segment(elf.ptGnuStack, r | w, 0, 0, 0, 0,
+    job.stack.wrapU64, 0))
+
+  // the sections, in their order, then the
+  // symbols for a debugger
+  var place = List.repeat(0, outs.size)
+  k = 0
+  while k < order.size
+    place[order[k]] = k + 1
+    k += 1
+  let dynsymAt = if dynamic then
+    place[index.get(".dynsym") orelse 0] else 0
+  let dynstrAt = if dynamic then
+    place[index.get(".dynstr") orelse 0] else 0
+  var secs: List<Section> = [Section("", 0, elf.shtNull, 0,
+    0, 0, 0, 0, 0, 0, 0, b"")]
+  for x in order
+    let u = outs[x]
+    var link = 0
+    var info = 0
+    if u.name == ".dynsym" then
+      link = dynstrAt
+      info = 1
+    else if u.name == ".gnu.hash" or u.name == ".gnu.version"
+        or u.name == ".rela.dyn" then link = dynsymAt
+    else if u.name == ".dynamic" then link = dynstrAt
+    else if u.name == ".gnu.version_r" then
+      link = dynstrAt
+      info = verneeds
+    secs .= push(Section(u.name, 0, u.kind.wrapU32,
+      u.flags.wrapU64, if u.rank >= 70 then 0 else u.addr.wrapU64,
+      u.offset.wrapU64, u.size.wrapU64, link.wrapU32,
+      info.wrapU32, u.align.wrapU64, u.entsize.wrapU64,
+      datas[x]))
+  if job.symbols then
+    let (symtab, strtab, firstGlobal) =
+      symbolTable(objs, globs, outs, place, tls.addr)
+    secs .= push(Section(".symtab", 0, elf.shtSymtab, 0, 0, 0,
+      symtab.size.wrapU64, (secs.size + 1).wrapU32,
+      firstGlobal.wrapU32, 8, 24, symtab))
+    secs .= push(Section(".strtab", 0, elf.shtStrtab, 0, 0, 0,
+      strtab.size.wrapU64, 0, 0, 1, 0, strtab))
+  let f = elf.emptyFile(if pie then elf.etDyn else elf.etExec,
+    globs[eg].addr.wrapU64, machine) with (segments: segs,
+    sections: secs)
+  (elf.write(elf.layout(f)), map.join("\n") + "\n")
+
+// The places in `.init_array` and `.fini_array`
+// of the sections of both, by object and section,
+// when one has a priority, as `.init_array.101`:
+// the smallest comes first, and those with none
+// last, in the order met. With no priority the
+// places are not given.
+fn byPriority(objs: List<Obj>): Map<(Int, Int), Int> =
+  var out: Map<(Int, Int), Int> = [:]
+  for table in [".init_array", ".fini_array"]
+    var all: List<(Int, (Int, Int), Int)> = []
+    var some = false
+    for (oi, o) in objs.indexed
+      for (si, s) in o.file.sections.indexed
+        if s.name != table and not s.name.startsWith(table + ".") then
+          continue
+        if si < o.drop.size and o.drop[si] then continue
+        var rank = 65536
+        if s.name != table then
+          let t = s.name[table.byteSize + 1..s.name.byteSize]
+          rank = decimal(t) on bad(e) => 65536
+          if rank < 65536 then some = true
+        all .= push((rank, (oi, si), bits(s.size)))
+    if not some then continue
+    var at = 0
+    for (_, key, size) in all.sortBy(x => x.0)
+      at = alignUp(at, 8)
+      out = out with [key: at]
+      at += size
+  out
+
+// A segment whose address is its offset
+// from the base.
+fn seg(kind: U32, flags: U32, offset: Int, base: Int,
+       filesz: Int, memsz: Int, align: Int): Segment =
+  Segment(kind, flags, offset.wrapU64,
+    (base + offset).wrapU64, (base + offset).wrapU64,
+    filesz.wrapU64, memsz.wrapU64, align.wrapU64)

@@ -1,0 +1,671 @@
+// compiler/link/src/link/machoout.sndl
+// The own linker for macOS on arm64: the ELF
+// objects that the compiler writes, placed in
+// a program of Mach-O. Each name of libSystem
+// has a pointer in `__DATA_CONST,__got` that
+// dyld binds at start, and a call goes through
+// a stub. Every address that moves with the
+// program is in a chain that dyld walks
+// (chained fixups), so the pages of
+// `__DATA_CONST` are read only once it has.
+// The file ends with an ad hoc signature
+// (sign.sndl). The header and the load
+// commands are written with sndl.macho.
+
+import std/crypto
+import sndl/elf
+import sndl/elf { Symbol }
+import sndl/macho
+import sndl/macho { Command }
+
+// A section of the program. `rank` orders the
+// sections, and its tens say the segment: 1
+// `__TEXT`, 2 `__DATA_CONST`, 3 `__DATA`.
+// `r1` and `r2` are the two fields that a
+// section of stubs or of pointers gives the
+// table of indirect symbols.
+data MOut = (
+  seg: Str,
+  name: Str,
+  flags: Int,
+  align: Int,
+  size: Int,
+  addr: Int,
+  rank: Int,
+  r1: Int,
+  r2: Int,
+)
+
+// An address that dyld sets at start: at
+// `addr`, the address `value` of the program
+// moved with it, or when `bind` the name
+// `value` of the imports.
+data MFix = (addr: Int, bind: Bool, value: Int)
+
+// A segment of the program: its place in
+// memory and in the file, and its sections by
+// their place in the list of sections.
+data MSeg = (
+  name: Str,
+  vm: Int,
+  vmsize: Int,
+  off: Int,
+  filesize: Int,
+  prot: Int,
+  flags: Int,
+  secs: List<Int>,
+)
+
+// where a program starts in memory: above the
+// 4 GB of `__PAGEZERO`
+let mBase: Int = 0x100000000
+// the page of macOS on arm64
+let mPage: Int = 0x4000
+// the bytes of a stub
+let mStub: Int = 12
+// a segment that dyld makes read only once
+// its addresses are set
+let mReadOnly: Int = 0x10
+// a program that needs dyld, has no name left
+// undefined, names the library of each import
+// and loads at any address
+let mFlags: U32 = 0x200085
+// the top bit of a pointer that names an import
+let mBind: Int = (0 - 0x7fffffffffffffff) - 1
+let mDyld: Str = "/usr/lib/dyld"
+// the version libSystem has had since macOS 11
+let mSystemVersion: Int = 0x051f0000
+
+// The names that the linker defines: the
+// start of the program in memory.
+let mOwnNames: List<Str> = ["_mh_execute_header",
+  "__dso_handle"]
+
+fn mRank(seg: Str, name: Str): Int =
+  if seg == "__TEXT" then
+    return if name == "__text" then 10
+      else if name == "__stubs" then 11
+      else 12
+  if seg == "__DATA_CONST" then
+    return if name == "__got" then 20 else 21
+  if name == "__bss" then 39 else 30
+
+// Adds a section of the program, or finds it.
+fn mOutOf(outs: !List<MOut>, index: !Map<Str, Int>,
+          seg: Str, name: Str, flags: Int): Int =
+  let key = seg + "," + name
+  let k = index.get(key) orelse -1
+  if k >= 0 then return k
+  let n = outs.size
+  outs .= push(MOut(seg, name, flags, 1, 0, 0,
+    mRank(seg, name), 0, 0))
+  index = index with [key: n]
+  n
+
+// The address of a symbol that its own object
+// defines.
+fn mPlace(outs: List<MOut>, o: Obj, s: Symbol): Int =
+  if s.section == elf.shnAbs then return bits(s.value)
+  let sec = bits(s.section)
+  if sec <= 0 or sec >= o.out.size or o.out[sec] < 0 then
+    return 0
+  outs[o.out[sec]].addr + o.at[sec] + bits(s.value)
+
+// The name of a file without its folders.
+fn baseName(file: Str): Str =
+  let b = file.bytes
+  var from = 0
+  var i = 0
+  while i < b.size
+    if b[i].toInt == 0x2f or b[i].toInt == 0x5c then from = i + 1
+    i += 1
+  file[from..file.byteSize]
+
+/// The program of a link for macOS on arm64,
+/// as bytes, made with no other tool.
+/// `objects` are the job's objects in order,
+/// ELF objects of ARM64 as the compiler
+/// writes them. A name `n` of an object is
+/// `_n` in the program, as a name of C is.
+/// Each name that no object defines comes
+/// from the table of system names or from the
+/// job's functions of C, and libSystem and the
+/// libraries of these are loaded at run time. What the
+/// entry does not reach is left out. The
+/// job's entry is `_main` when it names none.
+pub fn macosImage(job: Job, objects: List<Bytes>)
+    : Bytes | bad: LinkError =
+  var objs: List<Obj> = []
+  var globs: List<Glob> = []
+  var names: Map<Str, Int> = [:]
+  var groups: Set<Str> = Set([])
+  var i = 0
+  while i < objects.size
+    addObject(!objs, !globs, !names, !groups, "object {i + 1}",
+      objects[i], elf.emAarch64) on bad(e) => exit bad(e)
+    i += 1
+  // each name that no object defines: the
+  // linker's own, one of libSystem, or zero
+  // for one used only weakly
+  let table = namesOf(job) on bad(e) => exit bad(e)
+  var missing: List<Str> = []
+  var gi = 0
+  while gi < globs.size
+    let g = globs[gi]
+    if g.state == gUndef then
+      if mOwnNames.has(g.name) then
+        globs[gi] = g with (state: gLinker)
+      else
+        let want = "_" + g.name
+        var found = false
+        for s in table
+          if s.name == want then
+            globs[gi] = g with (state: gImport, lib: s.library)
+            found = true
+            break
+        if not found then
+          if g.strong then missing .= push(want)
+          else globs[gi] = g with (state: gZero)
+    gi += 1
+  if missing.size > 0 then
+    exit bad(LinkError("undefined: " + missing.join(", "),
+      missing))
+
+  // the entry, and what it reaches
+  let entryName = if job.entry == "" then "_main" else job.entry
+  if not entryName.startsWith("_") then
+    exit bad(LinkError("the entry {entryName} is not a name of C: it has no _ first", [entryName]))
+  let eg = names.get(entryName[1..entryName.byteSize]) orelse -1
+  if eg < 0 or globs[eg].state != gDef then
+    exit bad(LinkError("the entry {entryName} is not defined", [entryName]))
+  let entryObj = globs[eg].obj
+  let entrySym = globs[eg].sym
+  let live = liveSections(objs, globs,
+    [(entryObj, bits(objs[entryObj].syms[entrySym].section))])
+
+  // each section of each object into its
+  // section of the program
+  var outs: List<MOut> = []
+  var index: Map<Str, Int> = [:]
+  var chunks: List<Chunk> = []
+  // for each object, the tables of relocations
+  // of each of its sections
+  var relas: List<List<List<Int>>> = []
+  var oi = 0
+  while oi < objs.size
+    let o = objs[oi]
+    let n = o.file.sections.size
+    var out = List.repeat(-1, n)
+    var at = List.repeat(0, n)
+    var rl: List<List<Int>> = List.repeat([], n)
+    var si = 1
+    while si < n
+      let s = o.file.sections[si]
+      if s.kind == elf.shtRela then
+        let to = bits(s.info)
+        if to > 0 and to < n then rl[to] = rl[to] + [si]
+      let name = outName(s, false) on bad(t) =>
+        exit bad(LinkError("{o.name}: {s.name} is {t}", []))
+      let fl = bits(s.flags)
+      if name != "" and fl & 2 != 0 and live[oi][si] then
+        if name.endsWith("_array") or name == ".eh_frame"
+            or name == ".init" or name == ".fini" then
+          exit bad(LinkError("{o.name}: {s.name} is not linked for macOS", []))
+        let (seg, sect, mfl) = machoSection(s.name, fl,
+          s.kind == elf.shtNobits)
+        let k = mOutOf(!outs, !index, seg, sect, mfl)
+        let u = outs[k]
+        let al = if bits(s.align) < 1 then 1 else bits(s.align)
+        if al > mPage then
+          exit bad(LinkError("{o.name}: {s.name} is aligned to more than a page", []))
+        let pos = alignUp(u.size, al)
+        out[si] = k
+        at[si] = pos
+        outs[k] = u with (size: pos + bits(s.size),
+          align: if al > u.align then al else u.align)
+        chunks .= push(Chunk(k, oi, si, pos))
+      si += 1
+    objs[oi] = o with (out: out, at: at)
+    relas .= push(rl)
+    oi += 1
+  if not index.has("__TEXT,__text") then
+    exit bad(LinkError("the objects have no code", []))
+
+  // a first pass over the relocations: the
+  // pointers and the stubs needed
+  var slots: List<Slot> = []
+  var localSlot: Map<Str, Int> = [:]
+  var stubs: List<Int> = []
+  for c in chunks
+    let o = objs[c.obj]
+    for ri in relas[c.obj][c.sec]
+      for r in elf.relocations(o.file, o.file.sections[ri])
+        let k = bits(r.kind)
+        let si = bits(r.symbol)
+        if si >= o.glob.size then
+          exit bad(LinkError("{o.name}: a relocation names no symbol", []))
+        let g = o.glob[si]
+        if isGotKind(k) then
+          if g >= 0 then
+            if globs[g].got < 0 then
+              globs[g] = globs[g] with (got: slots.size)
+              slots .= push(Slot(g, -1, 0))
+          else
+            let key = "{c.obj}:{si}"
+            if not localSlot.has(key) then
+              localSlot = localSlot with [key: slots.size]
+              slots .= push(Slot(-1, c.obj, si))
+        else if g >= 0 and globs[g].state == gImport then
+          if globs[g].plt < 0 then
+            var x = globs[g] with (plt: stubs.size)
+            stubs .= push(g)
+            if x.got < 0 then
+              x = x with (got: slots.size)
+              slots .= push(Slot(g, -1, 0))
+            globs[g] = x
+  if stubs.size > 0 then
+    // S_SYMBOL_STUBS, only instructions
+    let k = mOutOf(!outs, !index, "__TEXT", "__stubs", 0x80000408)
+    outs[k] = outs[k] with (align: 4, size: mStub * stubs.size,
+      r2: mStub)
+  if slots.size > 0 then
+    // S_NON_LAZY_SYMBOL_POINTERS
+    let k = mOutOf(!outs, !index, "__DATA_CONST", "__got", 6)
+    outs[k] = outs[k] with (align: 8, size: 8 * slots.size,
+      r1: stubs.size)
+
+  // the imported names, in the order of their
+  // pointers, and their libraries; libSystem is
+  // always loaded
+  var libs: List<Str> = ["/usr/lib/libSystem.B.dylib"]
+  var imports: List<Int> = []
+  for sl in slots
+    if sl.glob >= 0 and globs[sl.glob].state == gImport then
+      globs[sl.glob] = globs[sl.glob] with (dyn: imports.size)
+      imports .= push(sl.glob)
+      if not libs.has(globs[sl.glob].lib) then
+        libs .= push(globs[sl.glob].lib)
+
+  // the sections in their order; one with no
+  // bytes gets a place and no header
+  var order: List<Int> = []
+  var k = 0
+  while k < outs.size
+    order .= push(k)
+    k += 1
+  let ranks = outs
+  order = order.sortBy(x => ranks[x].rank)
+  var shown: List<Int> = []
+  var number = List.repeat(0, outs.size)
+  var perSeg = [0, 0, 0, 0]
+  for x in order
+    if outs[x].size > 0 then
+      shown .= push(x)
+      number[x] = shown.size
+      let c = outs[x].rank / 10
+      perSeg[c] = perSeg[c] + 1
+  var segCount = 2
+  for c in [1, 2, 3]
+    if perSeg[c] > 0 then segCount += 1
+  var libsSize = 0
+  for l in libs
+    libsSize += 24 + alignUp(l.byteSize + 1, 8)
+  let commandsSize = macho.segmentSize * segCount
+    + macho.sectionSize * shown.size
+    + 16 + 16 + 24 + 80 + 8 + alignUp(4 + mDyld.byteSize + 1, 8)
+    + 24 + 24 + 24 + libsSize + 16 + 16 + 16
+
+  // the layout: a new page for each segment.
+  // The first holds the header, and a place
+  // in the file is its address less the base.
+  var pos = alignUp(macho.headerSize + commandsSize, 16)
+  var cur = 1
+  var segStart = [0, 0, 0, 0]
+  var segEnd = [0, 0, 0, 0]
+  var segFileEnd = [0, 0, 0, 0]
+  for x in order
+    let u = outs[x]
+    let c = u.rank / 10
+    if c != cur then
+      pos = alignUp(pos, mPage)
+      cur = c
+      segStart[c] = pos
+    pos = alignUp(pos, u.align)
+    outs[x] = u with (addr: mBase + pos)
+    pos += u.size
+    if u.size > 0 then
+      segEnd[c] = pos
+      if u.name != "__bss" then segFileEnd[c] = pos
+  let segNames = ["", "__TEXT", "__DATA_CONST", "__DATA"]
+  var segs: List<MSeg> = [MSeg("__PAGEZERO", 0, mBase, 0, 0, 0, 0, [])]
+  var fileEnd = 0
+  for c in [1, 2, 3]
+    if perSeg[c] == 0 then continue
+    var secs: List<Int> = []
+    for x in shown
+      if outs[x].rank / 10 == c then secs .= push(x)
+    let filesize = if segFileEnd[c] > segStart[c]
+      then alignUp(segFileEnd[c], mPage) - segStart[c] else 0
+    segs .= push(MSeg(segNames[c], mBase + segStart[c],
+      alignUp(segEnd[c], mPage) - segStart[c], segStart[c], filesize,
+      if c == 1 then 5 else 3, if c == 2 then mReadOnly else 0, secs))
+    if filesize > 0 then fileEnd = segStart[c] + filesize
+  let linkeditOff = fileEnd
+  let linkeditVm = mBase + alignUp(pos, mPage)
+  let textSize = segs[1].filesize
+
+  // the address of each name, and of each
+  // symbol of each object
+  let gotAddr = outs[index.get("__DATA_CONST,__got") orelse 0].addr
+  let stubsAddr = outs[index.get("__TEXT,__stubs") orelse 0].addr
+  gi = 0
+  while gi < globs.size
+    let g = globs[gi]
+    var a = 0
+    if g.state == gDef then
+      a = mPlace(outs, objs[g.obj], objs[g.obj].syms[g.sym])
+    else if g.state == gImport then
+      a = if g.plt >= 0 then stubsAddr + mStub * g.plt else 0
+    else if g.state == gLinker then a = mBase
+    globs[gi] = g with (addr: a)
+    gi += 1
+  var vals: List<List<Int>> = []
+  var mvs: List<List<Bool>> = []
+  var slotOf: List<List<Int>> = []
+  oi = 0
+  while oi < objs.size
+    let o = objs[oi]
+    var v = List.repeat(0, o.syms.size)
+    var m = List.repeat(false, o.syms.size)
+    var sl = List.repeat(-1, o.syms.size)
+    var si = 1
+    while si < o.syms.size
+      let g = o.glob[si]
+      if g >= 0 then
+        v[si] = globs[g].addr
+        sl[si] = globs[g].got
+      else
+        v[si] = mPlace(outs, o, o.syms[si])
+        sl[si] = localSlot.get("{oi}:{si}") orelse -1
+      m[si] = moves(objs, globs, oi, si)
+      si += 1
+    vals .= push(v)
+    mvs .= push(m)
+    slotOf .= push(sl)
+    oi += 1
+
+  // the bytes of the segments, each section
+  // with its relocations applied
+  var img = List.repeat(0.toU8, linkeditOff)
+  var dyn: List<U8> = []
+  // only a static library of Linux adds to it
+  var late: List<U8> = []
+  for c in chunks
+    let u = outs[c.out]
+    let o = objs[c.obj]
+    let s = o.file.sections[c.sec]
+    if s.kind == elf.shtNobits or u.name == "__bss" then continue
+    let at = u.addr - mBase + c.at
+    setBytes(!img, at, s.data)
+    for ri in relas[c.obj][c.sec]
+      relocate(!img, !dyn, !late, o.file, o.file.sections[ri], at,
+        u.addr + c.at, bits(s.size), true,
+        bits(s.flags) & 1 != 0, true, vals[c.obj], mvs[c.obj],
+        slotOf[c.obj], gotAddr, false, [], Tls(0, 0),
+        "{o.name}, {s.name}")
+        on bad(e) => exit bad(e)
+  // a stub for each imported function: a jump
+  // through its pointer
+  k = 0
+  while k < stubs.size
+    let slot = gotAddr + 8 * globs[stubs[k]].got
+    let p = stubsAddr + mStub * k
+    let page = armField(akAdrPage, slot, p) on bad(t) =>
+      exit bad(LinkError("a stub: {t}", []))
+    // adrp x16; ldr x16, [x16]; br x16
+    set(!img, p - mBase, 0x90000010 | page, 4)
+    set(!img, p - mBase + 4, 0xf9400210 | ((slot & 4095) >> 3 << 10), 4)
+    set(!img, p - mBase + 8, 0xd61f0200, 4)
+    k += 1
+
+  // the addresses that dyld sets: those the
+  // relocations found, and the pointers
+  var fixes: List<MFix> = []
+  let db = Bytes(dyn)
+  k = 0
+  while k + 24 <= db.size
+    fixes .= push(MFix(num(db, k, 8), false, num(db, k + 16, 8)))
+    k += 24
+  k = 0
+  while k < slots.size
+    let sl = slots[k]
+    let at = gotAddr + 8 * k
+    if sl.glob >= 0 and globs[sl.glob].state == gImport then
+      fixes .= push(MFix(at, true, globs[sl.glob].dyn))
+    else
+      var a = 0
+      var mv = false
+      if sl.glob >= 0 then
+        let g = globs[sl.glob]
+        a = g.addr
+        mv = g.state != gZero and (g.state != gDef or
+          objs[g.obj].syms[g.sym].section != elf.shnAbs)
+      else
+        a = vals[sl.obj][sl.sym]
+        mv = mvs[sl.obj][sl.sym]
+      if mv then fixes .= push(MFix(at, false, a))
+      else set(!img, at - mBase, a, 8)
+    k += 1
+  fixes = fixes.sortBy(f => f.addr)
+  // each one holds how far the next of its
+  // page is, in steps of 4 bytes
+  let dataFrom = if segs.size > 2 then segs[2].vm else linkeditVm
+  k = 0
+  while k < fixes.size
+    let f = fixes[k]
+    if f.addr < dataFrom or f.addr + 8 > mBase + linkeditOff then
+      exit bad(LinkError("an address to set at start is not in the program's data", []))
+    if f.addr % 4 != 0 then
+      exit bad(LinkError("an address to set at start is not at a multiple of 4", []))
+    var next = 0
+    if k + 1 < fixes.size then
+      let g = fixes[k + 1]
+      // a segment starts a page, so the same
+      // page is the same segment
+      if (g.addr - mBase) / mPage == (f.addr - mBase) / mPage then
+        next = (g.addr - f.addr) / 4
+    var word = next << 51
+    if f.bind then word = word | mBind | f.value
+    else
+      if f.value < 0 or f.value >= (1 << 36) then
+        exit bad(LinkError("an address to set at start is out of reach", []))
+      word = word | f.value
+    set(!img, f.addr - mBase, word, 8)
+    k += 1
+
+  // the symbols: those the objects define in
+  // the program, the two it gives others, and
+  // the imports
+  var localSyms: List<macho.Symbol> = []
+  var starts: List<Int> = []
+  oi = 0
+  while oi < objs.size
+    let o = objs[oi]
+    var si = 1
+    while si < o.syms.size
+      let s = o.syms[si]
+      si += 1
+      if s.name == "" or s.kind == elf.sttSection
+          or s.kind == elf.sttFile or s.name.startsWith("$")
+          or s.name.startsWith(".L") then continue
+      let g = o.glob[si - 1]
+      if g >= 0 then
+        let d = globs[g]
+        if d.state != gDef or d.obj != oi or d.sym != si - 1
+            or g == eg then continue
+      let sec = bits(s.section)
+      if sec <= 0 or sec >= o.out.size or o.out[sec] < 0
+          or number[o.out[sec]] == 0 then continue
+      let a = mPlace(outs, o, s)
+      // the starts of functions stay without
+      // the names
+      if job.symbols then
+        localSyms .= push(macho.Symbol("_" + s.name, macho.nSect,
+          number[o.out[sec]].wrapU8, 0, a.wrapU64))
+      if outs[o.out[sec]].rank == 10 then starts .= push(a)
+    oi += 1
+  let entryAddr = globs[eg].addr
+  starts .= push(entryAddr)
+  var syms = localSyms
+  // REFERENCED_DYNAMICALLY: `strip` keeps it
+  syms .= push(macho.Symbol("__mh_execute_header",
+    macho.nSect | macho.nExt, 1, 0x10, mBase.wrapU64))
+  syms .= push(macho.Symbol(entryName, macho.nSect | macho.nExt,
+    number[index.get("__TEXT,__text") orelse 0].wrapU8, 0,
+    entryAddr.wrapU64))
+  var importNames: List<(Str, Int)> = []
+  for g in imports
+    let ord = (libs.indexOf(globs[g].lib) orelse 0) + 1
+    syms .= push(macho.Symbol("_" + globs[g].name,
+      macho.nUndf | macho.nExt, 0, (ord << 8).wrapU16, 0))
+    importNames .= push(("_" + globs[g].name, ord))
+  var strings: List<U8> = [0x20.toU8, 0.toU8]
+  var nameAt: List<U32> = []
+  for s in syms
+    nameAt .= push(strings.size.wrapU32)
+    putText0(!strings, s.name)
+  padAlign(!strings, 8)
+  // the stubs and the pointers name their
+  // imports through the indirect symbols
+  let firstImport = localSyms.size + 2
+  var indirect: List<U8> = []
+  for g in stubs
+    put(!indirect, firstImport + globs[g].dyn, 4)
+  for sl in slots
+    if sl.glob >= 0 and globs[sl.glob].state == gImport then
+      put(!indirect, firstImport + globs[sl.glob].dyn, 4)
+    else put(!indirect, 0x80000000, 4)
+  // where each function starts, as steps from
+  // the start of the program
+  var funcs: List<U8> = []
+  var last = mBase
+  for a in starts.sort()
+    if a == last then continue
+    putUleb(!funcs, a - last)
+    last = a
+  funcs .= push(0.toU8)
+  padAlign(!funcs, 8)
+
+  // the tables of `__LINKEDIT`, in the order
+  // dyld wants them
+  segs .= push(MSeg("__LINKEDIT", linkeditVm, 0, linkeditOff, 0, 1, 0, []))
+  let fixups = mFixups(segs, fixes, importNames)
+  let exports = mExports(entryName, entryAddr - mBase) on bad(t) =>
+    exit bad(LinkError(t, []))
+  var le: List<U8> = []
+  let fixupsAt = linkeditOff
+  putBytes(!le, fixups)
+  let exportsAt = linkeditOff + le.size
+  putBytes(!le, exports)
+  let funcsAt = linkeditOff + le.size
+  for x in funcs
+    le .= push(x)
+  let dataInCodeAt = linkeditOff + le.size
+  let symAt = linkeditOff + le.size
+  putBytes(!le, macho.symbolBytes(syms, nameAt))
+  let indirectAt = linkeditOff + le.size
+  for x in indirect
+    le .= push(x)
+  padAlign(!le, 8)
+  let stringsAt = linkeditOff + le.size
+  for x in strings
+    le .= push(x)
+  padAlign(!le, 16)
+  let signAt = linkeditOff + le.size
+  let ident = baseName(job.output)
+  let signSize = signatureSize(signAt, ident)
+  let linkeditSize = le.size + signSize
+  segs[segs.size - 1] = segs[segs.size - 1] with (
+    vmsize: alignUp(linkeditSize, mPage), filesize: linkeditSize)
+
+  // the load commands
+  var cmds: List<macho.Command> = []
+  for g in segs
+    var secs: List<macho.Section> = []
+    for x in g.secs
+      let u = outs[x]
+      let zero = u.name == "__bss"
+      secs .= push(macho.Section(u.name, u.seg, u.addr.wrapU64,
+        u.size.wrapU64, if zero then 0 else (u.addr - mBase).wrapU32,
+        log2(u.align).wrapU32, 0, u.flags.wrapU32, u.r1.wrapU32,
+        u.r2.wrapU32, 0, b"", []))
+    cmds .= push(macho.CmdSegment(macho.Segment(g.name, g.vm.wrapU64,
+      g.vmsize.wrapU64, g.off.wrapU64, g.filesize.wrapU64,
+      g.prot.wrapU32, g.prot.wrapU32, g.flags.wrapU32, secs)))
+  cmds .= push(mTable(macho.lcDyldChainedFixups, fixupsAt, fixups.size))
+  cmds .= push(mTable(macho.lcDyldExportsTrie, exportsAt, exports.size))
+  var st: List<U8> = []
+  put(!st, symAt, 4)
+  put(!st, syms.size, 4)
+  put(!st, stringsAt, 4)
+  put(!st, strings.size, 4)
+  cmds .= push(macho.CmdOther(macho.lcSymtab, Bytes(st)))
+  cmds .= push(macho.CmdDysymtab(macho.Dysymtab(0,
+    localSyms.size.wrapU32, localSyms.size.wrapU32, 2,
+    firstImport.wrapU32, imports.size.wrapU32, 0, 0, 0, 0, 0, 0,
+    indirectAt.wrapU32, (indirect.size / 4).wrapU32, 0, 0, 0, 0)))
+  cmds .= push(mNamed(macho.lcLoadDylinker, [12], mDyld))
+  var uuidAt = macho.headerSize + 8
+  for c in cmds
+    uuidAt += mCommandSize(c)
+  cmds .= push(macho.CmdOther(macho.lcUuid, Bytes(List.repeat(0.toU8, 16))))
+  cmds .= push(macho.CmdBuild(macho.BuildVersion(macho.platformMacos,
+    macho.macos11, macho.macos11, [])))
+  var mn: List<U8> = []
+  put(!mn, entryAddr - mBase, 8)
+  put(!mn, job.stack, 8)
+  cmds .= push(macho.CmdOther(macho.lcMain, Bytes(mn)))
+  for l in libs
+    // a time of 2, as every linker writes it,
+    // then the two versions: none is asked of a
+    // library that the program names
+    let own = l == cLibrary(job.target)
+    cmds .= push(mNamed(macho.lcLoadDylib,
+      [24, 2, if own then mSystemVersion else 0,
+        if own then 0x10000 else 0], l))
+  cmds .= push(mTable(macho.lcFunctionStarts, funcsAt, funcs.size))
+  cmds .= push(mTable(macho.lcDataInCode, dataInCodeAt, 0))
+  cmds .= push(mTable(macho.lcCodeSignature, signAt, signSize))
+  var size = 0
+  for c in cmds
+    size += mCommandSize(c)
+  if size != commandsSize then
+    exit bad(LinkError("the linker counted {commandsSize} bytes of load commands and wrote {size}", []))
+  let head = macho.write(macho.File(macho.cpuTypeArm64,
+    macho.cpuSubtypeArm64All, macho.mhExecute, mFlags, 0,
+    size.wrapU32, cmds, [], macho.headerSize + size))
+  setBytes(!img, 0, head)
+
+  // the program's number is made from the
+  // hashes of its bytes, so the same objects
+  // give the same one; then the piece that
+  // holds it is hashed again, and the file
+  // signed
+  let body = Bytes(img) + Bytes(le)
+  var hashes = pageHashes(body)
+  var all: List<U8> = []
+  for h in hashes
+    putBytes(!all, h)
+  var uuid = crypto.sha256(Bytes(all))[0..16].toList
+  uuid[6] = ((uuid[6].toInt & 0x0f) | 0x30).toU8
+  uuid[8] = ((uuid[8].toInt & 0x3f) | 0x80).toU8
+  let pg = uuidAt / signPage
+  let pgEnd = if (pg + 1) * signPage < body.size
+    then (pg + 1) * signPage else body.size
+  var piece = body[pg * signPage..pgEnd].toList
+  if uuidAt + 16 > pgEnd then
+    exit bad(LinkError("the program's number lies over two pieces of the signature", []))
+  setBytes(!piece, uuidAt - pg * signPage, Bytes(uuid))
+  hashes[pg] = crypto.sha256(Bytes(piece))
+  body[0..uuidAt] + Bytes(uuid) + body[uuidAt + 16..body.size]
+    + signature(hashes, signAt, ident, textSize)

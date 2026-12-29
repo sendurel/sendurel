@@ -1,0 +1,417 @@
+// compiler/link/src/link/resolve.sndl
+// The first half of the own linker for Linux:
+// the objects of a link read, and each name
+// that is not local given its one definition.
+// A member of an archive is read only when a
+// name needs it.
+
+import sndl/elf
+import sndl/elf { File, Symbol }
+
+// An object of a link. `glob[i]` is the
+// place of symbol `i` among the names of the
+// link, or -1 for a local one. `out[s]` is
+// the output section that section `s` goes
+// into, or -1, and `at[s]` its offset there;
+// the layout fills both. `lib` says that it
+// is a member of a static library of the
+// program, which another compiler wrote, and
+// `drop` which of its sections are left out as
+// second copies; an empty list drops none.
+data Obj = (
+  name: Str,
+  file: File,
+  syms: List<Symbol>,
+  glob: List<Int>,
+  out: List<Int>,
+  at: List<Int>,
+  lib: Bool = false,
+  drop: List<Bool> = [],
+)
+
+// A name of the link that is not local.
+// `state` says what it is; a defined one is
+// symbol `sym` of object `obj`. `weak` says
+// its definition may be replaced, `strong`
+// that some use of it is not weak. `got` and
+// `plt` are its slot and its stub, or -1.
+// An imported name has its library and
+// version, and `dyn`, its place in the
+// table of dynamic symbols. A common symbol
+// has the largest size and alignment that an
+// object asks for.
+data Glob = (
+  name: Str,
+  state: Int,
+  obj: Int,
+  sym: Int,
+  weak: Bool,
+  strong: Bool,
+  addr: Int,
+  got: Int,
+  plt: Int,
+  lib: Str,
+  version: Str,
+  dyn: Int,
+  size: Int = 0,
+  align: Int = 0,
+)
+
+// no definition yet
+let gUndef: Int = 0
+// defined by an object
+let gDef: Int = 1
+// defined by the linker
+let gLinker: Int = 2
+// defined by a shared library
+let gImport: Int = 3
+// used only weakly and not defined: zero
+let gZero: Int = 4
+// a common symbol, which gets its memory once
+// every object is read
+let gCommon: Int = 5
+
+let shnCommon: Int = 0xfffffff2
+let shtGroup: Int = 17
+// a variable of a thread, and a function that
+// the program picks when it starts
+let sttTls: Int = 6
+let sttIfunc: Int = 10
+
+// The names that the linker defines, when
+// an object uses them.
+let ownNames: List<Str> = ["_DYNAMIC",
+  "_GLOBAL_OFFSET_TABLE_", "__ehdr_start",
+  "__executable_start", "__init_array_start",
+  "__init_array_end", "__fini_array_start",
+  "__fini_array_end", "__preinit_array_start",
+  "__preinit_array_end", "__bss_start", "_edata",
+  "_end", "_etext", "__dso_handle",
+  "_TLS_MODULE_BASE_"]
+
+// The processor of a program of ELF, by the
+// name an error gives it.
+fn machineName(m: U16): Str =
+  if m == elf.emAarch64 then "ARM64" else "x86-64"
+
+// Reads an object and adds it to the link:
+// each of its names that is not local joins
+// the names, and a definition takes the
+// place of a weak one or of none. Two
+// definitions that are not weak stop the
+// link. A definition takes the place of a
+// common symbol too, and a common symbol that
+// of a weak definition. `groups` has the names
+// of the groups of sections kept so far: a
+// second group of a name is left out, and what
+// it defines comes from the first.
+fn addObject(objs: !List<Obj>, globs: !List<Glob>,
+             index: !Map<Str, Int>, groups: !Set<Str>, name: Str,
+             b: Bytes, machine: U16, lib: Bool = false) | bad: LinkError =
+  if lib and b.size >= 4 and num(b, 0, 4) == 0xdec04342 then
+    exit bad(LinkError("{name}: the library is built with -flto; "
+      + "build it without", []))
+  let f0 = elf.read(b) on bad(e) =>
+    exit bad(LinkError("{name}: {e.text}", []))
+  if f0.kind != elf.etRel or f0.machine != machine
+      or f0.ident[4].toInt != 2 or f0.ident[5].toInt != 1 then
+    exit bad(LinkError("{name}: not an object of {machineName(machine)}", []))
+  let syms = elf.symbols(f0)
+  let drop = droppedOf(f0, syms, !groups)
+  let f = if drop.isEmpty then f0 else withoutFrames(f0, syms, drop)
+  let oi = objs.size
+  var glob = List.repeat(-1, syms.size)
+  var i = 1
+  while i < syms.size
+    let s = syms[i]
+    if bits(s.kind) == sttIfunc and s.section != elf.shnUndef then
+      exit bad(LinkError("{name}: {s.name} is an ifunc, a function that the "
+        + "program picks when it starts, which is not linked", []))
+    if lib and s.name == "__gnu_lto_slim" then
+      exit bad(LinkError("{name}: the library is built with -flto; "
+        + "build it without", []))
+    if s.bind == elf.stbLocal then
+      i += 1
+      continue
+    let weak = s.bind == elf.stbWeak
+    var gi = index.get(s.name) orelse -1
+    if gi < 0 then
+      gi = globs.size
+      globs .= push(Glob(s.name, gUndef, -1, 0, false,
+        false, 0, -1, -1, "", "", 0))
+      index = index with [s.name: gi]
+    glob[i] = gi
+    let g = globs[gi]
+    let sec = bits(s.section)
+    if s.section == elf.shnUndef or (sec < drop.size and drop[sec]) then
+      if not weak and not g.strong then
+        globs[gi] = g with (strong: true)
+    else if sec == shnCommon then
+      if bits(s.kind) == sttTls then
+        exit bad(LinkError("{name}: {s.name} is a common variable of a "
+          + "thread; build the library with -fno-common", []))
+      if g.state == gUndef or (g.state == gDef and g.weak) then
+        globs[gi] = g with (state: gCommon, obj: -1, sym: 0,
+          weak: false, size: bits(s.size), align: bits(s.value))
+      else if g.state == gCommon then
+        globs[gi] = g with (size: larger(g.size, bits(s.size)),
+          align: larger(g.align, bits(s.value)))
+    else if sec >= 0xffffff00 and s.section != elf.shnAbs then
+      exit bad(LinkError("{name}: {s.name} is in no section that is linked", []))
+    else
+      if (g.state != gDef and (g.state != gCommon or not weak))
+          or (g.weak and not weak) then
+        globs[gi] = g with (state: gDef, obj: oi, sym: i,
+          weak: weak)
+      else if not weak and not g.weak then
+        let first = if g.obj < objs.size then objs[g.obj].name else name
+        exit bad(LinkError("{s.name} is defined twice: in {first} and in {name}", []))
+    i += 1
+  objs .= push(Obj(name, f, syms, glob, [], [], lib, drop))
+
+// The sections of an object that are in a group
+// whose name has come before, by section, or no
+// list when there is none. C++ writes a group
+// for what several files may each hold: an
+// inline function, a template.
+fn droppedOf(f: File, syms: List<Symbol>, groups: !Set<Str>)
+    : List<Bool> =
+  var drop: List<Bool> = []
+  for s in f.sections
+    // the flag 1 is GRP_COMDAT; a group without
+    // it is kept each time
+    if bits(s.kind) != shtGroup or s.data.size < 4
+        or num(s.data, 0, 4) & 1 == 0 then continue
+    let si = bits(s.info)
+    if si >= syms.size then continue
+    let sy = syms[si]
+    let at = bits(sy.section)
+    let name = if sy.name == "" and at < f.sections.size
+      then f.sections[at].name else sy.name
+    if not groups.has(name) then
+      groups .= add(name)
+      continue
+    if drop.isEmpty then drop = List.repeat(false, f.sections.size)
+    var k = 4
+    while k + 4 <= s.data.size
+      let m = num(s.data, k, 4)
+      if m < drop.size then drop[m] = true
+      k += 4
+  // the relocations of a section go with it
+  if not drop.isEmpty then
+    for (i, s) in f.sections.indexed
+      let to = bits(s.info)
+      if s.kind == elf.shtRela and to < drop.size and drop[to] then
+        drop[i] = true
+  drop
+
+// The object with no frame for the functions
+// left out: the entry in `.eh_frame` of each,
+// which is in no group, covers no bytes.
+fn withoutFrames(f: File, syms: List<Symbol>, drop: List<Bool>): File =
+  var secs = f.sections
+  for rs in f.sections
+    let to = bits(rs.info)
+    if rs.kind != elf.shtRela or to >= secs.size
+        or secs[to].name != ".eh_frame" then continue
+    var b: List<U8> = []
+    putBytes(!b, secs[to].data)
+    // the places of the entries' starts
+    var starts: Set<Int> = Set([])
+    var at = 0
+    while at + 16 <= b.size
+      let len = s32(b, at)
+      if len < 0 then break
+      if len > 0 and s32(b, at + 4) != 0 then starts .= add(at + 8)
+      at += 4 + len
+    for r in elf.relocations(f, rs)
+      let off = bits(r.offset)
+      let si = bits(r.symbol)
+      if not starts.has(off) or si >= syms.size then continue
+      let sec = bits(syms[si].section)
+      if sec < drop.size and drop[sec] then set(!b, off + 4, 0, 4)
+    secs[to] = secs[to] with (data: Bytes(b))
+  f with (sections: secs)
+
+// Gives the common symbols their memory: an
+// object of one section for each.
+fn placeCommons(objs: !List<Obj>, globs: !List<Glob>,
+                index: !Map<Str, Int>, groups: !Set<Str>, machine: U16)
+    | bad: LinkError =
+  var parts: List<elf.Part> = []
+  var syms: List<Symbol> = []
+  for (gi, g) in globs.indexed
+    if g.state != gCommon then continue
+    parts .= push(elf.Part(".bss." + g.name, elf.shtNobits,
+      elf.shfAlloc | elf.shfWrite, g.align.wrapU64, b"",
+      g.size.wrapU64, []))
+    syms .= push(Symbol(g.name, 0, g.size.wrapU64, elf.stbGlobal,
+      elf.sttObject, 0, parts.size.wrapU32))
+  if parts.isEmpty then return
+  for s in syms
+    let gi = index.get(s.name) orelse continue
+    globs[gi] = globs[gi] with (state: gUndef)
+  addObject(!objs, !globs, !index, !groups, "the common symbols",
+    elf.write(elf.object(parts, syms, machine)), machine)
+    on bad(e) => exit bad(e)
+
+// A static library of a link: its name in a
+// message, its bytes, its table of long names,
+// the header of the member that defines each
+// name, and whether it is the program's own
+// and not the C library.
+data Shelf = (
+  name: Str,
+  data: Bytes,
+  longs: Bytes,
+  names: Map<Str, Int>,
+  lib: Bool,
+)
+
+fn shelfOf(name: Str, b: Bytes, lib: Bool): Shelf | bad: LinkError =
+  let names = libraryIndex(name, b) on bad(e) => exit bad(e)
+  Shelf(name, b, libraryLongNames(b), names, lib)
+
+// The index of an archive: each name with
+// the offset of the header of the member
+// that defines it. The first member that
+// defines a name keeps it.
+fn libraryIndex(name: Str, b: Bytes): Map<Str, Int>
+    | bad: LinkError =
+  var out: Map<Str, Int> = [:]
+  let x = indexPlace(b) on bad(e) =>
+    exit bad(LinkError("{name}: {e.text}", []))
+  var p = x.names
+  var k = 0
+  while k < x.count and p < x.end
+    let s = cstr(b, p)
+    if not out.has(s) then
+      out = out with [s: numBig(b, x.from + x.width * k, x.width)]
+    p += s.byteSize + 1
+    k += 1
+  out
+
+// The table of long names of an archive, or
+// no bytes when it has none.
+fn libraryLongNames(b: Bytes): Bytes =
+  var at = 8
+  var k = 0
+  while k < 2 and at + 60 <= b.size
+    let size = decimal(field(b, at + 48, 10))
+      on bad(t) => return b""
+    if field(b, at, 16) == "//" then
+      return b[at + 60..at + 60 + size]
+    at = at + 60 + size + size % 2
+    k += 1
+  b""
+
+// The member whose header is at `at`: its
+// name and its bytes.
+fn libraryMember(l: Shelf, at: Int)
+    : (Str, Bytes) | bad: LinkError =
+  let b = l.data
+  if at < 8 or at + 60 > b.size then
+    exit bad(LinkError("{l.name}: the index names no member", []))
+  let size = decimal(field(b, at + 48, 10))
+    on bad(t) => exit bad(LinkError("{l.name}: {t}", []))
+  if at + 60 + size > b.size then
+    exit bad(LinkError("{l.name}: a member runs past the end", []))
+  var name = field(b, at, 16)
+  if name.startsWith("/") then
+    let off = decimal(name[1..name.byteSize]) on bad(t) => 0
+    name = longName(l.longs, off)
+  else if name.endsWith("/") then
+    name = name[0..name.byteSize - 1]
+  (name, b[at + 60..at + 60 + size])
+
+// Takes from the archives each member that
+// defines a name used and not yet defined,
+// until no more is needed. The first archive
+// that defines a name gives it. A name that is
+// only used weakly takes no member.
+fn takeMembers(objs: !List<Obj>, globs: !List<Glob>,
+               index: !Map<Str, Int>, groups: !Set<Str>,
+               shelves: List<Shelf>, machine: U16) | bad: LinkError =
+  var taken: Set<(Int, Int)> = Set([])
+  var again = true
+  while again
+    again = false
+    var gi = 0
+    while gi < globs.size
+      let g = globs[gi]
+      if g.state == gUndef and g.strong then
+        var li = 0
+        while li < shelves.size and not shelves[li].names.has(g.name)
+          li += 1
+        let at = if li == shelves.size then -1
+          else shelves[li].names.get(g.name) orelse -1
+        if at >= 0 and not taken.has((li, at)) then
+          taken .= add((li, at))
+          let l = shelves[li]
+          let (name, data) = libraryMember(l, at)
+            on bad(e) => exit bad(e)
+          addObject(!objs, !globs, !index, !groups,
+            "{l.name}({name})", data, machine, l.lib)
+            on bad(e) => exit bad(e)
+          again = true
+      gi += 1
+
+// Gives each name that no object defines
+// its place: the linker's own, a name of a
+// system library from `table`, or zero for
+// one used only weakly. The others are
+// missing, and are returned. In a program for
+// glibc a name that a member of a static
+// library uses comes from the C library, though
+// the table does not have it.
+fn settle(globs: !List<Glob>, table: List<SystemName>,
+          dynamic: Bool, hasDynamic: Bool, objs: List<Obj>,
+          arm: Bool): List<Str> =
+  var missing: List<Str> = []
+  // the names that a static library uses
+  var byLib: Set<Int> = Set([])
+  // the sections whose names can be in one of C
+  var named: Set<Str> = Set([])
+  for o in objs
+    if not o.lib then continue
+    for g in o.glob
+      if g >= 0 then byLib .= add(g)
+    for s in o.file.sections
+      named .= add(s.name)
+  var gi = 0
+  while gi < globs.size
+    let g = globs[gi]
+    if g.state == gUndef then
+      var found = false
+      let part = boundOf(g.name)
+      if (ownNames.has(g.name) and
+          (g.name != "_DYNAMIC" or hasDynamic))
+          or (part != "" and named.has(part)) then
+        globs[gi] = g with (state: gLinker)
+        found = true
+      if not found and dynamic then
+        for s in table
+          if s.name == g.name then
+            globs[gi] = g with (state: gImport,
+              lib: s.library, version: s.version)
+            found = true
+            break
+      if not found and dynamic and byLib.has(gi)
+          and not notInGlibc(g.name) then
+        globs[gi] = g with (state: gImport, lib: "libc.so.6",
+          version: if arm then "" else changedVersion(g.name))
+        found = true
+      if not found then
+        if g.strong then missing .= push(g.name)
+        else globs[gi] = g with (state: gZero)
+    gi += 1
+  missing
+
+// The section that a name marks an end of, as
+// `__start_set` and `__stop_set` do those of the
+// section `set`, or "" for another name.
+fn boundOf(name: Str): Str =
+  for p in ["__start_", "__stop_"]
+    if name.startsWith(p) then
+      return name[p.byteSize..name.byteSize]
+  ""
