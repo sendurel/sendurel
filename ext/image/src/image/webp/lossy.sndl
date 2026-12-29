@@ -1,0 +1,500 @@
+// ext/image/src/image/webp/lossy.sndl
+// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-FileCopyrightText: 2010 Google Inc.
+//
+// The pixels of a WebP file with loss, which are one
+// whole picture of a VP8 film (RFC 6386). It goes by
+// squares of 16 by 16 pixels: each is guessed from
+// the pixels around it, and what the guess missed is
+// added.
+
+import image { ImageError }
+
+// What the start of the picture says.
+data Lossy = (width: Int, height: Int,
+              // where the first part begins and ends
+              from: Int, end: Int)
+
+fn frame(data: Bytes, from: Int, end: Int): Lossy
+    | bad: ImageError =
+  if end - from < 10 then exit bad(Truncated)
+  let tag = data[from].toInt
+    | (data[from + 1].toInt << 8)
+    | (data[from + 2].toInt << 16)
+  if tag & 1 != 0 or (tag >> 1) & 7 > 3
+      or (tag >> 4) & 1 == 0
+      or data[from + 3..from + 6] != b"\x9D\x01\x2A"
+      then exit bad(Corrupt(
+        "a WebP picture that does not start as one"))
+  let width = (data[from + 6].toInt
+    | (data[from + 7].toInt << 8)) & 0x3FFF
+  let height = (data[from + 8].toInt
+    | (data[from + 9].toInt << 8)) & 0x3FFF
+  if width == 0 or height == 0 then
+    exit bad(Corrupt(
+      "a WebP file with a side of nothing"))
+  let size = tag >> 5
+  Lossy(width, height, from + 10, from + 10 + size)
+
+// One of light and two of color, each with a row
+// above it and a column to its left, from which the
+// first guesses are made.
+data Planes = (
+  // the bytes from one row to the next
+  wide: Int,
+  narrow: Int,
+  // where the first sample of each is
+  y: Int,
+  u: Int,
+  v: Int,
+  size: Int,
+)
+
+fn planes(across: Int, down: Int): Planes =
+  let wide = across * 16 + 1
+  let narrow = across * 8 + 1
+  let u = wide * (down * 16 + 1)
+  let v = u + narrow * (down * 8 + 1)
+  Planes(wide, narrow, wide + 1, u + narrow + 1,
+    v + narrow + 1, v + narrow * (down * 8 + 1))
+
+// what a number of a block is multiplied by, for the
+// first one and the others: of light, of the first
+// numbers of light, and of color
+data Steps = (y0: Int, y: Int, z0: Int, z: Int,
+              c0: Int, c: Int)
+
+fn within(v: Int, most: Int): Int =
+  if v < 0 then 0 else if v > most then most else v
+
+// Reads the samples of a picture.
+fn lossy(data: Bytes, f: Lossy, end: Int)
+    : Array<U8> | bad: ImageError =
+  if f.end > end then exit bad(Truncated)
+  let across = (f.width + 15) >> 4
+  let down = (f.height + 15) >> 4
+  var c = coder(f.from, f.end)
+  // the kind of colors, and whether they need a cut
+  let _ = bits(data, !c, 2)
+
+  // squares are in up to 4 groups with a quality and
+  // a smoothing of their own
+  let grouped = bits(data, !c, 1) == 1
+  var mapped = false
+  var whole = false
+  var qualities = List.repeat(0, 4)
+  var levels = List.repeat(0, 4)
+  var groupChances = List.repeat(255, 3)
+  if grouped then
+    mapped = bits(data, !c, 1) == 1
+    if bits(data, !c, 1) == 1 then
+      whole = bits(data, !c, 1) == 1
+      for i in 0..4
+        qualities[i] = maybe(data, !c, 7)
+      for i in 0..4
+        levels[i] = maybe(data, !c, 6)
+    if mapped then
+      for i in 0..3
+        if bits(data, !c, 1) == 1 then
+          groupChances[i] = bits(data, !c, 8)
+
+  let simple = bits(data, !c, 1) == 1
+  let level = bits(data, !c, 6)
+  let sharpness = bits(data, !c, 3)
+  // what is added to the level, for a whole picture
+  // and for a square in 16 pieces
+  var forAll = 0
+  var forPieces = 0
+  let moved = bits(data, !c, 1) == 1
+  if moved and bits(data, !c, 1) == 1 then
+    for i in 0..8
+      let v = maybe(data, !c, 6)
+      if i == 0 then forAll = v
+      if i == 4 then forPieces = v
+
+  // the rows of squares are in 1 to 8 parts, by turns
+  let n = 1 << bits(data, !c, 2)
+  var from = f.end + 3 * (n - 1)
+  if from > end then exit bad(Truncated)
+  var coders: List<Coder> = []
+  for i in 0..n
+    let at = f.end + 3 * i
+    let size = if i == n - 1 then end - from
+      else data[at].toInt
+      | (data[at + 1].toInt << 8)
+      | (data[at + 2].toInt << 16)
+    if size > end - from then exit bad(Truncated)
+    coders .= push(coder(from, from + size))
+    from += size
+
+  let quality = bits(data, !c, 7)
+  let dy0 = maybe(data, !c, 4)
+  let dz0 = maybe(data, !c, 4)
+  let dz = maybe(data, !c, 4)
+  let dc0 = maybe(data, !c, 4)
+  let dc = maybe(data, !c, 4)
+  let steps = (0..4).map(i =>
+    let q = if not grouped then quality
+      else if whole then qualities[i]
+      else quality + qualities[i]
+    Steps(firstSteps[within(q + dy0, 127)],
+      otherSteps[within(q, 127)],
+      firstSteps[within(q + dz0, 127)] * 2,
+      larger(8,
+        otherSteps[within(q + dz, 127)] * 155 / 100),
+      firstSteps[within(q + dc0, 117)],
+      otherSteps[within(q + dc, 127)])).toList
+  let smooth = (0..8).map(i =>
+    let g = i / 2
+    let l = if not grouped then level
+      else if whole then levels[g]
+      else level + levels[g]
+    smoothing(within(l
+      + (if moved then forAll else 0)
+      + (if moved and i % 2 == 1 then forPieces
+        else 0), 63), sharpness)).toList
+
+  // whether later pictures keep the chances
+  let _ = bits(data, !c, 1)
+  var chances = Array<U8>(1056)
+  for i in 0..1056
+    chances[i] = (if bit(data, !c, changeChances[i])
+      == 1 then bits(data, !c, 8)
+      else numberChances[i]).toU8
+  let skips = bits(data, !c, 1) == 1
+  let skipChance = if skips then bits(data, !c, 8)
+    else 0
+
+  let p = planes(across, down)
+  var out = Array<U8>(p.size)
+  border(&out, 0, p.wide, across * 16, down * 16)
+  border(&out, p.u - p.narrow - 1, p.narrow,
+    across * 8, down * 8)
+  border(&out, p.v - p.narrow - 1, p.narrow,
+    across * 8, down * 8)
+  // how each square is smoothed, and whether inside
+  // it too
+  var how = Array<U8>(across * down)
+  // the guesses of the pieces above, and to the left
+  var above = Array<U8>(across * 4)
+  var left = Array<U8>(4)
+  // whether the blocks above and to the left have
+  // numbers: 4 of light, 2 and 2 of color, and the
+  // first numbers of light
+  var topHas = Array<Bool>(across * 9)
+  var leftHas = Array<Bool>(9)
+  var numbers = Array<Int>(400)
+  var modes = Array<U8>(16)
+  var corner = Array<U8>(4)
+  for y in 0..down
+    var t = coders[y & (n - 1)]
+    for i in 0..4
+      left[i] = 0
+    for i in 0..9
+      leftHas[i] = false
+    for x in 0..across
+      let group = if not mapped then 0
+        else if bit(data, !c, groupChances[0]) == 0
+            then bit(data, !c, groupChances[1])
+        else 2 + bit(data, !c, groupChances[2])
+      var empty = skips
+        and bit(data, !c, skipChance) == 1
+      let pieces = bit(data, !c, 145) == 0
+      var mode = 0
+      if pieces then
+        for j in 0..4
+          for i in 0..4
+            let g = guessOf(data, !c,
+              above[x * 4 + i].toInt, left[j].toInt)
+            above[x * 4 + i] = g.toU8
+            left[j] = g.toU8
+            modes[j * 4 + i] = g.toU8
+      else
+        mode = if bit(data, !c, 156) == 1 then
+            (if bit(data, !c, 128) == 1 then 1
+              else 3)
+          else if bit(data, !c, 163) == 1 then 2
+          else 0
+        for i in 0..4
+          above[x * 4 + i] = mode.toU8
+          left[i] = mode.toU8
+      let hue = if bit(data, !c, 142) == 0 then 0
+        else if bit(data, !c, 114) == 0 then 2
+        else if bit(data, !c, 183) == 1 then 1
+        else 3
+
+      if empty then
+        for i in 0..(if pieces then 8 else 9)
+          topHas[x * 9 + i] = false
+          leftHas[i] = false
+      else
+        for i in 0..400
+          numbers[i] = 0
+        empty = not readNumbers(data, !t, &chances,
+          steps[group], pieces, &topHas, x * 9,
+          &leftHas, &numbers)
+
+      let at = p.y + (y * p.wide + x) * 16
+      if pieces then
+        // the four samples to the right of the row
+        // above count for all rows of pieces
+        for i in 0..4
+          corner[i] = if y == 0 then 127
+            else if x == across - 1 then
+              out[at - p.wide + 15]
+            else out[at - p.wide + 16 + i]
+        for i in 0..16
+          let to = at + (i >> 2) * 4 * p.wide
+            + (i & 3) * 4
+          guessPiece(modes[i].toInt, &out, to,
+            p.wide, i & 3 == 3, &corner)
+          if not empty then
+            add(&numbers, i * 16, &out, to, p.wide)
+      else
+        guess(mode, &out, at, p.wide, 16, x > 0,
+          y > 0)
+        if not empty then
+          for i in 0..16
+            add(&numbers, i * 16, &out,
+              at + (i >> 2) * 4 * p.wide
+              + (i & 3) * 4, p.wide)
+      for k in 0..2
+        let to = (if k == 0 then p.u else p.v)
+          + (y * p.narrow + x) * 8
+        guess(hue, &out, to, p.narrow, 8, x > 0,
+          y > 0)
+        if not empty then
+          for i in 0..4
+            add(&numbers, (16 + k * 4 + i) * 16,
+              &out, to + (i >> 1) * 4 * p.narrow
+              + (i & 1) * 4, p.narrow)
+      how[y * across + x] = (group * 4
+        + (if pieces then 2 else 0)
+        + (if pieces or not empty then 1 else 0))
+        .toU8
+    coders[y & (n - 1)] = t
+
+  // the guesses are made from samples that are not
+  // smoothed, so this comes after all of them
+  if level > 0 then
+    for y in 0..down
+      for x in 0..across
+        let h = how[y * across + x].toInt
+        let s = smooth[h >> 1]
+        if s.limit > 0 then
+          smoothSquare(&out, p, x, y, s, simple,
+            h & 1 == 1)
+  out
+
+// The row above a plane, and the column to its left.
+fn border(out: &[U8], at: Int, step: Int,
+          width: Int, height: Int) =
+  for x in 0..width + 1
+    out[at + x] = 127
+  for y in 1..height + 1
+    out[at + y * step] = 129
+
+// ---- the numbers of the blocks
+
+// How a piece of 4 by 4 is guessed: 0 the mean, 1
+// from left, above and the corner, 2 from above, 3
+// from the left, and 4 to 9 along a slanted line.
+fn guessOf(data: Bytes, c: !Coder, above: Int,
+           left: Int): Int | bad: ImageError =
+  let p = (above * 10 + left) * 9
+  if bit(data, !c, guessChances[p]) == 0 then
+    return 0
+  if bit(data, !c, guessChances[p + 1]) == 0 then
+    return 1
+  if bit(data, !c, guessChances[p + 2]) == 0 then
+    return 2
+  if bit(data, !c, guessChances[p + 3]) == 0 then
+    if bit(data, !c, guessChances[p + 4]) == 0 then
+      return 3
+    return 4 + bit(data, !c, guessChances[p + 5])
+  if bit(data, !c, guessChances[p + 6]) == 0 then
+    return 6
+  if bit(data, !c, guessChances[p + 7]) == 0 then
+    return 7
+  8 + bit(data, !c, guessChances[p + 8])
+
+// which group of chances the place of a number has,
+// times 33
+let bands: List<Int> = [
+  0, 33, 66, 99, 198, 132, 165, 198, 198, 198, 198,
+  198, 198, 198, 198, 231, 0]
+
+let places: List<Int> = [
+  0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14,
+  15]
+
+// the bits of large numbers
+let large: List<List<Int>> = [
+  [173, 148, 140], [176, 155, 140, 135],
+  [180, 157, 141, 134, 130],
+  [254, 254, 243, 230, 196, 177, 153, 140, 133,
+    130, 129]]
+
+// Reads the 16 numbers of a block from place `first`
+// on, and gives the place after the last one that is
+// not 0. `kind` is that of the block, and `near` how
+// many of the blocks beside it have numbers.
+fn block(data: Bytes, t: !Coder, chances: &[U8],
+         kind: Int, near: Int, first: Int, s0: Int,
+         s: Int, numbers: &[Int], to: Int): Int
+    | bad: ImageError =
+  let base = kind * 264
+  var i = first
+  var p = base + bands[i] + near * 11
+  fn next(k: Int): Int | bad: ImageError =
+    bit(data, !t, chances[p + k].toInt)
+  while i < 16
+    if next(0) == 0 then return i
+    while next(1) == 0
+      i += 1
+      if i == 16 then return 16
+      p = base + bands[i]
+    var v = 1
+    if next(2) == 1 then
+      if next(3) == 0 then
+        v = if next(4) == 0 then 2 else 3 + next(5)
+      else if next(6) == 0 then
+        if next(7) == 0 then
+          v = 5 + bit(data, !t, 159)
+        else
+          v = 7 + 2 * bit(data, !t, 165)
+          v += bit(data, !t, 145)
+      else
+        let high = next(8)
+        let k = 2 * high + next(9 + high)
+        v = 0
+        for chance in large[k]
+          v = v * 2 + bit(data, !t, chance)
+        v += 3 + (8 << k)
+    let minus = bit(data, !t, 128) == 1
+    let n = v * (if i > 0 then s else s0)
+    numbers[to + places[i]] =
+      (if minus then -n else n).wrapI16.toInt
+    i += 1
+    p = base + bands[i] + (if v == 1 then 11 else 22)
+  16
+
+// The numbers of a square: 16 blocks of light and 8
+// of color. False when all are 0.
+fn readNumbers(data: Bytes, t: !Coder,
+               chances: &[U8], s: Steps,
+               pieces: Bool, top: &[Bool], x: Int,
+               left: &[Bool], numbers: &[Int])
+    : Bool | bad: ImageError =
+  var some = false
+  fn count(a: Bool, b: Bool): Int =
+    (if a then 1 else 0) + (if b then 1 else 0)
+  if not pieces then
+    // the first numbers of light are in a block of
+    // their own
+    let n = block(data, !t, chances, 1,
+      count(top[x + 8], left[8]), 0, s.z0, s.z,
+      numbers, 384)
+    top[x + 8] = n > 0
+    left[8] = n > 0
+    if n > 0 then spread(numbers)
+  let kind = if pieces then 3 else 0
+  let first = if pieces then 0 else 1
+  for j in 0..4
+    for i in 0..4
+      let to = (j * 4 + i) * 16
+      let n = block(data, !t, chances, kind,
+        count(top[x + i], left[j]), first, s.y0,
+        s.y, numbers, to)
+      top[x + i] = n > first
+      left[j] = n > first
+      if n > first or numbers[to] != 0 then
+        some = true
+  for k in 0..2
+    for j in 0..2
+      for i in 0..2
+        let a = x + 4 + k * 2 + i
+        let b = 4 + k * 2 + j
+        let n = block(data, !t, chances, 2,
+          count(top[a], left[b]), 0, s.c0, s.c,
+          numbers, (16 + k * 4 + j * 2 + i) * 16)
+        top[a] = n > 0
+        left[b] = n > 0
+        if n > 0 then some = true
+  some
+
+// From the block of first numbers to the first
+// number of each block (14.3).
+fn spread(b: &[Int]) =
+  for i in 384..388
+    let a0 = b[i] + b[i + 12]
+    let a1 = b[i + 4] + b[i + 8]
+    let a2 = b[i + 4] - b[i + 8]
+    let a3 = b[i] - b[i + 12]
+    b[i] = a0 + a1
+    b[i + 8] = a0 - a1
+    b[i + 4] = a3 + a2
+    b[i + 12] = a3 - a2
+  for i in 0..4
+    let k = 384 + i * 4
+    let d = b[k] + 3
+    let a0 = d + b[k + 3]
+    let a1 = b[k + 1] + b[k + 2]
+    let a2 = b[k + 1] - b[k + 2]
+    let a3 = d - b[k + 3]
+    b[i * 64] = ((a0 + a1) >> 3).wrapI16.toInt
+    b[i * 64 + 16] = ((a3 + a2) >> 3).wrapI16.toInt
+    b[i * 64 + 32] = ((a0 - a1) >> 3).wrapI16.toInt
+    b[i * 64 + 48] = ((a3 - a2) >> 3).wrapI16.toInt
+
+fn byte(v: Int): U8 =
+  if v < 0 then 0
+  else if v > 255 then 255
+  else v.toU8
+
+@inline
+fn mulA(v: Int): Int = ((v * 20091) >> 16) + v
+
+@inline
+fn mulB(v: Int): Int = (v * 35468) >> 16
+
+// Adds what the numbers of a block stand for to 4 by
+// 4 samples (14.4).
+fn add(b: &[Int], at: Int, out: &[U8], to: Int,
+       step: Int) =
+  var none = true
+  for i in 1..16
+    if b[at + i] != 0 then
+      none = false
+      break
+  if none then
+    if b[at] == 0 then return
+    let v = (b[at] + 4) >> 3
+    for y in 0..4
+      for x in 0..4
+        let k = to + y * step + x
+        out[k] = byte(out[k].toInt + v)
+    return
+  for i in at..at + 4
+    let a = b[i] + b[i + 8]
+    let d = b[i] - b[i + 8]
+    let e = mulB(b[i + 4]) - mulA(b[i + 12])
+    let f = mulA(b[i + 4]) + mulB(b[i + 12])
+    b[i] = a + f
+    b[i + 4] = d + e
+    b[i + 8] = d - e
+    b[i + 12] = a - f
+  for y in 0..4
+    let i = at + y * 4
+    let k = to + y * step
+    let a = b[i] + 4 + b[i + 2]
+    let d = b[i] + 4 - b[i + 2]
+    let e = mulB(b[i + 1]) - mulA(b[i + 3])
+    let f = mulA(b[i + 1]) + mulB(b[i + 3])
+    out[k] = byte(out[k].toInt + ((a + f) >> 3))
+    out[k + 1] =
+      byte(out[k + 1].toInt + ((d + e) >> 3))
+    out[k + 2] =
+      byte(out[k + 2].toInt + ((d - e) >> 3))
+    out[k + 3] =
+      byte(out[k + 3].toInt + ((a - f) >> 3))

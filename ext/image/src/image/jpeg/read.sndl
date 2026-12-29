@@ -1,0 +1,313 @@
+// ext/image/src/image/jpeg/read.sndl
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception AND IJG
+// SPDX-FileCopyrightText: 1991-2020 Thomas G. Lane, Guido Vollbeding
+//
+// `widen` follows jdsample.c of the Independent
+// JPEG Group's software.
+//
+// Reading a JPEG file: the segments, the scans,
+// and from samples to pixels.
+
+import image {
+  Image, ImageError, defaultLimit, flip, mirror, turnLeft, turnRight,
+}
+import image.rows { addRow, put }
+
+// More scans than this are made to take time: a
+// scan of a few bytes can go over all blocks.
+let mostScans = 100
+
+/// Reads a JPEG file. The picture is turned as the
+/// camera was held, when the file says how. Four
+/// inks are turned into red, green and blue in the
+/// plain way, with no color profile.
+///
+/// @param(data) The file.
+/// @param(limit) The most pixels it may have.
+/// @returns The picture, which covers all.
+/// @exit(bad) The data is not JPEG, is broken or of
+///   a kind that is not read, or has more pixels
+///   than `limit`.
+pub fn decode(data: Bytes,
+              limit: Int = defaultLimit): Image
+    | bad: ImageError =
+  var at = start(data)
+  var notes = Notes(false, -1, 1)
+  var codes = List.repeat(noCode, 8)
+  var steps: List<List<Int>> =
+    List.repeat([], 4)
+  var every = 0
+  // the frame comes before the first scan
+  fn untilFrame(): Frame | bad: ImageError =
+    loop
+      let (mark, from, end) = segment(data, at)
+      at = end
+      let body = data[from..end]
+      if isFrame(mark) then
+        return frame(mark, body)
+      if mark == 0xDA or mark == 0xD9 then
+        exit bad(Corrupt(
+          "a JPEG file with no header of its picture"))
+      if mark == 0xC4 then readCodes(body, !codes)
+      else if mark == 0xDB then
+        readSteps(body, !steps)
+      else if mark == 0xDD then
+        every = interval(body)
+      else notes = noted(notes, mark, body)
+  let f = untilFrame()
+  if f.width * f.height > limit then
+    exit bad(TooLarge(limit))
+  // each block takes a bit or more, so a small
+  // file that claims much is found out here
+  if f.samples / 64 > data.size * 8 then
+    exit bad(Truncated)
+  var samples = Array<U8>(f.samples)
+  var numbers = Array<I16>(
+    if f.progressive then f.samples else 0)
+  var some = Array<Bool>(numbers.size / 64)
+  // which parts have had their first scan
+  var seen = f.parts.map(_ => false).toList
+  // the steps count as they are at that time
+  var taken: List<List<Int>> =
+    List.repeat([], f.parts.size)
+  var scans = 0
+  loop
+    let (mark, from, end) = segment(data, at)
+    at = end
+    let body = data[from..end]
+    if mark == 0xD9 then break
+    else if isFrame(mark) then
+      exit bad(Corrupt(
+        "a JPEG file with a second header"))
+    else if mark == 0xC4 then
+      readCodes(body, !codes)
+    else if mark == 0xDB then
+      readSteps(body, !steps)
+    else if mark == 0xDD then
+      every = interval(body)
+    else if mark == 0xDA then
+      let s = scanOf(body, f)
+      scans += 1
+      if scans > mostScans then
+        exit bad(Unsupported(
+          "a JPEG file with more than {mostScans} scans"))
+      for (k, a, b) in s.parts
+        if s.first == 0 then
+          if seen[k] and s.high == 0 then
+            exit bad(Corrupt(
+              "a JPEG file with a part twice"))
+          seen[k] = true
+        if taken[k].isEmpty then
+          taken[k] = steps[f.parts[k].steps]
+          if taken[k].isEmpty then
+            exit bad(Corrupt(
+              "a JPEG file with no table of steps"))
+        let one = s.first == 0 and s.high == 0
+        if (one and codes[a].quick.isEmpty)
+            or (s.last > 0
+              and codes[b].quick.isEmpty) then
+          exit bad(Corrupt(
+            "a JPEG scan with no code"))
+      at = readScan(data, at, f, s, codes, every,
+        steps, &samples, &numbers, &some)
+  for k in seen
+    if not k then exit bad(Corrupt(
+      "a JPEG file with no pixels for a part"))
+  if f.progressive then
+    fromNumbers(f, taken, &numbers, &samples)
+  let i = Image.rgba(f.width, f.height,
+    pixels(f, notes, &samples))
+  match notes.held
+    2 => i.mirror
+    3 => i.flip.mirror
+    4 => i.flip
+    5 => i.turnRight.mirror
+    6 => i.turnRight
+    7 => i.turnLeft.mirror
+    8 => i.turnLeft
+    _ => i
+
+// after how many units a mark stands, or 0
+fn interval(data: Bytes): Int | bad: ImageError =
+  if data.size != 2 then exit bad(Corrupt(
+    "a JPEG part of a wrong size"))
+  number16(data, 0)
+
+// Tables of steps: what each number of a block is
+// multiplied by, in the order from coarse to fine.
+fn readSteps(data: Bytes,
+             steps: !List<List<Int>>)
+    | bad: ImageError =
+  var at = 0
+  while at < data.size
+    let which = data[at].toInt
+    let wide = which >> 4
+    let size = 64 * (wide + 1)
+    at += 1
+    if wide > 1 or which & 15 > 3
+        or size > data.size - at then
+      exit bad(Corrupt(
+        "a JPEG table of steps that is broken"))
+    let from = at
+    steps[which & 15] = (0..64).map(i =>
+      if wide == 0 then data[from + i].toInt
+      else number16(data, from + i * 2)).toList
+    at += size
+
+// The samples of a picture in several passes.
+fn fromNumbers(f: Frame, steps: List<List<Int>>,
+               numbers: &[I16], samples: &[U8]) =
+  var block = Array<Int>(64)
+  for (k, p) in f.parts.indexed
+    let q = steps[k]
+    for y in 0..up(p.height, 8)
+      for x in 0..up(p.width, 8)
+        let from = p.from + (y * p.wide + x) * 64
+        for i in 0..64
+          let at = places[i]
+          block[at] =
+            numbers[from + at].toInt * q[i]
+        toSamples(&block, false, samples,
+          p.from + (y * p.wide * 8 + x) * 8,
+          p.wide * 8)
+
+// ---- from samples to pixels
+
+// What the parts of a pixel are.
+data Colors = | Shade | Light | Plain
+  | LightInks | PlainInks
+
+fn colorsOf(f: Frame, n: Notes): Colors =
+  if f.parts.size == 1 then Shade
+  else if f.parts.size == 4 then
+    if n.adobe == 2 then LightInks else PlainInks
+  else if n.jfif then Light
+  else if n.adobe >= 0 then
+    if n.adobe == 0 then Plain else Light
+  else if f.parts.map(p => p.id).toList
+      == [82, 71, 66] then Plain  // R, G, B
+  else Light
+
+fn pixels(f: Frame, n: Notes, samples: &[U8])
+    : Bytes =
+  let colors = colorsOf(f, n)
+  // Adobe's programs write 255 for no ink
+  let turned = n.adobe >= 0
+  let count = f.parts.size
+  // a row of each part, as wide as the picture and
+  // a little more
+  let room = f.width + 8
+  var row = Array<U8>(room * count)
+  var line = Array<U8>(f.width * 4)
+  var out = b""
+  for y in 0..f.height
+    for k in 0..count
+      widen(f, f.parts[k], y, samples, &row,
+        room * k)
+    match colors
+      Shade =>
+        for x in 0..f.width
+          let v = row[x]
+          put(&line, x * 4, v, v, v, 255)
+      Plain =>
+        for x in 0..f.width
+          put(&line, x * 4, row[x],
+            row[room + x], row[2 * room + x], 255)
+      Light =>
+        for x in 0..f.width
+          toRgb(&line, x * 4, row[x].toInt,
+            row[room + x].toInt - 128,
+            row[2 * room + x].toInt - 128)
+      LightInks | PlainInks =>
+        for x in 0..f.width
+          let at = x * 4
+          if colors is LightInks then
+            toRgb(&line, at, row[x].toInt,
+              row[room + x].toInt - 128,
+              row[2 * room + x].toInt - 128)
+            for i in 0..3
+              line[at + i] = 255 - line[at + i]
+          else
+            put(&line, at, row[x], row[room + x],
+              row[2 * room + x], 255)
+          // the light that each ink leaves, times
+          // what black leaves
+          let k = row[3 * room + x].toInt
+          let black = if turned then k else 255 - k
+          for i in 0..3
+            let v = line[at + i].toInt
+            let ink = if turned then v else 255 - v
+            line[at + i] =
+              ((ink * black + 127) / 255).toU8
+    addRow(!out, &line)
+  out
+
+// From lightness and two differences of color,
+// with the numbers of JFIF times 2 ** 16.
+fn toRgb(line: &[U8], at: Int, y: Int, b: Int,
+         r: Int) =
+  put(line, at,
+    clip(y + ((91881 * r + 32768) >> 16)),
+    clip(y + ((-22554 * b - 46802 * r
+      + 32768) >> 16)),
+    clip(y + ((116130 * b + 32768) >> 16)), 255)
+
+fn clip(v: Int): U8 =
+  if v < 0 then 0
+  else if v > 255 then 255
+  else v.toU8
+
+// One row of a part at the size of the picture. A
+// part of half the size gets a sample between two
+// that leans to the nearer one, three to one, as
+// libjpeg does it. Others are repeated.
+fn widen(f: Frame, p: Part, y: Int,
+         samples: &[U8], out: &[U8], to: Int) =
+  let byX = f.most.0 / p.across
+  let byY = f.most.1 / p.down
+  let wide = p.wide * 8
+  let near = p.from + y / byY * wide
+  if byX == 1 and byY == 1 then
+    for x in 0..f.width
+      out[to + x] = samples[near + x]
+    return
+  let smooth = byY <= 2 and (byX == 1
+    or (byX == 2 and p.width > 2))
+  if not smooth then
+    for x in 0..f.width
+      out[to + x] = samples[near + x / byX]
+    return
+  // the row on the other side of this one
+  let other = if byY == 1 then near
+    else if y % 2 == 0 then
+      if y == 0 then near else near - wide
+    else if y / 2 + 1 >= p.height then near
+    else near + wide
+  // a column of both rows, times 4 when there are
+  // two of them
+  fn both(x: Int): Int =
+    if byY == 1 then samples[near + x].toInt
+    else 3 * samples[near + x].toInt
+      + samples[other + x].toInt
+  if byX == 1 then
+    let half = if y % 2 == 0 then 1 else 2
+    for x in 0..f.width
+      out[to + x] = ((both(x) + half) >> 2).toU8
+    return
+  let cut = if byY == 1 then 2 else 4
+  // the rounding differs from one to the next, so
+  // that it does not add up
+  let left = if byY == 1 then 1 else 8
+  let right = if byY == 1 then 2 else 7
+  let last = p.width - 1
+  var this = both(0)
+  var was = this
+  for x in 0..p.width
+    let next = if x == last then this
+      else both(x + 1)
+    out[to + 2 * x] =
+      ((3 * this + was + left) >> cut).toU8
+    out[to + 2 * x + 1] =
+      ((3 * this + next + right) >> cut).toU8
+    was = this
+    this = next

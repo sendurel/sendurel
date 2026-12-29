@@ -1,0 +1,314 @@
+// ext/image/src/image/webp/webp.sndl
+// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-FileCopyrightText: 2010 Google Inc.
+
+//! WebP files, with loss and without, still and
+//! moving. They are read and not written.
+
+import image { Frame, Image, ImageError, defaultLimit }
+import image.rows { put }
+
+/// What the start of a WebP file says.
+pub data Header = (
+  /// The pixels of a row.
+  width: Int,
+  /// The rows.
+  height: Int,
+  /// Whether it has several frames that move.
+  moving: Bool,
+)
+  derives Eq, Show
+
+// a part of the file: its name, and where what is in
+// it begins and ends
+data Chunk = (name: Bytes, from: Int, end: Int)
+
+fn number24(data: Bytes, at: Int): Int =
+  data[at].toInt | (data[at + 1].toInt << 8)
+    | (data[at + 2].toInt << 16)
+
+fn number32(data: Bytes, at: Int): Int =
+  number24(data, at) | (data[at + 3].toInt << 24)
+
+// The part that begins at a place.
+fn chunk(data: Bytes, at: Int, end: Int): Chunk
+    | bad: ImageError =
+  if end - at < 8 then exit bad(Truncated)
+  let size = number32(data, at + 4)
+  if size > end - at - 8 then exit bad(Truncated)
+  Chunk(data[at..at + 4], at + 8, at + 8 + size)
+
+// where the one after it begins
+fn after(c: Chunk): Int =
+  c.end + ((c.end - c.from) & 1)
+
+// Where the parts end, which begin at 12.
+fn start(data: Bytes): Int | bad: ImageError =
+  let n = smaller(data.size, 4)
+  if data[..n] != b"RIFF"[..n]
+      or data.size >= 12
+      and data[8..12] != b"WEBP" then
+    exit bad(Corrupt("not a WebP file"))
+  if data.size < 12 then exit bad(Truncated)
+  8 + number32(data, 4)
+
+// The size of a still picture that begins at a part,
+// or of the screen.
+fn sizeOf(data: Bytes, c: Chunk): Header
+    | bad: ImageError =
+  if c.name == b"VP8X" then
+    if c.end - c.from < 10 then exit bad(Corrupt(
+      "a WebP part of a wrong size"))
+    Header(number24(data, c.from + 4) + 1,
+      number24(data, c.from + 7) + 1,
+      data[c.from] & 2 != 0)
+  else if c.name == b"VP8L" then
+    let (width, height) = plainSize(data, c)
+    Header(width, height, false)
+  else if c.name == b"VP8 " then
+    let f = frame(data, c.from, c.end)
+    Header(f.width, f.height, false)
+  else exit bad(Corrupt(
+    "a WebP file with no picture"))
+
+// the size of a picture without loss
+fn plainSize(data: Bytes, c: Chunk): (Int, Int)
+    | bad: ImageError =
+  if c.end - c.from < 5 then exit bad(Truncated)
+  let v = number32(data, c.from + 1)
+  if data[c.from] != 0x2F or v >> 29 != 0 then
+    exit bad(Corrupt(
+      "a WebP picture that does not start as one"))
+  ((v & 0x3FFF) + 1, ((v >> 14) & 0x3FFF) + 1)
+
+/// The size of a picture, without reading its
+/// pixels.
+///
+/// @param(data) The file, or its first 30 bytes.
+/// @returns The header.
+/// @exit(bad) The data is not WebP, or its header is
+///   broken.
+pub fn header(data: Bytes): Header
+    | bad: ImageError =
+  let _ = start(data)
+  if data.size < 20 then exit bad(Truncated)
+  // the part itself need not be there to its end
+  let c = Chunk(data[12..16], 20, data.size)
+  if c.name != b"VP8L" and data.size < 30 then
+    exit bad(Truncated)
+  sizeOf(data, c)
+
+/// Reads a WebP file. Of one that moves this is the
+/// first frame.
+///
+/// @param(data) The file.
+/// @param(limit) The most pixels it may have.
+/// @returns The picture.
+/// @exit(bad) The data is not WebP, is broken, or
+///   has more pixels than `limit`.
+pub fn decode(data: Bytes,
+              limit: Int = defaultLimit): Image
+    | bad: ImageError =
+  read(data, limit, true)[0].image
+
+/// Reads all frames of a WebP file, each as the
+/// whole picture that is seen. A still picture is
+/// one frame with a time of 0.
+///
+/// @param(data) The file.
+/// @param(limit) The most pixels that all frames
+///   may have together.
+/// @returns The frames, at least one.
+/// @exit(bad) The data is not WebP, is broken, or
+///   has more pixels than `limit`.
+pub fn frames(data: Bytes,
+              limit: Int = defaultLimit)
+    : List<Frame> | bad: ImageError =
+  read(data, limit, false)
+
+fn read(data: Bytes, limit: Int, one: Bool)
+    : List<Frame> | bad: ImageError =
+  let end = start(data)
+  if end > data.size then exit bad(Truncated)
+  let first = chunk(data, 12, end)
+  let h = sizeOf(data, first)
+  let size = h.width * h.height
+  if size > limit then exit bad(TooLarge(limit))
+  if not h.moving then
+    let from = if first.name == b"VP8X"
+      then after(first) else 12
+    let new = still(data, from, end, h.width,
+      h.height)
+    return [Frame(Image.rgba(h.width, h.height,
+      bytesOf(&new)), 0.ms)]
+  // what is seen, four bytes for each pixel
+  var seen = Array<U8>(size * 4)
+  var out: List<Frame> = []
+  var at = after(first)
+  while at < end
+    let c = chunk(data, at, end)
+    at = after(c)
+    if c.name != b"ANMF" then continue
+    if c.end - c.from < 16 then exit bad(Corrupt(
+      "a WebP part of a wrong size"))
+    if (out.size + 1) * size > limit then
+      exit bad(TooLarge(limit))
+    let x = number24(data, c.from) * 2
+    let y = number24(data, c.from + 3) * 2
+    let width = number24(data, c.from + 6) + 1
+    let height = number24(data, c.from + 9) + 1
+    if x + width > h.width or y + height > h.height
+        then exit bad(Corrupt(
+          "a WebP frame that is not all inside"))
+    let flags = data[c.from + 15]
+    let new = still(data, c.from + 16, c.end, width,
+      height)
+    for j in 0..height
+      for i in 0..width
+        over(&new, (j * width + i) * 4, &seen,
+          ((y + j) * h.width + x + i) * 4,
+          flags & 2 == 0)
+    out .= push(Frame(
+      Image.rgba(h.width, h.height, bytesOf(&seen)),
+      number24(data, c.from + 12).ms))
+    if one then return out
+    // its place is made clear afterwards
+    if flags & 1 == 1 then
+      for j in y..y + height
+        for i in x..x + width
+          put(&seen, (j * h.width + i) * 4,
+            0, 0, 0, 0)
+  if out.isEmpty then exit bad(Corrupt(
+    "a WebP file with no picture"))
+  out
+
+// Puts one pixel over another, or in its place.
+fn over(new: &[U8], from: Int, seen: &[U8],
+        to: Int, mixed: Bool) =
+  let a = new[from + 3].toInt
+  if a == 255 or not mixed then
+    for i in 0..4
+      seen[to + i] = new[from + i]
+  else if a > 0 then
+    // how much of the one below still counts
+    let b = (seen[to + 3].toInt * (256 - a)) >> 8
+    let all = a + b
+    let part = (1 << 24) / all
+    for i in 0..3
+      seen[to + i] = (((new[from + i].toInt * a
+        + seen[to + i].toInt * b) * part) >> 24).toU8
+    seen[to + 3] = all.toU8
+
+// Reads one picture, whose parts are between two
+// places, as four bytes for each pixel.
+fn still(data: Bytes, from: Int, end: Int,
+         width: Int, height: Int): Array<U8>
+    | bad: ImageError =
+  var at = from
+  var alpha = Chunk(b"", 0, 0)
+  loop
+    if at >= end then exit bad(Corrupt(
+      "a WebP file with no picture"))
+    let c = chunk(data, at, end)
+    at = after(c)
+    if c.name == b"ALPH" then alpha = c
+    else if c.name == b"VP8L" then
+      fits(plainSize(data, c), width, height)
+      let p = lossless(data, c.from + 5, c.end,
+        width, height)
+      var out = Array<U8>(width * height * 4)
+      for i in 0..p.size
+        let v = p[i].toInt
+        put(&out, i * 4, ((v >> 16) & 255).toU8,
+          ((v >> 8) & 255).toU8, (v & 255).toU8,
+          (v >> 24).toU8)
+      return out
+    else if c.name == b"VP8 " then
+      let f = frame(data, c.from, c.end)
+      fits((f.width, f.height), width, height)
+      let samples = lossy(data, f, c.end)
+      var out = Array<U8>(width * height * 4)
+      colors(&samples, width, height, &out)
+      if not alpha.name.isEmpty then
+        cover(data, alpha, width, height, &out)
+      return out
+
+fn fits(size: (Int, Int), width: Int, height: Int)
+    | bad: ImageError =
+  if size != (width, height) then exit bad(Corrupt(
+    "a WebP picture of another size than its frame"))
+
+// Red, green and blue from light and two of color,
+// which have half the size. A sample of color is
+// mixed from the four around it.
+fn colors(s: &[U8], width: Int, height: Int,
+          out: &[U8]) =
+  let p = planes((width + 15) >> 4,
+    (height + 15) >> 4)
+  let lastX = (width - 1) >> 1
+  let lastY = (height - 1) >> 1
+  for y in 0..height
+    let row = (y >> 1) * p.narrow
+    let next = within((y >> 1)
+      + (if y & 1 == 1 then 1 else -1), lastY)
+      * p.narrow
+    for x in 0..width
+      let near = x >> 1
+      let far = within(near
+        + (if x & 1 == 1 then 1 else -1), lastX)
+      fn mixed(at: Int): Int =
+        let a = s[at + row + near].toInt
+        let b = s[at + row + far].toInt
+        let c = s[at + next + near].toInt
+        let d = s[at + next + far].toInt
+        (((3 * (b + c) + a + d + 8) >> 3) + a) >> 1
+      let u = mixed(p.u)
+      let v = mixed(p.v)
+      let l = (s[p.y + y * p.wide + x].toInt * 19077)
+        >> 8
+      let at = (y * width + x) * 4
+      out[at] = byte(
+        (l + ((v * 26149) >> 8) - 14234) >> 6)
+      out[at + 1] = byte((l - ((u * 6419) >> 8)
+        - ((v * 13320) >> 8) + 8708) >> 6)
+      out[at + 2] = byte(
+        (l + ((u * 33050) >> 8) - 17685) >> 6)
+      out[at + 3] = 255
+
+// The alpha of a picture with loss, which is a part
+// of its own, without loss.
+fn cover(data: Bytes, c: Chunk, width: Int,
+         height: Int, out: &[U8])
+    | bad: ImageError =
+  if c.end - c.from < 1 then exit bad(Truncated)
+  let flags = data[c.from].toInt
+  let size = width * height
+  let packed = flags & 3
+  if packed > 1 then exit bad(Corrupt(
+    "a WebP alpha packed in a wrong way"))
+  if packed == 0 then
+    if c.end - c.from - 1 < size then
+      exit bad(Truncated)
+    for i in 0..size
+      out[i * 4 + 3] = data[c.from + 1 + i]
+  else
+    let p = lossless(data, c.from + 1, c.end, width,
+      height)
+    for i in 0..size
+      out[i * 4 + 3] = ((p[i].toInt >> 8) & 255).toU8
+  // what is left when a guess is taken away
+  let way = (flags >> 2) & 3
+  if way == 0 then return
+  for y in 0..height
+    for x in 0..width
+      let at = (y * width + x) * 4 + 3
+      fn left(): Int = out[at - 4].toInt
+      fn up(): Int = out[at - width * 4].toInt
+      let guess = if x == 0 and y == 0 then 0
+        else if y == 0 then left()
+        else if x == 0 then up()
+        else if way == 1 then left()
+        else if way == 2 then up()
+        else within(left() + up()
+          - out[at - width * 4 - 4].toInt, 255)
+      out[at] = out[at] +% guess.toU8
