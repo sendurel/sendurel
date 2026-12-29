@@ -1,0 +1,218 @@
+// ext/zones/src/zones/rule.sndl
+// The rule for the time after the table of a zone:
+// the text of POSIX's TZ, as
+// `CET-1CEST,M3.5.0,M10.5.0/3`, with the wider
+// hours of RFC 9636.
+
+import std/time { Date, isLeapYear, toDateTime, toInstant }
+
+data Rule = (
+  standard: Period,
+  summer: Option<Summer>)
+  derives Eq
+
+// `start` is in standard time, `end` in summer time
+data Summer = (
+  period: Period,
+  start: Turn,
+  end: Turn)
+  derives Eq
+
+// a day of each year, and the seconds from its
+// midnight
+data Turn = (day: TurnDay, second: Int)
+  derives Eq
+
+data TurnDay =
+  // 1 to 365; 29 February is never counted
+  | NoLeap(n: Int)
+  // 0 to 365
+  | FromZero(n: Int)
+  // week 5 is the last one; weekday 0 is Sunday
+  | InMonth(month: Int, week: Int, weekday: Int)
+  derives Eq
+
+let daySeconds: Int = 86_400
+
+fn dayNumber(year: Int, month: Int, day: Int): Int =
+  toInstant(Date(year, month, day)).unixSeconds
+    / daySeconds
+
+// the second of a turn in a year, if the offset
+// were zero
+fn turnIn(turn: Turn, year: Int): Int =
+  let first = dayNumber(year, 1, 1)
+  let day = match turn.day
+    NoLeap(n) =>
+      if n >= 60 and isLeapYear(year) then first + n
+      else first + n - 1
+    FromZero(n) => first + n
+    InMonth(month, week, weekday) =>
+      let start = dayNumber(year, month, 1)
+      // 1 January 1970 was a Thursday
+      let ahead = (weekday - (start + 4)) % 7
+      let day = start + ahead + (week - 1) * 7
+      let next = if month == 12
+        then dayNumber(year + 1, 1, 1)
+        else dayNumber(year, month + 1, 1)
+      if day >= next then day - 7 else day
+  day * daySeconds + turn.second
+
+fn seconds(d: Duration): Int = inMs(d) / 1000
+
+// What holds at a second: what the last turn up to
+// it began. A turn can be up to a week away from its
+// year, so both neighbors are looked at. When two
+// turns meet, summer time lasts all year.
+fn ruleAt(rule: Rule, second: Int): Period =
+  let s = rule.summer.get orelse return rule.standard
+  let year = yearOf(second)
+  // before each of the turns
+  var last = second - 1200 * daySeconds
+  var now = rule.standard
+  for y in year - 1..=year + 1
+    let end = endIn(s, y)
+    if end <= second and end > last then
+      last = end
+      now = rule.standard
+    let start = startIn(rule, s, y)
+    if start <= second and start >= last then
+      last = start
+      now = s.period
+  now
+
+fn yearOf(second: Int): Int =
+  toDateTime(fromUnix(second)).date.year
+
+fn startIn(rule: Rule, s: Summer, year: Int): Int =
+  turnIn(s.start, year) - seconds(rule.standard.offset)
+
+fn endIn(s: Summer, year: Int): Int =
+  turnIn(s.end, year) - seconds(s.period.offset)
+
+// the first turn after a second at which what holds
+// is no longer `now`
+fn ruleChangeAfter(rule: Rule, second: Int, now: Period)
+    : (Int, Period) | none =
+  let s = rule.summer.get
+  let year = yearOf(second)
+  var found: Option<(Int, Period)> = None
+  for y in year - 1..=year + 1
+    for at in [startIn(rule, s, y), endIn(s, y)]
+      let sooner = match found
+        Some((best, _)) => at < best
+        None => true
+      if at > second and sooner then
+        let p = ruleAt(rule, at)
+        if p != now then found = Some((at, p))
+  found.get
+
+// Reads the text. `base` is where it starts in the
+// file, for the offset of a mistake.
+fn readRule(text: Bytes, base: Int)
+    : Rule | bad: ParseError =
+  var at = 0
+  let rule = ruleFrom(text, !at)
+    on bad(message) =>
+      exit bad(Invalid(message, base + at))
+  if at != text.size then
+    exit bad(Invalid("the rule goes on", base + at))
+  rule
+
+fn ruleFrom(text: Bytes, at: !Int)
+    : Rule | bad: Str =
+  let name = readName(text, !at)
+  let west = readClock(text, !at, 24)
+  let standard = Period((-west).sec, false, name)
+  if at == text.size then return Rule(standard, None)
+  let summerName = readName(text, !at)
+  let summerWest =
+    if at < text.size and text[at] != b','
+        then readClock(text, !at, 24)
+    else west - 3600
+  let start = readTurn(text, !at)
+  let end = readTurn(text, !at)
+  let period = Period((-summerWest).sec, true, summerName)
+  Rule(standard, Some(Summer(period, start, end)))
+
+// letters, or anything between < and >
+fn readName(text: Bytes, at: !Int)
+    : Str | bad: Str =
+  let quoted = at < text.size and text[at] == b'<'
+  if quoted then at += 1
+  let start = at
+  while (at < text.size
+      and isNameByte(text[at], quoted))
+    at += 1
+  if at == start then exit bad("a name is expected")
+  let name = text[start..at].decode
+    on bad(_) => exit bad("a name is not text")
+  if quoted then expectByte(text, !at, b'>')
+  name
+
+fn isNameByte(b: U8, quoted: Bool): Bool =
+  let letter = (b >= b'a' and b <= b'z')
+    or (b >= b'A' and b <= b'Z')
+  letter or (quoted and (b == b'+' or b == b'-'
+    or (b >= b'0' and b <= b'9')))
+
+fn expectByte(text: Bytes, at: !Int, b: U8)
+    | bad: Str =
+  if at >= text.size or text[at] != b then
+    exit bad("the rule is wrong")
+  at += 1
+
+fn readCount(text: Bytes, at: !Int, most: Int)
+    : Int | bad: Str =
+  let start = at
+  var n = 0
+  while (at < text.size and at < start + 3
+      and text[at] >= b'0' and text[at] <= b'9')
+    n = n * 10 + text[at].toInt - 48
+    at += 1
+  if at == start or n > most then
+    exit bad("a number is wrong")
+  n
+
+// hours with a sign, minutes and seconds
+fn readClock(text: Bytes, at: !Int, hours: Int)
+    : Int | bad: Str =
+  let minus = at < text.size and text[at] == b'-'
+  let plus = at < text.size and text[at] == b'+'
+  if minus or plus then at += 1
+  var n = readCount(text, !at, hours) * 3600
+  if at < text.size and text[at] == b':' then
+    at += 1
+    n += readCount(text, !at, 59) * 60
+    if at < text.size and text[at] == b':' then
+      at += 1
+      n += readCount(text, !at, 59)
+  if minus then -n else n
+
+// a comma, a day, and the time if it is not 02:00
+fn readTurn(text: Bytes, at: !Int)
+    : Turn | bad: Str =
+  expectByte(text, !at, b',')
+  let mark = if at < text.size then text[at] else b' '
+  let day =
+    if mark == b'M' then
+      at += 1
+      let month = readCount(text, !at, 12)
+      expectByte(text, !at, b'.')
+      let week = readCount(text, !at, 5)
+      expectByte(text, !at, b'.')
+      let weekday = readCount(text, !at, 6)
+      if month == 0 or week == 0 then
+        exit bad("a day of the rule is wrong")
+      InMonth(month, week, weekday)
+    else if mark == b'J' then
+      at += 1
+      let n = readCount(text, !at, 365)
+      if n == 0 then
+        exit bad("a day of the rule is wrong")
+      NoLeap(n)
+    else FromZero(readCount(text, !at, 365))
+  if at < text.size and text[at] == b'/' then
+    at += 1
+    return Turn(day, readClock(text, !at, 167))
+  Turn(day, 2 * 3600)
