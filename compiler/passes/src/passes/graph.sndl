@@ -1,0 +1,656 @@
+// compiler/passes/src/passes/graph.sndl
+// A unit as a graph of nodes, and the values live
+// into each node. A node is the start of a block,
+// which binds its parameters, or a line. A `for`
+// has one more node, its next round: a jump to
+// the label of its body goes there, and from
+// there to the body or to the end. Only values
+// with a count are followed.
+
+import sndl/form
+import sndl/form {
+  APat, Arm, Atom, CapKind, FClass, FLine, FModule, FType, FUnit,
+  Val,
+}
+
+// ---- sets of numbers, as sorted lists ----
+
+/// The union of two sorted lists.
+pub fn union(a: List<Int>, b: List<Int>): List<Int> =
+  if b.isEmpty then return a
+  if a.isEmpty then return b
+  var out: List<Int> = []
+  var i = 0
+  var j = 0
+  while i < a.size or j < b.size
+    if j >= b.size or i < a.size and a[i] < b[j] then
+      out .= push(a[i])
+      i += 1
+    else if i >= a.size or b[j] < a[i] then
+      out .= push(b[j])
+      j += 1
+    else
+      out .= push(a[i])
+      i += 1
+      j += 1
+  out
+
+/// What `a` has and `b` has not.
+pub fn minus(a: List<Int>, b: List<Int>): List<Int> =
+  if a.isEmpty or b.isEmpty then return a
+  var out: List<Int> = []
+  var j = 0
+  for x in a
+    while j < b.size and b[j] < x
+      j += 1
+    if j >= b.size or b[j] != x then out .= push(x)
+  out
+
+/// Whether a sorted list has a number.
+pub fn hasIn(a: List<Int>, x: Int): Bool =
+  var lo = 0
+  var hi = a.size
+  while lo < hi
+    let mid = (lo + hi) / 2
+    if a[mid] == x then return true
+    if a[mid] < x then lo = mid + 1 else hi = mid
+  false
+
+/// A sorted list of numbers, each once.
+pub fn sorted(xs: List<Int>): List<Int> =
+  var out: List<Int> = []
+  for x in xs
+    out = union(out, [x])
+  out
+
+// ---- the graph ----
+
+/// The graph of a unit.
+///
+/// - `entry[b]` is the node of the start of
+///   block `b`, `first[b]` the node of its
+///   first line; line `i` is `first[b] + i`.
+/// - `round[b]` is the node of the next round
+///   of the `for` whose body is block `b`,
+///   else -1; `forOf[b]` is the block of that
+///   `for` line.
+/// - `owned[v]`: value `v` has a count and the
+///   frame holds it. Number `nv + s` stands for
+///   slot `s` of the frame: what it holds.
+/// - `lin[n]`: the values live into node `n`.
+pub data Graph = (
+  nv: Int,
+  entry: List<Int>,
+  first: List<Int>,
+  round: List<Int>,
+  forOf: List<Int>,
+  owned: List<Bool>,
+  uses: List<List<Int>>,
+  defs: List<List<Int>>,
+  succ: List<List<Int>>,
+  lin: List<List<Int>>,
+)
+
+/// The values of a unit that the frame
+/// holds: with a count, and not a lent
+/// parameter or a capture; then its own slots
+/// with a count, after the values.
+pub fn ownedAll(m: FModule, u: FUnit, pol: Policy): List<Bool> =
+  var out = ownedVals(u, pol)
+  let kinds = slotKinds(m, u)
+  for (s, sv) in u.slots.indexed
+    out .= push(kinds[s] == SkLocal and slotCounted(u, s))
+  out
+
+/// Whether a value of a unit has a count: a
+/// value of a class with an object, and a
+/// value of a type variable only where the
+/// unit has the variable's descriptor (a
+/// value `$typeN` of that type).
+pub fn valCounted(u: FUnit, v: Int, pol: Policy): Bool =
+  if v < 0 or v >= u.vals.size then return false
+  let x = u.vals[v]
+  match x.cls
+    CWord => descOf(u, x.ty) >= 0 or exitWord(u, v) or pol.wordObj(v)
+    _ => countedAs(u, x.cls, x.ty)
+
+/// Whether value `v` is a word of no known type:
+/// what an exit gave, as the parameter of a label
+/// it goes to (form/lexits.sndl), or a name for
+/// it. The caller does not know its type, so the
+/// unit that left says whether the word is an
+/// object with a count, and the machine keeps
+/// that beside it.
+pub fn exitWord(u: FUnit, v: Int): Bool =
+  if v < 0 or v >= u.vals.size then return false
+  let x = u.vals[v]
+  x.cls == CWord and x.ty is TUnknown
+
+/// The same for a slot.
+pub fn slotCounted(u: FUnit, s: Int): Bool =
+  if s < 0 or s >= u.slots.size then return false
+  countedAs(u, u.slots[s].cls, u.slots[s].ty)
+
+/// Whether a value of a class and a type has
+/// a count in a unit. A word of a pair that
+/// is a type variable is counted where the
+/// unit has the variable's descriptor.
+pub fn countedAs(u: FUnit, c: FClass, t: FType): Bool =
+  match c
+    CWord => descOf(u, t) >= 0
+    CPair(a, b) => partCounted(u, a, t, 0) or partCounted(u, b, t, 1)
+    _ => form.isCounted(c)
+
+/// Whether word `i` of a pair of type `t` is
+/// counted: an object, or a word of a type
+/// variable with its descriptor in the unit.
+pub fn partCounted(u: FUnit, c: FClass, t: FType, i: Int): Bool =
+  match c
+    CWord => descOf(u, pairPart(u, t, i)) >= 0
+    _ => form.isCounted(c)
+
+/// The type of word `i` of a pair: an item of
+/// a tuple of two, or what a record of two
+/// words holds there (`FUnit.helds`), else
+/// unknown.
+pub fn pairPart(u: FUnit, t: FType, i: Int): FType =
+  match heldAs(u, t)
+    TTuple(items) => if items.size == 2 then items[i] else TUnknown
+    _ => TUnknown
+
+// What a value of a type is held as, where the
+// type names a variable of the unit; else the
+// type itself.
+fn heldAs(u: FUnit, t: FType): FType =
+  for h in u.helds
+    if h.0 == t then return h.1
+  t
+
+/// The value of a unit that is the descriptor
+/// of a type variable, or -1. A type held as
+/// its one field, `B<T>` of `data B<T> =
+/// (v: T)`, has the descriptor of `T`.
+pub fn descOf(u: FUnit, t: FType): Int =
+  match heldAs(u, t)
+    TVar(name) =>
+      for (i, v) in u.vals.indexed
+        if v.name.startsWith("$type") and v.ty == TVar(name) then return i
+      -1
+    _ => -1
+
+/// The values alone.
+pub fn ownedVals(u: FUnit, pol: Policy): List<Bool> =
+  var out: List<Bool> = []
+  for (i, _) in u.vals.indexed
+    out .= push(valCounted(u, i, pol))
+  for p in u.params
+    if not p.isSlot and p.n >= 0 and p.n < out.size
+        and (pol.allLent or paramLent(u, p.n)) then
+      out[p.n] = false
+  for c in u.captures
+    if c.kind == CapVal and c.inner >= 0 and c.inner < out.size then
+      out[c.inner] = false
+  out
+
+/// The values of the unit around that a
+/// nested unit takes.
+pub fn capturedOf(m: FModule, n: Int): List<Int> =
+  if n < 0 or n >= m.units.size then return []
+  var out: List<Int> = []
+  for c in m.units[n].captures
+    if c.kind == CapVal then out .= push(c.outer)
+  out
+
+/// The values of the unit around whose counts
+/// the units a line makes hold: what they take,
+/// but a `fun` takes itself with no count (it
+/// would hold itself alive).
+pub fn heldCaps(m: FModule, l: FLine): List<Int> =
+  var out: List<Int> = []
+  match l
+    LFun(v, k, _) => out = out + capturedOf(m, k).filter(x => x != v)
+    _ => ()
+  for a in form.lineAtoms(l)
+    match a
+      AUnit(k) => out = out + capturedOf(m, k)
+      _ => ()
+  out
+
+/// The values a line reads or keeps, with the
+/// values the units it makes take.
+pub fn lineUses(m: FModule, l: FLine): List<Int> =
+  var out: List<Int> = []
+  for a in form.lineAtoms(l)
+    match a
+      AVal(n) => out .= push(n)
+      AUnit(n) => out = out + capturedOf(m, n)
+      _ => ()
+  match l
+    LFun(_, k, _) => out = out + capturedOf(m, k)
+    _ => ()
+  out
+
+/// The slots a line reads (a read, a take, a
+/// place lent), and those it fills (a slot made,
+/// a store, a put).
+pub fn slotUses(m: FModule, l: FLine): (List<Int>, List<Int>) =
+  var reads: List<Int> = []
+  var fills: List<Int> = []
+  match l
+    LBind(_, _, v, _, _) =>
+      match v
+        VLoad(s) => reads .= push(s)
+        VTake(p) => reads .= push(p.slot)
+        _ => ()
+    LSlot(s, _, _) => fills .= push(s)
+    LStore(s, _, _) => fills .= push(s)
+    LPut(p, _, _) =>
+      if p.path.isEmpty then fills .= push(p.slot) else reads .= push(p.slot)
+    _ => ()
+  for a in form.lineAtoms(l)
+    match a
+      APlace(p) => reads .= push(p.slot)
+      _ => ()
+  (reads, fills)
+
+/// The labels a line goes on to, its pads with
+/// them, and whether it goes on to the next
+/// line.
+pub fn lineGoes(l: FLine): (List<Int>, Bool) =
+  match l
+    LBind(_, _, _, xs, _) => (form.exitsLabels(xs), true)
+    LUse(_, _, pads, _) => (form.padsLabels(pads), true)
+    LDefer(pads, _) => (form.padsLabels(pads), true)
+    LNotBuilt(_, _) => ([], false)
+    LFail(_, _, _) => ([], false)
+    _ =>
+      if form.isJump(l) then (form.lineLabels(l), false) else ([], true)
+
+fn filterOwned(xs: List<Int>, owned: List<Bool>): List<Int> =
+  var out: List<Int> = []
+  for x in xs
+    if x >= 0 and x < owned.size and owned[x] then out = union(out, [x])
+  out
+
+/// The node a label goes to from a line, or
+/// -1 when it leaves the unit. A jump to the
+/// body of a `for` is its next round, but from
+/// the `for` line itself.
+pub fn labelNode(u: FUnit, g: Graph, label: Int, fromFor: Bool): Int =
+  match form.blockOf(u, label)
+    Some(b) =>
+      if not fromFor and g.round[b] >= 0 then g.round[b] else g.entry[b]
+    None => -1
+
+// The slot a pad reads first, or -1: a `use`
+// whose value moves on holds it in a slot, `none`
+// once it moved.
+fn padSlot(u: FUnit, pad: Int): Int =
+  let b = form.blockOf(u, pad).get orelse return -1
+  match u.blocks[b].lines
+    [l, ..] =>
+      match l
+        LBind(_, _, VLoad(s), _, _) => s
+        _ => -1
+    _ => -1
+
+// The value a pad cleans up with first, or -1: the
+// block of a `defer`, or what a `use` holds.
+fn padVal(u: FUnit, pad: Int): Int =
+  let b = form.blockOf(u, pad).get orelse return -1
+  match u.blocks[b].lines
+    [l, ..] => cleans(l, true)
+    _       => -1
+
+// The value that a line cleans up with, for a bug or
+// on the way out of the region, or -1.
+fn cleans(l: FLine, onBug: Bool): Int =
+  match l
+    LCleanup(AVal(v), bug, _, _) => if bug == onBug then v else -1
+    LClose(AVal(v), bug, _, _)   => if bug == onBug then v else -1
+    _ => -1
+
+// What the pad of a region reads, as the graph
+// numbers it, or -1.
+fn padReads(u: FUnit, pad: Int): Int =
+  let s = padSlot(u, pad)
+  if s >= 0 then u.vals.size + s else padVal(u, pad)
+
+// By block, by line: what the pads of the regions
+// open there read, a slot or a value, as the graph
+// numbers them. A bug can leave from any line, and no
+// edge says so. In a loop that never ends no way out
+// reads them either. Empty when the unit has none. A
+// region opens at its `use` or `defer`. It closes at
+// the cleanup of the way out, or at the load of its
+// slot for that.
+fn openReads(u: FUnit): List<List<List<Int>>> =
+  let nv = u.vals.size
+  var pads: Set<Int> = Set([])
+  var any = false
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LUse(_, _, p, _) =>
+          pads = pads.add(p.bug).add(p.cancel)
+          if padReads(u, p.bug) >= 0 then any = true
+        LDefer(p, _) =>
+          pads = pads.add(p.bug).add(p.cancel)
+          if padReads(u, p.bug) >= 0 then any = true
+        _ => ()
+  if not any then return []
+  var out: List<List<List<Int>>> = []
+  for blk in u.blocks
+    out .= push(List.repeat([], blk.lines.size))
+  var seen: List<Bool> = List.repeat(false, u.blocks.size)
+  var work: List<(Int, List<Int>)> = [(0, [])]
+  while not work.isEmpty
+    let (b, st) = work[work.size - 1]
+    work = work.take(work.size - 1)
+    if seen[b] then continue
+    seen[b] = true
+    var cur = st
+    var row: List<List<Int>> = []
+    let ls = u.blocks[b].lines
+    for (i, l) in ls.indexed
+      match l
+        LBind(_, t, VLoad(s), _, _) =>
+          if cur.has(nv + s) and closesNext(ls, i, t) then
+            cur = cur.filter(x => x != nv + s)
+        _ =>
+          let v = cleans(l, false)
+          if v >= 0 then cur = cur.filter(x => x != v)
+      // a store ends what the slot held, which is
+      // released before it
+      row .= push(match l
+        LStore(s, _, _) => cur.filter(x => x != nv + s)
+        _ => cur)
+      match l
+        LUse(_, _, p, _) =>
+          let r = padReads(u, p.bug)
+          if r >= 0 then cur = union(cur, [r])
+        LDefer(p, _) =>
+          let r = padReads(u, p.bug)
+          if r >= 0 then cur = union(cur, [r])
+        _ =>
+          for x in lineGoes(l).0
+            if pads.has(x) then continue
+            match form.blockOf(u, x)
+              Some(tb) => work .= push((tb, cur))
+              None => ()
+    out[b] = row
+  out
+
+// By block, by line: the generators of the `for`
+// lines around it, which a pad ends and releases. A
+// bug or a cancel can leave from any line of the
+// body, and no edge says so; without this, a body
+// that ends for good would release the generator
+// before its last call. The body closes at the
+// `abort` of the way out. A `become` leaves the
+// unit, and reads none. Empty when the unit has no
+// such `for`.
+fn forSources(u: FUnit): List<List<List<Int>>> =
+  if not u.blocks.any(b => b.lines.any(l => padSource(u, l) >= 0)) then
+    return []
+  var out: List<List<List<Int>>> = []
+  for blk in u.blocks
+    out .= push(List.repeat([], blk.lines.size))
+  var seen: List<Bool> = List.repeat(false, u.blocks.size)
+  var work: List<(Int, List<Int>)> = [(0, [])]
+  while not work.isEmpty
+    let (b, st) = work[work.size - 1]
+    work = work.take(work.size - 1)
+    if seen[b] then continue
+    seen[b] = true
+    var cur = st
+    var row: List<List<Int>> = []
+    for l in u.blocks[b].lines
+      row .= push(if l is LBecome(_, _, _) then [] else cur)
+      match l
+        LAbort(AVal(x), _, _, _) => cur = cur.filter(y => y != x)
+        _ => ()
+      for x in lineGoes(l).0
+        let there = match l
+          LFor(body, _, _, _, _, _) =>
+            if x == body and padSource(u, l) >= 0 then
+              union(cur, [padSource(u, l)])
+            else cur
+          _ => cur
+        match form.blockOf(u, x)
+          Some(tb) => work .= push((tb, there))
+          None => ()
+    out[b] = row
+  out
+
+// The generator that the pad of a `for` line ends,
+// or -1.
+fn padSource(u: FUnit, l: FLine): Int =
+  match l
+    LFor(_, AVal(v), _, _, xs, _) =>
+      let b = form.blockOf(u, xs.bug).get orelse return -1
+      match u.blocks[b].lines
+        [LAbort(AVal(x), _, _, _), ..] => if x == v then v else -1
+        _ => -1
+    _ => -1
+
+// Whether the line after line `i` closes the
+// value `t`, on a way out that is not a bug's.
+fn closesNext(ls: List<FLine>, i: Int, t: Int): Bool =
+  if i + 1 >= ls.size then return false
+  match ls[i + 1]
+    LClose(AVal(x), false, _, _) => x == t
+    _ => false
+
+// By node: the values and slots of the frame that
+// live to the end of their scope (`isKept`) and are
+// bound there. That is where every way from the
+// start has bound them, so a value of a round of a
+// loop ends with the round. A line that binds one
+// again, or leaves the unit for good, does not read
+// it. Empty when the unit has none.
+fn keptAt(u: FUnit, g: Graph, defs: List<List<Int>>,
+          succ: List<List<Int>>): List<List<Int>> =
+  var all: List<Int> = []
+  for (v, x) in u.vals.indexed
+    if form.isKept(x) and g.owned[v] then all .= push(v)
+  for (s, x) in u.slots.indexed
+    if form.isKept(x) and g.owned[g.nv + s] then all .= push(g.nv + s)
+  if all.isEmpty then return []
+  let n = succ.size
+  var inn: List<List<Int>> = List.repeat(all, n)
+  inn[g.entry[0]] = []
+  // the first round of a `for` starts at its line, so
+  // the next one has no more than was bound there
+  var ways = succ
+  for (b, r) in g.round.indexed
+    if r >= 0 then
+      let blk = u.blocks[g.forOf[b]]
+      let k = g.first[g.forOf[b]] + blk.lines.size - 1
+      ways[k] = ways[k] + [r]
+  var out: List<List<Int>> = List.repeat([], n)
+  // the line of each node that is one
+  var lines: List<Option<FLine>> = List.repeat(None, n)
+  for (b, blk) in u.blocks.indexed
+    for (i, l) in blk.lines.indexed
+      lines[g.first[b] + i] = Some(l)
+  var changed = true
+  while changed
+    changed = false
+    for (k, ss) in ways.indexed
+      var have = inn[k]
+      var falls = -1
+      var arms: List<Arm> = []
+      match lines[k]
+        Some(l) =>
+          match l
+            LBind(_, _, VTake(p), _, _) =>
+              if p.path.isEmpty then have = minus(have, [g.nv + p.slot])
+            LSwitch(_, _, xs, _) => arms = xs
+            _ => ()
+          if lineGoes(l).1 then falls = k + 1
+        None => falls = k + 1
+      for s in ss
+        // a line binds its value on the way to the
+        // next one, a switch on the way of the arm
+        var there = have
+        if s == falls then there = union(there, meet(defs[k], all))
+        else
+          for a in arms
+            if labelNode(u, g, a.to.label, false) == s then
+              there = union(there, meet(sorted(armVals(a)), all))
+        let both = meet(inn[s], there)
+        if both.size != inn[s].size then
+          inn[s] = both
+          changed = true
+  for (k, st) in inn.indexed
+    let ends = match lines[k]
+      Some(l) => l is LBecome(_, _, _) or l is LFail(_, _, _)
+      None    => false
+    if not ends then out[k] = minus(st, defs[k])
+  out
+
+fn armVals(a: Arm): List<Int> =
+  match a.pat
+    PCase(_, parts) => parts.filter(p => p >= 0)
+    PBind(n)        => [n]
+    _               => []
+
+fn meet(a: List<Int>, b: List<Int>): List<Int> = a.filter(x => hasIn(b, x))
+
+// The nested functions that the line `i` binds, or a
+// later one of the block, when it is a `fun` line. It
+// may take them, itself among them, and reads none:
+// they are not there before it, so a way out of a
+// line above has none to release.
+fn notYet(ls: List<FLine>, i: Int): List<Int> =
+  if not (ls[i] is LFun(_, _, _)) then return []
+  var out: List<Int> = []
+  for l in ls.drop(i)
+    match l
+      LFun(v, _, _) => out = union(out, [v])
+      _ => ()
+  out
+
+/// The graph of a unit, with what is live
+/// into each node. The frame holds none of
+/// the values `lent`.
+pub fn graphOf(m: FModule, u: FUnit, pol: Policy, lent: List<Bool> = [])
+    : Graph =
+  var owned = ownedAll(m, u, pol)
+  for (v, no) in lent.indexed
+    if no then owned[v] = false
+  let nv = u.vals.size
+  let nb = u.blocks.size
+  var entry: List<Int> = []
+  var first: List<Int> = []
+  var round: List<Int> = List.repeat(-1, nb)
+  var forOf: List<Int> = List.repeat(-1, nb)
+  var n = 0
+  for blk in u.blocks
+    entry .= push(n)
+    first .= push(n + 1)
+    n += 1 + blk.lines.size
+  for (b, blk) in u.blocks.indexed
+    if blk.lines.isEmpty then continue
+    match blk.lines[blk.lines.size - 1]
+      LFor(body, _, _, _, _, _) =>
+        match form.blockOf(u, body)
+          Some(kb) =>
+            round[kb] = n
+            forOf[kb] = b
+            n += 1
+          None => ()
+      _ => ()
+  var uses: List<List<Int>> = List.repeat([], n)
+  var defs: List<List<Int>> = List.repeat([], n)
+  var succ: List<List<Int>> = List.repeat([], n)
+  var g = Graph(u.vals.size, entry, first, round, forOf, owned, [], [], [], [])
+  // the parameters of the unit are bound at the
+  // start of block 0
+  var ps: List<Int> = []
+  for p in u.params
+    if not p.isSlot then ps .= push(p.n)
+  for (b, blk) in u.blocks.indexed
+    var d = filterOwned(form.paramVals(blk.params), owned)
+    if b == 0 then d = union(d, filterOwned(ps, owned))
+    defs[entry[b]] = d
+    succ[entry[b]] = [first[b]]
+    for (i, l) in blk.lines.indexed
+      let k = first[b] + i
+      let (su, sd) = slotUses(m, l)
+      uses[k] = minus(filterOwned(lineUses(m, l) + su.map(s => nv + s), owned),
+        notYet(blk.lines, i))
+      defs[k] = filterOwned(form.lineVals(l) + sd.map(s => nv + s), owned)
+      let (labels, next) = lineGoes(l)
+      let fromFor = l is LFor(_, _, _, _, _, _)
+      var s: List<Int> = []
+      if next and i + 1 < blk.lines.size then s .= push(k + 1)
+      for lb in labels
+        let t = labelNode(u, g, lb, fromFor)
+        if t >= 0 then s .= push(t)
+      succ[k] = s
+  // what a pad reads is read from any line of its
+  // region
+  for (b, sts) in openReads(u).indexed
+    for (i, st) in sts.indexed
+      if not st.isEmpty then
+        let k = first[b] + i
+        uses[k] = union(uses[k], filterOwned(st, owned))
+  // and so is the generator of a `for` in its body
+  for (b, vs) in forSources(u).indexed
+    for (i, st) in vs.indexed
+      let k = first[b] + i
+      if not st.isEmpty then uses[k] = union(uses[k], filterOwned(st, owned))
+  // the next round of each `for`: it reads the
+  // source again, and goes to the body or the
+  // end
+  for (kb, r) in round.indexed
+    if r < 0 then continue
+    let fb = u.blocks[forOf[kb]]
+    match fb.lines[fb.lines.size - 1]
+      LFor(body, src, end, _, xs, _) =>
+        var su: List<Int> = []
+        match src
+          AVal(x) => su = filterOwned([x], owned)
+          _ => ()
+        uses[r] = su
+        var s = [entry[kb]]
+        for lb in [end] + form.exitsLabels(xs)
+          let t = labelNode(u, g, lb, true)
+          if t >= 0 then s .= push(t)
+        succ[r] = s
+      _ => ()
+  // what is kept is read by every line of its scope
+  for (k, st) in keptAt(u, g, defs, succ).indexed
+    uses[k] = union(uses[k], st)
+  // live into each node, backwards to a fixed
+  // point
+  var lin: List<List<Int>> = List.repeat([], n)
+  var changed = true
+  while changed
+    changed = false
+    var j = n - 1
+    while j >= 0
+      var out: List<Int> = []
+      for s in succ[j]
+        out = union(out, lin[s])
+      let inn = union(uses[j], minus(out, defs[j]))
+      if inn.size != lin[j].size then
+        lin[j] = inn
+        changed = true
+      j -= 1
+  Graph(u.vals.size, entry, first, round, forOf, owned, uses, defs, succ, lin)
+
+/// The values live out of a node: into any
+/// node after it.
+pub fn liveOut(g: Graph, k: Int): List<Int> =
+  var out: List<Int> = []
+  for s in g.succ[k]
+    out = union(out, g.lin[s])
+  out
+
+/// What is live into a node, or nothing for
+/// -1.
+pub fn liveAt(g: Graph, k: Int): List<Int> =
+  if k < 0 or k >= g.lin.size then [] else g.lin[k]

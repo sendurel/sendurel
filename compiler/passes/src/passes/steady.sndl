@@ -1,0 +1,353 @@
+// compiler/passes/src/passes/steady.sndl
+// The rule for a slot that others can see: an in-out
+// parameter, which is the slot of the caller, and a
+// cell. It is empty only between two lines that run no
+// code of the program and raise no bug. A bug, or a
+// handler that does not resume, would else leave the
+// variable empty, and a `defer` or the caller reads it.
+//
+// So `a .= push(100 / i)` reads `a` with a count more,
+// divides, and gives up the slot's own count just before
+// the push, which then changes the list in place.
+//
+// A slice can be out of range, and a key put
+// into a map or a set is compared with others, which may
+// run an `Ord` of the program. Such a change gets a line
+// `probe` before it, which does the part that can stop
+// while the slot is still full:
+//
+//   probe "slice" $s1, 0, $s6
+//   $s7 = slice $s1, 0, $s6
+//   store a, $s7
+//
+// The line after its probe cannot stop. An `Ord` reads
+// only what it is given, so a second compare ends as the
+// first one did.
+//
+// A module value is made when it is first read, which
+// can end in a bug too (`let bad = 100 / 0`). A line that
+// changes such a slot and reads one that is not plainly a
+// constant gets a `probe "value"` of it, which makes it.
+
+import sndl/form
+import sndl/form { Atom, FBlock, FLine, FModule, FType, FUnit, SymKind, UnitKind,
+  Val }
+
+/// Whether a line can end in a bug or run code of the
+/// program. What is not known here can.
+pub fn mayStop(m: FModule, v: Val): Bool =
+  match v
+    VAtom(_) => false
+    VCmp(_, _, _, _) => false
+    VConv(_, wrap, _) => not wrap
+    VLoad(_) => false
+    VTake(p) => not p.path.isEmpty
+    VOnly(_) => false
+    VMake(_, _) => false
+    VField(_, _) => false
+    VTakeField(_, _) => false
+    VUpdate(_, _, _) => false
+    VArith(op, _, args) =>
+      if (op == "rem" or op == "div") and overNumber(args) then return false
+      not ["addw", "subw", "mulw", "band", "bor", "bxor", "bnot", "not"].has(op)
+    VOp(w, _, _) =>
+      not ["list", "tuple", "strcat", "type", "lcat", "push", "const"].has(w)
+    VCall(f, args) =>
+      if indexGiven(m, v) then return false
+      match f
+        ASym(sy) =>
+          if sy < 0 or sy >= m.syms.size or m.syms[sy].pkg != "std/core" then
+            return true
+          match m.syms[sy].name
+            "push" => false
+            "concat" => false
+            // a count below zero is a bug
+            "take" => not hasCount(args)
+            "drop" => not hasCount(args)
+            _ => true
+        _ => true
+    _ => true
+
+// Whether the second part is a number above zero that
+// is written out: a division by it has no bug.
+fn overNumber(args: List<Atom>): Bool =
+  if args.size < 2 then return false
+  match args[1]
+    ALit(l) =>
+      l.kind == "int" and (l.text.parseInt orelse 0) > 0
+    _ => false
+
+// Whether the second argument is a whole number
+// written out, zero or more.
+fn hasCount(args: List<form.FArg>): Bool =
+  if args.size < 2 then return false
+  match args[1].a
+    ALit(l) => l.kind == "int" and not l.text.startsWith("-")
+    _ => false
+
+/// Whether line `i` can end in a bug or run code of the
+/// program where it stands: not when a `probe` before it
+/// did the part that can.
+pub fn stopsAt(m: FModule, lines: List<FLine>, i: Int): Bool =
+  for a in form.lineAtoms(lines[i])
+    if madeLate(m, a) and not probedBefore(lines, i, a) then return true
+  match lines[i]
+    LBind(_, _, v, _, _) =>
+      if not mayStop(m, v) then return false
+      match changeOf(v)
+        Some((kind, on, rest)) =>
+          // a probe of this very change: a function of
+          // the program with the same arguments is none
+          if kind == "" and not probedCall(m, v) then return true
+          var j = i - 1
+          while j >= 0 and j >= i - 12
+            if probeOf(lines[j]) is Some((had, x, its)) then
+              if x == on and its == rest and answers(had, kind) then
+                return false
+            j -= 1
+          true
+        None => true
+    _ => true
+
+// Whether a probe of kind `had` looks at what a change
+// of kind `kind` needs.
+fn answers(had: Str, kind: Str): Bool =
+  match kind
+    // of a list, a text or `Bytes`
+    "slice" => had == "slice" or had == "text" or had == "bytes"
+    "map" => had == "map" or had == "item"
+    _ => had == "map" or had == "set"
+
+// Whether a call is one of core's that get a probe.
+fn probedCall(m: FModule, v: Val): Bool =
+  match v
+    VCall(ASym(sy), _) =>
+      sy >= 0 and sy < m.syms.size and m.syms[sy].pkg == "std/core"
+        and (m.syms[sy].name == "add" or m.syms[sy].name == "remove")
+    _ => false
+
+// Whether a `probe` a few lines before made the value.
+fn probedBefore(lines: List<FLine>, i: Int, a: Atom): Bool =
+  var j = i - 1
+  while j >= 0 and j >= i - 12
+    if probeOf(lines[j]) is Some((kind, x, _)) then
+      if kind == "value" and x == a then return true
+    j -= 1
+  false
+
+/// Whether an atom is a module value whose making could
+/// end in a bug or run code: not one of this module that
+/// is a constant by its lines.
+pub fn madeLate(m: FModule, a: Atom): Bool =
+  match a
+    ASym(sy) =>
+      if sy < 0 or sy >= m.syms.size or m.syms[sy].kind != SValue then
+        return false
+      for u in m.units
+        if u.kind == UGlobal and u.sym == sy then
+          return u.blocks.isEmpty or not u.blocks[0].lines.all(l => plain(m, l))
+      true
+    _ => false
+
+// A line of a module value that only builds from
+// constants.
+fn plain(m: FModule, l: FLine): Bool =
+  match l
+    LBind(_, _, v, xs, _) =>
+      form.exitsEmpty(xs) and not mayStop(m, v)
+        and form.valAtoms(v).all(a => constant(a))
+    LJump(_, vals, _) => vals.all(a => constant(a))
+    // only says that a block is joined later
+    LJoin(_, _) => true
+    _ => false
+
+fn constant(a: Atom): Bool =
+  match a
+    ASym(_) => false
+    AUnit(_) => false
+    APlace(_) => false
+    _ => true
+
+/// The parts of a line `probe`: what it looks at, the
+/// collection and the rest.
+pub fn probeOf(l: FLine): Option<(Str, Atom, List<Atom>)> =
+  match l
+    LBind(_, _, VOp(w, t, args), _, _) =>
+      if w == "probe" and not args.isEmpty then
+        Some((t, args[0], args.drop(1)))
+      else None
+    _ => None
+
+// What a probe of a change would look at: the collection
+// and the bounds or the key. The kind is "" where the
+// line alone does not say it.
+fn changeOf(v: Val): Option<(Str, Atom, List<Atom>)> =
+  match v
+    VOp(w, _, args) =>
+      if w == "slice" and args.size >= 2 then
+        Some(("slice", args[0], args.drop(1)))
+      else None
+    VDot(_, name, args) =>
+      if name == "store" and args.size == 3 then
+        Some(("map", args[0].a, [args[1].a]))
+      else None
+    VCall(ASym(_), args) =>
+      if args.size >= 2 and args[0].name == "" and args[1].name == "" then
+        Some(("", args[0].a, [args[1].a]))
+      else None
+    _ => None
+
+/// The unit with a `probe` before each change that needs
+/// one: of a value read from a slot that others see, in a
+/// block that stores into the slot after it.
+///
+/// Without `checks` only the module values get one: the
+/// interpreter's lines `slice` and `store` do no less
+/// after a probe.
+pub fn addProbes(m: FModule, u: FUnit, kinds: List<SlotKind>,
+                 checks: Bool = true): FUnit =
+  var blocks = u.blocks
+  var changed = false
+  for (b, blk) in u.blocks.indexed
+    // the last store into each such slot
+    var last: Map<Int, Int> = [:]
+    for (i, l) in blk.lines.indexed
+      match l
+        LStore(s, _, _) =>
+          if s < kinds.size and kinds[s] != SkLocal then
+            last = last with [s: i]
+        _ => ()
+    if last.isEmpty then continue
+    // the values read from one, and the givens of
+    // an entry of a map
+    var from: Map<Int, Int> = [:]
+    var stores: Map<Int, Bool> = [:]
+    var lines: List<FLine> = []
+    var here = false
+    for (i, l) in blk.lines.indexed
+      match l
+        LBind(_, v, x, _, at) =>
+          match x
+            VLoad(s) => if last.has(s) then from = from with [v: s]
+            VAtom(a) =>
+              let s = slotOf(from, a)
+              if s >= 0 then from = from with [v: s]
+            VField(a, _) =>
+              let s = slotOf(from, a)
+              if s >= 0 then from = from with [v: s]
+            VDot(_, name, args) =>
+              if name == "index" and not args.isEmpty then
+                let s = slotOf(from, args[0].a)
+                if s >= 0 then from = from with [v: s]
+            VCall(ASym(sy), _) =>
+              if sy >= 0 and sy < m.syms.size
+                  and m.syms[sy].pkg == "std/core"
+                  and m.syms[sy].name == "IndexStore<Map<K, V>, K => V>" then
+                stores = stores with [v: true]
+            _ => ()
+          let change = if checks then changeOf(x) else None
+          if change is Some((_, a, rest)) then
+            let s = slotOf(from, a)
+            if s >= 0 then
+              let kind = probeKind(m, u, v, x, stores)
+              if kind != "" and i < (last.get(s) orelse -1) then
+                lines .= push(LBind(form.BDrop, -1,
+                  VOp("probe", kind, [a] + rest), form.noExits(), at))
+                here = true
+          for a in form.valAtoms(x)
+            if a is ASym(_) then
+              if madeLate(m, a) and readsSlot(from, last, x, i) then
+                lines .= push(LBind(form.BDrop, -1,
+                  VOp("probe", "value", [a]), form.noExits(), at))
+                here = true
+        _ => ()
+      lines .= push(l)
+    if here then
+      blocks[b] = FBlock(blk.label, blk.params, lines)
+      changed = true
+  if changed then u with (blocks: blocks) else u
+
+// Whether a value reads what came from a slot that is
+// stored after line `i`.
+fn readsSlot(from: Map<Int, Int>, last: Map<Int, Int>, v: Val, i: Int): Bool =
+  for a in form.valAtoms(v)
+    let s = slotOf(from, a)
+    if s >= 0 and i < (last.get(s) orelse -1) then return true
+  false
+
+// The slot that a value was read from, or -1.
+fn slotOf(from: Map<Int, Int>, a: Atom): Int =
+  match a
+    AVal(n) => from.get(n) orelse -1
+    _ => -1
+
+// The kind of the probe of the line that binds `v`, or
+// "" for a line that gets none.
+fn probeKind(m: FModule, u: FUnit, v: Int, x: Val, stores: Map<Int, Bool>)
+    : Str =
+  if v < 0 then return ""
+  let made = coreName(m, u.vals[v].ty)
+  match x
+    VOp(_, _, args) =>
+      // of a text only `s[a..]` changes it in place
+      if made == "List" then "slice"
+      else if made == "Str" and args.size == 2 then "text"
+      else if made == "Bytes" and args.size == 2 then "bytes"
+      else ""
+    VDot(AVal(g), _, _) => if stores.has(g) then "map" else ""
+    // a byte of a value of Bytes
+    VDot(ASym(sy), _, _) =>
+      if isCoreSym(m, sy, "IndexStore<Bytes, Int => U8>") then "item" else ""
+    VCall(ASym(sy), _) =>
+      if sy < 0 or sy >= m.syms.size or m.syms[sy].pkg != "std/core" then
+        return ""
+      let n = m.syms[sy].name
+      if made == "Set" and (n == "add" or n == "remove") then "set"
+      else if made == "Map" and n == "remove" then "map"
+      else ""
+    _ => ""
+
+/// Whether a symbol is the entry `name` of core.
+pub fn isCoreSym(m: FModule, s: Int, name: Str): Bool =
+  s >= 0 and s < m.syms.size and m.syms[s].pkg == "std/core"
+    and m.syms[s].name == name
+
+fn coreName(m: FModule, t: FType): Str =
+  match t
+    TNamed(s, _, _) =>
+      if s >= 0 and s < m.syms.size and m.syms[s].pkg == "std/core" then
+        m.syms[s].name
+      else ""
+    _ => ""
+
+/// Where the slot of the store at line `k` of block `b`
+/// gives up its count: the first line of those before the
+/// store that cannot stop and do not name the slot. -1
+/// when that is the store itself, or when nothing read
+/// the slot before in the block.
+pub fn emptyFrom(m: FModule, u: FUnit, b: Int, k: Int, s: Int): Int =
+  let lines = u.blocks[b].lines
+  // the value stored may be made by the store
+  for a in form.lineAtoms(lines[k])
+    if madeLate(m, a) and not probedBefore(lines, k, a) then return -1
+  var j = k
+  while j > 0
+    let l = lines[j - 1]
+    if lineSlots(m, l).has(s) then break
+    let safe = match l
+      LBind(_, _, v, xs, _) =>
+        form.exitsEmpty(xs) and not stopsAt(m, lines, j - 1)
+      // only says that a block is joined later
+      LJoin(_, _) => true
+      _ => false
+    if not safe then break
+    j -= 1
+  if j == k then return -1
+  var i = j - 1
+  while i >= 0
+    match lines[i]
+      LBind(_, _, VLoad(x), _, _) => if x == s then return j
+      LStore(x, _, _) => if x == s then return -1
+      _ => ()
+    i -= 1
+  -1

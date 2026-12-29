@@ -1,0 +1,211 @@
+// compiler/passes/src/passes/parts.sndl
+// The pass `parts`: the last reads of a record's fields
+// stand together, so the record is given up before one of
+// the fields is changed.
+//
+//   fn more(q: Q, x: Int): Q =
+//     Q(q.items + [x], q.n + 1)
+//
+// As written, `q.n` is read after the list has grown. The
+// record would live until then and hold the list a second
+// time, so `+` would copy it. A value does not change, so
+// a field gives the same wherever it is read:
+//
+//   $s1 = q.items             $s1 = q.items
+//   $s2 = lcat $s1, [x]       $s3 = q.n
+//   $s3 = q.n             =>  $s2 = lcat $s1, [x]
+//   $s4 = add $s3, 1          $s4 = add $s3, 1
+//
+// Only the read moves. The sum stays where it was, since
+// it can end in a bug.
+//
+// The same for a slot that nothing reads after: its last
+// loads become one, and the reads of the fields follow it.
+// The loads of an in-out parameter become one only where
+// no line between them may run code of the caller, which
+// can store into it (`othersRun`).
+//
+// It does so only where a value read from a field is kept
+// by a line before the last read. Else the reads stay: a
+// count more for each field would be the only change.
+
+import sndl/form
+import sndl/form { Atom, FBlock, FLine, FModule, FUnit, Val }
+
+/// The unit with the last reads of the fields of each
+/// record together.
+pub fn placeParts(m: FModule, u: FUnit, pol: Policy): FUnit =
+  var x = u
+  let owned = ownedVals(u, pol)
+  let kinds = slotKinds(m, u)
+  var uses: List<Int> = []
+  for (b, blk) in u.blocks.indexed
+    let runs = fieldRuns(m, u, blk, owned, kinds, pol)
+    for r in runs
+      if uses.isEmpty then uses = valUses(m, u)
+      // each load is read only there
+      if r.loads.map(v => uses[v]).sum != r.reads.size and r.slot >= 0 then
+        continue
+      if not eaten(u, pol, x.blocks[b].lines, r) then continue
+      if not deadAfter(m, x, b, r) then continue
+      var blocks = x.blocks
+      blocks[b] = FBlock(blk.label, blk.params, gathered(blocks[b].lines, r))
+      x = x with (blocks: blocks)
+  x
+
+// The last reads of one record in a block: the record's
+// value or the slot it is in (else -1), the lines that
+// load it and those that read a field of it, by the values
+// they bind.
+data Tail = (val: Int, slot: Int, loads: List<Int>, reads: List<Int>)
+
+// For each record of the frame, the reads of its fields
+// after which the block names it no more, where there are
+// two or more.
+fn fieldRuns(m: FModule, u: FUnit, blk: FBlock, owned: List<Bool>,
+             kinds: List<SlotKind>, pol: Policy): List<Tail> =
+  // from the end: what names a value or a slot in another
+  // way ends its run
+  var vals: Map<Int, List<Int>> = [:]
+  var shut: Set<Int> = Set([])
+  var slots: Map<Int, Tail> = [:]
+  var full: Set<Int> = Set([])
+  var out: List<Tail> = []
+  var i = blk.lines.size - 1
+  while i >= 0
+    let l = blk.lines[i]
+    // a load before this line may give another value than
+    // one after it
+    if othersRun(m, pol, blk.lines, i) then
+      for (s, _) in slots
+        if kinds[s] == SkParam then full = full.add(s)
+    i -= 1
+    match l
+      LBind(_, f, VField(AVal(r), _), xs, _) =>
+        if form.exitsEmpty(xs) and holdsParts(u.vals[r].cls) then
+          if not shut.has(r) then
+            vals = vals with [r: [f] + (vals.get(r) orelse [])]
+          continue
+      LBind(_, v, VLoad(s), xs, _) =>
+        if form.exitsEmpty(xs) and s < kinds.size and slotCounted(u, s) then
+          if full.has(s) then continue
+          let reads = vals.get(v) orelse []
+          if shut.has(v) or reads.isEmpty or kinds[s] == SkCell
+              or form.isKept(u.slots[s]) then
+            full = full.add(s)
+            continue
+          let had = slots.get(s) orelse Tail(-1, s, [], [])
+          slots = slots with [s: Tail(-1, s, [v] + had.loads, reads + had.reads)]
+          vals = vals.remove(v)
+          continue
+      _ => ()
+    for v in lineUses(m, l)
+      shut = shut.add(v)
+    for s in lineSlots(m, l)
+      // a store after the last load ends what it held
+      if l is LStore(_, _, _) and not slots.has(s) then continue
+      full = full.add(s)
+  for (r, reads) in vals
+    if reads.size > 1 and r < owned.size and owned[r] then
+      out .= push(Tail(r, -1, [], reads))
+  for (_, r) in slots
+    if r.reads.size > 1 then out .= push(r)
+  out
+
+// A record that is an object, or one of two words.
+fn holdsParts(c: form.FClass): Bool =
+  match c
+    CPtr => true
+    CPair(_, _) => true
+    _ => false
+
+// Whether a line before the last read keeps a value that
+// one of the reads before it gave.
+fn eaten(u: FUnit, pol: Policy, lines: List<FLine>, r: Tail): Bool =
+  let last = r.reads[r.reads.size - 1]
+  var names: List<Int> = []
+  for l in lines
+    match l
+      LBind(_, v, x, _, _) =>
+        if v == last then return false
+        if r.reads.has(v) then
+          if valCounted(u, v, pol) then names .= push(v)
+          continue
+        if names.isEmpty then continue
+        let args = form.valAtoms(x)
+        if not args.any(a => a is AVal(n) and names.has(n)) then continue
+        if x is VAtom(_) then
+          names .= push(v)
+          continue
+        for (a, keep) in args.zip(pol.keeps(x))
+          if keep and a is AVal(n) and names.has(n) then return true
+      LSlot(_, AVal(n), _) => if names.has(n) then return true
+      LStore(_, AVal(n), _) => if names.has(n) then return true
+      LPut(_, AVal(n), _) => if names.has(n) then return true
+      _ => ()
+  false
+
+// Whether nothing reads the record after the run: no line
+// of the block does, so no way on from there may.
+fn deadAfter(m: FModule, u: FUnit, b: Int, r: Tail): Bool =
+  let last = r.reads[r.reads.size - 1]
+  var work: List<Int> = []
+  var past = false
+  for l in u.blocks[b].lines
+    match l
+      LBind(_, v, _, _, _) => if v == last then past = true
+      _ => ()
+    if not past then continue
+    if r.slot >= 0 then
+      match l
+        LStore(s, _, _) => if s == r.slot then return true
+        _ => ()
+    for x in form.lineLabels(l)
+      work .= push(x)
+  // the caller of the unit sees an in-out parameter
+  if r.slot >= 0 and slotKinds(m, u)[r.slot] != SkLocal then return false
+  var seen: List<Bool> = List.repeat(false, u.blocks.size)
+  while not work.isEmpty
+    let to = work[work.size - 1]
+    work = work.take(work.size - 1)
+    match form.blockOf(u, to)
+      Some(k) =>
+        if seen[k] then continue
+        seen[k] = true
+        var ends = false
+        for l in u.blocks[k].lines
+          if r.val >= 0 then
+            if lineUses(m, l).has(r.val) then return false
+            // made anew there
+            if form.lineVals(l).has(r.val) then ends = true
+          else if lineSlots(m, l).has(r.slot) then
+            match l
+              LStore(_, _, _) => ends = true
+              LSlot(_, _, _) => ends = true
+              _ => return false
+          if ends then break
+          for x in form.lineLabels(l)
+            work .= push(x)
+      None => ()
+  true
+
+// The lines with the reads of the run after the first of
+// them, all of the first load.
+fn gathered(lines: List<FLine>, r: Tail): List<FLine> =
+  var out: List<FLine> = []
+  for l in lines
+    match l
+      LBind(_, v, _, _, _) =>
+        if v == r.reads[0] then
+          for x in lines
+            if x is LBind(how, f, VField(rec, name), xs, at)
+                and r.reads.has(f) then
+              let from = if r.loads.isEmpty then rec else AVal(r.loads[0])
+              out .= push(LBind(how, f, VField(from, name), xs, at))
+          continue
+        if r.reads.has(v) then continue
+        if not r.loads.isEmpty and v != r.loads[0] and r.loads.has(v) then
+          continue
+      _ => ()
+    out .= push(l)
+  out

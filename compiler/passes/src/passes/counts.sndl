@@ -1,0 +1,661 @@
+// compiler/passes/src/passes/counts.sndl
+// The pass `counts`: it
+// places `hold` and `release` in a unit, so each
+// value the frame holds is handed on or released
+// once on every path.
+//
+// - A value made by a line holds its count: a
+//   call, a value built, a take. One read from a
+//   field, a slot or a part of a switch gets a
+//   `hold` when it lives on.
+// - A use that keeps a value takes the frame's
+//   count when the value dies there, else a
+//   `hold` comes first.
+// - A value that a line keeps and reads too is not
+//   handed on: it gets a `hold`, and dies after it.
+// - A value dies after the line of its last use,
+//   or on the way to a block where it is not
+//   live: a `release` there.
+// - A store releases what the slot held. The
+//   frame's own slots are released on the way out
+//   of the unit.
+// - A lent parameter, a hidden one and a capture
+//   are not the frame's: never released, held
+//   when kept. Nor is a part of one that is only
+//   read (borrows.sndl).
+// - A way out by a bug, a cancel or a rest of
+//   exits releases nothing.
+
+import sndl/form
+import sndl/form {
+  APat, Arm, Atom, BParam, BindHow, Exits, FBlock, FClass, FLabel,
+  FLine, FModule, FTarget, FType, FUnit, LabelKind, Lit, Place, Pos, Val, XEntry,
+}
+
+// What one way from a line to a label does:
+// the values it passes that get a `hold` (by
+// their place in the jump), other values held,
+// the values released, and whether the frame's
+// slots are released (the way out of the unit).
+data Act = (holdAt: List<Int>, holds: List<Atom>, rels: List<Int>,
+            slots: Bool)
+
+fn actEmpty(a: Act): Bool =
+  a.holdAt.isEmpty and a.holds.isEmpty and a.rels.isEmpty and not a.slots
+
+// What a label is to a way that goes there.
+// `EBlock`: the start of a block; `ERound`: the
+// next round of a `for`; `ELeave`: the result or
+// an exit of the unit; `ESkip`: a bug, a cancel,
+// a rest of exits, a label of the unit around.
+data EKind = | EBlock(b: Int) | ERound(b: Int) | ELeave | ESkip
+  derives Eq
+
+// A way on from a line: its label, the values
+// it passes, the parts a switch binds on it, and
+// whether the line may change its label (false
+// for a pad, a rest, a bug), and whether it is
+// the way of a `for` line into its body.
+data Edge = (label: Int, vals: List<Atom>, parts: List<Int>, moves: Bool,
+             body: Bool)
+
+// What the pass reads of a unit.
+data Cx = (m: FModule, g: Graph, pol: Policy, kinds: List<SlotKind>,
+           preds: List<Int>, at: Pos, fwd: Map<Int, Int>,
+           skipAt: Map<Int, List<Int>>,
+           // the lines where a slot that others see gives up
+           // its count, and the stores that follow
+           early: Map<Int, List<Int>>, filled: Map<Int, Bool>)
+
+/// The unit with its counts placed.
+pub fn countsUnit(m: FModule, u0: FUnit, pol: Policy): FUnit =
+  if u0.blocks.isEmpty then return u0
+  let up = addProbes(m, placeParts(m, u0, pol), slotKinds(m, u0))
+  var u = ensureEntry(placeFields(m, placeTakes(m, placeItems(m, placePaths(m, up, pol), pol),
+    pol), pol))
+  let g = graphOf(m, u, pol, borrowedVals(m, u, pol))
+  let nb = u.blocks.size
+  // the ways into each block from lines (a
+  // next round is the `for` line again)
+  var preds: List<Int> = List.repeat(0, nb)
+  preds[0] = 1
+  var entryOf: Map<Int, Int> = [:]
+  for (b, e) in g.entry.indexed
+    entryOf = entryOf with [e: b]
+  for (b, blk) in u.blocks.indexed
+    for (i, l) in blk.lines.indexed
+      for s in g.succ[g.first[b] + i]
+        if entryOf.has(s) then
+          let tb = entryOf.get(s) orelse 0
+          preds[tb] = preds[tb] + 1
+  // a nested function that captures one made
+  // after it, in the same block: the later one
+  // gets the count at its own line
+  var fwd: Map<Int, Int> = [:]
+  var skipAt: Map<Int, List<Int>> = [:]
+  for (b, blk) in u.blocks.indexed
+    var defAt: Map<Int, Int> = [:]
+    for (i, l) in blk.lines.indexed
+      match l
+        LFun(v, _, _) => defAt = defAt with [v: i]
+        _ => ()
+    for (i, l) in blk.lines.indexed
+      match l
+        LFun(_, kid, _) =>
+          for x in capturedOf(m, kid)
+            if (defAt.get(x) orelse -1) > i then
+              fwd = fwd with [x: (fwd.get(x) orelse 0) + 1]
+              let key = g.first[b] + i
+              skipAt = skipAt with [key: (skipAt.get(key) orelse []) + [x]]
+        _ => ()
+  let kinds = slotKinds(m, u)
+  var early: Map<Int, List<Int>> = [:]
+  var filled: Map<Int, Bool> = [:]
+  for (b, blk) in u.blocks.indexed
+    for (k, l) in blk.lines.indexed
+      match l
+        LStore(s, _, _) =>
+          if s < kinds.size and kinds[s] != SkLocal and slotCounted(u, s) then
+            let j = emptyFrom(m, u, b, k, s)
+            if j >= 0 then
+              let key = g.first[b] + j
+              early = early with [key: (early.get(key) orelse []) + [s]]
+              filled = filled with [g.first[b] + k: true]
+        _ => ()
+  let cx = Cx(m, g, pol, kinds, preds, form.noPos(), fwd, skipAt, early, filled)
+  var start: List<List<FLine>> = List.repeat([], nb)
+  var bodies: List<List<FLine>> = []
+  var extra: List<FBlock> = []
+  for (b, blk) in u.blocks.indexed
+    var out: List<FLine> = []
+    var i = 0
+    while i < blk.lines.size
+      if not isFun(blk.lines[i]) then
+        lineCounts(cx, !u, !start, !extra, b, i, blk.lines[i], !out)
+        i += 1
+        continue
+      // `fun` lines that take each other are made
+      // together, so their counts follow them, but
+      // for a count of a value made before, which
+      // the functions take
+      let last = groupEnd(m, blk.lines, i)
+      var run: List<FLine> = []
+      var made: List<Int> = []
+      while i < last
+        made = made + form.lineVals(blk.lines[i])
+        lineCounts(cx, !u, !start, !extra, b, i, blk.lines[i], !run)
+        i += 1
+      let first = run.filter(x => isHoldOf(x, made))
+      out = out + first + run.filter(isFun)
+        + run.filter(x => not isFun(x) and not isHoldOf(x, made))
+    bodies .= push(out)
+  // the start of each block: the element of a
+  // `for`, what the way in does, the parameters
+  // that are dead at once
+  var blocks: List<FBlock> = []
+  for (b, blk) in u.blocks.indexed
+    var head: List<FLine> = []
+    let firstIn = liveAt(g, g.first[b])
+    let at = if blk.lines.isEmpty then form.noPos() else form.lineAt(blk.lines[0])
+    var lent = -1
+    if g.round[b] >= 0 and not blk.params.isEmpty then
+      let fb = u.blocks[g.forOf[b]]
+      let src = match fb.lines[fb.lines.size - 1]
+        LFor(_, s, _, _, _, _) => s
+        _ => ALit(Lit("unit", "()"))
+      if not pol.elemFresh(src) then
+        let p0 = blk.params[0]
+        if p0.how != BDrop and p0.val >= 0 then
+          lent = p0.val
+          if hasIn(firstIn, p0.val) then head .= push(LHold(AVal(p0.val), at))
+    head = head + start[b]
+    var ps = form.paramVals(blk.params)
+    if b == 0 then
+      for p in u.params
+        if not p.isSlot then ps .= push(p.n)
+    for v in ps
+      if v != lent and v < g.owned.size and g.owned[v]
+          and not hasIn(firstIn, v) then
+        head .= push(LRelease(AVal(v), at))
+    blocks .= push(FBlock(blk.label, blk.params, head + bodies[b]))
+  u with (blocks: blocks + extra)
+
+// A unit whose entry block no line jumps to: a
+// new entry is put first when one does, since
+// the parameters are bound only once.
+fn ensureEntry(u: FUnit): FUnit =
+  let e = u.blocks[0].label
+  var named = false
+  for blk in u.blocks
+    for l in blk.lines
+      if form.lineLabels(l).has(e) then named = true
+  if not named then return u
+  var labels: List<FLabel> = []
+  for lb in u.labels
+    match lb.kind
+      LkBlock(b) => labels .= push(FLabel(lb.name, LkBlock(b + 1)))
+      _ => labels .= push(lb)
+  let nl = labels.size
+  labels .= push(FLabel("E{nl}", LkBlock(0)))
+  let first = FBlock(nl, [], [LJump(e, [], u.at)])
+  u with (labels: labels, blocks: [first] + u.blocks)
+
+// ---- one line ----
+
+fn lineCounts(cx: Cx, u: !FUnit, start: !List<List<FLine>>,
+              extra: !List<FBlock>, b: Int, i: Int, l: FLine,
+              out: !List<FLine>) =
+  let g = cx.g
+  let k = g.first[b] + i
+  let at = form.lineAt(l)
+  // a value a closure captures before it is
+  // made is not here yet
+  let skip = cx.skipAt.get(k) orelse []
+  let inn = minus(liveAt(g, k), sorted(skip))
+  // the edges of the line and the values live
+  // after its own work
+  let edges = lineEdges(cx, u, l)
+  let falls = fallsOn(l)
+  var after: List<Int> = []
+  if falls then after = liveAt(g, k + 1)
+  for e in edges
+    after = union(after, edgeIn(cx, u, e))
+    for a in e.vals
+      match a
+        AVal(x) => if ownedVal(g, x) then after = union(after, [x])
+        _ => ()
+  // what the line's own work keeps
+  let kept = keptAtoms(cx.m, cx.pol, l).filter(a => match a
+    AVal(x) => not skip.has(x)
+    _ => true)
+  var count: Map<Int, Int> = [:]
+  var pre: List<FLine> = []
+  for a in kept
+    match a
+      AVal(x) =>
+        if counted(cx, u, x) then count = count with [x: (count.get(x) orelse 0) + 1]
+      ASym(s) => if cx.pol.symCounted(s) then pre .= push(LHold(a, at))
+      _ => ()
+  var handed: List<Int> = []
+  for (x, n) in count
+    var holds = n
+    if ownedVal(g, x) and not hasIn(after, x) and not readToo(cx, l, x) then
+      holds = n - 1
+      handed = union(handed, [x])
+    var j = 0
+    while j < holds
+      pre .= push(LHold(AVal(x), at))
+      j += 1
+  // a store into a slot that is not the
+  // frame's own releases what it held; the
+  // frame's own slots are released where they
+  // die, as values are
+  for s in cx.early.get(k) orelse []
+    pre = pre + slotRelease(!u, s, at)
+  match l
+    LStore(s, _, _) =>
+      if s < cx.kinds.size and cx.kinds[s] != SkLocal and not cx.filled.has(k) then
+        pre = pre + slotRelease(!u, s, at)
+    _ => ()
+  let avail = minus(inn, handed)
+  // a line that goes on to the next line
+  var line = l
+  var post: List<FLine> = []
+  if falls then
+    var have = avail
+    let next = liveAt(g, k + 1)
+    match l
+      LBind(how, v, x, xs, _) =>
+        if how == BDrop or v < 0 then
+          // a result thrown away is released
+          let c = cx.pol.dropCls(x)
+          if form.isCounted(c) then
+            let d = form.addVal(!u, "$cd{u.vals.size}", TUnknown, c)
+            line = LBind(BTemp, d, x, xs, at)
+            post .= push(LRelease(AVal(d), at))
+        else if counted(cx, u, v) then
+          if isFresh(cx, x) then have = union(have, [v])
+          else if hasIn(next, v) then
+            post .= push(LHold(AVal(v), at))
+            have = union(have, [v])
+      _ =>
+        for v in form.lineVals(l)
+          if counted(cx, u, v) then
+            have = union(have, [v])
+            var j = 0
+            while j < (cx.fwd.get(v) orelse 0)
+              post .= push(LHold(AVal(v), at))
+              j += 1
+    let (_, fills) = slotUses(cx.m, l)
+    for s in fills
+      if ownedVal(g, g.nv + s) then have = union(have, [g.nv + s])
+    // a slot just taken holds nothing
+    var taken = -1
+    match l
+      LBind(_, _, x, _, _) =>
+        match x
+          VTake(p) => if p.path.isEmpty then taken = g.nv + p.slot
+          _ => ()
+      _ => ()
+    post = post + relLines(!u, g, minus(minus(have, next), [taken]), at)
+  // the other ways on
+  match l
+    LJump(to, vals, _) =>
+      let e = edges[0]
+      let act = edgeAct(cx, u, e, avail, false)
+      out = out + pre + actLines(!u, cx, act, e.vals, [], at)
+      out .= push(line)
+      return
+    LLoop(_, _, _) =>
+      let e = edges[0]
+      let act = edgeAct(cx, u, e, avail, false)
+      out = out + pre + actLines(!u, cx, act, e.vals, [], at)
+      out .= push(line)
+      return
+    _ => ()
+  var labels: List<Int> = []
+  for (n, e) in edges.indexed
+    let act = edgeAct(cx, u, e, avail, true)
+    labels .= push(e.label)
+    if actEmpty(act) then continue
+    let kind = edgeKind(cx, u, e)
+    match kind
+      EBlock(tb) =>
+        if e.body or cx.preds[tb] == 1 then
+          start[tb] = start[tb] + actLines(!u, cx, act, [], paramAtoms(u.blocks[tb].params), at)
+          continue
+      _ => ()
+    if not e.moves then continue
+    labels[n] = splitTo(!u, !extra, cx, e.label, kind, act, at)
+  out = out + pre
+  out .= push(retarget(line, labels))
+  out = out + post
+
+fn paramAtoms(ps: List<BParam>): List<Atom> =
+  ps.map(p => if p.how == BDrop or p.val < 0 then ALit(Lit("unit", "()"))
+    else AVal(p.val))
+
+fn isFun(l: FLine): Bool =
+  match l
+    LFun(_, _, _) => true
+    _ => false
+
+// The end of the `fun` lines from `i` on that must be
+// made together: up to the last one that an earlier
+// one takes.
+fn groupEnd(m: FModule, ls: List<FLine>, i: Int): Int =
+  var end = i + 1
+  var j = i
+  while j < end
+    match ls[j]
+      LFun(_, kid, _) =>
+        let took = capturedOf(m, kid)
+        var k = end
+        while k < ls.size
+          match ls[k]
+            LFun(v, _, _) =>
+              if took.has(v) then end = k + 1
+            _ => break
+          k += 1
+      _ => ()
+    j += 1
+  end
+
+// Whether a line is a `hold` of what is not one
+// of the functions `made`.
+fn isHoldOf(l: FLine, made: List<Int>): Bool =
+  match l
+    LHold(a, _) =>
+      match a
+        AVal(x) => not made.has(x)
+        _ => true
+    _ => false
+
+// Whether a value has a count.
+fn counted(cx: Cx, u: FUnit, v: Int): Bool = valCounted(u, v, cx.pol)
+
+fn ownedVal(g: Graph, v: Int): Bool = v >= 0 and v < g.owned.size and g.owned[v]
+
+// Whether a line goes on to the next line of its
+// block.
+fn fallsOn(l: FLine): Bool =
+  match l
+    LFail(_, _, _) => false
+    LNotBuilt(_, _) => false
+    _ => not form.isJump(l)
+
+// Whether the value a line binds comes with a
+// holder of its own.
+fn isFresh(cx: Cx, v: Val): Bool =
+  match v
+    VAtom(_) => true
+    VTake(_) => true
+    VLoad(_) => false
+    VField(_, _) => false
+    VRead(_, _, _) => false
+    VCall(_, _) => cx.pol.fresh(v)
+    VDot(_, _, _) => cx.pol.fresh(v)
+    VMake(_, _) => cx.pol.fresh(v)
+    VOp(_, _, _) => cx.pol.fresh(v)
+    VUpdate(_, _, _) => cx.pol.fresh(v)
+    _ => true
+
+/// The atoms a line's own work keeps, each time it
+/// keeps one; a closure made keeps what it takes.
+/// What a jump passes on is not among them.
+pub fn keptAtoms(m: FModule, pol: Policy, l: FLine): List<Atom> =
+  var out: List<Atom> = []
+  match l
+    LBind(_, _, v, _, _) => out = keptOfVal(pol, v)
+    LCall(v, _, _, _) => out = keptOfVal(pol, v)
+    LBecome(v, _, _) => out = keptOfVal(pol, v)
+    LSlot(_, a, _) => out = [a]
+    LStore(_, a, _) => out = [a]
+    LPut(_, a, _) => out = [a]
+    LUse(_, a, _, _) => out = [a]
+    LWith(_, a, _) => out = [a]
+    _ => ()
+  for x in heldCaps(m, l)
+    out .= push(AVal(x))
+  out
+
+// Whether a line that keeps a value also only reads it
+// at another place, as `d + d` does: the first text
+// grows where it is, and the second is read after it.
+// So the value keeps the frame's count until the line
+// is done.
+fn readToo(cx: Cx, l: FLine, x: Int): Bool =
+  let v = match l
+    LBind(_, _, v, _, _) => v
+    LCall(v, _, _, _) => v
+    _ => return false
+  let same = (a: Atom) => a == AVal(x)
+  form.withPlaces(form.valAtoms(v)).count(same) > keptOfVal(cx.pol, v).count(same)
+
+fn keptOfVal(pol: Policy, v: Val): List<Atom> =
+  let atoms = form.valAtoms(v)
+  let flags = match v
+    VAtom(_) => [true]
+    VCall(_, _) => pol.keeps(v)
+    VDot(_, _, _) => pol.keeps(v)
+    VMake(_, _) => pol.keeps(v)
+    VOp(_, _, _) => pol.keeps(v)
+    VUpdate(_, _, _) => pol.keeps(v)
+    _ => List.repeat(false, atoms.size)
+  var out: List<Atom> = []
+  for (i, a) in atoms.indexed
+    // an atom the policy says nothing of is kept:
+    // a count too many is a leak, one too few a
+    // free too early
+    let keep = if i < flags.size then flags[i] else true
+    if keep then out .= push(a)
+  out
+
+// ---- the ways on ----
+
+fn lineEdges(cx: Cx, u: FUnit, l: FLine): List<Edge> =
+  match l
+    LJump(to, vals, _) => [Edge(to, vals, [], false, false)]
+    LLoop(body, inits, _) => [Edge(body, inits, [], false, false)]
+    LBr(_, _, yes, no, _) =>
+      [Edge(yes.label, yes.vals, [], true, false),
+        Edge(no.label, no.vals, [], true, false)]
+    LSwitch(_, _, arms, _) =>
+      arms.map(a => Edge(a.to.label, a.to.vals, partsOf(a.pat), true, false))
+    LCall(_, done, xs, _) => [Edge(done, [], [], true, false)] + exitEdges(xs)
+    LBind(_, _, _, xs, _) => exitEdges(xs)
+    LFor(body, _, end, inits, xs, _) =>
+      [Edge(body, [], [], false, true), Edge(end, inits, [], true, false)]
+        + exitEdges(xs)
+    LBecome(_, done, _) => [Edge(done, [], [], true, false)]
+    _ => []
+
+fn partsOf(p: APat): List<Int> =
+  match p
+    PCase(_, parts) => parts.filter(x => x >= 0)
+    PBind(n) => [n]
+    _ => []
+
+// The exits a call passes that a line may
+// change: each entry, the catch-all and the
+// rest. A bug and a cancel are left as they
+// are; their ways release nothing.
+fn exitEdges(xs: Exits): List<Edge> =
+  var out: List<Edge> = []
+  for e in xs.entries
+    out .= push(Edge(e.to, [], [], true, false))
+  if xs.star >= 0 then out .= push(Edge(xs.star, [], [], true, false))
+  if xs.rest >= 0 then out .= push(Edge(xs.rest, [], [], true, false))
+  out
+
+// The line with the labels of its ways changed,
+// in the order of `lineEdges`.
+fn retarget(l: FLine, ls: List<Int>): FLine =
+  match l
+    LBr(tag, a, yes, no, at) =>
+      LBr(tag, a, FTarget(ls[0], yes.vals), FTarget(ls[1], no.vals), at)
+    LSwitch(tag, a, arms, at) =>
+      var out: List<Arm> = []
+      for (i, x) in arms.indexed
+        out .= push(Arm(x.pat, FTarget(ls[i], x.to.vals)))
+      LSwitch(tag, a, out, at)
+    LCall(v, _, xs, at) => LCall(v, ls[0], retargetExits(xs, ls.drop(1)), at)
+    LBind(how, n, v, xs, at) => LBind(how, n, v, retargetExits(xs, ls), at)
+    LFor(body, src, _, inits, xs, at) =>
+      LFor(body, src, ls[1], inits, retargetExits(xs, ls.drop(2)), at)
+    LBecome(v, _, at) => LBecome(v, ls[0], at)
+    _ => l
+
+fn retargetExits(xs: Exits, ls: List<Int>): Exits =
+  var es: List<XEntry> = []
+  for (i, e) in xs.entries.indexed
+    es .= push(XEntry(e.name, ls[i]))
+  let n = xs.entries.size
+  let star = if xs.star >= 0 then ls[n] else -1
+  let rest = if xs.rest < 0 then -1
+    else if xs.star >= 0 then ls[n + 1]
+    else ls[n]
+  Exits(es, star: star, rest: rest, bug: xs.bug, cancel: xs.cancel)
+
+fn edgeKind(cx: Cx, u: FUnit, e: Edge): EKind =
+  let label = e.label
+  if label < 0 or label >= u.labels.size then return ESkip
+  match u.labels[label].kind
+    LkBlock(b) =>
+      if not e.body and b < cx.g.round.size and cx.g.round[b] >= 0 then ERound(b)
+      else EBlock(b)
+    LkDone => ELeave
+    LkExit(_) => ELeave
+    LkRest => ELeave
+    _ => ESkip
+
+// What is live where a way arrives.
+fn edgeIn(cx: Cx, u: FUnit, e: Edge): List<Int> =
+  match edgeKind(cx, u, e)
+    EBlock(b) => liveAt(cx.g, cx.g.entry[b])
+    ERound(b) => liveAt(cx.g, cx.g.round[b])
+    _ => []
+
+// Whether each value a way passes is kept: not
+// one a parameter `drop` takes.
+fn keptFlags(cx: Cx, u: FUnit, e: Edge): List<Bool> =
+  match edgeKind(cx, u, e)
+    EBlock(b) => u.blocks[b].params.map(p => p.how != BDrop)
+    ERound(b) => u.blocks[b].params.drop(1).map(p => p.how != BDrop)
+    _ => e.vals.map(a => true)
+
+// What a way does, from what the frame holds
+// after the line's own work. `fromFor` is
+// false for the way of a `for` line into its
+// body, where the body's own start is the
+// place.
+fn edgeAct(cx: Cx, u: FUnit, e: Edge, avail0: List<Int>, multi: Bool): Act =
+  let kind = edgeKind(cx, u, e)
+  if kind == ESkip then return Act([], [], [], false)
+  let there = edgeIn(cx, u, e)
+  let flags = keptFlags(cx, u, e)
+  var avail = avail0
+  var holds: List<Atom> = []
+  var passedVals: List<Int> = []
+  for a in e.vals
+    match a
+      AVal(x) => passedVals .= push(x)
+      _ => ()
+  // a part a switch binds is read from its value:
+  // it is held when it lives on
+  for q in e.parts
+    if counted(cx, u, q) and (hasIn(there, q) or passedVals.has(q)) then
+      holds .= push(AVal(q))
+      avail = union(avail, [q])
+  var holdAt: List<Int> = []
+  var handed: List<Int> = []
+  for (i, a) in e.vals.indexed
+    let keep = if i < flags.size then flags[i] else false
+    if not keep then continue
+    match a
+      AVal(x) =>
+        if counted(cx, u, x) then
+          if hasIn(avail, x) and not hasIn(there, x) and not hasIn(handed, x) then
+            handed = union(handed, [x])
+          else holdAt .= push(i)
+      ASym(s) => if cx.pol.symCounted(s) then holdAt .= push(i)
+      _ => ()
+  let rels = minus(minus(avail, there), handed)
+  Act(holdAt, holds, rels, false)
+
+// The lines of a way. `vals` are the values the
+// way passes, `params` the values that take
+// them where the lines stand (none before the
+// jump itself).
+fn actLines(u: !FUnit, cx: Cx, a: Act, vals: List<Atom>, params: List<Atom>,
+            at: Pos): List<FLine> =
+  var out: List<FLine> = []
+  for i in a.holdAt
+    if i < params.size then out .= push(LHold(params[i], at))
+    else if i < vals.size then out .= push(LHold(vals[i], at))
+  for h in a.holds
+    out .= push(LHold(h, at))
+  out + relLines(!u, cx.g, a.rels, at)
+
+// The releases of values and of the frame's
+// slots.
+fn relLines(u: !FUnit, g: Graph, xs: List<Int>, at: Pos): List<FLine> =
+  var out: List<FLine> = []
+  for x in xs
+    if x < 0 then continue
+    if x >= g.nv then out = out + slotRelease(!u, x - g.nv, at)
+    else out .= push(LRelease(AVal(x), at))
+  out
+
+// What a slot holds, taken out and released.
+fn slotRelease(u: !FUnit, s: Int, at: Pos): List<FLine> =
+  if not slotCounted(u, s) then return []
+  let sv = u.slots[s]
+  let o = form.addVal(!u, "$cr{u.vals.size}", sv.ty, sv.cls)
+  [LBind(BTemp, o, VTake(Place(s, [])), form.noExits(), at),
+    LRelease(AVal(o), at)]
+
+// A new block on the way to a label: it takes
+// what the label takes, does the way's lines, and
+// jumps on.
+fn splitTo(u: !FUnit, extra: !List<FBlock>, cx: Cx, label: Int, kind: EKind,
+           a: Act, at: Pos): Int =
+  var params: List<BParam> = []
+  match kind
+    EBlock(b) => params = cloneParams(!u, u.blocks[b].params)
+    ERound(b) => params = cloneParams(!u, u.blocks[b].params.drop(1))
+    ELeave =>
+      match u.labels[label].kind
+        LkDone =>
+          if form.isCounted(u.cls) or u.cls != CUnit then
+            let v = form.addVal(!u, "$r{u.vals.size}", u.result, u.cls)
+            params .= push(BParam(BTemp, v))
+        LkExit(i) =>
+          let x = u.exits[i]
+          let v = form.addVal(!u, "$r{u.vals.size}", x.ty, x.cls)
+          params .= push(BParam(BTemp, v))
+        LkRest =>
+          // the value of an exit of the callee
+          // (exitWord)
+          let v = form.addVal(!u, "$cx{u.vals.size}", TUnknown, CWord)
+          params .= push(BParam(BTemp, v))
+        _ => ()
+    _ => ()
+  let pa = paramAtoms(params)
+  var lines = actLines(!u, cx, a, pa, pa, at)
+  lines .= push(LJump(label, pa, at))
+  let nl = u.labels.size
+  let nb = u.blocks.size + extra.size
+  u.labels .= push(FLabel("S{nl}", LkBlock(nb)))
+  extra .= push(FBlock(nl, params, lines))
+  nl
+
+fn cloneParams(u: !FUnit, ps: List<BParam>): List<BParam> =
+  var out: List<BParam> = []
+  for p in ps
+    if p.how == BDrop or p.val < 0 then out .= push(BParam(BDrop, -1))
+    else
+      let v = u.vals[p.val]
+      let n = form.addVal(!u, "{v.name}${u.vals.size}", v.ty, v.cls)
+      out .= push(BParam(p.how, n))
+  out

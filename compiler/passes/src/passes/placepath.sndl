@@ -1,0 +1,718 @@
+// compiler/passes/src/passes/placepath.sndl
+// `place` for the path of a variable, as `q.items`:
+// its value is taken out for a change and put back.
+
+import sndl/form
+import sndl/form {
+  Atom, BindHow, FBlock, FClass, FLine, FModule, FUnit, PStep, Place,
+  Val,
+}
+
+// ---- paths ----
+
+/// The unit with each update of a path of a
+/// slot made a take and a put. The lowering
+/// writes `shop.items[3].price = 5` as reads of
+/// `shop` down the path, a `store` of the list's
+/// given and an `update` of each record on the
+/// way back, and a `store` of the slot. Here the
+/// value at the end of the path is taken out of
+/// its place, which leaves each level with the
+/// holders it had, and put back:
+///
+///   $s8 = take shop.items[3]
+///   $s9 = update $s8.price, 5
+///   put shop.items[3], $s9
+///
+/// The machine makes each level its own on the
+/// way down when it has other holders. A slot of
+/// the frame, an in-out parameter or a cell
+/// (where no line between may run code of the
+/// program); a list by
+/// its index, a map by a key that was read, a
+/// record by its field. The take stands where the
+/// value at the path was read last, or just before
+/// the put when nothing read it or a line between
+/// names the slot. Between them no line names the
+/// slot, and what a way out leads to does not
+/// either.
+pub fn placePaths(m: FModule, u: FUnit, pol: Policy): FUnit =
+  let byBlock = kindsByBlock(m, u, slotKinds(m, u))
+  var x = u
+  var changed = false
+  for b in 0..u.blocks.size
+    let kinds = byBlock[b]
+    var i = x.blocks[b].lines.size - 1
+    while i >= 0
+      match x.blocks[b].lines[i]
+        LStore(s, a, at) =>
+          if s < kinds.size then
+            match a
+              AVal(v) =>
+                match pathAt(m, x, pol, b, i, s, v, kinds)
+                  Some(x2) =>
+                    // lines before the store went:
+                    // the block looked at anew
+                    x = x2
+                    changed = true
+                    i = x.blocks[b].lines.size
+                  None => ()
+              _ => ()
+        _ => ()
+      i -= 1
+  if changed then dropDead(m, x) else u
+
+// What the walk down a path keeps: the lines of
+// the block by value, the lines of the path's
+// reads and levels.
+data PW = (m: FModule, u: FUnit, b: Int, slot: Int, def: Map<Int, Int>,
+           kinds: List<SlotKind>, pol: Policy)
+
+// The given of core a value is made by, by its
+// name, or "".
+fn givenName(w: PW, g: Atom): Str =
+  match g
+    AVal(n) =>
+      let li = w.def.get(n) orelse -1
+      if li < 0 then return ""
+      match w.u.blocks[w.b].lines[li]
+        LBind(_, _, v, _, _) =>
+          match v
+            VCall(f, _) =>
+              match f
+                ASym(s) =>
+                  if s < 0 or s >= w.m.syms.size then return ""
+                  let e = w.m.syms[s]
+                  if e.pkg != "std/core" then return ""
+                  e.name
+                _ => ""
+            _ => ""
+        _ => ""
+    _ => ""
+
+// The values that read the slot down `path`,
+// from the slot's own load to `r`, or none
+// when `r` is no such read.
+fn readsOf(w: PW, r: Atom, path: List<PStep>): Option<List<Int>> =
+  let n = match r
+    AVal(x) => x
+    _ => return None
+  let li = w.def.get(n) orelse -1
+  if li < 0 then return None
+  let v = match w.u.blocks[w.b].lines[li]
+    LBind(_, _, x, xs, _) => if form.exitsEmpty(xs) then x else return None
+    _ => return None
+  if path.isEmpty then
+    match v
+      VLoad(s) => return if s == w.slot then Some([n]) else None
+      _ => return None
+  let last = path[path.size - 1]
+  let up = path.take(path.size - 1)
+  match (last, v)
+    (PField(f), VField(r2, g)) =>
+      if f != g then return None
+      match readsOf(w, r2, up)
+        Some(xs) => Some(xs + [n])
+        None => None
+    (PIndex(k), VDot(gv, name, args)) =>
+      if name != "index" or args.size != 2 or not sameKey(w, args[1].a, k, 4)
+          then return None
+      let g = givenName(w, gv)
+      if g != "Index<List<T>, Int => T>" and g != "Index<Map<K, V>, K => V>"
+          then return None
+      match readsOf(w, args[0].a, up)
+        Some(xs) => Some(xs + [n])
+        None => None
+    _ => None
+
+// Whether two atoms are one index by the lines of the
+// block: the same value, or the same sum of the same
+// parts, as `top - 1` written twice. A slot loaded
+// twice is the same where nothing between changes it.
+fn sameKey(w: PW, x: Atom, y: Atom, deep: Int): Bool =
+  let a = named(w, x)
+  let b = named(w, y)
+  if a == b then return true
+  if deep == 0 then return false
+  let la = lineOf(w, a)
+  let lb = lineOf(w, b)
+  if la < 0 or lb < 0 then return false
+  let lines = w.u.blocks[w.b].lines
+  match (lines[la], lines[lb])
+    (LBind(_, _, x, xs, _), LBind(_, _, y, ys, _)) =>
+      if not form.exitsEmpty(xs) or not form.exitsEmpty(ys) then return false
+      match (x, y)
+        (VLoad(s), VLoad(t)) =>
+          s == t and w.kinds[s] != SkCell
+            and unchanged(w, if la < lb then la else lb,
+              if la < lb then lb else la, s)
+        (VArith(o, c, ps), VArith(p, d, qs)) =>
+          o == p and c == d and sameKeys(w, ps, qs, deep - 1)
+        (VDot(g, "size", [p]), VDot(h, "size", [q])) =>
+          let n = givenName(w, g)
+          n == "Seq<List<T> => T>" and givenName(w, h) == n
+            and sameKey(w, p.a, q.a, deep - 1)
+        _ => false
+    _ => false
+
+fn sameKeys(w: PW, xs: List<Atom>, ys: List<Atom>, deep: Int): Bool =
+  if xs.size != ys.size then return false
+  for (i, x) in xs.indexed
+    if not sameKey(w, x, ys[i], deep) then return false
+  true
+
+// The value that an atom is another name of.
+fn named(w: PW, a: Atom): Atom =
+  let li = lineOf(w, a)
+  if li < 0 then return a
+  match w.u.blocks[w.b].lines[li]
+    LBind(_, _, VAtom(o), xs, _) =>
+      if form.exitsEmpty(xs) then named(w, o) else a
+    _ => a
+
+// The line of the block that binds an atom, or -1.
+fn lineOf(w: PW, a: Atom): Int =
+  match a
+    AVal(n) => w.def.get(n) orelse -1
+    _ => -1
+
+// Whether the lines from `a` to `b` only read a slot.
+fn unchanged(w: PW, a: Int, b: Int, s: Int): Bool =
+  let lines = w.u.blocks[w.b].lines
+  for i in a..b
+    match lines[i]
+      LBind(_, _, VLoad(_), _, _) => ()
+      l => if lineSlots(w.m, l).has(s) then return false
+    if w.kinds[s] == SkParam and othersRun(w.m, w.pol, lines, i) then
+      return false
+  true
+
+/// Whether line `i` may run code outside of the
+/// unit that changes an in-out parameter: the
+/// caller's variable, which the body of a `for`
+/// or the clause of a `handle` may change while
+/// the unit waits in an operation. Any call may
+/// perform one.
+pub fn othersRun(m: FModule, pol: Policy, lines: List<FLine>,
+                 i: Int): Bool =
+  match lines[i]
+    LBind(_, _, v, _, _) =>
+      match v
+        // an item of core's list or map runs an `Ord` at
+        // most, which performs no operation
+        VDot(AVal(g), "size", _) => if ofCore(m, lines, i, g) then return false
+        VDot(AVal(g), "index", _) => if ofCore(m, lines, i, g) then return false
+        VDot(AVal(g), "store", _) => if ofCore(m, lines, i, g) then return false
+        VDot(ASym(g), "size", _) => if isCoreGiven(m, g) then return false
+        _ => ()
+      pol.runsCode(v) and not indexGiven(m, v) and stopsAt(m, lines, i)
+    LSlot(_, _, _)  => false
+    LStore(_, _, _) => false
+    LPut(_, _, _)   => false
+    LJoin(_, _)     => false
+    LFun(_, _, _)   => false
+    _               => true
+
+// Whether value `g` is a given of core, made in one of
+// the lines before `i`.
+fn ofCore(m: FModule, lines: List<FLine>, i: Int, g: Int): Bool =
+  for l in lines.take(i)
+    match l
+      LBind(_, v, VCall(ASym(s), _), _, _) =>
+        if v == g then return isCoreGiven(m, s)
+      _ => ()
+  false
+
+fn isCoreGiven(m: FModule, s: Int): Bool =
+  s >= 0 and s < m.syms.size and m.syms[s].kind == form.SGiven
+    and m.syms[s].pkg == "std/core"
+
+// The path with the indexes that a read of it was made
+// with, which stand before the read.
+fn pathRead(w: PW, r: Atom, path: List<PStep>): List<PStep> =
+  if path.isEmpty then return []
+  let up = path.take(path.size - 1)
+  let li = lineOf(w, r)
+  if li < 0 then return path
+  match w.u.blocks[w.b].lines[li]
+    LBind(_, _, VField(r2, g), _, _) => pathRead(w, r2, up) + [PField(g)]
+    LBind(_, _, VDot(_, _, args), _, _) =>
+      pathRead(w, args[0].a, up) + [PIndex(args[1].a)]
+    _ => path
+
+// Whether the line before `si` that binds `v`
+// is one a path can end with: an `update` of a
+// record, or a `store` of a list.
+fn updates(lines: List<FLine>, si: Int, v: Int): Bool =
+  var i = si - 1
+  while i >= 0
+    match lines[i]
+      LBind(_, n, x, _, _) =>
+        if n == v then
+          return match x
+            VUpdate(_, _, _) => true
+            VDot(_, name, _) => name == "store"
+            _ => false
+      _ => ()
+    i -= 1
+  false
+
+// Whether a value before the store was read down `path`.
+fn wasReadAt(w: PW, def: Map<Int, Int>, path: List<PStep>): Bool =
+  for (n, _) in def
+    if readsOf(w, AVal(n), path) is Some(_) then return true
+  false
+
+fn pathAt(m: FModule, u: FUnit, pol: Policy, b: Int, si: Int, s: Int, top: Int,
+          kinds: List<SlotKind>): Option<FUnit> =
+  let kind = kinds[s]
+  let blk = u.blocks[b]
+  // most stores put no update back: what the
+  // rest builds grows with the block
+  if not updates(blk.lines, si, top) then return None
+  var def: Map<Int, Int> = [:]
+  for (i, l) in blk.lines.indexed
+    if i >= si then break
+    match l
+      LBind(_, v, _, _, _) => if v >= 0 then def = def with [v: i]
+      _ => ()
+  let w = PW(m, u, b, s, def, kinds, pol)
+  // down the levels from the value stored
+  var path: List<PStep> = []
+  var levels: List<Int> = []
+  // how many of the reads each level brought in
+  var counts: List<Int> = []
+  var reads: List<Int> = []
+  var cur = AVal(top)
+  // the steps that are a key of a map
+  var maps: List<Int> = []
+  var going = true
+  while going
+    going = false
+    let n = match cur
+      AVal(x) => x
+      _ => -1
+    let li = if n >= 0 then def.get(n) orelse -1 else -1
+    if li < 0 then break
+    match blk.lines[li]
+      LBind(_, _, v, xs, _) =>
+        if not form.exitsEmpty(xs) then break
+        match v
+          VUpdate(r, f, nv) =>
+            match readsOf(w, r, path)
+              Some(rs) =>
+                levels .= push(n)
+                counts .= push(rs.size)
+                reads = reads + rs
+                path .= push(PField(f))
+                cur = nv
+                going = true
+              None => ()
+          VDot(gv, name, args) =>
+            let g = if name == "store" and args.size == 3 then
+              givenName(w, gv) else ""
+            let onMap = g == "IndexStore<Map<K, V>, K => V>"
+            if onMap or g == "IndexStore<List<T>, Int => T>" then
+              match readsOf(w, args[0].a, path)
+                Some(rs) =>
+                  if onMap then maps .= push(path.size)
+                  levels .= push(n)
+                  counts .= push(rs.size)
+                  reads = reads + rs
+                  path .= push(PIndex(args[1].a))
+                  cur = args[2].a
+                  going = true
+                None => ()
+          _ => ()
+      _ => ()
+  if path.isEmpty then return None
+  // a store of a new key has no place yet: the map
+  // itself is what is taken out and put back
+  var leaf = cur
+  if maps.has(path.size - 1) and not wasReadAt(w, def, path) then
+    leaf = AVal(levels[levels.size - 1])
+    path .= take(path.size - 1)
+    levels .= take(levels.size - 1)
+    reads .= take(reads.size - counts[counts.size - 1])
+    if path.isEmpty then return None
+  // the last read of the old value at the whole path
+  var old = -1
+  var oldReads: List<Int> = []
+  for (n, li) in def
+    if levels.has(n) or reads.has(n) then continue
+    match readsOf(w, AVal(n), path)
+      Some(rs) =>
+        if old >= 0 and (def.get(old) orelse -1) > li then continue
+        // a key that was read may be gone since
+        if maps.has(path.size - 1) and (kind == SkCell
+            or not unchanged(w, def.get(rs[0]) orelse 0, si, s)) then
+          continue
+        old = n
+        oldReads = rs.take(rs.size - 1)
+      None => ()
+  // a key that was not read may be a new one, which
+  // has no place yet; one on the way was read
+  if old < 0 and maps.has(path.size - 1) then return None
+  // the old value is taken out of the place where it
+  // is read last, when nothing between there and the
+  // store names the slot; else its reads stay as they
+  // are, and the place is emptied before the store
+  if old >= 0 then path = pathRead(w, AVal(old), path)
+  if old >= 0 then
+    match planOf(m, u, pol, blk, def, s, kind, top, si, levels,
+        reads + oldReads, path, old, true)
+      Some(plan) =>
+        return Some(putLines(m, u, b, si, s, path, leaf, plan, old))
+      None => ()
+  let plan = match planOf(m, u, pol, blk, def, s, kind, top, si, levels,
+      reads, path, -1, old >= 0)
+    Some(x) => x
+    None => return None
+  // nothing takes the old value: a value with
+  // a count there is taken to be released
+  let c = match leaf
+    AVal(x) => u.vals[x].cls
+    ALit(l) =>
+      if l.kind == "str" or l.kind == "bytes" then form.CPtr
+      else form.CUnit
+    _ => form.CPtr
+  if form.isCounted(c) then
+    match leaf
+      AVal(_) => ()
+      _ => return None
+  Some(putLines(m, u, b, si, s, path, leaf, plan, -1))
+
+// How the lines of a store through a place change:
+// the lines that go, where the old value was read
+// and where the place is emptied (both the store
+// when nothing takes the old value), the lines that
+// only name the old value anew, and the probes that
+// read it on the way.
+data Plan = (chain: List<Int>, readAt: Int, takeAt: Int,
+             named: List<Int> = [], probes: List<Int> = [])
+
+// The lines that go when the store at `si`
+// becomes a store through a place: each read and
+// level but the old value, used only by them.
+// None when a line between the take of the old
+// value and the store names the slot, or may run
+// code that reaches it.
+fn planOf(m: FModule, u: FUnit, pol: Policy, blk: FBlock,
+          def: Map<Int, Int>, s: Int, kind: SlotKind, top: Int, si: Int,
+          levels: List<Int>, reads: List<Int>, path: List<PStep>, old: Int,
+          wasRead: Bool)
+    : Option<Plan> =
+  var chain: List<Int> = []
+  for n in levels + reads
+    if n != old and not chain.has(n) then chain .= push(n)
+  let uses = valUses(m, u)
+  var inChain: Map<Int, Int> = [:]
+  // the old value's line reads the level above
+  // it, and becomes a take of the place
+  let readers = if old >= 0 then chain + [old] else chain
+  for n in readers
+    let li = def.get(n) orelse -1
+    for a in form.lineAtoms(blk.lines[li])
+      match a
+        AVal(x) => inChain = inChain with [x: (inChain.get(x) orelse 0) + 1]
+        _ => ()
+  // the probe of a key of a map: the take finds the key
+  // while the map is whole
+  var probed: List<Int> = []
+  for (li, l) in blk.lines.indexed
+    if li >= si then break
+    match probeOf(l)
+      Some((_, AVal(c), _)) =>
+        if chain.has(c) then
+          probed .= push(li)
+          inChain = inChain with [c: (inChain.get(c) orelse 0) + 1]
+      _ => ()
+  for n in chain
+    if n == top then
+      if uses[n] != (inChain.get(n) orelse 0) + 1 then return None
+    else if uses[n] != (inChain.get(n) orelse 0) then return None
+  let reading: List<Int> = chain.map(n => def.get(n) orelse -1) + probed
+  let chainLines = reading + spareKeys(blk, def, chain, path, uses, inChain)
+  if old < 0 then
+    // the levels are read at the store now: no line
+    // from the first of them on may change the slot
+    var i = reading.fold(si, (a, x) => if x < a then x else a)
+    while i < si
+      if not chainLines.has(i) then
+        let l = blk.lines[i]
+        match l
+          LBind(_, _, v, _, _) =>
+            if not (v is VLoad(_)) and lineSlots(m, l).has(s) then return None
+            if kind != SkLocal and pol.runsCode(v) and not indexGiven(m, v)
+                and stopsAt(m, blk.lines, i) then
+              return None
+          _ => if lineSlots(m, l).has(s) or kind != SkLocal then return None
+      i += 1
+    let from =
+      if wasRead then emptiedFrom(m, u, blk, chainLines, s, kind, path, si)
+      else si
+    return Some(Plan(chainLines, si, from))
+  // where the take stands
+  let readAt = def.get(old) orelse si
+  var takeAt = readAt
+  var i = takeAt + 1
+  while i < si
+    if not chainLines.has(i) then
+      let l = blk.lines[i]
+      if lineSlots(m, l).has(s) then return None
+      match l
+        LBind(_, _, v, xs, _) =>
+          if not form.exitsEmpty(xs)
+              and (kind != SkLocal or seenFrom(m, u, form.exitsLabels(xs), s))
+              then return None
+          // a change after its probe runs an `Ord` at
+          // most, which does not reach the slot
+          if kind != SkLocal and pol.runsCode(v) and not indexGiven(m, v)
+              and stopsAt(m, blk.lines, i) then
+            return None
+        _ =>
+          if form.isJump(l) then return None
+          if kind != SkLocal then return None
+    i += 1
+  // a slot that others see is empty at the path only
+  // while nothing can stop: the take goes down to the
+  // first line that names the old value
+  // the lines that only name it anew go down with it
+  var named: List<Int> = []
+  // the probes on the way read the value as well
+  var probes: List<Int> = []
+  if old >= 0 and kind != SkLocal and form.isCounted(u.vals[old].cls) then
+    var names: List<Atom> = [AVal(old)]
+    takeAt = si
+    i = readAt + 1
+    while i < takeAt
+      if not chainLines.has(i) then
+        if form.lineAtoms(blk.lines[i]).any(a => names.has(a)) then
+          match blk.lines[i]
+            LBind(_, v, VAtom(_), _, _) =>
+              names .= push(AVal(v))
+              named .= push(i)
+            LBind(_, _, _, _, _) =>
+              match probeOf(blk.lines[i])
+                Some((_, a, rest)) =>
+                  if names.has(a) and not rest.any(r => names.has(r)) then
+                    probes .= push(i)
+                  else takeAt = i
+                None => takeAt = i
+            _ => takeAt = i
+      i += 1
+    i = takeAt
+    while i < si
+      if not chainLines.has(i) then
+        match blk.lines[i]
+          LBind(_, _, _, _, _) => if stopsAt(m, blk.lines, i) then return None
+          _ => return None
+      i += 1
+    // nothing on the way can stop: it stays where it was
+    i = readAt + 1
+    var stops = false
+    while i < takeAt
+      if not chainLines.has(i) then
+        match blk.lines[i]
+          LBind(_, _, _, _, _) => if stopsAt(m, blk.lines, i) then stops = true
+          _ => stops = true
+      i += 1
+    if not stops then
+      takeAt = readAt
+      named = []
+      probes = []
+  Some(Plan(chainLines, readAt, takeAt, named, probes))
+
+// The lines that work an index out again which the
+// place has already, when only lines that go use it.
+fn spareKeys(blk: FBlock, def: Map<Int, Int>, chain: List<Int>,
+             path: List<PStep>, uses: List<Int>, inChain: Map<Int, Int>)
+    : List<Int> =
+  var work: List<Atom> = []
+  for n in chain
+    match blk.lines[def.get(n) orelse -1]
+      LBind(_, _, VDot(_, name, args), _, _) =>
+        if name == "store" or name == "index" then
+          let k = args[1].a
+          if not path.has(PIndex(k)) and not work.has(k) then work .= push(k)
+      _ => ()
+  var used = inChain
+  var out: List<Int> = []
+  while not work.isEmpty
+    let a = work[work.size - 1]
+    work = work.take(work.size - 1)
+    let n = match a
+      AVal(x) => x
+      _ => continue
+    let li = def.get(n) orelse -1
+    if li < 0 or out.has(li) or uses[n] != (used.get(n) orelse 0) then continue
+    let more = match blk.lines[li]
+      LBind(_, _, VAtom(x), _, _) => [x]
+      LBind(_, _, VArith(_, _, xs), _, _) => xs
+      LBind(_, _, VDot(_, "size", xs), _, _) => xs.map(x => x.a)
+      LBind(_, _, VLoad(_), _, _) => []
+      _ => continue
+    out .= push(li)
+    for x in more
+      match x
+        AVal(k) =>
+          used = used with [k: (used.get(k) orelse 0) + 1]
+          work .= push(x)
+        _ => ()
+  out
+
+// Whether a way on from one of the labels names the
+// slot. The end of the unit gives it up as it is.
+fn seenFrom(m: FModule, u: FUnit, labels: List<Int>, s: Int): Bool =
+  var work = labels
+  var seen: List<Bool> = List.repeat(false, u.blocks.size)
+  while not work.isEmpty
+    let to = work[work.size - 1]
+    work = work.take(work.size - 1)
+    match form.blockOf(u, to)
+      Some(k) =>
+        if seen[k] then continue
+        seen[k] = true
+        for l in u.blocks[k].lines
+          if lineSlots(m, l).has(s) then return true
+          work = work + form.lineLabels(l)
+      None => ()
+  false
+
+// The first line from which the place can stand
+// empty until the store at `si`, when its old value
+// was read before: no line from there on names the
+// slot, leaves the block or makes an index of the
+// path, and in a slot that others see none can stop.
+// A read before it has a count of its own, so the
+// last of them can change the value in place.
+fn emptiedFrom(m: FModule, u: FUnit, blk: FBlock, chainLines: List<Int>,
+               s: Int, kind: SlotKind, path: List<PStep>, si: Int): Int =
+  let indexed = path.any(p => p is PIndex(_))
+  var j = si
+  while j > 0
+    if not chainLines.has(j - 1) then
+      let l = blk.lines[j - 1]
+      if lineSlots(m, l).has(s) then break
+      match l
+        LBind(_, v, _, xs, _) =>
+          if not form.exitsEmpty(xs) then break
+          if path.any(p => p is PIndex(AVal(k)) and k == v) then break
+          // an index out of range is a bug at the take:
+          // it stays after what ran before the store
+          if (kind != SkLocal or indexed) and stopsAt(m, blk.lines, j - 1) then
+            break
+        LJoin(_, _) => ()
+        _ => break
+    j -= 1
+  j
+
+// The unit with the store at `si` of block `b`
+// written through the place.
+fn putLines(m: FModule, u: FUnit, b: Int, si: Int, s: Int,
+            path: List<PStep>, leaf: Atom, plan: Plan, old: Int): FUnit =
+  let blk = u.blocks[b]
+  let Plan(chainLines, readAt, takeAt, named, probes) = plan
+  // the lines anew
+  var x = u
+  let place = Place(s, path)
+  var lines: List<FLine> = []
+  for (li, l) in blk.lines.indexed
+    if li == takeAt and old < 0 then
+      // the value there is taken to be released
+      match leaf
+        AVal(lv) =>
+          if form.isCounted(u.vals[lv].cls) then
+            let o = form.addVal(!x, "$po{x.vals.size}", u.vals[lv].ty, u.vals[lv].cls)
+            lines .= push(LBind(form.BTemp, o, VTake(place), form.noExits(),
+              form.lineAt(blk.lines[si])))
+        _ => ()
+    if chainLines.has(li) then continue
+    if old >= 0 and li == readAt and readAt != takeAt then
+      // an index out of range is a bug here, as written
+      if path.any(p => p is PIndex(_)) then
+        let o = form.addVal(!x, "$po{x.vals.size}", u.vals[old].ty, u.vals[old].cls)
+        lines .= push(LBind(form.BTemp, o, VTake(place), form.noExits(), form.lineAt(l)))
+        lines .= push(LPut(place, AVal(o), form.lineAt(l)))
+      continue
+    if old >= 0 and li == takeAt and readAt != takeAt then
+      match blk.lines[readAt]
+        LBind(how, v, _, _, at) =>
+          lines .= push(LBind(how, v, VTake(place), form.noExits(), at))
+        _ => ()
+      for k in named
+        lines .= push(blk.lines[k])
+    if named.has(li) then continue
+    if probes.has(li) then
+      // the value is lent to it, back in its place
+      match l
+        LBind(how, v, VOp(w, t, args), xs, at) =>
+          let o = form.addVal(!x, "$po{x.vals.size}", u.vals[old].ty, u.vals[old].cls)
+          lines .= push(LBind(form.BTemp, o, VTake(place), form.noExits(), at))
+          lines .= push(LPut(place, AVal(o), at))
+          lines .= push(LBind(how, v, VOp(w, t, [AVal(o)] + args.drop(1)), xs, at))
+        _ => lines .= push(l)
+      continue
+    if li == si then
+      lines .= push(LPut(place, leaf, form.lineAt(l)))
+      continue
+    if li == takeAt and old >= 0 and readAt == takeAt then
+      match l
+        LBind(how, v, _, _, at) =>
+          lines .= push(LBind(how, v, VTake(place), form.noExits(), at))
+        _ => lines .= push(l)
+      continue
+    lines .= push(l)
+  var blocks = x.blocks
+  blocks[b] = FBlock(blk.label, blk.params, lines)
+  x with (blocks: blocks)
+
+// Whether a value makes core's given of an
+// index of a list, which runs no code of the
+// program.
+fn indexGiven(m: FModule, v: Val): Bool =
+  match v
+    VCall(f, _) =>
+      match f
+        ASym(sy) =>
+          sy >= 0 and sy < m.syms.size and m.syms[sy].kind == form.SGiven
+            and m.syms[sy].pkg == "std/core"
+            and (m.syms[sy].name.startsWith("Index<")
+              or m.syms[sy].name.startsWith("IndexStore<"))
+        _ => false
+    _ => false
+
+// The lines of givens and descriptors that
+// nothing reads now.
+fn dropDead(m: FModule, u: FUnit): FUnit =
+  var x = u
+  var again = true
+  while again
+    again = false
+    let uses = valUses(m, x)
+    var blocks = x.blocks
+    for (b, blk) in x.blocks.indexed
+      var lines: List<FLine> = []
+      for l in blk.lines
+        var keep = true
+        match l
+          LBind(how, v, val, xs, _) =>
+            if v >= 0 and uses[v] == 0 and form.exitsEmpty(xs) then
+              match val
+                VOp(w, _, _) => if w == "type" then keep = false
+                VCall(f, _) =>
+                  match f
+                    ASym(sy) =>
+                      if sy >= 0 and sy < m.syms.size
+                          and m.syms[sy].kind == form.SGiven
+                          and m.syms[sy].pkg == "std/core"
+                          and (m.syms[sy].name.startsWith("Index<")
+                            or m.syms[sy].name.startsWith("IndexStore<")) then
+                        keep = false
+                    _ => ()
+                _ => ()
+          _ => ()
+        if keep then lines .= push(l) else again = true
+      blocks[b] = FBlock(blk.label, blk.params, lines)
+    x = x with (blocks: blocks)
+  x

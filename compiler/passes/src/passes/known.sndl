@@ -1,0 +1,246 @@
+// compiler/passes/src/passes/known.sndl
+// The pass `known`: a value that is known where it is
+// tested decides the test.
+//
+// - `br` on a Bool known: a literal, a value
+//   bound to one, a compare of two whole
+//   numbers written out. It becomes a jump to
+//   its branch.
+// - `switch` on a literal, or on a value bound
+//   to one: the first arm that fits.
+// - `switch` on a case built in the unit
+//   (`make`): the first arm of that case, its
+//   parts bound to the atoms the case was
+//   built from. An arm of another case of the
+//   same type does not fit; an arm of anything
+//   else stops the pass there.
+//
+// The value that was tested stays: its counts
+// are placed already. A name bound by the arm
+// holds no count, and a value bound to an atom
+// would take the atom's: an arm that binds a
+// value with a count is left to the switch.
+// An exit that `inline` brought next to the
+// `on` that takes it is a jump already.
+
+import sndl/form
+import sndl/form {
+  APat, Arm, Atom, BindHow, FBlock, FClass, FLine, FModule, FUnit, Lit, Pos,
+  SymKind, Val,
+}
+
+/// The module with the tests whose value is
+/// known decided in every unit.
+pub fn knownModule(m: FModule): FModule =
+  var units = m.units
+  var touched: List<Bool> = List.repeat(false, m.units.size)
+  for (n, u) in m.units.indexed
+    if u.blocks.isEmpty then continue
+    match knownUnit(m, u)
+      Some(u2) =>
+        units[n] = u2
+        touched[n] = true
+      None => ()
+  if not touched.any(t => t) then return m
+  tidyModule(m with (units: units), touched)
+
+// What a value is known to be: a literal, a
+// case built, or nothing.
+data Known = | KLit(l: Lit) | KMake(sym: Int, args: List<Atom>) | KNone
+
+fn knownUnit(m: FModule, u0: FUnit): Option<FUnit> =
+  var u = u0
+  var changed = false
+  // a compare of two literals first: it gives
+  // a literal
+  var blocks = u.blocks
+  for (b, blk) in u.blocks.indexed
+    var lines = blk.lines
+    var any = false
+    for (i, l) in blk.lines.indexed
+      match l
+        LBind(how, v, x, xs, at) =>
+          match x
+            VCmp(op, c, a, y) =>
+              match foldCmp(op, c, a, y)
+                Some(r) =>
+                  lines[i] = LBind(how, v, VAtom(form.boolLit(r)), xs, at)
+                  any = true
+                None => ()
+            _ => ()
+        _ => ()
+    if any then
+      blocks[b] = FBlock(blk.label, blk.params, lines)
+      changed = true
+  u = u with (blocks: blocks)
+  // what each value is bound to
+  var known: List<Known> = List.repeat(KNone, u.vals.size)
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LBind(how, v, x, _, _) =>
+          if v >= 0 and v < known.size then
+            match x
+              VAtom(a) =>
+                match a
+                  ALit(lit) => known[v] = KLit(lit)
+                  _ => ()
+              VMake(s, args) => known[v] = KMake(s, args)
+              _ => ()
+        _ => ()
+  blocks = u.blocks
+  for (b, blk) in u.blocks.indexed
+    if blk.lines.isEmpty then continue
+    let li = blk.lines.size - 1
+    let last = blk.lines[li]
+    match decide(m, u, known, last)
+      Some(repl) =>
+        blocks[b] = FBlock(blk.label, blk.params, blk.lines.take(li) + repl)
+        changed = true
+      None => ()
+  if not changed then return None
+  Some(u with (blocks: blocks))
+
+fn knownOf(known: List<Known>, a: Atom): Known =
+  match a
+    ALit(l) => KLit(l)
+    AVal(n) => if n >= 0 and n < known.size then known[n] else KNone
+    _ => KNone
+
+// The lines that take the place of a test
+// whose value is known, if it is.
+fn decide(m: FModule, u: FUnit, known: List<Known>, l: FLine)
+    : Option<List<FLine>> =
+  match l
+    LBr(_, a, yes, no, at) =>
+      match knownOf(known, a)
+        KLit(lit) =>
+          if lit.kind != "bool" then return None
+          let t = if lit.text == "true" then yes else no
+          Some([LJump(t.label, t.vals, at)])
+        _ => None
+    LSwitch(_, a, arms, at) =>
+      let k = knownOf(known, a)
+      for arm in arms
+        match fits(m, u, k, a, arm, at)
+          Fit(lines) => return Some(lines + [LJump(arm.to.label, arm.to.vals, at)])
+          NoFit => continue
+          Stop => return None
+      None
+    _ => None
+
+data Fits = | Fit(lines: List<FLine>) | NoFit | Stop
+
+fn fits(m: FModule, u: FUnit, k: Known, a: Atom, arm: Arm, at: Pos): Fits =
+  match arm.pat
+    PWild => Fit([])
+    PBind(n) =>
+      if not atomFits(u, a, n) then return Stop
+      // a name a switch binds holds no count; a
+      // value bound to an atom takes the atom's
+      if form.isCounted(u.vals[n].cls) then return Stop
+      Fit([LBind(howOf(u, n), n, VAtom(a), form.noExits(), at)])
+    PLit(pl) =>
+      match k
+        KLit(kl) =>
+          match sameLit(kl, pl)
+            Some(true) => Fit([])
+            Some(false) => NoFit
+            None => Stop
+        _ => Stop
+    PCase(s, parts) =>
+      match k
+        KMake(ks, args) =>
+          if ks == s then
+            if parts.size != args.size then return Stop
+            var out: List<FLine> = []
+            for (i, p) in parts.indexed
+              if p < 0 then continue
+              if not atomFits(u, args[i], p) then return Stop
+              if form.isCounted(u.vals[p].cls) then return Stop
+              out .= push(LBind(howOf(u, p), p, VAtom(args[i]), form.noExits(), at))
+            return Fit(out)
+          // another case of the same type
+          if s >= 0 and s < m.syms.size and ks >= 0 and ks < m.syms.size then
+            let x = m.syms[s]
+            let y = m.syms[ks]
+            if x.kind == form.SCase and y.kind == form.SCase and x.on == y.on
+                and x.on != "" and x.pkg == y.pkg and x.module == y.module then
+              return NoFit
+          Stop
+        _ => Stop
+
+fn howOf(u: FUnit, n: Int): BindHow =
+  if n >= 0 and n < u.vals.size and not u.vals[n].name.startsWith("$") then form.BLet
+  else form.BTemp
+
+// Whether an atom can be bound to value `n`:
+// the same class.
+fn atomFits(u: FUnit, a: Atom, n: Int): Bool =
+  if n < 0 or n >= u.vals.size then return false
+  let c = u.vals[n].cls
+  match a
+    AVal(x) => x >= 0 and x < u.vals.size and u.vals[x].cls == c
+    ALit(l) =>
+      match l.kind
+        "int" => form.isIntClass(c)
+        "float" => form.isFloatClass(c)
+        "bool" => c == form.boolClass()
+        "char" => c == CInt(4, false)
+        "str" => c == form.CPtr
+        "unit" => c == form.CUnit
+        _ => false
+    _ => false
+
+// Whether two literals are the same, when it
+// is known.
+fn sameLit(a: Lit, b: Lit): Option<Bool> =
+  if a.kind != b.kind then return None
+  match a.kind
+    "int" =>
+      match (plainInt(a.text), plainInt(b.text))
+        (Some(x), Some(y)) => Some(x == y)
+        _ => if a.text == b.text then Some(true) else None
+    "bool" => Some(a.text == b.text)
+    "str" => Some(a.text == b.text)
+    "char" => if a.text == b.text then Some(true) else None
+    "unit" => Some(true)
+    _ => None
+
+// A whole number written in decimal, with a
+// sign; else none.
+fn plainInt(t: Str): Option<Int> =
+  if t.byteSize == 0 or t.byteSize > 18 then return None
+  var neg = false
+  var n = 0
+  for (i, c) in t.bytes.indexed
+    let d = c.toInt
+    if i == 0 and d == 45 then
+      neg = true
+      continue
+    if d < 48 or d > 57 then return None
+    n = n * 10 + (d - 48)
+  Some(if neg then 0 - n else n)
+
+// A compare of two whole numbers written out.
+fn foldCmp(op: Str, c: FClass, a: Atom, b: Atom): Option<Bool> =
+  if not form.isIntClass(c) then return None
+  match (a, b)
+    (ALit(x), ALit(y)) =>
+      if x.kind != "int" or y.kind != "int" then return None
+      match (plainInt(x.text), plainInt(y.text))
+        (Some(p), Some(q)) =>
+          if p < 0 or q < 0 then
+            match c
+              CInt(_, sg) => if not sg then return None
+              _ => return None
+          match op
+            "eq" => Some(p == q)
+            "ne" => Some(p != q)
+            "lt" => Some(p < q)
+            "le" => Some(p <= q)
+            "gt" => Some(p > q)
+            "ge" => Some(p >= q)
+            _ => None
+        _ => None
+    _ => None
