@@ -1,0 +1,634 @@
+// std/xml/src/xml/scan.sndl
+// Reading XML 1.0 with namespaces, one step
+// at a time, over a window of UTF-8 bytes.
+//
+// A step starts and ends between two pieces of
+// markup. When the window ends inside a piece,
+// the step is `More`, and is taken again from
+// the start of the piece with a longer window.
+//
+// Nothing is fetched and no entity of the text
+// itself is expanded, so what is read is never
+// larger than the text.
+
+import std/text { Encoding }
+
+/// Elements nest at most this deep. Deeper is
+/// `bad`.
+pub let maxDepth: Int = 256
+
+// a namespace has at most this many bytes, so
+// that comparing two costs little
+let maxSpaceBytes = 4096
+
+data Step =
+  | More
+  | Done
+  | Got(Event)
+
+// an open element: its name as written, and
+// the prefixes that it declares
+data Opened =
+  (raw: Str, name: Name, declared: List<Str>)
+
+data Scan = (
+  // the window, the offset of its first byte in
+  // the text, and whether the text ends with it
+  b: Bytes,
+  base: Int,
+  last: Bool,
+  at: Int,
+  open: List<Opened>,
+  // for each prefix its namespaces, the one that
+  // holds now last
+  bound: Map<Str, List<Str>>,
+  // the text since the last event, in pieces
+  said: List<Str>,
+  // an element with no end tag has started, and
+  // its end comes next
+  shut: Bool,
+  // the root has started
+  rooted: Bool,
+  typed: Bool,
+  declared: Bool,
+  standalone: Option<Bool>,
+  // the offset where the last event ended
+  since: Int,
+  // the encoding of the reader's bytes when it is
+  // not UTF-8, the bytes that are not yet turned
+  // into UTF-8, and the offset of the first one
+  coding: Option<Encoding>,
+  raw: Bytes,
+  rawBase: Int,
+  // the mistake at which that turning stopped. It
+  // is told when the text before it is read
+  broken: Option<(Str, Int)>,
+)
+
+fn scan(b: Bytes, last: Bool): Scan =
+  Scan(b, 0, last, 0, [],
+    ["xml": [xmlSpace]], [],
+    false, false, false, false, None,
+    0, None, b"", 0, None)
+
+fn wrong(s: Scan, i: Int, message: Str)
+    : Never | bad: ParseError =
+  let at = if i < s.b.size then i else s.b.size
+  exit bad(Invalid(message, s.base + at))
+
+// the byte at i, or 0 past the end, which no
+// text may hold
+fn peek(s: Scan, i: Int): U8 =
+  if i < s.b.size then s.b[i] else 0
+
+fn hasAt(s: Scan, i: Int, part: Bytes): Bool =
+  if i + part.size > s.b.size then return false
+  var k = 0
+  while k < part.size
+    if s.b[i + k] != part[k] then return false
+    k += 1
+  true
+
+// the place of a part from i on, or -1
+fn find(s: Scan, i: Int, part: Bytes): Int =
+  let first = part[0]
+  var k = i
+  while k < s.b.size
+    if s.b[k] == first and hasAt(s, k, part) then
+      return k
+    k += 1
+  -1
+
+fn blanks(s: Scan, start: Int): Int =
+  var i = start
+  while i < s.b.size and isBlank(s.b[i])
+    i += 1
+  i
+
+// a part of the window as text
+fn cut(s: Scan, from: Int, to: Int): Str
+    | bad: ParseError =
+  s.b[from..to].decode
+    on bad(e) =>
+      let at = match e
+        Invalid(_, k) => k
+        Empty => 0
+      wrong(s, from + at, "the bytes are not UTF-8")
+
+// a part with no references, its line ends
+// each as one \n
+fn plainPart(s: Scan, from: Int, to: Int): Str
+    | bad: ParseError =
+  var hasReturn = false
+  var i = from
+  while i < to
+    let c = s.b[i]
+    if c < b' ' then
+      if isControl(c) then
+        wrong(s, i, "a character that XML does not have")
+      if c == b'\r' then hasReturn = true
+    else if c.toInt == 0xEF and isNoChar(s.b, i) then
+      wrong(s, i, "a character that XML does not have")
+    i += 1
+  let t = cut(s, from, to)
+  if not hasReturn then return t
+  t.replace("\r\n", "\n").replace("\r", "\n")
+
+// the character of a reference at i, which is
+// an &, and the place after its semicolon
+fn reference(s: Scan, i: Int): (Str, Int)
+    | bad: ParseError =
+  if peek(s, i + 1) == b'#' then
+    return numbered(s, i)
+  let end = nameEnd(s, i + 1)
+  if end == i + 1 then
+    wrong(s, i, "an & that starts no reference")
+  if peek(s, end) != b';' then
+    wrong(s, i, "a reference is not closed")
+  let c = match cut(s, i + 1, end)
+    "lt" => "<"
+    "gt" => ">"
+    "amp" => "&"
+    "quot" => "\""
+    "apos" => "'"
+    name =>
+      wrong(s, i, "the entity {name} is not known")
+  (c, end + 1)
+
+fn numbered(s: Scan, i: Int): (Str, Int)
+    | bad: ParseError =
+  let hex = peek(s, i + 2) == b'x'
+  let start = if hex then i + 3 else i + 2
+  let base = if hex then 16 else 10
+  var n = 0
+  var k = start
+  loop
+    let d = digit(peek(s, k))
+    if d >= base then break
+    // past the last character the value stays
+    // too large, however many digits follow
+    if n < 0x110000 then n = n * base + d
+    k += 1
+  if k == start or peek(s, k) != b';' then
+    wrong(s, i, "a reference is not closed")
+  let c = char(n.toU32) orelse
+    wrong(s, i, "a character that XML does not have")
+  let t = "{c}"
+  if not isText(t) then
+    wrong(s, i, "a character that XML does not have")
+  (t, k + 1)
+
+// the value of a hex digit, or 16
+fn digit(b: U8): Int =
+  let n = b.toInt
+  if b >= b'0' and b <= b'9' then n - 48
+  else if b >= b'a' and b <= b'f' then n - 87
+  else if b >= b'A' and b <= b'F' then n - 55
+  else 16
+
+// a part with its references read. In the value
+// of an attribute each blank is a space, unless
+// it is written as a reference.
+fn mixed(s: Scan, from: Int, to: Int,
+         inAttr: Bool): Str
+    | bad: ParseError =
+  var parts: List<Str> = []
+  var start = from
+  var i = from
+  while i < to
+    if s.b[i] == b'&' then
+      parts .= push(piece(s, start, i, inAttr))
+      let (c, next) = reference(s, i)
+      parts .= push(c)
+      i = next
+      start = next
+    else
+      i += 1
+  if parts.isEmpty then
+    return piece(s, from, to, inAttr)
+  parts .= push(piece(s, start, to, inAttr))
+  parts.join("")
+
+fn piece(s: Scan, from: Int, to: Int,
+         inAttr: Bool): Str
+    | bad: ParseError =
+  let t = plainPart(s, from, to)
+  if not inAttr then return t
+  for i in from..to
+    if s.b[i] < b' ' then
+      return t.replace("\n", " ").replace("\t", " ")
+  t
+
+// the end of the bytes at i that a name may
+// have, with its colons
+fn nameEnd(s: Scan, start: Int): Int =
+  var i = start
+  while i < s.b.size
+    let c = s.b[i]
+    if not (inName(c) or c == b':') then return i
+    i += 1
+  i
+
+// a name as written, and the place after it
+fn rawName(s: Scan, i: Int): (Str, Int)
+    | bad: ParseError =
+  let end = nameEnd(s, i)
+  if end == i then wrong(s, i, "a name is expected")
+  (cut(s, i, end), end)
+
+// the prefix and the local part of a name
+fn parted(s: Scan, i: Int, raw: Str): (Str, Str)
+    | bad: ParseError =
+  let b = raw.bytes
+  var colon = -1
+  var wide = false
+  for k in 0..b.size
+    if b[k] == b':' and colon < 0 then colon = k
+    if b[k].toInt >= 128 then wide = true
+  // the bytes of ASCII are those of a name, so
+  // only the first one is still to be looked at
+  if colon < 0 and not wide and startsName(b[0]) then
+    return ("", raw)
+  let prefix = if colon < 0 then "" else raw[..colon]
+  let local = raw[colon + 1..]
+  if (colon >= 0 and not isName(prefix)
+      or not isName(local)) then
+    wrong(s, i, "{raw} is not a name")
+  (prefix, local)
+
+// the next step of the text
+fn step(s: !Scan): Step | bad: ParseError =
+  if s.shut then
+    s.shut = false
+    return closing(!s)
+  if s.base == 0 and s.at == 0 then
+    let ready = head(!s)
+    if not ready then return More
+  loop
+    if s.at >= s.b.size then
+      if not s.last then return More
+      return ending(!s)
+    if s.b[s.at] != b'<' then
+      let moved = charData(!s)
+      if not moved then return More
+      continue
+    let kind = peek(s, s.at + 1)
+    if not s.last and s.at + 9 > s.b.size
+        and (kind == b'!' or s.at + 1 == s.b.size) then
+      return More
+    if kind == b'!'
+        and hasAt(s, s.at, b"<![CDATA[") then
+      let moved = cdata(!s)
+      if not moved then return More
+      continue
+    // the text before the markup comes first
+    let t = s.said.join("")
+    if t != "" then
+      s.said = []
+      return Got(Part(Text(t)))
+    if kind == b'!' then return bang(!s)
+    if kind == b'?' then return instruction(!s)
+    if kind == b'/' then return endTag(!s)
+    return startTag(!s)
+
+// the byte order mark and the declaration.
+// False when the window is too short
+fn head(s: !Scan): Bool | bad: ParseError =
+  if s.b.size < 3 and not s.last then return false
+  var i = 0
+  if peek(s, 0).toInt == 0xEF and peek(s, 1).toInt == 0xBB
+      and peek(s, 2).toInt == 0xBF then
+    i = 3
+  if not s.last and s.b.size < i + 6 then return false
+  if hasAt(s, i, b"<?xml") and isBlank(peek(s, i + 5)) then
+    let end = find(s, i, b"?>")
+    if end < 0 then
+      if not s.last then return false
+      wrong(s, i, "a declaration is not closed")
+    declaration(!s, i + 5, end)
+    s.at = end + 2
+  else
+    s.at = i
+  true
+
+// version, then encoding, then standalone
+fn declaration(s: !Scan, start: Int, end: Int)
+    | bad: ParseError =
+  s.declared = true
+  var order = 0
+  var i = blanks(s, start)
+  while i < end
+    let from = i
+    let (name, value, next) = pseudo(s, i, end)
+    let place = match name
+      "version" => 1
+      "encoding" => 2
+      "standalone" => 3
+      _ => 0
+    if place <= order or (order == 0 and place != 1) then
+      wrong(s, from, "{name} does not stand here")
+    order = place
+    if place == 1 and not isVersion(value) then
+      wrong(s, from, "the version is not 1.0")
+    if place == 3 then
+      s.standalone = match value
+        "yes" => Some(true)
+        "no" => Some(false)
+        _ => wrong(s, from, "yes or no is expected")
+    let after = blanks(s, next)
+    if after == next and after < end then
+      wrong(s, next, "a blank is expected")
+    i = after
+  if order == 0 then
+    wrong(s, start, "the version is missing")
+
+fn isVersion(v: Str): Bool =
+  v.startsWith("1.") and v.byteSize > 2
+    and v.dropChars(2).chars.all(isDigit)
+
+// a name, an equals sign and a quoted value
+fn pseudo(s: Scan, start: Int, end: Int)
+    : (Str, Str, Int) | bad: ParseError =
+  let (name, after) = rawName(s, start)
+  let from = quoted(s, after)
+  let to = find(s, from, Bytes([s.b[from - 1]]))
+  if to < 0 or to > end then
+    wrong(s, from - 1, "a value is not closed")
+  (name, cut(s, from, to), to + 1)
+
+// the place after the = and the quote at i
+fn quoted(s: Scan, i: Int): Int | bad: ParseError =
+  let eq = blanks(s, i)
+  if peek(s, eq) != b'=' then
+    wrong(s, eq, "an = is expected")
+  let q = blanks(s, eq + 1)
+  if peek(s, q) != b'"' and peek(s, q) != b'\'' then
+    wrong(s, q, "a quote is expected")
+  q + 1
+
+// the text from here to the next markup. False
+// when the window ends first
+fn charData(s: !Scan): Bool | bad: ParseError =
+  let from = s.at
+  var i = from
+  while i < s.b.size and s.b[i] != b'<'
+    if s.b[i] == b']' and hasAt(s, i, b"]]>") then
+      wrong(s, i, "]]> stands in a text")
+    i += 1
+  if i >= s.b.size and not s.last then return false
+  if s.open.isEmpty then
+    let k = blanks(s, from)
+    if k < i then
+      wrong(s, k, if s.rooted
+        then "text after the root element"
+        else "text before the root element")
+  else
+    s.said .= push(mixed(s, from, i, false))
+  s.at = i
+  true
+
+// a CDATA section
+fn cdata(s: !Scan): Bool | bad: ParseError =
+  if s.open.isEmpty then
+    wrong(s, s.at, "text outside the root element")
+  let from = s.at + 9
+  let end = find(s, from, b"]]>")
+  if end < 0 then
+    if not s.last then return false
+    wrong(s, s.at, "a CDATA section is not closed")
+  s.said .= push(plainPart(s, from, end))
+  s.at = end + 3
+  true
+
+fn ending(s: !Scan): Step | bad: ParseError =
+  let top = s.open.last
+    on empty =>
+      if not s.rooted then
+        wrong(s, s.at, "an element is expected")
+      return Done
+  wrong(s, s.at, "the element {top.raw} is not closed")
+
+// a comment or a DOCTYPE
+fn bang(s: !Scan): Step | bad: ParseError =
+  let i = s.at
+  if hasAt(s, i, b"<!--") then
+    let end = find(s, i + 4, b"--")
+    if end < 0 or end + 2 >= s.b.size then
+      if not s.last then return More
+      wrong(s, i, "a comment is not closed")
+    if s.b[end + 2] != b'>' then
+      wrong(s, end, "-- stands in a comment")
+    let t = plainPart(s, i + 4, end)
+    s.at = end + 3
+    return Got(Part(Comment(t)))
+  if not hasAt(s, i, b"<!DOCTYPE") then
+    wrong(s, i, "a tag is expected")
+  if s.rooted or s.typed then
+    wrong(s, i, "a DOCTYPE does not stand here")
+  let end = doctypeEnd(s, i + 9)
+  if end < 0 then
+    if not s.last then return More
+    wrong(s, i, "a DOCTYPE is not closed")
+  let from = blanks(s, i + 9)
+  if from == i + 9 then
+    wrong(s, from, "a blank is expected")
+  let (name, _) = rawName(s, from)
+  let _ = parted(s, from, name)
+  let t = plainPart(s, from, end)
+  s.typed = true
+  s.at = end + 1
+  Got(Part(Doctype(t.trim)))
+
+// the place of the > that ends a DOCTYPE, or -1.
+// What stands in its brackets is read past
+fn doctypeEnd(s: Scan, start: Int): Int =
+  var inside = false
+  var i = start
+  while i < s.b.size
+    let c = s.b[i]
+    if c == b'"' or c == b'\'' then
+      i = past(s, i + 1, Bytes([c]))
+    else if hasAt(s, i, b"<!--") then
+      i = past(s, i + 4, b"-->")
+    else if hasAt(s, i, b"<?") then
+      i = past(s, i + 2, b"?>")
+    else
+      if c == b'[' then inside = true
+      if c == b']' then inside = false
+      if c == b'>' and not inside then return i
+      i += 1
+  -1
+
+// the place after a part, or the end
+fn past(s: Scan, i: Int, part: Bytes): Int =
+  let k = find(s, i, part)
+  if k < 0 then s.b.size else k + part.size
+
+fn instruction(s: !Scan): Step | bad: ParseError =
+  let i = s.at
+  let end = find(s, i + 2, b"?>")
+  if end < 0 then
+    if not s.last then return More
+    wrong(s, i, "an instruction is not closed")
+  let (target, after) = rawName(s, i + 2)
+  if not isName(target) then
+    wrong(s, i + 2, "{target} is not a name")
+  if target.lower == "xml" then
+    wrong(s, i, "a declaration stands only at the start")
+  let from = blanks(s, after)
+  if from == after and after < end then
+    wrong(s, after, "a blank is expected")
+  let t = if from < end then plainPart(s, from, end)
+    else ""
+  s.at = end + 2
+  Got(Part(Instruction(target, t)))
+
+fn endTag(s: !Scan): Step | bad: ParseError =
+  let i = s.at
+  if not s.last and find(s, i, b">") < 0 then
+    return More
+  let (name, after) = rawName(s, i + 2)
+  let top = s.open.last
+    on empty =>
+      wrong(s, i, "the element {name} is not open")
+  if name != top.raw then
+    wrong(s, i, "the end of {top.raw} is expected")
+  let end = blanks(s, after)
+  if peek(s, end) != b'>' then
+    wrong(s, end, "a > is expected")
+  s.at = end + 1
+  closing(!s)
+
+// the end of the innermost open element
+fn closing(s: !Scan): Step =
+  let top = s.open.popLast()
+    on empty => bug("no element is open")
+  for p in top.declared
+    let uris = s.bound.get(p) orelse []
+    s.bound[p] = uris.take(uris.size - 1)
+  Got(End(top.name))
+
+// whether the window holds the whole tag at i
+fn hasTag(s: Scan, start: Int): Bool =
+  var i = start
+  var quote: U8 = 0
+  while i < s.b.size
+    let c = s.b[i]
+    if quote != 0 then
+      if c == quote then quote = 0
+    else if c == b'>' then
+      return true
+    else if c == b'"' or c == b'\'' then
+      quote = c
+    i += 1
+  false
+
+// an attribute as written, with its place
+data Written =
+  (prefix: Str, local: Str, value: Str, at: Int)
+
+fn startTag(s: !Scan): Step | bad: ParseError =
+  let i = s.at
+  if not s.last and not hasTag(s, i + 1) then
+    return More
+  if s.rooted and s.open.isEmpty then
+    wrong(s, i, "a second root element")
+  if s.open.size >= maxDepth then
+    wrong(s, i, "nested too deep")
+  let (name, afterName) = rawName(s, i + 1)
+  let (prefix, local) = parted(s, i + 1, name)
+  var found: List<Written> = []
+  var spaces: List<(Str, Str)> = []
+  var at = afterName
+  loop
+    let next = blanks(s, at)
+    let c = peek(s, next)
+    if c == b'>' or c == b'/' then
+      at = next
+      break
+    if next == at then
+      wrong(s, at, "a blank or a > is expected")
+    let (key, afterKey) = rawName(s, next)
+    let (p, l) = parted(s, next, key)
+    let from = quoted(s, afterKey)
+    let to = valueEnd(s, from)
+    let value = mixed(s, from, to, true)
+    if p == "xmlns" then
+      spaces .= push(space(s, next, l, value))
+    else if key == "xmlns" then
+      spaces .= push(space(s, next, "", value))
+    else
+      found .= push(Written(p, l, value, next))
+    at = to + 1
+  if peek(s, at) == b'/' then
+    if peek(s, at + 1) != b'>' then
+      wrong(s, at + 1, "a > is expected")
+    s.shut = true
+    at += 1
+  var declared: List<Str> = []
+  for (p, uri) in spaces
+    declared .= push(p)
+    s.bound[p] = (s.bound.get(p) orelse []).push(uri)
+  if repeats(declared) then
+    wrong(s, i, "a prefix is declared twice")
+  let full = resolved(s, i + 1, prefix, local, true)
+  var attrs: List<Attr> = []
+  for w in found
+    attrs .= push(Attr(
+      resolved(s, w.at, w.prefix, w.local, false),
+      w.value))
+  if attrs.size > 1 and repeats(attrs.map(a =>
+    (a.name.local, a.name.space))) then
+    wrong(s, i, "an attribute stands twice")
+  s.open .= push(Opened(name, full, declared))
+  s.rooted = true
+  s.at = at + 1
+  Got(Start(Xml(full, attrs, [], spaces)))
+
+// the place of the quote that ends the value of
+// an attribute
+fn valueEnd(s: Scan, from: Int): Int
+    | bad: ParseError =
+  let q = s.b[from - 1]
+  var i = from
+  while i < s.b.size
+    let c = s.b[i]
+    if c == q then return i
+    if c == b'<' then
+      wrong(s, i, "a < stands in a value")
+    i += 1
+  wrong(s, from - 1, "a value is not closed")
+
+// the declaration of a namespace, checked
+fn space(s: Scan, at: Int, prefix: Str, uri: Str)
+    : (Str, Str) | bad: ParseError =
+  if uri.byteSize > maxSpaceBytes then
+    wrong(s, at, "a namespace is too long")
+  if prefix == "xmlns" or uri == xmlnsSpace
+      or (prefix == "xml") != (uri == xmlSpace) then
+    wrong(s, at, "a declaration of xml or xmlns")
+  if prefix != "" and uri == "" then
+    wrong(s, at, "the prefix {prefix} has no namespace")
+  (prefix, uri)
+
+let xmlnsSpace = "http://www.w3.org/2000/xmlns/"
+
+fn resolved(s: Scan, at: Int, prefix: Str,
+            local: Str, isElement: Bool): Name
+    | bad: ParseError =
+  if prefix == "" and not isElement then
+    return Name(local, "", "")
+  let uris = s.bound.get(prefix) orelse []
+  let uri = uris.last orelse ""
+  if uri == "" and prefix != "" then
+    wrong(s, at, "the prefix {prefix} is not declared")
+  Name(local, uri, prefix)
+
+// whether an item stands twice in a list
+fn repeats<T>(xs: List<T>): Bool needs Ord<T> =
+  if xs.size > 8 then
+    return Set(xs).size != xs.size
+  for i in 0..xs.size
+    for k in 0..i
+      if xs[i] == xs[k] then return true
+  false

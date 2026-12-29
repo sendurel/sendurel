@@ -1,0 +1,347 @@
+// std/xml/src/xml/read.sndl
+// Reading a text or a reader as events, and as
+// a tree.
+
+import std/io { IoError, Reader }
+import std/text { Encoding, decodeAs }
+
+/// A step in reading XML.
+///
+/// An element comes as its start, what it
+/// holds, and its end. The `Xml` of a `Start`
+/// has the name, the attributes and the
+/// namespaces, and no nodes. A `Part` is never
+/// an `Element`.
+pub data Event =
+  | Start(Xml)
+  | End(Name)
+  | Part(Node)
+
+/// Reads the events of one document in a text.
+/// The encoding that the text says it has is
+/// not looked at, since a `Str` has none.
+///
+/// @param(text) The XML text.
+/// @exit(bad) The text is not XML.
+/// @needs(Yield) Gives each event.
+pub fn textEvents(text: Str)
+    | bad: ParseError
+    needs Yield<Event> =
+  var s = scan(text.bytes, true)
+  loop
+    match step(!s)
+      Got(ev) => yield(ev)
+      _ => return
+
+// what is read at once
+let chunk = 65536
+
+/// The bytes that a tag, a text or a comment may
+/// have in [events] when the call names no other
+/// limit: 16 MiB. A comment that is never closed
+/// would else take the rest of the text into
+/// memory.
+pub let maxPart: Int = 16_777_216
+
+/// Reads the events of one document from a
+/// reader, as its bytes come. Only the part that
+/// is being read is held: a tag, or a text up to
+/// the next tag. A text in another encoding than
+/// UTF-8 is turned into UTF-8 piece by piece.
+///
+/// @param(r) The reader, borrowed.
+/// @param(limit) The most bytes of one part, in
+///   UTF-8.
+/// @exit(io) The reader failed.
+/// @exit(bad) The bytes are not XML, are in an
+///   encoding that is not known, or a part is
+///   longer than the limit. The offset counts
+///   the bytes of the text in UTF-8.
+/// @needs(Yield) Gives each event.
+pub fn events(r: &Reader,
+              limit: PositiveInt = maxPart)
+    | io: IoError
+    | bad: ParseError
+    needs Yield<Event> =
+  var s = scan(b"", false)
+  while not s.last and not hasHead(s.b)
+    fill(!s, &r, limit)
+  s.coding = codingOf(s.b)
+  if s.coding is Some(_) then
+    let first = s.b
+    s.b = b""
+    s.b = turned(!s, first)
+  loop
+    match step(!s)
+      Got(ev) =>
+        inLimit(s, s.base + s.at - s.since, limit)
+        s.since = s.base + s.at
+        yield(ev)
+      Done => return
+      More =>
+        if s.broken is Some((said, at)) then
+          exit bad(Invalid(said, at))
+        // a text may wait for the markup after it
+        // to show, which is another part
+        inLimit(s, s.base + s.at - s.since, limit)
+        inLimit(s, s.b.size - s.at, limit)
+        fill(!s, &r, limit)
+
+// refuses a part of too many bytes
+fn inLimit(s: Scan, size: Int, limit: Int)
+    | bad: ParseError =
+  if size > limit then
+    exit bad(Invalid(
+      "a part is longer than {limit} bytes",
+      s.since))
+
+// a longer window, without what is done. A piece
+// longer than a chunk doubles it, so that the
+// piece is not looked through too often
+fn fill(s: !Scan, r: &Reader, limit: Int)
+    | io: IoError =
+  let kept = s.b[s.at..]
+  s.base += s.at
+  s.at = 0
+  var more = b""
+  loop
+    let part = r.read(chunk)
+      on end =>
+        s.last = true
+        more = more + turned(!s, b"")
+        break
+    more = more + turned(!s, part)
+    if s.broken is Some(_) then break
+    let size = kept.size + more.size
+    if s.base + size - s.since > limit then break
+    if kept.size < chunk or more.size >= kept.size then
+      break
+  s.b = kept + more
+
+// bytes of the reader as UTF-8. A character that
+// is cut waits for the rest, or is a mistake when
+// the text ends
+fn turned(s: !Scan, part: Bytes): Bytes =
+  let e = match s.coding
+    Some(e) => e
+    None => return part
+  let data = s.raw + part
+  let size = if s.last then data.size
+    else wholeSize(data, e)
+  let t = decodeAs(data[..size], e)
+    on bad(mistake) =>
+      // the text goes up to the mistake
+      let (said, at) = match mistake
+        Invalid(said, at) => (said, at)
+        Empty => ("no text", 0)
+      s.broken = Some((said, s.rawBase + at))
+      s.last = false
+      return (decodeAs(data[..at], e) orelse "").bytes
+  s.raw = data[size..]
+  s.rawBase += size
+  t.bytes
+
+// how many of the bytes are whole characters
+fn wholeSize(b: Bytes, e: Encoding): Int =
+  let high = match e
+    Utf16Le => 1
+    Utf16Be => 0
+    Latin1 | Windows1252 => return b.size
+  let even = b.size - b.size % 2
+  if even == 0 then return 0
+  // the first half of a pair waits for the second
+  let top = b[even - 2 + high].toInt
+  if top >= 0xD8 and top < 0xDC then even - 2
+  else even
+
+// ---- the encoding of bytes
+
+// whether the first bytes are enough to tell the
+// encoding: a declaration is whole, or too long
+// to be one
+fn hasHead(b: Bytes): Bool =
+  if b.size < 6 then return false
+  if b[0] != b'<' or b[1] != b'?' then return true
+  if b.size > 1024 then return true
+  let _ = b.indexOf(b'>') on none => return false
+  true
+
+// the encoding of a text by its first bytes, as
+// XML has it: a byte order mark, the first two
+// characters, then the declaration. None for
+// UTF-8
+fn codingOf(b: Bytes): Option<Encoding>
+    | bad: ParseError =
+  if b.size < 4 then return None
+  let first = (b[0].toInt, b[1].toInt)
+  if first == (0xFE, 0xFF) or first == (0, 0x3C) then
+    return Some(Utf16Be)
+  if first == (0xFF, 0xFE) then return Some(Utf16Le)
+  if first == (0x3C, 0) then return Some(Utf16Le)
+  let name = encodingName(b)
+  match name.lower
+    "" | "utf-8" | "utf8" | "us-ascii" | "ascii" => None
+    "iso-8859-1" | "latin1" => Some(Latin1)
+    "windows-1252" => Some(Windows1252)
+    _ =>
+      exit bad(Invalid(
+        "the encoding {name} is not known", 0))
+
+// the encoding that a declaration names, or ""
+fn encodingName(b: Bytes): Str =
+  let size = if b.size < 1024 then b.size else 1024
+  let start = if b[0].toInt == 0xEF then 3 else 0
+  let line = b[start..size].decodeLossy
+  if not line.startsWith("<?xml") then return ""
+  let end = line.indexOf("?>") orelse return ""
+  let at = line[..end].indexOf("encoding")
+    orelse return ""
+  let rest = line[at + 8..end].trim
+  let value = (rest.stripPrefix("=")
+    orelse return "").trim
+  if value == "" then return ""
+  let quote = value.takeChars(1)
+  let inner = value.dropChars(1)
+  let to = inner.indexOf(quote) orelse return ""
+  inner[..to]
+
+/// The text of the bytes of an XML document,
+/// by its byte order mark or its declaration.
+/// UTF-8, UTF-16, ISO-8859-1 and Windows-1252
+/// are known.
+///
+/// @param(data) The bytes.
+/// @returns The text, for `parse` or
+///   `document`.
+/// @exit(bad) The encoding is not known, or the
+///   bytes are not text in it.
+pub fn decodeBytes(data: Bytes): Str
+    | bad: ParseError =
+  if codingOf(data) is Some(e) then
+    return decodeAs(data, e)
+  data.decode
+
+// ---- the tree
+
+// the nodes of the innermost open element, and
+// each element around them with its own so far
+data Building =
+  (nodes: List<Node>,
+   above: List<(Xml, List<Node>)>)
+
+fn add(b: !Building, ev: Event) =
+  match ev
+    Start(x) =>
+      let before = b.nodes
+      b.nodes = []
+      b.above .= push((x, before))
+    Part(n) => b.nodes .= push(n)
+    End(_) =>
+      let (x, before) = b.above.popLast()
+        on empty => bug("no element is open")
+      let done = x with (nodes: b.nodes)
+      b.nodes = before
+      b.nodes .= push(Element(done))
+
+/// Reads a text as its root element. Comments
+/// and instructions inside it are kept.
+///
+/// @param(text) The XML text.
+/// @exit(bad) The text is not XML; the error
+///   has the byte offset.
+/// @example
+///   let x = xml.parse("<a><b>1</b></a>")
+///     on bad(_) => return
+///   assert x.child("b").text == "1"
+pub fn parse(text: Str): Xml
+    | bad: ParseError =
+  document(text).root
+
+/// A whole document: its root element, and what
+/// stands before and after it.
+pub data Document = (
+  /// The root element.
+  root: Xml,
+  /// Comments, instructions and the `Doctype`
+  /// before the root.
+  before: List<Node>,
+  /// Comments and instructions after the root.
+  after: List<Node>,
+  /// Whether it starts with a declaration.
+  declared: Bool,
+  /// What the declaration says of
+  /// `standalone`, if it does.
+  standalone: Option<Bool>,
+)
+  derives Eq
+
+/// A document with a declaration and nothing
+/// else around its root, as a new file has it.
+///
+/// @param(root) The root element.
+pub fn wrap(root: Xml): Document =
+  Document(root, [], [], true, None)
+
+/// Reads a text as a document, with what stands
+/// before and after its root.
+///
+/// @param(text) The XML text.
+/// @exit(bad) The text is not XML; the error
+///   has the byte offset.
+pub fn document(text: Str): Document
+    | bad: ParseError =
+  var s = scan(text.bytes, true)
+  var b = Building([], [])
+  loop
+    match step(!s)
+      Got(ev) => add(!b, ev)
+      _ => break
+  var before: List<Node> = []
+  var after: List<Node> = []
+  var root: Option<Xml> = None
+  for n in b.nodes
+    match n
+      Element(x) => root = Some(x)
+      _ =>
+        if root is None then before .= push(n)
+        else after .= push(n)
+  let Some(x) = root orelse bug("no root was read")
+  Document(x, before, after, s.declared, s.standalone)
+
+/// Reads a reader and gives each element that
+/// has a name, one after another, as a tree.
+/// Everything else is read past, so a large
+/// text is never held. An element with the name
+/// inside another such element is only a part of
+/// it.
+///
+/// @param(r) The reader, borrowed.
+/// @param(name) The name, with no prefix.
+/// @param(space) The namespace. "" takes an
+///   element of any.
+/// @param(limit) The most bytes of one part of
+///   the text, as in [events].
+/// @exit(io) The reader failed.
+/// @exit(bad) The bytes are not XML, or a part is
+///   longer than the limit.
+/// @needs(Yield) Gives each element.
+pub fn elements(r: &Reader, name: Str,
+                space: Str = "",
+                limit: PositiveInt = maxPart)
+    | io: IoError
+    | bad: ParseError
+    needs Yield<Xml> =
+  var b = Building([], [])
+  for ev in events(&r, limit)
+    if b.above.isEmpty then
+      match ev
+        Start(x) if isNamed(x, name, space) =>
+          add(!b, ev)
+        _ => ()
+    else
+      add(!b, ev)
+      if b.above.isEmpty then
+        let [Element(x)] = b.nodes orelse
+          bug("one element was built")
+        b.nodes = []
+        yield(x)
