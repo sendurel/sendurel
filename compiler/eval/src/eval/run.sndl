@@ -1,0 +1,828 @@
+// compiler/eval/src/eval/run.sndl
+// The loop of the machine: one line at a time of
+// the current frame, with no recursion of the
+// host for a call of the program. A call makes a
+// frame and goes to its entry; a jump gives
+// values to a continuation, which may be in
+// another frame. The frame that runs is held in
+// `cur`, out of the table.
+
+import sndl/form
+import sndl/form {
+  Atom, BindHow, CapKind, Exits, FClass, FLine, FType, UnitKind, Val,
+}
+
+/// Runs the machine until it halts.
+fn runLoop(m: !Machine) =
+  var cur: List<Value> = if m.f >= 0 then takeFrame(!m, m.f) else []
+  // only when an interrupt left a call of the host
+  defer { interruptLands(!m, !cur) }
+  var steps = 0
+  while not m.halted
+    stepLine(!m, !cur)
+    steps += 1
+    if steps >= 1000 and atRound(m) then
+      steps = 0
+      roundPoint(!m, cur)
+  if m.f >= 0 then putFrame(!m, m.f, cur)
+
+// Whether the next line starts a round of a loop,
+// outside core: there compiled code looks whether
+// an interrupt waits.
+fn atRound(m: Machine): Bool =
+  if m.halted or m.i != 0 or m.f < 0 or m.b < 0 then return false
+  let lu = m.prog.units[m.cu]
+  lu.loopBody[m.b] and m.prog.mods[lu.mod].pkg != "std/core"
+
+// ---- frames and continuations ----
+
+/// Goes to frame `g`. The frame left is
+/// given back when it is over (`leaving`),
+/// else put back in the table.
+fn switchFrame(m: !Machine, cur: !List<Value>, g: Int, leaving: Bool) =
+  if g == m.f then return
+  if m.f >= 0 then
+    if leaving and not m.fPin[m.f] then freeFrame(!m, m.f)
+    else putFrame(!m, m.f, cur)
+  cur = if g >= 0 then takeFrame(!m, g) else []
+  m.f = g
+  m.cu = if g >= 0 then m.fUnit[g] else -1
+
+/// The value of label `l` of the current
+/// frame: a continuation.
+fn labelVal(m: Machine, cur: List<Value>, lu: LUnit, l: Int): Value =
+  if l < 0 or l >= lu.nl then return VKHalt(4)
+  let v = cur[lu.nv + lu.ns + l]
+  match v
+    VUnit =>
+      let b = lu.blockOf[l]
+      if b >= 0 then VK(m.f, b, -1, m.ctx) else VKHalt(4)
+    _ => v
+
+// The pads in force in the current frame: the
+// innermost `use`, `defer` or `supervise` of
+// this frame, as (bug, cancel, rest) labels,
+// -1 where none.
+fn padsInForce(m: Machine): (Int, Int, Int) =
+  var c = m.ctx
+  let stop = m.fCtx[m.f]
+  var bug = -1
+  var cancel = -1
+  var rest = -1
+  while c > 0 and c != stop
+    let n = m.ctxs[c]
+    if n.kind == 3 and n.frame == m.f then
+      if bug < 0 and n.a >= 0 then bug = n.a
+      if cancel < 0 and n.b >= 0 then cancel = n.b
+      if rest < 0 and n.c >= 0 then rest = n.c
+      if bug >= 0 and cancel >= 0 and rest >= 0 then break
+    c = n.parent
+  (bug, cancel, rest)
+
+/// The continuation a bug of this line goes
+/// to.
+fn bugK(m: Machine, cur: List<Value>, lu: LUnit): Value =
+  let (b, _, _) = padsInForce(m)
+  labelVal(m, cur, lu, if b >= 0 then b else form.labelBug)
+
+/// The continuations a call passes: the bug,
+/// the cancel and the rest in force, and an
+/// entry for each exit it handles.
+pub data CallKs = (
+  bug: Value,
+  cancel: Value,
+  rest: Value,
+  names: List<Str>,
+  tos: List<Value>,
+  star: Value,
+)
+
+fn callKs(m: Machine, cur: List<Value>, lu: LUnit, xs: Exits): CallKs =
+  let (pb, pc, pr) = padsInForce(m)
+  let bug = labelVal(m, cur, lu,
+    if xs.bug >= 0 then xs.bug else if pb >= 0 then pb else form.labelBug)
+  let cancel = labelVal(m, cur, lu,
+    if xs.cancel >= 0 then xs.cancel else if pc >= 0 then pc
+    else form.labelCancel)
+  let rest =
+    if xs.rest == form.labelRest then
+      labelVal(m, cur, lu, if pr >= 0 then pr else form.labelRest)
+    else if xs.rest >= 0 then labelVal(m, cur, lu, xs.rest)
+    else VUnit
+  var names = noStrs
+  var tos = noVals
+  for e in xs.entries
+    if e.to >= 0 then
+      names .= push(e.name)
+      tos .= push(labelVal(m, cur, lu, e.to))
+  let star = if xs.star >= 0 then labelVal(m, cur, lu, xs.star) else VUnit
+  CallKs(bug, cancel, rest, names, tos, star)
+
+/// The continuations of the current frame
+/// itself, forwarded: for `become`.
+fn ownKs(m: Machine, cur: List<Value>, lu: LUnit): CallKs =
+  var names: List<Str> = []
+  var tos: List<Value> = []
+  var i = 0
+  let xs = lu.u.exits
+  while i < xs.size
+    names .= push(xs[i].name)
+    tos .= push(labelVal(m, cur, lu, form.labelFirstExit + i))
+    i += 1
+  let rest = if lu.u.rest then labelVal(m, cur, lu, form.labelRest) else VUnit
+  CallKs(labelVal(m, cur, lu, form.labelBug),
+    labelVal(m, cur, lu, form.labelCancel), rest, names, tos, VUnit)
+
+/// The continuation of exit `name` of a
+/// callee.
+fn exitK(ks: CallKs, name: Str): Value =
+  var i = 0
+  for n in ks.names
+    if n == name then return ks.tos[i]
+    i += 1
+  match ks.star
+    VUnit => ()
+    s => return VKExit(name, s)
+  match ks.rest
+    VUnit => VKExit(name, VKHalt(4))
+    r => VKExit(name, r)
+
+/// The rest of a callee that forwards `..`.
+fn restK(ks: CallKs): Value =
+  let other = match ks.rest
+    VUnit =>
+      match ks.star
+        VUnit => VKHalt(4)
+        s => s
+    r => r
+  match ks.names
+    [] => other
+    _ => VKRest(ks.names, ks.tos, other)
+
+// Whether a continuation goes to frame `f`.
+fn refsFrame(k: Value, f: Int): Bool =
+  match k
+    VK(g, _, _, _) => g == f
+    VKExit(_, to) => refsFrame(to, f)
+    VKRest(_, tos, other) =>
+      for t in tos
+        if refsFrame(t, f) then return true
+      refsFrame(other, f)
+    VKAttach(_, to) => refsFrame(to, f)
+    VKGlobal(_, to) => refsFrame(to, f)
+    VKHost(_, _, r, b, c, x, _) =>
+      refsFrame(r, f) or refsFrame(b, f) or refsFrame(c, f) or refsFrame(x, f)
+    _ => false
+
+/// Whether a call leaves nothing that goes
+/// back to the current frame: then the frame
+/// is over.
+fn ksFree(ret: Value, ks: CallKs, f: Int): Bool =
+  if refsFrame(ret, f) or refsFrame(ks.bug, f) or refsFrame(ks.cancel, f)
+      or refsFrame(ks.rest, f) or refsFrame(ks.star, f) then return false
+  for t in ks.tos
+    if refsFrame(t, f) then return false
+  true
+
+/// The depth of the frame a continuation
+/// goes back to.
+fn depthOf(m: Machine, k: Value): Int =
+  match k
+    VK(g, _, _, _) => if g >= 0 then m.fDepth[g] else 0
+    _ => if m.f >= 0 then m.fDepth[m.f] else 0
+
+/// Gives values to a continuation.
+fn jumpTo(m: !Machine, cur: !List<Value>, k: Value, vals: List<Value>, leaving: Bool) =
+  match k
+    VK(g, b, line, ctx) =>
+      // a kept continuation that the frame left
+      // behind is dropped first
+      if leaving and m.keptLive > 0 and g != m.f and m.f >= 0 then
+        if dropKept(!m, !cur, k, vals) then return
+      switchFrame(!m, !cur, g, leaving)
+      m.ctx = ctx
+      let lu = m.prog.units[m.cu]
+      if line == -1 then enterBlock(!m, !cur, lu, b, vals)
+      else if line >= 0 then
+        let l = lu.u.blocks[b].lines[line]
+        match l
+          LBind(how, val, _, _, _) =>
+            if val >= 0 and how != BDrop then cur[val] = first(vals)
+          _ => ()
+        m.b = b
+        m.i = line + 1
+      else
+        m.b = b
+        m.i = -2 - line
+    VKExit(name, to) =>
+      jumpTo(!m, !cur, to, [VExit(name, norm(first(vals)))], leaving)
+    VKRest(names, tos, other) =>
+      let v = first(vals)
+      match v
+        VExit(n, x) =>
+          var j = 0
+          while j < names.size
+            if names[j] == n then return jumpTo(!m, !cur, tos[j], [x], leaving)
+            j += 1
+          if isHalt4(other) then
+            return raiseBug(!m, !cur, "an exit no one takes: {n}")
+          jumpTo(!m, !cur, other, [v], leaving)
+        _ => jumpTo(!m, !cur, other, [v], leaving)
+    VKHalt(kind) =>
+      if kind == 4 then
+        let n = match first(vals)
+          VExit(n, _) => n
+          _ => "?"
+        return raiseBug(!m, !cur, "an exit no one takes: {n}")
+      if m.keptLive > 0 and m.f >= 0 then
+        if dropKept(!m, !cur, k, vals) then return
+      switchFrame(!m, !cur, -1, leaving)
+      m.halted = true
+      m.outKind = kind
+      m.outVal = norm(first(vals))
+    VKGlobal(u, nx) =>
+      m.globals = m.globals with [u: norm(first(vals))]
+      jumpTo(!m, !cur, nx, [VUnit], leaving)
+    VKAttach(bug, to) =>
+      if isEnd(bug) then
+        endingBug(first(vals))
+        return jumpTo(!m, !cur, to, [bug], leaving)
+      jumpTo(!m, !cur, to, [attachBug(m.prog, bug, norm(first(vals)))],
+        leaving)
+    VKHost(key, st, r, b, c, x, cx) =>
+      m.ctx = cx
+      let ks = CallKs(b, c, x, [], [], VUnit)
+      callHost(!m, !cur, key, st + [norm(first(vals))], [], [], ks, r, leaving)
+    _ => effectJump(!m, !cur, k, normAll(vals), leaving)
+
+fn isHalt4(k: Value): Bool =
+  match k
+    VKHalt(4) => true
+    _ => false
+
+/// The first value, or unit.
+fn first(vs: List<Value>): Value =
+  match vs
+    [x, ..] => x
+    _ => VUnit
+
+/// Enters block `b` of the current frame
+/// with values for its parameters.
+fn enterBlock(m: !Machine, cur: !List<Value>, lu: LUnit, b: Int, vals: List<Value>) =
+  let ps = lu.bparams[b]
+  match ps
+    [] => ()
+    _ =>
+      let n = countOf(vals)
+      var j = 0
+      for p in ps
+        if p >= 0 then cur[p] = if j < n then vals[j] else VUnit
+        j += 1
+  m.b = b
+  m.i = 0
+  if lu.loopBody[b] then countStep(!m, !cur)
+
+/// Counts a step: a call or a turn of a
+/// loop.
+fn countStep(m: !Machine, cur: !List<Value>) =
+  m.steps += 1
+  if m.limit > 0 and m.steps > m.limit then
+    m.limit = 0
+    raiseBug(!m, !cur, "the limit of steps is passed")
+
+/// Jumps to a label of the current frame.
+fn jumpLabel(m: !Machine, cur: !List<Value>, lu: LUnit, l: Int, vals: List<Value>) =
+  let entry = cur[lu.nv + lu.ns + l]
+  match entry
+    VGen(g, _) => return nextRound(!m, !cur, g, vals)
+    _ => ()
+  let k = labelVal(m, cur, lu, l)
+  jumpTo(!m, !cur, k, vals, lu.blockOf[l] < 0)
+
+// ---- bugs ----
+
+/// The value of a bug with a message: a
+/// `Bug` of core with the kind its message
+/// tells.
+fn bugValue(p: Prog, msg: Str): Value =
+  let kind = bugKindOf(msg)
+  let kc = caseNo(p, "std/core:BugKind." + bugKinds()[kind])
+  VCase(caseNo(p, "std/core:Bug.Bug"), [VCase(kc, []), VStr(msg), VList([]),
+    VList([])])
+
+/// The kind of a bug by the start of its
+/// message: the number of the case of `BugKind`.
+fn bugKindOf(msg: Str): Int =
+  if msg.startsWith("division by zero") then 1
+  else if msg.startsWith("overflow") then 2
+  else if msg.startsWith("index out of range") then 3
+  else if msg.startsWith("the key is not in the map") then 4
+  else if msg.startsWith("assert failed") then 5
+  else if msg.startsWith("every task waits and no timer is set") then 7
+  else if msg.startsWith("not implemented") then 8
+  else if msg.startsWith("the stack is full") then 9
+  else if msg.startsWith("an operation that no handler takes") then 10
+  else 0
+
+/// The message of a bug value.
+fn bugMessage(v: Value): Str =
+  match v
+    VCase(_, fs) => if fs.size > 1 then asStr(fs[1]) else ""
+    VStr(s) => s
+    VExit(n, _) => "exit " + n
+    _ => ""
+
+/// The bugs attached to a bug value.
+fn bugAttached(v: Value): List<Value> =
+  match v
+    VCase(_, fs) => if fs.size > 3 then asList(fs[3]) else []
+    _ => []
+
+/// A bug with another attached to it, and
+/// with the bugs attached to that one.
+fn attachBug(p: Prog, bug: Value, extra: Value): Value =
+  match bug
+    VCase(c, fs) =>
+      if fs.size < 4 then return bug
+      let ex = match extra
+        VCase(_, efs) =>
+          if efs.size >= 4 then
+            [VCase(c, [efs[0], efs[1], efs[2], VList([])])] + asList(efs[3])
+          else [extra]
+        _ => [bugValue(p, bugMessage(extra))]
+      VCase(c, [fs[0], fs[1], fs[2], VList(asList(fs[3]) + ex)])
+    _ => bug
+
+/// Raises a bug where the machine stands: to
+/// the bug in force of the current frame.
+fn raiseBug(m: !Machine, cur: !List<Value>, msg: Str) =
+  if m.f < 0 then
+    m.halted = true
+    m.outKind = 1
+    m.outVal = bugValue(m.prog, msg)
+    return
+  let lu = m.prog.units[m.cu]
+  let k = bugK(m, cur, lu)
+  jumpTo(!m, !cur, k, [bugValue(m.prog, msg)], not sameFrame(k, m.f))
+
+fn sameFrame(k: Value, f: Int): Bool =
+  match k
+    VK(g, _, _, _) => g == f
+    _ => false
+
+// ---- one line ----
+
+/// Runs the line where the machine stands.
+fn stepLine(m: !Machine, cur: !List<Value>) =
+  let lu = m.prog.units[m.cu]
+  if m.keptLive > 0 then
+    if dropUnread(!m, !cur, lu) then return
+  // the fast lines clear what they read for the
+  // last time, whatever it holds
+  if lu.hasFast and m.keptLive == 0 then
+    let row = lu.fast[m.b]
+    let q = row[m.i]
+    match q
+      QNone => ()
+      _ => if runFast(!m, !cur, lu, q) then return
+  let blk = lu.u.blocks[m.b]
+  if m.i >= blk.lines.size then
+    return raiseBug(!m, !cur,
+      "internal error of eval: a block ends with no jump")
+  let line = blk.lines[m.i]
+  match line
+    LBind(how, val, v, xs, _) => doBind(!m, !cur, lu, how, val, v, xs)
+    LSlot(slot, init, _) =>
+      let x = atom(!m, cur, lu, init)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      dropDying(m, lu, !cur)
+      let c = newCell(!m, x)
+      cur[lu.nv + slot] = VCell(c)
+      m.i += 1
+    LStore(slot, a, _) =>
+      let x = atom(!m, cur, lu, a)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      dropDying(m, lu, !cur)
+      storeRef(!m, !cur, cur[lu.nv + slot], x)
+    LWrite(_, _, _, _, _) =>
+      raiseBug(!m, !cur, "not built: a write of memory in the interpreter")
+    LJoin(label, _) =>
+      cur[lu.nv + lu.ns + label] = VK(m.f, lu.blockOf[label], -1, m.ctx)
+      m.i += 1
+    LFun(val, unit, _) =>
+      cur[val] = funGroupClosure(!m, cur, lu, unit)
+      m.i += 1
+    LHold(_, _) => m.i += 1
+    LRelease(_, _) => m.i += 1
+    LPut(place, a, _) =>
+      let x = atom(!m, cur, lu, a)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      let r = placeRef(!m, cur, lu, place)
+      storeRef(!m, !cur, r, x)
+    LUse(val, a, pads, _) =>
+      let x = atom(!m, cur, lu, a)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      if val >= 0 then cur[val] = x
+      m.ctx = pushCtx(!m, Ctx(3, m.ctx, m.f, pads.bug, pads.cancel, pads.rest,
+        "", VUnit))
+      m.i += 1
+    LDefer(pads, _) =>
+      m.ctx = pushCtx(!m, Ctx(3, m.ctx, m.f, pads.bug, pads.cancel, pads.rest,
+        "", VUnit))
+      m.i += 1
+    LSupervise(label, _) =>
+      m.ctx = pushCtx(!m, Ctx(3, m.ctx, m.f, label, -1, -1, "", VUnit))
+      m.i += 1
+    LWith(sym, a, _) =>
+      let x = atom(!m, cur, lu, a)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      // the effect by its package and name, as an
+      // operation names it
+      let es = m.prog.mods[lu.mod].syms[sym]
+      // an object that took no provider for a clause
+      let key = if x is VUnit then "" else es.pkg + ":" + es.name
+      m.ctx = pushCtx(!m, Ctx(1, m.ctx, m.f, -1, -1, -1, key, x))
+      m.i += 1
+    LClose(a, bug, v, _) => doCleanup(!m, !cur, lu, 0, a, bug, v)
+    LCleanup(a, bug, v, _) => doCleanup(!m, !cur, lu, 1, a, bug, v)
+    LAbort(a, bug, v, _) => doCleanup(!m, !cur, lu, 2, a, bug, v)
+    LTaskScope(_, _) => raiseBug(!m, !cur, "not built: tasks")
+    LNotBuilt(what, _) => raiseBug(!m, !cur, "not built: " + what)
+    LJump(to, vals, _) =>
+      let vs = rawAtoms(!m, cur, lu, vals)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      dropDying(m, lu, !cur)
+      jumpLabel(!m, !cur, lu, to, vs)
+    LCall(v, done, xs, _) =>
+      let ret = labelVal(m, cur, lu, done)
+      callLine(!m, !cur, lu, v, xs, ret, true)
+    LBr(_, a, yes, no, _) =>
+      let c = atom(!m, cur, lu, a)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      let t = if asBool(c) then yes else no
+      let vs = rawAtoms(!m, cur, lu, t.vals)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      dropDying(m, lu, !cur)
+      jumpLabel(!m, !cur, lu, t.label, vs)
+    LSwitch(_, a, arms, _) =>
+      let x = atom(!m, cur, lu, a)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      dropDying(m, lu, !cur)
+      doSwitch(!m, !cur, lu, x, arms)
+    LFail(msg, _, _) =>
+      raiseBug(!m, !cur, msg.replace(" \{}", "").replace("\{}", ""))
+    LLoop(body, inits, _) =>
+      let vs = rawAtoms(!m, cur, lu, inits)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      dropDying(m, lu, !cur)
+      // each round starts with the handlers that are
+      // in force here, as at a join: a `continue`
+      // leaves the `with` of its round
+      cur[lu.nv + lu.ns + body] = VK(m.f, lu.blockOf[body], -1, m.ctx)
+      jumpLabel(!m, !cur, lu, body, vs)
+    LFor(body, src, end, inits, xs, _) =>
+      let s = atom(!m, cur, lu, src)
+      let vs = atoms(!m, cur, lu, inits)
+      if m.need >= 0 then return needGlobalAt(!m, !cur)
+      startFor(!m, !cur, lu, body, s, end, vs, xs, src)
+    LBecome(v, done, _) =>
+      let ret = labelVal(m, cur, lu, done)
+      let ks = ownKs(m, cur, lu)
+      let tail = ksFree(ret, ks, m.f)
+      match v
+        VDot(recv, name, args) =>
+          callDot(!m, !cur, lu, recv, name, args, ks, ret, tail)
+        VCall(f, args) => callFn(!m, !cur, lu, f, args, ks, ret, tail)
+        _ => ()
+
+/// Drops the values the line has read for the
+/// last time, so that a list or a map a call
+/// gets has one holder and changes in place.
+fn dropDying(m: Machine, lu: LUnit, cur: !List<Value>) =
+  if not lu.hasDies then return
+  let g = lu.lineBase[m.b] + m.i
+  var k = lu.dieAt[g]
+  let end = lu.dieAt[g + 1]
+  while k < end
+    let v = lu.dieVals[k]
+    if m.keptLive == 0 or not isKept(m, cur[v], 0) then cur[v] = VUnit
+    k += 1
+
+// Whether a value is a kept continuation that
+// waits, or a value around one. It stays in its
+// frame, so that it is found and its cleanups run
+// before the next line (dropUnread).
+fn isKept(m: Machine, v: Value, depth: Int): Bool =
+  match v
+    VResume(r) => keptWaits(m, r)
+    VCase(_, xs) => depth < 3 and xs.any(x => isKept(m, x, depth + 1))
+    VTuple(xs) => depth < 3 and xs.any(x => isKept(m, x, depth + 1))
+    VClo(_, xs) => depth < 3 and xs.any(x => isKept(m, x, depth + 1))
+    VObj(_, xs) => depth < 3 and xs.any(x => isKept(m, x, depth + 1))
+    VMap(_, xs, _) =>
+      depth < 3 and not plainItems(xs) and xs.any(x => isKept(m, x, depth + 1))
+    VList(xs) =>
+      depth < 3 and not plainItems(xs) and xs.any(x => isKept(m, x, depth + 1))
+    _ => false
+
+// ---- binding lines ----
+
+fn doBind(m: !Machine, cur: !List<Value>, lu: LUnit, how: BindHow, val: Int,
+          v: Val, xs: Exits) =
+  match v
+    VCall(_, _) =>
+      callLine(!m, !cur, lu, v, xs, VK(m.f, m.b, m.i, m.ctx), false)
+      return
+    VDot(_, _, _) =>
+      callLine(!m, !cur, lu, v, xs, VK(m.f, m.b, m.i, m.ctx), false)
+      return
+    VOp(w, t, args) =>
+      if w == "set" then return setGlobal(!m, !cur, lu, args)
+      if w == "twin" then
+        match (args[0], args[1])
+          (APlace(p), APlace(q)) => return doTwin(!m, cur, lu, p, q)
+          _ => ()
+      if opCalls(w) then
+        return opCall(!m, !cur, lu, w, t, args, xs, VK(m.f, m.b, m.i, m.ctx))
+      if w == "super" and superClause(!m, !cur, lu, t, args, xs) then return
+      // a set or a map whose `Ord` the program
+      // wrote (ordered.sndl)
+      if ordBind(!m, !cur, lu, w, t, args, xs) then return
+    _ => ()
+  let x = evalVal(!m, !cur, lu, val, v, xs) on fault(msg) =>
+    if m.need >= 0 then return needGlobalAt(!m, !cur)
+    return raiseBug(!m, !cur, msg)
+  if m.need >= 0 then return needGlobalAt(!m, !cur)
+  dropDying(m, lu, !cur)
+  match x
+    VExit(n, ev) =>
+      // a value that takes an exit of the line
+      for e in xs.entries
+        if e.name == n and e.to >= 0 then
+          return jumpLabel(!m, !cur, lu, e.to, [ev])
+      if xs.star >= 0 then return jumpLabel(!m, !cur, lu, xs.star, [x])
+      if isOpExit(v) then return raiseBug(!m, !cur, "an exit no one takes: {n}")
+    VFloat(f) =>
+      // a float bound at the class of an F32 keeps
+      // its precision
+      if val >= 0 and how != BDrop then
+        match lu.u.vals[val].cls
+          CFloat(4) =>
+            cur[val] = VFloat(f.toF32.toFloat)
+            m.i += 1
+            return
+          _ => ()
+    _ => ()
+  if val >= 0 and how != BDrop then cur[val] = x
+  m.i += 1
+
+// `set`: a module `var` written.
+fn setGlobal(m: !Machine, cur: !List<Value>, lu: LUnit, args: List<Atom>) =
+  let x = atom(!m, cur, lu, args[1])
+  if m.need >= 0 then return needGlobalAt(!m, !cur)
+  match args[0]
+    ASym(s) =>
+      match target(m.prog, lu.mod, s)
+        TgGlobal(u) => m.globals = m.globals with [u: x]
+        _ => ()
+    _ => ()
+  m.i += 1
+
+fn isOpExit(v: Val): Bool =
+  match v
+    VOp(w, _, _) => w == "refine" or w == "index"
+    _ => false
+
+/// The value of a line that calls nothing.
+fn evalVal(m: !Machine, cur: !List<Value>, lu: LUnit, dest: Int, v: Val,
+           xs: Exits): Value | fault: Str =
+  match v
+    VAtom(a) => rawAtom(!m, cur, lu, a)
+    VArith(op, cls, args) => arithVal(op, cls, atoms(!m, cur, lu, args))
+    VCmp(op, cls, a, b) =>
+      VBool(cmpVal(m.prog, op, cls, atom(!m, cur, lu, a), atom(!m, cur, lu, b)))
+    VConv(cls, wrap, a) =>
+      let from = match a
+        AVal(n) => lu.u.vals[n].cls
+        _ => CInt(8, true)
+      let destTy = if dest >= 0 then tyName(m.prog, lu, lu.u.vals[dest].ty)
+        else ""
+      convVal(atom(!m, cur, lu, a), from, cls, wrap, destTy)
+    VRead(_, _, _) =>
+      exit fault("not built: a read of memory in the interpreter")
+    VLoad(slot) =>
+      let r = cur[lu.nv + slot]
+      match r
+        VCell(c) =>
+          if dest >= 0 and lu.takeAt[lu.lineBase[m.b] + m.i] then
+            return cellTake(!m, c)
+        _ => ()
+      loadRef(m, r)
+    VTake(place) =>
+      let r = placeRef(!m, cur, lu, place)
+      let x = loadRef(m, r)
+      x
+    VOnly(_) => VBool(true)
+    VMake(sym, args) =>
+      let c = match target(m.prog, lu.mod, sym)
+        TgCase(c) => c
+        _ => -1
+      VCase(c, atoms(!m, cur, lu, args))
+    VField(recv, name) =>
+      twinRead(m, fieldOf(m.prog, atom(!m, cur, lu, recv), name))
+    VTakeField(recv, name) =>
+      twinRead(m, fieldOf(m.prog, atom(!m, cur, lu, recv), name))
+    VUpdate(recv, name, value) =>
+      let r = atom(!m, cur, lu, recv)
+      updateField(m.prog, r, name, atom(!m, cur, lu, value))
+    VOp(w, t, args) =>
+      let d0 = if w == "range" and dest >= 0 then
+          descByName(m.prog, lu, lu.u.vals[dest].ty)
+        else if args.isEmpty or (w != "show" and w != "format") then VUnit
+        else atomDesc(m.prog, lu, args[0])
+      let raw = w == "len" or w == "index" or w == "slice"
+      let vs = if raw then rawAtoms(!m, cur, lu, args)
+        else atoms(!m, cur, lu, args)
+      opVal(!m, cur, lu, w, t, vs, dest, d0)
+    _ => exit fault("internal error of eval: a call where a value is")
+
+/// The name of the head of a type, or "".
+fn tyName(p: Prog, lu: LUnit, t: FType): Str =
+  match t
+    TNamed(s, _, _) =>
+      let syms = p.mods[lu.mod].syms
+      if s >= 0 and s < syms.size then syms[s].name else ""
+    TBorrow(i) => tyName(p, lu, i)
+    TInOut(i) => tyName(p, lu, i)
+    _ => ""
+
+// ---- atoms ----
+
+/// The type of an atom that is a value of the
+/// unit as a descriptor by names (`U64`,
+/// `List<F32>`), or unit.
+fn atomDesc(p: Prog, lu: LUnit, a: Atom): Value =
+  match a
+    AVal(n) => descByName(p, lu, lu.u.vals[n].ty)
+    _ => VUnit
+
+fn descByName(p: Prog, lu: LUnit, t: FType): Value =
+  match t
+    TNamed(s, args, _) =>
+      let syms = p.mods[lu.mod].syms
+      let n = if s >= 0 and s < syms.size then syms[s].name else ""
+      VType(n, args.map(x => descByName(p, lu, x)))
+    TTuple(items) =>
+      VType("Tuple", items.map(x => descByName(p, lu, x)))
+    TBorrow(i) => descByName(p, lu, i)
+    TInOut(i) => descByName(p, lu, i)
+    _ => VUnit
+
+/// The values of atoms.
+fn atoms(m: !Machine, cur: List<Value>, lu: LUnit, as: List<Atom>): List<Value> =
+  match as
+    [] => return noVals
+    [a] => return [atom(!m, cur, lu, a)]
+    _ => ()
+  var n = 0
+  for _ in as
+    n += 1
+  var out = blankVals(m, n)
+  var i = 0
+  for a in as
+    let v = atom(!m, cur, lu, a)
+    out[i] = v
+    i += 1
+  out
+
+/// The values of atoms, a view of a list kept.
+fn rawAtoms(m: !Machine, cur: List<Value>, lu: LUnit, as: List<Atom>): List<Value> =
+  match as
+    [] => return noVals
+    [a] => return [rawAtom(!m, cur, lu, a)]
+    _ => ()
+  var n = 0
+  for _ in as
+    n += 1
+  var out = blankVals(m, n)
+  var i = 0
+  for a in as
+    let v = rawAtom(!m, cur, lu, a)
+    out[i] = v
+    i += 1
+  out
+
+/// The value of an atom, a view of a list
+/// kept: for a move, a jump, a call of the
+/// program.
+fn rawAtom(m: !Machine, cur: List<Value>, lu: LUnit, a: Atom): Value =
+  match a
+    AVal(n) =>
+      let v = cur[n]
+      match v
+        VFunVal(g, k) => if g == m.f then cur[k] else frameVal(m, g, k)
+        _ => v
+    _ => atom(!m, cur, lu, a)
+
+/// The value of an atom.
+fn atom(m: !Machine, cur: List<Value>, lu: LUnit, a: Atom): Value =
+  match a
+    AVal(n) =>
+      let v = cur[n]
+      match v
+        VFunVal(g, k) =>
+          norm(if g == m.f then cur[k] else frameVal(m, g, k))
+        VView(xs, lo, hi) => VList(xs[lo..hi])
+        _ => v
+    ALit(l) => litVal(l)
+    ASym(s) => symVal(!m, lu.mod, s)
+    AUnit(n) => closureOf(!m, cur, lu, unitNo(m.prog, lu.mod, n))
+    APlace(p) => lentPlace(!m, cur, lu, p)
+
+/// The value of a symbol of module `mi`.
+fn symVal(m: !Machine, mi: Int, s: Int): Value =
+  match target(m.prog, mi, s)
+    TgUnit(u) => VClo(u, [])
+    TgHost(name) => VHost(name, [])
+    TgCase(c) => VCase(c, [])
+    TgGlobal(u) => globalVal(!m, u)
+    TgHostValue(name) =>
+      if name == "std/core:build" then m.ctRead = true
+      hostValue(m, name)
+    TgGiven(u) =>
+      let lu = m.prog.units[u]
+      if lu.u.kind == UGiven then VClo(u, blankVals(m, frameSize(lu)))
+      else if lu.u.params.isEmpty then globalVal(!m, u)
+      else VClo(u, [])
+    TgHostGiven(name) => VObj("given", [VStr(name)])
+    TgOp(e, o) => VObj("op", [VStr(e), VStr(o)])
+    TgMember(n) => VObj("member", [VStr(n)])
+    TgType(n) => VType(n, [])
+
+/// A module value, or unit with `need` set
+/// when it is not made yet.
+fn globalVal(m: !Machine, u: Int): Value =
+  if m.globals.has(u) then return m.globals.get(u) orelse VUnit
+  if m.need < 0 then m.need = u
+  VUnit
+
+// ---- closures ----
+
+/// The frame a nested unit starts from: what
+/// it captures from the frame `cur` of its
+/// parent.
+fn envOf(m: !Machine, cur: List<Value>, plu: LUnit, frame: Int, u: Int): List<Value> =
+  let lu = m.prog.units[u]
+  var env: List<Value> = blankVals(m, frameSize(lu))
+  for c in lu.u.captures
+    match c.kind
+      CapVal =>
+        let v = if c.outer < cur.size then cur[c.outer] else VUnit
+        env[c.inner] = v
+      CapSlot =>
+        let at = plu.nv + c.outer
+        env[lu.nv + c.inner] = if at < cur.size then cur[at] else VUnit
+      CapLabel =>
+        let k = labelOfList(m, cur, plu, frame, c.outer)
+        pinK(!m, k)
+        env[lu.nv + lu.ns + c.inner] = k
+  env
+
+// A label of a frame given by its list.
+fn labelOfList(m: Machine, cur: List<Value>, lu: LUnit, frame: Int, l: Int): Value =
+  let at = lu.nv + lu.ns + l
+  let v = if at < cur.size then cur[at] else VUnit
+  match v
+    VUnit =>
+      let b = if l < lu.blockOf.size then lu.blockOf[l] else -1
+      if b >= 0 and frame >= 0 then VK(frame, b, -1, m.ctx) else VKHalt(4)
+    _ => v
+
+/// The closure or object a nested unit makes
+/// in the current frame.
+fn closureOf(m: !Machine, cur: List<Value>, lu: LUnit, u: Int): Value =
+  VClo(u, envOf(!m, cur, lu, m.f, u))
+
+// A local function: the values bound by `fun`
+// lines are read from the frame when used, so
+// that the functions of one block see each
+// other.
+fn funGroupClosure(m: !Machine, cur: List<Value>, lu: LUnit, unit: Int): Value =
+  let u = unitNo(m.prog, lu.mod, unit)
+  let ku = m.prog.units[u]
+  var env = envOf(!m, cur, lu, m.f, u)
+  var funs = false
+  for c in ku.u.captures
+    if c.kind == CapVal and isFunVal(lu, c.outer) then
+      env[c.inner] = VFunVal(m.f, c.outer)
+      funs = true
+  if funs then pin(!m, m.f)
+  VClo(u, env)
+
+fn isFunVal(lu: LUnit, n: Int): Bool =
+  for b in lu.u.blocks
+    for l in b.lines
+      match l
+        LFun(v, _, _) => if v == n then return true
+        _ => ()
+  false

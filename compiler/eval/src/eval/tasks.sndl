@@ -1,0 +1,854 @@
+// compiler/eval/src/eval/tasks.sndl
+// Tasks on the interpreter, with the scheduler
+// `deterministic` (page 25 of docs/spec,
+// Concurrency, and page 26, Cancellation). One
+// task runs at a time. A task is a chain of
+// frames waiting at a point: the continuation of
+// the call it waits in, with the bug, the cancel
+// and the exits of that call. To switch tasks the
+// machine jumps to the continuation of another.
+//
+// - The run is the root task, number 0. `par`,
+//   `race`, `timeout`, `parMap` and `spawn` make
+//   the others, each in a group that its owner
+//   waits for.
+// - The ready tasks wait in a queue. With no seed
+//   the first one runs; with a seed the scheduler
+//   picks one at every suspension point. A task
+//   that need not wait goes on, unless the
+//   scheduler has a seed.
+// - The time is virtual: when no task is ready,
+//   it jumps to the next timer. When no timer is
+//   set either, the root task gets a bug that
+//   names the waiting tasks.
+// - A cancel lands at the next suspension point of
+//   the task, outside a `shield`: the task goes to
+//   the cancel of the call it waits in, so its
+//   cleanups run. A task canceled before it
+//   starts runs to its first point.
+// - `greenThreads`, the default, is the same
+//   scheduler here, with no seed: only native code
+//   waits on the clock of the system.
+// - A `select` looks at its arms from the top and
+//   does the first that can go through. When none
+//   can, the task stands in the queue of each arm
+//   with the number of the arm, and the first that
+//   takes it makes the other entries void.
+
+/// A task.
+///
+/// - `state`: 0 not started, 1 ready, 2
+///   running, 3 waiting, 4 over.
+/// - `start` and `arg`: the block a task that
+///   has not started runs, and its arguments;
+///   `ctx` the context it starts in.
+/// - `k` and `ks`: where it goes on, and the
+///   continuations of the call it waits in;
+///   `how` and `give` what it gets there: 0 the
+///   value, 1 the bug, 2 the exit (a `VExit`),
+///   5 the value of a `select`, which has done
+///   its operation: a cancel that comes after
+///   it waits for the next point.
+/// - `cancel`: a cancel waits for its point;
+///   `landed`: it has landed, so the points of
+///   the cleanups go on; `shield` counts the
+///   `shield` blocks it is in.
+/// - `group` and `index`: the group it belongs
+///   to, and its place there.
+/// - `what` and `wseq`: what it waits for, and
+///   a count that marks an entry of a queue as
+///   its own.
+/// - `owns`: the groups it opened that are not
+///   over.
+pub data Task = (
+  state: Int,
+  start: Value,
+  arg: List<Value>,
+  ctx: Int,
+  k: Value,
+  ks: CallKs,
+  how: Int,
+  give: Value,
+  cancel: Bool,
+  shield: Int,
+  group: Int,
+  index: Int,
+  what: Str,
+  wseq: Int,
+  owns: List<Int>,
+  landed: Bool = false,
+)
+
+/// A group of tasks that its owner waits for:
+/// `par`, `race`, `scope`, `timeout` or
+/// `parMap`.
+///
+/// - `results` the values by place; `left` the
+///   tasks not over.
+/// - `out`: how it ends: 0 not decided, 1 a
+///   value (the winner of a race), 2 a bug, 3
+///   an exit, 4 the time is up; `outVal` its
+///   value.
+/// - `ret` and `ks`: where the owner goes on.
+/// - `body`: a scope's block is over, with the
+///   value `bodyVal`; `waits` the owner waits
+///   for the group.
+/// - `later`: the items of a `parMap` that wait
+///   for its limit, and `each` its function, which
+///   runs in the context `ctx`.
+pub data Group = (
+  kind: Str,
+  owner: Int,
+  tasks: List<Int>,
+  results: List<Value>,
+  left: Int,
+  out: Int,
+  outVal: Value,
+  ret: Value,
+  ks: CallKs,
+  body: Bool,
+  bodyVal: Value,
+  waits: Bool,
+  open: Bool,
+  later: List<Value> = [],
+  each: Value = VUnit,
+  ctx: Int = 0,
+)
+
+/// A channel: its room, its items, whether it
+/// is closed, the receivers that wait (task,
+/// count, and the arm of a `select` or -1) and
+/// the senders that wait with their items.
+pub data Chan = (
+  cap: Int,
+  items: List<Value>,
+  closed: Bool,
+  recv: List<(Int, Int, Int)>,
+  send: List<(Int, Int, Int, Value)>,
+)
+
+/// A timer: its time, its order, and the task
+/// that sleeps (with its count, and the arm of
+/// a `select` or -1) or the group whose time
+/// runs out.
+pub data Timer = (at: Int, seq: Int, task: Int, wseq: Int, group: Int,
+                  arm: Int = -1)
+
+/// A scheduler made by `deterministic`: its seed
+/// and the state of its generator. Its virtual
+/// time is `base` plus the run's `now`, in
+/// nanoseconds since 1970.
+pub data SchedRec = (seed: Int, rng: Int, base: Int = 0)
+
+/// The tasks of a run. `now` is the virtual
+/// time in nanoseconds.
+pub data Tasks = (
+  on: Bool,
+  tasks: List<Task>,
+  groups: List<Group>,
+  chans: List<Chan>,
+  timers: List<Timer>,
+  ready: List<Int>,
+  cur: Int,
+  now: Int,
+  seq: Int,
+  scheds: List<SchedRec>,
+)
+
+/// No tasks yet.
+pub fn noTasks(): Tasks = Tasks(false, [], [], [], [], [], 0, 0, 0, [])
+
+fn noKs(): CallKs = CallKs(VUnit, VUnit, VUnit, [], [], VUnit)
+
+fn newTask(state: Int, start: Value, arg: List<Value>, ctx: Int, group: Int,
+           index: Int): Task =
+  Task(state, start, arg, ctx, VUnit, noKs(), 0, VUnit, false, 0, group,
+    index, "", 0, [])
+
+// The root task, made at the first use.
+fn tkInit(m: !Machine) =
+  if m.tk.on then return
+  let root = newTask(2, VUnit, [], 0, -1, 0)
+  m.tk = Tasks(true, [root], [], [], [], [], 0, 0, 0, m.tk.scheds)
+
+fn task(m: Machine, i: Int): Task = m.tk.tasks[i]
+
+fn setTask(m: !Machine, i: Int, t: Task) =
+  var tk = m.tk
+  var ts = tk.tasks
+  ts[i] = t
+  tk = tk with (tasks: ts)
+  m.tk = tk
+
+fn group(m: Machine, g: Int): Group = m.tk.groups[g]
+
+fn setGroup(m: !Machine, g: Int, x: Group) =
+  var tk = m.tk
+  var gs = tk.groups
+  gs[g] = x
+  tk = tk with (groups: gs)
+  m.tk = tk
+
+fn chan(m: Machine, c: Int): Chan = m.tk.chans[c]
+
+fn setChan(m: !Machine, c: Int, x: Chan) =
+  var tk = m.tk
+  var cs = tk.chans
+  cs[c] = x
+  tk = tk with (chans: cs)
+  m.tk = tk
+
+fn pushReady(m: !Machine, i: Int) =
+  m.tk = m.tk with (ready: m.tk.ready.push(i))
+
+fn addTask(m: !Machine, t: Task): Int =
+  let i = m.tk.tasks.size
+  m.tk = m.tk with (tasks: m.tk.tasks.push(t))
+  i
+
+fn addGroup(m: !Machine, x: Group): Int =
+  let i = m.tk.groups.size
+  m.tk = m.tk with (groups: m.tk.groups.push(x))
+  i
+
+// ---- the calls ----
+
+/// Whether a host function is one of the
+/// scheduler's.
+pub fn isTaskCall(name: Str): Bool =
+  if name.startsWith("$task:") or name.startsWith("sched.") then return true
+  if name.startsWith("$sup:") then return true
+  taskNames.has(name) or taskDefaults.has(name)
+
+// The defaults of the parameters of the
+// builtins: `channel()`, `deterministic()`,
+// `parMap(xs, f)`. The default `start` of
+// `deterministic` is 0, the instant of
+// `fromUnixMs(0)`.
+let taskDefaults: List<Str> = [
+  "std/sync:channel#0", "std/test:deterministic#0",
+  "std/core:deterministic#0",
+  "std/core:deterministic#1", "std/sync:parMap#2",
+]
+
+let taskNames: List<Str> = [
+  "std/test:deterministic", "std/core:deterministic", "std/core:spawn",
+  "std/core:timeout", "std/core:shield", "std/sync:channel",
+  "std/sync:send", "std/sync:receive", "std/sync:tryReceive",
+  "std/sync:trySend",
+  "std/sync:close", "std/sync:parMap", "std/sync:giveWay",
+  "std/time:sleep", "default.std/core:Async.giveWay",
+  "std/core:schedVirtual", "std/core:schedNanos", "std/core:giveTurn",
+  "std/core:giveTurnOf", "std/core:asPool", "std/core:poolProcessors",
+  "std/sync:ownThread",
+]
+
+/// A call of a function of the scheduler: a
+/// builtin, or a continuation of a task.
+fn taskCall(m: !Machine, cur: !List<Value>, name: Str, args: List<Value>,
+            ks: CallKs, ret: Value, tail: Bool) =
+  tkInit(!m)
+  if name.startsWith("$sup:") then
+    return supCall(!m, !cur, name, args, ks, ret, tail)
+  if taskDefaults.has(name) then return jumpTo(!m, !cur, ret, [VInt(0)], tail)
+  if name == "std/time:sleep" or name.endsWith("giveWay") then
+    interruptPoint(!m, name, args, ks, ret)
+  match name
+    "std/test:deterministic" =>
+      let seed = asInt(first(args))
+      let r = m.tk.scheds.size
+      let rng = if seed == 0 then 0 else seedRng(seed)
+      // the virtual time starts at `start`
+      let start = if args.size > 1 then nanosOf(args[1]) else 0
+      m.tk = m.tk with (scheds: m.tk.scheds.push(SchedRec(seed, rng,
+        start - m.tk.now)))
+      jumpTo(!m, !cur, ret, [VObj("sched", [VInt(r)])], tail)
+    "std/core:deterministic" =>
+      taskCall(!m, !cur, "std/test:deterministic", args, ks, ret, tail)
+    "std/core:spawn" => spawnTask(!m, !cur, args, ks, ret, tail)
+    "std/core:timeout" => startTimeout(!m, !cur, args, ks, ret)
+    "std/core:shield" => startShield(!m, !cur, args, ks, ret)
+    "std/sync:channel" =>
+      let c = m.tk.chans.size
+      let cap = asInt(first(args))
+      if cap < 0 then
+        return raiseBug(!m, !cur, "channel: a negative capacity")
+      m.tk = m.tk with (chans: m.tk.chans.push(Chan(cap, [], false, [], [])))
+      jumpTo(!m, !cur, ret, [VObj("chan", [VInt(c)])], tail)
+    "std/sync:send" => chanSend(!m, !cur, chanNo(first(args)), args[1], ks,
+      ret, tail)
+    "std/sync:receive" => chanReceive(!m, !cur, chanNo(first(args)), ks, ret,
+      tail)
+    "std/sync:trySend" => chanTrySend(!m, !cur, chanNo(first(args)), args[1],
+      ks, ret, tail)
+    "std/sync:tryReceive" => chanTry(!m, !cur, chanNo(first(args)), ks, ret,
+      tail)
+    "std/sync:close" =>
+      chanClose(!m, chanNo(first(args)))
+      jumpTo(!m, !cur, ret, [VUnit], tail)
+    "std/sync:parMap" => startParMap(!m, !cur, args, ks, ret)
+    "std/sync:giveWay" => giveWay(!m, !cur, ks, ret, tail)
+    "default.std/core:Async.giveWay" => giveWay(!m, !cur, ks, ret, tail)
+    "std/core:giveTurn" => giveWay(!m, !cur, ks, ret, tail)
+    // `threadPool` runs on the one thread of the
+    // interpreter, as `greenThreads` does
+    "std/core:giveTurnOf" => giveWay(!m, !cur, ks, ret, tail)
+    "std/core:asPool" => jumpTo(!m, !cur, ret, [first(args)], tail)
+    // so `threadPool()` asks for one thread
+    "std/core:poolProcessors" => jumpTo(!m, !cur, ret, [VInt(1)], tail)
+    // `background` runs its block as a task of the
+    // one thread
+    "std/sync:ownThread" => jumpTo(!m, !cur, ret, [VUnit], tail)
+    "sched.giveWay" => giveWay(!m, !cur, ks, ret, tail)
+    "std/time:sleep" => sleepFor(!m, !cur, nanosOf(first(args)), ks, ret, tail)
+    // the clock of a scheduler: `clock(s)` of core
+    "std/core:schedVirtual" =>
+      jumpTo(!m, !cur, ret, [VBool(schedNo(first(args)) >= 0)], tail)
+    "std/core:schedNanos" =>
+      let r = schedNo(first(args))
+      let base = if r >= 0 then m.tk.scheds[r].base else 0
+      jumpTo(!m, !cur, ret, [VInt(base + m.tk.now)], tail)
+    _ => taskCont(!m, !cur, name, args, ks, ret, tail)
+
+// The continuations of the scheduler: a task's
+// end, a scope's block, a shield's end.
+fn taskCont(m: !Machine, cur: !List<Value>, name: Str, args: List<Value>, ks: CallKs,
+            ret: Value, tail: Bool) =
+  let id = asInt(first(args))
+  let v = if args.size > 1 then args[args.size - 1] else VUnit
+  match name
+    "$task:done" => taskEnds(!m, !cur, id, 1, v, tail)
+    "$task:bug" => taskEnds(!m, !cur, id, 2, v, tail)
+    "$task:exit" => taskEnds(!m, !cur, id, 3, v, tail)
+    "$task:cancel" => taskEnds(!m, !cur, id, 5, v, tail)
+    "$task:scopeDone" => scopeBodyEnds(!m, !cur, id, 1, v, tail)
+    "$task:scopeBug" => scopeBodyEnds(!m, !cur, id, 2, v, tail)
+    "$task:scopeExit" => scopeBodyEnds(!m, !cur, id, 3, v, tail)
+    "$task:shieldDone" => shieldEnds(!m, !cur, 0, v, ks, ret, tail)
+    "$task:shieldBug" => shieldEnds(!m, !cur, 1, v, ks, ret, tail)
+    "$task:shieldExit" => shieldEnds(!m, !cur, 2, v, ks, ret, tail)
+    _ => raiseBug(!m, !cur, "not built: builtin " + name)
+
+/// `par`, `race`, `scope`, `supervise` and
+/// `select`, by the text of the line `task`.
+fn taskOp(m: !Machine, cur: !List<Value>, what: Str, vs: List<Value>, ks: CallKs,
+          ret: Value) =
+  tkInit(!m)
+  match what
+    "par" => startGroup(!m, !cur, "par", vs, ks, ret)
+    "race" => startGroup(!m, !cur, "race", vs, ks, ret)
+    "scope" => startScope(!m, !cur, first(vs), ks, ret)
+    "supervise" => startSupervise(!m, !cur, vs, ks, ret)
+    "select" => startSelect(!m, !cur, vs, ks, ret)
+    _ => raiseBug(!m, !cur, "internal error of eval: the task line " + what)
+
+// ---- values ----
+
+fn chanNo(v: Value): Int =
+  match v
+    VObj(_, [VInt(c)]) => c
+    _ => -1
+
+// The record of a scheduler made by
+// `deterministic`, or -1.
+fn schedNo(v: Value): Int =
+  match v
+    VObj("sched", [VInt(r)]) => r
+    _ => -1
+
+/// The nanoseconds of a `Duration`: its
+/// seconds and nanoseconds.
+fn nanosOf(v: Value): Int =
+  match v
+    VCase(_, [VInt(s), VInt(n)]) => s * 1_000_000_000 + n
+    VInt(n) => n
+    _ => 0
+
+fn seedRng(seed: Int): Int =
+  var x = seed *% 6364136223846793005 +% 1442695040888963407
+  if x == 0 then x = 88172645463325252
+  x
+
+// The scheduler record of the provider of
+// `Async` in force, or -1.
+fn schedHere(m: Machine): Int =
+  var c = m.ctx
+  while c > 0
+    let n = m.ctxs[c]
+    if n.kind == 1 and n.key.endsWith(":Async") then
+      match n.v
+        VObj("sched", [VInt(r)]) => return r
+        _ => return -1
+    c = n.parent
+  -1
+
+// Whether the scheduler in force has a seed.
+fn seeded(m: Machine): Bool =
+  let r = schedHere(m)
+  r >= 0 and m.tk.scheds[r].seed != 0
+
+// A pick among `n` ready tasks.
+fn pickIndex(m: !Machine, n: Int): Int =
+  let r = schedHere(m)
+  if r < 0 or n <= 1 then return 0
+  let s = m.tk.scheds[r]
+  if s.seed == 0 then return 0
+  var x = s.rng
+  x = x ^ (x >> 12)
+  x = x ^ (x << 25)
+  x = x ^ (x >> 27)
+  var ss = m.tk.scheds
+  ss[r] = s with (rng: x)
+  m.tk = m.tk with (scheds: ss)
+  let y = (x *% 2685821657736338717) >> 33
+  let k = y % n
+  if k < 0 then k + n else k
+
+// ---- running and waiting ----
+
+// Gives a task what it waits for: 0 the
+// value, 1 the bug, 2 the exit, 3 the cancel, 5
+// the value of a `select`.
+fn deliver(m: !Machine, cur: !List<Value>, k: Value, ks: CallKs, how: Int, give: Value,
+           tail: Bool) =
+  match how
+    0 => jumpTo(!m, !cur, k, [give], tail)
+    5 => jumpTo(!m, !cur, k, [give], tail)
+    1 => jumpTo(!m, !cur, ks.bug, [give], tail)
+    2 =>
+      match give
+        VExit(n, x) => jumpTo(!m, !cur, exitK(ks, n), [x], tail)
+        _ => jumpTo(!m, !cur, restK(ks), [give], tail)
+    _ =>
+      let id = m.tk.cur
+      setTask(!m, id, task(m, id) with (landed: true))
+      let v = if m.quit or m.interrupted then endValue()
+        else cancelValue(m.prog)
+      jumpTo(!m, !cur, ks.cancel, [v], tail)
+
+// Whether the current task has a cancel that
+// lands at a point now.
+fn cancelHere(m: Machine): Bool = cancelDue(task(m, m.tk.cur))
+
+// Whether a cancel of the task waits for a point
+// and may land. It lands once.
+fn cancelDue(t: Task): Bool = t.cancel and not t.landed and t.shield == 0
+
+/// A suspension point that need not wait: the
+/// task goes on with what it got, unless a
+/// cancel lands, or a seeded scheduler runs
+/// another first.
+fn pointDone(m: !Machine, cur: !List<Value>, how: Int, give: Value, ks: CallKs,
+             ret: Value, tail: Bool) =
+  let id = m.tk.cur
+  if cancelHere(m) then return deliver(!m, !cur, ret, ks, 3, VUnit, tail)
+  if seeded(m) and not m.tk.ready.isEmpty then
+    setTask(!m, id, task(m, id) with (state: 1, k: ret, ks: ks, how: how,
+      give: give, ctx: m.ctx))
+    pushReady(!m, id)
+    return pickNext(!m, !cur, tail)
+  deliver(!m, !cur, ret, ks, how, give, tail)
+
+/// The current task waits for `what`; it gives
+/// the count that marks its entries. A cancel
+/// lands first, unless it waits for its own
+/// tasks.
+@discardable
+fn park(m: !Machine, what: Str, ks: CallKs, ret: Value): Int =
+  let id = m.tk.cur
+  let t = task(m, id)
+  let w = t.wseq + 1
+  setTask(!m, id, t with (state: 3, k: ret, ks: ks, how: 0, give: VUnit,
+    what: what, wseq: w, ctx: m.ctx))
+  w
+
+// Makes a waiting task ready with what it gets.
+fn wake(m: !Machine, id: Int, how: Int, give: Value) =
+  let t = task(m, id)
+  if t.state != 3 then return
+  setTask(!m, id, t with (state: 1, how: how, give: give, wseq: t.wseq + 1))
+  // the timers of the arms not taken: the time does
+  // not jump to them
+  if t.what == "select" then
+    m.tk = m.tk with (timers: m.tk.timers.filter(x => x.task != id))
+  pushReady(!m, id)
+
+// Whether a task still waits with this count: its
+// entry in a queue is not void.
+fn waits(m: Machine, id: Int, w: Int): Bool =
+  let t = task(m, id)
+  t.state == 3 and t.wseq == w
+
+// What a `select` gives: the number of the arm,
+// whether its channel was closed, and the value.
+fn armGives(arm: Int, shut: Bool, v: Value): Value =
+  VTuple([VInt(arm), VBool(shut), v])
+
+// The operation a waiting task stands for is done:
+// with the value `v`, or on a closed channel. `arm`
+// is the arm of its `select`, or -1.
+fn answer(m: !Machine, id: Int, arm: Int, shut: Bool, v: Value) =
+  if arm >= 0 then wake(!m, id, 5, armGives(arm, shut, v))
+  else if shut then wake(!m, id, 2, VExit("closed", VUnit))
+  else wake(!m, id, 0, v)
+
+/// Runs the next ready task. When none is
+/// ready the time jumps to the next timer;
+/// when no timer is set, the root task gets a
+/// bug.
+fn pickNext(m: !Machine, cur: !List<Value>, tail: Bool) =
+  loop
+    if m.tk.ready.isEmpty then
+      if m.tk.timers.isEmpty then return deadlock(!m, !cur, tail)
+      fireTimers(!m)
+      continue
+    let rs = m.tk.ready
+    let i = pickIndex(!m, rs.size)
+    let id = rs[i]
+    m.tk = m.tk with (ready: rs.take(i) + rs.drop(i + 1))
+    let t = task(m, id)
+    if t.state == 0 then
+      setTask(!m, id, t with (state: 2))
+      m.tk = m.tk with (cur: id)
+      m.ctx = t.ctx
+      let h = VInt(id)
+      let tks = CallKs(VKHost("$task:bug", [h], VUnit, VUnit, VUnit, VUnit,
+        t.ctx), VKHost("$task:cancel", [h], VUnit, VUnit, VUnit, VUnit,
+        t.ctx), VUnit, [], [], VKHost("$task:exit", [h], VUnit, VUnit,
+        VUnit, VUnit, t.ctx))
+      let done = VKHost("$task:done", [h], VUnit, VUnit, VUnit, VUnit, t.ctx)
+      return applyFn(!m, !cur, t.start, t.arg, [], [], tks, done, tail)
+    if t.state == 1 then
+      setTask(!m, id, t with (state: 2))
+      m.tk = m.tk with (cur: id)
+      let how = if t.how != 5 and cancelDue(t) then 3
+        else t.how
+      return deliver(!m, !cur, t.k, t.ks, how, t.give, tail)
+
+// The timers of the earliest time go off.
+fn fireTimers(m: !Machine) =
+  var at = -1
+  for x in m.tk.timers
+    if at < 0 or x.at < at then at = x.at
+  var keep: List<Timer> = []
+  var due: List<Timer> = []
+  for x in m.tk.timers
+    if x.at == at then due .= push(x) else keep .= push(x)
+  if at > m.tk.now then m.tk = m.tk with (now: at)
+  m.tk = m.tk with (timers: keep)
+  for x in due.sortBy(x => x.seq)
+    if x.task >= 0 then
+      if waits(m, x.task, x.wseq) then
+        answer(!m, x.task, x.arm, false, VUnit)
+    else timeUp(!m, x.group)
+
+// Every task waits and no timer is set: a bug
+// in the root task that names the waiting
+// tasks.
+fn deadlock(m: !Machine, cur: !List<Value>, tail: Bool) =
+  var names: List<Str> = []
+  for (i, t) in m.tk.tasks.indexed
+    if t.state == 3 then
+      names .= push(if i == 0 then "the root task ({t.what})"
+        else "task {i} ({t.what})")
+  let msg = "every task waits and no timer is set: " + names.join(", ")
+  let root = task(m, 0)
+  m.tk = m.tk with (cur: 0)
+  setTask(!m, 0, root with (state: 2, wseq: root.wseq + 1))
+  jumpTo(!m, !cur, root.ks.bug, [bugValue(m.prog, msg)], tail)
+
+// ---- groups ----
+
+// The continuations a task of a group starts
+// with are made in `pickNext`; this makes the
+// task.
+@discardable
+fn spawnIn(m: !Machine, g: Int, body: Value, arg: List<Value>, ctx: Int): Int =
+  let gr = group(m, g)
+  let t0 = newTask(0, body, arg, ctx, g, gr.tasks.size)
+  let owner = task(m, gr.owner)
+  // a task of an owner whose cancel waits is
+  // canceled from its start
+  let t = if cancelDue(owner) then t0 with (cancel: true) else t0
+  let id = addTask(!m, t)
+  setGroup(!m, g, gr with (tasks: gr.tasks.push(id),
+    results: gr.results.push(VUnit), left: gr.left + 1))
+  pushReady(!m, id)
+  id
+
+fn openGroup(m: !Machine, kind: Str, ks: CallKs, ret: Value): Int =
+  let owner = m.tk.cur
+  let g = addGroup(!m, Group(kind, owner, [], [], 0, 0, VUnit, ret, ks,
+    kind != "scope", VUnit, false, true))
+  let t = task(m, owner)
+  setTask(!m, owner, t with (owns: t.owns.push(g)))
+  g
+
+// `par` and `race`: a task for each block, and
+// the owner waits for them.
+fn startGroup(m: !Machine, cur: !List<Value>, kind: Str, blocks: List<Value>,
+              ks: CallKs, ret: Value) =
+  let g = openGroup(!m, kind, ks, ret)
+  for b in blocks
+    spawnIn(!m, g, b, [], m.ctx)
+  ownerWaits(!m, !cur, g, false)
+
+// The owner waits for its group; when the
+// group is over already it goes on at once.
+fn ownerWaits(m: !Machine, cur: !List<Value>, g: Int, tail: Bool) =
+  let gr = group(m, g)
+  if gr.left == 0 and gr.body then return groupOver(!m, !cur, g, true, tail)
+  setGroup(!m, g, gr with (waits: true))
+  park(!m, "its tasks", gr.ks, gr.ret)
+  pickNext(!m, !cur, tail)
+
+// A task ends: 1 a value, 2 a bug, 3 an exit,
+// 5 canceled. Its group learns of it, and the
+// next task runs.
+fn taskEnds(m: !Machine, cur: !List<Value>, id: Int, how: Int, v: Value, tail: Bool) =
+  let t = task(m, id)
+  setTask(!m, id, t with (state: 4))
+  let g = t.group
+  if g < 0 then return pickNext(!m, !cur, tail)
+  var gr = group(m, g)
+  var rs = gr.results
+  rs[t.index] = v
+  gr = gr with (results: rs, left: gr.left - 1)
+  setGroup(!m, g, gr)
+  if gr.out == 0 then
+    if how == 2 or how == 3 then
+      setGroup(!m, g, gr with (out: how, outVal: v))
+      cancelGroup(!m, g)
+      if gr.kind == "scope" then bugToScope(!m, g, v)
+    else if how == 1 and (gr.kind == "race" or gr.kind == "timeout") then
+      setGroup(!m, g, gr with (out: 1, outVal: v))
+      cancelGroup(!m, g)
+  nextItem(!m, g)
+  let gr2 = group(m, g)
+  if gr2.left == 0 and gr2.body and gr2.waits then
+    return groupOver(!m, !cur, g, false, tail)
+  pickNext(!m, !cur, tail)
+
+// A bug of a task of a scope goes to the
+// scope's block where it stands or waits.
+fn bugToScope(m: !Machine, g: Int, v: Value) =
+  let gr = group(m, g)
+  if gr.body then return
+  let o = task(m, gr.owner)
+  if o.state == 3 then
+    wake(!m, gr.owner, if gr.out == 2 then 1 else 2, v)
+  else if o.state == 1 then
+    setTask(!m, gr.owner, o with (how: if gr.out == 2 then 1 else 2, give: v))
+
+// Every task of a group is over: the owner goes
+// on, now (`now`) or when the scheduler runs it.
+fn groupOver(m: !Machine, cur: !List<Value>, g: Int, now: Bool, tail: Bool) =
+  let gr = group(m, g)
+  setGroup(!m, g, gr with (open: false, waits: false))
+  // the timer of a `timeout` that ended in time
+  m.tk = m.tk with (timers: m.tk.timers.filter(x => x.group != g))
+  let o = task(m, gr.owner)
+  setTask(!m, gr.owner, o with (owns: o.owns.filter(x => x != g)))
+  var how = 0
+  var give = VUnit
+  if gr.out == 2 then
+    how = 1
+    give = gr.outVal
+  else if gr.out == 3 then
+    how = 2
+    give = gr.outVal
+  else if gr.out == 4 then
+    how = 2
+    give = VExit("late", VUnit)
+  else if gr.kind == "par" then
+    // the value of one branch is no tuple
+    give = if gr.results.size == 1 then gr.results[0] else VTuple(gr.results)
+  else if gr.kind == "parmap" then give = VList(gr.results)
+  else if gr.kind == "scope" then give = gr.bodyVal
+  else give = gr.outVal
+  if now then return pointDone(!m, !cur, how, give, gr.ks, gr.ret, tail)
+  let o2 = task(m, gr.owner)
+  setTask(!m, gr.owner, o2 with (state: 3))
+  wake(!m, gr.owner, how, give)
+  pickNext(!m, !cur, tail)
+
+// Cancels the tasks of a group that are not
+// over.
+fn cancelGroup(m: !Machine, g: Int) =
+  for id in group(m, g).tasks
+    cancelTask(!m, id)
+
+/// Cancels a task: the cancel lands at its next
+/// point, outside a `shield`. A task that waits
+/// at a point goes on there now; the tasks of
+/// its groups are canceled first.
+fn cancelTask(m: !Machine, id: Int) =
+  let t = task(m, id)
+  if t.state == 4 or t.cancel then return
+  setTask(!m, id, t with (cancel: true))
+  for g in t.owns
+    cancelGroup(!m, g)
+  let t2 = task(m, id)
+  if t2.state == 3 and t2.shield == 0 and t2.what != "its tasks" then
+    wake(!m, id, 0, VUnit)
+
+// ---- scopes ----
+
+// `scope s`: the block runs in the current task
+// with the scope as its argument; at its end
+// the task waits for the tasks of the scope.
+fn startScope(m: !Machine, cur: !List<Value>, body: Value, ks: CallKs, ret: Value) =
+  let g = openGroup(!m, "scope", ks, ret)
+  let h = VInt(g)
+  let bks = CallKs(VKHost("$task:scopeBug", [h], VUnit, VUnit, VUnit, VUnit,
+    m.ctx), ks.cancel, VUnit, [], [], VKHost("$task:scopeExit", [h], VUnit,
+    VUnit, VUnit, VUnit, m.ctx))
+  let done = VKHost("$task:scopeDone", [h], VUnit, VUnit, VUnit, VUnit, m.ctx)
+  applyFn(!m, !cur, body, [VObj("scope", [h])], [], [], bks, done, false)
+
+// The block of a scope ends: 1 a value, 2 a bug,
+// 3 an exit. A bug or an exit cancels the tasks
+// first.
+fn scopeBodyEnds(m: !Machine, cur: !List<Value>, g: Int, how: Int, v: Value,
+                 tail: Bool) =
+  let gr = group(m, g)
+  var x = gr with (body: true, bodyVal: v)
+  if gr.out == 0 and how != 1 then x = x with (out: how, outVal: v)
+  setGroup(!m, g, x)
+  if how != 1 then cancelGroup(!m, g)
+  ownerWaits(!m, !cur, g, tail)
+
+// `s.spawn { }`: a task in the scope.
+fn spawnTask(m: !Machine, cur: !List<Value>, args: List<Value>, ks: CallKs, ret: Value,
+             tail: Bool) =
+  let g = chanNo(first(args))
+  if g < 0 or g >= m.tk.groups.size or not group(m, g).open then
+    return raiseBug(!m, !cur, "spawn: the scope is over")
+  spawnIn(!m, g, args[1], [], m.ctx)
+  jumpTo(!m, !cur, ret, [VUnit], tail)
+
+// ---- timeout, shield, parMap, supervise ----
+
+// `timeout(limit) { }`: the block is a task, and
+// a timer of the group ends it.
+fn startTimeout(m: !Machine, cur: !List<Value>, args: List<Value>, ks: CallKs,
+                ret: Value) =
+  let g = openGroup(!m, "timeout", ks, ret)
+  spawnIn(!m, g, args[1], [], m.ctx)
+  let at = m.tk.now + nanosOf(first(args))
+  m.tk = m.tk with (seq: m.tk.seq + 1)
+  m.tk = m.tk with (timers: m.tk.timers.push(Timer(at, m.tk.seq, -1, 0, g)))
+  ownerWaits(!m, !cur, g, false)
+
+// The time of a group is up: a `timeout` whose
+// block has not ended leaves by `late`.
+fn timeUp(m: !Machine, g: Int) =
+  let gr = group(m, g)
+  if not gr.open or gr.out != 0 then return
+  setGroup(!m, g, gr with (out: 4))
+  cancelGroup(!m, g)
+
+// `shield { }`: a cancel waits until the block
+// ends.
+fn startShield(m: !Machine, cur: !List<Value>, args: List<Value>, ks: CallKs, ret: Value) =
+  let id = m.tk.cur
+  let t = task(m, id)
+  setTask(!m, id, t with (shield: t.shield + 1))
+  let rest = restK(ks)
+  let k = VKHost("$task:shieldDone", [VInt(id)], ret, ks.bug, ks.cancel, rest,
+    m.ctx)
+  let bk = VKHost("$task:shieldBug", [VInt(id)], ret, ks.bug, ks.cancel, rest,
+    m.ctx)
+  let xk = VKHost("$task:shieldExit", [VInt(id)], ret, ks.bug, ks.cancel,
+    rest, m.ctx)
+  applyFn(!m, !cur, first(args), [], [], [],
+    CallKs(bk, ks.cancel, VUnit, [], [], xk), k, false)
+
+// A shield ends: the cancel that waited lands.
+fn shieldEnds(m: !Machine, cur: !List<Value>, how: Int, v: Value, ks: CallKs, ret: Value,
+              tail: Bool) =
+  let id = m.tk.cur
+  let t = task(m, id)
+  let n = if t.shield > 0 then t.shield - 1 else 0
+  setTask(!m, id, t with (shield: n))
+  if cancelHere(m) then return deliver(!m, !cur, ret, ks, 3, VUnit, tail)
+  match how
+    0 => jumpTo(!m, !cur, ret, [v], tail)
+    1 => jumpTo(!m, !cur, ks.bug, [v], tail)
+    _ => jumpTo(!m, !cur, ks.rest, [v], tail)
+
+// `parMap(xs, f, limit)`: a task for each item, at
+// most `limit` at a time (0 for no limit), and the
+// results in order.
+fn startParMap(m: !Machine, cur: !List<Value>, args: List<Value>, ks: CallKs, ret: Value) =
+  let xs = asList(norm(first(args)))
+  let limit = if args.size > 2 then asInt(args[2]) else 0
+  let g = openGroup(!m, "parmap", ks, ret)
+  setGroup(!m, g, group(m, g) with (later: xs, each: args[1], ctx: m.ctx))
+  let n = if limit <= 0 then xs.size else smaller(limit, xs.size)
+  for _ in 0..n
+    nextItem(!m, g)
+  ownerWaits(!m, !cur, g, false)
+
+// The task of the next item of a `parMap`, unless
+// the group is decided.
+fn nextItem(m: !Machine, g: Int) =
+  let gr = group(m, g)
+  if gr.out != 0 or gr.later.isEmpty then return
+  setGroup(!m, g, gr with (later: gr.later.drop(1)))
+  spawnIn(!m, g, gr.each, [gr.later[0]], gr.ctx)
+
+// `supervise`: the block, then on a bug the
+// clause with the bug; `restart` in the clause
+// runs the block again.
+fn startSupervise(m: !Machine, cur: !List<Value>, vs: List<Value>, ks: CallKs,
+                  ret: Value) =
+  let st = vs
+  let rest = restK(ks)
+  let bk = if vs.size > 1 then
+      VKHost("$sup:bug", st, ret, ks.bug, ks.cancel, rest, m.ctx)
+    else ks.bug
+  applyFn(!m, !cur, first(vs), [], [], [],
+    CallKs(bk, ks.cancel, rest, [], [], VUnit), ret, false)
+
+/// A bug of the block of `supervise` runs the
+/// clause; `restart` there runs the block again.
+fn supCall(m: !Machine, cur: !List<Value>, name: Str, args: List<Value>,
+           ks: CallKs, ret: Value, tail: Bool) =
+  let st = args.take(2)
+  let v = args[args.size - 1]
+  if name == "$sup:bug" then
+    let xk = VKHost("$sup:exit", st, ret, ks.bug, ks.cancel, ks.rest, m.ctx)
+    return applyFn(!m, !cur, st[1], [v], [], [],
+      CallKs(ks.bug, ks.cancel, VUnit, [], [], xk), ret, tail)
+  // an exit of the clause: `restart`, or one that
+  // goes on
+  match v
+    VExit("$restart", _) =>
+      let bk = VKHost("$sup:bug", st, ret, ks.bug, ks.cancel, ks.rest, m.ctx)
+      applyFn(!m, !cur, st[0], [], [], [],
+        CallKs(bk, ks.cancel, ks.rest, [], [], VUnit), ret, tail)
+    _ => jumpTo(!m, !cur, ks.rest, [v], tail)
+
+// ---- sleep, giveWay ----
+
+fn sleepFor(m: !Machine, cur: !List<Value>, d: Int, ks: CallKs, ret: Value,
+            tail: Bool) =
+  if cancelHere(m) then return deliver(!m, !cur, ret, ks, 3, VUnit, tail)
+  if d <= 0 then return pointDone(!m, !cur, 0, VUnit, ks, ret, tail)
+  let w = park(!m, "sleep", ks, ret)
+  m.tk = m.tk with (seq: m.tk.seq + 1)
+  let x = Timer(m.tk.now + d, m.tk.seq, m.tk.cur, w, -1)
+  m.tk = m.tk with (timers: m.tk.timers.push(x))
+  pickNext(!m, !cur, tail)
+
+// `giveWay()`: the task goes to the back of the
+// queue.
+fn giveWay(m: !Machine, cur: !List<Value>, ks: CallKs, ret: Value, tail: Bool) =
+  let id = m.tk.cur
+  if cancelHere(m) then return deliver(!m, !cur, ret, ks, 3, VUnit, tail)
+  if m.tk.ready.isEmpty then return jumpTo(!m, !cur, ret, [VUnit], tail)
+  setTask(!m, id, task(m, id) with (state: 1, k: ret, ks: ks, how: 0,
+    give: VUnit, ctx: m.ctx))
+  pushReady(!m, id)
+  pickNext(!m, !cur, tail)

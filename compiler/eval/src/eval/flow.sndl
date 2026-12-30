@@ -1,0 +1,308 @@
+// compiler/eval/src/eval/flow.sndl
+// The lines that move through values: slots and
+// places, `switch`, and the rounds of a `for`.
+
+import sndl/form {
+  APat, Arm, Atom, Exits, FTarget, PStep, Place,
+}
+
+// ---- slots and places ----
+
+/// A reference to a place: a cell, or a cell
+/// and a path.
+fn placeRef(m: !Machine, cur: List<Value>, lu: LUnit, p: Place): Value =
+  let base = cur[lu.nv + p.slot]
+  if p.path.isEmpty then return base
+  var steps: List<Value> = []
+  for s in p.path
+    match s
+      // how native code lends the words of the place
+      // (form's linout.sndl)
+      PField("$box") => ()
+      PField("$open") => ()
+      PField(n) => steps .= push(VStr(n))
+      PIndex(a) => steps .= push(VTuple([atom(!m, cur, lu, a)]))
+  match base
+    VCell(c) => arrPlace(m, c, steps)
+    VPlace(c, ps) => arrPlace(m, c, ps + steps)
+    _ => base
+
+/// The reference of a place that a call is lent.
+/// An index that is out of range is a bug there,
+/// before the call: `badPlace` says it.
+fn lentPlace(m: !Machine, cur: List<Value>, lu: LUnit, p: Place): Value =
+  let r = placeRef(!m, cur, lu, p)
+  let indexed = p.path.any(s => s is PIndex(_))
+  if not indexed or m.need >= 0 then return r
+  match r
+    VPlace(c, path) =>
+      var v = m.cells[c]
+      for s in path
+        match s
+          VTuple(ix) =>
+            match v
+              VArr(_, _, _) => return r
+              _ => ()
+            v = itemAt(m.prog, v, first(ix)) on fault(msg) =>
+              m.need = 0
+              m.badPlace = if ix.size < 2 then msg
+                else "index out of range: {asInt(ix[1])}"
+              return r
+          _ => v = stepInto(m.prog, v, s)
+    _ => ()
+  r
+
+/// The value a reference holds.
+fn loadRef(m: Machine, r: Value): Value =
+  match r
+    VCell(c) => m.cells[c]
+    VPlace(c, path) =>
+      var v = m.cells[c]
+      for s in path
+        v = stepInto(m.prog, v, s)
+      v
+    _ => r
+
+fn stepInto(p: Prog, v: Value, s: Value): Value =
+  match s
+    VStr(n) => fieldOf(p, v, n) orelse VUnit
+    VTuple(ix) => itemAt(p, v, first(ix)) orelse VUnit
+    _ => VUnit
+
+fn storeRef(m: !Machine, cur: !List<Value>, r: Value, x: Value) =
+  if m.keptLive > 0 then
+    m.keptBy = [:]
+    match r
+      VCell(c) => m.keptLost = keptIn(m, [m.cells[c]])
+      VPlace(c, _) => m.keptLost = keptIn(m, [m.cells[c]])
+      _ => ()
+  match r
+    VCell(c) => cellSet(!m, c, x)
+    VPlace(c, path) =>
+      let old = cellTake(!m, c)
+      let nv = storePath(m.prog, old, path, x) on fault(msg) =>
+        cellSet(!m, c, old)
+        return raiseBug(!m, !cur, msg)
+      cellSet(!m, c, nv)
+    _ => return raiseBug(!m, !cur, "internal error of eval: a store to no slot")
+  m.i += 1
+
+fn storePath(p: Prog, v: Value, path: List<Value>, x: Value): Value | fault: Str =
+  if path.isEmpty then return x
+  let s = path[0]
+  let rest = path.drop(1)
+  match s
+    VStr(n) =>
+      let inner = fieldOf(p, v, n)
+      updateField(p, v, n, storePath(p, inner, rest, x))
+    VTuple(ix) =>
+      let inner = itemAt(p, v, first(ix))
+      withItem(p, v, first(ix), storePath(p, inner, rest, x))
+    _ => v
+
+// ---- a twin ----
+
+// A call that works on the variable of the place `p`
+// in a tuple, at `q` (form's linout.sndl), gets the
+// variable itself: the tuple has a reference to it.
+// What the variable holds is what the call left, so
+// that the store of the tuple's part changes nothing.
+fn doTwin(m: !Machine, cur: List<Value>, lu: LUnit, p: Place, q: Place) =
+  let v = VObj("twin", [placeRef(!m, cur, lu, p)])
+  match placeRef(!m, cur, lu, q)
+    VPlace(c, _) => cellSet(!m, c, VTuple([v, VInt(0)]))
+    _ => ()
+  m.i += 1
+
+/// The value of a field: of the tuple of a `twin` that
+/// of the variable.
+fn twinRead(m: Machine, v: Value): Value =
+  match v
+    VObj("twin", [r]) => loadRef(m, r)
+    _ => v
+
+// ---- switch ----
+
+fn doSwitch(m: !Machine, cur: !List<Value>, lu: LUnit, x: Value, arms: List<Arm>) =
+  for arm in arms
+    match arm.pat
+      PCase(sym, parts) =>
+        let fields = caseFields(m.prog, lu, sym, x)
+        match fields
+          Some(fs) =>
+            for (j, pv) in parts.indexed
+              if pv >= 0 then cur[pv] = if j < fs.size then fs[j] else VUnit
+            return goTarget(!m, !cur, lu, arm.to)
+          None => ()
+      PLit(l) =>
+        if valEq(m.prog, x, litVal(l)) then
+          return goTarget(!m, !cur, lu, arm.to)
+      PWild => return goTarget(!m, !cur, lu, arm.to)
+      PBind(val) =>
+        cur[val] = x
+        return goTarget(!m, !cur, lu, arm.to)
+  raiseBug(!m, !cur, "no case fits")
+
+fn goTarget(m: !Machine, cur: !List<Value>, lu: LUnit, t: FTarget) =
+  let vs = rawAtoms(!m, cur, lu, t.vals)
+  jumpLabel(!m, !cur, lu, t.label, vs)
+
+// The fields of a value when it is the case of
+// symbol `sym`.
+fn caseFields(p: Prog, lu: LUnit, sym: Int, x: Value): Option<List<Value>> =
+  match target(p, lu.mod, sym)
+    TgCase(c) =>
+      match x
+        VCase(c2, fs) =>
+          if c2 == c or sameCase(p, c, c2) then Some(fs) else None
+        VExit(n, v) =>
+          if p.cases[c].name.lower == n.lower then Some([v]) else None
+        VBool(b) =>
+          let nm = p.cases[c].name
+          if (nm == "true" and b) or (nm == "false" and not b) then Some([])
+          else None
+        _ => None
+    // a call as data, by its operation:
+    // `.find(id)` on a `Call<E>`
+    _ =>
+      match x
+        VObj("call", [VStr(n), VList(xs)]) =>
+          if symName(p, lu, sym) == n then Some(xs) else None
+        _ => None
+
+fn sameCase(p: Prog, a: Int, b: Int): Bool =
+  if a < 0 or b < 0 then return false
+  let x = p.cases[a]
+  let y = p.cases[b]
+  x.name == y.name and x.ty == y.ty and x.pkg == y.pkg
+
+// ---- the `for` ----
+
+fn startFor(m: !Machine, cur: !List<Value>, lu: LUnit, body: Int, s: Value, end: Int,
+            inits: List<Value>, xs: Exits, src: Atom) =
+  match s
+    VClo(_, _) => return startGen(!m, !cur, lu, body, s, end, inits, xs, src)
+    VHost(_, _) => return startGen(!m, !cur, lu, body, s, end, inits, xs, src)
+    VObj("scoped", _) =>
+      return startGen(!m, !cur, lu, body, s, end, inits, xs, src)
+    VObj("scopekeep", _) =>
+      return startGen(!m, !cur, lu, body, s, end, inits, xs, src)
+    _ => ()
+  let it = iterOf(arrList(m, s))
+    on fault(msg) => return raiseBug(!m, !cur, msg)
+  let g = newIter(!m, Iter(m.f, lu.blockOf[body], end, m.ctx, it.0, it.1,
+    false, VUnit, VUnit, it.2, VUnit, it.3,
+    CallKs(VUnit, VUnit, VUnit, [], [], VUnit)))
+  cur[lu.nv + lu.ns + body] = VGen(g, VUnit)
+  nextRound(!m, !cur, g, inits)
+
+// What a `for` walks: items, or a range as its
+// first, its end (inclusive) and its step. The
+// ends of a range of `U64` are biased, so the
+// order of `Int` is theirs.
+fn iterOf(s: Value): (List<Value>, Int, Int, Int) | fault: Str =
+  match s
+    VList(xs) => (xs, 0, 0, 0)
+    VSet(xs, _) => (xs, 0, 0, 0)
+    VMap(ks, vs, _) => (ks.indexed.map(((i, k)) => VTuple([k, vs[i]])), 0, 0, 0)
+    VRange(lo, hi, incl, step, open, uns) =>
+      let st = if step == 0 then 1 else step
+      // the items say what the numbers are: one
+      // for characters, a Bool for `U64`
+      let marks: List<Value> = match lo
+        VChar(_) => [VUnit]
+        _ => if uns then [VBool(true)] else []
+      let bias = if uns then minInt else 0
+      let a = asInt(lo) ^ bias
+      var b = if open then 9223372036854775807 else asInt(hi) ^ bias
+      if not incl and not open then
+        // nothing is past the end of `Int`
+        if st > 0 and b == minInt then return (marks, 1, 1, 0)
+        if st < 0 and b == 9223372036854775807 then return (marks, 0, -1, 1)
+        b = if st > 0 then b - 1 else b + 1
+      (marks, a, st, b)
+    VStr(t) => (t.chars.toList.map(c => VChar(c)), 0, 0, 0)
+    VBytes(bs) => (bs.toList.map(b => VInt(b.toInt)), 0, 0, 0)
+    VTuple(xs) => (xs, 0, 0, 0)
+    _ => exit fault("not built: a `for` over a {kindWord(s)}")
+
+// The number of a range as its value.
+fn rangeValue(marks: List<Value>, x: Int): Value =
+  if marks.isEmpty then return VInt(x)
+  match marks[0]
+    VBool(_) => VInt(x ^ minInt)
+    _ => VChar(char(x.wrapU32) orelse 'a')
+
+/// What to xor a value of a range with to
+/// compare it with the ends `iterOf` gives.
+fn rangeBias(it: (List<Value>, Int, Int, Int)): Int =
+  if it.0.isEmpty then return 0
+  match it.0[0]
+    VBool(_) => minInt
+    _ => 0
+
+/// How many values a range has, a bug when
+/// they are more than an Int counts.
+fn rangeCount(it: (List<Value>, Int, Int, Int)): Int | fault: Str =
+  let (_, from, st, to) = it
+  if (if st > 0 then from > to else from < to) then return 0
+  let dist = if st > 0 then to -% from else from -% to
+  let size = if st > 0 then st else 0 -% st
+  let n = (dist.wrapU64 / size.wrapU64).wrapI64
+  if n < 0 or n == 9223372036854775807 then
+    exit fault("overflow: the size of the range")
+  n + 1
+
+/// The values of a range.
+fn rangeItems(it: (List<Value>, Int, Int, Int)): List<Value> =
+  let n = rangeCount(it) on fault(msg) => bug(msg)
+  var out: List<Value> = []
+  var x = it.1
+  for _ in 0..n
+    let v = rangeValue(it.0, x)
+    out .= push(v)
+    x = x +% it.2
+  out
+
+/// The next round of a `for`, with the
+/// values it carries.
+fn nextRound(m: !Machine, cur: !List<Value>, g: Int, carried: List<Value>) =
+  let it = m.iters[g]
+  // the handlers in force at the `for`, without a
+  // `with` of the round before
+  m.ctx = it.ctx
+  if it.gen then return genNext(!m, !cur, g, carried)
+  let lu = m.prog.units[m.cu]
+  // a range: `state` is its step, `i` the next
+  // value, `inner` the last; `resume` is true
+  // once the last is given; `items` marks
+  // characters
+  if it.state != 0 then
+    let st = it.state
+    let x = it.i
+    let over = asBool(it.resume)
+      or (if st > 0 then x > it.inner else x < it.inner)
+    if over then return endFor(!m, !cur, lu, it, carried)
+    // the last one when less than a step is left
+    // to the end, so `x + st` never wraps into
+    // the range again
+    let left = if st > 0 then it.inner -% x else x -% it.inner
+    let size = if st > 0 then st else 0 -% st
+    let last = left.wrapU64 < size.wrapU64
+    setIter(!m, g, it with (i: x +% st, resume: VBool(last)))
+    let v = rangeValue(it.items, x)
+    return enterBlock(!m, !cur, lu, it.body, [v] + carried)
+  if it.i >= it.items.size then return endFor(!m, !cur, lu, it, carried)
+  let v = it.items[it.i]
+  setIter(!m, g, it with (i: it.i + 1))
+  enterBlock(!m, !cur, lu, it.body, [v] + carried)
+
+fn endFor(m: !Machine, cur: !List<Value>, lu: LUnit, it: Iter, carried: List<Value>) =
+  let bodyLabel = lu.u.blocks[it.body].label
+  cur[lu.nv + lu.ns + bodyLabel] = VUnit
+  jumpLabel(!m, !cur, lu, it.end, [VUnit] + carried)
+
+// The name of a symbol of a unit's module.
+fn symName(p: Prog, lu: LUnit, sym: Int): Str =
+  let syms = p.mods[lu.mod].syms
+  if sym < 0 or sym >= syms.size then "" else syms[sym].name

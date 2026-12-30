@@ -1,0 +1,865 @@
+// compiler/eval/src/eval/fast.sndl
+// The lines decoded once, at load. A line that
+// moves, loads, stores, does arithmetic or a
+// comparison on whole numbers, takes the size or
+// an item of a list, or jumps gets a compact form
+// with its operands resolved: a literal is a value
+// already, an operation is a number. The machine
+// runs such a line without reading the form; when
+// the values are not the ones the compact form
+// expects (a float, a bool), it runs the line from
+// the form as any other.
+
+import sndl/form
+import sndl/form {
+  Atom, BindHow, Exits, FClass, FLine, FUnit, Val,
+}
+
+/// An operand decoded: a value of the frame by
+/// its number, or a constant.
+pub data QA =
+  | QAv(n: Int)
+  | QAk(v: Value)
+  // a module value: a line that reads one not
+  // made yet runs from the form
+  | QAg(u: Int)
+
+/// A line decoded. `QNone`: run from the form.
+/// Each line but `QNone` keeps the values it
+/// reads for the last time, which the machine
+/// drops once the line has read them all.
+pub data Q =
+  | QNone
+  // a value bound to another (`dst` -1: dropped)
+  | QMove(dst: Int, a: QA, dies: List<Int>)
+  // a load of a slot; `take` leaves unit in the
+  // cell (a store to it follows)
+  | QLoad(dst: Int, slot: Int, take: Bool, dies: List<Int>)
+  // a store to a slot
+  | QStore(slot: Int, a: QA, dies: List<Int>)
+  // arithmetic of two whole numbers at a class:
+  // `op` by `intCode`
+  | QInt(dst: Int, op: Int, bits: Int, signed: Bool, a: QA, b: QA,
+         dies: List<Int>)
+  // a comparison of two whole numbers: `op` by
+  // `cmpCode`, `uns` for a U64
+  | QCmp(dst: Int, op: Int, uns: Bool, a: QA, b: QA, dies: List<Int>)
+  // the size of a list
+  | QLen(dst: Int, a: QA, dies: List<Int>)
+  // an item of a list
+  | QIndex(dst: Int, a: QA, i: QA, dies: List<Int>)
+  // a jump to a label with values
+  | QJump(l: Int, vals: List<QA>, dies: List<Int>)
+  // a branch on a Bool
+  | QBr(a: QA, yl: Int, yv: List<QA>, nl: Int, nv: List<QA>,
+        dies: List<Int>)
+  // a given of the interpreter made from its
+  // needs: `VObj("given", [key] + needs)`
+  | QGiven(dst: Int, key: Value, needs: List<QA>, dies: List<Int>)
+  // an operation of a value that may be a given
+  // of the interpreter: `op` 1 `index`, 2
+  // `store`, 0 another, by `name`
+  // two texts joined, the first read for the
+  // last time: it grows in place when nothing
+  // else holds it
+  | QCat(dst: Int, a: Int, b: QA, dies: List<Int>)
+  | QGDot(dst: Int, recv: QA, name: Str, op: Int, core: Bool, args: List<QA>,
+          dies: List<Int>)
+  // a call of a function of the interpreter,
+  // with the arguments by position and those by
+  // name
+  | QHost(dst: Int, name: Str, pos: List<QA>, names: List<Str>,
+          named: List<QA>, xs: Exits, dies: List<Int>, hk: HK)
+
+/// A function of the interpreter known at
+/// load: a conversion of a number, a rotation
+/// of bits, or one found by its name when
+/// called.
+pub data HK =
+  | HKName
+  | HKConv(how: Str, byValue: Bool, from: FClass, to: FClass)
+  | HKBits(name: Str, w: Int, signed: Bool)
+
+/// The number of an operation of whole
+/// numbers that the compact form runs, or 0.
+pub fn intCode(op: Str): Int =
+  match op
+    "add" => 1
+    "sub" => 2
+    "mul" => 3
+    "div" => 4
+    "rem" => 5
+    "addw" => 6
+    "subw" => 7
+    "mulw" => 8
+    "band" => 9
+    "bor" => 10
+    "bxor" => 11
+    "shl" => 12
+    "shr" => 13
+    _ => 0
+
+/// The number of a comparison, or 0.
+pub fn cmpCode(op: Str): Int =
+  match op
+    "eq" => 1
+    "ne" => 2
+    "lt" => 3
+    "le" => 4
+    "gt" => 5
+    "ge" => 6
+    _ => 0
+
+/// What the decoder knows of the program: the
+/// targets of the symbols of the unit's
+/// module.
+pub data DCtx = (
+  targets: List<Target>,
+  cases: List<CaseInfo>,
+  // by value of the unit: a type descriptor whose
+  // parts are known, bound by its one line (else
+  // unit); whether it is a given of core the
+  // interpreter supplies
+  konst: List<Value> = [],
+  coreG: List<Bool> = [],
+)
+
+// An atom decoded, when it is a value, a
+// literal or a symbol whose value does not
+// change.
+fn decAtom(d: DCtx, a: Atom): Option<QA> =
+  match a
+    AVal(n) =>
+      if n < 0 then return None
+      if n < d.konst.size then
+        match d.konst[n]
+          VUnit => ()
+          k => return Some(QAk(k))
+      Some(QAv(n))
+    ALit(l) => Some(QAk(litVal(l)))
+    ASym(s) =>
+      if s < 0 or s >= d.targets.size then return None
+      match d.targets[s]
+        TgUnit(u) => Some(QAk(VClo(u, [])))
+        TgHost(name) => Some(QAk(VHost(name, [])))
+        TgCase(c) => Some(QAk(VCase(c, [])))
+        TgHostGiven(name) => Some(QAk(VObj("given", [VStr(name)])))
+        TgOp(e, o) => Some(QAk(VObj("op", [VStr(e), VStr(o)])))
+        TgMember(n) => Some(QAk(VObj("member", [VStr(n)])))
+        TgType(n) => Some(QAk(VType(n, [])))
+        _ => None
+    _ => None
+
+// The same, where a module value may stand.
+fn decAtomsG(d: DCtx, as: List<Atom>): Option<List<QA>> =
+  var out: List<QA> = []
+  for a in as
+    match a
+      ASym(s) =>
+        if s >= 0 and s < d.targets.size then
+          match d.targets[s]
+            TgGlobal(u) =>
+              out .= push(QAg(u))
+              continue
+            _ => ()
+      _ => ()
+    match decAtom(d, a)
+      Some(y) => out .= push(y)
+      None => return None
+  Some(out)
+
+fn decAtoms(d: DCtx, as: List<Atom>): Option<List<QA>> =
+  var out: List<QA> = []
+  for a in as
+    let x = decAtom(d, a)
+    match x
+      Some(y) => out .= push(y)
+      None => return None
+  Some(out)
+
+fn noExitsQ(xs: Exits): Bool =
+  xs.entries.isEmpty and xs.star < 0 and xs.bug < 0 and xs.cancel < 0
+    and xs.rest < 0
+
+/// The decoded lines of a unit, flat by the
+/// line among all its lines; `takeAt` says
+/// which loads may take their cell.
+fn decodeUnit(d0: DCtx, u: FUnit, takeAt: List<Bool>,
+              dies: List<List<List<Int>>>): List<List<Q>> =
+  let d = unitFacts(d0, u)
+  var out: List<List<Q>> = []
+  var g = 0
+  var b = 0
+  for blk in u.blocks
+    var row: List<Q> = []
+    var i = 0
+    for l in blk.lines
+      let take = g < takeAt.size and takeAt[g]
+      let ds = if b < dies.size and i < dies[b].size then
+        keepDrops(u, dies[b][i]) else []
+      let q = decodeLine(d, u, l, take, ds)
+      row .= push(q)
+      g += 1
+      i += 1
+    // past the last line: from the form, which
+    // finds the block ends with no jump
+    row .= push(QNone)
+    out .= push(row)
+    b += 1
+  out
+
+// What the lines of a unit say of its values
+// once and for all: a value bound once, by a
+// type descriptor of known parts, is that
+// constant; a value bound once by a given of
+// core is one.
+fn unitFacts(d: DCtx, u: FUnit): DCtx =
+  let n = u.vals.size
+  var count = List.repeat(0, n)
+  for blk in u.blocks
+    for p in blk.params
+      if p.val >= 0 and p.val < n then count[p.val] = count[p.val] + 2
+    for l in blk.lines
+      match l
+        LBind(_, val, _, _, _) =>
+          if val >= 0 and val < n then count[val] = count[val] + 1
+        _ => ()
+  var konst = List.repeat(VUnit, n)
+  var coreG = List.repeat(false, n)
+  // descriptors in two rounds (a part made by
+  // an earlier line), then the givens
+  var d1 = d with (konst: konst)
+  for round in 0..3
+    for blk in u.blocks
+      for l in blk.lines
+        match l
+          LBind(_, val, v, _, _) =>
+            if val >= 0 and val < n and count[val] == 1 then
+              match v
+                VOp("type", word, args) =>
+                  if round < 2 then
+                    match decAtoms(d1, args)
+                      Some(as) =>
+                        match decodeType(val, word, as, [])
+                          QMove(_, QAk(t), _) => konst[val] = t
+                          _ => ()
+                      None => ()
+                VCall(ASym(s), gargs) =>
+                  if round == 2 and s >= 0 and s < d.targets.size then
+                    match d.targets[s]
+                      TgHostGiven(name) =>
+                        if name.startsWith("std/core:") and name.endsWith(">")
+                            then coreG[val] = true
+                        // made from needs all known: a constant
+                        var parts: List<Value> = [VStr(name)]
+                        var known = true
+                        for a in gargs
+                          if a.name == "" then known = false
+                          match decAtom(d1, a.a)
+                            Some(QAk(x)) => parts .= push(norm(x))
+                            _ => known = false
+                        if known then konst[val] = VObj("given", parts)
+                      _ => ()
+                _ => ()
+          _ => ()
+    d1 = d with (konst: konst)
+  d with (konst: konst, coreG: coreG)
+
+// The values worth dropping: a number holds no
+// list that could change in place.
+fn keepDrops(u: FUnit, ns: List<Int>): List<Int> =
+  var out: List<Int> = []
+  for n in ns
+    let keep = match u.vals[n].cls
+      CInt(_, _) => false
+      CFloat(_) => false
+      _ => true
+    if keep then out .= push(n)
+  out
+
+fn decodeLine(d: DCtx, u: FUnit, l: FLine, take: Bool, dies: List<Int>): Q =
+  match l
+    LBind(how, val, v, xs, _) =>
+      let dst = if how == BDrop then -1 else val
+      if not noExitsQ(xs) then
+        // a call of a function of the interpreter
+        // keeps its exits
+        match v
+          VCall(_, _) => return decodeHost(d, dst, v, xs, dies)
+          _ => return QNone
+      decodeBind(d, u, dst, v, take, xs, dies)
+    LStore(slot, a, _) =>
+      match decAtom(d, a)
+        Some(x) => QStore(slot, x, dies)
+        None => QNone
+    LJump(to, vals, _) =>
+      match decAtoms(d, vals)
+        Some(vs) => QJump(to, vs, dies)
+        None => QNone
+    LBr(_, a, yes, no, _) =>
+      let c = decAtom(d, a)
+      match c
+        Some(x) =>
+          let yv = decAtoms(d, yes.vals)
+          match yv
+            Some(ys) =>
+              let nv = decAtoms(d, no.vals)
+              match nv
+                Some(ns) => QBr(x, yes.label, ys, no.label, ns, dies)
+                None => QNone
+            None => QNone
+        None => QNone
+    _ => QNone
+
+fn decodeBind(d: DCtx, u: FUnit, dst: Int, v: Val, take: Bool, xs: Exits,
+              dies: List<Int>): Q =
+  match v
+    VAtom(a) =>
+      // a float bound at the class of an F32 is
+      // rounded: from the form
+      if dst >= 0 then
+        match u.vals[dst].cls
+          CFloat(_) => return QNone
+          _ => ()
+      match decAtom(d, a)
+        Some(x) => QMove(dst, x, dies)
+        None => QNone
+    VLoad(slot) => QLoad(dst, slot, take and dst >= 0, dies)
+    VArith(op, cls, args) =>
+      let k = intCode(op)
+      if k == 0 or args.size != 2 then return QNone
+      match cls
+        CInt(bytes, signed) =>
+          let a = decAtom(d, args[0])
+          let b = decAtom(d, args[1])
+          match a
+            Some(x) =>
+              match b
+                Some(y) => QInt(dst, k, bytes * 8, signed, x, y, dies)
+                None => QNone
+            None => QNone
+        _ => QNone
+    VCmp(op, cls, a, b) =>
+      let k = cmpCode(op)
+      if k == 0 then return QNone
+      match cls
+        CInt(bytes, signed) =>
+          let x = decAtom(d, a)
+          let y = decAtom(d, b)
+          match x
+            Some(p) =>
+              match y
+                Some(q) => QCmp(dst, k, bytes == 8 and not signed, p, q, dies)
+                None => QNone
+            None => QNone
+        _ => QNone
+    VOp(w, t, args) =>
+      if w == "strcat" and args.size == 2 then
+        match args[0]
+          AVal(a) =>
+            if a >= 0 and dies.has(a) then
+              match decAtom(d, args[1])
+                Some(b) => return QCat(dst, a, b, dies.filter(x => x != a))
+                None => ()
+          _ => ()
+      if w == "len" or w == "index" or w == "type" then
+        let das = decAtoms(d, args)
+        match das
+          Some(as) =>
+            match as
+              [a] => if w == "len" then return QLen(dst, a, dies)
+              [a, i] => if w == "index" then return QIndex(dst, a, i, dies)
+              _ => ()
+            if w == "type" then return decodeType(dst, t, as, dies)
+          None => ()
+      QNone
+    VCall(_, _) => decodeHost(d, dst, v, xs, dies)
+    VDot(recv, name, args) =>
+      let r = decAtom(d, recv)
+      let as = decAtomsG(d, args.map(a => a.a))
+      var named = false
+      for a in args
+        if a.name != "" then named = true
+      if named then return QNone
+      match r
+        Some(rv) =>
+          match as
+            Some(xs2) =>
+              let op = if name == "index" then 1
+                else if name == "store" then 2 else 0
+              let core = match rv
+                QAv(k) => k < d.coreG.size and d.coreG[k]
+                QAk(VObj("given", [VStr(g), ..])) =>
+                  g.startsWith("std/core:") and g.endsWith(">")
+                _ => false
+              QGDot(dst, rv, name, op, core, xs2, dies)
+            None => QNone
+        None => QNone
+    _ => QNone
+
+// A type descriptor whose parts are all known:
+// a constant.
+fn decodeType(dst: Int, word: Str, as: List<QA>, dies: List<Int>): Q =
+  var vs: List<Value> = []
+  for a in as
+    match a
+      QAk(v) => vs .= push(v)
+      _ => return QNone
+  if word != "" then return QMove(dst, QAk(wordDesc(word, vs)), dies)
+  match vs
+    [VType(n, _), ..] => QMove(dst, QAk(VType(n, vs.drop(1))), dies)
+    _ => QNone
+
+// A call of a given or a function of the
+// interpreter.
+fn decodeHost(d: DCtx, dst: Int, v: Val, xs: Exits, dies: List<Int>): Q =
+  match v
+    VCall(f, args) =>
+      match f
+        ASym(s) =>
+          if s < 0 or s >= d.targets.size then return QNone
+          var pos: List<QA> = []
+          var names: List<Str> = []
+          var named: List<QA> = []
+          for a in args
+            let x = decAtom(d, a.a)
+            match x
+              Some(y) =>
+                if a.name == "" then pos .= push(y)
+                else
+                  names .= push(a.name)
+                  named .= push(y)
+              None => return QNone
+          match d.targets[s]
+            TgHostGiven(name) =>
+              if not noExitsQ(xs) then return QNone
+              match pos
+                [] => QGiven(dst, VStr(name), named, dies)
+                _ => QNone
+            TgHost(name) =>
+              if name == "std/core:resume" or name == "std/core:copy"
+                  or name == "std/core:callSite" then return QNone
+              var hk = hostKind(name)
+              // the width of a function on bits from its
+              // descriptor, when it is known here
+              match hk
+                HKBits(bn, _, _) =>
+                  for a in named
+                    match a
+                      QAk(t) =>
+                        let (w, sg) = widthOf([t])
+                        hk = HKBits(bn, w, sg)
+                      _ => ()
+                _ => ()
+              QHost(dst, name, pos, names, named, xs, dies, hk)
+            _ => QNone
+        _ => QNone
+    _ => QNone
+
+// ---- running ----
+
+/// The value of an operand: a view of a list
+/// stays a view.
+fn qval(m: Machine, cur: List<Value>, a: QA): Value =
+  match a
+    QAv(n) =>
+      let v = cur[n]
+      match v
+        VFunVal(g, k) => if g == m.f then cur[k] else frameVal(m, g, k)
+        _ => v
+    QAk(v) => v
+    QAg(u) => m.globals.get(u) orelse VUnit
+
+fn qvals(m: Machine, cur: List<Value>, as: List<QA>): List<Value> =
+  match as
+    [] => return noVals
+    [a] => return [qval(m, cur, a)]
+    _ => ()
+  var n = 0
+  for _ in as
+    n += 1
+  var out = blankVals(m, n)
+  var i = 0
+  for a in as
+    let v = qval(m, cur, a)
+    out[i] = v
+    i += 1
+  out
+
+/// Runs a decoded line; false when it must
+/// run from the form, with nothing done.
+fn runFast(m: !Machine, cur: !List<Value>, lu: LUnit, q: Q): Bool =
+  match q
+    QMove(dst, a, dies) =>
+      let x = qval(m, cur, a)
+      dropQ(!cur, dies)
+      if dst >= 0 then cur[dst] = x
+      m.i += 1
+      true
+    QLoad(dst, slot, take, dies) =>
+      let r = cur[lu.nv + slot]
+      match r
+        VCell(c) =>
+          dropQ(!cur, dies)
+          let x = if take then cellTake(!m, c) else m.cells[c]
+          if dst >= 0 then cur[dst] = x
+          m.i += 1
+          true
+        _ => false
+    QStore(slot, a, dies) =>
+      let r = cur[lu.nv + slot]
+      match r
+        VCell(c) =>
+          let x = qval(m, cur, a)
+          let x2 = match x
+            VView(xs, lo, hi) => VList(xs[lo..hi])
+            _ => x
+          dropQ(!cur, dies)
+          cellSet(!m, c, x2)
+          m.i += 1
+          true
+        _ => false
+    QInt(dst, op, bits, signed, a, b, dies) =>
+      let p = match qval(m, cur, a)
+        VInt(n) => n
+        _ => return false
+      let q2 = match qval(m, cur, b)
+        VInt(n) => n
+        _ => return false
+      let r = intFast(op, bits, signed, p, q2) on fault(msg) =>
+        raiseBug(!m, !cur, msg)
+        return true
+      dropQ(!cur, dies)
+      if dst >= 0 then cur[dst] = VInt(r)
+      m.i += 1
+      true
+    QCmp(dst, op, uns, a, b, dies) =>
+      let p = match qval(m, cur, a)
+        VInt(n) => n
+        _ => return false
+      let q2 = match qval(m, cur, b)
+        VInt(n) => n
+        _ => return false
+      let r = cmpFast(op, uns, p, q2)
+      dropQ(!cur, dies)
+      if dst >= 0 then cur[dst] = if r then vTrue else vFalse
+      m.i += 1
+      true
+    QLen(dst, a, dies) =>
+      let x = qval(m, cur, a)
+      let n = match x
+        VList(xs) => xs.size
+        VView(_, lo, hi) => hi - lo
+        VArr(_, lo, hi) => hi - lo
+        _ => return false
+      dropQ(!cur, dies)
+      if dst >= 0 then cur[dst] = VInt(n)
+      m.i += 1
+      true
+    QIndex(dst, a, i, dies) =>
+      let x = qval(m, cur, a)
+      let k = match qval(m, cur, i)
+        VInt(n) => n
+        _ => return false
+      let r = match x
+        VList(xs) =>
+          if k < 0 or k >= xs.size then
+            raiseBug(!m, !cur, "index out of range: {k}")
+            return true
+          xs[k]
+        VView(xs, lo, hi) =>
+          if k < 0 or k >= hi - lo then
+            raiseBug(!m, !cur, "index out of range: {k}")
+            return true
+          xs[lo + k]
+        VArr(_, _, _) =>
+          itemIn(m, x, VInt(k)) on fault(msg) =>
+            raiseBug(!m, !cur, msg)
+            return true
+        _ => return false
+      dropQ(!cur, dies)
+      if dst >= 0 then cur[dst] = r
+      m.i += 1
+      true
+    QJump(l, vals, dies) =>
+      let vs = qvals(m, cur, vals)
+      dropQ(!cur, dies)
+      goLabel(!m, !cur, lu, l, vs)
+      true
+    QBr(a, yl, yv, nl, nv, dies) =>
+      let c = match qval(m, cur, a)
+        VBool(b) => b
+        _ => return false
+      let vs = qvals(m, cur, if c then yv else nv)
+      dropQ(!cur, dies)
+      goLabel(!m, !cur, lu, if c then yl else nl, vs)
+      true
+    QGiven(dst, key, needs, dies) =>
+      var parts: List<Value> = [key]
+      for a in needs
+        let x = norm(qval(m, cur, a))
+        parts .= push(x)
+      dropQ(!cur, dies)
+      if dst >= 0 then cur[dst] = VObj("given", parts)
+      m.i += 1
+      true
+    QCat(dst, a, b, dies) =>
+      var t = match cur[a]
+        VStr(x) => x
+        _ => return false
+      let y = match qval(m, cur, b)
+        VStr(x) => x
+        _ => return false
+      // the text has one holder once its cell
+      // here lets it go
+      cur[a] = VUnit
+      dropQ(!cur, dies)
+      t = t + y
+      if dst >= 0 then cur[dst] = VStr(t)
+      m.i += 1
+      true
+    QGDot(dst, recv, name, op, core, args, dies) =>
+      for a in args
+        match a
+          QAg(u) => if not m.globals.has(u) then return false
+          _ => ()
+      if core and op == 1 and args.size == 2 then
+        // an item of a list, by a given of core
+        let a = norm(qval(m, cur, args[0]))
+        let b = norm(qval(m, cur, args[1]))
+        if ordersByCalls(a) then return false
+        let x = itemIn(m, a, b) on fault(msg) =>
+          raiseBug(!m, !cur, msg)
+          return true
+        dropQ(!cur, dies)
+        if dst >= 0 then cur[dst] = x
+        m.i += 1
+        return true
+      runGDot(!m, !cur, lu, dst, recv, name, op, args, dies)
+    QHost(dst, name, pos, names, named, xs, dies, hk) =>
+      runHost(!m, !cur, lu, dst, name, pos, names, named, xs, dies, hk)
+    QNone => false
+
+// An operation of a given of the interpreter.
+fn runGDot(m: !Machine, cur: !List<Value>, lu: LUnit, dst: Int, recv: QA,
+           name: Str, op: Int, args: List<QA>, dies: List<Int>): Bool =
+  let rv = qval(m, cur, recv)
+  match rv
+    VObj(kind, parts) =>
+      if kind != "given" then return false
+      match parts
+        [VStr(g), ..] =>
+          if not g.startsWith("std/core:") or not g.endsWith(">") then
+            return false
+          let vs = normAll(qvals(m, cur, args))
+          if (op == 1 or op == 2) and not vs.isEmpty
+              and ordersByCalls(vs[0]) then
+            return false
+          if op == 1 or op == 2 then
+            match vs
+              [a, b] =>
+                if op == 2 then return false
+                let x = itemIn(m, a, b) on fault(msg) =>
+                  raiseBug(!m, !cur, msg)
+                  return true
+                dropQ(!cur, dies)
+                if dst >= 0 then cur[dst] = x
+                m.i += 1
+                return true
+              [a, b, c] =>
+                if op == 1 then return false
+                dropQ(!cur, dies)
+                if a is VArr(_, _, _) then
+                  arrStore(!m, a, b, c) on fault(msg) =>
+                    raiseBug(!m, !cur, msg)
+                    return true
+                  if dst >= 0 then cur[dst] = a
+                  m.i += 1
+                  return true
+                let x = withItem(m.prog, a, b, c) on fault(msg) =>
+                  raiseBug(!m, !cur, msg)
+                  return true
+                if dst >= 0 then cur[dst] = x
+                m.i += 1
+                return true
+              _ => return false
+          // the values read for the last time are
+          // let go first: a list with one holder
+          // changes in place
+          dropQ(!cur, dies)
+          let out = hostGiven(!m, g[9..], name, vs, parts.drop(1))
+          match out
+            HVal(x) =>
+              if dst >= 0 then cur[dst] = x
+              m.i += 1
+            HBug(msg) =>
+              if msg == "$none" then
+                raiseBug(!m, !cur, "not built: builtin {g}.{name}")
+              else raiseBug(!m, !cur, msg)
+            _ =>
+              let ks = callKs(m, cur, lu, Exits([]))
+              afterHost(!m, !cur, out, ks, VK(m.f, m.b, m.i, m.ctx), false)
+          true
+        _ => false
+    _ => false
+
+// A call of a function of the interpreter: its
+// value is bound at once; anything else goes on
+// as the call would.
+fn runHost(m: !Machine, cur: !List<Value>, lu: LUnit, dst: Int, name: Str,
+           pos: List<QA>, names: List<Str>, named: List<QA>, xs: Exits,
+           dies: List<Int>, hk: HK): Bool =
+  // the scheduler and the mocks need the
+  // continuations of the call
+  if isTaskCall(name) or isHandlerCall(name) then return false
+  // a rotation at a width known: no lists
+  match hk
+    HKBits(bn, w, sg) =>
+      if w > 0 and pos.size == 2
+          and (bn == "rotateRight" or bn == "rotateLeft") then
+        let x = match qval(m, cur, pos[0])
+          VInt(n) => n
+          _ => return false
+        let k0 = match qval(m, cur, pos[1])
+          VInt(n) => n
+          _ => return false
+        let mask = if w >= 64 then -1 else (1 << w) - 1
+        let ux = x & mask
+        let k1 = k0 % w
+        let k = if k1 < 0 then k1 + w else k1
+        let r = if k == 0 then ux
+          else if bn == "rotateLeft" then (ux << k) | lshr(ux, w - k)
+          else lshr(ux, k) | (ux << (w - k))
+        dropQ(!cur, dies)
+        if dst >= 0 then cur[dst] = VInt(wrapTo(r & mask, w, sg))
+        m.i += 1
+        return true
+    _ => ()
+  let args = normAll(qvals(m, cur, pos))
+  // the walk of a weak reference needs them too
+  if isWeakGet(name, args) then return false
+  let nvs = normAll(qvals(m, cur, named))
+  dropQ(!cur, dies)
+  let out = match hk
+    HKName => host(!m, name, args, names, nvs)
+    HKConv(how, byValue, from0, to) =>
+      convOut(first(args), how, byValue, from0, to)
+    HKBits(n, w, sg) =>
+      if w > 0 then bitsWith(n, args, w, sg) else bitsHost(n, args, nvs)
+  match out
+    HVal(x) =>
+      if dst >= 0 then cur[dst] = x
+      m.i += 1
+    _ =>
+      let ks = callKs(m, cur, lu, xs)
+      afterHost(!m, !cur, out, ks, VK(m.f, m.b, m.i, m.ctx), false)
+  true
+
+/// Drops the values a line read for the last
+/// time.
+fn dropQ(cur: !List<Value>, dies: List<Int>) =
+  for n in dies
+    cur[n] = VUnit
+
+// A conversion of a number, as `convHost`.
+fn convOut(x: Value, how: Str, byValue: Bool, from0: FClass, to: FClass)
+    : HostOut =
+  let from = if not byValue then from0
+    else match x
+      VFloat(_) => CFloat(8)
+      _ => CInt(8, true)
+  let v = convVal(x, from, to, how == "wrap", "") on fault(msg) =>
+    if how == "try" then return HExit("overflow", VUnit)
+    return HBug(msg)
+  HVal(v)
+
+/// What a function of the interpreter is, by
+/// its key: a conversion and a function on
+/// bits of core are run with no search by
+/// name.
+fn hostKind(key: Str): HK =
+  if not key.startsWith("std/core:") then return HKName
+  let rest = key[9..]
+  if rest.has('<') then return HKName
+  let dot = rest.indexOf(".") orelse -1
+  let on = if dot >= 0 then rest[0..dot] else ""
+  let name = if dot >= 0 then rest[dot + 1..] else rest
+  let (how, to) = convName(name)
+  if how != "" then
+    return HKConv(how, on == "", classOfName(on), classOfName(to))
+  if name == "rotateLeft" or name == "rotateRight" or name == "countOnes"
+      or name == "leadingZeros" or name == "trailingZeros" then
+    return HKBits(name, -1, true)
+  HKName
+
+/// A jump to a label of the current frame: a
+/// block of the frame that no `join` or `for`
+/// has set is entered at once.
+fn goLabel(m: !Machine, cur: !List<Value>, lu: LUnit, l: Int, vs: List<Value>) =
+  if l >= 0 and l < lu.nl then
+    let b = lu.blockOf[l]
+    if b >= 0 then
+      match cur[lu.nv + lu.ns + l]
+        VUnit => return enterBlock(!m, !cur, lu, b, vs)
+        _ => ()
+  jumpLabel(!m, !cur, lu, l, vs)
+
+/// A comparison of whole numbers by its
+/// number.
+fn cmpFast(op: Int, uns: Bool, a: Int, b: Int): Bool =
+  if op == 1 then return a == b
+  if op == 2 then return a != b
+  let lt = if uns then (a ^ minInt) < (b ^ minInt) else a < b
+  let gt = if uns then (b ^ minInt) < (a ^ minInt) else a > b
+  if op == 3 then lt
+  else if op == 4 then not gt
+  else if op == 5 then gt
+  else not lt
+
+/// Arithmetic of whole numbers by its number,
+/// as `intOp`.
+fn intFast(op: Int, bits: Int, signed: Bool, a: Int, b: Int): Int | fault: Str =
+  if op == 9 then return a & b
+  if op == 10 then return a | b
+  if op == 11 then return a ^ b
+  if bits == 64 and signed then
+    if op == 1 then
+      let r = a +% b
+      if (a >= 0) == (b >= 0) and (r >= 0) != (a >= 0) then
+        exit fault("overflow")
+      return r
+    if op == 2 then
+      let r = a -% b
+      if (a >= 0) != (b >= 0) and (r >= 0) != (a >= 0) then
+        exit fault("overflow")
+      return r
+    if op == 6 then return a +% b
+    if op == 7 then return a -% b
+    if op == 8 then return a *% b
+  else if bits < 64 then
+    // the values fit 32 bits or less: a sum or
+    // a difference fits an Int
+    if op == 1 or op == 2 then
+      let r = if op == 1 then a + b else a - b
+      if not fits(r, bits, signed) then exit fault("overflow")
+      return r
+    if op == 6 then return wrapTo(a +% b, bits, signed)
+    if op == 7 then return wrapTo(a -% b, bits, signed)
+    if op == 8 then return wrapTo(a *% b, bits, signed)
+  if op == 12 or op == 13 then
+    if b < 0 or b >= bits then
+      exit fault("overflow: the count of a shift is out of range")
+    if op == 12 then return wrapTo(a << b, bits, signed)
+    if signed then return a >> b
+    if bits == 64 then return (a.wrapU64 >> b.wrapU64).wrapI64
+    return a >> b
+  intOp(opWord(op), CInt(bits / 8, signed), a, b)
+
+/// The two Bool values, made once.
+let vTrue: Value = VBool(true)
+let vFalse: Value = VBool(false)
+
+// The word of an operation by its number.
+fn opWord(op: Int): Str =
+  ["", "add", "sub", "mul", "div", "rem", "addw", "subw", "mulw", "band",
+    "bor", "bxor", "shl", "shr"][op]

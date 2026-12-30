@@ -1,0 +1,503 @@
+// compiler/eval/src/eval/ops.sndl
+// The words of `VOp`: what the runtime or the
+// compiler supplies. Most give a value at once;
+// `default`, `refine` and `handle` run code of
+// the program, so they are calls.
+
+import sndl/form
+import sndl/form { Atom, Exits, FClass, FType, UnitKind }
+
+/// Whether an op word runs code of the
+/// program.
+fn opCalls(w: Str): Bool =
+  w == "default" or w == "refine" or w == "handle" or w == "task"
+
+/// The value of an op word that calls
+/// nothing.
+fn opVal(m: !Machine, cur: List<Value>, lu: LUnit, w: Str, t: Str, args: List<Value>,
+         dest: Int, d0: Value): Value | fault: Str =
+  match w
+    "list" => VList(args)
+    "tuple" => VTuple(args)
+    "map" => makeMap(m.prog, args)
+    "strcat" => VStr(args.map(a => textOf(m.prog, a)).join(""))
+    "range" =>
+      let lo = first(args)
+      let hi = if args.size > 1 then args[1] else VUnit
+      let open = match hi
+        VUnit => true
+        _ => false
+      // `d0` is the type of the range here
+      VRange(lo, hi, t == "..=", 1, open, unsignedDesc(descArg(d0, 0)))
+    "len" => VInt(sizeOf(first(args)))
+    "index" => itemIn(m, first(args), norm(args[1]))
+    "slice" => sliceOf(args)
+    "lcat" =>
+      match (first(args), args[1])
+        (VList(a), VList(b)) => VList(a + b)
+        (VStr(a), VStr(b)) => VStr(a + b)
+        (VBytes(a), VBytes(b)) => VBytes(a + b)
+        _ =>
+          let k = kindWord(first(args))
+          exit fault("internal error of eval: `lcat` of a {k}")
+    "push" => VList(asList(first(args)) + [args[1]])
+    "cons" => VList([first(args)] + asList(args[1]))
+    "pow" => powVal(t, first(args), args[1])
+    "show" => VStr(showTyped(m.prog, d0, first(args)))
+    "format" =>
+      VStr(formatVal(m.prog, first(args), asStr(args[1]), d0))
+    "type" => typeVal(m.prog, t, args)
+    "super" => superOf(!m, t, first(args))
+    "given" => VObj("given", [VStr("std/core:" + t)] + args)
+    // a value never read: a branch with none where
+    // one is expected
+    "coerce" => first(args)
+    "new" =>
+      if t == "Shared" then
+        // a cell that the copies of the value share
+        let c = newCell(!m, first(args))
+        return VObj("shared", [VCell(c)])
+      if t == "Array" or t == "Array.from" then return arrNew(!m, t, args)
+      newVal(m.prog, t, args)
+    // a block's value as `Done(v)`, or an exit as
+    // a Captured value
+    "captured" => VExit(if t == "" then "done" else t, first(args))
+    // arithmetic on numbers of a class not known
+    "arith" => arithVal(t, CInt(8, true), args)
+    "set" =>
+      match first(args)
+        _ => ()
+      exit fault("internal error of eval: `set` reaches opVal")
+    "provider" => providerOf(!m, t, args)
+    // an operation a `select` waits on
+    "arm" => VObj("arm", [VStr(t)] + args)
+    "callform" => formVal(t, args)
+    // an object, and what its clauses see as
+    // `self`
+    "withself" => VObj("withself", args)
+    "scoped" => scopedFn(!m, args)
+    // only the passes of the machine write it
+    "probe" => VUnit
+    "keypath" => VObj("keypath", args)
+    "missing" => exit fault("not built: " + t)
+    "const" =>
+      let v = constValue(m.prog, t) on fault(e) => exit fault(e)
+      thaw(!m, v)
+    _ => exit fault("not built: the op `{w}` in the interpreter")
+
+// A map from its keys and values, the Ord given
+// last.
+fn makeMap(p: Prog, args: List<Value>): Value =
+  let n = args.size
+  let pairs = if n % 2 == 1 then n - 1 else n
+  let ord = if n % 2 == 1 then args[n - 1] else VUnit
+  var ks: List<Value> = []
+  var vs: List<Value> = []
+  var i = 0
+  while i + 1 < pairs
+    match mapPut(p, ks, vs, ord, args[i], args[i + 1])
+      VMap(k2, v2, _) =>
+        ks = k2
+        vs = v2
+      _ => ()
+    i += 2
+  VMap(ks, vs, ord)
+
+/// The text of a value that a text is made
+/// of.
+fn textOf(p: Prog, v: Value): Str =
+  match v
+    VStr(s) => s
+    _ => showVal(p, v)
+
+/// The size of a collection.
+fn sizeOf(v: Value): Int =
+  match v
+    VList(xs) => xs.size
+    VView(_, lo, hi) => hi - lo
+    VArr(_, lo, hi) => hi - lo
+    VStr(s) => s.byteSize
+    VBytes(b) => b.size
+    VMap(ks, _, _) => ks.size
+    VSet(xs, _) => xs.size
+    VTuple(xs) => xs.size
+    _ => 0
+
+fn sliceOf(args: List<Value>): Value | fault: Str =
+  let v = first(args)
+  let lo = if args.size > 1 then asInt(args[1]) else 0
+  let hasHi = args.size > 2 and isSome(args[2])
+  match v
+    VList(xs) =>
+      let hi = if hasHi then asInt(args[2]) else xs.size
+      if lo < 0 or hi > xs.size or lo > hi then
+        exit fault("index out of range: a slice of a list")
+      // a long part shares the items: walking a
+      // list by `x :: rest` is linear
+      if hi - lo > 16 then VView(xs, lo, hi) else VList(xs[lo..hi])
+    VView(xs, a, b) =>
+      let n = b - a
+      let hi = if hasHi then asInt(args[2]) else n
+      if lo < 0 or hi > n or lo > hi then
+        exit fault("index out of range: a slice of a list")
+      if hi - lo > 16 then VView(xs, a + lo, a + hi)
+      else VList(xs[a + lo..a + hi])
+    VStr(s) =>
+      let hi = if hasHi then asInt(args[2]) else s.byteSize
+      if lo < 0 or hi > s.byteSize or lo > hi then
+        exit fault("index out of range: a slice of text")
+      let bs = s.bytes
+      if (lo < bs.size and isCont(bs[lo]))
+          or (hi < bs.size and isCont(bs[hi])) then
+        exit fault("the byte offset is not on a character boundary")
+      VStr(s[lo..hi])
+    VArr(_, from, to) =>
+      arrSlice(v, lo, if hasHi then asInt(args[2]) else to - from)
+    VBytes(b) =>
+      let hi = if hasHi then asInt(args[2]) else b.size
+      if lo < 0 or hi > b.size or lo > hi then
+        exit fault("index out of range: a slice of bytes")
+      VBytes(b[lo..hi])
+    _ => exit fault("internal error of eval: a slice of a {kindWord(v)}")
+
+// Whether a byte continues a character of UTF-8.
+fn isCont(b: U8): Bool = b.toInt >= 128 and b.toInt < 192
+
+fn isSome(v: Value): Bool =
+  match v
+    VUnit => false
+    _ => true
+
+fn powVal(t: Str, a: Value, b: Value): Value | fault: Str =
+  let cls = match form.classOfWord(t)
+    Some(c) => c
+    None => CInt(8, true)
+  if form.isFloatClass(cls) then return VFloat(asFloat(a) ** asFloat(b))
+  match a
+    VFloat(x) => return VFloat(x ** asFloat(b))
+    _ => ()
+  VInt(intPow(cls, asInt(a), asInt(b)))
+
+/// A type descriptor: the key of the type's
+/// symbol, and the descriptors of its
+/// arguments. A type with no symbol has a word
+/// instead, and every value is an argument.
+fn typeVal(p: Prog, word: Str, args: List<Value>): Value =
+  if word != "" then return wordDesc(word, args)
+  match first(args)
+    VType(n, _) => VType(n, args.drop(1))
+    VCase(c, _) => VType(p.cases[c].key, args.drop(1))
+    _ => VType("?", args.drop(1))
+
+// The descriptor of a type with no symbol: a
+// tuple, a slice or a function.
+fn wordDesc(word: Str, args: List<Value>): Value =
+  VType(if word == "()" then "Tuple" else word, args)
+
+// The given that a given brings: one of its needs
+// whose interface is the one of `text`; else the
+// given of that interface for the same type, by
+// its head (`Labeled<Int>` brings
+// `Describe<Int>`).
+fn superOf(m: !Machine, text: Str, g: Value): Value =
+  let p = m.prog
+  let iface = ifaceOf(text)
+  match g
+    VClo(u, env) =>
+      let lu = p.units[u]
+      for fp in lu.u.params
+        if fp.isSlot then continue
+        let ty = lu.u.vals[fp.n].ty
+        if ifaceOf(tyText(p, lu, ty)) == iface then return env[fp.n]
+      if lu.key != "" then
+        let k = swapIface(lu.key, iface)
+        let u2 = p.unitIx.get(k) orelse
+          p.unitIx.get(sumKey(k, iface)) orelse -1
+        if u2 >= 0 then
+          let lu2 = p.units[u2]
+          if lu2.u.kind == UGiven then
+            // its needs and descriptors, from the
+            // given that brings it
+            var e = blankVals(m, frameSize(lu2))
+            for fp in lu2.u.params
+              if fp.isSlot then continue
+              e[fp.n] = needFrom(!m, tyText(p, lu2, lu2.u.vals[fp.n].ty),
+                lu2.u.vals[fp.n].name.startsWith("$type"), lu, env)
+            return VClo(u2, e)
+          if lu2.u.params.isEmpty then return globalVal(!m, u2)
+        // a given of core for a type the
+        // interpreter knows
+        let at = k.indexOf(":") orelse -1
+        let coreIface = ["Eq", "Ord", "Hash", "Show"].has(iface)
+        if at >= 0 and coreIface and coreType(k[at + 1..]) then
+          return VObj("given", [VStr("std/core:" + k[at + 1..])])
+      VObj("super", [VStr(iface), g])
+    VObj("given", parts) =>
+      let key = asStr(first(parts))
+      VObj("given", [VStr(swapIface(key, iface))] + parts.drop(1))
+    _ => VObj("super", [VStr(iface), g])
+
+// What a given holds for a need of the type
+// `want`: the same need or descriptor, else what
+// a need for the same type brings (`Ord<T>`
+// brings `Eq<T>`).
+fn needFrom(m: !Machine, want: Str, isDesc: Bool, lu: LUnit, env: List<Value>)
+    : Value =
+  let p = m.prog
+  for gp in lu.u.params
+    if gp.isSlot then continue
+    let v = lu.u.vals[gp.n]
+    if v.name.startsWith("$type") == isDesc
+        and tyText(p, lu, v.ty) == want then return env[gp.n]
+  if isDesc then return VUnit
+  let lt = want.indexOf("<") orelse want.byteSize
+  for gp in lu.u.params
+    if gp.isSlot or lu.u.vals[gp.n].name.startsWith("$type") then continue
+    let have = tyText(p, lu, lu.u.vals[gp.n].ty)
+    let at = have.indexOf("<") orelse have.byteSize
+    if have[at..] == want[lt..] then
+      return superOf(!m, want, env[gp.n])
+  VUnit
+
+// The key of the `Add` a `Monoid` requires: the
+// type stands in it three times, as
+// `Add<T, T => T>`.
+fn sumKey(k: Str, iface: Str): Str =
+  if iface != "Add" then return k
+  let lt = k.indexOf("<") orelse return k
+  // the name of a named given stands after the `>`
+  let bs = k.bytes
+  var end = bs.size - 1
+  while end > lt and bs[end] != 62
+    end -= 1
+  let t = k[lt + 1..end]
+  "{k[0..lt]}<{t}, {t} => {t}>{k[end + 1..]}"
+
+// Whether a given's head is about a type of core
+// the interpreter answers: `Describe<Int>`.
+fn coreType(head: Str): Bool =
+  let lt = head.indexOf("<") orelse return false
+  let t = head[lt + 1..head.byteSize - 1]
+  ["Int", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "ISize",
+    "USize", "Float", "F32", "F64", "Bool", "Char", "Str", "Bytes"].has(t)
+
+/// The interface of a given's text: `Eq` of
+/// `Eq<List<T>>`.
+fn ifaceOf(t: Str): Str =
+  let at = t.indexOf("<") orelse -1
+  if at < 0 then t else t[0..at]
+
+// A key of a given of the interpreter with
+// another interface: `std/core:Ord<I64>` to
+// `std/core:Eq<I64>`.
+fn swapIface(key: Str, iface: Str): Str =
+  let parts = key.split(":")
+  let rest = parts[parts.size - 1]
+  let head = key[0..key.byteSize - rest.byteSize]
+  let lt = rest.indexOf("<") orelse -1
+  if lt < 0 then head + iface else head + iface + rest[lt..]
+
+/// A type as a short text: its head name.
+fn tyText(p: Prog, lu: LUnit, t: FType): Str =
+  match t
+    TNamed(s, args, _) =>
+      let syms = p.mods[lu.mod].syms
+      let n = if s >= 0 and s < syms.size then syms[s].name else "?"
+      if args.isEmpty then n
+      else n + "<" + args.map(a => tyText(p, lu, a)).join(", ") + ">"
+    TVar(n) => n
+    _ => "?"
+
+// A value the compiler supplies.
+fn newVal(p: Prog, what: Str, args: List<Value>): Value | fault: Str =
+  match what
+    "Set" =>
+      // the items, then the Ord given
+      let (items, ord) = setParts(args)
+      var out: List<Value> = []
+      for x in items
+        match setAdd(p, out, ord, x)
+          VSet(xs, _) => out = xs
+          _ => ()
+      VSet(out, ord)
+    "Str" =>
+      match first(args)
+        VList(cs) => VStr(cs.map(c => textOf(p, c)).join(""))
+        VStr(s) => VStr(s)
+        x => VStr(showVal(p, x))
+    "List" => VList(asList(first(args)))
+    "Bytes" =>
+      match first(args)
+        VList(xs) => VBytes(Bytes(xs.map(x => u8(asInt(x)))))
+        VBytes(b) => VBytes(b)
+        _ => VBytes(Bytes([]))
+    "Map" => makeMap(p, args)
+    _ => exit fault("not built: the value `new {what}` in the interpreter")
+
+// The provider of an effect in force: the
+// innermost `with` of it, else its default
+// given, else the interpreter's. The effect is
+// named by its package and name, as `with` and
+// an operation name it (a symbol's key may hold
+// `#<entry>` before the name).
+// With a second part, the one an object takes for its
+// clauses: where a `handle` or a `for` answers it, a
+// value that names that handler.
+fn providerOf(m: !Machine, t: Str, args: List<Value>): Value =
+  let taken = args.size > 1
+  let k0 = match first(args)
+    VType(n, _) => n
+    _ => t
+  let colon = k0.indexOf(":") orelse -1
+  let key = if colon >= 0 then k0[0..colon] + ":" + lastName(k0) else k0
+  var c = m.ctx
+  while c > 0
+    let n = m.ctxs[c]
+    if n.kind == 1 and n.key == key then
+      if taken or not isToHandler(n.v) then return n.v
+      c = handlerCtx(m, n.v, key)
+      if c == 0 then return VObj("unreached", [])
+    else if taken and answersEff(m, n, key) then return toHandler(n)
+    c = m.ctxs[c].parent
+  let u = m.prog.unitIx.get("$given " + key) orelse -1
+  if u >= 0 then return globalVal(!m, u)
+  // the interpreter's: its operations are those
+  // that `perform` reaches last
+  VObj("default." + key, [])
+
+// A value that stands for the handler of a context, as
+// the provider of an effect that it answers.
+fn toHandler(n: Ctx): Value = VObj("tohandler", [VInt(n.kind), VInt(n.a)])
+
+fn isToHandler(v: Value): Bool =
+  match v
+    VObj("tohandler", _) => true
+    _ => false
+
+// Whether a `handle` answers the effect, or a `for` or a
+// host function that collects.
+fn answersEff(m: Machine, n: Ctx, key: Str): Bool =
+  if n.kind == 2 then return m.hands[n.a].eff.has(key)
+  (n.kind == 4 or n.kind == 5) and key.endsWith(":Yield")
+
+/// The context of the handler that `v` stands for. When
+/// the code that runs is not under it, its block may go on
+/// under a new `handle`: then that of the nearest handler
+/// that answers the effect, or 0.
+fn handlerCtx(m: Machine, v: Value, key: Str): Int =
+  match v
+    VObj("tohandler", [VInt(kind), VInt(a)]) =>
+      var c = m.ctx
+      while c > 0
+        let n = m.ctxs[c]
+        if n.kind == kind and n.a == a then return c
+        c = n.parent
+      c = m.ctx
+      while c > 0 and not answersEff(m, m.ctxs[c], key)
+        c = m.ctxs[c].parent
+      if c > 0 then c else 0
+    _ => 0
+
+// The op `scoped`: a function with the context it runs
+// in, its own from here on.
+fn scopedFn(m: !Machine, args: List<Value>): Value =
+  let f = first(args)
+  match args[1]
+    VInt(0) => VObj("scoped", [f, VK(-1, 0, 0, m.ctx)])
+    VInt(1) => stoppedFn(!m, f)
+    VInt(2) => VObj("scopekeep", [f, VK(-1, 0, 0, m.ctx)])
+    // the context stands as long as something names it
+    _ => VUnit
+
+// A function that the clause of a `handle` took. When
+// the block of a handler on the way to it has stopped
+// for its clause, the function gets the providers of
+// that part, and no handler of it.
+fn stoppedFn(m: !Machine, f: Value): Value =
+  let (g, from) = match f
+    VObj("scoped", [g, VK(_, _, _, c)]) => (g, c)
+    _ => return f
+  var outer: List<Int> = []
+  var c = m.ctx
+  while c > 0
+    outer .= push(c)
+    c = m.ctxs[c].parent
+  var way: List<Int> = []
+  var stops = false
+  c = from
+  while c > 0 and not outer.has(c)
+    way .= push(c)
+    let n = m.ctxs[c]
+    if n.kind == 2 and m.hands[n.a].mode != "tail" then stops = true
+    c = n.parent
+  if not stops then return f
+  for x in way.reverse
+    let n = m.ctxs[x]
+    if n.kind == 1 then c = pushCtx(!m, n with (parent: c))
+    if n.kind == 4 or n.kind == 5 then
+      c = pushCtx(!m, Ctx(1, c, m.f, -1, -1, -1, "std/core:Yield",
+        VObj("unreached", [])))
+    if n.kind == 2 then
+      for e in m.hands[n.a].eff
+        c = pushCtx(!m, Ctx(1, c, m.f, -1, -1, -1, e,
+          VObj("unreached", [])))
+  VObj("scoped", [g, VK(-1, 0, 0, c)])
+
+/// The context that a function of `scoped` runs in. One
+/// that an object keeps has the providers and handlers of
+/// the place where the object was made over what is in
+/// force.
+fn scopedCtx(m: !Machine, kept: Bool, c0: Int): Int =
+  if not kept then return c0
+  var way: List<Int> = []
+  var c = c0
+  while c > 0
+    way .= push(c)
+    c = m.ctxs[c].parent
+  var at = m.ctx
+  for x in way.reverse
+    let n = m.ctxs[x]
+    if n.kind == 1 then at = pushCtx(!m, n with (parent: at))
+    if n.kind == 4 or n.kind == 5 then
+      at = pushCtx(!m, Ctx(1, at, m.f, -1, -1, -1, "std/core:Yield",
+        toHandler(n)))
+    if n.kind == 2 then
+      for e in m.hands[n.a].eff
+        at = pushCtx(!m, Ctx(1, at, m.f, -1, -1, -1, e, toHandler(n)))
+  at
+
+// ---- ops that call ----
+
+/// An op word that runs code of the program:
+/// `default` calls the unit of a parameter's
+/// default, `refine` the check of a
+/// refinement, `handle` starts a handler.
+fn opCall(m: !Machine, cur: !List<Value>, lu: LUnit, w: Str, t: Str,
+          args: List<Atom>, xs: Exits, ret: Value) =
+  let vs = atoms(!m, cur, lu, args)
+  if m.need >= 0 then return needGlobalAt(!m, !cur)
+  dropDying(m, lu, !cur)
+  let ks = callKs(m, cur, lu, xs)
+  if w == "handle" then return startHandle(!m, !cur, lu, t, vs, xs, ks, ret)
+  if w == "task" then return taskOp(!m, !cur, t, vs, ks, ret)
+  if w == "default" then
+    let u = m.prog.unitIx.get(stripModule(t)) orelse -1
+    if u < 0 then return raiseBug(!m, !cur, "not built: the default `{t}`")
+    return enterUnit(!m, !cur, u, [], vs, [], [], ret, ks, false)
+  // refine: the type's unit takes the value as
+  // `it`; false takes the exit `invalid`
+  let ty = first(vs)
+  let x = if vs.size > 1 then vs[1] else VUnit
+  let key = match ty
+    VType(n, _) => n
+    _ => ""
+  let u = m.prog.unitIx.get(key) orelse -1
+  if u < 0 then return jumpTo(!m, !cur, ret, [x], false)
+  let k = VKRefine(ret, x, exitK(ks, "invalid"))
+  enterUnit(!m, !cur, u, [], [x], [], [], k, ks, false)
+
+/// A key without its module:
+/// `pkg:module:name` to `pkg:name`.
+fn stripModule(k: Str): Str =
+  let parts = k.split(":")
+  if parts.size < 3 then k else parts[0] + ":" + parts.drop(2).join(":")
