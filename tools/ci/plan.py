@@ -5,11 +5,14 @@
 # <reach> is what the change can touch, as
 # tools/ci/changes.sh sorts it: docs, ext or full.
 # <level> is how far the run goes:
-#   pr     Linux on x64 alone, for a pull request. The
-#          tool may come from the cache
-#   all    the seven targets, before a merge and for
-#          main and a tag
-#   none   nothing: the commit was tested as it is
+#   pr      Linux on x64 alone, for a pull request.
+#           The tool may come from the cache
+#   all     the seven targets: in the merge queue,
+#           for a tag, and for a push to main that
+#           did not come through the queue
+#   tested  for a push to main of a commit that the
+#           queue tested as it is: the tool alone, so
+#           that the cache has it for pull requests
 # The lines:
 #   tools     the targets of the job `tool`, as JSON
 #   suites    the targets and parts of `suite`
@@ -37,13 +40,13 @@ JOBS = ["tool", "suite", "archive", "checks", "docs", "internals",
 
 
 def plan(level, reach):
-    if level not in ("pr", "all", "none") or \
+    if level not in ("pr", "all", "tested") or \
             reach not in ("docs", "ext", "full"):
         raise SystemExit("plan: no such level or reach: %s %s"
                          % (level, reach))
     every = list(OS) if level == "all" else [FIRST]
-    if level == "none":
-        tools, suites, archives, run = [], [], [], []
+    if level == "tested":
+        tools, suites, archives, run = [FIRST], [], [], ["tool"]
     elif reach == "docs":
         # the pages need one tool to read their examples
         tools, suites, archives = [FIRST], [], []
@@ -103,7 +106,8 @@ def self_test():
     expect("all", "full", "skip", "docs")
     expect("all", "full", "suites", 14)
     expect("all", "full", "archives", 7)
-    expect("none", "full", "skip", " ".join(JOBS))
+    expect("tested", "full", "skip", " ".join(JOBS[1:]))
+    expect("tested", "docs", "tools", 1)
     return bad
 
 

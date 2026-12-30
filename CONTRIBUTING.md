@@ -39,7 +39,7 @@ sh tests/check-suite.sh
 sh compiler/check/scripts/check-outcomes.sh
 ```
 
-- `check-suite.sh std/json` runs one group. CI runs all of them on seven targets.
+- `check-suite.sh std/json` runs one group. CI tests a pull request on Linux x64, and all seven targets before it is merged.
 - A script compares with kept outcomes. When a change is meant, `--accept` writes the new ones; read them in the diff before you commit.
 - A change of the language changes its page under `docs/spec/`, the [syntax sheet](docs/syntax-sheet.md) and a test in the same commit.
 
