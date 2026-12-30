@@ -43,7 +43,7 @@ Each commit carries a line that says you may give the work under the project's l
 Signed-off-by: Your Name <you@example.com>
 ```
 
-`git commit -s` writes it. You keep your copyright, and there is no other agreement to sign.
+`git commit -s` writes it. CI looks for it in each commit of a pull request, with the address of the commit's author; `git rebase --signoff main` adds it afterwards. When a tool wrote the commit, its author is still the person who gives the work, and signs. You keep your copyright, and there is no other agreement to sign.
 
 ## Licenses
 

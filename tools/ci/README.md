@@ -15,6 +15,7 @@ The workflow is `.github/workflows/ci.yml`. Here are the scripts it calls. A gua
 | `internals` | Linux x64, in five parts | The checks of the compiler's libraries over whole trees of source, its growth and its memory, and the encoders against LLVM |
 | `shadow` | Linux x64, five tries | The native cases and the tests of the language with a shadow stack |
 | `speed` | Linux x64 | The instructions the compiler takes, against the approved counts |
+| `signoff` | Linux x64, for a pull request | Each commit has a `Signed-off-by` line of its author |
 | `all` | Linux x64 | Passes when each job passed that the change needs. A branch rule names this one |
 | `release` | Linux x64, for a tag `v*` | Makes a draft of a release with the seven archives and `SHA256SUMS` |
 
@@ -41,6 +42,7 @@ The base of a pull request sorts it, not the script that the pull request brings
 - `changes.sh` reads the names of the changed files and prints `docs`, `ext` or `full`.
 - `fmt.sh` fails when a source file is not in the layout of `sndl fmt`.
 - `internals.sh [part]` runs the checks of the job `internals`, all or one part.
+- `signoff.sh <base> [<head>]` looks for the line in each commit that the base does not have.
 - `shadow.sh [check]` says whether a Linux machine on x64 gives programs a shadow stack, and with `check` runs the native cases with it and without it, and the tests of the language. Not every runner has one: look for `shadow stack: TESTED` in the jobs `shadow`. Where it says `NOT TESTED`, a job that passed proves nothing about it.
 - `host.py` prints the target of the machine. `SNDL_HOST` overrides it.
 
