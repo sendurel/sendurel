@@ -29,6 +29,7 @@ pub fn read<T, U, ..R>(c: Shared<T>,
     f: T -> U ..R): U ..R
 pub fn update<T, ..R>(c: Shared<T>,
     f: T -> T ..R): () ..R
+pub fn exchange<T>(c: Shared<T>, x: T): T
 pub fn value<T>(c: Shared<T>): T
 pub fn same<T>(a: Shared<T>, b: Shared<T>)
     : Bool
@@ -36,12 +37,14 @@ pub fn same<T>(a: Shared<T>, b: Shared<T>)
 
 - `Shared(x)` builds a cell.
 - `read` calls `f` with the value. `update` stores `f` of the value. No other task sees a half-made change.
+- `exchange` stores `x` and gives the value before, in one step.
 - `value` gives a copy of the value.
 - `same` is true when the two are one cell.
 
 ```
 let hits = Shared(0)
 hits.update(n => n + 1)
+let before = hits.exchange(0)  // 1
 ```
 
 ## Weak
