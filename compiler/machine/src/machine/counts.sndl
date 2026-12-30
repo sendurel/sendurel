@@ -1,0 +1,1810 @@
+// compiler/machine/src/machine/counts.sndl
+// Counts on the machine: the pass `counts` of
+// sndl/passes places `hold` and `release` with
+// the answers of this machine (the policy), and
+// the lowering turns them into calls of
+// `sndl_inc` and `sndl_dec`. The last count calls
+// `rtFree` of the runtime.
+
+import sndl/form
+import sndl/form {
+  Atom, FArg, FClass, FLine, FModule, FType, FUnit, Lit, Pos, Val,
+}
+import sndl/passes
+import sndl/passes { Policy }
+import sndl/x64
+import sndl/x64 { Cond, Op, Size }
+
+/// Whether the machine keeps counts. Off, no
+/// line holds or releases, and every object
+/// lives to the end.
+pub let countsOn: Bool = true
+
+/// The program with its counts placed: the
+/// pass `counts` on every unit of every
+/// module, with this machine's policy, then
+/// the other passes unless `all` is false
+/// (`--no-passes`); `inline` reaches the
+/// functions of every module of the same
+/// package. A word of no known type
+/// that is surely an object (a given, a box)
+/// is first marked as one.
+pub fn countProgram(p0: Prog, all: Bool = true): Prog =
+  if not countsOn then return p0
+  var mods = p0.mods
+  for (mi, m0) in p0.mods.indexed
+    // nested units get the descriptors of the
+    // type variables they use
+    let m = passes.captureDescs(m0)
+    var us = m.units
+    for (n, u) in m.units.indexed
+      let v = u with (helds: heldTypes(p0, mi, u))
+      us[n] = markNew(p0, mi, markObjects(p0, mi, v))
+    mods[mi] = m with (units: us)
+  let p1 = lendParams(p0 with (mods: mods))
+  var out = mods
+  for (mi, m) in p1.mods.indexed
+    out[mi] = passes.firstRound(m, u => machinePolicy(p1, mi, u), all)
+  if all then
+    // `inline` reaches the functions of the
+    // other modules of the package
+    let lent = passes.packageLenders(out)
+    var grew = false
+    for (mi, m) in out.indexed
+      out[mi] = passes.optimizeRest(m, lent.get(m.pkg) orelse [:])
+      if out[mi].syms.size != m.syms.size then grew = true
+    // the entries the inlined lines brought get
+    // their targets
+    if grew then return withoutGivens(plainStores(plainReads(link(out))))
+  withoutGivens(plainStores(plainReads(p1 with (mods: out))))
+
+/// Whether the op `super` of these makes the Eq
+/// of an Ord, by `less` both ways.
+pub fn eqByOrd(p: Prog, mi: Int, u: FUnit, t: Str, args: List<Atom>): Bool =
+  if not t.startsWith("Eq<") or args.size != 1 then return false
+  let n = hintOf(p, mi, u, args[0])
+  n == "Ord" or n == ""
+
+// The types of a unit's values that name a type
+// variable, with what their values are held as.
+fn heldTypes(p: Prog, mi: Int, u: FUnit): List<(FType, FType)> =
+  var out: List<(FType, FType)> = []
+  for v in u.vals + u.slots
+    out = heldIn(p, mi, v.ty, out)
+  heldIn(p, mi, u.result, out)
+
+fn heldIn(p: Prog, mi: Int, t: FType, acc: List<(FType, FType)>)
+    : List<(FType, FType)> =
+  if not namesVar(t) or acc.any(h => h.0 == t) then return acc
+  match t
+    TNamed(_, _, _) => heldAdd(acc, t, heldForm(p, mi, t))
+    TTuple(_) => heldAdd(acc, t, heldForm(p, mi, t))
+    TBorrow(_) => heldAdd(acc, t, heldForm(p, mi, t))
+    _ => acc
+
+fn heldAdd(acc: List<(FType, FType)>, t: FType, h: FType)
+    : List<(FType, FType)> =
+  match h
+    TVar(_) => acc.push((t, h))
+    TTuple(_) => acc.push((t, h))
+    _ => acc
+
+fn namesVar(t: FType): Bool =
+  match t
+    TVar(_) => true
+    TNamed(_, args, _) => args.any(a => namesVar(a))
+    TTuple(items) => items.any(a => namesVar(a))
+    TBorrow(x) => namesVar(x)
+    _ => false
+
+// What `heldForm` gives for an object and for a
+// number.
+let objForm: FType = TFn([], TUnit, [], false)
+let numForm: FType = TUnit
+
+/// What a value of a type is held as, by the
+/// type alone: a type variable, a tuple of the
+/// two words of a pair, `objForm`, `numForm`,
+/// or unknown. A record of one field is its
+/// field (form/ltype.sndl, `lwClass`). `mi` is
+/// the module whose symbols the type names.
+pub fn heldForm(p: Prog, mi: Int, t: FType): FType = formOf(p, mi, t, [:], 0)
+
+fn formOf(p: Prog, mi: Int, t: FType, env: Map<Str, FType>, depth: Int)
+    : FType =
+  if depth > 8 then return objForm
+  match t
+    TVar(nm) => env.get(nm) orelse t
+    TTuple(items) =>
+      if items.isEmpty then return numForm
+      if items.size == 1 then return formOf(p, mi, items[0], env, depth + 1)
+      pairForm(partForms(p, mi, t, env, depth))
+    TBorrow(x) => formOf(p, mi, x, env, depth)
+    TInOut(x) => formOf(p, mi, x, env, depth)
+    TFn(_, _, _, _) => objForm
+    TUnit => numForm
+    TUnknown => TUnknown
+    TNamed(_, _, _) =>
+      match form.typeClass(p.mods[mi].syms, t)
+        Some(c) => return if c == CPtr then objForm else numForm
+        None => ()
+      match oneCase(p, mi, t, env, depth)
+        Some((pd, inner)) =>
+          let fields = pd.d.cases[0].fields
+          if fields.size == 1 then
+            return formOf(p, pd.mod, fields[0].ty, inner, depth + 1)
+          pairForm(partForms(p, mi, t, env, depth))
+        None =>
+          let d = declOfNamed(p, mi, t)
+          if d < 0 then TUnknown
+          else if heldOf(p.decls[d].d) == HEnum then numForm else objForm
+
+fn declOfNamed(p: Prog, mi: Int, t: FType): Int =
+  match t
+    TNamed(sy, _, _) =>
+      let syms = p.mods[mi].syms
+      if sy < 0 or sy >= syms.size then -1 else declNo(p, syms[sy])
+    _ => -1
+
+// The declaration of a record type with a field,
+// and what its type variables stand for.
+fn oneCase(p: Prog, mi: Int, t: FType, env: Map<Str, FType>, depth: Int)
+    : Option<(PDecl, Map<Str, FType>)> =
+  let d = declOfNamed(p, mi, t)
+  if d < 0 then return None
+  let pd = p.decls[d]
+  if pd.d.cases.size != 1 or pd.d.cases[0].fields.isEmpty then return None
+  var inner: Map<Str, FType> = [:]
+  match t
+    TNamed(_, args, _) =>
+      for (i, v) in pd.d.tvars.indexed
+        if i < args.size then
+          inner = inner with [v: formOf(p, mi, args[i], env, depth + 1)]
+    _ => ()
+  Some((pd, inner))
+
+// What the two items or fields of a type are
+// held as; none for a type of another number.
+fn partForms(p: Prog, mi: Int, t: FType, env: Map<Str, FType>, depth: Int)
+    : Option<(FType, FType)> =
+  if depth > 8 then return None
+  match t
+    TTuple(items) =>
+      if items.size == 1 then return partForms(p, mi, items[0], env, depth + 1)
+      if items.size != 2 then return None
+      Some((formOf(p, mi, items[0], env, depth + 1),
+        formOf(p, mi, items[1], env, depth + 1)))
+    TBorrow(x) => partForms(p, mi, x, env, depth)
+    TInOut(x) => partForms(p, mi, x, env, depth)
+    TNamed(_, _, _) =>
+      match oneCase(p, mi, t, env, depth)
+        Some((pd, inner)) =>
+          let fs = pd.d.cases[0].fields
+          if fs.size == 1 then
+            return partForms(p, pd.mod, fs[0].ty, inner, depth + 1)
+          if fs.size != 2 then return None
+          Some((formOf(p, pd.mod, fs[0].ty, inner, depth + 1),
+            formOf(p, pd.mod, fs[1].ty, inner, depth + 1)))
+        None => None
+    _ => None
+
+// Two words, each no pair itself, or an object.
+fn pairForm(parts: Option<(FType, FType)>): FType =
+  match parts
+    Some((a, b)) =>
+      if a is TTuple(_) or b is TTuple(_) then objForm else TTuple([a, b])
+    None => objForm
+
+/// Boxes rdi and rsi, a result of class `c`
+/// whose counts the box takes: the box of a
+/// value of the type `t`. A word of generic code
+/// (CWord) is an object as the type says, or the
+/// descriptor of its variable. The box in rax.
+pub fn boxResult(ux: Ux, s: !S, out: !List<MItem>, c: FClass, t: FType) =
+  let parts = partForms(ux.p, ux.mi, t, [:], 0).get orelse (TUnknown, TUnknown)
+  var mk = boxMaskOf(c)
+  for (i, x) in [parts.0, parts.1].indexed
+    let isObj = x is TFn(_, _, _, _) or x is TTuple(_)
+    if partCls(c, i) == CWord and isObj then mk = mk | (1 << i)
+  boxMasked(!s, !out, mk, true)
+  for (i, x) in [parts.0, parts.1].indexed
+    if partCls(c, i) == CWord then descBoxBit(ux, !s, !out, x, i, true)
+
+/// The type variable whose value a value of a
+/// type is: `T` for `T`, and for a record of
+/// one field that is held as it. "" for any
+/// other type. `mi` is the module whose symbols
+/// the type names.
+pub fn heldVar(p: Prog, mi: Int, t: FType): Str =
+  match t
+    TVar(nm) => nm
+    TNamed(sy, args, _) =>
+      if sy < 0 or sy >= p.mods[mi].syms.size then return ""
+      let k = heldParam(p, p.mods[mi].syms[sy])
+      if k < 0 or k >= args.size then "" else heldVar(p, mi, args[k])
+    _ => ""
+
+/// The place of the type parameter whose value
+/// a value of the type `e` is, as `heldVar`
+/// says, or -1.
+pub fn heldParam(p: Prog, e: form.Sym): Int =
+  let d = declNo(p, e)
+  if d < 0 then return -1
+  let pd = p.decls[d]
+  if pd.d.tvars.isEmpty or pd.d.cases.size != 1
+      or heldOf(pd.d) != HField then return -1
+  let nm = heldVar(p, pd.mod, pd.d.cases[0].fields[0].ty)
+  if nm == "" then return -1
+  for (i, v) in pd.d.tvars.indexed
+    if v == nm then return i
+  -1
+
+// A `new` of an empty set or list, or of a set
+// of a list's items, names the descriptor of
+// its items after `@` in its text: `@0`, `@1`
+// by the class of the item type, `@vN` value N
+// (the unit's descriptor of a type variable).
+fn markNew(p: Prog, mi: Int, u: FUnit): FUnit =
+  var blocks = u.blocks
+  var changed = false
+  for (b, blk) in u.blocks.indexed
+    var lines = blk.lines
+    for (i, l) in blk.lines.indexed
+      match l
+        LBind(how, v, x, xs, at) =>
+          match x
+            VOp(w, t, args) =>
+              if w == "new" and v >= 0 and v < u.vals.size
+                  and ["Set", "Set.empty", "List", "List.empty"].has(t) then
+                let d = itemDesc(p, mi, u, u.vals[v].ty)
+                lines[i] = LBind(how, v, VOp(w, t + "@" + d, args), xs, at)
+                changed = true
+              else if w == "new" and v >= 0 and v < u.vals.size
+                  and (t == "Array" or t == "Array.from") then
+                // and how the items are held, after `#`
+                let d = itemDesc(p, mi, u, u.vals[v].ty)
+                let k = itemKey(p.mods[mi], u.vals[v].ty)
+                let c = if k == "" then -1 else itemCode(k)
+                lines[i] = LBind(how, v, VOp(w, "{t}#{c}@{d}", args), xs, at)
+                changed = true
+            _ => ()
+        _ => ()
+    blocks[b] = blk with (lines: lines)
+  if changed then u with (blocks: blocks) else u
+
+/// How an array holds the items of a type, by its
+/// key: 0 a word each, else packed as C has it
+/// (runtime, array.sndl).
+pub fn itemCode(key: Str): Int =
+  match key
+    "std/core:I8" => 1
+    "std/core:U8" => 2
+    "std/core:Bool" => 2
+    "std/core:I16" => 3
+    "std/core:U16" => 4
+    "std/core:I32" => 5
+    "std/core:CInt" => 5
+    "std/core:U32" => 6
+    "std/core:Char" => 6
+    "std/core:F32" => 7
+    _ => 0
+
+// The key of the item type of `Array<T>`: "" for
+// a type variable, whose descriptor says how it is
+// held.
+fn itemKey(m: FModule, t: FType): Str =
+  match t
+    TNamed(_, targs, _) =>
+      if targs.isEmpty then return ":?"
+      match targs[0]
+        TNamed(sy, _, _) =>
+          if sy >= 0 and sy < m.syms.size then
+            m.syms[sy].pkg + ":" + m.syms[sy].name
+          else ":?"
+        TVar(_) => ""
+        _ => ":?"
+    _ => ":?"
+
+// The descriptor of the items of a type
+// `C<T>`, as `markNew` writes it.
+fn itemDesc(p: Prog, mi: Int, u: FUnit, t: FType): Str =
+  match t
+    TNamed(_, targs, _) =>
+      if targs.isEmpty then return "1"
+      // a record of one field is held as its field
+      match heldForm(p, mi, targs[0])
+        TUnit => "0"
+        TVar(nm) =>
+          let d = passes.descOf(u, TVar(nm))
+          if d >= 0 then "v{d}" else "1"
+        _ => "1"
+    _ => "1"
+
+/// The text of a `new` and the descriptor of
+/// its items, as `markNew` wrote them.
+pub fn newDesc(t: Str): (Str, Atom) =
+  let at = t.indexOf("@") orelse -1
+  if at < 0 then return (t, ALit(Lit("desc", "")))
+  let d = t[at + 1..]
+  let base = t[0..at]
+  if d.startsWith("v") then
+    return (base, AVal(d[1..].parseInt orelse 0))
+  (base, ALit(Lit("desc", d)))
+
+// The values of a unit whose class is a word
+// but which are objects: a given made, a given
+// of the runtime, a block's value captured.
+// Their class becomes `ptr`.
+fn markObjects(p: Prog, mi: Int, u0: FUnit): FUnit =
+  var u = u0
+  var vals = u.vals
+  var changed = false
+  for b in u.blocks
+    for l in b.lines
+      match l
+        LBind(_, v, x, _, _) =>
+          if v >= 0 and v < vals.size and vals[v].cls == CWord
+              and isObjectVal(p, mi, x) then
+            vals[v] = vals[v] with (cls: CPtr)
+            changed = true
+        _ => ()
+  if changed then u0 with (vals: vals) else u0
+
+fn isObjectVal(p: Prog, mi: Int, x: Val): Bool =
+  match x
+    VCall(f, _) =>
+      match f
+        ASym(sy) =>
+          match target(p, mi, sy)
+            TgGiven(_) => true
+            TgHostGiven(_) => true
+            // a call whose result the checker
+            // left untyped, as a default of a
+            // field: the class of its unit
+            TgUnit(cu) => unitAt(p, cu).cls == CPtr
+            _ => false
+        _ => false
+    VOp(w, _, _) => ["given", "super", "captured"].has(w)
+    VAtom(a) =>
+      match a
+        ASym(sy) =>
+          match target(p, mi, sy)
+            TgGiven(_) => true
+            TgHostGiven(_) => true
+            _ => false
+        _ => false
+    _ => false
+
+// ---- the policy ----
+
+/// The answers of this machine for a unit of
+/// module `mi`.
+pub fn machinePolicy(p: Prog, mi: Int, u: FUnit): Policy =
+  let hosts = hostGivens(p, mi, u)
+  Policy(
+    v => keepsOf(p, mi, u, hosts, v),
+    v => freshOf(p, mi, v),
+    v => runsCodeOf(p, mi, u, v),
+    a => elemFreshOf(p, mi, u, a),
+    s => symCounted(p, mi, s),
+    v => dropClsOf(p, mi, u, hosts, v),
+    n => false,
+    p.mods[mi].pkg == rtPkg and not passes.takesResume(u),
+  )
+
+/// The package of the runtime: its functions
+/// read their parameters.
+pub let rtPkg: Str = "sndl/runtime"
+
+fn allOf(n: Int, b: Bool): List<Bool> = List.repeat(b, n)
+
+// The first of n is kept, the others lent.
+fn firstOf(n: Int): List<Bool> =
+  if n < 1 then [] else [true] + List.repeat(false, n - 1)
+
+// The values of a unit that are givens of the
+// runtime made here, by their keys.
+fn hostGivens(p: Prog, mi: Int, u: FUnit): Map<Int, Str> =
+  var out: Map<Int, Str> = [:]
+  for b in u.blocks
+    for l in b.lines
+      match l
+        LBind(_, v, x, _, _) =>
+          if v >= 0 then
+            match x
+              VCall(f, _) =>
+                match f
+                  ASym(sy) =>
+                    match target(p, mi, sy)
+                      TgHostGiven(k) => out = out with [v: k]
+                      _ => ()
+                  _ => ()
+              VOp(w, t, _) =>
+                if w == "given" then
+                  out = out with [v: if t.contains(":") then t
+                    else "std/core:" + t]
+              VAtom(a) =>
+                match a
+                  ASym(sy) =>
+                    match target(p, mi, sy)
+                      TgHostGiven(k) => out = out with [v: k]
+                      _ => ()
+                  _ => ()
+              _ => ()
+        _ => ()
+  out
+
+fn keepsOf(p: Prog, mi: Int, u: FUnit, hosts: Map<Int, Str>, v: Val)
+    : List<Bool> =
+  let n = form.valAtoms(v).size
+  match v
+    VCall(f, args) => [false] + callKeeps(p, mi, u, f, args)
+    VDot(recv, name, args) =>
+      [false] + dotKeeps(p, mi, hosts, recv, name, args)
+    VMake(_, _) => allOf(n, true)
+    VUpdate(recv, _, _) =>
+      match atomClass(u, recv)
+        CPair(_, _) => [true, true]
+        _ => [false, true]
+    VOp(w, t, args) => opKeeps(p, mi, u, w, t, args)
+    _ => allOf(n, false)
+
+// The arguments of a call that it keeps.
+fn callKeeps(p: Prog, mi: Int, u: FUnit, f: Atom, args: List<FArg>)
+    : List<Bool> =
+  match f
+    ASym(sy) =>
+      match target(p, mi, sy)
+        TgUnit(cu) =>
+          if modOf(p, cu).pkg == rtPkg then allOf(args.size, false)
+          else passes.unitKeeps(unitAt(p, cu), args)
+        TgBuiltin(k) => builtinKeeps(p, mi, u, k, args)
+        TgExtern(_, _) => allOf(args.size, false)
+        // the hidden arguments of an operation are
+        // lent, as those of a function
+        TgOp(_, _) => args.map(a => not a.name.startsWith("$"))
+        // a given made with its needs, a case: each
+        // argument kept
+        _ => allOf(args.size, true)
+    AVal(x) =>
+      // a function value: a parameter `&T` is
+      // lent
+      var ps: List<FType> = []
+      if x >= 0 and x < u.vals.size then
+        match u.vals[x].ty
+          TFn(xs, _, _, _) => ps = xs
+          _ => ()
+      var out: List<Bool> = []
+      for (i, a) in args.indexed
+        var lent = false
+        if i < ps.size then
+          match ps[i]
+            TBorrow(_) => lent = true
+            TInOut(_) => lent = true
+            _ => ()
+        out .= push(not lent)
+      out
+    _ => allOf(args.size, true)
+
+// The function of the runtime a builtin runs,
+// or -1.
+fn builtinUnit(p: Prog, mi: Int, u: FUnit, k: Str, args: List<FArg>): Int =
+  let cu = p.unitIx.get(k) orelse -1
+  let hint = if args.isEmpty then "" else hintOf(p, mi, u, args[0].a)
+  let rf = builtinRtHint(p, k, cu, hint)
+  if rf == "" then return -1
+  p.unitIx.get("sndl/runtime:" + rf) orelse -1
+
+/// Whether a builtin is `get` or `set` of a key
+/// path. Core has one `set`, so its key names no
+/// type.
+pub fn isKeyPathFn(k: Str): Bool =
+  k == "std/core:KeyPath.get" or k == "std/core:set"
+    or k == "std/core:KeyPath.set"
+
+fn builtinKeeps(p: Prog, mi: Int, u: FUnit, k: Str, args: List<FArg>)
+    : List<Bool> =
+  // a test of a bug calls its block; the
+  // others the machine does inline read
+  if k == "std/test:expectBug" then return allOf(args.size, true)
+  // a key path is read; what its function takes
+  // is given to it
+  if isKeyPathFn(k) then
+    return args.indexed.map(((i, _)) => i > 0)
+  let ru = builtinUnit(p, mi, u, k, args)
+  if ru < 0 then return allOf(args.size, false)
+  let cu = p.unitIx.get(k) orelse -1
+  // the place of each argument among the
+  // parameters of core's declaration, which
+  // the runtime's function takes in order
+  var at: List<Int> = []
+  if cu >= 0 then at = paramPlaces(unitAt(p, cu), args)
+  else
+    var i = 0
+    while i < args.size
+      at .= push(i)
+      i += 1
+  let kept = rtKept(unitName(p, ru))
+  var out: List<Bool> = []
+  for i in at
+    out .= push(rtParamKeeps(kept, i))
+  out
+
+// The name of a unit of the program: its own,
+// else its symbol's.
+fn unitName(p: Prog, un: Int): Str =
+  let u = unitAt(p, un)
+  if u.name != "" then return u.name
+  let m = modOf(p, un)
+  if u.sym >= 0 and u.sym < m.syms.size then m.syms[u.sym].name else ""
+
+// Whether the runtime's function keeps its
+// parameter `i`: by its table; it reads the
+// others.
+fn rtParamKeeps(kept: List<Int>, i: Int): Bool =
+  i >= 0 and kept.has(i)
+
+/// The functions of the runtime that keep an
+/// argument whose type is a word: the places
+/// of the arguments they keep. A function of
+/// the runtime otherwise reads its words.
+pub fn rtKept(name: Str): List<Int> =
+  match name
+    "rtListConcat" => [0, 1]
+    "rtConcatOwn" => [0]
+    "rtCopyOwn" => [0]
+    "rtListWith" => [2]
+    "rtListWithOwn" => [0, 2]
+    "rtListSliceOwn" => [0]
+    "rtArrOf" => [0]
+    "rtArrStore" => [0, 2]
+    "rtArrStoreIn" => [2]
+    "bListWithRoom" => [0]
+    "bMathAxpyOwn" => [0]
+    "bMathAxpyInOwn" => [0]
+    "bMathScaleOwn" => [0]
+    "rtListSliceFromOwn" => [0]
+    "rtStrSliceFromOwn" => [0]
+    "rtBytesSliceFromOwn" => [0]
+    "rtMapWith" => [1, 2]
+    "rtMapWithOwn" => [0, 1, 2]
+    "rtSetAddKeep" => [0]
+    "rtSetRemoveKeep" => [0]
+    "rtMapRemoveKeep" => [0]
+    "rtBytesWithOwn" => [0]
+    "rtCaptured" => [1]
+    "rtProvide" => [0]
+    // the value goes to the block that waits, and
+    // the two types are dropped before the call
+    "bResume" => [1, 2, 3]
+    // where a task waits, so that a cancel there
+    // finds nothing of its caller's to drop
+    "bTimeSleep" => [0]
+    "bTimeout" => [0]
+    "bSyncSend" => [1]
+    _ => []
+
+/// The function of the runtime that a table of
+/// a given calls for one that keeps some of
+/// its words (rtKept): it counts them first,
+/// as code that calls through a table lends
+/// them. "" when the function keeps none.
+pub fn lentMethod(name: Str): Str =
+  match name
+    "rtListConcat" => "rtListConcatLent"
+    "rtListWith" => "rtListWithLent"
+    "rtListWithOwn" => "rtListWithLent"
+    "rtArrStore" => "rtArrStoreLent"
+    "rtMapWith" => "rtMapWithLent"
+    "rtMapWithOwn" => "rtMapWithLent"
+    "rtBytesWithOwn" => "rtBytesWithLent"
+    _ => ""
+
+/// The place of each argument among the
+/// parameters of a unit: by name, else in
+/// order; -1 for none.
+pub fn paramPlaces(k: FUnit, args: List<FArg>): List<Int> =
+  var names: List<Str> = []
+  for fp in k.params
+    names .= push(if fp.isSlot then k.slots[fp.n].name else k.vals[fp.n].name)
+  var used: List<Bool> = List.repeat(false, names.size)
+  var out: List<Int> = List.repeat(-1, args.size)
+  for (j, a) in args.indexed
+    if a.name != "" then
+      for (i, nm) in names.indexed
+        if not used[i] and nm == a.name then
+          out[j] = i
+          used[i] = true
+          break
+  for (j, a) in args.indexed
+    if a.name == "" then
+      for (i, nm) in names.indexed
+        if not used[i] then
+          out[j] = i
+          used[i] = true
+          break
+  out
+
+// The arguments of a dot call that it keeps:
+// a member of a given of the runtime by its
+// function; any other member reads them (a
+// clause lends its parameters).
+fn dotKeeps(p: Prog, mi: Int, hosts: Map<Int, Str>, recv: Atom,
+            name: Str, args: List<FArg>): List<Bool> =
+  let k = hostKey(p, mi, hosts, recv)
+  // a provider that is not known here is lent
+  // its arguments, and so is an object of a type
+  // of the host (a file, a reader, a writer, a
+  // process), which the runtime or the program
+  // made (callDot)
+  if k == "" then return allOf(args.size, false)
+  let rf = hostMethod(k, name)
+  if rf == "" then return allOf(args.size, hostPkg(k))
+  let ru = p.unitIx.get("sndl/runtime:" + rf) orelse -1
+  if ru < 0 then return allOf(args.size, false)
+  let kept = rtKept(unitName(p, ru))
+  var out: List<Bool> = []
+  for (i, a) in args.indexed
+    out .= push(rtParamKeeps(kept, i))
+  out
+
+// The key of a given of the runtime, or "".
+fn hostKey(p: Prog, mi: Int, hosts: Map<Int, Str>, recv: Atom): Str =
+  match recv
+    ASym(sy) =>
+      match target(p, mi, sy)
+        TgHostGiven(hk) => hk
+        _ => ""
+    AVal(r) => hosts.get(r) orelse ""
+    _ => ""
+
+// Whether a key or a package is one whose
+// objects the runtime makes.
+fn hostPkg(k: Str): Bool =
+  k.startsWith("std/fs:") or k.startsWith("std/os:")
+    or k.startsWith("std/io:")
+    or k.startsWith("std/process:")
+
+/// Whether an atom is a provider: a value
+/// whose type is an effect.
+pub fn effectAtom(p: Prog, mi: Int, u: FUnit, a: Atom): Bool =
+  match a
+    AVal(r) =>
+      if r < 0 or r >= u.vals.size then return false
+      let ty = match u.vals[r].ty
+        TBorrow(t) => t
+        t => t
+      match ty
+        TNamed(sy, _, _) =>
+          let m = p.mods[mi]
+          if sy < 0 or sy >= m.syms.size then return false
+          let d = declNo(p, m.syms[sy])
+          d >= 0 and p.decls[d].d.kind is DEffect
+        _ => false
+    _ => false
+
+/// Whether an atom is of a type of the host (a
+/// file, a reader, a process). The methods of an
+/// object that the runtime made own their
+/// arguments; one of the program lends them.
+pub fn hostObjectAtom(p: Prog, mi: Int, u: FUnit, a: Atom): Bool =
+  hostObject(p, mi, u, a)
+
+fn hostObject(p: Prog, mi: Int, u: FUnit, a: Atom): Bool =
+  match a
+    AVal(r) =>
+      if r < 0 or r >= u.vals.size then return false
+      let ty = match u.vals[r].ty
+        TBorrow(t) => t
+        t => t
+      match ty
+        TNamed(sy, _, _) =>
+          let m = p.mods[mi]
+          if sy < 0 or sy >= m.syms.size then return false
+          let e = m.syms[sy]
+          hostPkg(e.pkg + ":")
+        _ => false
+    _ => false
+
+fn opKeeps(p: Prog, mi: Int, u: FUnit, w: Str, t: Str, args: List<Atom>)
+    : List<Bool> =
+  let n = args.size
+  match w
+    "list" => allOf(n, true)
+    "push" => allOf(n, true)
+    "tuple" => allOf(n, true)
+    "keypath" => allOf(n, true)
+    "arm" => allOf(n, true)
+    // the last of an odd number is the Ord, of
+    // which the map holds a count of its own
+    // (keepOrd)
+    "map" => List.repeat(true, n - n % 2) + List.repeat(false, n % 2)
+    "cons" => allOf(n, true)
+    "captured" => allOf(n, true)
+    "given" => allOf(n, true)
+    // the Eq made of an Ord holds it; else a
+    // member is called, which reads it
+    "super" => allOf(n, eqByOrd(p, mi, u, t, args))
+    "handle" => allOf(n, true)
+    // the runtime's makers read what they are
+    // given (rtSetOf, rtBytesOf, rtStrOfChars);
+    // rtSharedNew counts its value itself
+    // but an array takes the list of its items
+    "new" => allOf(n, t.startsWith("Array.from"))
+    "coerce" => allOf(n, true)
+    "show" => allOf(n, true)
+    // text grows in place (rtConcatOwn): the
+    // first part is kept
+    "strcat" => firstOf(n)
+    "lcat" =>
+      let tn = if n > 0 then hintOf(p, mi, u, args[0]) else ""
+      if tn == "Str" or tn == "Bytes" then firstOf(n) else allOf(n, true)
+    // a slice of a list keeps the list
+    // (rtListSliceOwn), and `s[a..]` the text
+    "slice" =>
+      if sliceOwns(p, mi, u, args) then firstOf(n)
+      else allOf(n, false)
+    _ => allOf(n, false)
+
+/// Whether the result of a value comes with a
+/// count of its own (the machine's policy).
+pub fn freshVal(p: Prog, mi: Int, u: FUnit, v: Val): Bool =
+  freshOf(p, mi, v)
+
+fn freshOf(p: Prog, mi: Int, v: Val): Bool =
+  match v
+    // the defaults of Ord give back a parameter
+    // they were lent, and their descriptors are 0
+    VDot(_, name, _) => not (name == "larger" or name == "smaller")
+    VCall(f, args) =>
+      match f
+        ASym(sy) =>
+          match target(p, mi, sy)
+            TgBuiltin(k) =>
+              // what a secret holds is the secret's
+              // own. `value` of a Shared comes with a
+              // count: the cell may be another
+              // thread's to change
+              if k == "std/crypto:held" then return false
+              true
+            _ => true
+        _ => true
+    // the value it was lent, once it is checked
+    VOp(w, _, _) => w != "refine"
+    _ => true
+
+// Whether a value may run code of the program:
+// a call, but a function of the runtime given
+// no function, no given and no object (the
+// rule "no native calls back" of the
+// Compilation model), and core's `push`, which
+// is `xs + [x]`.
+fn runsCodeOf(p: Prog, mi: Int, u: FUnit, v: Val): Bool =
+  match v
+    VCall(f, args) =>
+      match f
+        ASym(sy) =>
+          let tg = target(p, mi, sy)
+          let plain = match tg
+            TgBuiltin(k) =>
+              k != "std/test:expectBug" and k != "std/test:testCase"
+                and not isResume(k)
+                and builtinUnit(p, mi, u, k, args) >= 0
+            TgUnit(cu) =>
+              if isQuiet(p, mi, cu, 4) then return false
+              let m = p.mods[mi]
+              sy >= 0 and sy < m.syms.size and m.syms[sy].pkg == "std/core"
+                and m.syms[sy].name == "push"
+                and (m.syms[sy].on == "" or m.syms[sy].on == "List")
+            _ => false
+          if not plain then return true
+          for a in args
+            if a.name.startsWith("$g") then return true
+            match a.a
+              AVal(x) =>
+                if x < 0 or x >= u.vals.size then return true
+                if u.vals[x].ty is TFn(_, _, _, _) then return true
+                if u.vals[x].cls == CWord then return true
+              ALit(_) => ()
+              _ => return true
+          false
+        _ => true
+    _ => runsOf(v)
+
+// Whether a function only builds a value, as the
+// default of a field does: one block that makes
+// data and lists, and calls at most other such
+// functions, `deep` levels down. Only one of the
+// module itself is looked into: the object of a
+// module is kept while the bodies of others change.
+fn isQuiet(p: Prog, mi: Int, cu: Int, deep: Int): Bool =
+  if p.unitMod[cu] != mi or deep == 0 then return false
+  let u = unitAt(p, cu)
+  if u.blocks.size != 1 or not u.captures.isEmpty or not u.slots.isEmpty
+      then return false
+  for l in u.blocks[0].lines
+    match l
+      LBind(_, _, v, xs, _) =>
+        if not form.exitsEmpty(xs) or not quietVal(p, mi, v, deep) then
+          return false
+      LHold(_, _) => ()
+      // a default is given the fields before it, and
+      // the record that is made holds them too, so
+      // this is never the last count
+      LRelease(_, _) => if not u.name.contains("#") then return false
+      LJump(_, _, _) => ()
+      _ => return false
+  true
+
+fn quietVal(p: Prog, mi: Int, v: Val, deep: Int): Bool =
+  match v
+    VAtom(_) => true
+    VMake(_, _) => true
+    VField(_, _) => true
+    VOp(w, _, _) => w == "list" or w == "tuple" or w == "const"
+    VCall(f, _) =>
+      match f
+        ASym(sy) =>
+          match target(p, mi, sy)
+            TgUnit(cu) => isQuiet(p, mi, cu, deep - 1)
+            _ => false
+        _ => false
+    _ => false
+
+/// Whether a function of core is `resume` of a
+/// kept continuation, which runs its block.
+pub fn isResume(k: Str): Bool =
+  k.startsWith("std/core:") and lastName(k) == "resume"
+
+fn runsOf(v: Val): Bool =
+  match v
+    VCall(_, _) => true
+    VDot(_, _, _) => true
+    VOp(w, _, _) => ["handle", "new", "format", "refine"].has(w)
+    _ => false
+
+// Whether a `for` gives each element with a
+// count of its own: a generator's (its
+// `yield` keeps the value); a list's items are
+// read where they are.
+fn elemFreshOf(p: Prog, mi: Int, u: FUnit, a: Atom): Bool =
+  match a
+    ALit(_) => return false
+    _ => ()
+  var m = mi
+  var ty = TUnknown
+  match a
+    AVal(n) => if n >= 0 and n < u.vals.size then ty = u.vals[n].ty
+    ASym(sy) =>
+      match target(p, mi, sy)
+        TgGlobal(g) =>
+          ty = unitAt(p, g).result
+          m = p.unitMod[g]
+        _ => ()
+    _ => ()
+  if ty is TBorrow(t) then ty = t
+  match ty
+    TNamed(sy, _, _) =>
+      let md = p.mods[m]
+      if sy >= 0 and sy < md.syms.size then
+        let e = md.syms[sy]
+        if e.pkg == "std/core" and ["Range", "Str", "Chars", "Bytes", "List",
+            "Set", "Map", "Array"].has(e.name) then return false
+    _ => ()
+  true
+
+// Whether an entry as a value is an object
+// with a count: a module value of a class
+// with one. A function, a given, a case is
+// static or a number.
+fn symCounted(p: Prog, mi: Int, s: Int): Bool =
+  match target(p, mi, s)
+    TgGlobal(g) =>
+      let c = unitAt(p, g).cls
+      match c
+        CWord => false
+        // a value of two words, as `C("", s)`,
+        // has a count for each word that is one
+        CPair(a, b) => objBit(a) or objBit(b)
+        _ => form.isCounted(c)
+    _ => false
+
+// The class of a result a line throws away.
+fn dropClsOf(p: Prog, mi: Int, u: FUnit, hosts: Map<Int, Str>, v: Val)
+    : FClass =
+  match v
+    // a store into an array gives back the array
+    VDot(recv, "store", _) =>
+      if hostMethod(hostKey(p, mi, hosts, recv), "store") == "rtArrStore" then
+        CPtr
+      else CUnit
+    VCall(f, args) =>
+      match f
+        ASym(sy) =>
+          match target(p, mi, sy)
+            TgUnit(cu) => known(unitAt(p, cu).cls)
+            TgBuiltin(k) =>
+              let cu = p.unitIx.get(k) orelse -1
+              if cu < 0 then CUnit
+              else if builtinUnit(p, mi, u, k, args) < 0 then CUnit
+              else known(unitAt(p, cu).cls)
+            _ => CUnit
+        _ => CUnit
+    VMake(_, _) => CUnit
+    VOp(w, _, _) =>
+      if ["list", "push", "tuple", "map", "lcat", "cons", "strcat", "show", "format",
+          "slice", "withself", "keypath"].has(w) then CPtr else CUnit
+    _ => CUnit
+
+fn known(c: FClass): FClass =
+  match c
+    CWord => CUnit
+    CPair(a, b) => CPair(a, b)
+    _ => c
+
+// ---- what the policy reads of an atom ----
+
+fn atomClass(u: FUnit, a: Atom): FClass =
+  match a
+    AVal(n) => if n >= 0 and n < u.vals.size then u.vals[n].cls else CWord
+    _ => CWord
+
+// The name of an atom's type, as the
+// builtins' tables want it.
+/// Whether a `slice` keeps what it cuts: a
+/// slice of a list, which rtListSliceOwn does,
+/// and a text or Bytes cut at the front only
+/// (rtStrSliceFromOwn).
+pub fn sliceOwns(p: Prog, mi: Int, u: FUnit, args: List<Atom>): Bool =
+  if not countsOn or args.size < 2 then return false
+  let n = hintOf(p, mi, u, args[0])
+  n == "List" or args.size == 2 and (n == "Str" or n == "Bytes")
+
+fn hintOf(p: Prog, mi: Int, u: FUnit, a: Atom): Str =
+  match a
+    AVal(n) =>
+      if n < 0 or n >= u.vals.size then return ""
+      typeName(p.mods[mi], u.vals[n].ty)
+    ALit(l) =>
+      match l.kind
+        "str" => "Str"
+        "bytes" => "Bytes"
+        "int" => "Int"
+        _ => ""
+    // a module value: its declared type, in its own
+    // module
+    ASym(sy) =>
+      match target(p, mi, sy)
+        TgGlobal(g) => typeName(modOf(p, g), unitAt(p, g).result)
+        _ => ""
+    _ => ""
+
+fn typeName(m: FModule, t: FType): Str =
+  match t
+    TNamed(sy, _, _) =>
+      if sy >= 0 and sy < m.syms.size then m.syms[sy].name else ""
+    TBorrow(x) => typeName(m, x)
+    _ => ""
+
+fn namedType(p: Prog, mi: Int, u: FUnit, a: Atom, name: Str): Bool =
+  match a
+    AVal(n) =>
+      n >= 0 and n < u.vals.size and typeName(p.mods[mi], u.vals[n].ty) == name
+    _ => false
+
+fn lastName(k: Str): Str =
+  let colon = k.indexOf(":") orelse -1
+  let rest = if colon >= 0 then k[colon + 1..] else k
+  let parts = rest.split(".")
+  parts[parts.size - 1]
+
+// ---- descriptors ----
+
+/// The flag of a descriptor by its key: 1 when
+/// a value of the type is an object, as the
+/// runtime reads it. `:$0` and `:$1` are the
+/// descriptors of a flag alone.
+pub fn descFlag(p: Prog, key: Str): Int =
+  if key == ":$0" or key == ":()" then return 0
+  if key == ":$1" or key == ":?" then return 1
+  let colon = key.indexOf(":") orelse -1
+  let pkg = if colon >= 0 then key[0..colon] else ""
+  let name = if colon >= 0 then key[colon + 1..] else key
+  if pkg == "std/core" and ["Int", "I8", "I16", "I32", "I64", "U8", "U16",
+      "U32", "U64", "ISize", "USize", "F32", "F64", "Bool", "Char",
+      "Unit"].has(name) then return 0
+  let d = p.declIx.get(key) orelse -1
+  if d < 0 then return 1
+  match heldClass(p.decls[d].d.cls)
+    CPtr => 1
+    CWord => 1
+    _ => 0
+
+/// The key of the descriptor of a flag alone,
+/// for a literal `desc` of that text.
+pub fn descLitKey(text: Str): Str =
+  if text == "0" then ":$0" else if text == "1" then ":$1" else ":?"
+
+/// A literal descriptor for the values of an
+/// atom: whether they are objects, by its
+/// class; the unit's own descriptor for a
+/// type variable.
+pub fn descAtomOf(ux: Ux, a: Atom): Atom =
+  match a
+    AVal(n) =>
+      if n >= 0 and n < ux.u.vals.size then
+        let v = ux.u.vals[n]
+        match v.cls
+          CWord =>
+            let d = passes.descOf(ux.u, v.ty)
+            if d >= 0 then return AVal(d)
+            return ALit(Lit("desc", ""))
+          _ => ()
+    _ => ()
+  let c = atomCls(ux, a)
+  ALit(Lit("desc", if objBit(c) then "1" else "0"))
+
+// Whether a value of a class is an object where it
+// is held as one word.
+fn objBit(c: FClass): Bool =
+  match c
+    CPtr => true
+    CPair(_, _) => true
+    CWide(_) => true
+    _ => false
+
+// ---- masks ----
+
+/// The bits of the mask of a new object whose
+/// words after the header (from word `first`)
+/// hold the atoms, one word each: a word that
+/// holds an object. A word of a type variable
+/// is added by `orDescBits`.
+pub fn atomMask(ux: Ux, atoms: List<Atom>, first: Int): Int =
+  var m = 0
+  for (j, a) in atoms.indexed
+    let b = first + j
+    if b < 15 and objBit(atomCls(ux, a)) then m = m | (1 << b)
+  m
+
+/// The mask of words 15 and on of a wide
+/// object in rax (the word before its header),
+/// for the atoms that hold objects. rax is
+/// kept.
+pub fn wideMask(ux: Ux, s: !S, out: !List<MItem>, atoms: List<Atom>,
+                first: Int) =
+  var m = 0
+  for (j, a) in atoms.indexed
+    let b = first + j
+    if b >= 15 and b < 79 and objBit(atomCls(ux, a)) then m = m | (1 << (b - 15))
+  orWide(s, !out, m)
+
+/// Adds bits to the mask of words 15 and on of
+/// the wide object in rax. rax is kept.
+pub fn orWide(s: S, out: !List<MItem>, m: Int) =
+  if m == 0 then return
+  ins(s, !out, Mov, [reg(11), imm(m)])
+  ins(s, !out, Or, [mem(0, -8), reg(11)])
+
+/// Adds to the mask of the object in rax the
+/// bits of the atoms of a type variable, by
+/// the flag of its descriptor. rax is kept.
+pub fn orDescBits(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                  atoms: List<Atom>, first: Int) =
+  for (j, a) in atoms.indexed
+    let b = first + j
+    match a
+      AVal(n) =>
+        if n >= 0 and n < ux.u.vals.size and ux.u.vals[n].cls == CWord then
+          let d = passes.descOf(ux.u, ux.u.vals[n].ty)
+          if d >= 0 then orWordFlag(!s, !out, d, b)
+      _ => ()
+
+/// Bit 0 of the mask of a new list in rax:
+/// set when its items are objects. rax is
+/// kept.
+pub fn listMask(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                atoms: List<Atom>) =
+  for a in atoms
+    if objBit(atomCls(ux, a)) then
+      ins(s, !out, Mov, [reg(11), imm(65536)])
+      ins(s, !out, Or, [mem(0, 0), reg(11)])
+      return
+  for a in atoms
+    match a
+      AVal(n) =>
+        if n >= 0 and n < ux.u.vals.size and ux.u.vals[n].cls == CWord then
+          let d = passes.descOf(ux.u, ux.u.vals[n].ty)
+          if d >= 0 then
+            orFlag(!s, !out, d, 16)
+            return
+      _ => ()
+
+/// Whether an atom is an object, as a word of 0
+/// or 1: known here, or by the descriptor of its
+/// type variable.
+pub fn objectFlag(ux: Ux, s: !S, out: !List<MItem>, a: Atom): WSrc =
+  if objBit(atomCls(ux, a)) or words(atomCls(ux, a)) == 2 then
+    return WSrc(SAtom(ALit(Lit("int", "1"))), 0)
+  match a
+    AVal(n) =>
+      if n >= 0 and n < ux.u.vals.size and ux.u.vals[n].cls == CWord then
+        let d = passes.descOf(ux.u, ux.u.vals[n].ty)
+        if d >= 0 then
+          let t = newTemp(!s)
+          let skip = newLabel(!s)
+          ins(s, !out, Mov, [reg(11), val(d, 0)])
+          ins(s, !out, Test, [reg(11), reg(11)])
+          ins(s, !out, Jcc(CE), [lbl(skip)])
+          ins(s, !out, Mov, [reg(11), mem(11, 16)])
+          label(!out, skip)
+          ins(s, !out, Mov, [tmp(t), reg(11)])
+          return WSrc(SLoc(LT(t), CWord), 0)
+    _ => ()
+  WSrc(SAtom(ALit(Lit("int", "0"))), 0)
+
+/// The value of a unit that is the descriptor
+/// of a type variable, or -1 (passes.descOf).
+pub fn descValOf(u: FUnit, t: FType): Int = passes.descOf(u, t)
+
+// The flag of descriptor value `d` shifted to
+// bit `sh`, or'ed into the header at [rax]. A
+// descriptor of 0 (a default member's) says
+// nothing.
+fn orFlag(s: !S, out: !List<MItem>, d: Int, sh: Int) =
+  orFlagAt(!s, !out, d, 0, sh)
+
+/// The bit of word `b` after the header of the
+/// object in rax, by the flag of descriptor `d`:
+/// in the header, or in the word before it for
+/// word 15 and on (wideMask).
+pub fn orWordFlag(s: !S, out: !List<MItem>, d: Int, b: Int) =
+  if b < 15 then orFlagAt(!s, !out, d, 0, 16 + b)
+  else if b < 79 then orFlagAt(!s, !out, d, -8, b - 15)
+
+fn orFlagAt(s: !S, out: !List<MItem>, d: Int, off: Int, sh: Int) =
+  let skip = newLabel(!s)
+  ins(s, !out, Mov, [reg(11), val(d, 0)])
+  ins(s, !out, Test, [reg(11), reg(11)])
+  ins(s, !out, Jcc(CE), [lbl(skip)])
+  ins(s, !out, Mov, [reg(11), mem(11, 16)])
+  ins(s, !out, Shl, [reg(11), imm(sh)])
+  ins(s, !out, Or, [mem(0, off), reg(11)])
+  label(!out, skip)
+
+// ---- the lowering ----
+
+/// `hold a`: a count more.
+pub fn holdAtom(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                a: Atom) =
+  countAtom(ux, !s, !out, !data, a, "sndl_inc")
+
+/// The mask of a given's object that holds `n`
+/// words after its table, each an object: a
+/// given or a descriptor.
+pub fn heldMask(n: Int): Int = (1 << ((if n < 14 then n else 14) + 1)) - 2
+
+/// `release a`: a count less; the last frees.
+pub fn releaseAtom(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                   a: Atom) =
+  countAtom(ux, !s, !out, !data, a, "sndl_dec")
+
+/// Adds what an atom holds to the keep of the
+/// call that takes the unit's place (tail.sndl).
+pub fn keepAtom(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                a: Atom) =
+  countAtom(ux, !s, !out, !data, a, "sndl_keep")
+
+fn countAtom(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, a: Atom,
+             routine: Str) =
+  if not countsOn then return
+  // fixed data has no count: a descriptor, or
+  // the table of a given that an instruction
+  // in place was handed and did not use
+  if fixedWord(ux, s, SAtom(a)) != "" then return
+  match a
+    AVal(n) =>
+      if n < 0 or n >= ux.u.vals.size then return
+      let v = ux.u.vals[n]
+      match v.cls
+        CPtr => countWord(s, !out, val(n, 0), routine)
+        CPair(c0, c1) =>
+          if objBit(c0) then countWord(s, !out, val(n, 0), routine)
+          else descCount(ux, !s, !out, c0, passes.pairPart(ux.u, v.ty, 0), val(n, 0),
+            routine)
+          if objBit(c1) then countWord(s, !out, val(n, 1), routine)
+          else descCount(ux, !s, !out, c1, passes.pairPart(ux.u, v.ty, 1), val(n, 1),
+            routine)
+        CWord =>
+          let obj = ux.exitObj.get(n) orelse -1
+          if obj >= 0 then
+            // the object of an exit's value, or 0
+            countWord(s, !out, tmp(obj), routine)
+            return
+          let d = passes.descOf(ux.u, v.ty)
+          if d < 0 then
+            // the pass counts a word of no type
+            // only when it is an object
+            countWord(s, !out, val(n, 0), routine)
+            return
+          let skip = newLabel(!s)
+          ins(s, !out, Mov, [reg(11), val(d, 0)])
+          ins(s, !out, Test, [reg(11), reg(11)])
+          ins(s, !out, Jcc(CE), [lbl(skip)])
+          ins(s, !out, Cmp, [mem(11, 16), imm(0)])
+          ins(s, !out, Jcc(CE), [lbl(skip)])
+          countWord(s, !out, val(n, 0), routine)
+          label(!out, skip)
+        _ => ()
+    ASym(_) =>
+      match atomCls(ux, a)
+        CPair(c0, c1) =>
+          // a module value of two words
+          for (w, c) in [c0, c1].indexed
+            if objBit(c) then
+              loadAtom(ux, !s, !out, !data, a, w, 11)
+              callSym(s, !out, routine)
+        CWide(_) => ()
+        _ =>
+          loadAtom(ux, !s, !out, !data, a, 0, 11)
+          callSym(s, !out, routine)
+    _ => ()
+
+// A word of a pair of a type variable: a
+// count by the flag of its descriptor, when
+// the unit has one (passes.partCounted).
+fn descCount(ux: Ux, s: !S, out: !List<MItem>, c: FClass, t: form.FType,
+             w: MOpnd, routine: Str) =
+  if c != CWord then return
+  let d = passes.descOf(ux.u, t)
+  if d < 0 then return
+  let skip = newLabel(!s)
+  ins(s, !out, Mov, [reg(11), val(d, 0)])
+  ins(s, !out, Test, [reg(11), reg(11)])
+  ins(s, !out, Jcc(CE), [lbl(skip)])
+  ins(s, !out, Cmp, [mem(11, 16), imm(0)])
+  ins(s, !out, Jcc(CE), [lbl(skip)])
+  countWord(s, !out, w, routine)
+  label(!out, skip)
+
+/// The mask bits of a box of a pair (rax)
+/// for its words of a type variable, by the
+/// flags of their descriptors; when not
+/// `moved`, each such word that is an object
+/// gets a count of the box's own. rax is
+/// kept.
+pub fn descBoxBits(ux: Ux, s: !S, out: !List<MItem>, a: Atom, moved: Bool) =
+  if not countsOn then return
+  match a
+    AVal(n) =>
+      if n < 0 or n >= ux.u.vals.size then return
+      let v = ux.u.vals[n]
+      match v.cls
+        CPair(c0, c1) =>
+          for (i, c) in [c0, c1].indexed
+            if c == CWord then
+              descBoxBit(ux, !s, !out, passes.pairPart(ux.u, v.ty, i), i, moved)
+        _ => ()
+    _ => ()
+
+/// The same for the words of a cell the frame
+/// makes for slot `n` (rax the cell).
+pub fn descCellBits(ux: Ux, s: !S, out: !List<MItem>, n: Int) =
+  let v = ux.u.slots[n]
+  match v.cls
+    CWord => descBoxBit(ux, !s, !out, v.ty, 0, true)
+    CPair(c0, c1) =>
+      for (i, c) in [c0, c1].indexed
+        if c == CWord then
+          descBoxBit(ux, !s, !out, passes.pairPart(ux.u, v.ty, i), i, true)
+    _ => ()
+
+/// `release` of word `i` of a pair held in value
+/// `a`.
+pub fn releasePart(ux: Ux, s: !S, out: !List<MItem>, a: Atom, i: Int) =
+  if not countsOn then return
+  match a
+    AVal(n) =>
+      let v = ux.u.vals[n]
+      let c = partCls(v.cls, i)
+      if objBit(c) then countWord(s, !out, val(n, i), "sndl_dec")
+      else descCount(ux, !s, !out, c, passes.pairPart(ux.u, v.ty, i), val(n, i),
+        "sndl_dec")
+    _ => ()
+
+/// A jump to `no` when an atom of one word whose
+/// class does not say it has no count. False when
+/// that is known here: then nothing is emitted.
+pub fn countedWord(ux: Ux, s: !S, out: !List<MItem>, a: Atom, no: Int): Bool =
+  match a
+    AVal(n) =>
+      let obj = ux.exitObj.get(n) orelse -1
+      if obj >= 0 then
+        ins(s, !out, Cmp, [tmp(obj), imm(0)])
+        ins(s, !out, Jcc(CE), [lbl(no)])
+        return true
+      let d = passes.descOf(ux.u, ux.u.vals[n].ty)
+      if d < 0 then return false
+      ins(s, !out, Mov, [reg(11), val(d, 0)])
+      ins(s, !out, Test, [reg(11), reg(11)])
+      ins(s, !out, Jcc(CE), [lbl(no)])
+      ins(s, !out, Cmp, [mem(11, 16), imm(0)])
+      ins(s, !out, Jcc(CE), [lbl(no)])
+      true
+    _ => false
+
+/// The values of no known type that a clause of a
+/// `handle` takes: the operation says which are
+/// objects (word 480 of the runtime, a bit for
+/// each argument).
+pub fn clauseObjs(ux: Ux, s: !S, out: !List<MItem>) =
+  if not passes.takesResume(ux.u) then return
+  var i = 0
+  for fp in ux.u.params
+    if fp.isSlot or fp.n < 0 then continue
+    let v = ux.u.vals[fp.n]
+    if v.name == "resume" or v.name.startsWith("resume$") then continue
+    let obj = ux.exitObj.get(fp.n) orelse -1
+    if obj >= 0 then
+      let no = newLabel(!s)
+      ins(s, !out, Mov, [reg(0), ripAt480()])
+      ins(s, !out, And, [reg(0), imm(1 << i)])
+      ins(s, !out, Jcc(CE), [lbl(no)])
+      ins(s, !out, Mov, [reg(0), val(fp.n, 0)])
+      ins(s, !out, Mov, [tmp(obj), reg(0)])
+      label(!out, no)
+    i += 1
+
+fn ripAt480(): MOpnd = threadWord(480)
+
+// The bit of word `i`, of the type `t`.
+fn descBoxBit(ux: Ux, s: !S, out: !List<MItem>, t: FType, i: Int, moved: Bool) =
+  let d = passes.descOf(ux.u, t)
+  if d < 0 then return
+  let skip = newLabel(!s)
+  ins(s, !out, Mov, [reg(11), val(d, 0)])
+  ins(s, !out, Test, [reg(11), reg(11)])
+  ins(s, !out, Jcc(CE), [lbl(skip)])
+  ins(s, !out, Cmp, [mem(11, 16), imm(0)])
+  ins(s, !out, Jcc(CE), [lbl(skip)])
+  ins(s, !out, Mov, [reg(11), imm(65536 << i)])
+  ins(s, !out, Or, [mem(0, 0), reg(11)])
+  if not moved then
+    ins(s, !out, Mov, [reg(11), mem(0, 8 + 8 * i)])
+    callSym(s, !out, "sndl_inc")
+  label(!out, skip)
+
+fn countWord(s: S, out: !List<MItem>, w: MOpnd, routine: Str) =
+  ins(s, !out, Mov, [reg(11), w])
+  callSym(s, !out, routine)
+
+/// `take S`: the words of a slot, and the slot
+/// holds 0 after.
+pub fn takeSlot(ux: Ux, s: !S, out: !List<MItem>, n: Int): FClass =
+  let c = slotCls(ux, n)
+  let k = words(c)
+  if k > 2 then
+    // plain numbers: the slot keeps them
+    var w = k - 1
+    while w >= 0
+      loadSlot(ux, s, !out, n, w, resReg(w))
+      w -= 1
+    return c
+  if k == 2 then loadSlot(ux, s, !out, n, 1, 1)
+  if k >= 1 then loadSlot(ux, s, !out, n, 0, 0)
+  if countsOn and k >= 1 then
+    if ux.slotInd[n] then ins(s, !out, Mov, [reg(11), slotw(n, 0)])
+    var w = 0
+    while w < k
+      if ux.slotInd[n] then ins(s, !out, Mov, [mem(11, 8 * w), imm(0)])
+      else ins(s, !out, Mov, [slotw(n, w), imm(0)])
+      w += 1
+  c
+
+/// Releases the words of a slot that are objects, and
+/// leaves it empty. A slot with a word that may be one
+/// or not keeps its value.
+pub fn emptySlot(ux: Ux, s: !S, out: !List<MItem>, n: Int) =
+  if not countsOn then return
+  match slotCls(ux, n)
+    CPair(a, b) =>
+      if a == CWord or b == CWord then return
+      for (w, c) in [a, b].indexed
+        if not objBit(c) then continue
+        loadSlot(ux, s, !out, n, w, 0)
+        // it is in r11 still
+        if ux.slotInd[n] then ins(s, !out, Mov, [mem(11, 8 * w), imm(0)])
+        else ins(s, !out, Mov, [slotw(n, w), imm(0)])
+        countWord(s, !out, reg(0), "sndl_dec")
+    _ => ()
+
+/// `only a`: whether a holds the only count of
+/// its object. A word below 4096 is no object:
+/// it is its own.
+pub fn onlyAtom(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                a: Atom): FClass =
+  if words(atomCls(ux, a)) > 2 then
+    // plain numbers have no other holder
+    ins(s, !out, Mov, [reg(0), imm(1)])
+    return CInt(1, false)
+  let yes = newLabel(!s)
+  let done = newLabel(!s)
+  loadAtom(ux, !s, !out, !data, a, 0, 11)
+  ins(s, !out, Cmp, [reg(11), imm(4096)])
+  ins(s, !out, Jcc(CB), [lbl(yes)])
+  ins(s, !out, Mov, [reg(11), mem(11, 0)])
+  ins(s, !out, Shr, [reg(11), imm(32)])
+  ins(s, !out, Cmp, [reg(11), imm(1)])
+  ins(s, !out, Jcc(CE), [lbl(yes)])
+  ins(s, !out, Xor, [regAt(0, B4), regAt(0, B4)])
+  ins(s, !out, Jmp, [lbl(done)])
+  label(!out, yes)
+  ins(s, !out, Mov, [reg(0), imm(1)])
+  label(!out, done)
+  CInt(1, false)
+
+/// The intrinsics of counts and memory, done
+/// here: false for any other name.
+pub fn countIntrinsic(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                      n: Str, atoms: List<Atom>): Bool =
+  let a0 = if atoms.isEmpty then ALit(Lit("int", "0")) else atoms[0]
+  match n
+    "sndl_inc_c" =>
+      loadAtom(ux, !s, !out, !data, a0, 0, 11)
+      callSym(s, !out, "sndl_inc")
+      true
+    "sndl_dec_c" =>
+      loadAtom(ux, !s, !out, !data, a0, 0, 11)
+      callSym(s, !out, "sndl_dec")
+      true
+    "sndl_count" =>
+      loadAtom(ux, !s, !out, !data, a0, 0, 11)
+      ins(s, !out, Mov, [reg(0), mem(11, 0)])
+      ins(s, !out, Shr, [reg(0), imm(32)])
+      true
+    "sndl_live_count" =>
+      ins(s, !out, Mov, [reg(0), threadWord(threadCountAt)])
+      true
+    "sndl_heap_words" =>
+      ins(s, !out, Lea, [reg(0), threadWord(threadHeapAt)])
+      true
+    "sndl_count_mode" =>
+      ins(s, !out, Lea, [reg(0), threadWord(threadCountAt + 8)])
+      true
+    "sndl_tail_state" =>
+      ins(s, !out, Lea, [reg(0), threadWord(threadTailAt)])
+      true
+    "sndl_alloc" =>
+      loadAtom(ux, !s, !out, !data, a0, 0, 7)
+      callSym(s, !out, "sndl_alloc")
+      true
+    "sndl_free" =>
+      loadAtom(ux, !s, !out, !data, a0, 0, 7)
+      callSym(s, !out, "sndl_free")
+      true
+    _ => false
+
+// ---- the routines ----
+
+/// The words of counts, in the block of the
+/// thread: the number of live objects at 0,
+/// the mode of `rtFree` at 8 (0 not read yet),
+/// how deep its recursion is at 16, the bytes
+/// kept by SNDL_POISON at 24, and the live
+/// objects that the test block that runs is
+/// compared with at its end at 32: those at the
+/// end of the block before, and those of the
+/// module values made since.
+fn countWord(): MOpnd = threadWord(threadCountAt)
+
+/// The words of the blocks of small objects
+/// (the runtime's heap.sndl), in the block of
+/// the thread.
+fn heapWords(): MOpnd = threadWord(threadHeapAt)
+
+fn rr(op: Op, args: List<MOpnd>): MItem = MI(MInsn(op, args), Pos(0, 0))
+
+fn bare(name: Str, items: List<MItem>): MFn =
+  MFn(name, false, [rr(Endbr64, [])] + items, [], [], 0, "", false, 0)
+
+/// A count at or below this sticks. The counts
+/// between it and 0 are those of an object that
+/// threads share: -n for n holders.
+pub let sharedStuck: Int = -1073741824
+
+/// The routines of counts. `sndl_inc` and
+/// `sndl_dec` take the object in r11 and keep
+/// every other register, but `sndl_dec` those of
+/// floats. A word below 4096
+/// is no object; a count of 0 is a static
+/// object; a count below 0 is one that threads
+/// share, changed in one atomic step, or one
+/// that sticks, so one compare with sign finds
+/// all of them. A
+/// static object whose header is 0xF000 was
+/// freed with SNDL_POISON set: `rtFreedUse`.
+pub fn countRoutines(data: !List<DItem>): List<MFn> =
+  var fs = tailRoutines()
+  let cnt = memAt(11, 4, B4)
+  fs .= push(bare("sndl_inc", [
+    rr(Cmp, [reg(11), imm(4096)]),
+    rr(Jcc(CB), [lbl(1)]),
+    rr(Cmp, [cnt, imm(0)]),
+    rr(Jcc(CLE), [lbl(2)]),
+    rr(Add, [cnt, imm(1)]),
+    MLabel(1),
+    rr(Ret, []),
+    MLabel(2),
+    rr(Jcc(CL), [lbl(7)])] + freedCheck() + [
+    // shared between threads: one holder more,
+    // in one step
+    MLabel(7),
+    rr(Cmp, [cnt, imm(sharedStuck)]),
+    rr(Jcc(CLE), [lbl(1)]),
+    rr(Push, [reg(0)]),
+    rr(Mov, [regAt(0, B4), imm(-1)]),
+    rr(LockXadd, [cnt, regAt(0, B4)]),
+    rr(Pop, [reg(0)]),
+    rr(Ret, [])]))
+  fs .= push(bare("sndl_dec", [
+    rr(Cmp, [reg(11), imm(4096)]),
+    rr(Jcc(CB), [lbl(1)]),
+    rr(Cmp, [cnt, imm(1)]),
+    rr(Jcc(CLE), [lbl(2)]),
+    rr(Sub, [cnt, imm(1)]),
+    MLabel(1),
+    rr(Ret, []),
+    MLabel(2),
+    // the compare with 1 borrows for a count of
+    // 0 alone: a static object goes on as before
+    rr(Jcc(CB), [lbl(7)]),
+    rr(Jcc(CNE), [lbl(6)]),
+    // the last count: rtFree, with the
+    // registers kept and the stack at 16
+    MLabel(8),
+    rr(Push, [reg(0)]),
+    rr(Push, [reg(1)]), rr(Push, [reg(2)]), rr(Push, [reg(6)]),
+    rr(Push, [reg(7)]), rr(Push, [reg(8)]), rr(Push, [reg(9)]),
+    rr(Push, [reg(10)]), rr(Push, [reg(3)]), rr(Push, [reg(12)]),
+    rr(Push, [reg(13)]), rr(Push, [reg(14)]),
+    rr(Sub, [reg(4), imm(8)]),
+    rr(Mov, [reg(7), reg(11)]),
+    rr(Call, [sym(rtName("rtFree"))]),
+    rr(Add, [reg(4), imm(8)]),
+    rr(Pop, [reg(14)]), rr(Pop, [reg(13)]), rr(Pop, [reg(12)]),
+    rr(Pop, [reg(3)]), rr(Pop, [reg(10)]), rr(Pop, [reg(9)]), rr(Pop, [reg(8)]),
+    rr(Pop, [reg(7)]), rr(Pop, [reg(6)]), rr(Pop, [reg(2)]),
+    rr(Pop, [reg(1)]), rr(Pop, [reg(0)]),
+    rr(Ret, []),
+    MLabel(6),
+    // shared between threads: one holder fewer,
+    // in one step; the thread that takes the
+    // last one frees the object, whose count is
+    // then 0: by that rtFree gives its block to
+    // the blocks of all threads
+    rr(Cmp, [cnt, imm(sharedStuck)]),
+    rr(Jcc(CLE), [lbl(1)]),
+    rr(Push, [reg(0)]),
+    rr(Mov, [regAt(0, B4), imm(1)]),
+    rr(LockXadd, [cnt, regAt(0, B4)]),
+    rr(Cmp, [regAt(0, B4), imm(-1)]),
+    rr(Pop, [reg(0)]),
+    rr(Jcc(CE), [lbl(8)]),
+    rr(Ret, []),
+    MLabel(7)] + freedCheck()))
+  // the object in r11 put in the keep of a call
+  // that takes its caller's place (rtKeepAdd);
+  // every other register is kept
+  fs .= push(bare("sndl_keep", [
+    rr(Cmp, [reg(11), imm(4096)]),
+    rr(Jcc(CB), [lbl(1)]),
+    rr(Push, [reg(0)]),
+    rr(Push, [reg(1)]), rr(Push, [reg(2)]), rr(Push, [reg(6)]),
+    rr(Push, [reg(7)]), rr(Push, [reg(8)]), rr(Push, [reg(9)]),
+    rr(Push, [reg(10)]),
+    rr(Sub, [reg(4), imm(8)]),
+    rr(Mov, [reg(7), reg(11)]),
+    rr(Call, [sym(rtName("rtKeepAdd"))]),
+    rr(Add, [reg(4), imm(8)]),
+    rr(Pop, [reg(10)]), rr(Pop, [reg(9)]), rr(Pop, [reg(8)]),
+    rr(Pop, [reg(7)]), rr(Pop, [reg(6)]), rr(Pop, [reg(2)]),
+    rr(Pop, [reg(1)]), rr(Pop, [reg(0)]),
+    MLabel(1),
+    rr(Ret, [])]))
+  // a block of rdi bytes: of at most 1,024, the
+  // first free one of its class (the runtime's
+  // heap.sndl), else rtSmallNew or malloc
+  fs .= push(bare("sndl_alloc", [
+    rr(Mov, [reg(0), countWord()]),
+    rr(Add, [reg(0), imm(1)]),
+    rr(Mov, [countWord(), reg(0)]),
+    rr(Cmp, [reg(7), imm(1024)]),
+    rr(Jcc(CA), [lbl(1)]),
+    rr(Add, [reg(7), imm(15)]),
+    rr(Shr, [reg(7), imm(4)]),
+    rr(Lea, [reg(11), heapWords()]),
+    rr(Mov, [reg(0), MX(x64.OMem(x64.Mem(11, 7, 8, 0), B8))]),
+    rr(Test, [reg(0), reg(0)]),
+    rr(Jcc(CE), [lbl(2)]),
+    // the link of the block, by the key
+    rr(Mov, [reg(1), mem(0, 0)]),
+    rr(Xor, [reg(1), mem(11, 0)]),
+    rr(Mov, [MX(x64.OMem(x64.Mem(11, 7, 8, 0), B8)), reg(1)]),
+    rr(Ret, []),
+    MLabel(1),
+    rr(Jmp, [sym("malloc")]),
+    MLabel(2),
+    rr(Jmp, [sym(rtName("rtSmallNew"))])]))
+  // the block at rdi given back: to the list of
+  // the class of its page, or to free
+  fs .= push(bare("sndl_free", [
+    rr(Mov, [reg(0), countWord()]),
+    rr(Sub, [reg(0), imm(1)]),
+    rr(Mov, [countWord(), reg(0)]),
+    rr(Lea, [reg(11), heapWords()]),
+    rr(Mov, [reg(0), reg(7)]),
+    rr(Sub, [reg(0), mem(11, 520)]),
+    rr(Cmp, [reg(0), mem(11, 528)]),
+    rr(Jcc(CAE), [lbl(1)]),
+    rr(Shr, [reg(0), imm(16)]),
+    rr(Mov, [reg(1), mem(11, 560)]),
+    rr(Movzx, [regAt(1, B4), MX(x64.OMem(x64.Mem(1, 0, 1, 0), B1))]),
+    rr(Mov, [reg(2), MX(x64.OMem(x64.Mem(11, 1, 8, 0), B8))]),
+    rr(Xor, [reg(2), mem(11, 0)]),
+    rr(Mov, [mem(7, 0), reg(2)]),
+    rr(Mov, [MX(x64.OMem(x64.Mem(11, 1, 8, 0), B8)), reg(7)]),
+    rr(Ret, []),
+    MLabel(1),
+    rr(Jmp, [sym("free")])]))
+  // `sndl_unprovide`: the chain of handlers put
+  // back to rdi, at the end of a region with
+  // `with`; the providers' records above it
+  // (kind 4) are freed, with their objects. Every register is kept.
+  let saved = [0, 1, 2, 6, 7, 8, 9, 10, 11]
+  var keep: List<MItem> = []
+  for rg in saved
+    keep .= push(rr(Push, [reg(rg)]))
+  var back: List<MItem> = []
+  var i = saved.size - 1
+  while i >= 0
+    back .= push(rr(Pop, [reg(saved[i])]))
+    i -= 1
+  fs .= push(bare("sndl_unprovide", keep + [
+    rr(Sub, [reg(4), imm(16)]),
+    rr(Mov, [mem(4, 8), reg(7)]),
+    rr(Mov, [reg(0), handlerChain()]),
+    MLabel(0),
+    rr(Cmp, [reg(0), mem(4, 8)]),
+    rr(Jcc(CE), [lbl(9)]),
+    rr(Test, [reg(0), reg(0)]),
+    rr(Jcc(CE), [lbl(9)]),
+    rr(Mov, [reg(1), mem(0, 0)]),
+    rr(Mov, [mem(4, 0), reg(1)]),
+    rr(Cmp, [mem(0, 16), imm(4)]),
+    rr(Jcc(CNE), [lbl(1)]),
+    // with its last holder, the object too
+    rr(Mov, [reg(7), reg(0)]),
+    rr(Call, [sym(rtName("rtRecDec"))]),
+    MLabel(1),
+    rr(Mov, [reg(0), mem(4, 0)]),
+    rr(Jmp, [lbl(0)]),
+    MLabel(9),
+    rr(Mov, [reg(0), mem(4, 8)]),
+    rr(Mov, [handlerChain(), reg(0)]),
+    rr(Add, [reg(4), imm(16)])] + back + [rr(Ret, [])]))
+  // `sndl_unprovide_bug`: the same where a bug
+  // landed. A chain that does not lead to rdi
+  // (that of another stack) is only put back.
+  fs .= push(bare("sndl_unprovide_bug", [
+    rr(Push, [reg(0)]),
+    rr(Mov, [reg(0), handlerChain()]),
+    MLabel(0),
+    rr(Cmp, [reg(0), reg(7)]),
+    rr(Jcc(CE), [lbl(1)]),
+    rr(Test, [reg(0), reg(0)]),
+    rr(Jcc(CE), [lbl(2)]),
+    rr(Mov, [reg(0), mem(0, 0)]),
+    rr(Jmp, [lbl(0)]),
+    MLabel(1),
+    rr(Pop, [reg(0)]),
+    rr(Jmp, [sym("sndl_unprovide")]),
+    MLabel(2),
+    rr(Mov, [handlerChain(), reg(7)]),
+    rr(Pop, [reg(0)]),
+    rr(Ret, [])]))
+  fs
+
+// An object with no count to change: one whose
+// count sticks, or a static one. A static one
+// with the header 0xF000 is a use after a free.
+fn freedCheck(): List<MItem> =
+  [rr(Cmp, [mem(11, 0), imm(61440)]),
+    rr(Jcc(CE), [lbl(5)]),
+    rr(Ret, []),
+    MLabel(5),
+    rr(Push, [reg(5)]),
+    rr(Mov, [reg(7), reg(11)]),
+    rr(Call, [sym(rtName("rtFreedUse"))]),
+    rr(Ud2, [])]
+
+/// Before `read` of a Shared lends its value to
+/// the function, which owns its parameter: a
+/// count for it, when the cell's mask says the
+/// value is an object.
+pub fn holdCellValue(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                     cell: Src) =
+  if not countsOn then return
+  let skip = newLabel(!s)
+  loadSrc(ux, !s, !out, !data, cell, 0, 11)
+  ins(s, !out, Mov, [reg(0), mem(11, 0)])
+  ins(s, !out, Shr, [reg(0), imm(16)])
+  ins(s, !out, Test, [regAt(0, B4), imm(1)])
+  ins(s, !out, Jcc(CE), [lbl(skip)])
+  ins(s, !out, Mov, [reg(11), mem(11, 8)])
+  callSym(s, !out, "sndl_inc")
+  label(!out, skip)
+
+// ---- boxes of pairs ----
+
+/// The mask of a box of a pair of the class:
+/// bit 0 and bit 1 for a part that is an
+/// object.
+pub fn boxMaskOf(c: FClass): Int =
+  match c
+    CPair(a, b) =>
+      (if a == CPtr then 1 else 0) + (if b == CPtr then 2 else 0)
+    _ => 0
+
+/// Boxes rdi and rsi, a pair of class `c`:
+/// the box counts the parts that are objects,
+/// each with a count of its own, or the
+/// counts the pair had when `moved`. The box
+/// in rax.
+pub fn boxPair(s: !S, out: !List<MItem>, c: FClass, moved: Bool) =
+  boxMasked(!s, !out, boxMaskOf(c), moved)
+
+fn boxMasked(s: !S, out: !List<MItem>, mk: Int, moved: Bool) =
+  if mk == 0 then
+    callSym(s, !out, rtName("rtBox2"))
+  else
+    ins(s, !out, Mov, [reg(2), imm(mk)])
+    callSym(s, !out, rtName(if moved then "rtBox2m" else "rtBox2c"))
+
+/// A result that came boxed (rax) kept as its
+/// `k` words, in the registers of a result: the
+/// parts of a pair that the box marks get a count
+/// each. The box is kept, in r11: it may be read
+/// out of an object (a field), where it has no
+/// count of its own.
+pub fn unboxResult(s: !S, out: !List<MItem>, k: Int) =
+  if k > 2 then
+    // plain numbers
+    ins(s, !out, Mov, [reg(11), reg(0)])
+    return readBox(s, !out, k)
+  ins(s, !out, Mov, [reg(7), reg(0)])
+  callSym(s, !out, rtName("rtUnbox"))
+  ins(s, !out, Mov, [reg(11), reg(0)])
+  ins(s, !out, Mov, [reg(0), mem(11, 8)])
+  ins(s, !out, Mov, [reg(1), mem(11, 16)])
+
+/// Whether parameter value `n` of a unit is
+/// lent (passes.paramLent).
+pub fn lentParam(u: FUnit, n: Int): Bool = passes.paramLent(u, n)
+
+/// Whether a parameter of the unit is given
+/// with a count (not lent).
+pub fn ownedParam(ux: Ux, n: Int): Bool =
+  if ux.p.mods[ux.mi].pkg == rtPkg and not passes.takesResume(ux.u) then
+    return false
+  not passes.paramLent(ux.u, n)
+
+/// The boxes of pairs a unit was given with
+/// a count, once its arguments are read: the
+/// parts get a count each and the box is
+/// dropped.
+pub fn dropBoxes(s: !S, out: !List<MItem>, ts: List<Int>) =
+  for t in ts
+    ins(s, !out, Mov, [reg(7), tmp(t)])
+    callSym(s, !out, rtName("rtUnbox"))
+    ins(s, !out, Mov, [reg(11), reg(0)])
+    callSym(s, !out, "sndl_dec")

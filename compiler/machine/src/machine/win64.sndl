@@ -1,0 +1,602 @@
+// compiler/machine/src/machine/win64.sndl
+// The target windows-x64: the same code as for Linux, with the convention of
+// Windows only where a function of a DLL is
+// called, and the bounds of the stack in the
+// thread's block kept with the segment in use.
+//
+// - Inside the program the convention is ours.
+//   Each call of a function of C goes to a
+//   thunk, `sndl_w_<name>`, that passes the words
+//   by the convention of Microsoft x64: rcx,
+//   rdx, r8, r9, then the stack above 32 bytes
+//   of shadow space, 16 bytes aligned at the
+//   call. A float is passed by its position: it
+//   stays in the register of vectors it is in.
+//   The fifth word of `snprintf`, a float of a
+//   variadic function, goes on the stack.
+// - The thunk keeps more than our convention
+//   needs: Windows keeps rsi, rdi, rbx, rbp,
+//   r12 to r15 and xmm6 to xmm15.
+// - No code of Windows or of the UCRT calls
+//   ours: `atexit` keeps its function here, and
+//   `exit` calls it, then `ExitProcess`. The
+//   entry, `sndl_winmain`, makes the arguments of
+//   C from the command line, calls `main` and
+//   never returns, so it keeps no register.
+// - Each store of the stack's limit (a switch
+//   of segments) is followed by the writes of
+//   the segment's bounds into the thread's
+//   block: the base at gs:[8], the limit at
+//   gs:[16], the reserve at gs:[0x1478], as a
+//   switch of fibers does. A function of a DLL
+//   probes the stack (`__chkstk`) against them.
+// - Before each store of the current segment the
+//   shadow stack in force becomes the one of the
+//   new segment (its record is word 56 of the
+//   segment's; its token is word 8 there), when
+//   the program has shadow stacks and the
+//   segment is another one. The one left gets a
+//   token on its top, where a later switch
+//   comes back.
+
+import sndl/form { Pos }
+import sndl/link as linker
+import sndl/x64
+import sndl/x64 { Cond, Op, Operand, Size }
+
+fn w(op: Op, args: List<MOpnd>): MItem = MI(MInsn(op, args), Pos(0, 0))
+
+fn wRoutine(name: Str, global: Bool, items: List<MItem>): MFn =
+  MFn(name, global, [w(Endbr64, [])] + items, [], [], 0, "", false, 0)
+
+fn wordAt(add: Int): MOpnd = MX(ORip("sndl_rt_words", add, B8))
+
+// The word that keeps the function of
+// `atexit`.
+let atexitWord: Str = "sndl_win_atexit"
+
+// The address of `BCryptGenRandom`, 0 before its
+// first use, and the names to find it by.
+let randomWord: Str = "sndl_win_random_at"
+let randomDll: Str = "sndl_win_random_dll"
+let randomName: Str = "sndl_win_random_name"
+
+/// The routines of Windows that the program's
+/// code names from the start: the entry, and
+/// `atexit`, `exit` and `_exit` of C.
+pub fn winRoutines(g: !G, data: !List<DItem>): List<MFn> =
+  data .= push(DItem(atexitWord, DRw, [DWord(0)]))
+  data .= push(DItem(randomWord, DRw, [DWord(0)]))
+  data .= push(DItem(randomDll, DRw, textWords("bcrypt.dll", 2)))
+  data .= push(DItem(randomName, DRw, textWords("BCryptGenRandom", 1)))
+  var fs: List<MFn> = []
+  // the entry: rsp is 8 past a multiple of 16
+  fs .= push(wRoutine("sndl_winmain", true, [
+    w(Sub, [reg(4), imm(8)]),
+    w(Lea, [reg(threadReg), rip("sndl_rt_words")]),
+    w(Call, [sym(rtName("rtWinArgv"))]),
+    w(Mov, [reg(6), reg(0)]),
+    w(Xor, [regAt(7, B4), regAt(7, B4)]),
+    MLabel(0),
+    w(x64.Cmp, [MX(x64.OMem(x64.Mem(6, 7, 8, 0), B8)), imm(0)]),
+    w(Jcc(CE), [lbl(1)]),
+    w(Add, [reg(7), imm(1)]),
+    w(Jmp, [lbl(0)]),
+    MLabel(1),
+    w(Call, [sym("main")]),
+    w(Mov, [reg(7), reg(0)]),
+    w(Call, [sym("sndl_w_exit")]),
+    w(Ud2, [])]))
+  // the code of a fiber made for its shadow
+  // stack (rtShadowNew of host_windows.sndl):
+  // called by Windows, with its record in rcx.
+  // It keeps its shadow stack in the record and
+  // goes back; nothing comes here again
+  fs .= push(wRoutine("sndl_fiber_entry", false, [
+    w(Sub, [reg(4), imm(8)]),
+    w(Xor, [regAt(0, B4), regAt(0, B4)]),
+    w(x64.Rdssp, [reg(0)]),
+    w(Mov, [mem(1, 16), reg(0)]),
+    w(Mov, [reg(7), mem(1, 24)]),
+    w(Call, [sym("SwitchToFiber")]),
+    w(Ud2, [])]))
+  fs .= push(wRoutine("sndl_fiber_start", false, [
+    w(Lea, [reg(0), rip("sndl_fiber_entry")]),
+    w(Ret, [])]))
+  fs .= push(wRoutine("sndl_w_atexit", false, [
+    w(Mov, [rip(atexitWord), reg(7)]),
+    w(Xor, [regAt(0, B4), regAt(0, B4)]),
+    w(Ret, [])]))
+  fs = fs + [consoleEntry(g.arm), nudgeEntry(g.arm), readEntry(g.arm),
+    winRandom(g.arm)]
+  // exit(code): the function of atexit, once,
+  // then ExitProcess
+  fs .= push(wRoutine("sndl_w_exit", false, [
+    w(Push, [reg(5)]),
+    w(Mov, [reg(5), reg(4)]),
+    w(Push, [reg(7)]),
+    w(And, [reg(4), imm(-16)]),
+    w(Mov, [reg(0), rip(atexitWord)]),
+    w(Test, [reg(0), reg(0)]),
+    w(Jcc(CE), [lbl(0)]),
+    w(Mov, [rip(atexitWord), imm(0)]),
+    w(CallInd, [reg(0)]),
+    MLabel(0),
+    // ExitProcess goes through its thunk, as
+    // every function of a DLL does: the code
+    // in rdi
+    w(Mov, [reg(7), mem(5, -8)]),
+    w(And, [reg(4), imm(-16)]),
+    w(Call, [sym("ExitProcess")]),
+    w(Ud2, [])]))
+  fs .= push(wRoutine("sndl_w__exit", false, [
+    w(Push, [reg(5)]),
+    w(Mov, [reg(5), reg(4)]),
+    w(And, [reg(4), imm(-16)]),
+    w(Call, [sym("ExitProcess")]),
+    w(Ud2, [])]))
+  fs
+
+// The words of a text of ASCII with a zero at its
+// end, each character in `size` bytes.
+fn textWords(s: Str, size: Int): List<DPart> =
+  let b = s.bytes
+  let per = 8 / size
+  var out: List<DPart> = []
+  var i = 0
+  while i <= b.size
+    var x = 0
+    for k in 0..per
+      if i + k < b.size then x = x | (b[i + k].toInt << (8 * size * k))
+    out .= push(DWord(x))
+    i += per
+  out
+
+// sndl_win_random(buf, n): random bytes from the
+// system. Windows takes a DLL that the program
+// imports from the program's own folder first, but
+// for a few, and `bcrypt.dll` is not one of these.
+// So it is not imported: this routine loads it, from
+// the folder of the system only. Two threads may
+// both find the function, the same one. It gives 1, or
+// 0 with no random bytes; on ARM64 in x0 too.
+fn winRandom(arm: Bool): MFn =
+  var out: List<MItem> = [
+    w(Push, [reg(5)]),
+    w(Mov, [reg(5), reg(4)]),
+    w(Push, [reg(7)]),
+    w(Push, [reg(6)]),
+    w(Mov, [reg(0), rip(randomWord)]),
+    w(Test, [reg(0), reg(0)]),
+    w(Jcc(x64.CNE), [lbl(0)]),
+    // LOAD_LIBRARY_SEARCH_SYSTEM32
+    w(Lea, [reg(7), rip(randomDll)]),
+    w(Xor, [regAt(6, B4), regAt(6, B4)]),
+    w(Mov, [reg(2), imm(0x800)]),
+    w(Call, [sym("LoadLibraryExW")]),
+    w(Test, [reg(0), reg(0)]),
+    w(Jcc(CE), [lbl(1)]),
+    w(Mov, [reg(7), reg(0)]),
+    w(Lea, [reg(6), rip(randomName)]),
+    w(Call, [sym("GetProcAddress")]),
+    w(Test, [reg(0), reg(0)]),
+    w(Jcc(CE), [lbl(1)]),
+    w(Mov, [rip(randomWord), reg(0)]),
+    MLabel(0)]
+  // (0, buf, n, 2) by the convention of Windows,
+  // which on ARM64 is ours; 2 is
+  // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+  if arm then
+    out = out + [
+      w(Xor, [regAt(7, B4), regAt(7, B4)]),
+      w(Mov, [reg(6), mem(5, -8)]),
+      w(Mov, [reg(2), mem(5, -16)]),
+      w(Mov, [reg(1), imm(2)])]
+  else
+    out = out + [
+      w(And, [reg(4), imm(-16)]),
+      w(Sub, [reg(4), imm(32)]),
+      w(Xor, [regAt(1, B4), regAt(1, B4)]),
+      w(Mov, [reg(2), mem(5, -8)]),
+      w(Mov, [reg(8), mem(5, -16)]),
+      w(Mov, [reg(9), imm(2)])]
+  wRoutine("sndl_win_random", false, out + [
+    w(CallInd, [reg(0)]),
+    // the result, in x0 on ARM64
+    w(Test, [regAt(if arm then 7 else 0, B4),
+      regAt(if arm then 7 else 0, B4)]),
+    w(Jcc(x64.CNE), [lbl(1)]),
+    w(Mov, [reg(0), imm(1)]),
+    w(Jmp, [lbl(2)]),
+    MLabel(1),
+    w(Xor, [regAt(0, B4), regAt(0, B4)]),
+    MLabel(2)] + (if arm then [w(Mov, [reg(7), reg(0)])] else []) + [
+    w(Mov, [reg(4), reg(5)]),
+    w(Pop, [reg(5)]),
+    w(Ret, [])])
+
+// The handler of the console (interrupt.sndl of
+// the runtime), which Windows calls on a thread
+// of its own, by its own convention, with the
+// kind of event: 0 Ctrl+C, 1 Ctrl+Break, 2 the
+// console is closed, 5 and 6 the user logs off,
+// the system stops. The first event keeps the
+// exit code, 130 for a key and else 143, sets
+// the event that a sleep waits for too, and has
+// `sndl_nudge_entry` end the reads. Windows calls
+// the handler for one event at a time, so for a
+// key that runs on a thread of its own, and the
+// handler goes back: the next event ends the
+// program at once. For the other kinds it
+// stays, since Windows ends the program when it
+// goes back. An event that a list has
+// (`sndl_signal_to`) is written to its pipe instead.
+fn consoleEntry(arm: Bool): MFn =
+  let kind = if arm then 7 else 1
+  let word = (at: Int) => wordAt(416 + at)
+  wRoutine("sndl_console_entry", false, [
+    w(Push, [reg(5)]),
+    w(Mov, [reg(5), reg(4)]),
+    w(Push, [reg(7)]),
+    w(Push, [reg(6)]),
+    w(Mov, [regAt(kind, B4), regAt(kind, B4)]),
+    w(Push, [reg(kind)]),
+    w(Push, [reg(kind)]),
+    w(Mov, [reg(2), mem(5, -24)]),
+    w(x64.Shl, [reg(2), imm(3)]),
+    w(Lea, [reg(0), rip("sndl_signal_to")]),
+    w(x64.Add, [reg(0), reg(2)]),
+    w(Mov, [reg(0), mem(0, 0)]),
+    w(Test, [reg(0), reg(0)]),
+    w(Jcc(x64.CNE), [lbl(7)]),
+    w(Mov, [reg(0), imm(130)]),
+    w(x64.Cmp, [mem(5, -24), imm(2)]),
+    w(Jcc(x64.CL), [lbl(0)]),
+    w(Mov, [reg(0), imm(143)]),
+    MLabel(0),
+    w(x64.Cmp, [word(0), imm(0)]),
+    w(Jcc(x64.CNE), [lbl(6)]),
+    w(Mov, [word(0), reg(0)]),
+    w(Mov, [wordAt(pollAt), imm(1)]),
+    w(Mov, [reg(7), word(24)]),
+    w(Call, [sym("SetEvent")]),
+    w(x64.Cmp, [mem(5, -24), imm(2)]),
+    w(Jcc(x64.CL), [lbl(1)]),
+    w(Call, [sym("sndl_nudge_entry")]),
+    MLabel(4),
+    w(Mov, [reg(7), imm(60000)]),
+    w(Call, [sym("Sleep")]),
+    w(Jmp, [lbl(4)]),
+    // CreateThread(0, 0, entry, 0, 0, 0)
+    MLabel(1),
+    w(Xor, [regAt(7, B4), regAt(7, B4)]),
+    w(Xor, [regAt(6, B4), regAt(6, B4)]),
+    w(Lea, [reg(2), rip("sndl_nudge_entry")]),
+    w(Xor, [regAt(1, B4), regAt(1, B4)]),
+    w(Xor, [regAt(8, B4), regAt(8, B4)]),
+    w(Xor, [regAt(9, B4), regAt(9, B4)]),
+    w(Call, [sym("CreateThread")]),
+    MLabel(8)]
+    + goBack(arm) + [
+      // WriteFile(pipe, kind, 1, count, 0)
+      MLabel(7),
+      w(Mov, [reg(7), reg(0)]),
+      w(Lea, [reg(6), mem(5, -24)]),
+      w(Mov, [reg(2), imm(1)]),
+      w(Lea, [reg(1), mem(5, -32)]),
+      w(Xor, [regAt(8, B4), regAt(8, B4)]),
+      w(Call, [sym("WriteFile")]),
+      w(x64.Cmp, [mem(5, -24), imm(2)]),
+      w(Jcc(x64.CL), [lbl(8)]),
+      w(Jmp, [lbl(4)]),
+      MLabel(6),
+      w(Mov, [reg(7), reg(0)]),
+      w(Call, [sym("sndl_w__exit")]),
+      w(Ud2, [])])
+
+// Ends the reads under way on the main thread,
+// again every 50 ms, until a point has seen the
+// interrupt.
+fn nudgeEntry(arm: Bool): MFn =
+  let word = (at: Int) => wordAt(416 + at)
+  wRoutine("sndl_nudge_entry", false, [
+    w(Push, [reg(5)]),
+    w(Mov, [reg(5), reg(4)]),
+    w(Push, [reg(7)]),
+    w(Push, [reg(6)]),
+    MLabel(1),
+    w(x64.Cmp, [word(8), imm(0)]),
+    w(Jcc(x64.CNE), [lbl(3)]),
+    w(x64.Cmp, [word(16), imm(0)]),
+    w(Jcc(CE), [lbl(2)]),
+    w(Mov, [reg(7), word(32)]),
+    w(Call, [sym("CancelSynchronousIo")]),
+    MLabel(2),
+    w(Mov, [reg(7), imm(50)]),
+    w(Call, [sym("Sleep")]),
+    w(Jmp, [lbl(1)]),
+    MLabel(3)] + goBack(arm))
+
+// A thread that does one read for a task that
+// waits (hostfs_windows.sndl of the runtime), so
+// the other tasks go on. Windows starts it with a
+// block of words: 0 the handle, 8 the buffer, 16
+// the count, 24 whether it is a console, 56 an
+// event. It writes the count read at 32, what the
+// call gave at 40 and the last error at 48, then
+// sets the event. It runs nothing of the runtime.
+fn readEntry(arm: Bool): MFn =
+  let block = if arm then 7 else 1
+  wRoutine("sndl_read_entry", false, [
+    w(Push, [reg(5)]),
+    w(Mov, [reg(5), reg(4)]),
+    w(Push, [reg(7)]),
+    w(Push, [reg(6)]),
+    w(Push, [reg(block)]),
+    w(Push, [reg(block)]),
+    w(Mov, [reg(0), mem(5, -24)]),
+    w(Mov, [reg(7), mem(0, 0)]),
+    w(Mov, [reg(6), mem(0, 8)]),
+    w(Mov, [reg(2), mem(0, 16)]),
+    w(Mov, [reg(1), reg(0)]),
+    w(Add, [reg(1), imm(32)]),
+    w(Xor, [regAt(8, B4), regAt(8, B4)]),
+    w(x64.Cmp, [mem(0, 24), imm(0)]),
+    w(Jcc(x64.CNE), [lbl(0)]),
+    w(Call, [sym("ReadFile")]),
+    w(Jmp, [lbl(1)]),
+    MLabel(0),
+    w(Call, [sym("ReadConsoleW")]),
+    MLabel(1),
+    w(Mov, [reg(1), mem(5, -24)]),
+    w(Mov, [mem(1, 40), reg(0)]),
+    w(Call, [sym("GetLastError")]),
+    w(Mov, [reg(1), mem(5, -24)]),
+    w(Mov, [mem(1, 48), reg(0)]),
+    w(Mov, [reg(7), mem(1, 56)]),
+    w(Call, [sym("SetEvent")])]
+    + goBack(arm))
+
+// Goes back to Windows with 1, from a routine
+// that kept rbp, rdi and rsi.
+fn goBack(arm: Bool): List<MItem> =
+  [w(Mov, [reg(0), imm(1)]),
+    w(Mov, [reg(6), mem(5, -16)]),
+    if arm then w(Mov, [reg(7), imm(1)])
+    else w(Mov, [reg(7), mem(5, -8)]),
+    w(Mov, [reg(4), reg(5)]),
+    w(Pop, [reg(5)]),
+    w(Ret, [])]
+
+// The functions of the UCRT that the runtime
+// calls by their names of C, and `snprintf`,
+// which the start object of sndl.link gives.
+let ucrtNames: List<Str> = ["_errno", "_msize", "atol", "calloc", "fmod",
+  "free", "malloc", "memcmp", "memcpy", "memmove", "memset", "pow",
+  "realloc", "snprintf", "strlen", "strtod", "strtof"]
+
+// The name of Windows of a function of C: one of
+// the UCRT that the runtime calls as it is
+// (`__errno_location` is `_errno`), and one of
+// another DLL that it calls with a capital first
+// letter, since Sendurel keeps capitals for types:
+// the runtime's `getStdHandle` is kernel32's
+// `GetStdHandle`. Any other name is one that a
+// program declares, and stays as it is written.
+fn winName(c: Str): Str =
+  let n = if c == "__errno_location" then "_errno" else c
+  if ucrtNames.has(n) then return n
+  var b = c.bytes.toList
+  if b.isEmpty then return c
+  let first = b[0].toInt
+  if first >= 97 and first <= 122 then b[0] = (first - 32).toU8
+  let n2 = Bytes(b).decode orelse c
+  if linker.windowsNames.any(s => s.name == n2) then n2 else c
+
+// The words a function takes beyond six, on the
+// stack, for those that take more.
+fn moreWords(n: Str): Int =
+  match n
+    "CreateProcessW" => 4
+    "WideCharToMultiByte" => 2
+    "CreateFileW" => 1
+    "DeviceIoControl" => 2
+    "DuplicateHandle" => 1
+    "FormatMessageW" => 1
+    _ => 0
+
+// The thunk of a function of Windows: from our
+// convention to Microsoft x64.
+fn thunk(c: Str, n: Str): MFn =
+  let more = moreWords(n)
+  let frame = (48 + 8 * more + 15) / 16 * 16
+  var out: List<MItem> = [
+    w(Push, [reg(5)]),
+    w(Mov, [reg(5), reg(4)]),
+    w(And, [reg(4), imm(-16)]),
+    w(Sub, [reg(4), imm(frame)])]
+  if n == "snprintf" then
+    // a float of a variadic function, fifth:
+    // its bits on the stack
+    out = out + [w(Movq, [reg(0), MX(x64.OXmm(x64.XReg(0)))]),
+      w(Mov, [mem(4, 32), reg(0)])]
+  else out .= push(w(Mov, [mem(4, 32), reg(8)]))
+  out .= push(w(Mov, [mem(4, 40), reg(9)]))
+  var k = 0
+  while k < more
+    out = out + [w(Mov, [reg(0), mem(5, 16 + 8 * k)]),
+      w(Mov, [mem(4, 48 + 8 * k), reg(0)])]
+    k += 1
+  out = out + [
+    w(Mov, [reg(9), reg(1)]),
+    w(Mov, [reg(8), reg(2)]),
+    w(Mov, [reg(2), reg(6)]),
+    w(Mov, [reg(1), reg(7)]),
+    w(Call, [sym(n)]),
+    w(Mov, [reg(4), reg(5)]),
+    w(Pop, [reg(5)]),
+    w(Ret, [])]
+  wRoutine("sndl_w_" + c, false, out)
+
+// The bounds of the current segment written
+// into the thread's block, whose address is at
+// word 192 of the runtime: every register kept.
+fn tebWrites(): List<MItem> =
+  [w(Push, [reg(0)]), w(Push, [reg(1)]), w(Push, [reg(2)]),
+    w(Mov, [reg(0), threadWord(192)]),
+    w(Mov, [reg(1), threadWord(80)]),
+    w(Mov, [reg(2), mem(1, 40)]),
+    w(Mov, [mem(0, 8), reg(2)]),
+    w(Mov, [reg(2), mem(1, 48)]),
+    w(Mov, [mem(0, 16), reg(2)]),
+    w(Mov, [reg(2), mem(1, 32)]),
+    w(Mov, [mem(0, 0x1478), reg(2)]),
+    w(Pop, [reg(2)]), w(Pop, [reg(1)]), w(Pop, [reg(0)])]
+
+// The register that an item stores into the
+// word of the runtime at `at`, or -1.
+fn storedInto(it: MItem, at: Int): Int =
+  match it
+    MI(i, _) =>
+      if i.op != Mov or i.args.size != 2 then return -1
+      let there = match i.args[0]
+        MX(OMem(m, _)) => m.base == threadReg and m.disp == at
+        _ => false
+      if not there then return -1
+      match i.args[1]
+        MX(OReg(g, _)) => g.n
+        _ => -1
+    _ => -1
+
+// The switch to the shadow stack of the segment
+// whose record is in register `rg`, not rax or
+// rcx: every register kept. `rdsspq` leaves 0
+// where there is no shadow stack.
+fn shadowSwitch(rg: Int, l: Int): List<MItem> =
+  [w(Push, [reg(0)]), w(Push, [reg(1)]),
+    w(Xor, [regAt(0, B4), regAt(0, B4)]),
+    w(x64.Rdssp, [reg(0)]),
+    w(Test, [reg(0), reg(0)]),
+    w(Jcc(CE), [lbl(l)]),
+    w(Mov, [reg(1), threadWord(80)]),
+    w(x64.Cmp, [reg(1), reg(rg)]),
+    w(Jcc(CE), [lbl(l)]),
+    // where the token of the one left goes
+    w(Sub, [reg(0), imm(8)]),
+    w(Mov, [reg(1), mem(1, 56)]),
+    w(Mov, [mem(1, 8), reg(0)]),
+    w(Mov, [reg(0), mem(rg, 56)]),
+    w(Mov, [reg(0), mem(0, 8)]),
+    w(x64.Rstorssp, [MX(x64.OMem(x64.Mem(0, -1, 1, 0), B4))]),
+    w(x64.Saveprevssp, []),
+    MLabel(l),
+    w(Pop, [reg(1)]), w(Pop, [reg(0)])]
+
+// The first label past those of a function.
+fn freeLabel(items: List<MItem>): Int =
+  var top = -1
+  for it in items
+    match it
+      MLabel(n) => if n > top then top = n
+      _ => ()
+  top + 1
+
+/// The program for Windows: each call of a
+/// function of C goes to its thunk, the thunks
+/// are added, and each switch of segments
+/// writes the bounds of the thread's block.
+pub fn winProgram(p: Program): Program | bad: Str =
+  let (fns, cs) = winFns(p.fns, p.arch == "Arm64")
+  p with (fns: fns + thunksOf(cs))
+
+/// Functions made for Windows, with no thunks:
+/// each call of a function of C goes to
+/// `sndl_w_<name>`, and each switch of segments
+/// writes the bounds of the thread's block and
+/// switches the shadow stack. The names of C
+/// that need a thunk come with them.
+/// On ARM64 (`arm`) none does: the convention
+/// of Windows is that of Linux but for a few
+/// calls (`callInsn` of arm64.sndl), so each
+/// call goes to the function of the DLL. There
+/// is no shadow stack either.
+pub fn winFns(fns: List<MFn>, arm: Bool = false): (List<MFn>, List<Str>) =
+  var cs: Set<Str> = Set([])
+  var out: List<MFn> = []
+  for f in fns
+    var items: List<MItem> = []
+    var label = -1
+    for it in f.items
+      match it
+        MI(i, at) =>
+          let seg = storedInto(it, 80)
+          if seg >= 0 and not arm then
+            if label < 0 then label = freeLabel(f.items)
+            items = items + shadowSwitch(seg, label)
+            label += 1
+          var args: List<MOpnd> = []
+          for a in i.args
+            match a
+              MX(OSym(s)) =>
+                if not isCName(s) then args .= push(a)
+                else
+                  let t = specialThunk(s)
+                  if t != "" then args .= push(sym(t))
+                  else if arm then args .= push(sym(winName(s)))
+                  else
+                    cs .= add(s)
+                    args .= push(sym("sndl_w_" + s))
+              _ => args .= push(a)
+          items .= push(MI(MInsn(i.op, args), at))
+          if storedInto(it, 72) >= 0 then items = items + tebWrites()
+        _ => items .= push(it)
+    out .= push(f with (items: items))
+  (out, cs.toList)
+
+/// Functions made for Linux x64: each switch of
+/// segments switches the shadow stack, as on
+/// Windows. Where the kernel gave the program
+/// none, `rdsspq` leaves 0 and the switch does
+/// nothing.
+pub fn shadowFns(fns: List<MFn>): List<MFn> =
+  var out: List<MFn> = []
+  for f in fns
+    var items: List<MItem> = []
+    var label = -1
+    for it in f.items
+      let seg = storedInto(it, 80)
+      if seg >= 0 then
+        if label < 0 then label = freeLabel(f.items)
+        items = items + shadowSwitch(seg, label)
+        label += 1
+      items .= push(it)
+    out .= push(if label < 0 then f else f with (items: items))
+  out
+
+/// The thunks of functions of C, in the order
+/// of their names.
+pub fn thunksOf(cs: List<Str>): List<MFn> =
+  cs.sort.map(c => thunk(c, winName(c)))
+
+// Whether a symbol is a function of C: letters,
+// digits and `_`. The name of a unit has a `:`
+// or a `#`, that of a thing the lowering makes
+// a `:`, a `.` or a `$`, and a routine starts
+// with `sndl_`.
+fn isCName(s: Str): Bool =
+  if s == "main" or s.startsWith("sndl_") then return false
+  for b in s.bytes
+    let c = b.toInt
+    let ok = (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+      or (c >= 48 and c <= 57) or c == 95
+    if not ok then return false
+  true
+
+// The routines that stand for a function of C
+// on Windows (winRoutines), or "".
+fn specialThunk(s: Str): Str =
+  match s
+    "atexit" => "sndl_w_atexit"
+    "exit" => "sndl_w_exit"
+    "_exit" => "sndl_w__exit"
+    _ => ""

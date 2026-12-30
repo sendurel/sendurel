@@ -1,0 +1,1183 @@
+// compiler/machine/src/machine/regs.sndl
+// The scan: which locations of a function live in
+// registers. Each word of a value, a slot
+// or a temporary is a location. Where a location
+// is needed is worked out over the items of the
+// function, with the control flow of its labels
+// and jumps, as a list of pieces; then each
+// location, the most used first, takes a register
+// that is free over all its pieces, or none, and
+// a location with none is a word of the frame
+// (frame.sndl).
+//
+// The rules:
+// - No register survives a call. A location
+//   live after a call has a word of the frame,
+//   its home. With a register too, each write
+//   goes to both, and the register is read again
+//   from the home after a call, where it is
+//   needed before the next one. A call that does
+//   not return (a bug, followed by `ud2`) has
+//   nothing live after it; what the walk of the
+//   bug drops keeps its register up to that call,
+//   which saves it when it has no home.
+// - `sndl_inc`, `sndl_dec` and the check of a loop
+//   keep the registers, but `sndl_dec` those of
+//   floats.
+// - Where a bug lands (a pad's stub, or the
+//   landing of a catcher) is as after a call.
+//   What a table names at a call that returns, for
+//   the walk of a bug or a snapshot of the stack,
+//   has a home, which holds what it would with no
+//   registers at all.
+// - A location whose address is taken (`lea`),
+//   and one used by an instruction that needs
+//   memory or a vector register, stays in the
+//   frame.
+// - The registers given are rbx and r12 to r14,
+//   which the lowering never names, and rsi, rdi
+//   and r8 to r10 where it does not use them.
+//   Those that C keeps are saved by `main` and by
+//   the routine `atexit` calls.
+// - A function with a location the scan cannot
+//   number (a word past its value's size) keeps
+//   every location in the frame.
+// - A float of one word (`MFn.floats`) is of
+//   the class `xmm` when every instruction
+//   that names it can take an `xmm` register
+//   there: a move (written `movq`) with a
+//   register, memory or another location, or
+//   the source of an operation of floats. It
+//   gets one of xmm8 to xmm15, which the
+//   lowering never names, or a word of the
+//   frame. A float used otherwise is of the
+//   general class, unless an operation of
+//   floats reads it: then it is in the frame.
+
+import sndl/x64 { Op, Operand, Size }
+
+/// The general registers the scan gives: rbx
+/// and r12 to r14. The lowering names none of
+/// them. r15 holds the address of the thread's
+/// words (`threadReg`).
+pub let scanRegs: List<Int> = [3, 12, 13, 14]
+
+/// The registers that C keeps over a call and
+/// the code of Sendurel changes: those of the scan
+/// and the one of the thread's words.
+pub let keptRegs: List<Int> = [3, 12, 13, 14, 15]
+
+/// The registers the scan gives where the code
+/// around does not hold something in them: r10,
+/// r9, r8, rsi and rdi.
+pub let spareRegs: List<Int> = [10, 9, 8, 6, 7]
+
+/// The `xmm` registers the scan gives a float:
+/// xmm8 to xmm15, as the numbers 24 to 31. A
+/// register of 16 or more is `xmm` n - 16
+/// (frame.sndl).
+pub let xmmRegs: List<Int> = [24, 25, 26, 27, 28, 29, 30, 31]
+
+/// The registers a scan gives on a processor:
+/// `general` always, `spare` where the code does
+/// not use them, and `floats`. The
+/// numbers 0 to 15 are the general registers
+/// of the machine level, 16 to 63 those of
+/// floats (less 16), and one of 64 or more is
+/// a general register only ARM64 has (less
+/// 64).
+pub data RegSet = (
+  general: List<Int>,
+  spare: List<Int>,
+  floats: List<Int>,
+)
+
+/// The registers of x86-64.
+pub let x64Set: RegSet = RegSet(scanRegs, spareRegs, xmmRegs)
+
+/// The registers of ARM64: those of the
+/// machine level, then x6 and x7; and v16 to
+/// v30. A call may change every one, as C
+/// keeps none of them, so nothing is saved.
+pub let armSet: RegSet = RegSet(scanRegs + [70, 71], spareRegs,
+  [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46])
+
+// Whether operand j of an instruction can be an
+// `xmm` register: a move with a register,
+// memory or another location, `movq`, or the
+// source of an operation of floats.
+fn xmmOk(op: Op, args: List<MOpnd>, j: Int): Bool =
+  match op
+    Movq => true
+    Mov =>
+      if args.size != 2 then return false
+      match args[1 - j]
+        ML(_, sz) => isWord(sz)
+        MX(o) =>
+          match o
+            OReg(r, sz) => isWord(sz) and r.n >= 0 and r.n < 16
+            OMem(_, sz) => isWord(sz)
+            ORip(_, _, sz) => isWord(sz)
+            _ => false
+    Addsd => j == 1
+    Subsd => j == 1
+    Mulsd => j == 1
+    Divsd => j == 1
+    Sqrtsd => j == 1
+    Ucomisd => j == 1
+    Cvtsd2ss => j == 1
+    Cvtss2sd => j == 1
+    _ => false
+
+/// The numbers of a function's locations:
+/// word w of value v is `vbase[v] + w`, of
+/// slot s `sbase[s] + w`, temporary n is
+/// `tbase + n`; `count` of them in all.
+pub data LocIds = (
+  vbase: List<Int>,
+  vwords: List<Int>,
+  sbase: List<Int>,
+  swords: List<Int>,
+  tbase: Int,
+  count: Int,
+)
+
+/// Numbers the locations of a function.
+pub fn locIds(f: MFn): LocIds =
+  var at = 0
+  var vb: List<Int> = []
+  for n in f.valWords
+    vb .= push(at)
+    at += (if n < 0 then 0 else n)
+  var sb: List<Int> = []
+  var sw: List<Int> = []
+  for n in f.slotWords
+    let k = if n < 1 then 1 else n
+    sb .= push(at)
+    sw .= push(k)
+    at += k
+  LocIds(vb, f.valWords, sb, sw, at, at + f.temps)
+
+/// The number of a location, or -1 when it is
+/// past the words of its value or slot.
+pub fn locId(ids: LocIds, l: Loc): Int =
+  match l
+    LV(v, w) =>
+      if v < 0 or v >= ids.vbase.size or w < 0 or w >= ids.vwords[v] then -1
+      else ids.vbase[v] + w
+    LS(v, w) =>
+      if v < 0 or v >= ids.sbase.size or w < 0 or w >= ids.swords[v] then -1
+      else ids.sbase[v] + w
+    LT(n) =>
+      if n < 0 or ids.tbase + n >= ids.count then -1 else ids.tbase + n
+
+/// What the scan gives a function: by the
+/// number of a location, its register or -1;
+/// whether the location is in use at all,
+/// whether its address is taken (its object
+/// then keeps its words together in the
+/// frame), and whether it has a home in the
+/// frame besides its register; whether every
+/// location is in the frame (`flat`);
+/// and whether the function calls or jumps to
+/// other code.
+///
+/// By the number of an item: the first of the
+/// locations read again from their homes after
+/// it (`again`, then `next` and `loc` of each),
+/// and whether what it writes is needed only in
+/// the home (`homeOnly`). Empty when no location
+/// has both.
+pub data Scan = (
+  ids: LocIds,
+  reg: List<Int>,
+  used: List<Bool>,
+  pinned: List<Bool>,
+  home: List<Bool>,
+  flat: Bool,
+  calls: Bool,
+  again: List<Int> = [],
+  next: List<Int> = [],
+  loc: List<Int> = [],
+  homeOnly: List<Bool> = [],
+)
+
+// Whether an operation takes a general
+// register where it takes memory, for an
+// operand of 8 bytes.
+fn regOk(op: Op): Bool =
+  match op
+    Mov => true
+    Movq => true
+    Cvtsi2sd => true
+    Add => true
+    Sub => true
+    And => true
+    Or => true
+    Xor => true
+    Cmp => true
+    Test => true
+    Imul => true
+    Idiv => true
+    Neg => true
+    Not => true
+    Shl => true
+    Shr => true
+    Sar => true
+    Push => true
+    Pop => true
+    CallInd => true
+    JmpInd => true
+    Cmovcc(_) => true
+    _ => false
+
+// Whether an operation ends a block: nothing
+// after it is reached from it.
+fn isEnd(op: Op): Bool =
+  match op
+    Jmp => true
+    Ret => true
+    Ud2 => true
+    JmpInd => true
+    _ => false
+
+/// Whether item `i` is a call that does not
+/// return: a bug, with `ud2` after it.
+pub fn raisesBug(items: List<MItem>, i: Int): Bool =
+  match items[i]
+    MI(a, _) => if a.op != Call and a.op != CallInd then return false
+    _ => return false
+  var k = i + 1
+  // the mark of the call's site
+  while k < items.size and items[k] is MSite(_)
+    k += 1
+  if k >= items.size then return false
+  match items[k]
+    MI(b, _) => b.op == Ud2
+    _ => false
+
+/// The locations the walk of a bug drops after
+/// a mark: single words, then the words of a
+/// type variable with their descriptors.
+pub fn walked(si: SiteInfo): List<Loc> =
+  var out = si.drops
+  for (w, d) in si.words
+    out = out + [w, d]
+  out
+
+/// The routine a round of a loop calls once an
+/// interrupt waits. Its call stands for the
+/// whole check: the emitter (frame.sndl) writes a
+/// compare, and the call after the body.
+pub let pollSym: Str = "sndl_poll"
+
+/// Whether an instruction is the check of a
+/// loop. The routine saves every register, so it
+/// is no call for the scan.
+pub fn isPoll(i: MInsn): Bool =
+  match i.op
+    Call => i.args.size == 1 and i.args[0] == MX(OSym(pollSym))
+    _ => false
+
+fn isBranch(op: Op): Bool =
+  match op
+    Jcc(_) => true
+    _ => isEnd(op)
+
+// Marks every word of the object of `l` as
+// having its address taken: all words of a
+// value or a slot, every temporary.
+fn pinObject(ids: LocIds, pinned: !List<Bool>, l: Loc) =
+  var from = 0
+  var n = 0
+  match l
+    LV(v, _) =>
+      if v >= 0 and v < ids.vbase.size then
+        from = ids.vbase[v]
+        n = ids.vwords[v]
+    LS(v, _) =>
+      if v >= 0 and v < ids.sbase.size then
+        from = ids.sbase[v]
+        n = ids.swords[v]
+    LT(_) =>
+      from = ids.tbase
+      n = ids.count - ids.tbase
+  var k = 0
+  while k < n
+    pinned[from + k] = true
+    k += 1
+
+// Whether a size is a word of 8 bytes.
+fn isWord(s: Size): Bool =
+  match s
+    B8 => true
+    _ => false
+
+// The bits of a set: 60 to a word.
+let bitsPer: Int = 60
+
+let fullWord: Int = (1 << 60) - 1
+
+fn bitSet(bits: !List<Int>, base: Int, id: Int) =
+  let k = base + id / bitsPer
+  bits[k] = bits[k] | (1 << (id % bitsPer))
+
+fn bitHas(bits: List<Int>, base: Int, id: Int): Bool =
+  bits[base + id / bitsPer] & (1 << (id % bitsPer)) != 0
+
+fn bitDrop(bits: !List<Int>, base: Int, id: Int) =
+  let k = base + id / bitsPer
+  let w = bits[k]
+  bits[k] = w - (w & (1 << (id % bitsPer)))
+
+// A set of locations as bits, from a list.
+fn bitsOfAll(xs: List<Bool>, nw: Int): List<Int> =
+  var out: List<Int> = List.repeat(0, nw)
+  for (id, x) in xs.indexed
+    if x then bitSet(!out, 0, id)
+  out
+
+// How a reference uses its location: 1 reads it, 2
+// writes it, 3 both (`firstUse`); and this for
+// what the walk of a bug reads at a call that
+// raises one.
+let walkUse: Int = 4
+
+// The items of a function as the scan reads them.
+// The references of item i are those from
+// `at[i]` to before `at[i + 1]`: a location
+// (`id`) and how it uses it (`how`). `rd` and `wr` are the
+// registers an item names, read and written, and
+// `kind` its call (`callKind`).
+data Refs = (
+  at: List<Int>,
+  id: List<Int>,
+  how: List<Int>,
+  rd: List<Int>,
+  wr: List<Int>,
+  kind: List<Int>,
+)
+
+// The blocks: one starts at each label and after
+// each branch. `succ1` and `succ2` are the blocks
+// after each, or -1, `entry` those a bug may land
+// at, and `freq` how often each runs, a guess.
+data Blocks = (
+  start: List<Int>,
+  end: List<Int>,
+  succ1: List<Int>,
+  succ2: List<Int>,
+  entry: List<Bool>,
+  freq: List<Int>,
+)
+
+// How often the code outside of a loop runs, and
+// how many times more that of a loop does.
+let onceFreq: Int = 16
+let loopShift: Int = 3
+
+// The blocks of a function, or none when a jump
+// goes to no label.
+fn blocksOf(items: List<MItem>, r: Refs, labelPos: List<Int>,
+            entry: List<Bool>, late: Int): Option<Blocks> =
+  let n = items.size
+  let top = labelPos.size - 1
+  var start: List<Int> = []
+  var blockOf: List<Int> = List.repeat(0, n)
+  var cut = true
+  var i = 0
+  while i < n
+    var label = false
+    var branch = false
+    match items[i]
+      MLabel(_) => label = true
+      MI(ins, _) => branch = isBranch(ins.op)
+      _ => ()
+    if cut or label then start .= push(i)
+    blockOf[i] = start.size - 1
+    cut = branch
+    i += 1
+  let nb = start.size
+  var end: List<Int> = List.repeat(0, nb)
+  var succ1: List<Int> = List.repeat(-1, nb)
+  var succ2: List<Int> = List.repeat(-1, nb)
+  var ent: List<Bool> = List.repeat(false, nb)
+  var cold: List<Bool> = List.repeat(false, nb)
+  var calls: List<Bool> = List.repeat(false, nb)
+  // how many loops begin and end at a block
+  var loops: List<Int> = List.repeat(0, nb + 1)
+  var b = 0
+  while b < nb
+    let e = if b + 1 < nb then start[b + 1] - 1 else n - 1
+    end[b] = e
+    match items[start[b]]
+      MLabel(k) => ent[b] = entry[k]
+      _ => ()
+    let next = if b + 1 < nb then b + 1 else -1
+    match items[e]
+      MI(ins, _) =>
+        match ins.op
+          Jmp =>
+            match ins.args[0]
+              MX(OLabel(k)) =>
+                if k < 0 or k > top or labelPos[k] < 0 then return None
+                succ1[b] = blockOf[labelPos[k]]
+              _ => ()
+          Jcc(_) =>
+            match ins.args[0]
+              MX(OLabel(k)) =>
+                if k < 0 or k > top or labelPos[k] < 0 then return None
+                succ1[b] = blockOf[labelPos[k]]
+              _ => return None
+            succ2[b] = next
+          Ud2 => cold[b] = true
+          _ => if not isEnd(ins.op) then succ1[b] = next
+      _ => succ1[b] = next
+    if start[b] >= late then cold[b] = true
+    else for s in [succ1[b], succ2[b]]
+      if s >= 0 and s <= b then
+        loops[s] += 1
+        loops[b + 1] -= 1
+    i = start[b]
+    while i <= e
+      if r.kind[i] == callFull or r.kind[i] == callOwn then calls[b] = true
+      i += 1
+    b += 1
+  var freq: List<Int> = List.repeat(0, nb)
+  var depth = 0
+  b = 0
+  while b < nb
+    depth += loops[b]
+    freq[b] = if cold[b] then 1
+      else onceFreq << (loopShift * (if depth > 5 then 5 else depth))
+    b += 1
+  // of two ways, the one with a call is taken for
+  // the rare one
+  b = 0
+  while b < nb
+    let s1 = succ1[b]
+    let s2 = succ2[b]
+    if s1 > b and s2 > b and calls[s1] != calls[s2] then
+      let s = if calls[s1] then s1 else s2
+      if not cold[s] then
+        cold[s] = true
+        freq[s] = freq[s] >> loopShift
+    b += 1
+  Some(Blocks(start, end, succ1, succ2, ent, freq))
+
+// The bits live into and out of each block, from
+// what each reads before it writes and what it
+// writes, to the fixed point. Nothing comes into a
+// block of `stop` from the blocks before it: what
+// it needs is left in `gen` and `out`.
+fn flow(bs: Blocks, nw: Int, gen: List<Int>, kill: List<Int>,
+        stop: List<Bool>): (List<Int>, List<Int>) =
+  let nb = bs.start.size
+  var liveIn: List<Int> = List.repeat(0, nb * nw)
+  var liveOut: List<Int> = List.repeat(0, nb * nw)
+  var changed = true
+  while changed
+    changed = false
+    var b = nb - 1
+    while b >= 0
+      let s1 = bs.succ1[b]
+      let s2 = bs.succ2[b]
+      let g1 = s1 >= 0 and not stop[s1]
+      let g2 = s2 >= 0 and not stop[s2]
+      let at = b * nw
+      var k = 0
+      while k < nw
+        var o = 0
+        if g1 then o = liveIn[s1 * nw + k]
+        if g2 then o = o | liveIn[s2 * nw + k]
+        liveOut[at + k] = o
+        let v = gen[at + k] | (o - (o & kill[at + k]))
+        if v != liveIn[at + k] then
+          liveIn[at + k] = v
+          changed = true
+        k += 1
+      b -= 1
+  (liveIn, liveOut)
+
+// The pieces where locations need a register. The
+// points of item i are 2i, where it reads, and
+// 2i + 1, where it writes. The pieces of a
+// location are a list from `head`, the first one
+// first.
+data Pieces = (
+  head: List<Int>,
+  next: List<Int>,
+  from: List<Int>,
+  to: List<Int>,
+  // the points in all the pieces, and what a
+  // register is worth
+  len: List<Int>,
+  worth: List<Int>,
+)
+
+// Adds a piece, before the others of its location.
+fn piece(p: !Pieces, id: Int, from: Int, to: Int) =
+  p.len[id] += to - from + 1
+  let h = p.head[id]
+  if h >= 0 and p.from[h] == to + 1 then
+    p.from[h] = from
+    return
+  p.next .= push(h)
+  p.from .= push(from)
+  p.to .= push(to)
+  p.head[id] = p.from.size - 1
+
+// Whether the points from `a` to `b` are free in
+// the bits from `base` on.
+fn isFree(occ: List<Int>, base: Int, a: Int, b: Int): Bool =
+  let ka = a / bitsPer
+  let kb = b / bitsPer
+  let ma = fullWord - ((1 << (a % bitsPer)) - 1)
+  let mb = (((1 << (b % bitsPer)) - 1) << 1) | 1
+  if ka == kb then return occ[base + ka] & ma & mb == 0
+  if occ[base + ka] & ma != 0 or occ[base + kb] & mb != 0 then return false
+  var k = ka + 1
+  while k < kb
+    if occ[base + k] != 0 then return false
+    k += 1
+  true
+
+fn occupy(occ: !List<Int>, base: Int, a: Int, b: Int) =
+  let ka = a / bitsPer
+  let kb = b / bitsPer
+  let ma = fullWord - ((1 << (a % bitsPer)) - 1)
+  let mb = (((1 << (b % bitsPer)) - 1) << 1) | 1
+  if ka == kb then
+    occ[base + ka] = occ[base + ka] | (ma & mb)
+    return
+  occ[base + ka] = occ[base + ka] | ma
+  occ[base + kb] = occ[base + kb] | mb
+  var k = ka + 1
+  while k < kb
+    occ[base + k] = fullWord
+    k += 1
+
+// Marks where the code itself holds something in a
+// register of `pool`: from the instruction that
+// names it to the last that reads it. A call may
+// read a register it is given (`callBits`), when
+// one was written since the last call.
+fn namedRegs(r: Refs, bs: Blocks, pool: List<Int>, occ: !List<Int>, w: Int) =
+  var mask = 0
+  for g in pool
+    mask = mask | regBit(g)
+  var any = 0
+  for x in r.rd
+    any = any | x
+  for x in r.wr
+    any = any | x
+  // `sndl_dec` may change those that only ARM64 has
+  let rest = mask & (3 << 16)
+  if any & mask == 0 and rest == 0 then return
+  let nb = bs.start.size
+  // read by name (`e`), and read by a call (`c`),
+  // before a write in the block; the writes; what
+  // is written at its end and what a call ends
+  var ge: List<Int> = List.repeat(0, nb)
+  var gc: List<Int> = List.repeat(0, nb)
+  var kl: List<Int> = List.repeat(0, nb)
+  // the same with what a call may write, which is
+  // where the words of its result come from
+  var ke: List<Int> = List.repeat(0, nb)
+  var gd: List<Int> = List.repeat(0, nb)
+  var kd: List<Int> = List.repeat(0, nb)
+  var b = 0
+  while b < nb
+    var i = bs.start[b]
+    var k = 0
+    var kc = 0
+    var d = 0
+    var ends = 0
+    while i <= bs.end[b]
+      let rd = r.rd[i] & mask
+      let wr = r.wr[i] & mask
+      ge[b] = ge[b] | (rd - (rd & kc))
+      let c = r.kind[i]
+      if c == callFull or c == callOwn or c == callOut then
+        gc[b] = gc[b] | (mask - (mask & k))
+      if c == callFull then
+        d = 0
+        ends = mask
+        kc = mask
+      k = k | wr
+      kc = kc | wr
+      d = d | wr
+      i += 1
+    kl[b] = k
+    ke[b] = kc
+    gd[b] = d
+    kd[b] = ends
+    b += 1
+  let none = List.repeat(false, nb)
+  let (_, outE) = flow(bs, 1, ge, ke, none)
+  let (_, outC) = flow(bs, 1, gc, kl, none)
+  // written on a way to the start of a block
+  var inD: List<Int> = List.repeat(0, nb)
+  var changed = true
+  while changed
+    changed = false
+    b = 0
+    while b < nb
+      let o = gd[b] | (inD[b] - (inD[b] & kd[b]))
+      for s in [bs.succ1[b], bs.succ2[b]]
+        if s >= 0 and inD[s] | o != inD[s] then
+          inD[s] = inD[s] | o
+          changed = true
+      b += 1
+  // written before each item of a block
+  var before: List<Int> = List.repeat(0, r.rd.size + 1)
+  b = 0
+  while b < nb
+    var d = inD[b]
+    var i = bs.start[b]
+    while i <= bs.end[b]
+      before[i] = d
+      if r.kind[i] == callFull then d = 0
+      d = d | (r.wr[i] & mask)
+      i += 1
+    var e = outE[b]
+    var c = outC[b]
+    i = bs.end[b]
+    while i >= bs.start[b]
+      let wr = r.wr[i] & mask
+      let rd = r.rd[i] & mask
+      let k = r.kind[i]
+      var after = e | (c & d) | wr
+      if k == callDec then after = after | rest
+      if k == callFull then e = 0
+      e = (e - (e & wr)) | rd
+      c = c - (c & wr)
+      if k == callFull or k == callOwn or k == callOut then c = mask
+      d = before[i]
+      let now = e | (c & d)
+      if after | now != 0 then
+        for (g, rg) in pool.indexed
+          let bit = regBit(rg)
+          if now & bit != 0 then bitSet(!occ, g * w, 2 * i)
+          if after & bit != 0 then bitSet(!occ, g * w, 2 * i + 1)
+      i -= 1
+    b += 1
+
+// How many registers a location prefers, by the
+// other end of a copy.
+let wishes: Int = 3
+
+/// The scan of a function. With `regs` false,
+/// or when a location cannot be numbered,
+/// every location is in the frame. `set` has
+/// the registers it gives.
+/// The items from `late` on are the rare ones
+/// (stubs.sndl).
+pub fn scan(f: MFn, regs: Bool, set: RegSet = x64Set,
+            late: Int = f.items.size): Scan =
+  let ids = locIds(f)
+  let nl = ids.count
+  let items = f.items
+  let n = items.size
+  var used: List<Bool> = List.repeat(false, nl)
+  var pinned: List<Bool> = List.repeat(false, nl)
+  var home: List<Bool> = List.repeat(false, nl)
+  // the floats of one word, and whether each
+  // use takes an `xmm` register (xok); one an
+  // operation of floats reads is not general
+  var isF: List<Bool> = List.repeat(false, nl)
+  for (v, fl) in f.floats.indexed
+    if fl and v < ids.vwords.size and ids.vwords[v] == 1 then
+      isF[ids.vbase[v]] = true
+  var xok = isF
+  var needX: List<Bool> = List.repeat(false, nl)
+  var flat = not regs
+  var calls = false
+  // the highest label
+  var top = -1
+  for it in items
+    match it
+      MLabel(k) => if k > top then top = k
+      _ => ()
+  var labelPos: List<Int> = List.repeat(-1, top + 1)
+  // labels reached from outside the flow: a
+  // pad's stub, or a label whose address is
+  // taken
+  var entry: List<Bool> = List.repeat(false, top + 1)
+  // a temporary the walk of a bug drops: the
+  // walk reads it in the frame
+  for si in f.info
+    for l in si.drops
+      match l
+        LT(_) =>
+          let id = locId(ids, l)
+          if id < 0 then flat = true
+          else
+            used[id] = true
+            home[id] = true
+        _ => ()
+    for (_, d) in si.words
+      let id = locId(ids, d)
+      if id < 0 then flat = true
+      else
+        used[id] = true
+        home[id] = true
+    // every word that a snapshot of the stack
+    // reads is in the frame, a descriptor too
+    for w in si.own.get orelse []
+      for l in if w.kind == ownDesc then [w.at, w.desc] else [w.at]
+        let id = locId(ids, l)
+        if id < 0 then flat = true
+        else
+          used[id] = true
+          home[id] = true
+  var at: List<Int> = []
+  var rid: List<Int> = []
+  var ruse: List<Int> = []
+  var rd: List<Int> = []
+  var wr: List<Int> = []
+  var kind: List<Int> = []
+  // the copies: a location, and the other one or,
+  // below -1, a register r as -2 - r
+  var ca: List<Int> = []
+  var cb: List<Int> = []
+  var ci: List<Int> = []
+  // the location whose value a scratch register
+  // has, or had before operations on it
+  var from: List<Int> = List.repeat(-1, 48)
+  var drops: List<Loc> = []
+  var i = 0
+  while i < n
+    at .= push(rid.size)
+    var ird = 0
+    var iwr = 0
+    var ik = 0
+    match items[i]
+      MLabel(k) =>
+        labelPos[k] = i
+        from = List.repeat(-1, 48)
+      MSite(k) =>
+        match k
+          SkPad(l) => if l >= 0 and l <= top then entry[l] = true
+          SkCatch(l) => if l >= 0 and l <= top then entry[l] = true
+          SkPlain => ()
+      MI(ins, _) =>
+        let (r0, w0) = effects(ins)
+        ird = r0
+        iwr = w0
+        ik = callKind(ins)
+        let u = firstUse(ins.op)
+        match ins.op
+          Mov => ()
+          Call =>
+            if ik != callPoll then calls = true
+            if ik == callFull or ik == callOwn then
+              from = List.repeat(-1, 48)
+          CallInd =>
+            calls = true
+            from = List.repeat(-1, 48)
+          Jmp =>
+            match ins.args[0]
+              MX(OLabel(_)) => ()
+              _ => calls = true
+          JmpInd => calls = true
+          Ret => ird = ird | restBits(f.gives)
+          _ => ()
+        let jump = match ins.op
+          Jmp => true
+          Jcc(_) => true
+          _ => false
+        for (j, a) in ins.args.indexed
+          match a
+            ML(l, sz) =>
+              let id = locId(ids, l)
+              if id < 0 then flat = true
+              else
+                used[id] = true
+                rid .= push(id)
+                ruse .= push(if j == 0 then u else 1)
+                let xo = isWord(sz) and xmmOk(ins.op, ins.args, j)
+                if not xo then xok[id] = false
+                if ins.op == Lea then pinObject(ids, !pinned, l)
+                else if not isWord(sz) or not regOk(ins.op) then
+                  if isF[id] and xo then needX[id] = true
+                  else pinned[id] = true
+            MX(OLabel(k)) =>
+              if not jump then
+                if k >= 0 and k <= top then entry[k] = true else flat = true
+            _ => ()
+        // the copies
+        if (ins.op == Mov or ins.op == Movq) and ins.args.size == 2 then
+          let a = placeOf(ids, ins.args[0])
+          let b = placeOf(ids, ins.args[1])
+          if a >= 0 then
+            if b >= 0 then
+              ca .= push(a)
+              cb .= push(b)
+              ci .= push(i)
+            else if b < -1 then
+              let o = from[-2 - b]
+              ca .= push(a)
+              cb .= push(if o >= 0 then o else b)
+              ci .= push(i)
+          else if a < -1 then
+            if b >= 0 then
+              ca .= push(b)
+              cb .= push(a)
+              ci .= push(i)
+              from[-2 - a] = b
+            else if b < -1 then from[-2 - a] = from[-2 - b]
+            else from[-2 - a] = -1
+        else if u == 2 and ins.args.size > 0 then
+          let a = placeOf(ids, ins.args[0])
+          if a < -1 then from[-2 - a] = -1
+      MAlign(k) =>
+        if k < 0 and -1 - k < f.info.size then drops = walked(f.info[-1 - k])
+    if ik != 0 and not drops.isEmpty and raisesBug(items, i) then
+      for l in drops
+        let id = locId(ids, l)
+        if id >= 0 then
+          rid .= push(id)
+          ruse .= push(walkUse)
+    rd .= push(ird)
+    wr .= push(iwr)
+    kind .= push(ik)
+    i += 1
+  at .= push(rid.size)
+  var reg: List<Int> = List.repeat(-1, nl)
+  // a float an operation of floats reads, used
+  // also where no `xmm` register goes: the
+  // frame
+  var xcls: List<Bool> = List.repeat(false, nl)
+  var id0 = 0
+  while id0 < nl
+    if needX[id0] and not xok[id0] then pinned[id0] = true
+    xcls[id0] = isF[id0] and xok[id0]
+    id0 += 1
+  if flat or nl == 0 or n == 0 then
+    return Scan(ids, reg, used, pinned, home, flat, calls)
+  let r = Refs(at, rid, ruse, rd, wr, kind)
+  let bs = match blocksOf(items, r, labelPos, entry, late)
+    Some(x) => x
+    None => return Scan(ids, reg, used, pinned, home, true, calls)
+  let nb = bs.start.size
+  // what is live with every location in the frame:
+  // it says which ones need a home
+  let nw = (nl + bitsPer - 1) / bitsPer
+  let xbits = bitsOfAll(xcls, nw)
+  var gen: List<Int> = List.repeat(0, nb * nw)
+  var kill: List<Int> = List.repeat(0, nb * nw)
+  var b = 0
+  while b < nb
+    let base = b * nw
+    i = bs.start[b]
+    while i <= bs.end[b]
+      let e = at[i + 1]
+      var j = at[i]
+      while j < e
+        if ruse[j] != 2 and not bitHas(kill, base, rid[j]) then
+          bitSet(!gen, base, rid[j])
+        j += 1
+      j = at[i]
+      while j < e
+        if ruse[j] & 2 != 0 then bitSet(!kill, base, rid[j])
+        j += 1
+      i += 1
+    b += 1
+  let never = List.repeat(false, nb)
+  let (live0, out0) = flow(bs, nw, gen, kill, never)
+  // what is live after a call, or where a bug
+  // lands. One live at the start of the function
+  // has no value there: it stays in the frame
+  var cross: List<Int> = List.repeat(0, nw)
+  var first: List<Int> = List.repeat(0, nw)
+  b = 0
+  while b < nb
+    if b == 0 or bs.entry[b] then
+      var k = 0
+      while k < nw
+        cross[k] = cross[k] | live0[b * nw + k]
+        if b == 0 then first[k] = live0[k]
+        k += 1
+    var some = false
+    i = bs.start[b]
+    while i <= bs.end[b]
+      let k = kind[i]
+      if k == callFull or k == callOwn or k == callDec then some = true
+      i += 1
+    if some then
+      var live: List<Int> = List.repeat(0, nw)
+      var k = 0
+      while k < nw
+        live[k] = out0[b * nw + k]
+        k += 1
+      i = bs.end[b]
+      while i >= bs.start[b]
+        let c = kind[i]
+        if c == callFull or c == callOwn then
+          k = 0
+          while k < nw
+            cross[k] = cross[k] | live[k]
+            k += 1
+        else if c == callDec then
+          k = 0
+          while k < nw
+            cross[k] = cross[k] | (live[k] & xbits[k])
+            k += 1
+        let e = at[i + 1]
+        var j = at[i]
+        while j < e
+          if ruse[j] == 2 then bitDrop(!live, 0, rid[j])
+          j += 1
+        j = at[i]
+        while j < e
+          if ruse[j] != 2 then bitSet(!live, 0, rid[j])
+          j += 1
+        i -= 1
+    b += 1
+  // those that may have a register
+  var may: List<Bool> = List.repeat(false, nl)
+  var both = false
+  id0 = 0
+  while id0 < nl
+    if bitHas(cross, 0, id0) then home[id0] = true
+    may[id0] = used[id0] and not pinned[id0] and not bitHas(first, 0, id0)
+    if may[id0] and home[id0] then both = true
+    id0 += 1
+  // what is live in a register: nothing over a
+  // call
+  let maybits = bitsOfAll(may, nw)
+  gen = List.repeat(0, nb * nw)
+  kill = List.repeat(0, nb * nw)
+  b = 0
+  while b < nb
+    let base = b * nw
+    i = bs.start[b]
+    while i <= bs.end[b]
+      let e = at[i + 1]
+      var j = at[i]
+      while j < e
+        let id = rid[j]
+        if ruse[j] != 2 and may[id] and not bitHas(kill, base, id)
+            and not (ruse[j] == walkUse and home[id]) then
+          bitSet(!gen, base, id)
+        j += 1
+      let c = kind[i]
+      if c == callFull or c == callOwn then
+        var k = 0
+        while k < nw
+          kill[base + k] = fullWord
+          k += 1
+      else if c == callDec then
+        var k = 0
+        while k < nw
+          kill[base + k] = kill[base + k] | xbits[k]
+          k += 1
+      j = at[i]
+      while j < e
+        if ruse[j] & 2 != 0 then bitSet(!kill, base, rid[j])
+        j += 1
+      i += 1
+    b += 1
+  let (_, out1) = flow(bs, nw, gen, kill, bs.entry)
+  // the pieces, from the last item
+  var ps = Pieces(List.repeat(-1, nl), [], [], [], List.repeat(0, nl),
+    List.repeat(0, nl))
+  var again: List<Int> = if both then List.repeat(-1, n) else []
+  var anext: List<Int> = []
+  var aloc: List<Int> = []
+  var homeOnly: List<Bool> = if both then List.repeat(false, n) else []
+  var open: List<Int> = List.repeat(-1, nl)
+  var live: List<Int> = List.repeat(0, nw)
+  b = nb - 1
+  while b >= 0
+    let fr = bs.freq[b]
+    let last = 2 * bs.end[b] + 1
+    var k = 0
+    while k < nw
+      var x = out1[b * nw + k] & maybits[k]
+      live[k] = x
+      while x != 0
+        open[k * bitsPer + trailingZeros(x)] = last
+        x = x & (x - 1)
+      k += 1
+    i = bs.end[b]
+    while i >= bs.start[b]
+      let c = kind[i]
+      if c == callFull or c == callOwn or c == callDec then
+        // read again after the call
+        k = 0
+        while k < nw
+          var x = if c == callDec then live[k] & xbits[k] else live[k]
+          live[k] = live[k] - x
+          while x != 0
+            let id = k * bitsPer + trailingZeros(x)
+            x = x & (x - 1)
+            piece(!ps, id, 2 * i + 1, open[id])
+            ps.worth[id] -= fr
+            anext .= push(again[i])
+            aloc .= push(id)
+            again[i] = anext.size - 1
+          k += 1
+      let e = at[i + 1]
+      var j = at[i]
+      while j < e
+        let id = rid[j]
+        if ruse[j] & 2 != 0 and may[id] then
+          let on = bitHas(live, 0, id)
+          if not home[id] then ps.worth[id] += fr
+          if ruse[j] == 2 then
+            if on then
+              piece(!ps, id, 2 * i + 1, open[id])
+              bitDrop(!live, 0, id)
+            else if home[id] then homeOnly[i] = true
+            else piece(!ps, id, 2 * i + 1, 2 * i + 1)
+        j += 1
+      j = at[i]
+      while j < e
+        let id = rid[j]
+        let u = ruse[j]
+        if u != 2 and may[id] and not (u == walkUse and home[id]) then
+          if u != walkUse then ps.worth[id] += fr
+          if not bitHas(live, 0, id) then
+            bitSet(!live, 0, id)
+            open[id] = if u == 3 then 2 * i + 1 else 2 * i
+        j += 1
+      i -= 1
+    // the start of the block
+    let s = bs.start[b]
+    k = 0
+    while k < nw
+      var x = live[k]
+      while x != 0
+        let id = k * bitsPer + trailingZeros(x)
+        x = x & (x - 1)
+        if bs.entry[b] then
+          piece(!ps, id, 2 * s + 1, open[id])
+          ps.worth[id] -= fr
+          anext .= push(again[s])
+          aloc .= push(id)
+          again[s] = anext.size - 1
+        else piece(!ps, id, 2 * s, open[id])
+      k += 1
+    b -= 1
+  // the registers each location is copied with,
+  // the copy that runs most first
+  var wish: List<Int> = List.repeat(-1, nl * wishes)
+  var wishAt: List<Int> = List.repeat(0, nl * wishes)
+  var blockAt = 0
+  for (c, a) in ca.indexed
+    while bs.end[blockAt] < ci[c]
+      blockAt += 1
+    let fr = bs.freq[blockAt]
+    wishFor(!wish, !wishAt, a, cb[c], fr)
+    if cb[c] >= 0 then wishFor(!wish, !wishAt, cb[c], a, fr)
+  // the order: by worth for each point
+  var queue: List<Int> = List.repeat(-1, 256)
+  var qnext: List<Int> = List.repeat(-1, nl)
+  id0 = 0
+  while id0 < nl
+    if may[id0] and ps.worth[id0] > 0 and ps.head[id0] >= 0 then
+      let q = rank(ps.worth[id0], ps.len[id0])
+      qnext[id0] = queue[q]
+      queue[q] = id0
+    id0 += 1
+  let w = (2 * n + bitsPer - 1) / bitsPer
+  let gpool = set.general + set.spare
+  var gocc: List<Int> = List.repeat(0, gpool.size * w)
+  namedRegs(r, bs, gpool, !gocc, w)
+  var xocc: List<Int> = List.repeat(0, set.floats.size * w)
+  // the place of each register in its pool
+  var slot: List<Int> = List.repeat(-1, 72)
+  for (g, rg) in gpool.indexed
+    slot[rg] = g
+  for (g, rg) in set.floats.indexed
+    slot[rg] = g
+  var q = 255
+  while q >= 0
+    var id = queue[q]
+    while id >= 0
+      if xcls[id] then
+        let g = pick(ps, id, xocc, w, set.floats.size, wish, reg, slot, 16)
+        if g >= 0 then
+          reg[id] = set.floats[g]
+          occupyAll(ps, id, !xocc, g * w)
+      else
+        let g = pick(ps, id, gocc, w, gpool.size, wish, reg, slot, 0)
+        if g >= 0 then
+          reg[id] = gpool[g]
+          occupyAll(ps, id, !gocc, g * w)
+      id = qnext[id]
+    q -= 1
+  Scan(ids, reg, used, pinned, home, false, calls, again, anext, aloc,
+    homeOnly)
+
+// An operand as a place of a copy: the number of a
+// location, -2 - r for register r (16 and more for
+// those of floats), or -1.
+fn placeOf(ids: LocIds, o: MOpnd): Int =
+  match o
+    ML(l, _) => locId(ids, l)
+    MX(OReg(r, _)) => if r.n >= 0 and r.n < 16 then -2 - r.n else -1
+    MX(OXmm(x)) => if x.n < 32 then -18 - x.n else -1
+    _ => -1
+
+// Notes that location `a` is copied with `b`.
+fn wishFor(wish: !List<Int>, by: !List<Int>, a: Int, b: Int, fr: Int) =
+  if a == b then return
+  let base = a * wishes
+  // the place of the least, or that of the same
+  var k = 0
+  var least = 0
+  while k < wishes
+    if wish[base + k] == b then
+      by[base + k] += fr
+      return
+    if by[base + k] < by[base + least] then least = k
+    k += 1
+  if fr > by[base + least] then
+    wish[base + least] = b
+    by[base + least] = fr
+
+// The place in the queue of a location: four for
+// each doubling of its worth for one point.
+fn rank(worth: Int, len: Int): Int =
+  let x = worth * 256 / len + 4
+  var k = 0
+  while x >> k >= 8
+    k += 1
+  let q = 4 * k + ((x >> k) - 4)
+  if q > 255 then 255 else q
+
+// The register of a pool, by its place there, that
+// is free over the pieces of a location: one of
+// its wishes, else the first; or -1. `least` is
+// 16 for floats.
+fn pick(ps: Pieces, id: Int, occ: List<Int>, w: Int, size: Int,
+        wish: List<Int>, reg: List<Int>, slot: List<Int>, least: Int): Int =
+  var k = 0
+  while k < wishes
+    let b = wish[id * wishes + k]
+    let rg = if b >= 0 then reg[b] else if b < -1 then -2 - b else -1
+    if rg >= 0 and (rg >= 16 and rg < 64) == (least == 16) then
+      let g = slot[rg]
+      if g >= 0 and fits(ps, id, occ, g * w) then return g
+    k += 1
+  var g = 0
+  while g < size
+    if fits(ps, id, occ, g * w) then return g
+    g += 1
+  -1
+
+fn fits(ps: Pieces, id: Int, occ: List<Int>, base: Int): Bool =
+  var h = ps.head[id]
+  while h >= 0
+    if not isFree(occ, base, ps.from[h], ps.to[h]) then return false
+    h = ps.next[h]
+  true
+
+fn occupyAll(ps: Pieces, id: Int, occ: !List<Int>, base: Int) =
+  var h = ps.head[id]
+  while h >= 0
+    occupy(!occ, base, ps.from[h], ps.to[h])
+    h = ps.next[h]

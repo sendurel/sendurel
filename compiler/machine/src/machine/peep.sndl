@@ -1,0 +1,203 @@
+// compiler/machine/src/machine/peep.sndl
+// Shorter machine code while the emitter
+// (frame.sndl) writes the items of a function:
+// a copy through a scratch register becomes one
+// move, a copy back is left out, and so is a jump
+// to the next item. Only items with no label, call
+// site or mark between them are joined, so a jump
+// and the tables of the walk of a bug still find
+// their places.
+
+import sndl/form { Pos }
+import sndl/x64 { Cond, Insn, Item, Op, Operand, Size }
+
+// The registers that hold no location, only what
+// a few instructions pass on: rax, rcx, rdx, r11.
+fn isScratch(r: Int): Bool = r <= 2 or r == 11
+
+// How many instructions are read to find whether a
+// scratch register is still needed.
+let lookAhead: Int = 12
+
+// Whether a register is part of an operand.
+fn uses(o: Operand, r: Int): Bool =
+  match o
+    OReg(q, _) => q.n == r
+    OMem(m, _) => m.base == r or m.index == r
+    _ => false
+
+fn inMemory(o: Operand): Bool =
+  match o
+    OReg(_, _) => false
+    OXmm(_) => false
+    OImm(_) => false
+    _ => true
+
+// Whether an operation reads and writes only its
+// operands, so that a register none of them names
+// stays as it is.
+fn plainOp(op: Op): Bool =
+  match op
+    Mov => true
+    Movzx => true
+    Movsx => true
+    Movsxd => true
+    Lea => true
+    Add => true
+    Sub => true
+    And => true
+    Or => true
+    Xor => true
+    Cmp => true
+    Test => true
+    _ => false
+
+fn rawUses(o: MOpnd, r: Int): Bool =
+  match o
+    MX(x) => uses(x, r)
+    ML(_, _) => false
+
+// Whether nothing reads scratch register `r` from
+// item `k` on: the next instruction with it writes
+// the whole of it. A label, a jump, a call or a
+// mark before that says no.
+fn deadFrom(items: List<MItem>, k: Int, r: Int): Bool =
+  var j = k
+  while j < items.size and j < k + lookAhead
+    match items[j]
+      MI(i, _) =>
+        if not plainOp(i.op) then return false
+        var seen = false
+        for (n, a) in i.args.indexed
+          if rawUses(a, r) and not (n == 0 and wholeWrite(i, r)) then
+            return false
+        if i.args.size > 0 and rawUses(i.args[0], r) then seen = true
+        if seen then return true
+      _ => return false
+    j += 1
+  false
+
+// Whether an instruction writes the whole of
+// register `r`, its first operand, without the
+// value it had.
+fn wholeWrite(i: MInsn, r: Int): Bool =
+  let to = match i.args[0]
+    MX(OReg(q, B8)) => q.n
+    MX(OReg(q, B4)) => q.n
+    _ => -1
+  if to != r then return false
+  match i.op
+    Mov => true
+    Movzx => true
+    Movsx => true
+    Movsxd => true
+    Lea => true
+    _ => false
+
+fn isWide(o: Operand): Bool =
+  match o
+    OReg(_, B8) => true
+    OMem(_, B8) => true
+    _ => false
+
+// Whether `mov a, b` after `mov b, a` changes
+// nothing: both words of 64 bits, and memory whose
+// address does not come from the register written.
+fn copiesBack(last: Insn, x: Insn): Bool =
+  if last.op != Mov or x.op != Mov then return false
+  let (a, b) = (last.args[0], last.args[1])
+  if not (isWide(a) and isWide(b)) then return false
+  if x.args[0] != b or x.args[1] != a then return false
+  match a
+    OReg(q, _) => not inMemory(b) or not uses(b, q.n)
+    _ => true
+
+// `mov y, r` after `mov r, x`, where `r` is a
+// scratch register nothing reads later, as
+// `mov y, x`.
+fn joined(last: Insn, x: Insn): Insn | none =
+  if last.op != Mov or x.op != Mov then exit none
+  let r = match last.args[0]
+    OReg(q, B8) => q.n
+    _ => exit none
+  if not isScratch(r) then exit none
+  match x.args[1]
+    OReg(q, B8) => if q.n != r then exit none
+    _ => exit none
+  let from = last.args[1]
+  match x.args[0]
+    OReg(_, B8) => ()
+    OMem(_, B8) =>
+      match from
+        OReg(_, B8) => ()
+        _ => exit none
+      if uses(x.args[0], r) then exit none
+    _ => exit none
+  Insn(Mov, [x.args[0], from])
+
+/// Adds instruction `x`, item `k` of the function,
+/// to the processor's items. `run` counts the last
+/// items that may be joined with it.
+pub fn putInsn(out: !List<Item>, pos: !List<Pos>, run: !Int, x0: Insn,
+               at: Pos, items: List<MItem>, k: Int) =
+  var x = x0
+  while run > 0
+    let last = match out[out.size - 1]
+      IInsn(i) => i
+      _ => break
+    if copiesBack(last, x) then return
+    let y = joined(last, x) on none => break
+    match last.args[0]
+      OReg(q, _) => if not deadFrom(items, k + 1, q.n) then break
+      _ => break
+    dropEnd(!out, !pos)
+    run -= 1
+    if selfMove(y) then return
+    x = y
+  out .= push(IInsn(x))
+  pos .= push(at)
+  run += 1
+
+fn dropEnd(out: !List<Item>, pos: !List<Pos>) =
+  out = out[..out.size - 1]
+  pos = pos[..pos.size - 1]
+
+/// Before label `n`: a jump to it goes, and a
+/// condition that skips over a jump jumps itself.
+pub fn beforeLabel(out: !List<Item>, pos: !List<Pos>, run: Int, n: Int) =
+  if run < 1 then return
+  let to = jumpOf(out[out.size - 1])
+  if to < 0 then return
+  if to == n then return dropEnd(!out, !pos)
+  if run < 3 then return
+  // only after a comparison of integers: the
+  // flags of floats are not the same on ARM64
+  match out[out.size - 3]
+    IInsn(i) => if i.op != Cmp and i.op != Test then return
+    _ => return
+  match out[out.size - 2]
+    IInsn(Insn(Jcc(c), [OLabel(l)])) =>
+      if l != n then return
+      let d = opposite(c) on none => return
+      dropEnd(!out, !pos)
+      out[out.size - 1] = IInsn(Insn(Jcc(d), [OLabel(to)]))
+    _ => ()
+
+fn jumpOf(it: Item): Int =
+  match it
+    IInsn(Insn(Jmp, [OLabel(l)])) => l
+    _ => -1
+
+fn opposite(c: Cond): Cond | none =
+  match c
+    CB => CAE
+    CAE => CB
+    CE => CNE
+    CNE => CE
+    CBE => CA
+    CA => CBE
+    CL => CGE
+    CGE => CL
+    CLE => CG
+    CG => CLE
+    _ => exit none

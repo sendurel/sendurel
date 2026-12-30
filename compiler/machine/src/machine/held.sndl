@@ -1,0 +1,573 @@
+// compiler/machine/src/machine/held.sndl
+// What the frame holds at each line of a unit,
+// for the walk of a bug: the values with a
+// count of an object that the frame would
+// release or hand on later. The walk drops them
+// when it passes the frame.
+//
+// The counts are followed as the rule of the
+// pass `counts` follows them (passes/rule.sndl):
+// a value made fresh holds one, `hold` adds one,
+// `release`, a use that keeps the value and a
+// jump that passes it take one. A pad's block
+// starts holding the values live into it, as the
+// pass places its releases. Where the counts do
+// not agree (a block reached with two states, a
+// count taken that is not there, a pad that
+// holds what a call does not), the unit drops
+// nothing: a leak on a bug's way rather than a
+// free too early.
+//
+// At a line that keeps values (a call, a value
+// built, a store), the walk drops what the
+// frame holds once the line took them: the
+// callee holds its own. At other lines, a value
+// the line names is left out: a jump may hand
+// it on before its calls are done.
+
+import sndl/form
+import sndl/form {
+  APat, Atom, BindHow, FLine, FModule, FUnit, LabelKind, Val,
+}
+import sndl/passes
+import sndl/passes { Policy }
+
+/// What the frame holds at each line: by
+/// block, by line, the values (a value twice
+/// when it holds two counts), with those the
+/// line names left out; by pad label, what a
+/// call that lands at it holds beyond what
+/// the pad releases itself is to be dropped:
+/// the values the pad holds at its start
+/// (`padHolds`). `ok` is false when the counts
+/// do not agree: then nothing is dropped.
+/// `own` has, for a line that may run code of
+/// the program, all the values the frame holds
+/// while it runs, or none when that is not
+/// known. `took` has the values a line takes: the
+/// frame still holds them while the line looks
+/// for a place it passes or writes.
+pub data FrameHeld = (
+  lines: List<List<List<Int>>>,
+  padHolds: Map<Int, List<Int>>,
+  ok: Bool,
+  own: List<List<Option<List<Int>>>>,
+  took: List<List<List<Int>>>,
+)
+
+data HRun = (m: FModule, u: FUnit, pol: Policy, forEnd: Map<Int, Int>,
+             elemLent: Map<Int, Bool>, counted: List<Bool>)
+
+fn noHeld(u: FUnit): FrameHeld =
+  var lines: List<List<List<Int>>> = []
+  var own: List<List<Option<List<Int>>>> = []
+  for blk in u.blocks
+    lines .= push(List.repeat([], blk.lines.size))
+    own .= push(List.repeat(None, blk.lines.size))
+  FrameHeld(lines, [:], false, own, lines)
+
+fn cnt(r: HRun, x: Int): Bool = x >= 0 and x < r.counted.size and r.counted[x]
+
+fn take1(r: HRun, st: !Map<Int, Int>, bad: !Bool, x: Int) =
+  if not cnt(r, x) then return
+  let n = st.get(x) orelse 0
+  if n <= 0 then bad = true
+  st = st with [x: n - 1]
+
+fn give1(r: HRun, st: !Map<Int, Int>, x: Int) =
+  if not cnt(r, x) then return
+  st = st with [x: (st.get(x) orelse 0) + 1]
+
+// Slot `s` holds a value from here.
+fn fill(r: HRun, st: !Map<Int, Int>, s: Int) =
+  let x = r.u.vals.size + s
+  if cnt(r, x) then st = st with [x: 1]
+
+fn keptVals(r: HRun, v: Val): List<Int> =
+  let atoms = form.valAtoms(v)
+  let flags = match v
+    VAtom(_) => [true]
+    VCall(_, _) => r.pol.keeps(v)
+    VDot(_, _, _) => r.pol.keeps(v)
+    VMake(_, _) => r.pol.keeps(v)
+    VOp(_, _, _) => r.pol.keeps(v)
+    VUpdate(_, _, _) => r.pol.keeps(v)
+    _ => List.repeat(false, atoms.size)
+  var out: List<Int> = []
+  for (i, a) in atoms.indexed
+    let keep = if i < flags.size then flags[i] else true
+    if keep then
+      match a
+        AVal(x) => out .= push(x)
+        _ => ()
+  out
+
+fn freshVal(r: HRun, v: Val): Bool =
+  match v
+    VLoad(_) => false
+    VField(_, _) => false
+    VRead(_, _, _) => false
+    VCall(_, _) => r.pol.fresh(v)
+    VDot(_, _, _) => r.pol.fresh(v)
+    VMake(_, _) => r.pol.fresh(v)
+    VOp(_, _, _) => r.pol.fresh(v)
+    VUpdate(_, _, _) => r.pol.fresh(v)
+    _ => true
+
+fn keepAtom(r: HRun, st: !Map<Int, Int>, bad: !Bool, a: Atom) =
+  match a
+    AVal(x) => take1(r, !st, !bad, x)
+    _ => ()
+
+// The values a line names: its atoms, and what
+// the units it makes take.
+fn named(m: FModule, l: FLine): List<Int> =
+  var out: List<Int> = []
+  for a in form.lineAtoms(l)
+    match a
+      AVal(x) => out .= push(x)
+      _ => ()
+  for x in passes.heldCaps(m, l)
+    out .= push(x)
+  for x in form.lineVals(l)
+    out .= push(x)
+  out
+
+// What the state holds, but what `skip` names.
+fn holds(st: Map<Int, Int>, skip: List<Int>): List<Int> =
+  var out: List<Int> = []
+  for (x, n) in st
+    if n <= 0 or skip.has(x) then continue
+    var k = 0
+    while k < n
+      out .= push(x)
+      k += 1
+  out.sort()
+
+/// What the frame holds at each line of a unit.
+/// Number `nv + s` stands for slot `s`, with `nv`
+/// the number of values: a `var` that no function
+/// captures holds its value until it is taken.
+/// Where the slots do not agree they are left out.
+pub fn heldOf(m: FModule, u: FUnit, pol: Policy, padLabels: List<Int>): FrameHeld =
+  let hd = heldWith(m, u, pol, padLabels, true)
+  if hd.ok or u.slots.isEmpty then hd
+  else heldWith(m, u, pol, padLabels, false)
+
+fn heldWith(m: FModule, u: FUnit, pol: Policy, padLabels: List<Int>,
+            slots: Bool): FrameHeld =
+  if u.blocks.isEmpty then return noHeld(u)
+  var forEnd: Map<Int, Int> = [:]
+  var elemLent: Map<Int, Bool> = [:]
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LFor(body, src, end, _, _, _) =>
+          forEnd = forEnd with [body: end]
+          elemLent = elemLent with [body: not pol.elemFresh(src)]
+        _ => ()
+  var counted: List<Bool> = []
+  for (i, _) in u.vals.indexed
+    counted .= push(passes.valCounted(u, i, pol))
+  let kinds = passes.slotKinds(m, u)
+  for (s, _) in u.slots.indexed
+    counted .= push(slots and kinds[s] == passes.SkLocal
+      and passes.slotCounted(u, s))
+  let r = HRun(m, u, pol, forEnd, elemLent, counted)
+  let owned = passes.ownedVals(u, pol) + counted.drop(u.vals.size)
+  var lines: List<List<List<Int>>> = []
+  var own: List<List<Option<List<Int>>>> = []
+  for blk in u.blocks
+    lines .= push(List.repeat([], blk.lines.size))
+    own .= push(List.repeat(None, blk.lines.size))
+  var took = lines
+  var bad = false
+  var st: Map<Int, Int> = [:]
+  for p in u.params
+    if not p.isSlot and p.n >= 0 and p.n < owned.size and owned[p.n] then
+      st = st with [p.n: 1]
+  var seen: Map<Int, Map<Int, Int>> = [:]
+  var work: List<(Int, Map<Int, Int>)> = [(0, st)]
+  // the pads: each starts holding the values
+  // live into it that the frame owns
+  var padHolds: Map<Int, List<Int>> = [:]
+  let live = padLive(m, u, padLabels)
+  for pl in padLabels
+    match form.blockOf(u, pl)
+      Some(pb) =>
+        var ps: Map<Int, Int> = [:]
+        var hs: List<Int> = []
+        // the value of the pad: the bug's
+        // message, which it passes on
+        for x in form.paramVals(u.blocks[pb].params)
+          if cnt(r, x) then ps = ps with [x: 1]
+        for x in live[pb]
+          if x < owned.size and owned[x] then
+            ps = ps with [x: 1]
+            hs .= push(x)
+        padHolds = padHolds with [pl: hs.sort()]
+        work .= push((pb, ps))
+      None => ()
+  var steps = 0
+  while not work.isEmpty and steps < 1000000 and not bad
+    steps += 1
+    let (b, s0) = work[work.size - 1]
+    work = work.take(work.size - 1)
+    if seen.has(b) then
+      let had = seen.get(b) orelse [:]
+      if not same(had, s0) then bad = true
+      continue
+    seen = seen with [b: s0]
+    var row = lines[b]
+    var ow = own[b]
+    var tk = took[b]
+    runBlock(r, !work, !bad, !row, !ow, !tk, b, s0)
+    lines[b] = row
+    own[b] = ow
+    took[b] = tk
+  if bad then return noHeld(u)
+  FrameHeld(lines, padHolds, true, own, took)
+
+fn same(a: Map<Int, Int>, b: Map<Int, Int>): Bool =
+  for (k, v) in a
+    if v != (b.get(k) orelse 0) then return false
+  for (k, v) in b
+    if v != (a.get(k) orelse 0) then return false
+  true
+
+fn funLater(ls: List<FLine>, i: Int, x: Int): Bool =
+  for (k, l) in ls.indexed
+    if k >= i then
+      match l
+        LFun(n, _, _) => if n == x then return true
+        _ => ()
+  false
+
+fn runBlock(r: HRun, work: !List<(Int, Map<Int, Int>)>, bad: !Bool,
+            row: !List<List<Int>>, all: !List<Option<List<Int>>>,
+            tk: !List<List<Int>>, b: Int, s0: Map<Int, Int>) =
+  let u = r.u
+  var st = s0
+  var later: Map<Int, Int> = [:]
+  for (li, l) in u.blocks[b].lines.indexed
+    // by default the values the line names
+    // are left out; a line that keeps values
+    // gives what the frame holds after it took
+    // them (the callee holds the rest)
+    row[li] = holds(st, named(r.m, l))
+    let own = form.lineVals(l)
+    for x in passes.heldCaps(r.m, l)
+      if not st.has(x) and funLater(u.blocks[b].lines, li, x) then
+        later = later with [x: (later.get(x) orelse 0) + 1]
+      else take1(r, !st, !bad, x)
+    match l
+      LHold(a, _) =>
+        match a
+          AVal(x) => give1(r, !st, x)
+          _ => ()
+      LRelease(a, _) =>
+        keepAtom(r, !st, !bad, a)
+        row[li] = holds(st, own)
+      LBind(how, v, x, xs, _) =>
+        for k in keptVals(r, x)
+          take1(r, !st, !bad, k)
+          if cnt(r, k) then tk[li] = tk[li] + [k]
+        row[li] = holds(st, own)
+        all[li] = Some(holds(st, []))
+        for e in xs.entries
+          goTo(r, !work, !bad, st, e.to, [], true)
+        if xs.star >= 0 then goTo(r, !work, !bad, st, xs.star, [], true)
+        if xs.rest >= 0 then goTo(r, !work, !bad, st, xs.rest, [], true)
+        if how != BDrop and v >= 0 and cnt(r, v) then
+          st = st with [v: if freshVal(r, x) then 1 else 0]
+        // a slot taken is left empty
+        match x
+          VTake(p) =>
+            if p.path.isEmpty then st = st with [u.vals.size + p.slot: 0]
+          _ => ()
+      LSlot(s, a, _) =>
+        keepAtom(r, !st, !bad, a)
+        row[li] = holds(st, own)
+        fill(r, !st, s)
+      LStore(s, a, _) =>
+        keepAtom(r, !st, !bad, a)
+        row[li] = holds(st, own + [u.vals.size + s])
+        fill(r, !st, s)
+      LPut(p, a, _) =>
+        keepAtom(r, !st, !bad, a)
+        match a
+          AVal(x) => if cnt(r, x) then tk[li] = [x]
+          _ => ()
+        if p.path.isEmpty then
+          row[li] = holds(st, own + [u.vals.size + p.slot])
+          fill(r, !st, p.slot)
+        else row[li] = holds(st, own)
+      LWith(_, a, _) =>
+        keepAtom(r, !st, !bad, a)
+        row[li] = holds(st, own)
+      // what is closed is only lent
+      LClose(_, _, _, _) =>
+        row[li] = holds(st, own)
+        all[li] = Some(row[li])
+      LCleanup(_, _, _, _) =>
+        row[li] = holds(st, own)
+        all[li] = Some(row[li])
+      LAbort(_, _, _, _) =>
+        row[li] = holds(st, own)
+        all[li] = Some(row[li])
+      LUse(n, a, _, _) =>
+        keepAtom(r, !st, !bad, a)
+        row[li] = holds(st, own)
+        give1(r, !st, n)
+      LFun(n, _, _) =>
+        give1(r, !st, n)
+        var j = 0
+        while j < (later.get(n) orelse 0)
+          take1(r, !st, !bad, n)
+          j += 1
+      LJump(to, vals, _) =>
+        goTo(r, !work, !bad, st, to, vals, false)
+        return
+      LLoop(body, inits, _) =>
+        goTo(r, !work, !bad, st, body, inits, false)
+        return
+      LBr(_, _, yes, no, _) =>
+        goTo(r, !work, !bad, st, yes.label, yes.vals, false)
+        goTo(r, !work, !bad, st, no.label, no.vals, false)
+        return
+      LSwitch(_, _, arms, _) =>
+        for arm in arms
+          var s2 = st
+          match arm.pat
+            PCase(_, parts) =>
+              for q in parts
+                if q >= 0 and cnt(r, q) then s2 = s2 with [q: 0]
+            PBind(q) => if cnt(r, q) then s2 = s2 with [q: 0]
+            _ => ()
+          goTo(r, !work, !bad, s2, arm.to.label, arm.to.vals, false)
+        return
+      LCall(v, done, xs, _) =>
+        for k in keptVals(r, v)
+          take1(r, !st, !bad, k)
+          if cnt(r, k) then tk[li] = tk[li] + [k]
+        row[li] = holds(st, own)
+        all[li] = Some(holds(st, []))
+        goTo(r, !work, !bad, st, done, [], true)
+        for e in xs.entries
+          goTo(r, !work, !bad, st, e.to, [], true)
+        if xs.star >= 0 then goTo(r, !work, !bad, st, xs.star, [], true)
+        if xs.rest >= 0 then goTo(r, !work, !bad, st, xs.rest, [], true)
+        return
+      LBecome(v, done, _) =>
+        for k in keptVals(r, v)
+          take1(r, !st, !bad, k)
+          if cnt(r, k) then tk[li] = tk[li] + [k]
+        row[li] = holds(st, own)
+        all[li] = Some(holds(st, []))
+        goTo(r, !work, !bad, st, done, [], true)
+        return
+      LFor(body, _, end, inits, xs, _) =>
+        // what it walks is only lent, and a pad
+        // of the loop drops it
+        row[li] = holds(st, own)
+        // what each round of a generator runs
+        // over; not known here with values
+        // carried from round to round
+        if inits.isEmpty then all[li] = Some(holds(st, []))
+        goTo(r, !work, !bad, st, body, [], true)
+        goTo(r, !work, !bad, st, end, inits, true)
+        for e in xs.entries
+          goTo(r, !work, !bad, st, e.to, [], true)
+        if xs.star >= 0 then goTo(r, !work, !bad, st, xs.star, [], true)
+        if xs.rest >= 0 then goTo(r, !work, !bad, st, xs.rest, [], true)
+        return
+      LFail(_, _, _) => return
+      LNotBuilt(_, _) => return
+      _ => ()
+
+fn goTo(r: HRun, work: !List<(Int, Map<Int, Int>)>, bad: !Bool,
+        st0: Map<Int, Int>, label: Int, vals: List<Atom>, fromFor: Bool) =
+  let u = r.u
+  if label < 0 or label >= u.labels.size then return
+  var st = st0
+  match u.labels[label].kind
+    LkBlock(b) =>
+      var ps = u.blocks[b].params
+      let round = not fromFor and r.forEnd.has(label)
+      if round then ps = ps.drop(1)
+      for (i, a) in vals.indexed
+        if i < ps.size and ps[i].how != BDrop then
+          match a
+            AVal(x) => take1(r, !st, !bad, x)
+            _ => ()
+      if round then
+        let end = r.forEnd.get(label) orelse -1
+        var s2 = st
+        let p0 = u.blocks[b].params
+        if not p0.isEmpty and p0[0].how != BDrop and cnt(r, p0[0].val) then
+          s2 = s2 with [p0[0].val: if r.elemLent.get(label) orelse true then 0
+            else 1]
+        for (i, p) in ps.indexed
+          if p.how != BDrop and p.val >= 0 and cnt(r, p.val) then
+            s2 = s2 with [p.val: 1]
+        work .= push((b, s2))
+        goTo(r, !work, !bad, st, end, [], true)
+        return
+      for (i, p) in u.blocks[b].params.indexed
+        if p.how != BDrop and p.val >= 0 and cnt(r, p.val) then
+          let lent = i == 0 and fromFor and (r.elemLent.get(label) orelse false)
+            and r.forEnd.has(label)
+          st = st with [p.val: if lent then 0 else 1]
+      work .= push((b, st))
+    _ => ()
+
+// The values live into the blocks a pad
+// reaches (its own, the pads outside it, the
+// blocks they jump to), by their uses,
+// backwards to a fixed point: what a pad's
+// block reads. Other blocks get nothing.
+fn padLive(m: FModule, u: FUnit, pads: List<Int>): List<List<Int>> =
+  let nb = u.blocks.size
+  var live: List<List<Int>> = List.repeat([], nb)
+  // the blocks the pads reach
+  var inR: List<Bool> = List.repeat(false, nb)
+  var order: List<Int> = []
+  var stack: List<Int> = []
+  for pl in pads
+    match form.blockOf(u, pl)
+      Some(pb) => stack .= push(pb)
+      None => ()
+  while not stack.isEmpty
+    let b = stack[stack.size - 1]
+    stack = stack.take(stack.size - 1)
+    if inR[b] then continue
+    inR[b] = true
+    order .= push(b)
+    for t in blockSucc(u, b)
+      if not inR[t] then stack .= push(t)
+  var uses: List<List<Int>> = List.repeat([], nb)
+  var defs: List<List<Int>> = List.repeat([], nb)
+  for b in order
+    let blk = u.blocks[b]
+    var ds: List<Int> = form.paramVals(blk.params)
+    var us: List<Int> = []
+    for l in blk.lines
+      for a in form.lineAtoms(l)
+        match a
+          AVal(x) => if not ds.has(x) and not us.has(x) then us .= push(x)
+          _ => ()
+      let (reads, fills) = passes.slotUses(m, l)
+      for s in reads
+        let x = u.vals.size + s
+        if not ds.has(x) and not us.has(x) then us .= push(x)
+      for s in fills
+        ds .= push(u.vals.size + s)
+      for x in form.lineVals(l)
+        ds .= push(x)
+    uses[b] = us
+    defs[b] = ds
+    live[b] = us
+  var changed = true
+  var rounds = 0
+  while changed and rounds < 1000
+    changed = false
+    rounds += 1
+    for b in order
+      var cur = live[b]
+      for t in blockSucc(u, b)
+        for x in live[t]
+          if not cur.has(x) and not defs[b].has(x) then
+            cur .= push(x)
+            changed = true
+      live[b] = cur
+  live
+
+// The blocks a block goes on to by its lines,
+// but the pads of the regions it opens.
+fn blockSucc(u: FUnit, b: Int): List<Int> =
+  var ss: List<Int> = []
+  for l in u.blocks[b].lines
+    match l
+      LDefer(_, _) => ()
+      LUse(_, _, _, _) => ()
+      _ =>
+        for x in form.lineLabels(l)
+          match form.blockOf(u, x)
+            Some(tb) => ss .= push(tb)
+            None => ()
+  ss
+
+/// What the frame's own slots hold at each line
+/// of a unit: by block, by line, the slots that
+/// may hold a count (one taken holds 0), and
+/// the slots that may be read so before their
+/// first line, which the entry sets to 0.
+pub data SlotHeld = (
+  lines: List<List<List<Int>>>,
+  zero: List<Int>,
+)
+
+// The state of a slot: bit 0, no line has
+// reached it yet; bit 1, it may hold a count.
+let slotNew: Int = 1
+let slotFull: Int = 2
+
+/// What the slots `own` hold. A line that reads
+/// or fills one does so before it runs other
+/// code.
+pub fn slotsHeld(u: FUnit, own: List<Int>): SlotHeld =
+  var lines: List<List<List<Int>>> = []
+  for blk in u.blocks
+    lines .= push(List.repeat([], blk.lines.size))
+  if own.isEmpty or u.blocks.isEmpty then return SlotHeld(lines, [])
+  var place: Map<Int, Int> = [:]
+  for (i, x) in own.indexed
+    place = place with [x: i]
+  var start: List<List<Int>> = List.repeat(List.repeat(0, own.size),
+    u.blocks.size)
+  start[0] = List.repeat(slotNew, own.size)
+  var reached: List<Bool> = List.repeat(false, u.blocks.size)
+  reached[0] = true
+  var zero: List<Int> = []
+  var work = [0]
+  while not work.isEmpty
+    let b = work[work.size - 1]
+    work = work.take(work.size - 1)
+    var st = start[b]
+    var row = lines[b]
+    for (li, l) in u.blocks[b].lines.indexed
+      let (x, full) = slotChange(l)
+      let i = place.get(x) orelse -1
+      if i >= 0 then st[i] = if full then slotFull else 0
+      var hs: List<Int> = []
+      for (k, w) in st.indexed
+        if w >= slotFull then hs .= push(own[k])
+        if w == slotNew + slotFull and not zero.has(own[k]) then
+          zero .= push(own[k])
+      row[li] = hs
+      for to in form.lineLabels(l)
+        match form.blockOf(u, to)
+          Some(tb) =>
+            var s2 = start[tb]
+            for (k, w) in st.indexed
+              s2[k] = s2[k] | w
+            if s2 != start[tb] or not reached[tb] then
+              start[tb] = s2
+              reached[tb] = true
+              if not work.has(tb) then work .= push(tb)
+          None => ()
+    lines[b] = row
+  SlotHeld(lines, zero)
+
+// The slot a line fills (true) or empties, or
+// -1.
+fn slotChange(l: FLine): (Int, Bool) =
+  match l
+    LSlot(n, _, _) => (n, true)
+    LStore(n, _, _) => (n, true)
+    LPut(p, _, _) => if p.path.isEmpty then (p.slot, true) else (-1, true)
+    LBind(_, _, v, _, _) =>
+      match v
+        VTake(p) => if p.path.isEmpty then (p.slot, false) else (-1, true)
+        _ => (-1, true)
+    _ => (-1, true)

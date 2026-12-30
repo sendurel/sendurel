@@ -1,0 +1,498 @@
+// compiler/machine/src/machine/tail.sndl
+// `become f(a)`: a call that takes the place of
+// the function's own. The stack does not grow
+// (docs/spec, Blocks and control flow).
+//
+// The plain way is a jump: the words of the
+// arguments go in the registers and in the
+// function's own words on the stack, its frame
+// is left, and the callee returns to the
+// caller. Nothing may be left to do after the
+// call then.
+//
+// Sometimes something is left:
+// - the frame holds an object that the callee
+//   only reads: the closure called, a given
+//   made here, a box of a pair;
+// - the callee takes more words on the stack
+//   than the function was given;
+// - one gives a pair in two words and the
+//   other boxed.
+// Then the call goes through `sndl_tail`, a
+// routine with one frame that stands in for
+// all functions before the callee. It holds
+// what the callee reads (the keep), and calls
+// it. When the callee, or one it became, needs
+// such a call too, it finds that its caller is
+// `sndl_tail` and returns to it with -2 in rdx:
+// `sndl_tail` drops the old keep, takes the new
+// one and calls again. So there is one such
+// frame however long the chain, and every
+// `ret` goes back to its own `call`.
+//
+// The keep holds every object lent to the
+// callee, so nothing it reads depends on the
+// keep before. The address of a cell (`!x` of
+// a captured `var`) is passed on with no sign
+// of its cell: a function that lends one is
+// always called through `sndl_tail` with the
+// cell in the keep, and a call that passes on
+// an address it was given takes the cells of
+// the keep before along.
+
+import sndl/form {
+  Atom, FArg, FClass, FLine, FUnit, LabelKind, Pos, UnitKind, Val,
+}
+import sndl/passes
+import sndl/x64
+import sndl/x64 { Cond, Op, Operand, Size }
+
+/// The words between a `become` and `sndl_tail`:
+/// 0 the return address of its call, by which
+/// a function knows its caller; 8 the keep
+/// being made; 16 the words on the stack; 24
+/// the code called; 32 what it gives, 0 one
+/// word, else 4 and the mask of the box of the
+/// pair; 40 whether the first caller wants a
+/// pair; 48 what stays of the keep before: 0
+/// nothing, 1 its cells, 2 all of it; from 64 the words of the
+/// registers, from 112 those of the stack.
+/// They are in the block of the thread, at
+/// `threadTailAt`.
+pub let tailBytes: Int = 64 + 8 * tailMost
+
+// The most words of arguments they hold.
+let tailMost: Int = 246
+
+fn tailAt(off: Int): MOpnd = threadWord(threadTailAt + off)
+
+// ---- the call
+
+/// `become` of a call with `done` for its end:
+/// true when the code of the call is out. False
+/// for a call that needs no jump, of a function
+/// of the runtime or of C, which gives back its
+/// own frame before the next step.
+pub fn tailCall(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, v: Val,
+                done: Int): Bool =
+  if not countsOn then return false
+  match v
+    VCall(f, args) =>
+      match f
+        ASym(sy) =>
+          match target(ux.p, ux.mi, sy)
+            TgUnit(cu) =>
+              if isBoxedConv(unitAt(ux.p, cu)) then
+                tailValue(ux, !s, !out, !data, f, args, done)
+              else tailUnit(ux, !s, !out, !data, cu, args, done)
+              true
+            _ => false
+        _ =>
+          tailValue(ux, !s, !out, !data, f, args, done)
+          true
+    VDot(recv, name, args) =>
+      if not dotByTable(ux, recv, name, args) then return false
+      tailDot(ux, !s, !out, !data, recv, name, args, done)
+      true
+    _ => false
+
+fn tailUnit(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, cu: Int,
+            args: List<FArg>, done: Int) =
+  let u = unitAt(ux.p, cu)
+  let keepAt = unitKeepAt(ux, cu, args)
+  let (ws, boxes) = unitWords(ux, !s, !out, !data, cu, args)
+  var lent: List<Atom> = []
+  for (k, a) in orderArgs(u, args).indexed
+    match a
+      Some(x) => if not keepAt[k] then lent .= push(x)
+      None => ()
+  leaveFor(ux, !s, !out, !data, ws, boxes, lent, sym(codeName(ux.p, cu)), false,
+    u.cls, done)
+
+fn tailValue(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, f: Atom,
+             args: List<FArg>, done: Int) =
+  let fx = prep(ux, !s, !out, !data, f)
+  let (ws, boxes) = valueWords(ux, !s, !out, !data, f, args)
+  var lent = [f]
+  let ls = lentArgs(ux, f, args)
+  for (i, a) in args.indexed
+    if i >= ls.size or ls[i] or a.a is APlace(_) then lent .= push(a.a)
+  let t = newTemp(!s)
+  loadSrc(ux, !s, !out, !data, fx, 0, 11)
+  ins(s, !out, Mov, [reg(11), mem(11, 8)])
+  ins(s, !out, Mov, [reg(11), mem(11, 16)])
+  ins(s, !out, Mov, [tmp(t), reg(11)])
+  leaveFor(ux, !s, !out, !data, [WSrc(fx, 0)] + ws, boxes, lent, tmp(t), true,
+    CWord, done)
+
+fn tailDot(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, recv: Atom,
+           name: Str, args: List<FArg>, done: Int) =
+  let ox = prep(ux, !s, !out, !data, recv)
+  var ws = [WSrc(ox, 0)]
+  var boxes: List<Int> = []
+  for a in args
+    let aw = argWords(ux, !s, !out, !data, a.a, 1)
+    boxes = boxes + madeBoxes(ux, a.a, aw)
+    ws = ws + aw
+  let t = newTemp(!s)
+  loadSrc(ux, !s, !out, !data, ox, 0, 11)
+  ins(s, !out, Mov, [reg(10), imm(methodId(!s.g, name))])
+  callSym(s, !out, "sndl_find")
+  ins(s, !out, Mov, [tmp(t), reg(11)])
+  leaveFor(ux, !s, !out, !data, ws, boxes, [recv] + args.map(a => a.a), tmp(t),
+    true, CWord, done)
+
+// The words the unit was given on the stack.
+fn ownStackWords(ux: Ux): Int =
+  let u = ux.u
+  var k = if ux.boxed then 1 else 0
+  for fp in u.params
+    if fp.isSlot then k += 1
+    else if not ux.boxed then k += words(valCls(ux, fp.n))
+    else if u.kind != UClause or u.vals[fp.n].name != "self" then k += 1
+  if k > 6 then k - 6 else 0
+
+// What the pass `counts` put on the way from
+// the call to the end: releases of what the
+// frame holds. None when it is anything else.
+fn endLines(u: FUnit, done: Int): Option<List<FLine>> =
+  if done < 0 or done >= u.labels.size then return None
+  match u.labels[done].kind
+    LkDone => Some([])
+    LkBlock(b) =>
+      var out: List<FLine> = []
+      for l in u.blocks[b].lines
+        match l
+          LRelease(_, _) => out .= push(l)
+          LBind(_, _, v, _, _) =>
+            if not (v is VTake(_)) then return None
+            out .= push(l)
+          LJump(to, _, _) =>
+            if to < 0 or to >= u.labels.size then return None
+            return if u.labels[to].kind is LkDone then Some(out) else None
+          _ => return None
+      None
+    _ => None
+
+// Leaves the unit for code `to`, called with
+// the words `ws`. `lent` are the arguments the
+// callee only reads, `boxes` the boxes made for
+// them, `gives` the class of what it returns.
+fn leaveFor(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+            ws: List<WSrc>, boxes: List<Int>, lent: List<Atom>, to: MOpnd,
+            indirect: Bool, gives: FClass, done: Int) =
+  let after = endLines(ux.u, done)
+  // the cells whose address is lent, and
+  // whether an address given to the unit is
+  // passed on
+  var cells: List<Int> = []
+  var passes1 = false
+  for a in lent
+    match a
+      APlace(pl) =>
+        if slotIsCell(ux.p, ux.un, pl.slot) then cells .= push(pl.slot)
+        else passes1 = true
+      _ => ()
+  let nst = if ws.size > 6 then ws.size - 6 else 0
+  // 0 one word, 1 a pair, else how many words
+  let wants = if ux.boxed then 0 else shapeOf(ux.u.cls)
+  if after is None or ws.size > tailMost then
+    noteNotBuilt(!s.g, "a `become` of this form")
+    raiseText(ux, !s, !out, !data, "not built: a `become` of this form")
+    return
+  let ends = after.get orelse []
+  if ends.isEmpty and boxes.isEmpty and cells.isEmpty
+      and wants == shapeOf(gives)
+      and nst <= ownStackWords(ux) then
+    dropCells(ux, !s, !out)
+    var i = 6
+    while i < ws.size
+      loadSrc(ux, !s, !out, !data, ws[i].x, ws[i].w, 0)
+      ins(s, !out, Mov, [mem(5, 16 + 8 * (i - 6)), reg(0)])
+      i += 1
+    i = 0
+    while i < ws.size and i < 6
+      loadSrc(ux, !s, !out, !data, ws[i].x, ws[i].w, argRegs[i])
+      i += 1
+    if indirect then ins(s, !out, Mov, [reg(11), to])
+    ins(s, !out, Mov, [reg(4), reg(5)])
+    ins(s, !out, Pop, [reg(5)])
+    if indirect then ins(s, !out, JmpInd, [reg(11)])
+    else ins(s, !out, Jmp, [to])
+    return
+  // through sndl_tail: the words first
+  for (i, w) in ws.indexed
+    loadSrc(ux, !s, !out, !data, w.x, w.w, 0)
+    ins(s, !out, Mov, [tailAt(64 + 8 * i), reg(0)])
+  if indirect then ins(s, !out, Mov, [reg(0), to])
+  else
+    match to
+      MX(OSym(nm)) => ins(s, !out, Lea, [reg(0), rip(nm)])
+      _ => ()
+  ins(s, !out, Mov, [tailAt(24), reg(0)])
+  ins(s, !out, Mov, [tailAt(16), imm(nst)])
+  ins(s, !out, Mov, [tailAt(40), imm(wants)])
+  ins(s, !out, Mov, [tailAt(48), imm(if passes1 then 1 else 0)])
+  gives1(ux, !s, !out, gives)
+  // then the keep, and what the frame holds
+  let pol = machinePolicy(ux.p, ux.mi, ux.u)
+  for a in lent
+    match a
+      AVal(n) =>
+        if passes.valCounted(ux.u, n, pol) then
+          keepAtom(ux, !s, !out, !data, a)
+      _ => ()
+  for b in boxes
+    // the keep takes the box's only count
+    ins(s, !out, Mov, [reg(11), tmp(b)])
+    callSym(s, !out, "sndl_keep")
+    ins(s, !out, Mov, [reg(11), tmp(b)])
+    callSym(s, !out, "sndl_dec")
+  for n in cells
+    ins(s, !out, Mov, [reg(11), slotw(n, 0)])
+    ins(s, !out, Sub, [reg(11), imm(8)])
+    callSym(s, !out, "sndl_keep")
+  for l in ends
+    lowerLine(ux, !s, !out, !data, l)
+  dropCells(ux, !s, !out)
+  // called by sndl_tail: back to it, for the next
+  // call; else to a new one
+  let fresh = newLabel(!s)
+  ins(s, !out, Mov, [reg(11), mem(5, 8)])
+  ins(s, !out, Cmp, [reg(11), tailAt(0)])
+  ins(s, !out, Jcc(CNE), [lbl(fresh)])
+  ins(s, !out, Mov, [reg(2), imm(-2)])
+  epilogue(s, !out)
+  label(!out, fresh)
+  ins(s, !out, Mov, [reg(4), reg(5)])
+  ins(s, !out, Pop, [reg(5)])
+  ins(s, !out, Jmp, [sym("sndl_tail")])
+
+// What a caller sees of the words of a result: 0
+// for one word or none, 1 for a pair, else how
+// many.
+fn shapeOf(c: FClass): Int =
+  let k = words(c)
+  if k < 2 then 0 else if k == 2 then 1 else k
+
+// Notes what the callee gives back: for a record
+// of numbers 8 and how many, for a pair
+// the mask of its box, with the words of a type
+// variable by the flags of their descriptors.
+fn gives1(ux: Ux, s: !S, out: !List<MItem>, c: FClass) =
+  match c
+    CPair(c0, c1) =>
+      ins(s, !out, Mov, [reg(0), imm(4 + boxMaskOf(c))])
+      for (i, p) in [c0, c1].indexed
+        if p != CWord then continue
+        let d = passes.descOf(ux.u, passes.pairPart(ux.u, ux.u.result, i))
+        if d < 0 then continue
+        let skip = newLabel(!s)
+        ins(s, !out, Mov, [reg(11), val(d, 0)])
+        ins(s, !out, Test, [reg(11), reg(11)])
+        ins(s, !out, Jcc(CE), [lbl(skip)])
+        ins(s, !out, Cmp, [mem(11, 16), imm(0)])
+        ins(s, !out, Jcc(CE), [lbl(skip)])
+        ins(s, !out, Or, [reg(0), imm(1 << i)])
+        label(!out, skip)
+      ins(s, !out, Mov, [tailAt(32), reg(0)])
+    CWide(ps) => ins(s, !out, Mov, [tailAt(32), imm(8 + ps.size)])
+    _ => ins(s, !out, Mov, [tailAt(32), imm(0)])
+
+/// The end of a stub (build.sndl) that calls
+/// `target` with the words `ls` load in rax,
+/// where the function cannot take its place by a
+/// jump: through `sndl_tail`, always or only when
+/// that is the caller. The keep before stays, as
+/// the arguments may be lent from it.
+pub fn stubTail(ls: List<List<MItem>>, target: Str, always: Bool,
+                gives: Int): List<MItem> =
+  if ls.size > tailMost then
+    if always then bug("a function of {ls.size} words as a value")
+    return []
+  var out: List<MItem> = []
+  if not always then
+    out = [t(Mov, [reg(11), mem(5, 8)]), t(Cmp, [reg(11), tailAt(0)]),
+      t(Jcc(CNE), [lbl(1)])]
+  for (i, l) in ls.indexed
+    out = out + l
+    out .= push(t(Mov, [tailAt(64 + 8 * i), reg(0)]))
+  let nst = if ls.size > 6 then ls.size - 6 else 0
+  out = out + [t(Lea, [reg(0), rip(target)]), t(Mov, [tailAt(24), reg(0)]),
+    t(Mov, [tailAt(16), imm(nst)]), t(Mov, [tailAt(40), imm(0)]),
+    t(Mov, [tailAt(48), imm(2)]), t(Mov, [tailAt(32), imm(gives)])]
+  if always then
+    out = out + [t(Mov, [reg(11), mem(5, 8)]), t(Cmp, [reg(11), tailAt(0)]),
+      t(Jcc(CNE), [lbl(1)])]
+  out = out + [t(Mov, [reg(2), imm(-2)]), t(Mov, [reg(4), reg(5)]),
+    t(Pop, [reg(5)]), t(Ret, []), MLabel(1)]
+  if always then
+    out = out + [t(Mov, [reg(4), reg(5)]), t(Pop, [reg(5)]),
+      t(Jmp, [sym("sndl_tail")])]
+  out
+
+// ---- the routines
+
+fn t(op: Op, args: List<MOpnd>): MItem = MI(MInsn(op, args), Pos(0, 0))
+
+/// `sndl_tail` and `sndl_tail_go`, which calls the
+/// code for it: it loads the registers, notes
+/// its own return address and jumps on, so the
+/// code returns to `sndl_tail`.
+pub fn tailRoutines(): List<MFn> =
+  // the temporaries: the keep, what the first
+  // caller wants, what this callee gives, and
+  // the bottom of the frame
+  let keep = tmp(0)
+  let wants = tmp(1)
+  let gives = tmp(2)
+  let low = tmp(3)
+  let items = [
+    t(Mov, [reg(0), tailAt(40)]),
+    t(Mov, [wants, reg(0)]),
+    t(Mov, [reg(10), reg(4)]),
+    t(Mov, [low, reg(10)]),
+    t(Mov, [reg(4), reg(10)]),
+    // a call: its keep, then its words on the
+    // stack, which stays at 16
+    MLabel(0),
+    t(Mov, [reg(0), tailAt(8)]),
+    t(Mov, [keep, reg(0)]),
+    t(Mov, [tailAt(8), imm(0)]),
+    t(Mov, [reg(0), tailAt(32)]),
+    t(Mov, [gives, reg(0)]),
+    t(Mov, [reg(1), tailAt(16)]),
+    t(Lea, [reg(0), mem(1, 1)]),
+    t(And, [reg(0), imm(-2)]),
+    t(Shl, [reg(0), imm(3)]),
+    t(Mov, [reg(10), low]),
+    t(Sub, [reg(10), reg(0)]),
+    t(Lea, [reg(11), threadWord(threadTailAt)]),
+    t(Xor, [regAt(2, B4), regAt(2, B4)]),
+    MLabel(1),
+    t(Cmp, [reg(2), reg(1)]),
+    t(Jcc(CGE), [lbl(2)]),
+    t(Mov, [reg(0), MX(x64.OMem(x64.Mem(11, 2, 8, 112), B8))]),
+    t(Mov, [MX(x64.OMem(x64.Mem(10, 2, 8, 0), B8)), reg(0)]),
+    t(Add, [reg(2), imm(1)]),
+    t(Jmp, [lbl(1)]),
+    MLabel(2),
+    t(Mov, [reg(4), reg(10)]),
+    // the walk of a bug drops the keep
+    siteMark(0),
+    t(Call, [sym("sndl_tail_go")]),
+    MSite(SkPlain),
+    t(Cmp, [reg(2), imm(-2)]),
+    t(Jcc(CNE), [lbl(4)]),
+    // the next call: the keep before is dropped
+    // once the new one is whole
+    t(Cmp, [tailAt(48), imm(0)]),
+    t(Jcc(CE), [lbl(3)]),
+    t(Cmp, [tailAt(48), imm(2)]),
+    t(Jcc(CNE), [lbl(7)]),
+    t(Mov, [reg(0), keep]),
+    t(Mov, [tailAt(8), reg(0)]),
+    t(Jmp, [lbl(0)]),
+    MLabel(7),
+    t(Mov, [reg(7), keep]),
+    t(Call, [sym(rtName("rtKeepCells"))]),
+    MSite(SkPlain),
+    MLabel(3),
+    t(Mov, [reg(11), keep]),
+    t(Call, [sym("sndl_dec")]),
+    MSite(SkPlain),
+    t(Jmp, [lbl(0)]),
+    // the end: the value as the first caller
+    // wants it; the value of an exit is one word
+    MLabel(4),
+    t(Test, [reg(2), reg(2)]),
+    t(Jcc(CNE), [lbl(6)]),
+    t(Cmp, [wants, imm(0)]),
+    t(Jcc(CNE), [lbl(5)]),
+    t(Cmp, [gives, imm(0)]),
+    t(Jcc(CE), [lbl(6)]),
+    t(Cmp, [gives, imm(8)]),
+    t(Jcc(CGE), [lbl(8)]),
+    t(Mov, [reg(7), reg(0)]),
+    t(Mov, [reg(6), reg(1)]),
+    t(Mov, [reg(2), gives]),
+    t(And, [reg(2), imm(3)]),
+    t(Call, [sym(rtName("rtBox2m"))]),
+    MSite(SkPlain),
+    t(Xor, [regAt(2, B4), regAt(2, B4)]),
+    t(Jmp, [lbl(6)]),
+    // three or four numbers: into an object, the
+    // fourth word read by a type of four alone
+    MLabel(8),
+    t(Mov, [tmp(4), reg(0)]),
+    t(Mov, [tmp(5), reg(1)]),
+    t(Mov, [tmp(6), reg(6)]),
+    t(Mov, [tmp(7), reg(7)]),
+    t(Mov, [reg(7), gives]),
+    t(Sub, [reg(7), imm(8)]),
+    t(Mov, [reg(6), imm(header(1, kData, 0, 0))]),
+    t(Call, [sym(rtName("rtObj"))]),
+    MSite(SkPlain),
+    t(Mov, [reg(1), tmp(4)]),
+    t(Mov, [mem(0, 8), reg(1)]),
+    t(Mov, [reg(1), tmp(5)]),
+    t(Mov, [mem(0, 16), reg(1)]),
+    t(Mov, [reg(1), tmp(6)]),
+    t(Mov, [mem(0, 24), reg(1)]),
+    t(Cmp, [gives, imm(12)]),
+    t(Jcc(CNE), [lbl(9)]),
+    t(Mov, [reg(1), tmp(7)]),
+    t(Mov, [mem(0, 32), reg(1)]),
+    MLabel(9),
+    t(Xor, [regAt(2, B4), regAt(2, B4)]),
+    t(Jmp, [lbl(6)]),
+    MLabel(5),
+    t(Cmp, [gives, imm(0)]),
+    t(Jcc(CNE), [lbl(6)]),
+    t(Cmp, [wants, imm(1)]),
+    t(Jcc(CNE), [lbl(10)]),
+    t(Mov, [reg(7), reg(0)]),
+    t(Call, [sym(rtName("rtUnbox"))]),
+    MSite(SkPlain),
+    t(Mov, [reg(11), reg(0)]),
+    t(Mov, [reg(0), mem(11, 8)]),
+    t(Mov, [reg(1), mem(11, 16)]),
+    t(Xor, [regAt(2, B4), regAt(2, B4)]),
+    t(Call, [sym("sndl_dec")]),
+    MSite(SkPlain),
+    t(Jmp, [lbl(6)]),
+    // and out of an object: a label comes after the
+    // jumps to it, by which arm64 knows its depth
+    MLabel(10),
+    t(Mov, [reg(11), reg(0)]),
+    t(Mov, [reg(0), mem(11, 8)]),
+    t(Mov, [reg(1), mem(11, 16)]),
+    t(Mov, [reg(6), mem(11, 24)]),
+    t(Cmp, [wants, imm(4)]),
+    t(Jcc(CNE), [lbl(11)]),
+    t(Mov, [reg(7), mem(11, 32)]),
+    MLabel(11),
+    t(Call, [sym("sndl_dec")]),
+    MSite(SkPlain),
+    MLabel(6),
+    // sndl_dec keeps every register but r11
+    t(Mov, [reg(11), keep]),
+    t(Call, [sym("sndl_dec")]),
+    MSite(SkPlain),
+    t(Mov, [reg(4), reg(5)]),
+    t(Pop, [reg(5)]),
+    t(Ret, [])]
+  var go = [
+    t(Endbr64, []),
+    t(Push, [reg(5)]),
+    t(Mov, [reg(5), reg(4)]),
+    t(Mov, [reg(0), mem(5, 8)]),
+    t(Mov, [tailAt(0), reg(0)]),
+    t(Pop, [reg(5)])]
+  for (i, rg) in argRegs.indexed
+    go .= push(t(Mov, [reg(rg), tailAt(64 + 8 * i)]))
+  go = go + [t(Mov, [reg(11), tailAt(24)]), t(JmpInd, [reg(11)])]
+  [MFn("sndl_tail", false, items, [], [], 8, "", true, 0,
+    info: [SiteInfo(siteCall, -1, [LT(0)],
+      Some([OwnWord(ownObj, LT(0))]))], gives: 4),
+    MFn("sndl_tail_go", false, go, [], [], 0, "", false, 0)]

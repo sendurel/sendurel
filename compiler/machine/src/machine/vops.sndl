@@ -1,0 +1,1403 @@
+// compiler/machine/src/machine/vops.sndl
+// The words of `VOp`: what the runtime or the
+// compiler supplies. Most are calls of the
+// runtime on the words of their atoms.
+
+import sndl/form
+import sndl/form { Atom, Exits, FArg, FClass, FType, Lit }
+import sndl/passes
+import sndl/x64
+import sndl/x64 { Cond, Op, Size }
+
+/// A call of a function of the runtime by its
+/// name, on the words of atoms: rax, rcx.
+pub fn rtCall(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, name: Str,
+              atoms: List<Atom>, xs: Exits): FClass =
+  let ru = ux.p.unitIx.get("sndl/runtime:" + name) orelse -1
+  if ru >= 0 and quickCall(ux, !s, !out, !data, name, atoms, xs) then
+    return unitAt(ux.p, ru).cls
+  if ru < 0 then
+    let what = "the function `{name}` of the runtime"
+    noteNotBuilt(!s.g, what)
+    raiseText(ux, !s, !out, !data, "not built: " + what)
+    return CWord
+  let u = unitAt(ux.p, ru)
+  var ws: List<WSrc> = []
+  for (k, a) in atoms.indexed
+    let want = if k < u.params.size and not u.params[k].isSlot
+      then words(u.vals[u.params[k].n].cls) else 1
+    ws = ws + argWords(ux, !s, !out, !data, a, want)
+  passAndCall(ux, !s, !out, !data, ws, 0, sym(codeName(ux.p, ru)), false)
+  afterCall(ux, !s, !out, !data, xs, true)
+  u.cls
+
+// `twin`: while a `handle` runs whose clauses may read
+// or write the variable (word 224), the runtime notes
+// where the words of it are and the word that has the
+// object the call works on, for this frame, until the
+// call ends (runtime/lock.sndl).
+//
+// Else nobody reads the variable before the call ends,
+// and it gives up its value: with a second holder the
+// call would copy what it changes. Its cleanup stores
+// the new value there.
+fn twinNote(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+            gives: Bool, args: List<Atom>): FClass =
+  let (p, q) = match (args[0], args[1])
+    (APlace(p), APlace(q)) => (p, q)
+    _ => return CUnit
+  // nobody else has the variable
+  if not ux.slotInd[p.slot] then
+    if gives then emptySlot(ux, !s, !out, p.slot)
+    return CUnit
+  let n = words(slotCls(ux, p.slot))
+  let alone = newLabel(!s)
+  let skip = newLabel(!s)
+  ins(s, !out, Cmp, [threadWord(224), imm(0)])
+  ins(s, !out, Jcc(CE), [lbl(alone)])
+  // what is on the way to the word is noted first, so
+  // that it is put back before
+  placeAddr(ux, !s, !out, !data, q, true)
+  s.lent = false
+  ins(s, !out, Mov, [reg(6), reg(0)])
+  ins(s, !out, Mov, [reg(7), slotw(p.slot, 0)])
+  ins(s, !out, Mov, [reg(2), imm(n)])
+  ins(s, !out, Mov, [reg(1), reg(5)])
+  callSym(s, !out, rtName("rtTwin"))
+  ins(s, !out, Jmp, [lbl(skip)])
+  label(!out, alone)
+  if gives then emptySlot(ux, !s, !out, p.slot)
+  label(!out, skip)
+  CUnit
+
+// `probe` of a slice, an item, a map or a set. A pair as a
+// key is boxed for the call. That of a module value
+// only makes it.
+fn probeCall(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+             t: Str, args: List<Atom>): FClass =
+  if t == "value" then
+    loadAtom(ux, !s, !out, !data, args[0], 0, 0)
+    return CUnit
+  if t == "item" then
+    probeItem(ux, !s, !out, !data, args[0], args[1])
+    return CUnit
+  let name = if t == "map" then "rtMapProbe"
+    else if t == "set" then "rtSetProbe"
+    else if t == "text" then "rtStrFromProbe"
+    else if t == "bytes" then "rtBytesFromProbe"
+    else if args.size == 2 then "rtSliceFromProbe"
+    else "rtSliceProbe"
+  var ws: List<WSrc> = []
+  var boxes: List<Int> = []
+  for a in args
+    let aw = argWords(ux, !s, !out, !data, a, 1)
+    if countsOn then boxes = boxes + madeBoxes(ux, a, aw)
+    ws = ws + aw
+  callCode(ux, !s, !out, !data, ws, sym(rtName(name)), false, boxes)
+  CUnit
+
+// The index of an item compared with the size of the
+// list. One out of range calls the function that reads
+// an item, which ends in the bug.
+fn probeItem(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+             list: Atom, index: Atom) =
+  let a = prep(ux, !s, !out, !data, list)
+  let i = prep(ux, !s, !out, !data, index)
+  let done = newLabel(!s)
+  loadSrc(ux, !s, !out, !data, i, 0, 0)
+  loadSrc(ux, !s, !out, !data, a, 0, 11)
+  ins(s, !out, Cmp, [reg(0), mem(11, 8)])
+  ins(s, !out, Jcc(x64.CB), [lbl(done)])
+  passAndCall(ux, !s, !out, !data, [WSrc(a, 0), WSrc(i, 0)], 0,
+    sym(rtName("rtListIndex")), false)
+  label(!out, done)
+
+// Where `take(xs, n)` and `drop(xs, n)` cut: at n, or
+// at the size when the list has fewer items. A count
+// below zero calls the function itself, which ends in
+// its bug. The arguments are the list, the count, the
+// function and its descriptors.
+fn cutAt(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+         args: List<Atom>): FClass =
+  let fine = newLabel(!s)
+  let n = newTemp(!s)
+  load2(ux, !s, !out, !data, args[0], args[1])
+  ins(s, !out, Mov, [tmp(n), reg(1)])
+  ins(s, !out, Mov, [reg(0), mem(0, 8)])
+  ins(s, !out, Cmp, [reg(0), reg(1)])
+  ins(s, !out, x64.Cmovcc(x64.CG), [reg(0), reg(1)])
+  ins(s, !out, Cmp, [tmp(n), imm(0)])
+  ins(s, !out, Jcc(x64.CGE), [lbl(fine)])
+  var given = [FArg("", args[0]), FArg("", args[1])]
+  for (i, a) in args.drop(3).indexed
+    given .= push(FArg("$type{i}", a))
+  let _ = callFn(ux, !s, !out, !data, args[2], given, form.noExits())
+  label(!out, fine)
+  CInt(8, true)
+
+fn intLit(n: Int): Atom = ALit(Lit("int", "{n}"))
+
+// The function that joins two texts, or two
+// values of Bytes. With counts it keeps the
+// first, which grows in place when it has no
+// other holder.
+fn concatName(): Str = if countsOn then "rtConcatOwn" else "rtConcat"
+
+/// The few functions of the runtime that read a
+/// size or an item, written in place: the
+/// result is in rax. False when the function is
+/// none of them, or the call has exits, and
+/// nothing was written. An index out of range
+/// calls the function, which ends in a bug.
+pub fn quickCall(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                 name: Str, args: List<Atom>, xs: Exits, size: Int = -1)
+    : Bool =
+  if not form.exitsEmpty(xs) then return false
+  if ["rtArrIndex", "rtArrStore", "rtArrStoreIn"].has(name) then
+    return quickArray(ux, !s, !out, !data, name, args, size)
+  let read = name == "rtListIndex" or name == "rtBytesIndex"
+  let size = name == "rtListSize" or name == "rtStrByteSize"
+    or name == "rtListIsEmpty" or name == "rtArrSize"
+  if not read and not size then return false
+  if args.size != (if read then 2 else 1) then return false
+  for a in args
+    if words(atomCls(ux, a)) != 1 then return false
+  let a = prep(ux, !s, !out, !data, args[0])
+  if size then
+    loadSrc(ux, !s, !out, !data, a, 0, 11)
+    ins(s, !out, Mov, [reg(0), mem(11, 8)])
+    if name == "rtArrSize" and not isWhole(ux, args[0]) then
+      // a slice has its own size in word 3, and its
+      // array in word 1
+      let whole = newLabel(!s)
+      ins(s, !out, Movzx, [regAt(1, x64.B4), memAt(11, 0, x64.B2)])
+      ins(s, !out, Shr, [reg(1), imm(12)])
+      ins(s, !out, Cmp, [reg(1), imm(sliceKind)])
+      ins(s, !out, Jcc(x64.CNE), [lbl(whole)])
+      ins(s, !out, Mov, [reg(0), mem(11, 24)])
+      label(!out, whole)
+    if name == "rtListIsEmpty" then
+      ins(s, !out, Test, [reg(0), reg(0)])
+      ins(s, !out, Setcc(x64.CE), [regAt(0, x64.B1)])
+      ins(s, !out, Movzx, [regAt(0, x64.B4), regAt(0, x64.B1)])
+    return true
+  let i = prep(ux, !s, !out, !data, args[1])
+  let bad = newLabel(!s)
+  let done = newLabel(!s)
+  loadSrc(ux, !s, !out, !data, i, 0, 0)
+  loadSrc(ux, !s, !out, !data, a, 0, 11)
+  // one compare without sign finds an index
+  // below 0 too
+  ins(s, !out, Cmp, [reg(0), mem(11, 8)])
+  ins(s, !out, Jcc(x64.CAE), [lbl(bad)])
+  if name == "rtBytesIndex" then
+    ins(s, !out, Movzx, [regAt(0, x64.B4),
+      MX(x64.OMem(x64.Mem(11, 0, 1, 16), x64.B1))])
+  else
+    ins(s, !out, Mov, [reg(0), MX(x64.OMem(x64.Mem(11, 0, 8, 24), x64.B8))])
+    if not plainItems(ux, args[0]) then
+      // items that are objects: the reader's own
+      // count
+      ins(s, !out, Test, [memAt(11, 2, x64.B1), imm(1)])
+      ins(s, !out, Jcc(x64.CE), [lbl(done)])
+      ins(s, !out, Mov, [reg(11), reg(0)])
+      callSym(s, !out, "sndl_inc")
+  ins(s, !out, Jmp, [lbl(done)])
+  label(!out, bad)
+  passAndCall(ux, !s, !out, !data, [WSrc(a, 0), WSrc(i, 0)], 0,
+    sym(rtName(name)), false)
+  label(!out, done)
+  true
+
+// An item of an array of whole numbers, read or
+// stored in place. The type says how wide an
+// item is, and the header of the object must
+// say the same: an array itself, with items held
+// that way. One compare without sign finds an
+// index below 0 too. A borrow may be a slice as
+// well, which is looked at next (`quickSlice`).
+// Anything else calls the function, which also
+// ends in the bug of an index out of range.
+// `known` is the size in the type of an
+// `Array<T, N>`, or -1: an index written as a
+// number below it is not compared. `store`
+// gives the array back, as its function does,
+// and `storeIn` (stores.sndl) nothing. False when
+// the items are no whole numbers, and nothing was
+// written.
+fn quickArray(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+              name: Str, args: List<Atom>, known: Int): Bool =
+  let store = name != "rtArrIndex"
+  if args.size != (if store then 3 else 2) then return false
+  for a in args
+    if words(atomCls(ux, a)) != 1 then return false
+  let (wide, signed) = match itemClass(ux, args[0])
+    Some(CInt(b, sg)) => (b, sg)
+    // an F64 is a word, as an I64 is
+    Some(CFloat(8)) => (8, true)
+    _ => return false
+  let code = if wide == 8 then 0
+    else if wide == 1 then (if signed then 1 else 2)
+    else if wide == 2 then (if signed then 3 else 4)
+    else if wide == 4 then (if signed then 5 else 6)
+    else return false
+  let a = prep(ux, !s, !out, !data, args[0])
+  let i = prep(ux, !s, !out, !data, args[1])
+  var ws = [WSrc(a, 0), WSrc(i, 0)]
+  let bad = newLabel(!s)
+  let done = newLabel(!s)
+  if store then
+    let v = prep(ux, !s, !out, !data, args[2])
+    ws .= push(WSrc(v, 0))
+    loadSrc(ux, !s, !out, !data, v, 0, 2)
+  loadSrc(ux, !s, !out, !data, i, 0, 0)
+  loadSrc(ux, !s, !out, !data, a, 0, 11)
+  // the kind and how the items are held: the
+  // low 16 bits of the header
+  ins(s, !out, Movzx, [regAt(1, x64.B4), memAt(11, 0, x64.B2)])
+  ins(s, !out, Cmp, [reg(1), imm(arrayKind * 4096 + code)])
+  let lent = isLent(ux, args[0])
+  let part = if lent then newLabel(!s) else bad
+  ins(s, !out, Jcc(x64.CNE), [lbl(part)])
+  // an index written as a number below the size
+  // in the type needs no compare with the size
+  let inside = match args[1]
+    ALit(l) =>
+      l.kind == "int" and l.text.byteSize <= 18 and not l.text.startsWith("-")
+        and parseIntLit(l.text) < known
+    _ => false
+  if not inside then
+    ins(s, !out, Cmp, [reg(0), mem(11, 8)])
+    ins(s, !out, Jcc(x64.CAE), [lbl(bad)])
+  itemWord(s, !out, store, wide, signed)
+  if name == "rtArrStore" then ins(s, !out, Mov, [reg(0), reg(11)])
+  ins(s, !out, Jmp, [lbl(done)])
+  if lent then
+    label(!out, part)
+    // loaded again, so that the code above may
+    // read them where they are kept
+    if store then loadSrc(ux, !s, !out, !data, ws[2].x, 0, 2)
+    loadSrc(ux, !s, !out, !data, i, 0, 0)
+    loadSrc(ux, !s, !out, !data, a, 0, 11)
+    quickSlice(s, !out, code, bad)
+    itemWord(s, !out, store, wide, signed)
+    if name == "rtArrStore" then loadSrc(ux, !s, !out, !data, a, 0, 0)
+    ins(s, !out, Jmp, [lbl(done)])
+  label(!out, bad)
+  passAndCall(ux, !s, !out, !data, ws, 0, sym(rtName(name)), false)
+  label(!out, done)
+  true
+
+// Goes from the slice in r11 and an index in rax
+// to its array and the index there. The header of
+// a slice says how its items are held, as that of
+// its array does. The slice was made within its
+// array, whose size does not change, so the index
+// is compared with the size of the slice only.
+fn quickSlice(s: S, out: !List<MItem>, code: Int, bad: Int) =
+  ins(s, !out, Movzx, [regAt(1, x64.B4), memAt(11, 0, x64.B2)])
+  ins(s, !out, Cmp, [reg(1), imm(sliceKind * 4096 + code)])
+  ins(s, !out, Jcc(x64.CNE), [lbl(bad)])
+  ins(s, !out, Cmp, [reg(0), mem(11, 24)])
+  ins(s, !out, Jcc(x64.CAE), [lbl(bad)])
+  ins(s, !out, Add, [reg(0), mem(11, 16)])
+  ins(s, !out, Mov, [reg(11), mem(11, 8)])
+
+// Item rax of the array in r11: read into rax, or
+// stored from rdx.
+fn itemWord(s: S, out: !List<MItem>, store: Bool, wide: Int, signed: Bool) =
+  let size = if wide == 8 then x64.B8 else if wide == 4 then x64.B4
+    else if wide == 2 then x64.B2 else x64.B1
+  let item = MX(x64.OMem(x64.Mem(11, 0, wide, 24), size))
+  if store then ins(s, !out, Mov, [item, regAt(2, size)])
+  else if wide == 8 then ins(s, !out, Mov, [reg(0), item])
+  else if wide == 4 then
+    if signed then ins(s, !out, x64.Movsxd, [reg(0), item])
+    else ins(s, !out, Mov, [regAt(0, x64.B4), item])
+  else if signed then ins(s, !out, Movsx, [reg(0), item])
+  else ins(s, !out, Movzx, [regAt(0, x64.B4), item])
+
+// Whether an atom is a borrow, which may be a slice.
+fn isLent(ux: Ux, a: Atom): Bool =
+  match a
+    AVal(n) => ux.u.vals[n].ty is TBorrow(_)
+    _ => false
+
+// Whether an atom is an array by its type, and so
+// no slice of one.
+fn isWhole(ux: Ux, a: Atom): Bool =
+  match a
+    AVal(n) => ux.u.vals[n].ty is TNamed(_, _, _)
+    _ => false
+
+// The kind of the object of an array in its
+// header: that of a list (kList of the runtime).
+let arrayKind: Int = 3
+
+// That of a slice (kSlice of the runtime).
+let sliceKind: Int = 10
+
+// The class of the items of an array by its
+// type, when it has one.
+fn itemClass(ux: Ux, a: Atom): Option<FClass> =
+  match a
+    AVal(n) =>
+      // an array that is lent has the same items
+      let ty = match ux.u.vals[n].ty
+        TBorrow(t) => t
+        t => t
+      match ty
+        TNamed(_, its, _) =>
+          if its.isEmpty then return None
+          form.typeClass(ux.p.mods[ux.mi].syms, its[0])
+        _ => None
+    _ => None
+
+// Whether an atom is a list of numbers, whose
+// items have no count.
+fn plainItems(ux: Ux, a: Atom): Bool =
+  match a
+    AVal(n) =>
+      match ux.u.vals[n].ty
+        TNamed(_, its, _) =>
+          if its.size != 1 then return false
+          match form.typeClass(ux.p.mods[ux.mi].syms, its[0])
+            Some(CInt(_, _)) => true
+            Some(CFloat(_)) => true
+            _ => false
+        _ => false
+    _ => false
+
+// The name of the type of an atom, as its
+// declaration is named, or "".
+fn tyName(ux: Ux, a: Atom): Str =
+  let ty = match a
+    AVal(n) => ux.u.vals[n].ty
+    ALit(l) =>
+      return match l.kind
+        "int" => "Int"
+        "float" => "F64"
+        "char" => "Char"
+        "bool" => "Bool"
+        "str" => "Str"
+        "bytes" => "Bytes"
+        _ => ""
+    ASym(sy) =>
+      // a module value: its declared type, in
+      // its own module
+      match target(ux.p, ux.mi, sy)
+        TgGlobal(g) =>
+          match unitAt(ux.p, g).result
+            TNamed(gs, _, _) =>
+              let gm = modOf(ux.p, g)
+              return if gs >= 0 and gs < gm.syms.size then gm.syms[gs].name
+                else ""
+            _ => return ""
+        _ => return ""
+    _ => form.TUnknown
+  headName(ux, ty)
+
+/// The name of the head of a type.
+pub fn headName(ux: Ux, ty: FType): Str =
+  match ty
+    TNamed(sy, _, _) =>
+      let m = ux.p.mods[ux.mi]
+      if sy >= 0 and sy < m.syms.size then m.syms[sy].name else ""
+    TBorrow(t) => headName(ux, t)
+    TUnit => "()"
+    _ => ""
+
+// The key of the descriptor an op `type` names.
+fn typeKey(ux: Ux, t: Str, args: List<Atom>): Str =
+  // a type with no name: `()` for the unit, else
+  // (a function, or a type core did not know) one
+  // whose values are counted objects
+  if args.isEmpty then return if t == "()" then ":()" else ":?"
+  match args[0]
+    ASym(sy) =>
+      let e = ux.p.mods[ux.mi].syms[sy]
+      if e.pkg == "std/core" then looseKey(e) else form.symKey(e)
+    _ => ":?"
+
+/// A value of the runtime or the compiler.
+pub fn opVal(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, w: Str,
+             t: Str, args: List<Atom>, xs: Exits): FClass =
+  match w
+    "type" =>
+      let k = typeKey(ux, t, args)
+      want(!s.g, "desc " + k)
+      // a record of one field is held as it is:
+      // whether a `B<T>` is an object follows
+      // the descriptor of `T`
+      let hp = if args.isEmpty then -1 else match args[0]
+        ASym(sy) => heldParam(ux.p, ux.p.mods[ux.mi].syms[sy])
+        _ => -1
+      if hp >= 0 and hp + 1 < args.size then
+        want(!s.g, "desc0 " + k)
+        let done = newLabel(!s)
+        loadAtom(ux, !s, !out, !data, args[hp + 1], 0, 11)
+        ins(s, !out, Lea, [reg(0), rip("D0:" + k)])
+        // the default of a member has no
+        // descriptors: 0 (defaultStub)
+        ins(s, !out, Test, [reg(11), reg(11)])
+        ins(s, !out, Jcc(x64.CE), [lbl(done)])
+        ins(s, !out, Cmp, [mem(11, 16), imm(0)])
+        ins(s, !out, Jcc(x64.CE), [lbl(done)])
+        ins(s, !out, Lea, [reg(0), rip("D:" + k)])
+        out .= push(MLabel(done))
+        return CPtr
+      ins(s, !out, Lea, [reg(0), rip("D:" + k)])
+      s.makes = "D:" + k
+      CPtr
+    "strcat" =>
+      if args.isEmpty then
+        loadAtom(ux, !s, !out, !data, ALit(Lit("str", "")), 0, 0)
+        return CPtr
+      if args.size == 1 then
+        loadAtom(ux, !s, !out, !data, args[0], 0, 0)
+        return CPtr
+      // pairwise, into a temporary
+      let tt = newTemp(!s)
+      let _ = rtCall(ux, !s, !out, !data, concatName(), [args[0], args[1]],
+        form.noExits())
+      ins(s, !out, Mov, [tmp(tt), reg(0)])
+      var i = 2
+      while i < args.size
+        let x = prep(ux, !s, !out, !data, args[i])
+        loadSrc(ux, !s, !out, !data, x, 0, 6)
+        ins(s, !out, Mov, [reg(7), tmp(tt)])
+        callSym(s, !out, rtName(concatName()))
+        ins(s, !out, Mov, [tmp(tt), reg(0)])
+        i += 1
+      ins(s, !out, Mov, [reg(0), tmp(tt)])
+      CPtr
+    "show" =>
+      let a = args[0]
+      let n = tyName(ux, a)
+      let c = atomCls(ux, a)
+      let f = if n == "Str" then ""
+        else if n == "Bool" then "rtShowBool"
+        else if n == "Char" then "rtShowChar"
+        else if n == "()" then "rtShowUnit"
+        else if n == "KeyPath" then "rtKeyText"
+        else if n == "U64" or n == "USize" then "rtShowU64"
+        else if n == "F32" then "rtShowF32"
+        else match c
+          CFloat(_) => "rtShowFloat"
+          CInt(_, _) => "rtShowInt"
+          CUnit => "rtShowUnit"
+          _ => ""
+      if f == "" then
+        loadAtom(ux, !s, !out, !data, a, 0, 0)
+        return CPtr
+      rtCall(ux, !s, !out, !data, f, [a], form.noExits())
+    "format" => formatOp(ux, !s, !out, !data, args)
+    "handle" => handleOp(ux, !s, !out, !data, t, args, xs)
+    "task" => taskOp(ux, !s, !out, !data, t, args, xs)
+    "arm" => armOp(ux, !s, !out, !data, t, args)
+    "list" => makeList(ux, !s, !out, !data, args)
+    "tuple" =>
+      let cs = args.map(a => form.partClass(atomCls(ux, a)))
+      if args.size == 2 and words(cs[0]) == 1 and words(cs[1]) == 1 then
+        let x0 = keptWords(ux, !s, !out, !data, args[0])
+        let x1 = keptWords(ux, !s, !out, !data, args[1])
+        loadSrc(ux, !s, !out, !data, x1[0].x, x1[0].w, 1)
+        loadSrc(ux, !s, !out, !data, x0[0].x, x0[0].w, 0)
+        return CPair(cs[0], cs[1])
+      var ws: List<WSrc> = []
+      for a in args
+        ws = ws + keptWords(ux, !s, !out, !data, a)
+      var mask = 0
+      for (j, a) in args.indexed
+        if j < 15 and form.isCounted(heldClass(atomCls(ux, a))) then
+          mask = mask | (1 << j)
+      if countsOn then mask = atomMask(ux, args, 0)
+      ins(s, !out, Mov, [reg(7), imm(ws.size)])
+      // the case of a tuple's header holds its
+      // number of words
+      ins(s, !out, Mov, [reg(6), imm(header(1, kTuple, ws.size, mask))])
+      callSym(s, !out, rtName("rtObj"))
+      if countsOn then
+        orDescBits(ux, !s, !out, !data, args, 0)
+        if ws.size > 15 then wideMask(ux, !s, !out, args, 0)
+      for (j, x) in ws.indexed
+        loadSrc(ux, !s, !out, !data, x.x, x.w, 1)
+        ins(s, !out, Mov, [mem(0, 8 + 8 * j), reg(1)])
+      CPtr
+    "range" =>
+      // a third atom says the ends are unsigned
+      let uns = if args.size > 2 then 2 else 0
+      if args.size < 2 then
+        rtCall(ux, !s, !out, !data, "rtRange",
+          [args[0], intLit(9223372036854775807), intLit(1)], form.noExits())
+      else
+        rtCall(ux, !s, !out, !data, "rtRange",
+          [args[0], args[1], intLit(uns + if t == "..=" then 1 else 0)],
+          form.noExits())
+    "len" =>
+      if t != "" then return cutAt(ux, !s, !out, !data, args)
+      if tyName(ux, args[0]) == "Array" then
+        return rtCall(ux, !s, !out, !data, "rtArrSize", args, xs)
+      let x = prep(ux, !s, !out, !data, args[0])
+      loadSrc(ux, !s, !out, !data, x, 0, 11)
+      ins(s, !out, Mov, [reg(0), mem(11, 8)])
+      CInt(8, true)
+    "index" =>
+      let n = tyName(ux, args[0])
+      if n == "Str" or n == "Bytes" then
+        rtCall(ux, !s, !out, !data, "rtBytesIndex", args, xs)
+      else if n == "Array" then
+        rtCall(ux, !s, !out, !data, "rtArrIndex", args, xs)
+      else rtCall(ux, !s, !out, !data, "rtListIndex", args, xs)
+    "slice" =>
+      let n = tyName(ux, args[0])
+      if n == "Array" then
+        return rtCall(ux, !s, !out, !data,
+          if args.size == 1 then "rtArrWhole"
+          else if args.size == 2 then "rtArrSliceFrom" else "rtArrSlice", args,
+          xs)
+      if args.size == 2 then
+        // `x[a..]`: to the end
+        let f = if n == "Str" then "rtStrSliceFrom"
+          else if n == "Bytes" then "rtBytesSliceFrom"
+          else if t == "cut" then "rtListCutFrom"
+          else "rtListSliceFrom"
+        let owns = sliceOwns(ux.p, ux.mi, ux.u, args)
+        rtCall(ux, !s, !out, !data,
+          if not owns then f
+          else if n == "List" then "rtListSliceFromOwn" else f + "Own",
+          args, xs)
+      else if n == "Str" then
+        rtCall(ux, !s, !out, !data, "rtStrSlice", args, xs)
+      else if n == "Bytes" then
+        rtCall(ux, !s, !out, !data, "rtBytesSlice", args, xs)
+      else if sliceOwns(ux.p, ux.mi, ux.u, args) then
+        rtCall(ux, !s, !out, !data, "rtListSliceOwn", args, xs)
+      else
+        rtCall(ux, !s, !out, !data,
+          if t == "cut" then "rtListCut" else "rtListSlice", args, xs)
+    "pow" =>
+      if t.startsWith("f") then
+        rtCall(ux, !s, !out, !data, "rtPowFloat", args, xs)
+      else
+        let r = rtCall(ux, !s, !out, !data, "rtPowInt", args, xs)
+        // a narrower integer: the power must fit it
+        if args.isEmpty then return r
+        let c = atomCls(ux, args[0])
+        match c
+          CInt(w, _) =>
+            if w < 8 then convRax(ux, !s, !out, !data, CInt(8, true), c, 0)
+            c
+          _ => r
+    "lcat" =>
+      let n = tyName(ux, args[0])
+      if n == "Str" or n == "Bytes" then
+        rtCall(ux, !s, !out, !data, concatName(), args, xs)
+      else rtCall(ux, !s, !out, !data, "rtListConcat", args, xs)
+    "push" =>
+      // a list and one item more (rtListPush),
+      // with whether the item is an object
+      let lx = prep(ux, !s, !out, !data, args[0])
+      let xw = keptWords(ux, !s, !out, !data, args[1])
+      let fw = objectFlag(ux, !s, !out, args[1])
+      let ws = [WSrc(lx, 0)] + xw + [fw]
+      passAndCall(ux, !s, !out, !data, ws, 0, sym(rtName("rtListPush")), false)
+      CPtr
+    "cons" =>
+      let one = makeList(ux, !s, !out, !data, [args[0]])
+      let tt = newTemp(!s)
+      ins(s, !out, Mov, [tmp(tt), reg(0)])
+      let x = prep(ux, !s, !out, !data, args[1])
+      loadSrc(ux, !s, !out, !data, x, 0, 6)
+      ins(s, !out, Mov, [reg(7), tmp(tt)])
+      callSym(s, !out, rtName("rtListConcat"))
+      CPtr
+    "coerce" =>
+      let x = prep(ux, !s, !out, !data, args[0])
+      let c = srcCls(ux, x)
+      loadAll(ux, !s, !out, !data, x, words(c))
+      c
+    "refine" => refineForm(ux, !s, !out, !data, args, xs)
+    "captured" =>
+      // a block's value as `Done(v)`, or an exit
+      // by its name
+      let id = exitId(!s.g, t)
+      ins(s, !out, Xor, [regAt(0, x64.B4), regAt(0, x64.B4)])
+      ins(s, !out, Xor, [regAt(1, x64.B4), regAt(1, x64.B4)])
+      if not args.isEmpty then
+        loadExit(ux, !s, !out, !data, prep(ux, !s, !out, !data, args[0]))
+      ins(s, !out, Mov, [reg(6), reg(0)])
+      ins(s, !out, Mov, [reg(2), reg(1)])
+      ins(s, !out, Mov, [reg(7), imm(id)])
+      callSym(s, !out, rtName("rtCaptured"))
+      CPtr
+    "new" => newForm(ux, !s, !out, !data, t, args, xs)
+    // a copy of the object that holds what its
+    // clauses see as `self`
+    "scoped" => rtCall(ux, !s, !out, !data, "rtScoped", args, xs)
+    "withself" => rtCall(ux, !s, !out, !data, "rtWithSelf", args, xs)
+    "twin" => twinNote(ux, !s, !out, !data, t == passes.twinEmpties, args)
+    // the part of a change that can stop
+    "probe" => probeCall(ux, !s, !out, !data, t, args)
+    "map" =>
+      // an empty map with the Ord of its key
+      // (the last argument), then each pair
+      let np = if args.size % 2 == 1 then args.size - 1 else args.size
+      let ord = if args.size > np then ordAtom(ux, args[np]) else intLit(0)
+      let _ = rtCall(ux, !s, !out, !data, "rtMapEmpty", [ord], form.noExits())
+      let tm = newTemp(!s)
+      ins(s, !out, Mov, [tmp(tm), reg(0)])
+      var i = 0
+      while i + 1 < np
+        // with counts the map is built in place,
+        // and a pair goes boxed with its counts
+        let ws = [WSrc(SLoc(LT(tm), CPtr), 0)]
+          + (if countsOn then movedWords(ux, !s, !out, !data, args[i])
+            else argWords(ux, !s, !out, !data, args[i], 1))
+          + (if countsOn then movedWords(ux, !s, !out, !data, args[i + 1])
+            else argWords(ux, !s, !out, !data, args[i + 1], 1))
+          + [WSrc(SAtom(descAtomOf(ux, args[i])), 0),
+            WSrc(SAtom(descAtomOf(ux, args[i + 1])), 0)]
+        let mw = if countsOn then "rtMapWithOwn" else "rtMapWith"
+        passAndCall(ux, !s, !out, !data, ws, 0, sym(rtName(mw)), false)
+        ins(s, !out, Mov, [tmp(tm), reg(0)])
+        i += 2
+      ins(s, !out, Mov, [reg(0), tmp(tm)])
+      CPtr
+    "given" =>
+      let k = if t.contains(":") then t else "std/core:" + t
+      if args.isEmpty then
+        want(!s.g, "hgiven " + k)
+        ins(s, !out, Lea, [reg(0), rip("HG:" + k)])
+        return CPtr
+      makeHostGiven(ux, !s, !out, !data, k, args.map(a => FArg("", a)))
+    "super" =>
+      // the Eq that an Ord brings: by `less`
+      // both ways, as stage 2 does
+      if eqByOrd(ux.p, ux.mi, ux.u, t, args) then
+        return makeHostGiven(ux, !s, !out, !data, "std/core:Eq<$ord>",
+          [FArg("", args[0])])
+      // else a member of the given, `$super:Eq`
+      // (build.sndl, superEntries)
+      let lt = t.indexOf("<") orelse t.byteSize
+      callDot(ux, !s, !out, !data, args[0], "$super:" + t[0..lt], [], xs)
+    "const" =>
+      // a value of constants: data in the
+      // object (consts.sndl)
+      match constData(ux.p, !s.g, !data, t)
+        Some((DAddr(sy, add), true)) =>
+          ins(s, !out, Lea, [reg(0), MX(x64.ORip(sy, add, B8))])
+          return CPtr
+        Some((DWord(n), _)) =>
+          ins(s, !out, Mov, [reg(0), imm(n)])
+          return CWord
+        _ => ()
+      noteNotBuilt(!s.g, "a constant of this kind")
+      raiseText(ux, !s, !out, !data, "not built: a constant of this kind")
+      CPtr
+    // its text, the function that reads and the
+    // one that writes: an object of three words
+    "keypath" => opVal(ux, !s, !out, !data, "tuple", "", args, xs)
+    "provider" => providerInForce(ux, !s, !out, args)
+    "missing" =>
+      noteNotBuilt(!s.g, t)
+      raiseText(ux, !s, !out, !data, "not built: " + t)
+      CWord
+    _ =>
+      let what = "the op `{w}`"
+      noteNotBuilt(!s.g, what)
+      raiseText(ux, !s, !out, !data, "not built: " + what)
+      CWord
+
+/// A list of the atoms: one word per item, a
+/// pair boxed. Bit 0 of the mask says the items
+/// are objects.
+pub fn makeList(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                args: List<Atom>): FClass =
+  var ws: List<WSrc> = []
+  var counted = false
+  for a in args
+    ws = ws + keptWords(ux, !s, !out, !data, a)
+    if form.isCounted(heldClass(atomCls(ux, a))) then counted = true
+  ins(s, !out, Mov, [reg(7), imm(ws.size)])
+  callSym(s, !out, rtName("rtListNew"))
+  if countsOn then listMask(ux, !s, !out, !data, args)
+  else if counted then
+    ins(s, !out, Mov, [reg(1), mem(0, 0)])
+    ins(s, !out, Add, [reg(1), imm(65536)])
+    ins(s, !out, Mov, [mem(0, 0), reg(1)])
+  for (j, x) in ws.indexed
+    loadSrc(ux, !s, !out, !data, x.x, x.w, 1)
+    ins(s, !out, Mov, [mem(0, 24 + 8 * j), reg(1)])
+  CPtr
+
+// ---- the builtins ----
+
+/// The function of the runtime that does a
+/// builtin of core or of a package, by its
+/// key, or "". The tables are stage 2's
+/// (zRtBuiltin, zCoreOverride), by the name
+/// and the type of the first parameter.
+pub fn builtinRt(ux: Ux, k: Str, cu: Int): Str =
+  builtinRtOf(ux.p, k, cu)
+
+/// The same, by the program.
+pub fn builtinRtOf(p: Prog, k: Str, cu: Int): Str =
+  builtinRtHint(p, k, cu, "")
+
+/// The same, with the type of the first
+/// argument at the call when its key names
+/// none.
+/// A builtin as stage 2 names it: its name and
+/// the type it is on, `get(KeyPath)`.
+pub fn builtinShown(p: Prog, k: Str, cu: Int, hint: Str): Str =
+  let n = bareName2(k)
+  var p0 = if cu >= 0 then firstParamType(p, cu) else ""
+  if p0 == "" then
+    // the type it is on, from its key
+    let colon = k.indexOf(":") orelse -1
+    let parts = k[colon + 1..].split(".")
+    if parts.size >= 2 then p0 = parts[parts.size - 2]
+    // the functions on a slice are the array's
+    if p0 == "&[]" then p0 = "Array"
+  // a type variable (the `C` of a Seq) says
+  // less than the argument's type
+  if p0 == "" or p0.byteSize == 1 then p0 = if hint != "" then hint else p0
+  n + "(" + p0 + ")"
+
+pub fn builtinRtHint(p: Prog, k: Str, cu: Int, hint: Str): Str =
+  match k
+    "std/core:print" => return "bPrint"
+    "std/core:printError" => return "bPrintError"
+    "$rt:$entryDone" => return "bEntryDone"
+    "$rt:$entryArgs" => return "bEntryArgs"
+    // `sum` of a Seq and a Monoid
+    "std/core:sum" => return "rtSum"
+    "std/test:testCase" => return "rtTestCase"
+    _ => ()
+  let n = bareName2(k)
+  var p0 = if cu >= 0 then firstParamType(p, cu) else ""
+  if p0 == "" then
+    // the type it is on, from its key
+    let colon = k.indexOf(":") orelse -1
+    let parts = k[colon + 1..].split(".")
+    if parts.size >= 2 then p0 = parts[parts.size - 2]
+    // the functions on a slice are the array's
+    if p0 == "&[]" then p0 = "Array"
+  // a type variable (the `C` of a Seq) says
+  // less than the argument's type
+  if p0 == "" or p0.byteSize == 1 then p0 = if hint != "" then hint else p0
+  let sk = n + "(" + p0 + ")"
+  let r = rtNameOf(n, sk)
+  if r != "" then return r
+  // a function of the runtime of the same
+  // name, `b` and its key in capitals
+  let name = keyName(k)
+  let ru = p.unitIx.get("sndl/runtime:" + name) orelse -1
+  if ru >= 0 then name else ""
+
+fn bareName2(k: Str): Str =
+  let colon = k.indexOf(":") orelse -1
+  let rest = if colon >= 0 then k[colon + 1..] else k
+  let parts = rest.split(".")
+  parts[parts.size - 1]
+
+// The name of the type of a unit's first
+// parameter, without its arguments, or "".
+fn firstParamType(p: Prog, cu: Int): Str =
+  let u = unitAt(p, cu)
+  if u.params.isEmpty then return ""
+  let fp = u.params[0]
+  if fp.isSlot or fp.n < 0 or fp.n >= u.vals.size then return ""
+  match u.vals[fp.n].ty
+    TNamed(sy, _, _) =>
+      let m = modOf(p, cu)
+      if sy >= 0 and sy < m.syms.size then m.syms[sy].name else ""
+    // a slice
+    TBorrow(TNamed(sy, _, _)) =>
+      let m = modOf(p, cu)
+      if sy >= 0 and sy < m.syms.size and m.syms[sy].name == "Array" then
+        "Array"
+      else ""
+    _ => ""
+
+// Stage 2's tables of builtins done by a
+// function of the runtime.
+fn rtNameOf(n: Str, k: Str): Str =
+  if k == "get(Map)" then return "rtMapGet"
+  if k == "same(Shared)" then return "rtSame"
+  if k == "weak(Shared)" then return "rtWeak"
+  if k == "get(Weak)" then return "rtWeakGet"
+  if k == "has(Map)" then return "rtMapHas"
+  if k == "remove(Map)" then
+    return if countsOn then "rtMapRemoveKeep" else "rtMapRemove"
+  if k == "add(Set)" then return if countsOn then "rtSetAddKeep" else "rtSetAdd"
+  if k == "remove(Set)" then
+    return if countsOn then "rtSetRemoveKeep" else "rtSetRemove"
+  if ["bytes(Str)", "chars(Str)", "offsets(Str)"].has(k) then return "rtShare"
+  if k == "charAt(Str)" then return "rtStrCharAt"
+  if k == "debugWrite(Str)" then return "rtPrintError"
+  if k == "size(Bytes)" then return "rtStrByteSize"
+  if k == "toArray(Bytes)" then return "rtBytesToArray"
+  // an array or a slice (`&[T]`)
+  if k == "size(Array)" then return "rtArrSize"
+  if k == "fill(Array)" then return "rtArrFill"
+  if k == "copyFrom(Array)" then return "rtArrCopyFrom"
+  if k == "split(Array)" then return "rtArrSplit"
+  if k == "toList(Array)" then return "rtArrItems"
+  if k == "toBytes(Array)" then return "rtArrToBytes"
+  if k == "ptr(Array)" then return "rtArrPtr"
+  if k == "fromPtr(Ptr)" or n == "fromPtr" then return "rtBytesFromPtr"
+  if k == "by(Range)" then return "rtRangeBy"
+  if k == "reverse(Range)" then return "rtRangeReverse"
+  if k == "systemRandom()" then return "rtSystemRandom"
+  if k == "clockNanos(I64)" or k == "clockNanos(Int)" then
+    return "rtClockNanos"
+  if k == "hostEnv()" then return "rtHostEnv"
+  if k == "upper(Str)" then return "rtUpper"
+  if k == "lower(Str)" then return "rtLower"
+  if k == "isLetter(Char)" then return "rtIsLetter"
+  if k == "fixed(F64)" then return "rtFixed"
+  if k == "parseFloat(Str)" then return "rtParseFloat"
+  if k == "decode(Bytes)" then return "rtDecode"
+  if k == "decodeLossy(Bytes)" then return "rtDecodeLossy"
+  if k == "byteSize(Str)" then return "rtStrByteSize"
+  if k == "char(U32)" or n == "char" then return "rtCharOf"
+  // the collectors of a block that yields
+  if k == "toList(fn)" then return "rtCollectList"
+  if k == "toSet(fn)" then return "rtCollectSet"
+  if k == "toMap(fn)" then return "rtCollectMap"
+  if n == "foreignText" then return "rtForeignText"
+  if n == "blockEnter" then return "sndl_block_enter"
+  if n == "blockLeave" then return "sndl_block_leave"
+  if n == "toList" then
+    if k == "toList(Chars)" or k == "toList(Str)" then return "rtStrChars"
+    if k == "toList(Bytes)" then return "rtBytesItems"
+    if k == "toList(Offsets)" then return "rtStrOffsets"
+    if k == "toList(Range)" then return "rtRangeItems"
+    if k == "toList(List)" then return "rtItemsShare"
+    if k == "toList(Set)" or k == "toList(Map)" then return "rtItemsList"
+    // a type with a Seq given of the source:
+    // the items its `each` yields
+    if k != "toList(fn)" then return "rtSeqItems"
+  if n == "bug" then return "rtBugLent"
+  if n == "notImplemented" then return "rtNotImplemented"
+  ""
+
+/// The name of the runtime's function for a
+/// key: `std/core:Str.size` is `bStrSize`,
+/// `std/fs:readBytes` `bFsReadBytes`.
+pub fn keyName(k: Str): Str =
+  let colon = k.indexOf(":") orelse -1
+  let pkg = if colon >= 0 then k[0..colon] else ""
+  let rest = if colon >= 0 then k[colon + 1..] else k
+  var out = "b"
+  if pkg != "std/core" and pkg != "$rt" and pkg != "" then
+    let parts = pkg.split("/")
+    out = out + capital(parts[parts.size - 1])
+  for part in rest.split(".")
+    out = out + capital(part.replace("$", "").replace("#", ""))
+  out
+
+fn capital(s: Str): Str =
+  if s == "" then return s
+  s[0..1].upper + s[1..]
+
+/// The function of the runtime for a member of
+/// a given the runtime supplies, or "". The
+/// table is stage 2's (zBuiltinMethod), with
+/// `each` of a Seq: the items, each yielded.
+pub fn hostMethod(k: Str, m: Str): Str =
+  let g = if k.startsWith("std/core:") then k[9..] else k
+  let ints = ["I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "ISize",
+    "USize", "Int"]
+  for t in ints
+    let wide = t == "U64" or t == "USize"
+    if g == "Show<{t}>" and m == "show" then
+      return if wide then "rtShowU64" else "rtShowInt"
+    if g == "Eq<{t}>" and m == "eq" then return "rtEqWord"
+    if g == "Ord<{t}>" and m == "less" then
+      return if wide then "rtLessU64" else "rtLessInt"
+    if g == "Hash<{t}>" and m == "hash" then return "rtHashWord"
+  if m == "literal" then
+    if g == "Show<Bytes>" then return "rtLiteralBytes"
+    if g == "Show<Str>" then return "rtLiteralStr"
+    if g == "Show<Char>" then return "rtLiteralChar"
+    return hostMethod(k, "show")
+  if m == "show" then
+    if g == "Show<F64>" then return "rtShowFloat"
+    if g == "Show<F32>" then return "rtShowF32"
+    if g == "Show<Bool>" then return "rtShowBool"
+    if g == "Show<Char>" then return "rtShowChar"
+    if g == "Show<Str>" then return "rtShowStr"
+    if g == "Show<()>" then return "rtShowUnit"
+    // a function or an object, in a call as data
+    if g == "Show<$fn>" then return "rtShowFn"
+    if g == "Show<$object>" or g == "Show<$generic>" then
+      return "rtShowObject"
+    if g == "Show<List<T>>" then return "rtShowList"
+    if g == "Show<Option<T>>" then return "rtShowOption"
+    if g == "Show<Result<T, E>>" then return "rtShowResult"
+    if g == "Show<Range<T>>" then return "rtShowRangeBy"
+    if g == "Show<Bytes>" then return "rtShowBytes"
+    if g == "Show<Set<T>>" then return "rtShowSetBy"
+    if g == "Show<KeyPath<T, V>>" then return "rtShowKey"
+    if g == "Show<Map<K, V>>" then return "rtShowMapBy"
+  if m == "eq" then
+    if g == "Eq<$generic>" then return "rtEqGeneric"
+    if ["Eq<Bool>", "Eq<Char>", "Eq<()>", "Eq<$fn>", "Eq<$object>"].has(g) then
+      return "rtEqWord"
+    if g == "Eq<Str>" or g == "Eq<Bytes>" then return "rtStrEq"
+    if g == "Eq<List<T>>" then return "rtEqList"
+    if g == "Eq<Set<T>>" then return "rtEqSetBy"
+    if g == "Eq<F64>" or g == "Eq<F32>" then return "rtEqFloat"
+    if g == "Eq<KeyPath<T, V>>" then return "rtEqKey"
+    if g == "Eq<Map<K, V>>" then return "rtEqMapBy"
+    if g == "Eq<Option<T>>" then return "rtEqOption"
+    if g == "Eq<Result<T, E>>" then return "rtEqResult"
+    if g == "Eq<Range<T>>" then return "rtEqRangeBy"
+    if g == "Eq<$ord>" then return "rtEqByLess"
+  if m == "less" then
+    if g == "Ord<Str>" or g == "Ord<Bytes>" then return "rtStrLess"
+    if g == "Ord<Char>" or g == "Ord<Bool>" then return "rtLessInt"
+    if g == "Ord<F64>" or g == "Ord<F32>" then return "rtLessFloat"
+    if g == "Ord<List<T>>" then return "rtLessList"
+    if g == "Ord<Set<T>>" then return "rtLessSetBy"
+    if g == "Ord<Map<K, V>>" then return "rtLessMapBy"
+    if g == "Ord<Option<T>>" then return "rtLessOption"
+    if g == "Ord<Result<T, E>>" then return "rtLessResult"
+    if g == "Ord<Range<T>>" then return "rtLessRangeBy"
+  if m == "hash" then
+    if g == "Hash<Str>" or g == "Hash<Bytes>" then return "rtHashStr"
+    if g == "Hash<List<T>>" then return "rtHashList"
+    if g == "Hash<Set<T>>" then return "rtHashSetBy"
+    if g == "Hash<Map<K, V>>" then return "rtHashMapBy"
+    if g == "Hash<Option<T>>" then return "rtHashOption"
+    if g == "Hash<Result<T, E>>" then return "rtHashResult"
+    if g == "Hash<Range<T>>" then return "rtHashRangeBy"
+    if g == "Hash<$generic>" then return "rtHashGeneric"
+    if g == "Hash<F64>" or g == "Hash<F32>" then return "rtHashFloat"
+    if ["Hash<Bool>", "Hash<Char>", "Hash<()>",
+        "Hash<$fn>", "Hash<$object>"].has(g) then
+      return "rtHashWord"
+  let ar = arrayMethod(g, m)
+  if ar != "" then return ar
+  let r = seqMethod(g, m)
+  if r != "" then return r
+  if g.startsWith("Monoid<") then return monoidMethod(g, m)
+  let ar = arithMethod(g, m)
+  if ar != "" then return ar
+  if g == "Add<Str, Str => Str>" and m == "add" then return "rtConcat"
+  if g == "Add<Bytes, Bytes => Bytes>" and m == "add" then return "rtConcat"
+  if g == "Add<List<T>, List<T> => List<T>>" and m == "add" then
+    return "rtListConcat"
+  if g == "Index<List<T>, Int => T>" and m == "index" then
+    return "rtListIndex"
+  if g == "Index<Map<K, V>, K => V>" and m == "index" then
+    return "rtMapIndex"
+  if g == "IndexStore<List<T>, Int => T>" and m == "store" then
+    return if countsOn then "rtListWithOwn" else "rtListWith"
+  // a copy with the key stored: the
+  // descriptors of K and V come from the
+  // object
+  if g == "IndexStore<Map<K, V>, K => V>" and m == "store" then
+    return if countsOn then "rtMapWithOwn" else "rtMapWith"
+  if g == "IndexStore<Bytes, Int => U8>" and m == "store" then
+    return if countsOn then "rtBytesWithOwn" else "rtBytesWith"
+  if g.startsWith("Show<(") and pairKey(g) and (m == "show" or m == "literal")
+      then return "rtShowPairBy"
+  if g.startsWith("Eq<(") and pairKey(g) and m == "eq" then
+    return "rtEqPairBy"
+  if g.startsWith("Ord<(") and pairKey(g) and m == "less" then
+    return "rtLessPairBy"
+  if g.startsWith("Hash<(") and pairKey(g) and m == "hash" then
+    return "rtHashPairBy"
+  if g.startsWith("Show<(") and tupleCommas(g) == 2
+      and (m == "show" or m == "literal") then return "rtShowTripleBy"
+  if g.startsWith("Eq<(") and tupleCommas(g) == 2 and m == "eq" then
+    return "rtEqTripleBy"
+  if g.startsWith("Ord<(") and tupleCommas(g) == 2 and m == "less" then
+    return "rtLessTripleBy"
+  if g.startsWith("Hash<(") and tupleCommas(g) == 2 and m == "hash" then
+    return "rtHashTripleBy"
+  if g == "Index<Bytes, Int => U8>" and m == "index" then
+    return "rtBytesIndex"
+  ""
+
+// Whether a key of a given is of a pair: one
+// comma at the top level of its parentheses.
+fn pairKey(g: Str): Bool = tupleCommas(g) == 1
+
+// The commas at the top level of the
+// parentheses of a key of a given of a tuple.
+fn tupleCommas(g: Str): Int =
+  var depth = 0
+  var commas = 0
+  for c in g.chars
+    if c == '(' or c == '<' then depth += 1
+    else if c == ')' or c == '>' then depth -= 1
+    else if c == ',' and depth == 2 then commas += 1
+  commas
+
+// The members of the givens of an array, sized or
+// not, and of a slice.
+fn arrayMethod(g: Str, m: Str): Str =
+  for t in ["Array<T>", "Array<T, N>", "&[T]"]
+    if g == "Index<{t}, Int => T>" and m == "index" then return "rtArrIndex"
+    if g == "IndexStore<{t}, Int => T>" and m == "store" then
+      return "rtArrStore"
+    // written by the machine (stores.sndl)
+    if g == "IndexStore<{t}, Int => T>" and m == "storeIn" then
+      return "rtArrStoreIn"
+    if g == "Seq<{t} => T>" then
+      return match m
+        "size" => "rtArrSize"
+        "isEmpty" => "rtArrIsEmpty"
+        "has" => "rtArrHas"
+        "$items" => "rtArrItems"
+        "each" => "rtEachArr"
+        _ => ""
+  ""
+
+// The members of the givens of Seq: the size,
+// whether it is empty, whether it has an item,
+// its items as a list, and `each`.
+fn seqMethod(g: Str, m: Str): Str =
+  let lists = ["Seq<List<T> => T>", "Seq<Set<T> => T>",
+    "Seq<Map<K, V> => (K, V)>"]
+  if lists.has(g) then
+    if m == "size" then return "rtListSize"
+    if m == "isEmpty" then return "rtListIsEmpty"
+    if m == "$items" then return "rtItemsShare"
+    if m == "each" then return "rtEachItems"
+    if m == "has" and g == "Seq<Set<T> => T>" then return "rtSetHasItem"
+    if m == "has" and g == "Seq<List<T> => T>" then return "rtListHas"
+  if g == "Seq<Range<T> => T>" then
+    if m == "size" then return "rtRangeSize"
+    if m == "isEmpty" then return "rtRangeIsEmpty"
+    if m == "has" then return "rtRangeHas"
+    if m == "$items" then return "rtRangeWalk"
+    if m == "each" then return "rtEachRange"
+  if g == "Seq<Str => Char>" or g == "Seq<Chars => Char>" then
+    if m == "size" then return "rtStrSize"
+    if m == "isEmpty" then return "rtListIsEmpty"
+    if m == "has" then return "rtStrHasChar"
+    if m == "$items" then return "rtStrChars"
+    if m == "each" then return "rtEachChar"
+  if g == "Seq<Offsets => (Int, Char)>" then
+    if m == "size" then return "rtStrSize"
+    if m == "isEmpty" then return "rtListIsEmpty"
+    if m == "$items" then return "rtStrOffsets"
+    if m == "each" then return "rtEachOffset"
+  if g == "Seq<Bytes => U8>" then
+    if m == "size" then return "rtStrByteSize"
+    if m == "isEmpty" then return "rtListIsEmpty"
+    if m == "has" then return "rtBytesHas"
+    if m == "$items" then return "rtBytesItems"
+    if m == "each" then return "rtEachByte"
+  ""
+
+// An operator of a number type, `mul` of
+// `Mul<U8, U8 => U8>`: `rtMulU8` of the runtime
+// (`arith.sndl`). The count of a shift or a
+// power of an integer is one word, so the first
+// type alone names the function.
+fn arithMethod(g: Str, m: Str): Str =
+  if not arithMembers.has(m) then return ""
+  let lt = g.indexOf("<") orelse -1
+  if lt < 0 or g[0..lt] != capital(m) then return ""
+  let comma = g.indexOf(",") orelse g.byteSize
+  let arrow = g.indexOf(" =>") orelse g.byteSize
+  let t = numName(g[lt + 1..if comma < arrow then comma else arrow])
+  if t == "" then ""
+  else if (t == "F64" or t == "F32") and (m.startsWith("bit")
+      or m.startsWith("wrap") or m.startsWith("sh")) then ""
+  else "rt" + capital(m) + t
+
+/// The members of the interfaces of the
+/// operators that numbers have.
+pub let arithMembers: List<Str> = ["add", "sub", "mul", "div", "rem", "neg",
+  "pow", "bitAnd", "bitOr", "bitXor", "bitNot", "wrapAdd", "wrapSub",
+  "wrapMul", "shl", "shr"]
+
+// The name a number type has in the runtime's
+// functions, or "".
+fn numName(t: Str): Str =
+  if t == "Int" then "I64"
+  else if t == "Float" then "F64"
+  else if ["I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "ISize",
+      "USize", "F32", "F64"].has(t) then t
+  else ""
+
+// A Monoid of core: `neutral`, `nearSum`, and the
+// `add` of its `Add`.
+fn monoidMethod(g: Str, m: Str): Str =
+  let t = g[7..g.byteSize - 1]
+  let words = ["I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "ISize",
+    "USize", "Int"]
+  if m == "neutral" then
+    if words.has(t) or t == "F64" or t == "F32" then return "rtZeroWord"
+    if t == "Str" then return "rtEmptyText"
+    if t == "List<T>" then return "rtEmptyListOf"
+  if m == "add" then
+    if numName(t) != "" then return "rtAdd" + numName(t)
+    if t == "Str" then return "rtConcat"
+    if t == "List<T>" then return "rtListConcat"
+  if m == "nearSum" then
+    if t == "F64" or t == "Float" then return "rtNearF64"
+    if t == "F32" then return "rtNearF32"
+    return "rtNearNot"
+  ""
+
+/// The number of arguments of a member of a
+/// given the runtime supplies, after the
+/// object.
+pub fn hostArity(m: Str): Int =
+  if m == "neutral" then 0
+  else if ["show", "literal", "hash", "neg", "bitNot", "size", "isEmpty", "$items",
+      "each"].has(m) then 1
+  else if m == "has" or m == "store" or m == "storeIn"
+      or m == "nearSum" then 3
+  else 2
+
+fn descLit(): Atom = ALit(Lit("desc", ""))
+
+// The Ord of a map or a set: none is 0. So is one
+// of core whose order is that of the words or of
+// the bytes of a text, which the runtime compares
+// itself, with no call (rtCmp).
+fn ordAtom(ux: Ux, a: Atom): Atom =
+  match a
+    ALit(l) => if l.kind == "none" then intLit(0) else a
+    ASym(sy) =>
+      let m = ux.p.mods[ux.mi]
+      if sy < 0 or sy >= m.syms.size then return a
+      let e = m.syms[sy]
+      if e.kind == form.SGiven and e.pkg == "std/core"
+          and passes.plainOrds.has(e.name) then intLit(0) else a
+    _ => a
+
+// `refine "" T x`: x, once the predicate of
+// the refinement T holds for it. Else the exit
+// `invalid`, and a bug where the call names no
+// exit (a constant). The predicate is the unit
+// with T's name; it is lent x, and the result
+// is x as it was.
+fn refineForm(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+              args: List<Atom>, xs: Exits): FClass =
+  let key = match args[0]
+    ASym(sy) => looseKey(ux.p.mods[ux.mi].syms[sy])
+    _ => ""
+  let x = prep(ux, !s, !out, !data, args[1])
+  let c = srcCls(ux, x)
+  let u = ux.p.unitIx.get(key) orelse -1
+  if u >= 0 then
+    let ok = newLabel(!s)
+    let _ = callUnit(ux, !s, !out, !data, u, [FArg("", args[1])],
+      form.noExits())
+    ins(s, !out, Test, [reg(0), reg(0)])
+    ins(s, !out, Jcc(CNE), [lbl(ok)])
+    if form.exitsEmpty(xs) then
+      raiseText(ux, !s, !out, !data, "the value does not fit the refinement")
+    else
+      ins(s, !out, Mov, [reg(2), imm(exitId(!s.g, "invalid"))])
+      ins(s, !out, Xor, [regAt(0, x64.B4), regAt(0, x64.B4)])
+      afterCall(ux, !s, !out, !data, xs)
+    label(!out, ok)
+  loadAll(ux, !s, !out, !data, x, words(c))
+  c
+
+// `new "Set" xs ord` and the other forms of
+// the language that make a value of core.
+fn newForm(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, t0: Str,
+           args: List<Atom>, xs: Exits): FClass =
+  // the descriptor of the items (counts.sndl)
+  let (t, nd) = newDesc(t0)
+  let a0 = if args.isEmpty then intLit(0) else ordAtom(ux, args[0])
+  if t == "Set" and args.size == 2 then
+    return rtCall(ux, !s, !out, !data, "rtSetOf",
+      [args[0], nd, ordAtom(ux, args[1])], xs)
+  // `Set(xs)` of a type whose Ord core has
+  if t == "Set" and args.size == 1 and tyName(ux, args[0]) == "List" then
+    return rtCall(ux, !s, !out, !data, "rtSetOf",
+      [args[0], nd, intLit(0)], xs)
+  if t == "Set.empty" or t == "Set" then
+    return rtCall(ux, !s, !out, !data, "rtSetEmpty", [nd, a0], xs)
+  if t == "Map.empty" or t == "Map" then
+    return rtCall(ux, !s, !out, !data, "rtMapEmpty", [a0], xs)
+  if t == "Str" and args.size == 1 then
+    return rtCall(ux, !s, !out, !data, "rtStrOfChars", args, xs)
+  if t == "Bytes" and args.isEmpty then
+    return rtCall(ux, !s, !out, !data, "rtEmptyText", [], xs)
+  if t == "Bytes" and args.size == 1 then
+    return rtCall(ux, !s, !out, !data, "rtBytesOf", args, xs)
+  if t == "Shared" and args.size == 1 then
+    let ws = argWords(ux, !s, !out, !data, args[0], 1)
+    let w2 = ws + [WSrc(SAtom(descAtomOf(ux, args[0])), 0)]
+    passAndCall(ux, !s, !out, !data, w2, 0, sym(rtName("rtSharedNew")), false)
+    if countsOn then noteCell(!s, !out)
+    if countsOn then dropArgBoxes(!s, !out, madeBoxes(ux, args[0], ws))
+    return CPtr
+  if t == "List" or t == "List.empty" then
+    return rtCall(ux, !s, !out, !data, "rtListWithRoom", [a0, nd], xs)
+  if t.startsWith("Array") then return newArray(ux, !s, !out, !data, t, nd,
+    args, xs)
+  let v = if t == "Float.nan" or t == "F64.nan" then 0x7FF8000000000000
+    else if t == "Float.infinity" or t == "F64.infinity" then
+      0x7FF0000000000000
+    else if t == "Float.pi" or t == "F64.pi" then 0x400921FB54442D18
+    else if t == "Int.max" or t == "I64.max" then 0x7FFFFFFFFFFFFFFF
+    else if t == "Int.min" or t == "I64.min" then -9223372036854775807 - 1
+    else 0
+  if v != 0 then
+    ins(s, !out, Mov, [reg(0), imm(v)])
+    return CWord
+  let what = "`new` of `{t}`"
+  noteNotBuilt(!s.g, what)
+  raiseText(ux, !s, !out, !data, "not built: " + what)
+  CWord
+
+// `Array<T>(n, fill: x)`, or the array of a list
+// of items (runtime, array.sndl): with the
+// descriptor of the items, and how they are held.
+fn newArray(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, t: Str,
+            nd: Atom, args: List<Atom>, xs: Exits): FClass =
+  let parts = t.split("#")
+  let how = intLit(if parts.size < 2 then 0 else parts[1].parseInt orelse 0)
+  if parts[0] == "Array.from" then
+    return rtCall(ux, !s, !out, !data, "rtArrOf", [args[0], nd, how], xs)
+  let ws = argWords(ux, !s, !out, !data, args[1], 1)
+  passAndCall(ux, !s, !out, !data, argWords(ux, !s, !out, !data, args[0], 1)
+    + ws + [WSrc(SAtom(nd), 0), WSrc(SAtom(how), 0)], 0,
+    sym(rtName("rtArrNew")), false)
+  if countsOn then dropArgBoxes(!s, !out, madeBoxes(ux, args[1], ws))
+  CPtr
+
+// ---- a format specifier ----
+
+/// `{x:spec}`: the specifier is read here, at
+/// compile time; the runtime makes the text
+/// and pads it.
+fn formatOp(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+            args: List<Atom>): FClass =
+  let a = args[0]
+  let spec0 = if args.size < 2 then "" else match args[1]
+    ALit(l) => l.text
+    _ => ""
+  let spec = if spec0.startsWith(":") then spec0[1..] else spec0
+  let cs = spec.chars.toList
+  var i = 0
+  var fill = 32
+  var align = ' '
+  if cs.size >= 2 and isAlignChar(cs[1]) then
+    fill = cs[0].code.toInt
+    align = cs[1]
+    i = 2
+  else if cs.size >= 1 and isAlignChar(cs[0]) then
+    align = cs[0]
+    i = 1
+  var plus = false
+  if i < cs.size and cs[i] == '+' then
+    plus = true
+    i += 1
+  var zero = false
+  if i < cs.size and cs[i] == '0' then
+    zero = true
+    i += 1
+  var width = 0
+  while i < cs.size and cs[i].isDigit
+    width = width * 10 + cs[i].code.toInt - 48
+    i += 1
+  var digits = -1
+  if i < cs.size and cs[i] == '.' then
+    i += 1
+    digits = 0
+    while i < cs.size and cs[i].isDigit
+      digits = digits * 10 + cs[i].code.toInt - 48
+      i += 1
+  let kind = if i < cs.size then Str([cs[i]]) else ""
+  let n = tyName(ux, a)
+  let c = atomCls(ux, a)
+  let isInt = match c
+    CInt(_, _) => n != "Bool" and n != "Char"
+    _ => false
+  let isFloat = match c
+    CFloat(_) => true
+    _ => false
+  let isNum = isInt or isFloat
+  let unsigned = n == "U64" or n == "USize"
+  let base = if kind == "x" or kind == "X" then 16 else if kind == "b" then 2
+    else if kind == "o" then 8 else 0
+  if base > 0 and isInt then
+    var ws = argWords(ux, !s, !out, !data, a, 1)
+    ws .= push(litW(base))
+    ws .= push(litW(if unsigned then 1 else 0))
+    callRtWs(ux, !s, !out, !data, "rtInBase", ws)
+    if kind == "X" then
+      let tu = newTemp(!s)
+      ins(s, !out, Mov, [tmp(tu), reg(0)])
+      textStep(!s, !out, tu, "rtUpper")
+  else if (kind == "e" or digits >= 0) and isNum then
+    loadAtom(ux, !s, !out, !data, a, 0, 0)
+    if isInt then
+      convRax(ux, !s, !out, !data, c, CFloat(8), 0)
+    ins(s, !out, Mov, [reg(7), reg(0)])
+    ins(s, !out, Mov, [reg(6), imm(digits)])
+    callSym(s, !out, rtName(if kind == "e" then "rtSci" else "rtFixed"))
+  else if kind == "?" and (n == "Str" or n == "Char") then
+    let _ = rtCall(ux, !s, !out, !data,
+      if n == "Str" then "rtLiteralStr" else "rtLiteralChar", [a],
+      form.noExits())
+  else if n == "Str" then
+    // the steps below drop the text before, and
+    // this one is lent
+    loadAtom(ux, !s, !out, !data, a, 0, 0)
+    if countsOn then
+      ins(s, !out, Mov, [reg(11), reg(0)])
+      callSym(s, !out, "sndl_inc")
+  else if isNum or ["Bool", "Char", "()"].has(n) then
+    let _ = opVal(ux, !s, !out, !data, "show", "", [a], form.noExits())
+  else
+    return formatNotBuilt(ux, !s, !out, !data, spec)
+  let tt = newTemp(!s)
+  ins(s, !out, Mov, [tmp(tt), reg(0)])
+  if plus then
+    textStep(!s, !out, tt, "rtSigned")
+  if width > 0 then
+    if zero then
+      ins(s, !out, Mov, [reg(6), imm(width)])
+      textStep(!s, !out, tt, "rtZeroPad")
+    // without an align, a number to the right
+    let how = if align == '>' then 0 else if align == '<' then 1
+      else if align == '^' then 2 else if isNum then 0 else 1
+    ins(s, !out, Mov, [reg(6), imm(width)])
+    ins(s, !out, Mov, [reg(2), imm(fill)])
+    ins(s, !out, Mov, [reg(1), imm(how)])
+    textStep(!s, !out, tt, "rtPadText")
+  ins(s, !out, Mov, [reg(0), tmp(tt)])
+  CPtr
+
+// The text in temporary `t` turned into what
+// `name` of the runtime makes of it, in rax and in
+// `t`. The text before is dropped.
+fn textStep(s: !S, out: !List<MItem>, t: Int, name: Str) =
+  ins(s, !out, Mov, [reg(7), tmp(t)])
+  callSym(s, !out, rtName(name))
+  ins(s, !out, Mov, [reg(11), tmp(t)])
+  ins(s, !out, Mov, [tmp(t), reg(0)])
+  if countsOn then callSym(s, !out, "sndl_dec")
+
+fn isAlignChar(c: Char): Bool = c == '<' or c == '>' or c == '^'
+
+fn litW(v: Int): WSrc = WSrc(SAtom(ALit(Lit("int", "{v}"))), 0)
+
+fn callRtWs(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, name: Str,
+            ws: List<WSrc>) =
+  passAndCall(ux, !s, !out, !data, ws, 0, sym(rtName(name)), false)
+
+fn formatNotBuilt(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                  spec: Str): FClass =
+  let what = "the format `:{spec}` of this type"
+  noteNotBuilt(!s.g, what)
+  raiseText(ux, !s, !out, !data, "not built: " + what)
+  CPtr

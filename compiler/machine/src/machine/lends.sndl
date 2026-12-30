@@ -1,0 +1,543 @@
+// compiler/machine/src/machine/lends.sndl
+// Which parameters a function only reads. The
+// caller lends such a one, as it lends `&T`: it
+// keeps its count over the call, and the
+// function counts nothing.
+//
+// A parameter is lent when all of this holds:
+// - The unit is a function at the top of a
+//   module, with no `become`: a chain of tail
+//   calls holds nothing of the calls before.
+// - Its type is plain data, held as an object or
+//   as two words, with nothing to close in it.
+// - No line keeps it: it is not stored, put in a
+//   value, given back or taken by a closure. An
+//   argument of a call counts as kept when that
+//   function keeps its own parameter.
+// - Nothing that may be a part of it is changed
+//   in place, or given to a function that keeps
+//   it: the change would find two holders, and
+//   copy.
+// - After its last use no code of the program
+//   runs and nothing is changed in place, so its
+//   memory is not held longer than before.
+//
+// The answers of a function depend only on those
+// it calls. They are the largest set for which
+// the rules hold: all candidates are taken as
+// lent at first, and one that fails takes along
+// those that count on it.
+//
+// `FUnit.lentAt` has the answer, and
+// `passes.paramLent` reads it for both sides of
+// a call. A function called as a value owns what
+// its type says, so its stub drops the arguments
+// after the call (build.sndl, `lentStub`).
+//
+
+import sndl/form
+import sndl/form {
+  APat, Atom, CapKind, FClass, FLine, FModule, FType, FUnit, Place, UnitKind, Val,
+}
+import sndl/passes
+import sndl/passes { Policy }
+
+/// The program with `lentAt` of each unit
+/// filled in.
+pub fn lendParams(p: Prog): Prog =
+  let open = withResources(p)
+  var states: List<Lends> = []
+  var n = 0
+  for (un, mi) in p.unitMod.indexed
+    let ks = candidates(p, mi, open, unitAt(p, un))
+    states .= push(Lends(ks, n))
+    n += ks.size
+  var lent: List<Bool> = List.repeat(true, n)
+  // for each candidate, those that count on it
+  var after: List<List<Int>> = List.repeat([], n)
+  for (un, st) in states.indexed
+    if st.at.isEmpty then continue
+    let r = readUnit(p, un, st.at, states)
+    for (i, needs) in r.indexed
+      let c = st.first + i
+      match needs
+        None => lent[c] = false
+        Some(xs) =>
+          for x in xs
+            after[x] = after[x].push(c)
+  var work: List<Int> = []
+  for (c, ok) in lent.indexed
+    if not ok then work .= push(c)
+  while not work.isEmpty
+    let c = work[work.size - 1]
+    work = work.take(work.size - 1)
+    for x in after[c]
+      if lent[x] then
+        lent[x] = false
+        work .= push(x)
+  var mods: List<FModule> = []
+  for (mi, m) in p.mods.indexed
+    var us: List<FUnit> = []
+    for (n, u) in m.units.indexed
+      let st = states[p.base[mi] + n]
+      var ks: List<Int> = []
+      for (i, k) in st.at.indexed
+        if lent[st.first + i] then ks .= push(k)
+      us .= push(if ks.isEmpty then u else u with (lentAt: ks))
+    mods .= push(m with (units: us))
+  p with (mods: mods)
+
+// The candidates of a unit: their places among its
+// parameters, and the number of the first one.
+data Lends = (at: List<Int>, first: Int)
+
+fn candidates(p: Prog, mi: Int, open: List<Bool>, u: FUnit): List<Int> =
+  if u.kind != UFn or u.parent >= 0 or u.blocks.isEmpty then return []
+  // a default of a parameter (`f#p`) is lent all;
+  // form makes `<given>$store` to own its first
+  if u.name.contains("#") or u.name.contains("$store") then return []
+  if p.mods[mi].pkg == rtPkg or u.mods.has("@entry") then return []
+  var out: List<Int> = []
+  for (k, fp) in u.params.indexed
+    if fp.isSlot or passes.paramLent(u, fp.n) then continue
+    let v = u.vals[fp.n]
+    if countedClass(v.cls) and isPlain(p, mi, open, v.ty) then out .= push(k)
+  if out.isEmpty then return []
+  for b in u.blocks
+    if b.lines.any(l => l is LBecome(_, _, _)) then return []
+  out
+
+// An object, or two words with one, whose counts
+// need no descriptor.
+fn countedClass(c: FClass): Bool =
+  match c
+    CPtr => true
+    CPair(a, b) =>
+      a != CWord and b != CWord and (form.isCounted(a) or form.isCounted(b))
+    _ => false
+
+// Whether a type is data that no one can change or
+// close: text, a collection, a tuple, a function,
+// or a type of cases that is not unique.
+fn isPlain(p: Prog, mi: Int, open: List<Bool>, t: FType): Bool =
+  match t
+    TFn(_, _, _, _) => return true
+    TTuple(_) => ()
+    TNamed(sy, _, _) =>
+      let syms = p.mods[mi].syms
+      if sy < 0 or sy >= syms.size then return false
+      if not ["std/core:Str", "std/core:Bytes", "std/core:Set",
+          "std/core:List", "std/core:Map"].has(looseKey(syms[sy])) then
+        let d = declNo(p, syms[sy])
+        if d < 0 then return false
+        let x = p.decls[d].d
+        if not (x.kind is DData) or x.mods.has("unique")
+            or x.mods.has("resource") or x.mods.has("@builtin") then
+          return false
+    _ => return false
+  not declsIn(p, mi, t, []).any(d => open[d])
+
+// The declarations that a type names, with those
+// among its arguments, but not in a function.
+fn declsIn(p: Prog, mi: Int, t: FType, acc: List<Int>): List<Int> =
+  var out = acc
+  match t
+    TNamed(sy, args, _) =>
+      let syms = p.mods[mi].syms
+      if sy >= 0 and sy < syms.size then
+        let d = declNo(p, syms[sy])
+        if d >= 0 then out .= push(d)
+      for a in args
+        out = declsIn(p, mi, a, out)
+    TTuple(items) =>
+      for a in items
+        out = declsIn(p, mi, a, out)
+    _ => ()
+  out
+
+// By declaration, whether a value of the type may
+// hold something to close: a resource, or data with
+// one in a field.
+fn withResources(p: Prog): List<Bool> =
+  var out = p.decls.map(pd => pd.d.mods.has("resource"))
+  // for each type, the data that holds it
+  var around: List<List<Int>> = List.repeat([], out.size)
+  for (d, pd) in p.decls.indexed
+    if not (pd.d.kind is DData) then continue
+    for c in pd.d.cases
+      for f in c.fields
+        for x in declsIn(p, pd.mod, f.ty, [])
+          around[x] = around[x].push(d)
+  var work: List<Int> = []
+  for (d, open) in out.indexed
+    if open then work .= push(d)
+  while not work.isEmpty
+    let d = work[work.size - 1]
+    work = work.take(work.size - 1)
+    for x in around[d]
+      if not out[x] then
+        out[x] = true
+        work .= push(x)
+  out
+
+// ---- one unit ----
+
+// Reads a unit for its candidates: for each, the
+// candidates of the functions it is passed to,
+// which must be lent too, or none when it is not
+// lent.
+fn readUnit(p: Prog, un: Int, ks: List<Int>, states: List<Lends>)
+    : List<Option<List<Int>>> =
+  let mi = p.unitMod[un]
+  let u = unitAt(p, un)
+  let pol = machinePolicy(p, mi, u)
+  let vs = ks.map(k => u.params[k].n)
+  var needs: List<Option<List<Int>>> = ks.map(k => Some([]))
+  // what each line keeps
+  var kept: List<List<List<Kept>>> = []
+  for b in u.blocks
+    kept .= push(b.lines.map(l => keptBy(p, mi, pol, states, l)))
+  for (i, v) in vs.indexed
+    needs[i] = readsOnly(u, kept, v)
+  if needs.all(x => x is None) then return needs
+  let all = flow(p, mi, u, u.params.filter(x => not x.isSlot).map(x => x.n))
+  for (i, v) in vs.indexed
+    let xs = needs[i].get orelse continue
+    let own = if vs.size == 1 and u.params.size == 1 then all
+      else flow(p, mi, u, [v])
+    match changesOf(u, kept, own)
+      None => needs[i] = None
+      Some(more) =>
+        needs[i] = if quietAfter(u, pol, kept, all, v) then Some(xs + more)
+          else None
+  needs
+
+// An atom that a line keeps: the candidate it is
+// given to, or -1, and whether the line may change
+// it in place, or gives it away to do so.
+data Kept = (a: Atom, to: Int, changed: Bool)
+
+fn keptBy(p: Prog, mi: Int, pol: Policy, states: List<Lends>,
+          l: FLine): List<Kept> =
+  let v = match l
+    LBind(_, _, v, _, _) => v
+    LCall(v, _, _, _) => v
+    _ => return passes.keptAtoms(p.mods[mi], pol, l).map(a =>
+      Kept(a, -1, false))
+  var out: List<Kept> = []
+  // the arguments of a unit of the program
+  match v
+    VCall(ASym(sy), args) =>
+      match target(p, mi, sy)
+        TgUnit(cu) =>
+          if modOf(p, cu).pkg != rtPkg then
+            let k = unitAt(p, cu)
+            for (i, pos) in passes.argParams(k, args).indexed
+              if pos < 0 then continue
+              if passes.paramLent(k, k.params[pos].n) then continue
+              let st = states[cu]
+              let c = st.at.indexOf(pos) orelse -1
+              out .= push(Kept(args[i].a, if c < 0 then -1 else st.first + c,
+                true))
+          for x in passes.heldCaps(p.mods[mi], l)
+            out .= push(Kept(AVal(x), -1, true))
+          return out
+        _ => ()
+    // `a + b` of text or Bytes, which `append` makes
+    // a line that grows its first part in place
+    VDot(ASym(sy), "add", args) =>
+      let e = p.mods[mi].syms[sy]
+      if args.size == 2 and e.pkg == "std/core"
+          and (e.name == "Add<Bytes, Bytes => Bytes>"
+            or e.name == "Add<Str, Str => Str>") then
+        return [Kept(args[0].a, -1, true)]
+    _ => ()
+  let ks = passes.keptAtoms(p.mods[mi], pol, l)
+  let first = match v
+    // a value built holds its parts as they are
+    VMake(_, _) => return ks.map(a => Kept(a, -1, false))
+    VAtom(_) => return ks.map(a => Kept(a, -1, false))
+    VUpdate(r, _, _) => r
+    VOp(w, _, args) =>
+      if not ["push", "lcat", "strcat", "slice"].has(w) or args.isEmpty then
+        return ks.map(a => Kept(a, -1, false))
+      args[0]
+    _ => return ks.map(a => Kept(a, -1, true))
+  out = ks.map(a => Kept(a, -1, a == first))
+  if not ks.has(first) then out .= push(Kept(first, -2, true))
+  out
+
+// Whether the unit only reads value `v`, and the
+// candidates it is passed to.
+fn readsOnly(u: FUnit, kept: List<List<List<Kept>>>, v: Int)
+    : Option<List<Int>> =
+  var out: List<Int> = []
+  for (b, blk) in u.blocks.indexed
+    for (i, l) in blk.lines.indexed
+      for k in kept[b][i]
+        if k.a != AVal(v) then continue
+        if k.to < 0 then return None
+        out .= push(k.to)
+      if passesOn(l, v) then return None
+  Some(out)
+
+// Whether a line passes the value on to a label, or
+// uses it in a way that is no plain read.
+fn passesOn(l: FLine, v: Int): Bool =
+  let me = AVal(v)
+  match l
+    LBind(_, _, VTakeField(r, _), _, _) => r == me
+    LBind(_, _, _, _, _) => false
+    LCall(_, _, _, _) => false
+    LBr(_, _, yes, no, _) => yes.vals.has(me) or no.vals.has(me)
+    LSwitch(_, _, arms, _) => arms.any(a => a.to.vals.has(me))
+    LFor(_, _, _, inits, _, _) => inits.has(me)
+    _ => form.lineAtoms(l).has(me)
+
+// ---- what may be a part of what ----
+
+// By value and by slot, what it may hold of some
+// parameters: 0 nothing, 2 an object of theirs
+// somewhere inside, 3 it may be one itself.
+data Flow = (vals: List<Int>, slots: List<Int>)
+  derives Eq
+
+fn flow(p: Prog, mi: Int, u: FUnit, from: List<Int>): Flow =
+  var f = Flow(List.repeat(0, u.vals.size), List.repeat(0, u.slots.size))
+  for v in from
+    f.vals[v] = 3
+  for fp in u.params
+    if fp.isSlot and from.size > 1 then f.slots[fp.n] = 3
+  var changed = true
+  while changed
+    let before = f
+    for blk in u.blocks
+      for l in blk.lines
+        flowLine(p, mi, u, l, !f)
+    changed = f != before
+  f
+
+fn flowLine(p: Prog, mi: Int, u: FUnit, l: FLine, f: !Flow) =
+  match l
+    LBind(_, n, v, xs, _) =>
+      let k = flowVal(p, mi, v, !f)
+      if n >= 0 then add(u, !f, n, k)
+      for lb in form.exitsLabels(xs)
+        toLabel(u, !f, lb, [], k)
+    LCall(v, done, xs, _) =>
+      let k = flowVal(p, mi, v, !f)
+      for lb in [done] + form.exitsLabels(xs)
+        toLabel(u, !f, lb, [], k)
+    LSlot(s, a, _) => f.slots[s] = f.slots[s] | ofAtom(p, mi, f, a)
+    LStore(s, a, _) => f.slots[s] = f.slots[s] | ofAtom(p, mi, f, a)
+    LPut(pl, a, _) =>
+      let k = ofAtom(p, mi, f, a)
+      f.slots[pl.slot] = f.slots[pl.slot]
+        | (if pl.path.isEmpty or k == 0 then k else 2)
+    LFun(n, k, _) => add(u, !f, n, taken(p, mi, f, k))
+    LUse(n, a, _, _) => add(u, !f, n, ofAtom(p, mi, f, a))
+    LJump(to, vals, _) => toLabel(u, !f, to, atomsOf(p, mi, f, vals), 0)
+    LLoop(body, vals, _) => toLabel(u, !f, body, atomsOf(p, mi, f, vals), 0)
+    LBr(_, _, yes, no, _) =>
+      toLabel(u, !f, yes.label, atomsOf(p, mi, f, yes.vals), 0)
+      toLabel(u, !f, no.label, atomsOf(p, mi, f, no.vals), 0)
+    LSwitch(_, a, arms, _) =>
+      let k = part(ofAtom(p, mi, f, a))
+      for arm in arms
+        match arm.pat
+          PCase(_, parts) =>
+            for x in parts
+              if x >= 0 then add(u, !f, x, k)
+          PBind(x) => add(u, !f, x, k)
+          _ => ()
+        toLabel(u, !f, arm.to.label, atomsOf(p, mi, f, arm.to.vals), 0)
+    LFor(body, src, end, inits, xs, _) =>
+      let k = part(ofAtom(p, mi, f, src))
+      toLabel(u, !f, body, atomsOf(p, mi, f, inits), k)
+      toLabel(u, !f, end, atomsOf(p, mi, f, inits), 0)
+      for lb in form.exitsLabels(xs)
+        toLabel(u, !f, lb, [], k)
+    _ => ()
+
+// What a read out of a value that holds `k` gives.
+fn part(k: Int): Int = if k == 0 then 0 else 3
+
+fn atomsOf(p: Prog, mi: Int, f: Flow, xs: List<Atom>): List<Int> =
+  xs.map(a => ofAtom(p, mi, f, a))
+
+fn ofAtom(p: Prog, mi: Int, f: Flow, a: Atom): Int =
+  match a
+    AVal(n) => if n >= 0 and n < f.vals.size then f.vals[n] else 0
+    AUnit(k) => taken(p, mi, f, k)
+    APlace(pl) => f.slots[pl.slot]
+    _ => 0
+
+// What a nested unit takes of the unit around.
+fn taken(p: Prog, mi: Int, f: Flow, k: Int): Int =
+  var out = 0
+  for c in p.mods[mi].units[k].captures
+    match c.kind
+      CapVal  => out = out | f.vals[c.outer]
+      CapSlot => out = out | f.slots[c.outer]
+      _       => ()
+  part(out)
+
+fn add(u: FUnit, f: !Flow, n: Int, k: Int) =
+  if k != 0 and n >= 0 and n < u.vals.size and mayHold(u.vals[n].cls) then
+    f.vals[n] = f.vals[n] | k
+
+fn mayHold(c: FClass): Bool =
+  match c
+    CWord       => true
+    CPair(_, _) => true
+    _           => form.isCounted(c)
+
+// The values that go to a label: `ks` are the last
+// ones its block takes, and `rest` goes to the
+// others.
+fn toLabel(u: FUnit, f: !Flow, lb: Int, ks: List<Int>, rest: Int) =
+  let b = form.blockOf(u, lb).get orelse return
+  let ps = u.blocks[b].params
+  let d = ps.size - ks.size
+  for (i, bp) in ps.indexed
+    add(u, !f, bp.val, if i >= d then ks[i - d] else rest)
+
+fn flowVal(p: Prog, mi: Int, v: Val, f: !Flow): Int =
+  var ks = atomsOf(p, mi, f, form.valAtoms(v))
+  var any = 0
+  for k in ks
+    any = any | k
+  match v
+    VAtom(_) => any
+    VLoad(s) => part(f.slots[s])
+    VTake(pl) => part(f.slots[pl.slot])
+    VArith(_, _, _) => 0
+    VCmp(_, _, _, _) => 0
+    VOnly(_) => 0
+    // a record of one field is held as the field
+    VMake(_, args) =>
+      if args.size == 1 then any else inside(any)
+    VUpdate(_, _, _) => ks[0] | inside(ks[1])
+    VOp(w, _, _) =>
+      match w
+        "list"  => inside(any)
+        "map"   => inside(any)
+        "tuple" => if ks.size == 1 then any else inside(any)
+        "cons"  => part(any)
+        "push"  => ks[0] | inside(ks[1])
+        "lcat"  => any
+        // text is made new, or grows in its first
+        "strcat" => if ks.isEmpty then 0 else ks[0]
+        "show"   => 0
+        "format" => 0
+        "len"    => 0
+        _        => part(any)
+    _ =>
+      // a call may put what it is given in a slot
+      // that is lent to it
+      if any != 0 then
+        for a in form.valAtoms(v)
+          if a is APlace(pl) then f.slots[pl.slot] = 3
+          if a is AUnit(k) then
+            for c in p.mods[mi].units[k].captures
+              if c.kind == CapSlot then f.slots[c.outer] = 3
+      part(any)
+
+fn inside(k: Int): Int = if k == 0 then 0 else 2
+
+// The candidates that must be lent for no part of
+// the parameters of `f` to be changed in place, or
+// none when a line changes one.
+fn changesOf(u: FUnit, kept: List<List<List<Kept>>>, f: Flow)
+    : Option<List<Int>> =
+  var out: List<Int> = []
+  for (b, blk) in u.blocks.indexed
+    for (i, l) in blk.lines.indexed
+      for k in kept[b][i]
+        if not k.changed or not holds(f, k.a) then continue
+        if k.to < 0 then return None
+        out .= push(k.to)
+      if changesSlot(l, f) then return None
+  Some(out)
+
+fn holds(f: Flow, a: Atom): Bool =
+  match a
+    AVal(n)    => n >= 0 and n < f.vals.size and f.vals[n] != 0
+    APlace(pl) => f.slots[pl.slot] != 0
+    _          => false
+
+// Whether a line changes what a slot holds, where
+// it is.
+fn changesSlot(l: FLine, f: Flow): Bool =
+  let inPlace = (pl: Place) => not pl.path.isEmpty and f.slots[pl.slot] != 0
+  match l
+    LPut(pl, _, _) => if inPlace(pl) then return true
+    LBind(_, _, VTake(pl), _, _) => if inPlace(pl) then return true
+    _ => ()
+  for a in form.lineAtoms(l)
+    if a is APlace(pl) then
+      if f.slots[pl.slot] != 0 then return true
+  false
+
+// ---- after the last use ----
+
+// Whether no line that value `v` is dead at runs
+// code of the program or changes a part of a
+// parameter in place.
+fn quietAfter(u: FUnit, pol: Policy, kept: List<List<List<Kept>>>, all: Flow,
+              v: Int): Bool =
+  let me = AVal(v)
+  let nb = u.blocks.size
+  // the `for` of each body: a jump to its label is
+  // the next round, which reads the source again,
+  // and may be the end
+  var forOf: List<Int> = List.repeat(-1, nb)
+  for (b, blk) in u.blocks.indexed
+    match blk.lines.last orelse continue
+      LFor(body, _, _, _, _, _) =>
+        let kb = form.blockOf(u, body).get orelse continue
+        forOf[kb] = b
+      _ => ()
+  var inn: List<Bool> = List.repeat(false, nb)
+  let liveTo = (l: FLine, ins: List<Bool>) =>
+    var live = false
+    for lb in form.lineLabels(l)
+      let b = form.blockOf(u, lb).get orelse continue
+      if ins[b] then live = true
+      if forOf[b] >= 0 and not (l is LFor(_, _, _, _, _, _)) then
+        let ls = u.blocks[forOf[b]].lines
+        match ls[ls.size - 1]
+          LFor(_, src, end, _, _, _) =>
+            if src == me then live = true
+            let e = form.blockOf(u, end).get orelse continue
+            if ins[e] then live = true
+          _ => ()
+    live
+  var changed = true
+  while changed
+    changed = false
+    for j in (0..nb).reverse
+      if inn[j] then continue
+      if u.blocks[j].lines.any(l =>
+        form.lineAtoms(l).has(me) or liveTo(l, inn)) then
+        inn[j] = true
+        changed = true
+  for (b, blk) in u.blocks.indexed
+    var live = false
+    for i in (0..blk.lines.size).reverse
+      let l = blk.lines[i]
+      if form.lineAtoms(l).has(me) or liveTo(l, inn) then live = true
+      if live then continue
+      let runs = match l
+        LBind(_, _, x, _, _) => pol.runsCode(x)
+        LCall(_, _, _, _) => true
+        LFor(_, src, _, _, _, _) => pol.elemFresh(src)
+        LUse(_, _, _, _) => true
+        LClose(_, _, _, _) => true
+        LCleanup(_, _, _, _) => true
+        LAbort(_, _, _, _) => true
+        _ => false
+      if runs then return false
+      if kept[b][i].any(k => k.changed and holds(all, k.a)) then return false
+      if changesSlot(l, all) then return false
+  true

@@ -1,0 +1,226 @@
+// compiler/machine/src/machine/winunwind.sndl
+// The unwind information of Windows: for each
+// function, how to go from any place in its code
+// to its caller. Windows, a debugger and a
+// profiler read it (`.pdata` and `.xdata`,
+// written by sndl.pe); the walk of a bug reads
+// the tables of object.sndl instead.
+//
+// An entry of `.pdata` covers one stretch of
+// code with one prologue. A function of the
+// lowering has two: its body, whose frame is on
+// `rbp`, and the stub of growth after it, which
+// pushes two words and has no frame. A routine
+// written by hand may push in many places, so
+// its code is followed from start to end, and a
+// new stretch starts where the words on the
+// stack are not those before with more added.
+//
+// Left out: the size of the frame and the
+// registers pushed below it, since the frame is
+// found by `rbp`; a stretch with nothing on the
+// stack, which Windows takes as a function that
+// calls nothing; and the instructions of an
+// epilogue, which Windows knows by their form.
+
+import sndl/pe
+import sndl/pe { Unwind, UnwindCode, UnwindOp }
+import sndl/x64 { Code, Item, Op, Operand }
+
+/// A stretch of the code of a function, from
+/// `start` to before `end`, counted from its
+/// first byte, and how to unwind it.
+pub data Stretch = (start: Int, end: Int, unwind: Unwind) derives Eq, Show
+
+/// The stretches of a function, in order.
+pub fn stretches(f: MFn, em: Emitted, code: Code): List<Stretch> =
+  if f.framed then framedStretches(f, em, code)
+  else routineStretches(em.items, code)
+
+// Where the item after item `k` starts.
+fn afterItem(code: Code, k: Int): Int =
+  if k + 1 < code.insnAt.size then code.insnAt[k + 1] else code.bytes.size
+
+fn unwindOf(prologue: Int, codes: List<UnwindCode>): Unwind =
+  let onRbp = codes.any(c => c.op == SetFrame)
+  Unwind(prologue, if onRbp then 5 else 0, 0, codes)
+
+fn framedStretches(f: MFn, em: Emitted, code: Code): List<Stretch> =
+  let size = code.bytes.size
+  var out: List<Stretch> = []
+  var bodyEnd = size
+  let grow = growLabel(f)
+  if em.checked and grow < code.labels.size then bodyEnd = code.labels[grow]
+  // the first `push` is that of rbp, and
+  // `mov rbp, rsp` is after it
+  var k = 0
+  while k < em.items.size and not isOp(em.items[k], Push)
+    k += 1
+  let a = afterItem(code, k)
+  let b = afterItem(code, k + 1)
+  out .= push(Stretch(0, bodyEnd, unwindOf(b,
+    [UnwindCode(a, PushReg(5)), UnwindCode(b, SetFrame)])))
+  if bodyEnd < size then
+    // the stub of growth: two words pushed
+    var codes: List<UnwindCode> = []
+    var i = em.items.size - 1
+    while i >= 0 and not isLabel(em.items[i], grow)
+      i -= 1
+    while i < em.items.size and codes.size < 2
+      if isOp(em.items[i], Push) then
+        codes .= push(UnwindCode(afterItem(code, i) - bodyEnd, Alloc(8)))
+      i += 1
+    let last = if codes.isEmpty then 0 else codes[codes.size - 1].after
+    out .= push(Stretch(bodyEnd, size, unwindOf(last, codes)))
+  out
+
+fn isOp(it: Item, op: Op): Bool =
+  match it
+    IInsn(x) => x.op == op
+    _ => false
+
+fn isLabel(it: Item, n: Int): Bool =
+  match it
+    ILabel(m) => m == n
+    _ => false
+
+// Whether an operand is register `n`, whole.
+fn isReg(o: Operand, n: Int): Bool =
+  match o
+    OReg(rg, _) => rg.n == n
+    _ => false
+
+// The number of an operand, or 0.
+fn immOf(o: Operand): Int =
+  match o
+    OImm(v) => v
+    _ => 0
+
+// Whether the items from `k` on leave the
+// function by an epilogue: the stack set back
+// by at most one instruction, words popped,
+// then `ret`.
+fn epilogueAt(items: List<Item>, k: Int): Bool =
+  var i = k
+  match items[i]
+    IInsn(x) => if x.op != Pop then i += 1
+    _ => return false
+  while i < items.size
+    match items[i]
+      IInsn(x) =>
+        if x.op == Ret then return true
+        if x.op != Pop then return false
+      _ => return false
+    i += 1
+  false
+
+fn routineStretches(items: List<Item>, code: Code): List<Stretch> =
+  var out: List<Stretch> = []
+  // the words on the stack, by the operations
+  // that put them there
+  var ops: List<UnwindOp> = []
+  var from = 0
+  var codes: List<UnwindCode> = []
+  // the words at a label, by the first jump to
+  // it. A label with none has those of the code
+  // before it, or, where that code does not go
+  // on (`gone`), so where a bug lands, those of
+  // the routine's last frame on rbp.
+  var atLabel: Map<Int, List<UnwindOp>> = [:]
+  var gone = false
+  var frame: List<UnwindOp> = []
+  var leaving = false
+  // whether this stretch has an epilogue: Windows
+  // looks for none inside a prologue, so no word
+  // is added to its prologue after that
+  var ended = false
+  for (k, it) in items.indexed
+    let here = if k < code.insnAt.size then code.insnAt[k] else code.bytes.size
+    let onRbp = ops.any(o => o == SetFrame)
+    var now = ops
+    match it
+      ILabel(n) =>
+        leaving = false
+        now = atLabel.get(n) orelse (if gone then frame else ops)
+        gone = false
+      IAlign(_) => ()
+      IInsn(x) =>
+        if x.op == Ret or x.op == Jmp or x.op == JmpInd or x.op == Ud2 then
+          leaving = false
+          gone = true
+        if x.op == Jmp or isJcc(x.op) then
+          match x.args[0]
+            OLabel(n) =>
+              if not atLabel.has(n) then atLabel = atLabel with [n: ops]
+            _ => ()
+        // rbp popped in the middle: its frame is
+        // left
+        if onRbp and x.op == Pop and isReg(x.args[0], 5)
+            and not epilogueAt(items, k) then
+          now = []
+        else if onRbp or leaving then continue
+        // the frame of a caller entered, by its
+        // rbp (sndl_land_pad and sndl_co_leave of
+        // rt.sndl)
+        else if x.op == Mov and isReg(x.args[0], 5)
+            and not isReg(x.args[1], 4) then
+          now = [PushReg(5), SetFrame]
+        // a switch to a stack that waits: it has
+        // rbp and its segment on its top
+        // (sndl_gen_next of rt.sndl)
+        else if x.op == Mov and isReg(x.args[0], 4) then
+          now = [PushReg(5), Alloc(8)]
+        else if x.op == Push then
+          now = ops + [if isReg(x.args[0], 5) then PushReg(5) else Alloc(8)]
+        else if x.op == Mov and isReg(x.args[0], 5) and isReg(x.args[1], 4) then
+          now = ops + [SetFrame]
+        else if x.op == Sub and isReg(x.args[0], 4) then
+          now = ops + [Alloc(immOf(x.args[1]))]
+        else if x.op == Pop or (x.op == Add and isReg(x.args[0], 4)) then
+          if epilogueAt(items, k) then
+            leaving = true
+            ended = true
+          else
+            if not ops.isEmpty then now = ops.take(ops.size - 1)
+    if now == ops then continue
+    if now.any(o => o == SetFrame) then frame = now
+    let more = not ended and now.size == ops.size + 1
+      and now.take(ops.size) == ops
+    let next = if more then afterItem(code, k) else match it
+      ILabel(_) => here
+      _ => afterItem(code, k)
+    if more and next - from <= 255 then
+      codes .= push(UnwindCode(next - from, now[ops.size]))
+    else
+      addStretch(!out, from, next, codes)
+      from = next
+      ended = false
+      codes = now.map(o => UnwindCode(0, o))
+    ops = now
+  addStretch(!out, from, code.bytes.size, codes)
+  out
+
+fn isJcc(op: Op): Bool =
+  match op
+    Jcc(_) => true
+    _ => false
+
+fn addStretch(out: !List<Stretch>, from: Int, to: Int,
+              codes: List<UnwindCode>) =
+  if to <= from or codes.isEmpty then return
+  out .= push(Stretch(from, to,
+    unwindOf(codes[codes.size - 1].after, codes)))
+
+/// The place in `.xdata` of what unwinds a
+/// stretch, added when it is new: functions with
+/// the same prologue share one.
+pub fn unwindAt(bytes: !List<U8>, at: !Map<Bytes, Int>, u: Unwind): Int
+    | bad: Str =
+  let b = pe.unwindBytes(u) on bad(m) => exit bad(m)
+  let known = at.get(b) orelse -1
+  if known >= 0 then return known
+  let k = bytes.size
+  for x in b
+    bytes .= push(x)
+  at = at with [b: k]
+  k

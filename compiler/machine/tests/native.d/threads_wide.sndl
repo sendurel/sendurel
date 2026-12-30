@@ -1,0 +1,191 @@
+// compiler/machine/tests/native.d/threads_wide.sndl
+// Records of three and four numbers, which are held
+// as their words, go between the tasks of a pool:
+// as the value of a task, an item of `parMap`, over
+// a channel, in a `Shared`, out of a provider, as
+// the value of an exit, and over waits and a block
+// that is resumed twice. The names around each call
+// stay as they were.
+
+import std/sync { atomic, background, channel, giveWay, parMap, Atomic }
+
+data V3 = (x: Float, y: Float, z: Float)
+data V4 = (a: Int, b: Int, c: Int, d: Int)
+  derives Eq
+data Mix = (on: Bool, r: U8, f: Float, big: Int)
+
+fn v3(n: Int): V3 =
+  let f = n.toFloat
+  V3(f, f + 0.5, 0.0 - f)
+
+fn v4(n: Int): V4 = V4(n, n * 3, n * 5 + 1, 0 - n)
+
+fn mix(n: Int): Mix =
+  Mix(n % 2 == 0, (n % 256).toU8, n.toFloat, n * 1_000_003)
+
+fn whole(x: Float): Int = x.truncate orelse -1
+
+fn ok3(v: V3, n: Int): Bool =
+  let f = n.toFloat
+  v.x == f and v.y == f + 0.5 and v.z == 0.0 - f
+
+fn ok4(v: V4, n: Int): Bool =
+  v.a == n and v.b == n * 3 and v.c == n * 5 + 1 and v.d == 0 - n
+
+fn okMix(m: Mix, n: Int): Bool =
+  m.on == (n % 2 == 0) and m.r == (n % 256).toU8
+    and m.f == n.toFloat and m.big == n * 1_000_003
+
+// the results come after a wait, with six names that
+// live over the calls
+fn slow3(n: Int): V3 needs Async =
+  giveWay()
+  let v = v3(n)
+  giveWay()
+  v
+
+fn slow4(n: Int): V4 needs Async =
+  let v = v4(n)
+  giveWay()
+  V4(v.a, v.b, v.c, v.d)
+
+fn around(n: Int): Int needs Async =
+  let p = n * 7
+  let q = n * 11
+  let s = "text {n}"
+  let xs = [n, n + 1]
+  let a = slow3(n)
+  let b = slow4(n + 1)
+  let c = slow3(n + 2)
+  let d = slow4(n + 3)
+  var bad = 0
+  if not ok3(a, n) or not ok4(b, n + 1) then bad += 1
+  if not ok3(c, n + 2) or not ok4(d, n + 3) then bad += 1
+  if p != n * 7 or q != n * 11 then bad += 1
+  if s != "text {n}" or xs != [n, n + 1] then bad += 1
+  bad
+
+fn values(k: Int): Int needs Async =
+  var bad = around(k)
+  for i in 0..40
+    let n = k * 100 + i
+    par
+      a = slow3(n)
+      b = slow4(n)
+      c = mix(n)
+    if not ok3(a, n) or not ok4(b, n) or not okMix(c, n) then
+      bad += 1
+    let w = race
+      slow4(n)
+      background { v4(n) }
+    if not ok4(w, n) then bad += 1
+    bad += around(n)
+  bad
+
+fn items(): Int needs Async =
+  let vs = (0..200).toList.parMap(i => slow3(i))
+  let ws = vs.parMap(v => V4(whole(v.x), 1, 2, 3))
+  var bad = 0
+  for (i, v) in vs.indexed
+    if not ok3(v, i) or ws[i] != V4(i, 1, 2, 3) then bad += 1
+  bad
+
+fn sent(): Int needs Async =
+  let ch = channel<V4>(1)
+  let sum = atomic(0)
+  let bad = atomic(0)
+  let _ = (0..4).toList.parMap(k =>
+    if k == 0 then
+      for i in 0..500
+        ch.send(v4(i)) orelse ()
+      ch.close()
+    else
+      for v in ch.drain()
+        if not ok4(v, v.a) then bad.add(1)
+        sum.add(v.a)
+    0)
+  bad.get() + (if sum.get() == 124750 then 0 else 1)
+
+effect Place =
+  .move(n: Int)
+  .now(): V4
+
+fn place(): Place =
+  var v = v4(0)
+  .move(n) => v = v4(n)
+  .now() => v
+
+// a reader never sees words of two values
+fn torn(): Int needs Async =
+  let cell = Shared(v4(0))
+  with Place = place()
+  let got = (0..4).toList.parMap(k =>
+    var bad = 0
+    for i in 0..500
+      if k % 2 == 0 then
+        cell.update(_ => v4(i))
+        move(i)
+      else
+        let a = cell.value
+        let b = Place.now()
+        if not ok4(a, a.a) or not ok4(b, b.a) then bad += 1
+    bad)
+  got.fold(0, (a, b) => a + b)
+
+fn far(n: Int): Int | hit: V4 needs Async =
+  giveWay()
+  if n % 3 == 0 then exit hit(v4(n))
+  n
+
+fn exits(): Int needs Async =
+  var bad = 0
+  for i in 0..100
+    let v = background { v4(far(i)) }
+      on hit(h) => h
+    if not ok4(v, i) then bad += 1
+  bad
+
+effect Ask =
+  @multishot .ask(v: V3): V4
+
+fn asks(n: Int): V3 needs Ask =
+  let k = "key {n}"
+  let a = ask(v3(n))
+  let b = ask(V3(a.a.toFloat, a.b.toFloat, 1.0))
+  V3((a.a + b.a).toFloat, (a.b + b.b).toFloat, k.charSize.toFloat)
+
+data Step =
+  | Asks(v: V3, rest: Resume<V4, V3 ..Ask>)
+  | Gives(v: V3)
+
+fn start(n: Int): Step =
+  handle asks(n)
+    .ask(v) => Asks(v, resume)
+    done(v) => Gives(v)
+
+fn next(k: Resume<V4, V3 ..Ask>, a: V4): Step =
+  handle k.resume(a)
+    .ask(v) => Asks(v, resume)
+    done(v) => Gives(v)
+
+fn all(st: Step): Float needs Async =
+  match st
+    Gives(v) => v.x + v.y * 2.0 + v.z * 3.0
+    Asks(v, k) =>
+      let c = k.copy()
+      let n = whole(v.x)
+      par
+        a = all(next(c, v4(n + 1)))
+        b = all(next(k, v4(n + 2)))
+      a + b
+
+fn main() =
+  let one = (0..8).toList.map(i => all(start(i)))
+  print("{one}")
+  with Async = threadPool(4)
+  let vs = (0..4).toList.parMap(k => values(k))
+  print("values {vs}, items {items()}")
+  print("channel {sent()}, whole {torn()}, exits {exits()}")
+  for turn in 0..10
+    let two = (0..8).toList.parMap(i => all(start(i)))
+    if two != one then print("turn {turn}: {two}")

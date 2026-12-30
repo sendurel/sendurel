@@ -1,0 +1,706 @@
+// compiler/machine/src/machine/tidy.sndl
+// The moves around each operation, once every
+// location has its place. The lowering loads the
+// operands into rax and rcx, works there, and
+// stores the result:
+//
+//   mov rax, rbx
+//   mov rcx, r12
+//   add rax, rcx
+//   mov r13, rax
+//
+// Two walks make it
+//
+//   mov r13, rbx
+//   add r13, r12
+//
+// The first goes forward and lets each read name
+// the register that had the value first, where
+// that still has it. The second goes back, leaves
+// out what nothing reads, and lets a run of
+// operations work in the register its result is
+// moved to. A label, and a call, ends what the
+// first one knows.
+//
+// `emitWith` calls it on functions with a
+// location in a register. A routine written by
+// hand stays as it is.
+
+import sndl/x64 { Mem, Op, Operand, Reg, Size, XReg }
+
+// rsp, rbp and r15, which nothing here touches.
+let keptBits: Int = (1 << 4) | (1 << 5) | (1 << 15)
+
+// The registers by a number of their own: 0 to 15
+// general, 16 to 47 those of floats, 48 and 49
+// x6 and x7 of ARM64.
+let regCount: Int = 50
+
+// x6 and x7 of ARM64.
+let highArgs: Int = 3 << 16
+
+// The six registers in which a function of a
+// program takes its words.
+let wordArgs: Int = 966
+
+fn numOf(r: Int): Int =
+  if r >= 0 and r < 16 then r
+  else if r == 70 then 48
+  else if r == 71 then 49
+  else -1
+
+fn bitOf(k: Int): Int =
+  if k < 0 then 0
+  else if k < 16 then 1 << k
+  else if k < 48 then 1 << (k + 2)
+  else 1 << (k - 32)
+
+fn general(k: Int, s: Size): MOpnd =
+  MX(OReg(Reg(if k < 16 then k else k + 22), s))
+
+fn floating(k: Int): MOpnd = MX(OXmm(XReg(k - 16)))
+
+// The number of the register an operand is, or
+// -1.
+fn regNum(o: MOpnd): Int =
+  match o
+    MX(OReg(r, _)) => numOf(r.n)
+    MX(OXmm(x)) => if x.n < 32 then 16 + x.n else -1
+    _ => -1
+
+// Whether an operand is a word of 8 bytes, or a
+// register of floats.
+fn whole(o: MOpnd): Bool =
+  match o
+    MX(OReg(_, B8)) => true
+    MX(OMem(_, B8)) => true
+    MX(OXmm(_)) => true
+    _ => false
+
+fn isScratchNum(k: Int): Bool = k <= 2 or k == 11 or k >= 16 and k < 24
+
+// The offset of a word of the frame an operand is,
+// or 1.
+fn frameWord(o: MOpnd): Int =
+  match o
+    MX(OMem(m, B8)) =>
+      if m.base == 5 and m.index < 0 and m.disp < 0 then m.disp else 1
+    _ => 1
+
+// The registers a call may read. A function of a
+// program takes its arguments in six registers;
+// a routine, and a function of C, may take one in
+// any that the lowering uses. C also reads x6 and
+// x7 on ARM64, and al, the number of floats, on
+// x86-64. The routines that raise a bug with no
+// word to say take nothing.
+fn callReads(i: MInsn, kind: Int): Int =
+  if kind == callPoll then return 0
+  if kind == callInc or kind == callDec then return 1 << 11
+  match i.args[0]
+    MX(OSym(s)) =>
+      if kind == callFull and s.contains(":") and not s.startsWith("C:") then
+        wordArgs
+      else if s == "sndl_overflow" or s == "sndl_divzero" then 0
+      else callBits | highArgs
+    _ => callBits | highArgs
+
+// ---- forward ----
+
+// What the walk forward knows: the number of the
+// value each register has, or -1; for each such
+// number a general register and one of floats that
+// had it first, or -1; and the values of words of
+// the frame.
+data Known = (
+  val: List<Int>,
+  inGen: List<Int>,
+  inFlo: List<Int>,
+  offs: List<Int>,
+  vals: List<Int>,
+)
+
+fn forget(n: !Known) =
+  var k = 0
+  while k < regCount
+    n.val[k] = -1
+    k += 1
+  n.offs = []
+  n.vals = []
+
+// The number of the value in a register, a new
+// one when it is not known.
+fn valueIn(n: !Known, k: Int): Int =
+  if n.val[k] < 0 then setValue(!n, k, newValue(!n))
+  n.val[k]
+
+fn newValue(n: !Known): Int =
+  n.inGen .= push(-1)
+  n.inFlo .= push(-1)
+  n.inGen.size - 1
+
+// Notes that register `k` has value `v`.
+fn setValue(n: !Known, k: Int, v: Int) =
+  n.val[k] = v
+  if k >= 16 and k < 48 then
+    let h = n.inFlo[v]
+    if h < 0 or n.val[h] != v or isScratchNum(h) then n.inFlo[v] = k
+  else
+    let h = n.inGen[v]
+    if h < 0 or n.val[h] != v or isScratchNum(h) then n.inGen[v] = k
+
+// A register of a class that has value `v`, or -1.
+fn holderOf(n: Known, v: Int, float: Bool): Int =
+  if v < 0 then return -1
+  let h = if float then n.inFlo[v] else n.inGen[v]
+  if h >= 0 and n.val[h] == v then h else -1
+
+// The register to read in place of `k`: one the
+// scan gave with the same value, when `k` is a
+// scratch register; else `k`.
+fn better(n: Known, k: Int): Int =
+  if k < 0 or not isScratchNum(k) then return k
+  let h = holderOf(n, n.val[k], k >= 16)
+  if h >= 0 and not isScratchNum(h) then h else k
+
+fn betterBase(n: Known, r: Int): Int =
+  let k = numOf(r)
+  if k < 0 or k == 4 or k == 5 or k == 15 then return r
+  let h = better(n, k)
+  if h < 16 then h else h + 22
+
+// An operand that is read, with a better register.
+fn betterRead(n: Known, o: MOpnd): MOpnd =
+  match o
+    MX(OReg(r, s)) =>
+      let k = numOf(r.n)
+      let h = better(n, k)
+      if h == k then return o
+      // the low byte of rsi and rdi has no name of
+      // its own on every form
+      match s
+        B1 => if h >= 4 and h < 8 then return o
+        _ => ()
+      general(h, s)
+    MX(OXmm(x)) =>
+      let k = regNum(o)
+      let h = better(n, k)
+      if h == k then o else floating(h)
+    MX(OMem(_, _)) => betterMem(n, o)
+    _ => o
+
+fn betterMem(n: Known, o: MOpnd): MOpnd =
+  match o
+    MX(OMem(m, s)) =>
+      let b = betterBase(n, m.base)
+      let x = betterBase(n, m.index)
+      if b == m.base and x == m.index then o
+      else MX(OMem(Mem(b, x, m.scale, m.disp), s))
+    _ => o
+
+// Whether the operands of an operation, from the
+// second on, may be any register.
+fn freeOperands(op: Op): Bool =
+  match op
+    Shl => false
+    Shr => false
+    Sar => false
+    Rol => false
+    Ror => false
+    Xchg => false
+    LockXadd => false
+    LockCmpxchg => false
+    LoadAcq => false
+    Call => false
+    CallInd => false
+    JmpInd => false
+    _ => true
+
+fn isMove(op: Op): Bool =
+  match op
+    Mov => true
+    Movq => true
+    Movapd => true
+    _ => false
+
+fn knownAt(n: Known, off: Int): Int =
+  var k = 0
+  while k < n.offs.size
+    if n.offs[k] == off then return k
+    k += 1
+  -1
+
+fn setWord(n: !Known, off: Int, v: Int) =
+  let k = knownAt(n, off)
+  if k >= 0 then n.vals[k] = v
+  else if n.offs.size < 24 then
+    n.offs .= push(off)
+    n.vals .= push(v)
+
+// An instruction with better reads, or none when
+// it changes nothing. `fixed` says of a word of
+// the frame, by its place below rbp, whether code
+// may write it through its address.
+fn forward(n: !Known, i: MInsn, fixed: List<Bool>): Option<MInsn> =
+  let k = callKind(i)
+  if k != callNone then
+    if k == callFull or k == callOwn or k == callOut then forget(!n)
+    else if k == callDec then
+      n.val[11] = -1
+      var r = 16
+      while r < 50
+        n.val[r] = -1
+        r += 1
+    else n.val[11] = -1
+    return Some(i)
+  if i.args.isEmpty then
+    dropWritten(!n, i)
+    return Some(i)
+  let u = firstUse(i.op)
+  if isMove(i.op) and i.args.size == 2 and whole(i.args[0])
+      and whole(i.args[1]) then
+    return forwardMove(!n, i, fixed)
+  var x = i
+  if freeOperands(i.op) then
+    var same = true
+    var j = 0
+    var args: List<MOpnd> = []
+    // `xor r, r` names its register for no value
+    if not (i.op == Xor and i.args.size == 2 and i.args[0] == i.args[1]) then
+      for a in i.args
+        let b = if j > 0 or u == 1 then betterRead(n, a) else betterMem(n, a)
+        if b != a then same = false
+        args .= push(b)
+        j += 1
+      if not same then x = MInsn(i.op, args)
+  let off = frameAny(x.args[0])
+  if u != 1 and off < 0 then
+    let w = knownAt(n, off)
+    if w >= 0 then n.vals[w] = -1
+  dropWritten(!n, x)
+  Some(x)
+
+// The offset of the word of the frame that an
+// operand of any size is in, or 1.
+fn frameAny(o: MOpnd): Int =
+  match o
+    MX(OMem(m, _)) =>
+      if m.base == 5 and m.index < 0 and m.disp < 0 then
+        0 - (0 - m.disp + 7) / 8 * 8
+      else 1
+    _ => 1
+
+fn dropWritten(n: !Known, i: MInsn) =
+  let (_, w) = effects(i)
+  var m = w & (allBits - flagBit)
+  while m != 0
+    let b = trailingZeros(m)
+    m = m & (m - 1)
+    n.val[if b < 16 then b else if b < 18 then b + 32 else b - 2] = -1
+
+// A move of a word.
+fn forwardMove(n: !Known, i: MInsn, fixed: List<Bool>): Option<MInsn> =
+  let to = regNum(i.args[0])
+  let fromReg = regNum(i.args[1])
+  if to >= 0 and bitOf(to) & keptBits != 0
+      or fromReg >= 0 and bitOf(fromReg) & keptBits != 0 then
+    if to >= 0 then n.val[to] = -1
+    return Some(i)
+  let toWord = frameWord(i.args[0])
+  let fromWord = frameWord(i.args[1])
+  // the value moved
+  var v = -1
+  if fromReg >= 0 then v = valueIn(!n, fromReg)
+  else if fromWord < 0 and not isFixed(fixed, fromWord) then
+    let w = knownAt(n, fromWord)
+    if w >= 0 and n.vals[w] >= 0 then v = n.vals[w]
+    else
+      v = newValue(!n)
+      setWord(!n, fromWord, v)
+  // where it comes from
+  var src = i.args[1]
+  if to >= 0 then
+    let float = to >= 16 and to < 48
+    if v >= 0 and n.val[to] == v then return None
+    let h = holderOf(n, v, float)
+    if h >= 0 then src = if float then floating(h) else general(h, B8)
+    else
+      let o = holderOf(n, v, not float)
+      if o >= 0 then src = if float then general(o, B8) else floating(o)
+      else src = betterMem(n, src)
+    if v < 0 then v = newValue(!n)
+    n.val[to] = -1
+    setValue(!n, to, v)
+    return Some(MInsn(moveOp(i.args[0], src), [i.args[0], src]))
+  let dst = betterMem(n, i.args[0])
+  if fromReg >= 0 then src = betterRead(n, src)
+  if toWord < 0 and not isFixed(fixed, toWord) then
+    let w = knownAt(n, toWord)
+    if v >= 0 and w >= 0 and n.vals[w] == v then return None
+    setWord(!n, toWord, v)
+  Some(MInsn(moveOp(dst, src), [dst, src]))
+
+fn isFixed(fixed: List<Bool>, off: Int): Bool =
+  let k = (0 - off) / 8
+  k >= fixed.size or fixed[k]
+
+// The move for two operands: `movapd` between
+// registers of floats, `movq` with one.
+fn moveOp(a: MOpnd, b: MOpnd): Op =
+  let x = a is MX(OXmm(_))
+  let y = b is MX(OXmm(_))
+  if x and y then Movapd else if x or y then Movq else Mov
+
+// ---- back ----
+
+// Whether an operation only writes registers and
+// the flags, by what it reads.
+fn onlyWrites(i: MInsn): Bool =
+  let ok = match i.op
+    Mov => true
+    Movq => true
+    Movapd => true
+    Movzx => true
+    Movsx => true
+    Movsxd => true
+    Lea => true
+    Add => true
+    Sub => true
+    And => true
+    Or => true
+    Xor => true
+    Neg => true
+    Not => true
+    Shl => true
+    Shr => true
+    Sar => true
+    Imul => true
+    Cmovcc(_) => true
+    Setcc(_) => true
+    Addsd => true
+    Subsd => true
+    Mulsd => true
+    Divsd => true
+    Sqrtsd => true
+    Cvtsi2sd => true
+    Cvttsd2si => true
+    Cvtss2sd => true
+    Cvtsd2ss => true
+    Cmp => return true
+    Test => return true
+    Ucomisd => return true
+    _ => false
+  ok and regNum(i.args[0]) >= 0
+
+// Whether every use an instruction makes of
+// register `k` is an operand that may be another
+// one, `d`.
+fn canName(i: MInsn, k: Int, d: Int): Bool =
+  if not freeOperands(i.op) then
+    match i.op
+      Shl => ()
+      Shr => ()
+      Sar => ()
+      _ => return false
+    if i.args.size > 1 and regNum(i.args[1]) == k then return false
+  match i.op
+    Cqo => return false
+    Idiv => return false
+    Div => return false
+    Mul => return false
+    Imul => if i.args.size == 1 then return false
+    Push => return false
+    Pop => return false
+    _ => if not onlyWrites(i) and i.op != Mov and i.op != Movq then
+      return false
+  if d >= 4 and d < 8 then
+    for a in i.args
+      match a
+        MX(OReg(r, B1)) => if numOf(r.n) == k then return false
+        _ => ()
+  true
+
+fn rename(o: MOpnd, k: Int, d: Int): MOpnd =
+  match o
+    MX(OReg(r, s)) => if numOf(r.n) == k then general(d, s) else o
+    MX(OXmm(_)) => if regNum(o) == k then floating(d) else o
+    MX(OMem(m, s)) =>
+      let g = if d < 16 then d else d + 22
+      let b = if numOf(m.base) == k then g else m.base
+      let x = if numOf(m.index) == k then g else m.index
+      if b == m.base and x == m.index then o
+      else MX(OMem(Mem(b, x, m.scale, m.disp), s))
+    _ => o
+
+// Whether `a op b` is `b op a`.
+fn turns(op: Op): Bool =
+  match op
+    Add => true
+    And => true
+    Or => true
+    Xor => true
+    Imul => true
+    Addsd => true
+    Mulsd => true
+    _ => false
+
+// How far back a run is followed.
+let runMost: Int = 20
+
+// The state of the walk back: the items, which
+// are left out, and what each reads and writes.
+data BackWalk = (
+  items: List<MItem>,
+  gone: List<Bool>,
+  rd: List<Int>,
+  wr: List<Int>,
+)
+
+// Lets the run that makes the value of register
+// `s`, moved to `d` by item `i`, work in `d`. True
+// when it does; item `i` then goes. `into` gives
+// what is live at a label.
+fn workIn(w: !BackWalk, i: Int, s: Int, d: Int, from: Int, into: List<Int>): Int =
+  let sb = bitOf(s)
+  let db = bitOf(d)
+  // an instruction in between that reads `d`, as
+  // the second operand of one that may turn
+  var turn = -1
+  var j = i - 1
+  while j >= from and j > i - runMost
+    if w.gone[j] then
+      j -= 1
+      continue
+    match w.items[j]
+      MAlign(_) => ()
+      MI(x, at) =>
+        if callKind(x) != callNone then return -1
+        match x.op
+          Jcc(_) =>
+            match x.args[0]
+              MX(OLabel(l)) => if into[l] & (sb | db) != 0 then return -1
+              _ => return -1
+          _ =>
+            // what follows a return or a jump with no
+            // label is never run, and is no part of
+            // the run before it
+            if isEnd(x.op) then return -1
+            let rd = w.rd[j]
+            let wr = w.wr[j]
+            let first = wr & sb != 0 and rd & sb == 0
+            if (rd | wr) & sb != 0 and not canName(x, s, d) then return -1
+            if first then
+              if regNum(x.args[0]) != s or wr & db != 0 then return -1
+              if turn >= 0 then
+                // `mov s, x` and `op s, d`: `op d, x`
+                if not isMove(x.op) or not whole(x.args[1]) then return -1
+                if rd & db != 0 then return -1
+                return if turned(!w, i, j, turn, s, d, x.args[1]) then turn
+                  else -1
+              renameRun(!w, j, i, s, d)
+              return j
+            if (rd | wr) & db != 0 then
+              if turn >= 0 or wr & db != 0 or not turns(x.op)
+                  or x.args.size != 2 or regNum(x.args[0]) != s
+                  or regNum(x.args[1]) != d or not whole(x.args[1]) then
+                return -1
+              turn = j
+      _ => return -1
+    j -= 1
+  -1
+
+fn renameRun(w: !BackWalk, from: Int, to: Int, s: Int, d: Int) =
+  var k = from
+  while k < to
+    if not w.gone[k] then
+      match w.items[k]
+        MI(x, at) =>
+          let y = MInsn(x.op, x.args.map(a => rename(a, s, d)))
+          w.items[k] = MI(y, at)
+          let (rd, wr) = effects(y)
+          w.rd[k] = rd
+          w.wr[k] = wr
+        _ => ()
+    k += 1
+
+// The run with the operands of item `t` turned:
+// item `j`, which moved `x` into `s`, goes. What
+// `x` names must stay as it is up to `t`, and
+// nothing in between may use `s` or jump.
+fn turned(w: !BackWalk, i: Int, j: Int, t: Int, s: Int, d: Int, x: MOpnd): Bool =
+  let r = regNum(x)
+  let inMem = x is MX(OMem(_, _))
+  // `movq` brings a word from the other class,
+  // which `op` cannot read
+  if not inMem and (r < 0 or (r >= 16 and r < 48) != (d >= 16 and d < 48)) then
+    return false
+  let names = if inMem then 0 else bitOf(r)
+  if names == bitOf(s) then return false
+  var k = j + 1
+  while k < t
+    if not w.gone[k] and (inMem or w.wr[k] & names != 0
+        or (w.rd[k] | w.wr[k]) & bitOf(s) != 0) then return false
+    // `x` would be read later than at the jump, and
+    // what is live in between does not say so
+    match w.items[k]
+      MI(MInsn(Jcc(_), _), _) => if not w.gone[k] then return false
+      _ => ()
+    k += 1
+  match w.items[t]
+    MI(o, at) =>
+      let (rd, wr) = effects(o)
+      w.gone[j] = true
+      let y = MInsn(o.op, [o.args[0], x])
+      w.items[t] = MI(y, at)
+      let (r2, w2) = effects(y)
+      w.rd[t] = r2
+      w.wr[t] = w2
+    _ => return false
+  renameRun(!w, t, i, s, d)
+  true
+
+// The registers in which the return at item `at`
+// gives something: rax and rcx for a value, rsi and
+// rdi for the words after them, and
+// rdx for the number of the exit. That of a result
+// is 0, which `xor` writes just before, and the
+// result has `gives` words. A register that the
+// code before the return writes counts anyway.
+fn results(items: List<MItem>, wr: List<Int>, kind: List<Int>, at: Int,
+           gives: Int): Int =
+  if gives > 1 or at < 3 then return 7 | restBits(gives)
+  match items[at - 3]
+    MI(MInsn(Xor, [MX(OReg(r, _)), _]), _) => if r.n != 2 then return 7
+    _ => return 7
+  var w = 0
+  var k = at - 1
+  while k >= 0
+    if kind[k] == callFull or kind[k] == callOwn then return 7
+    match items[k]
+      MI(x, _) => if isEnd(x.op) then break
+      _ => ()
+    w = w | wr[k]
+    k -= 1
+  4 | gives | (w & 3)
+
+/// The items of a function with fewer moves.
+/// `fixed` says of each word of the frame, by its
+/// place below rbp, whether its address is taken;
+/// `gives` is the words of the result.
+pub fn tidy(items0: List<MItem>, fixed: List<Bool>, gives: Int): List<MItem> =
+  var items = items0
+  let n = items.size
+  var top = -1
+  for it in items
+    match it
+      MLabel(l) => if l > top then top = l
+      _ => ()
+  var gone: List<Bool> = List.repeat(false, n)
+  var labelPos: List<Int> = List.repeat(-1, top + 1)
+  var known = Known(List.repeat(-1, regCount), [], [], [], [])
+  var rd: List<Int> = List.repeat(0, n)
+  var wr: List<Int> = List.repeat(0, n)
+  var kind: List<Int> = List.repeat(0, n)
+  var i = 0
+  while i < n
+    match items[i]
+      MLabel(l) =>
+        labelPos[l] = i
+        forget(!known)
+      MI(x, at) =>
+        match forward(!known, x, fixed)
+          None => gone[i] = true
+          Some(y) =>
+            items[i] = MI(y, at)
+            let (r, w) = effects(y)
+            rd[i] = r
+            wr[i] = w
+            let k = callKind(y)
+            kind[i] = k
+            if k != callNone then
+              rd[i] = if k == callOut then r | callBits else r | callReads(y, k)
+              wr[i] = if k == callPoll then 0
+                else if k == callInc then flagBit | (1 << 11)
+                else if k == callDec then
+                  flagBit | (1 << 11) | (((1 << 34) - 1) << 16)
+                else allBits - keptBits
+            else
+              match y.op
+                Ret => rd[i] = results(items, wr, kind, i, gives)
+                _ => ()
+      _ => ()
+    i += 1
+  let r = Refs([], [], [], rd, wr, kind)
+  let bs = match blocksOf(items, r, labelPos, List.repeat(false, top + 1), n)
+    Some(x) => x
+    None => return items0
+  let nb = bs.start.size
+  var gen: List<Int> = List.repeat(0, nb)
+  var kill: List<Int> = List.repeat(0, nb)
+  var b = 0
+  while b < nb
+    var g = 0
+    var k = 0
+    i = bs.start[b]
+    while i <= bs.end[b]
+      g = g | (rd[i] - (rd[i] & k))
+      k = k | wr[i]
+      i += 1
+    gen[b] = g
+    kill[b] = k
+    b += 1
+  let (liveIn, out1) = flow(bs, 1, gen, kill, List.repeat(false, nb))
+  // what is live at each label
+  var into: List<Int> = List.repeat(0, top + 1)
+  b = 0
+  while b < nb
+    match items[bs.start[b]]
+      MLabel(l) => into[l] = liveIn[b]
+      _ => ()
+    b += 1
+  // the start of the run of blocks with no label
+  // in between
+  var from: List<Int> = List.repeat(0, nb)
+  b = 0
+  while b < nb
+    let label = items[bs.start[b]] is MLabel(_)
+    from[b] = if label or b == 0 then bs.start[b] else from[b - 1]
+    b += 1
+  var liveOut = out1
+  var w = BackWalk(items, gone, rd, wr)
+  items = []
+  b = nb - 1
+  while b >= 0
+    var live = liveOut[b] | keptBits
+    i = bs.end[b]
+    while i >= bs.start[b]
+      if not w.gone[i] then
+        match w.items[i]
+          MI(x, _) =>
+            if w.wr[i] & live == 0 and onlyWrites(x) then w.gone[i] = true
+            else if isMove(x.op) and x.args.size == 2 and whole(x.args[0])
+                and whole(x.args[1]) then
+              let d = regNum(x.args[0])
+              let s = regNum(x.args[1])
+              if d >= 0 and s >= 0 and d != s
+                  and (d >= 16 and d < 48) == (s >= 16 and s < 48)
+                  and bitOf(s) & (live | keptBits) == 0
+                  and bitOf(d) & keptBits == 0 then
+                let j = workIn(!w, i, s, d, from[b], into)
+                if j >= 0 then
+                  w.gone[i] = true
+                  // `d` is live from there on, also
+                  // over the ends of blocks
+                  var c = b - 1
+                  while c >= 0 and bs.end[c] >= j
+                    liveOut[c] = liveOut[c] | bitOf(d)
+                    c -= 1
+          _ => ()
+      if not w.gone[i] then
+        live = (live - (live & w.wr[i])) | w.rd[i] | keptBits
+      i -= 1
+    b -= 1
+  var out: List<MItem> = []
+  for (k, it) in w.items.indexed
+    if not w.gone[k] then out .= push(it)
+  out
