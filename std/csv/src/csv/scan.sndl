@@ -1,0 +1,232 @@
+// std/csv/src/csv/scan.sndl
+// The rows of a text one at a time, over a
+// window of its bytes. The window starts at the
+// field that is being read or before it, and
+// grows by what the reader gives until the field
+// is whole, so a field and its characters may be
+// cut anywhere.
+//
+// Every byte that is looked for is of ASCII, or
+// starts the separator, and none of them is a
+// part of another character in UTF-8.
+
+import std/io { IoError, Reader }
+
+data Scan = (
+  // the window, the offset of its first byte in
+  // the text, and whether the text ends with it
+  b: Bytes,
+  base: Int,
+  last: Bool,
+  // where the next field starts
+  at: Int,
+  separator: Bytes,
+  quotes: Bool,
+  limit: Int,
+)
+
+fn scan(b: Bytes, last: Bool, separator: Char,
+        quotes: Bool, limit: Int): Scan =
+  checkSeparator(separator)
+  Scan(b, 0, last, 0, "{separator}".bytes,
+    quotes, limit)
+
+// what is read at once
+let chunk = 65536
+
+// what ends a field
+data Ending = | AtSeparator | AtLine | AtEnd
+  derives Eq
+
+fn wrong(s: Scan, i: Int, message: Str)
+    : Never | bad: ParseError =
+  exit bad(Invalid(message, s.base + i))
+
+// a longer window; the text ends with it when the
+// reader has no more. It gives how many bytes
+// left its front. They leave only when they are
+// at least as many as those that stay, so a field
+// in many small pieces is not copied for each.
+fn fill(s: !Scan, r: &Reader, start: Int): Int
+    | io: IoError
+    | bad: ParseError =
+  if s.base + s.b.size - start > s.limit then
+    tooLong(s, start)
+  var gone = 0
+  if s.at * 2 >= s.b.size then
+    gone = s.at
+    s.b = s.b[gone..]
+    s.base += gone
+    s.at = 0
+  let part = r.read(chunk)
+    on end =>
+      s.last = true
+      return gone
+  s.b = s.b + part
+  gone
+
+fn tooLong(s: Scan, start: Int)
+    : Never | bad: ParseError =
+  exit bad(Invalid(
+    "a row is longer than {s.limit} bytes", start))
+
+// the byte order mark
+let mark: Bytes = b"\xEF\xBB\xBF"
+
+// reads past a byte order mark at the start of
+// the text
+fn skipMark(s: !Scan, r: &Reader)
+    | io: IoError
+    | bad: ParseError =
+  while s.b.size < 3 and not s.last
+    let _ = fill(!s, &r, s.base + s.b.size)
+  if s.b.size >= 3 and s.b[0..3] == mark then
+    s.at = 3
+
+// the next row, or `end` after the last one
+fn nextRow(s: !Scan, r: &Reader): List<Str>
+    | end
+    | io: IoError
+    | bad: ParseError =
+  let start = s.base + s.at
+  while s.at >= s.b.size
+    if s.last then exit end
+    let _ = fill(!s, &r, start)
+  var row: List<Str> = []
+  loop
+    let (field, ending) = nextField(!s, &r, start)
+    row .= push(field)
+    if ending != AtSeparator then
+      if s.base + s.at - start > s.limit then
+        tooLong(s, start)
+      return row
+
+// the field at s.at. What ends it is read past
+fn nextField(s: !Scan, r: &Reader, start: Int)
+    : (Str, Ending)
+    | io: IoError
+    | bad: ParseError =
+  let first = s.separator[0]
+  let quote: U8 = if s.quotes then b'"' else b'\n'
+  var i = s.at
+  loop
+    i = plainEnd(s.b, i, first, quote)
+    if i >= s.b.size then
+      if s.last then
+        let t = cut(s, s.at, i)
+        s.at = i
+        return (t, AtEnd)
+      i -= fill(!s, &r, start)
+      continue
+    if s.b[i] == first then
+      let size = s.separator.size
+      if i + size > s.b.size and not s.last then
+        i -= fill(!s, &r, start)
+        continue
+      if isSeparator(s, i) then
+        let t = cut(s, s.at, i)
+        s.at = i + size
+        return (t, AtSeparator)
+    if s.b[i] == b'\n' then
+      let to = if i > s.at and s.b[i - 1] == b'\r'
+        then i - 1 else i
+      let t = cut(s, s.at, to)
+      s.at = i + 1
+      return (t, AtLine)
+    if s.b[i] == quote then
+      if i > s.at then
+        wrong(s, i, "a quote inside a field")
+      return quotedField(!s, &r, start)
+    // the first byte of a wide separator, in
+    // another character
+    i += 1
+
+// the place from i on of what may end a field, or
+// the end of the bytes
+fn plainEnd(b: Bytes, start: Int, first: U8,
+            quote: U8): Int =
+  let size = b.size
+  var i = start
+  while i < size
+    let c = b[i]
+    if c == first or c == quote or c == b'\n' then
+      return i
+    i += 1
+  size
+
+// the place of a quote from i on, or the end
+fn quoteEnd(b: Bytes, start: Int): Int =
+  let size = b.size
+  var i = start
+  while i < size
+    if b[i] == b'"' then return i
+    i += 1
+  // a doubled quote may end past the window
+  i
+
+fn isSeparator(s: Scan, i: Int): Bool =
+  if i + s.separator.size > s.b.size then
+    return false
+  for k in 1..s.separator.size
+    if s.b[i + k] != s.separator[k] then
+      return false
+  true
+
+// the field whose opening quote is at s.at
+fn quotedField(s: !Scan, r: &Reader, start: Int)
+    : (Str, Ending)
+    | io: IoError
+    | bad: ParseError =
+  var doubled = false
+  var i = s.at + 1
+  loop
+    i = quoteEnd(s.b, i)
+    // the byte after a quote says what it is
+    if i + 1 >= s.b.size and not s.last then
+      i -= fill(!s, &r, start)
+      continue
+    if i >= s.b.size then
+      wrong(s, i, "a quote is not closed")
+    if i + 1 >= s.b.size or s.b[i + 1] != b'"' then
+      break
+    doubled = true
+    i += 2
+  let inner = cut(s, s.at + 1, i)
+  let t = if doubled then inner.replace("\"\"", "\"")
+    else inner
+  // a separator, or a line end of two bytes
+  while not s.last and undecided(s, i + 1)
+    i -= fill(!s, &r, start)
+  i += 1
+  if i >= s.b.size then
+    s.at = i
+    return (t, AtEnd)
+  if isSeparator(s, i) and s.b[i] == s.separator[0] then
+    s.at = i + s.separator.size
+    return (t, AtSeparator)
+  if s.b[i] == b'\n' then
+    s.at = i + 1
+    return (t, AtLine)
+  if s.b[i] == b'\r' and i + 1 < s.b.size
+      and s.b[i + 1] == b'\n' then
+    s.at = i + 2
+    return (t, AtLine)
+  wrong(s, i, "text after a closing quote")
+
+// whether what follows a closing quote is cut by
+// the end of the window
+fn undecided(s: Scan, i: Int): Bool =
+  if i >= s.b.size then return true
+  if s.b[i] == s.separator[0] then
+    return i + s.separator.size > s.b.size
+  s.b[i] == b'\r' and i + 1 >= s.b.size
+
+// a part of the window as text
+fn cut(s: Scan, from: Int, to: Int): Str
+    | bad: ParseError =
+  s.b[from..to].decode
+    on bad(e) =>
+      let at = match e
+        Invalid(_, k) => k
+        Empty => 0
+      wrong(s, from + at, "the bytes are not UTF-8")
