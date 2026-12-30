@@ -1,0 +1,305 @@
+// compiler/build/src/build/foreign.sndl
+// The libraries of the functions of C that the
+// files of a build declare. `extern "C" lib "z"`
+// takes the library from a package of kind
+// `native` with `lib = "z"`, which the package of
+// the file depends on; its section
+// `[native.TARGET]` says what the library's file
+// is called. No file of the library is read. The
+// DLLs that every Windows has need no package,
+// and a function with no `lib` is one of the
+// target's C library.
+//
+// A static library is a file of its package,
+// `native/<target>/lib<name>.a`, and goes into the
+// program. It is one for Linux.
+
+import std/fs
+import std/fs { Fs, path }
+import sndl/check
+import sndl/check { Db, Diag }
+import sndl/form
+import sndl/link
+import sndl/link { Foreign }
+import sndl/manifest
+import sndl/manifest { Manifest, Native }
+import sndl/source
+import sndl/source { Range }
+import sndl/syntax { Decl, ExternDecl, FnDecl }
+
+// A native package of a build: its name, its
+// manifest's file, what it holds and the packages
+// it depends on.
+data NativePack = (name: Str, toml: Str, native: Native, uses: List<Str>)
+
+/// The C libraries of a build.
+/// - `functions`: those of shared libraries and of
+///   the C library;
+/// - `archives`: the files of the static libraries;
+/// - `notices`: the licenses and notices of the
+///   packages these are in;
+/// - `errors`: the messages for functions with no
+///   library;
+/// - `inputs`: the lines of an index for the files
+///   read.
+pub data CLibs = (
+  functions: List<Foreign>,
+  archives: List<Str>,
+  notices: List<Notice>,
+  errors: List<Str>,
+  inputs: List<Str>,
+)
+
+// The library of an `extern`: its shared file,
+// "" for the C library, or its static one, with
+// the names in it.
+data Found = (file: Str, static: Bool, names: Set<Str>)
+
+// The manifests read so far, by their files, and
+// the lines of an index's inputs for them.
+data Read = (known: Map<Str, Manifest>, inputs: List<Str>)
+
+/// The libraries of the functions of C that the
+/// files of a checked unit declare.
+pub fn foreignOf(db: Db, o: Options): CLibs needs Fs =
+  var out: List<Foreign> = []
+  // each name's library and first place
+  var had: Map<Str, (Str, Str)> = [:]
+  var errors: List<Str> = []
+  var rd = Read([:], [])
+  var packs: List<NativePack> = []
+  var looked = false
+  // the static libraries, by their package
+  var statics: Map<Str, Found> = [:]
+  for (fi, f) in db.files.indexed
+    for d in f.tree.decls
+      let x = match d
+        DExtern(e) => e
+        _ => continue
+      if x.export then continue
+      var library = Found("", false, Set([]))
+      match x.lib
+        None => ()
+        Some(e) =>
+          if not looked then
+            looked = true
+            packs = nativePacks(o, !rd)
+          library = libraryOf(db, o, fi, testName(e), packs, !rd,
+            !statics) on bad(t) =>
+            errors .= push(messageAt(db, fi, e.range, t))
+            continue
+      for g in x.fns
+        let name = nameInC(x, g)
+        let place = check.posOf(db, fi, g.name.range.start)
+        clash(o, name, library.file, had) on bad(t) =>
+          errors .= push(messageAt(db, fi, g.name.range, t))
+          continue
+        if library.static and not library.names.has(name) then
+          errors .= push(messageAt(db, fi, g.name.range,
+            "`{name}` is not in the static library {library.file}"))
+          continue
+        if had.has(name) then continue
+        had = had with [name: (library.file, place)]
+        // a static library has its names itself
+        if not library.static then
+          out .= push(Foreign(name, library.file))
+  for e in db.entries
+    if not e.exported then continue
+    let name = check.exportName(e)
+    freeName(o, name) on bad(t) =>
+      errors .= push(messageAt(db, e.file, Range(e.at, e.at), t))
+  var owed: List<Notice> = []
+  var archives: List<Str> = []
+  for pkg in statics.keys.sort
+    let f = statics.get(pkg) orelse continue
+    archives .= push(f.file)
+    for p in packs
+      if p.name != pkg then continue
+      let root = dirOf(p.toml)
+      let files = noticeFiles(root, license: true)
+      // with none, the build says that it is not
+      // found
+      for n in if files.isEmpty then [""] else files
+        owed .= push(Notice(pkg, versionAt(root), n))
+  CLibs(out, archives, owed, errors, rd.inputs)
+
+fn messageAt(db: Db, fi: Int, at: Range, t: Str): Str =
+  check.renderDiag(db, Diag(fi, source.error(at, t, "LIB")))
+
+// The name in C of a foreign function: that of
+// `@symbol`, on it or on its `extern`, or its own.
+fn nameInC(x: ExternDecl, f: FnDecl): Str =
+  for a in f.head.annotations + x.head.annotations
+    if a.name.text == "symbol" and not a.args.isEmpty then
+      return testName(form.argExpr(a.args[0]))
+  f.name.text
+
+// What stops a name from coming from a library:
+// one name of C is one function in a program.
+fn clash(o: Options, name: Str, library: Str, had: Map<Str, (Str, Str)>)
+    | bad: Str =
+  if had.has(name) then
+    let (l, place) = had.get(name) orelse ("", "")
+    if l != library then
+      exit bad("`{name}` is a function of {said(library)} here, and of "
+        + "{said(l)} at {place}: a program has one function of a name of C")
+  let t = o.target.link
+  let r = link.runtimeLibrary(t, name)
+  if library != "" and r != "" and r != library then
+    exit bad("`{name}` is a function of {r} that the runtime calls, and "
+      + "cannot come from {library}")
+
+// A function of `export "C"` takes the place of that
+// name for the whole program, so not of one that the
+// runtime calls.
+fn freeName(o: Options, name: Str) | bad: Str =
+  let r = link.runtimeLibrary(o.target.link, name)
+  if r != "" then
+    exit bad("`{name}` is a function of {r} that the runtime calls: give "
+      + "this one another name in C with `@symbol(\"...\")`")
+
+fn said(library: Str): Str =
+  if library == "" then "the C library" else library
+
+// The manifest in a file, or None when there is
+// none that reads.
+fn readManifest(rd: !Read, toml: Str): Option<Manifest> needs Fs =
+  if rd.known.has(toml) then
+    return Some(rd.known.get(toml) orelse return None)
+  let b = fs.readBytes(path(toml)) on io(e) => return None
+  let text = b.decode orelse return None
+  let m = manifest.parse(text) on bad(e) => return None
+  rd.known = rd.known with [toml: m]
+  rd.inputs = rd.inputs.push("file\t" + hashText(text) + "\t" + esc(toml))
+  Some(m)
+
+fn tomlIn(dir: Str): Str =
+  if dir == "." then "package.toml" else dir + "/package.toml"
+
+// The folder of a manifest, or ".".
+fn dirOf(toml: Str): Str =
+  let d = parentOf(toml)
+  if d == "" then "." else d
+
+// The native packages that the target's package
+// depends on, itself or through others.
+fn nativePacks(o: Options, rd: !Read): List<NativePack> needs Fs =
+  var out: List<NativePack> = []
+  let dir = check.packageDirOf(o.input)
+  if dir == "" then return out
+  var seen: Set<Str> = Set([])
+  var todo: List<(Str, Str)> = [("", dir)]
+  while not todo.isEmpty
+    let (name, d) = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    let m = match readManifest(!rd, tomlIn(d))
+      Some(m) => m
+      None => continue
+    match m.native
+      Some(n) => out .= push(NativePack(m.package.name, tomlIn(d), n,
+        m.dependencies.keys))
+      None => ()
+    let dev = if name == "" then m.devDependencies.keys else []
+    for k in m.dependencies.keys + dev
+      if seen.has(k) then continue
+      seen .= add(k)
+      todo .= push((k, o.packages.get(k) orelse continue))
+  out.sortBy(p => p.name)
+
+// The library `lib` of an `extern` in file `fi`.
+// A static one joins `statics`.
+fn libraryOf(db: Db, o: Options, fi: Int, lib: Str,
+             packs: List<NativePack>, rd: !Read,
+             statics: !Map<Str, Found>): Found | bad: Str needs Fs =
+  let md = db.mods[db.files[fi].module]
+  let dir = check.packageDirOf(onDisk(o.std, db.files[fi].path))
+  let of = packs.filter(p => p.native.lib == lib)
+  if of.size > 1 then
+    exit bad("two packages hold the library `{lib}`: "
+      + of.map(p => "`{p.name}`").join(" and ")
+      + "; one native package gives a library in a build")
+  var uses: List<Str> = []
+  if dir != "" then
+    match readManifest(!rd, tomlIn(dir))
+      Some(m) =>
+        uses = m.dependencies.keys
+        if md.own then uses = uses + m.devDependencies.keys
+      None => ()
+  if of.isEmpty or not uses.has(of[0].name) then
+    if link.windowsLibraries.has(lib.lower) then
+      if link.isWindows(o.target.link) then
+        return Found(lib.lower + ".dll", false, Set([]))
+      exit bad("`{lib}` is a library of Windows, and the target is "
+        + "{o.target.name}: put the declaration in a file of its own with "
+        + "@file:when(build.target.os == Windows)")
+    if dir == "" then
+      exit bad("the library `{lib}` needs a package: it comes from a "
+        + "package of kind `native`, which the [dependencies] of a "
+        + "package.toml name, and this file is in no package")
+    let toml = tomlIn(dir)
+    if not of.isEmpty then
+      exit bad("the library `{lib}` is in the package `{of[0].name}`, which "
+        + "the package of this file does not list; write a line for "
+        + "\"{of[0].name}\" under [dependencies] in {toml}")
+    exit bad("no package gives the library `{lib}`: it comes from a "
+      + "package of kind `native` whose [native] says lib = \"{lib}\"; "
+      + "write a line for that package under [dependencies] in {toml}")
+  let p = of[0]
+  let n = p.native
+  let t = o.target
+  if n.link == "static" then
+    return staticOf(o, p, packs, !rd, !statics) on bad(e) => exit bad(e)
+  if n.provider != "system" then
+    exit bad("the package `{p.name}` carries `{lib}` as a shared library, "
+      + "which this version does not put beside a program: use "
+      + "provider = \"system\", or link = \"static\" for Linux")
+  if t.os == "Linux" and t.libc == link.Musl then
+    exit bad("the library `{lib}` of the package `{p.name}` is a shared "
+      + "library of the system, and a self-contained program cannot load "
+      + "one: {if o.testing then "test" else "build"} with --target "
+      + "linux-{t.arch.lower}-glibc, or use a native package with a static "
+      + "library")
+  let file = manifest.libraryFile(n, t.os.lower, t.arch.lower) on none =>
+    exit bad("the package `{p.name}` has no library for {t.name}: its "
+      + "[native.{t.os.lower}] is missing in {p.toml}")
+  Found(file, false, Set([]))
+
+// The static library of a package for the target.
+// It joins `statics`, and so does each static
+// library of a package that the package depends
+// on.
+fn staticOf(o: Options, p: NativePack, packs: List<NativePack>, rd: !Read,
+            statics: !Map<Str, Found>): Found | bad: Str needs Fs =
+  if statics.has(p.name) then
+    return statics.get(p.name) orelse exit bad("no library")
+  let n = p.native
+  let t = o.target
+  if n.provider != "bundled" then
+    exit bad("the package `{p.name}` takes `{n.lib}` from the system as a "
+      + "static library, and a build reads no library of its machine: use "
+      + "provider = \"bundled\" and put the file in the package")
+  if t.os != "Linux" then
+    exit bad("the package `{p.name}` holds `{n.lib}` as a static library, "
+      + "which this version links only for Linux, and the target is "
+      + "{t.name}: use link = \"shared\" there")
+  let name = manifest.libraryFile(n, "linux", t.arch.lower) on none =>
+    "lib{n.lib}.a"
+  let dir = dirOf(p.toml)
+  let base = (if dir == "." then "" else dir + "/") + "native"
+  let first = "{base}/{t.name}/{name}"
+  let second = "{base}/linux-{t.arch.lower}/{name}"
+  let file = if exists(path(first)) then first else second
+  // a file that is added there later counts
+  for d in [base, parentOf(first)]
+    rd.inputs = rd.inputs.push("dir\t" + listingHash(d) + "\t" + esc(d))
+  let b = fs.readBytes(path(file)) on io(e) =>
+    exit bad("the package `{p.name}` has no static library for {t.name}: "
+      + "there is no {first}, and no {second}")
+  rd.inputs = rd.inputs.push("bytes\t" + hashBytes(b) + "\t" + esc(file))
+  let names = link.archiveIndex(b) on bad(e) => exit bad("{file}: {e.text}")
+  let f = Found(file, true, Set(names))
+  statics = statics with [p.name: f]
+  for q in packs
+    if p.uses.has(q.name) and q.native.link == "static" then
+      let _ = staticOf(o, q, packs, !rd, !statics) on bad(e) => exit bad(e)
+  f

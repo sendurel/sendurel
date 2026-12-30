@@ -1,0 +1,164 @@
+#!/bin/sh
+# compiler/build/scripts/check-cache.sh
+# Checks the cache of objects: a program built
+# with the cache has the same bytes as the one
+# built with none, after each of a list of
+# edits, and only the objects whose inputs
+# changed are made again. Each line says how
+# many objects were made and how many forms of
+# modules were lowered and read; a build with
+# no change links what the index of the last
+# build kept. The last steps build for glibc. It copies std/ and
+# the runtime into a folder of its own, so it
+# can edit core too. SNDL=path names the tool
+# (out/p9/sndl). Run from the root.
+set -e
+ROOT=$(pwd)
+SNDL=${SNDL:-$ROOT/out/p9/sndl}
+case "$SNDL" in /*) ;; *) SNDL=$ROOT/$SNDL ;; esac
+W=$(mktemp -d)
+trap 'rm -rf "$W"' EXIT
+mkdir -p "$W/home/compiler" "$W/home/vendor/musl"
+cp -r std "$W/home/std"
+cp -r compiler/runtime "$W/home/compiler/runtime"
+cp -r vendor/musl/x64 "$W/home/vendor/musl/x64"
+export SNDL_HOME="$W/home" SNDL_CACHE_DIR="$W/cache"
+unset SNDL_MUSL SNDL_CACHE_MAX_SIZE
+# no settings file of the user is read
+export SNDL_CONFIG=
+mkdir -p "$W/util/src/util" "$W/app/src/app"
+cat > "$W/util/package.toml" <<'E'
+[package]
+name    = "acme/util"
+version = "0.1.0"
+kind    = "library"
+exports = ["util"]
+E
+cat > "$W/util/src/util/util.sndl" <<'E'
+// src/util/util.sndl
+pub data Box = (n: Int)
+
+pub fn twice(b: Box): Int = b.n * 2
+E
+cat > "$W/app/package.toml" <<'E'
+[package]
+name    = "acme/app"
+version = "0.1.0"
+kind    = "app"
+
+[dependencies]
+"acme/util" = { path = "../util" }
+E
+cat > "$W/app/src/app/main.sndl" <<'E'
+// src/app/main.sndl
+import acme/util
+import acme/util { Box }
+
+fn main() =
+  print("{util.twice(Box(21))}")
+E
+fails=0
+step() {
+  # step <name> <expected output> [--target t]
+  cd "$W/app"
+  made=$("$SNDL" build --verbose $3 2>&1 | sed -n 's/^\([0-9]*\) modules: \([0-9]*\) made[^;]*\(.*\)/\2 of \1\3/p')
+  cp out/bin/app "$W/cached"
+  got=$(./out/bin/app)
+  "$SNDL" build --no-cache $3 -o "$W/fresh" >/dev/null 2>&1
+  # no object stays beside a program
+  if ls out/bin/*.o "$W"/fresh.* 2>/dev/null | grep -E '\.(o|meta)$'; then
+    echo "$1: an object is left"; fails=$((fails + 1))
+  fi
+  if cmp -s "$W/cached" "$W/fresh"; then same=same; else same=DIFFERENT; fails=$((fails + 1)); fi
+  if [ "$got" != "$2" ]; then out="output $got, not $2"; fails=$((fails + 1)); else out="output ok"; fi
+  echo "$1: made $made, $same bytes, $out"
+  cd "$ROOT"
+}
+step "first build" 42
+step "no change" 42
+sed -i 's/b.n \* 2/b.n * 2 + 1/' "$W/util/src/util/util.sndl"
+step "a body of util" 43
+printf '\npub fn three(): Int = 3\n' >> "$W/util/src/util/util.sndl"
+step "a new function in util" 43
+sed -i 's/twice(Box(21))/twice(Box(20))/' "$W/app/src/app/main.sndl"
+step "a body of the app" 41
+sed -i 's/pub data Box = (n: Int)/pub data Box = (n: Int, tag: Int = 7)/' "$W/util/src/util/util.sndl"
+step "a field of a type of util" 41
+sed -i '1a // a comment that moves every line' "$W/home/std/core/src/core/list/list.sndl"
+step "a line more in core" 41
+sed -i 's/twice(Box(20))/twice(Box(21))/' "$W/app/src/app/main.sndl"
+step "the body of the app back" 43
+mkdir -p "$W/util/src/util/extra"
+printf '// src/util/extra/extra.sndl\npub fn four(): Int = 4\n' \
+  > "$W/util/src/util/extra/extra.sndl"
+step "a new module in util" 43
+printf '\nfn spare(): Int = 5\n' >> "$W/app/src/app/main.sndl"
+step "a new function in the app" 43
+# compile time: a value the app's block makes
+# with a function of util, and with the shape of
+# a type of util
+cp "$W/app/src/app/main.sndl" "$W/main.kept"
+cat >> "$W/util/src/util/util.sndl" <<'E'
+
+pub fn powers(n: Int): List<Int> =
+  toList {
+    for i in 0..n
+      yield(i * i)
+  }
+
+pub data Pair = (left: Int, right: Int)
+E
+cat > "$W/app/src/app/main.sndl" <<'E'
+// src/app/main.sndl
+import acme/util { powers, Pair }
+
+let table: List<Int> = comptime {
+  powers(5)
+}
+
+let names: List<Str> = comptime {
+  match shape<Pair>
+    Record(fs) => fs.map(f => f.name)
+    _ => []
+}
+
+fn main() =
+  print("{table} {names}")
+E
+step "a comptime block" '[0, 1, 4, 9, 16] ["left", "right"]'
+step "a comptime block, no change" '[0, 1, 4, 9, 16] ["left", "right"]'
+sed -i 's/yield(i \* i)/yield(i + 1)/' "$W/util/src/util/util.sndl"
+step "a body of util the block runs" '[1, 2, 3, 4, 5] ["left", "right"]'
+sed -i 's/right: Int/mid: Int/' "$W/util/src/util/util.sndl"
+step "a field the block reads" '[1, 2, 3, 4, 5] ["left", "mid"]'
+cp "$W/main.kept" "$W/app/src/app/main.sndl"
+step "for glibc" 43 "--target linux-x64-glibc"
+step "for glibc, no change" 43 "--target linux-x64-glibc"
+# an error of the checker in util stops a build,
+# with the cache as with none, until it is gone
+cp "$W/util/src/util/util.sndl" "$W/util.kept"
+printf '\nfn wrong(): Int = "x"\n' >> "$W/util/src/util/util.sndl"
+for c in "" "" --no-cache; do
+  cd "$W/app"
+  if "$SNDL" build $c -o "$W/bad" > "$W/said" 2>&1 \
+      || ! grep -q 'util.sndl:.*\[B01\]' "$W/said"; then
+    echo "an error in util: the build $c did not stop for it"
+    fails=$((fails + 1))
+  else
+    echo "an error in util: the build $c stopped"
+  fi
+  cd "$ROOT"
+done
+cp "$W/util.kept" "$W/util/src/util/util.sndl"
+step "the error in util gone" 43
+# pruning: the cache is summed at most once an
+# hour, so the mark of the last sum goes first
+rm -f "$W/cache/pruned"
+before=$(du -sb "$W/cache" | cut -f1)
+SNDL_CACHE_MAX_SIZE="1 MB" step "pruned to 1 MB" 43
+after=$(du -sb "$W/cache" | cut -f1)
+echo "prune: $before bytes, then $after bytes"
+if [ "$after" -gt 1000000 ]; then fails=$((fails + 1)); fi
+step "after pruning" 43
+echo "cache: $fails failures"
+[ $fails -eq 0 ]

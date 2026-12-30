@@ -1,0 +1,337 @@
+// compiler/build/src/build/git.sndl
+// The sources of packages that come from git
+// repositories. A commit is fetched once, with the
+// program `git`, and its files are kept in the
+// cache:
+//
+//   git/<name>-<hash of the address>/<commit>/
+//   git/<name>-<hash of the address>/<commit>.hash
+//
+// The files are the bytes git holds: no filter, no
+// change of line ends and no hook of the machine
+// touches them, so each machine has the same. The
+// `.hash` file is written last, so a commit is there
+// when it is. A symbolic link becomes a file with
+// its target as text, and a submodule is left out.
+
+import std/crypto
+import std/encoding.text { hex }
+import std/fs
+import std/fs { Fs, path }
+import std/os { Output, Process }
+import sndl/manifest
+import sndl/manifest { GitRef }
+
+/// A commit of a repository in the cache: the
+/// folder of its files, the commit, and the hash of
+/// its files, as `blake3:` and hex digits.
+pub data Fetched = (dir: Str, commit: Str, hash: Str)
+
+/// The sources of git repositories in a cache.
+/// With `offline` nothing is fetched.
+pub data Sources = (cache: Str, offline: Bool)
+
+/// Why an address is not taken, or "". It is
+/// `https://`, `ssh://`, `file://` or
+/// `user@host:path`: a way that checks who
+/// answers, or this machine.
+pub fn addressFault(url: Str): Str =
+  for c in url.bytes
+    if c.toInt <= 32 or c.toInt == 127 then
+      return "has a space or a control character"
+  for s in ["https://", "ssh://", "file://"]
+    if url.startsWith(s) then
+      return if url.byteSize > s.byteSize then "" else "names no repository"
+  let at = url.indexOf("@") orelse -1
+  let colon = url.indexOf(":") orelse -1
+  if at > 0 and colon > at and not url.startsWith("-")
+      and not url.contains("://") then
+    return ""
+  "is not https://, ssh://, file:// or user@host:path"
+
+/// Whether a text is the full name of a commit: 40
+/// hex digits in lower case, or 64 in a repository
+/// that names its objects with SHA-256.
+pub fn isCommit(t: Str): Bool =
+  (t.byteSize == 40 or t.byteSize == 64) and t.bytes.toList.all(b =>
+    (b.toInt >= 48 and b.toInt <= 57) or (b.toInt >= 97 and b.toInt <= 102))
+
+/// The folder a repository's commits are in.
+pub fn repositoryDir(cache: Str, url: Str): Str =
+  let parts = url.replace(":", "/").split("/").filter(p => p != "")
+  var last = if parts.isEmpty then "" else parts[parts.size - 1]
+  if last.endsWith(".git") then last = last[0..last.byteSize - 4]
+  var name = ""
+  for c in last.chars
+    let ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+      or (c >= '0' and c <= '9') or c == '-' or c == '_'
+    if ok then name = name + "{c}"
+  "{cache}/git/{name}-{hashText(url)[0..8]}"
+
+/// A commit that is in the cache.
+pub fn keptCommit(s: Sources, url: Str, commit: Str): Option<Fetched>
+    needs Fs =
+  if s.cache == "" then return None
+  let dir = repositoryDir(s.cache, url) + "/" + commit
+  let b = fs.readBytes(path(dir + ".hash")) on io(e) => return None
+  if not exists(path(dir)) then return None
+  Some(Fetched(dir, commit, b.decodeLossy.trim))
+
+// ---- git ----
+
+// Runs git; `bad` when it does not start.
+fn runGit(args: List<Str>, input: Bytes = b""): Output | bad: Str
+    needs Process =
+  // `ext::` runs a command the address names
+  let all = ["-c", "protocol.ext.allow=never"] + args
+  run("git", ..all, input: input)
+    on io(e) => exit bad("the program `git` did not start: a dependency "
+      + "by git needs it")
+
+// The last line git wrote to its error stream.
+fn saysOf(o: Output): Str =
+  let ls = (o.err.decode orelse o.err.decodeLossy).split("\n")
+    .map(l => l.trim).filter(l => l != "")
+  for l in ls
+    if l.startsWith("fatal: ") or l.startsWith("error: ") then return l
+  if ls.isEmpty then "git ended with {o.code}" else ls[ls.size - 1]
+
+// The output of git as one line, or None when it
+// fails.
+fn askGit(args: List<Str>): Option<Str> | bad: Str needs Process =
+  let o = runGit(args) on bad(t) => exit bad(t)
+  if o.code != 0 then return None
+  Some((o.out.decode orelse o.out.decodeLossy).trim)
+
+/// The commit a tag or a rev names, in the cache.
+/// It is fetched when `commit`, the one the
+/// lockfile pins, "" for none, is not there; a tag
+/// that is not pinned is asked for each time.
+///
+/// @exit(bad) The address is not taken, the
+///   repository cannot be read, or it does not have
+///   the tag or the commit.
+pub fn fetchCommit(s: Sources, url: Str, at: GitRef, commit: Str): Fetched
+    | bad: Str needs Fs, Process, Clock, Console =
+  let fault = addressFault(url)
+  if fault != "" then exit bad("the address `{url}` {fault}")
+  let want = match at
+    Rev(r) =>
+      if not isCommit(r) then
+        exit bad("`rev` is the whole name of a commit, 40 or 64 digits "
+          + "of 0-9 and a-f, not `{r}`")
+      r
+    Tag(t) =>
+      if t == "" or t.startsWith("-") or t.chars.toList.any(c =>
+        " :*?[\\^~".contains("{c}")) then
+        exit bad("`{t}` is not the name of a tag")
+      commit
+  if want != "" then
+    match keptCommit(s, url, want)
+      Some(f) => return f
+      None => ()
+  let what = match at
+    Tag(t) => "the tag `{t}`"
+    Rev(r) => "the commit {r}"
+  if s.offline then
+    exit bad("{what} of {url} is not in the cache, and --offline fetches "
+      + "nothing")
+  if s.cache == "" then
+    exit bad("there is no folder for the sources of {url}: set `cache.dir`")
+  printError("fetching {what} of {url}")
+  let base = repositoryDir(s.cache, url)
+  makeDirs(base)
+  let store = "{base}/{Clock.now().unixMs}-{Clock.elapsed().inNanos}.tmp"
+  // git fetches only into a repository that names
+  // its objects as the other one does. The name of a
+  // commit says how; a tag that is not locked does
+  // not, so SHA-1 is tried first.
+  let formats = if want.byteSize == 64 then ["sha256"]
+    else if want.byteSize == 40 then ["sha1"]
+    else ["sha1", "sha256"]
+  var first = ""
+  for format in formats
+    let got = fetchInto(s, store, url, at, want, format)
+      on bad(t) =>
+        fs.removeAll(path(store)) on io(e) => ()
+        if first == "" then first = t
+        continue
+    fs.removeAll(path(store)) on io(e) => ()
+    return got
+  exit bad(first)
+
+// Fetches into a repository of its own at `store`,
+// and writes the files of the commit.
+fn fetchInto(s: Sources, store: Str, url: Str, at: GitRef, want: Str,
+             format: Str): Fetched
+    | bad: Str needs Fs, Process, Clock =
+  // with no template, no hook is copied into it
+  let i = runGit(["init", "--quiet", "--bare", "--template=",
+    "--object-format=" + format, store])
+    on bad(t) => exit bad(t)
+  if i.code != 0 then exit bad(saysOf(i))
+  let g = ["--git-dir", store]
+  var name = want
+  if want != "" then
+    // a server may refuse a commit by its name; then
+    // everything is fetched
+    let one = runGit(g + ["fetch", "--quiet", "--no-tags", "--depth", "1",
+      "--", url, want])
+      on bad(t) => exit bad(t)
+    if one.code != 0 then
+      let all = runGit(g + ["fetch", "--quiet", "--", url,
+        "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"])
+        on bad(t) => exit bad(t)
+      if all.code != 0 then exit bad("{url} cannot be read: {saysOf(all)}")
+  else
+    match at
+      Tag(t) =>
+        let one = runGit(g + ["fetch", "--quiet", "--no-tags", "--depth",
+          "1", "--", url, "+refs/tags/{t}:refs/tags/{t}"])
+          on bad(m) => exit bad(m)
+        if one.code != 0 then
+          exit bad("the tag `{t}` of {url} cannot be read: {saysOf(one)}")
+        name = "refs/tags/{t}"
+      Rev(_) => ()
+  let commit = askGit(g + ["rev-parse", "--verify", "--quiet",
+    "--end-of-options", name + "^\{commit}"])
+    on bad(t) => exit bad(t)
+  let c = match commit
+    Some(c) => c
+    None => exit bad(match at
+      Tag(t) => "the tag `{t}` of {url} was locked at the commit {want}, "
+        + "which the repository no longer has"
+      Rev(_) => "{url} does not have the commit {want}")
+  // another build may have it by now
+  match keptCommit(s, url, c)
+    Some(f) => return f
+    None => ()
+  let files = filesOf(g, c) on bad(t) => exit bad(t)
+  let dir = repositoryDir(s.cache, url) + "/" + c
+  let tmp = store + "-files.tmp"
+  makeDirs(tmp)
+  for (file, data) in files
+    makeDirs(parentOf(tmp + "/" + file))
+    fs.writeBytes(path(tmp + "/" + file), data)
+      on io(e) =>
+        fs.removeAll(path(tmp)) on io(x) => ()
+        exit bad("{tmp}/{file}: the file cannot be written")
+  let hash = filesHash(files)
+  // a folder with no `.hash` was left by a build that
+  // stopped
+  if exists(path(dir)) and not exists(path(dir + ".hash")) then
+    fs.removeAll(path(dir)) on io(e) => ()
+  rename(path(tmp), path(dir))
+    on io(e) =>
+      fs.removeAll(path(tmp)) on io(x) => ()
+      if not exists(path(dir)) then
+        exit bad("{dir}: the folder cannot be made")
+  writeAtomic(dir + ".hash", hash.bytes) on bad(t) => exit bad(t)
+  Fetched(dir, c, hash)
+
+// How many files are asked for at once. `run` writes
+// the whole input before it reads the output, so the
+// input has to fit in a pipe: 4 KB on Windows.
+let idsAtOnce: Int = 90
+
+// The files of a commit, by their paths, sorted.
+fn filesOf(g: List<Str>, commit: Str): List<(Str, Bytes)> | bad: Str
+    needs Process =
+  let t = runGit(["-c", "core.quotePath=false"] + g
+    + ["ls-tree", "-r", "--full-tree", commit])
+    on bad(m) => exit bad(m)
+  if t.code != 0 then exit bad(saysOf(t))
+  let text = t.out.decode orelse
+    exit bad("the repository has a path that is not UTF-8")
+  var paths: List<Str> = []
+  var ids: List<Str> = []
+  for l in text.split("\n")
+    if l == "" then continue
+    // <mode> <type> <id> TAB <path>
+    let tab = l.indexOf("\t") orelse continue
+    let words = l[0..tab].split(" ")
+    if words.size != 3 or words[1] != "blob" then continue
+    let file = l[tab + 1..]
+    if not isPlainPath(file) then
+      exit bad("the repository has the path {file}, which this tool does "
+        + "not write")
+    paths .= push(file)
+    ids .= push(words[2])
+  var out: List<(Str, Bytes)> = []
+  var from = 0
+  while from < paths.size
+    let some = ids.drop(from).take(idsAtOnce)
+    let b = runGit(g + ["cat-file", "--batch"],
+      (some.join("\n") + "\n").bytes)
+      on bad(m) => exit bad(m)
+    if b.code != 0 then exit bad(saysOf(b))
+    // <id> blob <size> LF <bytes> LF, for each
+    var at = 0
+    for file in paths.drop(from).take(idsAtOnce)
+      var end = at
+      while end < b.out.size and b.out[end].toInt != 10
+        end += 1
+      let head = b.out[at..end].decodeLossy.split(" ")
+      let n = if head.size == 3 then head[2].parseInt orelse -1 else -1
+      if n < 0 or end + 1 + n > b.out.size then
+        exit bad("git did not give the file {file}")
+      out .= push((file, b.out[end + 1..end + 1 + n]))
+      at = end + n + 2
+    from += idsAtOnce
+  out.sortBy(f => f.0)
+
+/// Whether a path of a repository may be written
+/// under a folder on every system: names joined by
+/// `/`, none of them `.git` or with a dot or a
+/// blank at its end, which Windows drops, so `..`
+/// is none either; with no `\`, `:`, quote or
+/// control character.
+pub fn isPlainPath(p: Str): Bool =
+  for c in p.bytes
+    let n = c.toInt
+    if n < 32 or n == 127 or n == 92 or n == 58 or n == 34 then return false
+  for part in p.split("/")
+    if part == "" or part.endsWith(".") or part.endsWith(" ")
+        or part.lower == ".git" then
+      return false
+  true
+
+/// The hash of files, given in the order of their
+/// paths: BLAKE3 over a line for each, its own
+/// BLAKE3 in hex, two blanks and its path, as
+/// `b3sum` prints them.
+pub fn filesHash(files: List<(Str, Bytes)>): Str =
+  var lines = ""
+  for (file, data) in files
+    lines = lines + hex(crypto.blake3(data)) + "  " + file + "\n"
+  "blake3:" + hex(crypto.blake3(lines.bytes))
+
+// ---- tags ----
+
+/// The tag of a repository that names the highest
+/// version, as `v1.2.0` or `1.2.0`.
+///
+/// @exit(bad) The repository cannot be read, or no
+///   tag of it is a version.
+pub fn highestTag(url: Str): Str | bad: Str needs Process =
+  let fault = addressFault(url)
+  if fault != "" then exit bad("the address `{url}` {fault}")
+  let o = runGit(["ls-remote", "--quiet", "--tags", "--refs", "--", url])
+    on bad(t) => exit bad(t)
+  if o.code != 0 then exit bad("{url} cannot be read: {saysOf(o)}")
+  var best: Option<manifest.Version> = None
+  var name = ""
+  for l in (o.out.decode orelse o.out.decodeLossy).split("\n")
+    let i = l.indexOf("\trefs/tags/") orelse continue
+    let tag = l[i + 11..].trim
+    let v = manifest.version(if tag.startsWith("v") then tag[1..] else tag)
+      orelse continue
+    let higher = match best
+      Some(b) => b < v
+      None => true
+    if higher then
+      best = Some(v)
+      name = tag
+  if name == "" then
+    exit bad("no tag of {url} is a version; name one with --tag or --rev")
+  name
