@@ -1,0 +1,243 @@
+// compiler/core/src/core/lplace.sndl
+// Assignments and changes of a part, `a.b[i] = v` and
+// `with`: each part of the place is worked out once.
+
+import sndl/check
+import sndl/check {
+  CExpr, CKind, Ty,
+}
+
+// Whether an expression may change a variable
+// while it runs: it holds a call or a block.
+fn mayWrite(x: CExpr): Bool =
+  if x.kind is KCall(_, _, _) then return true
+  let parts = check.exprParts(x)
+  if not parts.blocks.isEmpty then return true
+  for p in parts.exprs
+    if mayWrite(p) then return true
+  false
+
+// The value of `x` in a temporary, and a read of
+// it that stands for `x`.
+fn heldL(lx: !LX, pre: !List<Stmt>, x: CExpr): CExpr =
+  let at = x.range.start
+  let v = exprL(!lx, x)
+  let tn = tempName(!lx)
+  let _ = bindLocal(!lx, tn, LLet)
+  pre .= push(Stmt(at, SLet(Pat(at, x.ty, PName(tn)), v)))
+  CExpr(x.range, x.ty, KLocal(tn))
+
+// A place whose indexes are temporaries, but for
+// names and literals: a place is read and written
+// level by level, and each index runs once.
+fn heldPlaceL(lx: !LX, pre: !List<Stmt>, place: CExpr): CExpr =
+  match place.kind
+    KField(recv, name) =>
+      place with (kind: KField(heldPlaceL(!lx, !pre, recv), name))
+    KIndex(recv, index) =>
+      let r = heldPlaceL(!lx, !pre, recv)
+      let still = match index.kind
+        KLit(_) => true
+        KLocal(_) => true
+        KEntry(_) => true
+        KOp(op, _) => rangeParts(op) is Some(_)
+        _ => false
+      let i = if still then index else heldL(!lx, !pre, index)
+      place with (kind: KIndex(r, i))
+    _ => place
+
+// An assignment: a slot, a module `var`, or a place
+// written through its root. The right side runs
+// first, then the indexes of the place.
+fn assignL(lx: !LX, at: Int, op: Str, target0: CExpr, value0: CExpr)
+    : List<Stmt> =
+  var pre: List<Stmt> = []
+  var target = target0
+  var value = value0
+  if op != "=" and op != ".=" then
+    // `x += e` is `x = x + e`, and `x` is read as
+    // `e` left it
+    match value0.kind
+      KOp(bop, parts) =>
+        if parts.size == 2 then
+          let r = if mayWrite(parts[1]) then heldL(!lx, !pre, parts[1])
+            else parts[1]
+          target = heldPlaceL(!lx, !pre, target0)
+          value = value0 with (kind: KOp(bop, [target, r]))
+      _ => ()
+  else if op == ".=" then target = heldPlaceL(!lx, !pre, target0)
+  var v = Expr(at, value.ty, EUnit)
+  if op == ".=" then
+    // `.` in the value is the place's value now
+    let tn = tempName(!lx)
+    let _ = bindLocal(!lx, tn, LLet)
+    pre .= push(Stmt(at, SLet(Pat(at, target.ty, PName(tn)), exprL(!lx,
+      target))))
+    lx.dots .= push(tn)
+    v = exprL(!lx, value)
+    lx.dots = lx.dots.take(lx.dots.size - 1)
+  else v = exprL(!lx, value)
+  // a part of a place: the value is worked out
+  // first, so that a call in it that changes the
+  // root (`l.last = digit(!l)`) is seen by the
+  // write
+  if not (target.kind is KLocal(_)) and not (target.kind is KEntry(_)) then
+    match v.kind
+      ELit(_, _) => ()
+      ELocal(_, _) if not mayWrite(target) => ()
+      _ =>
+        let tn = tempName(!lx)
+        let _ = bindLocal(!lx, tn, LLet)
+        pre .= push(Stmt(at, SLet(Pat(at, v.ty, PName(tn)), v)))
+        v = Expr(at, v.ty, ELocal(localRead(lx, tn), false))
+  if op == "=" then target = heldPlaceL(!lx, !pre, target)
+  pre + writePlace(!lx, at, target, v)
+
+// Writes a value into a place: the root gets the
+// value with the part replaced.
+fn writePlace(lx: !LX, at: Int, target: CExpr, v: Expr): List<Stmt> =
+  match target.kind
+    KLocal(name) =>
+      let l = localRead(lx, name)
+      [Stmt(at, SAssign(l.name, v))]
+    KEntry(name) =>
+      [Stmt(at, SSetGlobal(target.ref, entryName(lx, target.ref), v))]
+    KField(recv, name) =>
+      let r = exprL(!lx, recv)
+      let nv = Expr(at, recv.ty, EUpdate(r, [(name, v)]))
+      writePlace(!lx, at, recv, nv)
+    KIndex(recv, index) =>
+      let r = exprL(!lx, recv)
+      let k = exprL(!lx, index)
+      if target.givens.isEmpty or target.givens[0].how == "?" then
+        let why = "a store with no given"
+        lx.unsup .= push(why)
+        return [Stmt(at, SUnsupported(why))]
+      let nv = givenCall(!lx, target.givens[0], "store", [r, k, v], recv.ty,
+        at)
+      // the items of an array change in place, seen
+      // through every slice of it
+      if arrayItem(lx, recv.ty) is Some(_) then return [Stmt(at, SExpr(nv))]
+      writePlace(!lx, at, recv, nv)
+    _ =>
+      let why = "a place that is not a name, a field or an index"
+      lx.unsup .= push(why)
+      [Stmt(at, SUnsupported(why))]
+
+/// The root of a place with `v` in the place:
+/// what an assignment writes into the root.
+pub fn withPart(lx: !LX, at: Int, place: CExpr, v: Expr): Expr =
+  match place.kind
+    KField(recv, name) =>
+      let r = exprL(!lx, recv)
+      withPart(!lx, at, recv, Expr(at, recv.ty, EUpdate(r, [(name, v)])))
+    KIndex(recv, index) =>
+      let r = exprL(!lx, recv)
+      let k = exprL(!lx, index)
+      if place.givens.size < 2 then
+        return unsupported(!lx, "a store with no given", at, place.ty)
+      withPart(!lx, at, recv, givenCall(!lx, place.givens[0], "store",
+        [r, k, v], recv.ty, at))
+    _ => v
+
+/// `x with (f: v)`, `x with [k: v]`.
+pub fn updateL(lx: !LX, c: CExpr, recv: CExpr, names: List<Str>,
+               values: List<CExpr>): Expr =
+  let at = c.range.start
+  let r = exprL(!lx, recv)
+  updateOf(!lx, c, r, names, values)
+
+// `x`, to be read more than once: a name or a
+// literal as it is, anything else held in a
+// temporary, so that it runs once.
+fn onceL(lx: !LX, pre: !List<Stmt>, x: Expr): Expr =
+  match x.kind
+    ELocal(_, _) => x
+    ELit(_, _) => x
+    _ =>
+      let tn = tempName(!lx)
+      let _ = bindLocal(!lx, tn, LLet)
+      pre .= push(Stmt(x.at, SLet(Pat(x.at, x.ty, PName(tn)), x)))
+      Expr(x.at, x.ty, ELocal(localRead(lx, tn), false))
+
+// `e`, after what `pre` binds.
+fn after(at: Int, pre: List<Stmt>, e: Expr): Expr =
+  if pre.isEmpty then e
+  else Expr(at, e.ty, EBlock(pre + [Stmt(at, SExpr(e))]))
+
+// Whether a part of a field list updates the
+// field it stands for.
+fn isNested(c: CExpr): Bool =
+  match c.kind
+    KUpdate(inner, _, _) => inner.kind is KHole
+    _ => false
+
+// An update of the value `r`; a nested `(f: v)`
+// updates the field it stands for.
+fn updateOf(lx: !LX, c: CExpr, r: Expr, names: List<Str>,
+            values: List<CExpr>): Expr =
+  let at = c.range.start
+  if not names.isEmpty then
+    var pre: List<Stmt> = []
+    // a nested part reads `r` again
+    let whole = if values.any(v => isNested(v)) then onceL(!lx, !pre, r)
+      else r
+    // a part may change the variable that `r`
+    // names: the fields that nested parts update
+    // are then read before any part runs
+    var early = false
+    if whole.kind is ELocal(_, _) then early = values.any(v => mayWrite(v))
+    var olds: Map<Int, Expr> = [:]
+    for (i, n) in names.indexed
+      if early and i < values.size and isNested(values[i]) then
+        let v = values[i]
+        olds[i] = onceL(!lx, !pre, Expr(v.range.start, v.ty, EField(whole, n)))
+    var fs: List<(Str, Expr)> = []
+    for (i, n) in names.indexed
+      if i >= values.size then continue
+      let v = values[i]
+      var nested = false
+      match v.kind
+        KUpdate(inner, ns, vs) =>
+          if inner.kind is KHole then
+            nested = true
+            let fr = olds.get(i)
+              orelse Expr(v.range.start, v.ty, EField(whole, n))
+            fs .= push((n, updateOf(!lx, v, fr, ns, vs)))
+        _ => ()
+      if not nested then fs .= push((n, exprL(!lx, v)))
+    return after(at, pre, Expr(at, c.ty, EUpdate(whole, fs)))
+  // keyed: each pair through the given of
+  // `IndexStore`, in order
+  var acc = r
+  for x in values
+    match x.kind
+      KPair(k, v) =>
+        let kc = exprL(!lx, k)
+        if x.givens.isEmpty or x.givens[0].how == "?" then
+          return unsupported(!lx, "a store with no given", at, c.ty)
+        var vc = unitE(at)
+        var pre: List<Stmt> = []
+        var into = acc
+        var key = kc
+        match v.kind
+          KUpdate(inner, ns, vs) =>
+            if inner.kind is KHole and x.givens.size > 1 then
+              // `m with [k: (f: v)]`: the value at the key,
+              // updated. Its type is what the given of
+              // `Index` gives
+              let vt = match x.givens[1].goal
+                YNamed(_, ts, _, _) => ts.last orelse v.ty
+                _ => v.ty
+              // both are read again by the store
+              into = onceL(!lx, !pre, acc)
+              key = onceL(!lx, !pre, kc)
+              let old = givenCall(!lx, x.givens[1], "index", [into, key],
+                vt, v.range.start)
+              vc = updateOf(!lx, v with (ty: vt), old, ns, vs)
+            else vc = exprL(!lx, v)
+          _ => vc = exprL(!lx, v)
+        acc = after(at, pre,
+          givenCall(!lx, x.givens[0], "store", [into, key, vc], c.ty, at))
+      _ => return unsupported(!lx, "a store that is not a pair", at, c.ty)
+  acc

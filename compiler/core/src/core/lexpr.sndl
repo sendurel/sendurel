@@ -1,0 +1,718 @@
+// compiler/core/src/core/lexpr.sndl
+// The lowering of a checked expression to core:
+// literals, names, operators, data, texts and
+// fields. Calls are in lcall, the forms that branch
+// and handle in lflow, blocks and statements in
+// lstmt.
+
+import sndl/check
+import sndl/check {
+  CBlock, CExpr, CGiven, CKind, CParam, Ty, What,
+}
+
+/// The core of a checked expression.
+pub fn exprL(lx: !LX, c: CExpr): Expr =
+  let at = c.range.start
+  let t = c.ty
+  match c.kind
+    KLit(text) =>
+      if c.givens.isEmpty or c.givens[0].how == "?" then
+        return Expr(at, t, litKind(lx, text, t, at))
+      // a literal of a type variable: its given
+      // makes it from an `Int` or a `Float`
+      let whole = goalIface(c.givens[0]) >= 0
+        and lx.db.entries[goalIface(c.givens[0])].name == "IntLiteral"
+      let nt = coreTy(lx, if whole then "Int" else "Float")
+      givenCall(!lx, c.givens[0], "", [Expr(at, nt, ELit(if whole then "int"
+        else "float", text))], t, at)
+    KText(pieces, inserts, specs, shows) =>
+      textL(!lx, c, pieces, inserts, specs, shows)
+    KUnit => Expr(at, t, EUnit)
+    KTuple(items) => Expr(at, t, ETuple(listL(!lx, items)))
+    KList(items) => listLitL(!lx, c, items)
+    KMap(pairs) => mapL(!lx, c, pairs)
+    KPair(k, v) => Expr(at, t, ETuple([exprL(!lx, k), exprL(!lx, v)]))
+    KLocal(name) => localL(!lx, c, name)
+    KEntry(name) => entryL(!lx, c, name)
+    KCall(callee, args, places) => callL(!lx, c, callee, args, places)
+    KField(recv, name) =>
+      if name == "value" and isCapturedTy(lx, recv.ty) then
+        let (xs, rest) = callExits(c.exits)
+        return Expr(at, t, EValue(exprL(!lx, recv), xs, rest))
+      Expr(at, t, EField(exprL(!lx, recv), name))
+    KIndex(recv, index) => indexL(!lx, c, recv, index)
+    KOp(op, operands) => opL(!lx, c, op, operands)
+    KLambda(params, body, br) => lambdaL(!lx, c, params, body, br)
+    KIf(cond, yes, els) => ifL(!lx, c, cond, yes, els)
+    KMatch(subject, arms) => matchL(!lx, c, subject, arms)
+    KFor(pat, iter, body) => forL(!lx, c, pat, iter, body)
+    KWhile(cond, body) =>
+      let m = mark(lx)
+      let cd = exprL(!lx, cond)
+      let b = blockL(!lx, body)
+      leave(!lx, m)
+      Expr(at, t, EWhile(cd, b))
+    KLoop(body) => Expr(at, t, ELoop(blockL(!lx, body)))
+    KJump(word, value) => jumpL(!lx, c, word, value)
+    KBlock(b) => blockL(!lx, b)
+    KIs(subject, pat) =>
+      let s = exprL(!lx, subject)
+      Expr(at, t, EIs(s, patL(!lx, pat)))
+    KForm(word, parts, blocks) => formL(!lx, c, word, parts, blocks)
+    KOrElse(subject, fallback) =>
+      let s = exprL(!lx, subject)
+      Expr(at, t, EOrElse(s, exprL(!lx, fallback)))
+    KOn(subject, clauses) =>
+      let s = exprL(!lx, subject)
+      var cs: List<OnClause> = []
+      for cl in clauses
+        cs .= push(onL(!lx, cl))
+      Expr(at, t, EOn(s, cs))
+    KHandle(subject, ops, done, ons) => handleL(!lx, c, subject, ops, done, ons)
+    KSelect(arms) => selectL(!lx, c, arms)
+    KUpdate(recv, names, values) => updateL(!lx, c, recv, names, values)
+    KHole => unsupported(!lx, "a hole of the checker", at, t)
+
+/// The expressions of a list, in order.
+pub fn listL(lx: !LX, xs: List<CExpr>): List<Expr> =
+  var out: List<Expr> = []
+  for x in xs
+    out .= push(exprL(!lx, x))
+  out
+
+// A literal: its kind from its text and type.
+fn litKind(lx: LX, text: Str, t: Ty, at: Int): ExprKind =
+  if text == "true" or text == "false" then return ELit("bool", text)
+  if text.startsWith("'") then return ELit("char", charText(text))
+  if text.startsWith("b'") then
+    // a byte: its value, as an int of `U8`
+    let cs = charText(text[1..]).chars.toList
+    let v = if cs.isEmpty then 0 else cs[0].code.toInt
+    return ELit("int", "{v}")
+  if text.startsWith("b\"") or text.startsWith("x\"") then
+    return ELit("bytes", text)
+  let n = tyName(lx, t)
+  if n == "F64" or n == "F32" or n == "Float" then return ELit("float", text)
+  if n == "Decimal" then return decimalL(lx, text, t, at)
+  if text.contains(".") or text.contains("e") and not text.startsWith("0x")
+      then
+    return ELit("float", text)
+  ELit("int", text)
+
+// A `Decimal` is data of core: its literal is a
+// constant that core reads from the text.
+fn decimalL(lx: LX, text: Str, t: Ty, at: Int): ExprKind =
+  let ids = (lx.db.names.get(0) orelse [:]).get("decimalLiteral") orelse []
+  if ids.isEmpty then
+    return EUnsupported("a `Decimal` with no `decimalLiteral` in core")
+  let digits = Expr(at, lx.strTy, EStr(text))
+  EComptime(Expr(at, t, ECall(FEntry(ids[0], entryName(lx, ids[0]), []),
+    [Arg(RParam(0), digits)], [], false)))
+
+fn hexDigit(c: Char): Int =
+  if c >= '0' and c <= '9' then c.code.toInt - 48
+  else if c >= 'a' and c <= 'f' then c.code.toInt - 87
+  else if c >= 'A' and c <= 'F' then c.code.toInt - 55
+  else -1
+
+/// The character of a character literal as
+/// written (`'a'`, `'\n'`, `'\u{e9}'`, `'\x41'`),
+/// as a text of that one character.
+pub fn charText(text: Str): Str =
+  let cs = text.chars.toList
+  if cs.size < 3 then return text
+  let inner = cs[1..cs.size - 1]
+  if inner[0] != '\\' or inner.size < 2 then return Str([inner[0]])
+  let e = inner[1]
+  if e == 'n' then return "\n"
+  if e == 'r' then return "\r"
+  if e == 't' then return "\t"
+  if e == '0' then return "\0"
+  if e == 'u' or e == 'x' then
+    var v = 0
+    for c in inner[2..]
+      let d = hexDigit(c)
+      if d >= 0 then v = v * 16 + d
+    if v < 0 or v > 0x10FFFF then return "\0"
+    return Str([char(v.toU32) orelse '\0'])
+  Str([e])
+
+// A text: one piece is its value; else `strcat` of
+// the pieces and the text of each insertion.
+fn textL(lx: !LX, c: CExpr, pieces: List<Str>, inserts: List<CExpr>,
+         specs: List<Str>, shows: List<CGiven>): Expr =
+  let at = c.range.start
+  if inserts.isEmpty then
+    return Expr(at, c.ty, EStr(if pieces.isEmpty then "" else pieces[0]))
+  var parts: List<Expr> = []
+  for (i, x) in inserts.indexed
+    if i < pieces.size and pieces[i] != "" then
+      parts .= push(Expr(at, c.ty, EStr(pieces[i])))
+    let v = exprL(!lx, x)
+    let spec = if i < specs.size then specs[i] else ""
+    parts .= push(showL(!lx, v, x.ty, spec,
+      if i < shows.size then Some(shows[i]) else None, x.range.start))
+  let last = if pieces.size > inserts.size then pieces[inserts.size]
+    else ""
+  if last != "" then parts .= push(Expr(at, c.ty, EStr(last)))
+  Expr(at, c.ty, EPrim("strcat", parts))
+
+/// `sql"x > {lo}"`: the `Template` its function
+/// gets. Its `parts` are the texts around the
+/// insertions, and its `values` one `Shown` of
+/// each, which holds the text of its `Show`.
+pub fn templateL(lx: !LX, text: CExpr, t: Ty): Expr =
+  let at = text.range.start
+  let tc = coreCase(lx, "Template")
+  let sc = coreCase(lx, "Shown")
+  match text.kind
+    KText(pieces, inserts, _, shows) =>
+      if tc < 0 or sc < 0 then
+        return unsupported(!lx, "a template", at, t)
+      let st = YNamed(lx.db.entries[sc].parent, [], -1, check.emptyRow())
+      var values: List<Expr> = []
+      for (i, x) in inserts.indexed
+        let v = exprL(!lx, x)
+        let s = showL(!lx, v, x.ty, "", if i < shows.size then Some(shows[i])
+          else None, x.range.start)
+        values .= push(Expr(x.range.start, st, ECall(FEntry(sc,
+          entryName(lx, sc), []), [Arg(RParam(0), s)], [], false)))
+      let ps = pieces.map(p => Expr(at, lx.strTy, EStr(p)))
+      let args = [
+        Arg(RParam(0), Expr(at, listOfTy(lx, lx.strTy), EList(ps))),
+        Arg(RParam(1), Expr(at, listOfTy(lx, st), EList(values)))]
+      Expr(at, t, ECall(FEntry(tc, entryName(lx, tc), []), args, [], false))
+    _ => unsupported(!lx, "a template of no text", at, t)
+
+// The one case of a type of std/core, or -1.
+fn coreCase(lx: LX, name: Str): Int =
+  let ids = (lx.db.types.get(0) orelse [:]).get(name) orelse []
+  if ids.isEmpty or lx.db.entries[ids[0]].kids.isEmpty then return -1
+  lx.db.entries[ids[0]].kids[0]
+
+// The text of a value in a text: itself when it is
+// a text, the machine's text of a number, or `show`
+// of the given the checker chose.
+fn showL(lx: !LX, v: Expr, t: Ty, spec: Str, g: Option<CGiven>, at: Int)
+    : Expr =
+  let st = lx.strTy
+  let gs = opGivens(lx, if g is Some(x) then [x] else [], "Show", t)
+  let own = not gs.isEmpty and not primGiven(lx, gs[0], t)
+  if spec != "" then
+    let sp = check.specParts(spec)
+    if own and sp.digits == "" and (sp.kind == "" or sp.kind == "?") then
+      let text = givenCall(!lx, gs[0], if sp.kind == "?" then "literal"
+        else "show", [v], st, at)
+      // a number stands to the right
+      let head = if tyName(lx, t) == "Decimal" then check.rightSpec(sp)
+        else sp.head
+      if head == "" then return text
+      return Expr(at, st, EPrim("format", [text, Expr(at, st, EStr(head))]))
+    return Expr(at, st, EPrim("format", [v, Expr(at, st, EStr(spec))]))
+  if isStrTy(lx, t) then return v
+  if own then return givenCall(!lx, gs[0], "show", [v], st, at)
+  Expr(at, st, EPrim("show", [v]))
+
+// A list literal. Where an array is expected, the
+// list is built first, and the array takes its
+// items.
+fn listLitL(lx: !LX, c: CExpr, items: List<CExpr>): Expr =
+  match arrayItem(lx, c.ty)
+    Some(item) =>
+      let xs = plainListL(!lx, c with (ty: listOfTy(lx, item)), items)
+      let ref = arrayRef(lx)
+      Expr(xs.at, c.ty, ECall(FEntry(ref, "Array.from", [item]),
+        [Arg(RParam(0), xs)], [], false))
+    None => plainListL(!lx, c, items)
+
+// A list literal of a list; `..xs` inside it
+// joins a list.
+fn plainListL(lx: !LX, c: CExpr, items: List<CExpr>): Expr =
+  let at = c.range.start
+  var runs: List<Expr> = []
+  var cur: List<Expr> = []
+  var spread = false
+  for x in items
+    var inner: Option<CExpr> = None
+    match x.kind
+      KForm(w, parts, _) =>
+        if w == ".." and parts.size == 1 then inner = Some(parts[0])
+      _ => ()
+    match inner
+      Some(xs) =>
+        spread = true
+        if not cur.isEmpty then runs .= push(Expr(at, c.ty, EList(cur)))
+        cur = []
+        runs .= push(exprL(!lx, xs))
+      None => cur .= push(exprL(!lx, x))
+  if not spread then return Expr(at, c.ty, EList(cur))
+  if not cur.isEmpty then runs .= push(Expr(at, c.ty, EList(cur)))
+  var acc = runs[0]
+  for r in runs.drop(1)
+    acc = Expr(at, c.ty, EPrim("lcat", [acc, r]))
+  acc
+
+fn mapL(lx: !LX, c: CExpr, pairs: List<CExpr>): Expr =
+  var out: List<(Expr, Expr)> = []
+  for p in pairs
+    match p.kind
+      KPair(k, v) =>
+        let kc = exprL(!lx, k)
+        out .= push((kc, exprL(!lx, v)))
+      _ => out .= push((exprL(!lx, p), unitE(p.range.start)))
+  let gs = keyGivens(lx, c)
+  let ord = if gs.isEmpty then None
+    else Some(givenE(!lx, gs[0], c.range.start))
+  Expr(c.range.start, c.ty, EMap(out, ord))
+
+// A read of a local: `.` is the parameter of the
+// dot function around it.
+fn localL(lx: !LX, c: CExpr, name: Str): Expr =
+  let at = c.range.start
+  var src = name
+  if name == "." then
+    if lx.dots.isEmpty then
+      return unsupported(!lx, "`.` outside a dot function", at, c.ty)
+    src = lx.dots[lx.dots.size - 1]
+  let l = localRead(lx, src)
+  if l.name == "%restart" then return Expr(at, c.ty, ERestart)
+  // a temporary stands at the place of what it
+  // holds, which is not a use that moves
+  let moved = not name.startsWith("$t") and (lx.moves.get(at) orelse false)
+  Expr(at, c.ty, ELocal(l, moved))
+
+// A declared name as a value.
+fn entryL(lx: !LX, c: CExpr, name: Str): Expr =
+  let at = c.range.start
+  if c.ref < 0 then return unsupported(!lx, "a name with no entry", at, c.ty)
+  let e = entryOf(lx, c.ref)
+  if e.what == WValue or e.what == WVar or e.what == WProvider then
+    return Expr(at, c.ty, EGlobal(c.ref, entryName(lx, c.ref), []))
+  if e.what == WEffect then
+    // an effect as a value: the provider in force
+    let g = Expr(at, c.ty, EGlobal(c.ref, entryName(lx, c.ref), []))
+    return Expr(at, c.ty, EPrim("provider", [g]))
+  if e.what == WCase then
+    if not e.hasFields or e.fields.isEmpty then
+      return Expr(at, c.ty, ECall(FEntry(c.ref, entryName(lx, c.ref), c.tys),
+        [], [], false))
+    return fnValueL(!lx, c)
+  if e.exported and tyName(lx, c.ty) == "Ptr" then
+    return exportL(!lx, c)
+  if e.what == WFn or e.what == WTypeFn or e.what == WMember
+      or e.what == WOp then
+    return fnValueL(!lx, c)
+  match numberValue(name, check.sizedOf(tyName(lx, c.ty), lx.db.os))
+    Some(k) => return Expr(at, c.ty, k)
+    None => ()
+  // `Set.empty`: a value of a type the compiler
+  // supplies
+  var args: List<Arg> = []
+  for (i, g) in keyGivens(lx, c).indexed
+    args .= push(Arg(RGiven(i), givenE(!lx, g, at)))
+  Expr(at, c.ty, ECall(FEntry(c.ref, name, c.tys), args, [], false))
+
+/// The named values of the number types
+/// (`Float.nan`, `Int.max`, `U8.min`) as a
+/// literal of the type `t`.
+pub fn numberValue(name: Str, t0: Str): Option<ExprKind> =
+  let t = if t0 == "Int" then "I64" else if t0 == "Float" then "F64" else t0
+  let parts = name.split(".")
+  if parts.size != 2 then return None
+  let n = parts[1]
+  if t == "F64" or t == "F32" then
+    if n == "nan" then return Some(ELit("float", "nan"))
+    if n == "infinity" then return Some(ELit("float", "inf"))
+    if n == "pi" then return Some(ELit("float", "3.141592653589793"))
+    return None
+  if n != "max" and n != "min" then return None
+  let max = n == "max"
+  let text = match t
+    "I8" => if max then "127" else "-128"
+    "I16" => if max then "32767" else "-32768"
+    "I32" => if max then "2147483647" else "-2147483648"
+    "I64" | "ISize" => if max then "9223372036854775807" else "0x8000000000000000"
+    "U8" => if max then "255" else "0"
+    "U16" => if max then "65535" else "0"
+    "U32" => if max then "4294967295" else "0"
+    "U64" | "USize" => if max then "0xFFFFFFFFFFFFFFFF" else "0"
+    _ => ""
+  if text == "" then None else Some(ELit("int", text))
+
+// A function as a value. One that takes hidden
+// arguments is a lambda that calls it with them,
+// and so is one the compiler supplies, a
+// constructor and an operation, which have no
+// code of their own to point to.
+fn fnValueL(lx: !LX, c: CExpr): Expr =
+  let at = c.range.start
+  let hidden = hiddenArgs(!lx, c.ref, c.givens, c.tys, at)
+  let e = entryOf(lx, c.ref)
+  let supplied = e.what == WCase or e.what == WOp or e.what == WFn
+    and (e.builtin or e.annots.has("builtin"))
+  let tested = condAtCall(e) and hasCond(lx, c.ref)
+  if hidden.isEmpty and not supplied and not tested then
+    return Expr(at, c.ty, EGlobal(c.ref, entryName(lx, c.ref), c.tys))
+  var ptys: List<Ty> = []
+  var res: Ty = YHole
+  match c.ty
+    YFn(ps, r, _, _, _) =>
+      ptys = ps
+      res = r
+    _ => ()
+  lx.depth += 1
+  let m = mark(lx)
+  var params: List<Param> = []
+  var args: List<Arg> = []
+  for (i, pt) in ptys.indexed
+    let n = bindLocal(!lx, "$p{i}", LParam)
+    params .= push(Param(n, pt, LParam))
+    let v = Expr(at, pt, ELocal(localRead(lx, "$p{i}"), false))
+    // a block runs under the handlers in force here
+    let how = if e.what == WOp then 0
+      else if keepsScope(lx, c.ref) then 2 else -1
+    args .= push(Arg(RParam(i), if how >= 0 and openEffects(lx, pt)
+      then scopedL(!lx, v, how) else v))
+  let (xs, rest) = exitsOfEntry(lx, c.ref)
+  args = condArgs(!lx, c.ref, args)
+  let callee0 = if e.what == WOp
+    then FOp(c.ref, entryName(lx, c.ref))
+    else FEntry(c.ref, entryName(lx, c.ref), c.tys)
+  var call = Expr(at, res, ECall(callee0, args + hidden, xs, rest))
+  // an operation of an interface: called on the
+  // given of `Self`, as a call of it is
+  if e.what == WMember and check.isIfaceOp(lx.db, e) and not c.givens.isEmpty
+      then
+    let g = c.givens[0]
+    let more = hiddenArgs(!lx, c.ref, c.givens.drop(1),
+      ownTys(lx, c.ref, c.tys), at)
+    let callee = FGiven(givenOf(!lx, g, at), tyText(lx, g.goal), c.ref, e.name)
+    call = Expr(at, res, ECall(callee, args + more, xs, rest))
+  leave(!lx, m)
+  lx.depth -= 1
+  Expr(at, c.ty, ELambda(params, call, false))
+
+/// The types a call of an operation passes the
+/// descriptors of: those of its type variables
+/// when it has some of its own, for its clause
+/// does not know them; else none.
+pub fn ownTys(lx: LX, op: Int, tys: List<Ty>): List<Ty> =
+  if hasOwnVars(lx.db, op) then tys else []
+
+/// The hidden arguments of a call of an
+/// entry: a given for each need that is not
+/// an effect, then a descriptor for each
+/// type variable and the value of each `const`
+/// parameter.
+pub fn hiddenArgs(lx: !LX, id: Int, givens: List<CGiven>, tys: List<Ty>,
+                  at: Int): List<Arg> =
+  var out: List<Arg> = []
+  let e = entryOf(lx, id)
+  var k = 0
+  for g in givens
+    if g.how == "effect" then continue
+    if isEffectNeed(lx, g.goal) then continue
+    out .= push(Arg(RGiven(k), givenE(!lx, g, at)))
+    k += 1
+  if e.what == WCase then return out
+  out + varArgs(!lx, id, tys, at)
+
+// `xs[i]`: the `index` of the given of `Index` the
+// checker chose; `xs[a..b]` a slice.
+fn indexL(lx: !LX, c: CExpr, recv: CExpr, index: CExpr): Expr =
+  let at = c.range.start
+  let r = exprL(!lx, recv)
+  match index.kind
+    KOp(op, parts) =>
+      match rangeParts(op)
+        Some(rp) => return sliceL(!lx, c, r, rp, parts)
+        None => ()
+    _ => ()
+  let i = exprL(!lx, index)
+  if c.givens.isEmpty or c.givens[0].how == "?" then
+    return Expr(at, c.ty, EPrim("index", [r, i]))
+  // the index of a place has the given of
+  // `IndexStore` first, then the one of `Index`
+  let g = if c.givens.size > 1 then c.givens[1] else c.givens[0]
+  givenCall(!lx, g, "index", [r, i], c.ty, at)
+
+/// The word of a range in the checked tree
+/// (`check.rangeWord`): the operator `..` or
+/// `..=`, and whether each end is there.
+pub fn rangeParts(w: Str): Option<(Str, Bool, Bool)> =
+  match w
+    "a..b" => Some(("..", true, true))
+    "a..=b" => Some(("..=", true, true))
+    "a.." => Some(("..", true, false))
+    "..b" => Some(("..", false, true))
+    "..=b" => Some(("..=", false, true))
+    "..*" => Some(("..", false, false))
+    _ => None
+
+// `xs[a..b]`: the slice from `a` (0 when it is
+// left out) to `b` (`b + 1` for `..=`, the end
+// when it is left out).
+fn sliceL(lx: !LX, c: CExpr, r: Expr, rp: (Str, Bool, Bool),
+          parts: List<CExpr>): Expr =
+  let at = c.range.start
+  let (rop, hasLo, hasHi) = rp
+  let xs = listL(!lx, parts)
+  if xs.isEmpty then return Expr(at, c.ty, EPrim("slice", [r]))
+  let it = xs[0].ty
+  let lo = if hasLo then xs[0] else Expr(at, it, ELit("int", "0"))
+  if not hasHi then return Expr(at, c.ty, EPrim("slice", [r, lo]))
+  var hi = xs[xs.size - 1]
+  if rop == "..=" then
+    hi = Expr(at, it, EPrim("add", [hi, Expr(at, it, ELit("int", "1"))]))
+  Expr(at, c.ty, EPrim("slice", [r, lo, hi]))
+
+fn cmpWord(op: Str): Str =
+  match op
+    "==" => "eq"
+    "!=" => "ne"
+    "<" => "lt"
+    "<=" => "le"
+    ">" => "gt"
+    ">=" => "ge"
+    _ => ""
+
+fn arithWord(op: Str): Str =
+  match op
+    "+" => "add"
+    "-" => "sub"
+    "*" => "mul"
+    "/" => "div"
+    "%" => "rem"
+    "**" => "pow"
+    "&" => "band"
+    "|" => "bor"
+    "^" => "bxor"
+    "<<" => "shl"
+    ">>" => "shr"
+    "+%" => "addw"
+    "-%" => "subw"
+    "*%" => "mulw"
+    _ => ""
+
+// The operation of `Ord` for a comparison.
+fn ordOp(op: Str): Str =
+  match op
+    "<" => "less"
+    ">" => "greater"
+    "<=" => "atMost"
+    _ => "atLeast"
+
+// Whether a given is one the machine answers
+// itself: a given of `<builtin>` on number types,
+// Bool, Char or text.
+fn primGiven(lx: LX, g: CGiven, t: Ty): Bool =
+  g.how == "" or g.how == "?" or (isBuiltinFile(lx, g.given)
+    and isPrimEq(lx, t))
+
+// An operator: a primitive on the types the machine
+// knows, else the operation of the given the
+// checker chose, called directly.
+fn opL(lx: !LX, c: CExpr, op: Str, operands: List<CExpr>): Expr =
+  let at = c.range.start
+  let t = c.ty
+  if op == "and" or op == "or" then
+    let m = mark(lx)
+    let a = exprL(!lx, operands[0])
+    let b = exprL(!lx, operands[1])
+    if op == "or" then leave(!lx, m)
+    return Expr(at, t, ELogic(op, a, b))
+  if op == "not" then return Expr(at, t, ENot(exprL(!lx, operands[0])))
+  if (op == "&" or op == "!") and operands.size == 1 then
+    return exprL(!lx, operands[0])
+  if op == ".." and operands.size == 1 then
+    return unsupported(!lx, "a spread outside a list", at, t)
+  if op == "::" then
+    return Expr(at, t, EPrim("cons", listL(!lx, operands)))
+  match rangeParts(op)
+    Some(rp) =>
+      let (rop, hasLo, hasHi) = rp
+      let xs = listL(!lx, operands)
+      let lo = if hasLo and xs.size > 0 then Some(xs[0]) else None
+      let k = if hasLo then 1 else 0
+      let hi = if hasHi and xs.size > k then Some(xs[k]) else None
+      return Expr(at, t, ERange(rop, lo, hi))
+    None => ()
+  if op.contains(" ") then return chainL(!lx, c, op.split(" "), operands)
+  let xs = listL(!lx, operands)
+  if operands.size == 1 then
+    // `-x`, `~x`
+    let w = if op == "-" then "neg" else "bnot"
+    let us = opGivens(lx, c.givens, if op == "-" then "Neg" else "BitNot",
+      operands[0].ty)
+    if us.isEmpty or primGiven(lx, us[0], operands[0].ty) then
+      return Expr(at, t, EPrim(w, xs))
+    let iname = if op == "-" then "neg" else "bitNot"
+    return givenCall(!lx, us[0], iname, xs, t, at)
+  let lt = operands[0].ty
+  if cmpWord(op) != "" then
+    return compareL(!lx, op, xs[0], xs[1], lt, c.givens, t, at)
+  let gs = opGivens(lx, c.givens, check.operatorInterface(op), lt)
+  // a text and a value of another type go to the
+  // given that a library wrote for the two
+  if op == "+" and isStrTy(lx, lt)
+      and (gs.isEmpty or primGiven(lx, gs[0], lt)) then
+    return Expr(at, t, EPrim("strcat", xs))
+  if op == "+" and isKeyPathTy(lx, lt) then
+    return keyJoinL(!lx, xs[0], xs[1], t, at)
+  if gs.isEmpty or primGiven(lx, gs[0], lt) then
+    return Expr(at, t, EPrim(arithWord(op), xs))
+  givenCall(!lx, gs[0], "", xs, t, at)
+
+// A comparison of two values.
+fn compareL(lx: !LX, op: Str, a: Expr, b: Expr, lt: Ty, gs0: List<CGiven>,
+            t: Ty, at: Int): Expr =
+  let gs = opGivens(lx, gs0, if op == "==" or op == "!=" then "Eq"
+    else "Ord", lt)
+  if gs.isEmpty or primGiven(lx, gs[0], lt) then
+    return Expr(at, t, EPrim(cmpWord(op), [a, b]))
+  if op == "==" then return givenCall(!lx, gs[0], "eq", [a, b], t, at)
+  if op == "!=" then
+    return Expr(at, t, ENot(givenCall(!lx, gs[0], "eq", [a, b], t, at)))
+  givenCall(!lx, gs[0], ordOp(op), [a, b], t, at)
+
+// `a < b < c`: each operand runs once, in order,
+// bound to a temporary; the comparisons are joined
+// with `and`.
+fn chainL(lx: !LX, c: CExpr, ops: List<Str>, operands: List<CExpr>): Expr =
+  let at = c.range.start
+  var stmts: List<Stmt> = []
+  var reads: List<Expr> = []
+  for x in operands
+    let n = tempName(!lx)
+    let _ = bindLocal(!lx, n, LLet)
+    stmts .= push(Stmt(at, SLet(Pat(at, x.ty, PName(n)), exprL(!lx, x))))
+    reads .= push(Expr(at, x.ty, ELocal(localRead(lx, n), false)))
+  var acc: Option<Expr> = None
+  for (i, op) in ops.indexed
+    if i + 1 >= reads.size then break
+    let g = if i < c.givens.size then [c.givens[i]] else []
+    let cmp = compareL(!lx, op, reads[i], reads[i + 1], operands[i].ty, g,
+      c.ty, at)
+    acc = match acc
+      Some(a) => Some(Expr(at, c.ty, ELogic("and", a, cmp)))
+      None => Some(cmp)
+  let last = match acc
+    Some(a) => a
+    None => unitE(at)
+  stmts .= push(Stmt(at, SExpr(last)))
+  Expr(at, c.ty, EBlock(stmts))
+
+// A lambda: its parameters are locals of a new
+// depth, so a read of an outer local is a capture.
+fn lambdaL(lx: !LX, c: CExpr, params: List<CParam>, body: CBlock,
+           written: Bool): Expr =
+  let at = c.range.start
+  // a kept function takes the `var`s it captures:
+  // each visible slot gets a name of its own for
+  // the body, and the ones it uses are copied in
+  // where it is made (L 2, State and borrowing)
+  let m0 = mark(lx)
+  var outers: List<Local> = []
+  var owns: List<Str> = []
+  if keptTy(c.ty) then
+    var seen: List<Str> = []
+    var i = lx.binds.size - 1
+    var srcs: List<Str> = []
+    while i >= 0
+      let src = lx.binds[i].src
+      if not seen.has(src) then
+        seen .= push(src)
+        if lx.binds[i].kind == LSlot then
+          outers .= push(Local(lx.binds[i].name, LSlot,
+            lx.binds[i].depth < lx.depth))
+          srcs .= push(src)
+      i -= 1
+    for src in srcs
+      owns .= push(bindLocal(!lx, src, LSlot))
+  lx.depth += 1
+  let m = mark(lx)
+  var ps: List<Param> = []
+  var dot = false
+  for p in params
+    if p.name == "." then
+      let n = bindLocal(!lx, "$it", LParam)
+      lx.dots .= push("$it")
+      dot = true
+      ps .= push(Param(n, p.ty, LParam))
+    else ps = ps + paramsL(!lx, [p])
+  let b = blockL(!lx, body)
+  if dot then lx.dots = lx.dots.take(lx.dots.size - 1)
+  leave(!lx, m)
+  lx.depth -= 1
+  var braces = written
+  if c.ty is YBlock(_, _, _, _) then braces = true
+  leave(!lx, m0)
+  let stmts = takeSlots(outers, owns, b, at)
+  if stmts.isEmpty then return Expr(at, c.ty, ELambda(ps, b, braces))
+  Expr(at, c.ty, EBlock(stmts.push(Stmt(at,
+    SExpr(Expr(at, c.ty, ELambda(ps, b, braces)))))))
+
+// The lines that copy each slot a kept function
+// took into the name its body uses.
+fn takeSlots(outers: List<Local>, owns: List<Str>, body: Expr, at: Int)
+    : List<Stmt> =
+  if owns.isEmpty then return []
+  var names: List<Str> = []
+  var tys: List<Ty> = []
+  slotUses(body, !names, !tys)
+  var stmts: List<Stmt> = []
+  for (k, own) in owns.indexed
+    var j = 0
+    while j < names.size
+      if names[j] == own then
+        let read = Expr(at, tys[j], ELocal(outers[k], false))
+        stmts .= push(Stmt(at, SVar(own, tys[j], read)))
+        break
+      j += 1
+  stmts
+
+// Whether a function type is kept.
+fn keptTy(t: Ty): Bool =
+  match t
+    YFn(_, _, _, k, _) => k
+    YBlock(_, _, k, _) => k
+    _ => false
+
+// The slots an expression reads or writes, with
+// a type of each.
+fn slotUses(e: Expr, names: !List<Str>, tys: !List<Ty>) =
+  match e.kind
+    ELocal(l, _) =>
+      if l.kind == LSlot and not names.has(l.name) then
+        names .= push(l.name)
+        tys .= push(e.ty)
+    EBlock(ss) =>
+      for s in ss
+        match s.kind
+          SAssign(n, v) =>
+            if not names.has(n) then
+              names .= push(n)
+              tys .= push(v.ty)
+          _ => ()
+    _ => ()
+  for x in exprKids(e)
+    slotUses(x, !names, !tys)
+
+// `break`, `continue`, `return`, `exit`, `become`.
+fn jumpL(lx: !LX, c: CExpr, word: Str, value: Option<CExpr>): Expr =
+  let at = c.range.start
+  let v = match value
+    Some(x) => Some(exprL(!lx, x))
+    None => None
+  if word == "break" then return Expr(at, c.ty, EBreak)
+  if word == "continue" then return Expr(at, c.ty, EContinue)
+  if word == "return" then
+    var rv = unitE(at)
+    if v is Some(x) then rv = x
+    return Expr(at, c.ty, EReturn(rv))
+  if word == "become" then
+    if v is Some(x) then return Expr(at, c.ty, EBecome(x))
+    return unsupported(!lx, "`become` with no call", at, c.ty)
+  if word.startsWith("exit ") then
+    return Expr(at, c.ty, EExit(word[5..], v))
+  unsupported(!lx, "the jump `{word}`", at, c.ty)

@@ -1,0 +1,398 @@
+// compiler/core/src/core/lx.sndl
+// The state of the lowering of one declaration: the
+// locals in scope with their names in core, the
+// hidden parameters (givens and descriptors), and
+// what could not be lowered.
+
+import sndl/check
+import sndl/check { Db, Entry, TV, Ty, What, YRow }
+
+/// A local in scope: its name in the source,
+/// its name in core, what it is, and the
+/// depth of lambdas where it is bound.
+pub data LBind = (src: Str, name: Str, kind: LocalKind, depth: Int)
+
+/// The state of the lowering.
+pub data LX = (
+  db: Db,
+  fi: Int,
+  binds: List<LBind> = [],
+  // every name a local took in the declaration
+  // the names bound already, each with the last
+  // number that a name made of it has
+  taken: Map<Str, Int> = [:],
+  // the depth of lambdas, clauses and local
+  // functions
+  depth: Int = 0,
+  // the hidden givens in scope: the text of each
+  // goal and its parameter
+  gtexts: List<Str> = [],
+  gnames: List<Str> = [],
+  gtys: List<Ty> = [],
+  // each need of the function in order, effects
+  // too: its text, and its hidden parameter ("" for
+  // an effect)
+  needTexts: List<Str> = [],
+  needNames: List<Str> = [],
+  // the givens the operations of the clauses
+  // around need: the checker's name, the
+  // parameter, and the goal's text
+  clauseNeeds: List<(Str, Str, Str)> = [],
+  // the type variables in scope and the names of
+  // their descriptors
+  tvars: List<Str> = [],
+  tvNames: List<Str> = [],
+  // the `const` parameters in scope
+  consts: List<Str> = [],
+  // the number of the last temporary
+  tmp: Int = 0,
+  // the reasons of what was not lowered
+  unsup: List<Str> = [],
+  // the name of `.` in a dot function, innermost
+  // last
+  dots: List<Str> = [],
+  // the text type, for the parts of a text
+  strTy: Ty = YHole,
+  // the names of `self` in an object or a given,
+  // innermost last
+  selfs: List<Str> = [],
+  // a later alternative of a pattern: its names
+  // are those the first bound
+  reuse: Bool = false,
+  // where each use that moves a local stands,
+  // from the checker's uniqueness pass
+  moves: Map<Int, Bool> = [:],
+  // the function's parameters (their names in the
+  // source) when it passes on a rest of exits: a
+  // call of one passes the rest on
+  restParams: List<Str> = [],
+  // the name of the function being lowered
+  fnName: Str = "",
+)
+
+/// A new state for a declaration of a file.
+pub fn newLX(db: Db, fi: Int): LX =
+  let lx = LX(db, fi)
+  lx with (strTy: coreTy(lx, "Str"))
+
+/// A type of core by its name, as `Int`.
+pub fn coreTy(lx: LX, name: Str): Ty =
+  let ids = (lx.db.types.get(0) orelse [:]).get(name) orelse []
+  if ids.isEmpty then YHole
+  else YNamed(ids[0], [], -1, check.emptyRow())
+
+/// The type variables of an entry in the
+/// order its signature takes them: its
+/// parent's first for a case, a member or an
+/// operation.
+pub fn allTypeVars(lx: LX, id: Int): List<TV> =
+  let e = lx.db.entries[id]
+  var out: List<TV> = []
+  if e.parent >= 0 and (e.what == WMember or e.what == WOp
+      or e.what == WCase) then
+    out = lx.db.entries[e.parent].tvars
+  if e.what == WCase then return out
+  out + e.tvars
+
+/// A hidden parameter of a member: a given, or
+/// the descriptor of a type variable, which is
+/// the member's own or its interface's.
+pub data HiddenOf = (name: Str, tvar: Str, own: Bool)
+
+/// Whether a member has type variables of its
+/// own.
+pub fn hasOwnVars(db: Db, op: Int): Bool =
+  if op < 0 or op >= db.entries.size then return false
+  let e = db.entries[op]
+  if e.what != WMember and e.what != WOp then return false
+  e.tvars.any(v => not v.rest and not v.isConst)
+
+/// The hidden arguments a call of a member
+/// passes, in order: a given for each it needs,
+/// then, for a member with type variables of its
+/// own, a descriptor of each and of those of its
+/// interface.
+pub fn hiddenOfMember(db: Db, op: Int): List<HiddenOf> =
+  var out: List<HiddenOf> = []
+  if op < 0 or op >= db.entries.size then return out
+  let e = db.entries[op]
+  if e.what != WMember and e.what != WOp then return out
+  var k = 0
+  for n in e.row.needs
+    let effect = match check.expand(db, n)
+      YNamed(ref, _, _, _) => ref >= 0 and db.entries[ref].what == WEffect
+      _ => false
+    if effect then continue
+    out .= push(HiddenOf("$g{k}", "", false))
+    k += 1
+  if not hasOwnVars(db, op) then return out
+  let outer = if e.parent >= 0 then db.entries[e.parent].tvars else []
+  var d = 0
+  for (i, v) in (outer + e.tvars).indexed
+    if v.rest or v.isConst then continue
+    out .= push(HiddenOf("$type{d}", v.name, i >= outer.size))
+    d += 1
+  out
+
+/// Takes a name for a local of the source:
+/// the name itself, or `name$k` when the
+/// declaration has bound it already.
+pub fn bindLocal(lx: !LX, src: Str, kind: LocalKind): Str =
+  var name = src
+  var k = lx.taken.get(src) orelse 0
+  while lx.taken.has(name)
+    k += 1
+    name = "{src}${k}"
+  if k > 1 then lx.taken[src] = k
+  lx.taken[name] = 1
+  lx.binds .= push(LBind(src, name, kind, lx.depth))
+  name
+
+/// A hidden name: a temporary.
+pub fn tempName(lx: !LX): Str =
+  lx.tmp += 1
+  "$t{lx.tmp}"
+
+/// Where the scope stands now.
+pub fn mark(lx: LX): Int = lx.binds.size
+
+/// Leaves the scope back to a mark.
+pub fn leave(lx: !LX, m: Int) =
+  lx.binds = lx.binds.take(m)
+
+/// The local a name of the source means
+/// here.
+pub fn findBind(lx: LX, src: Str): Option<LBind> =
+  var i = lx.binds.size - 1
+  while i >= 0
+    if lx.binds[i].src == src then return Some(lx.binds[i])
+    i -= 1
+  None
+
+/// A read of a local of the source.
+pub fn localRead(lx: LX, src: Str): Local =
+  match findBind(lx, src)
+    Some(b) => Local(b.name, b.kind, b.depth < lx.depth)
+    None => Local(src, LLet, false)
+
+/// Notes a form that is not lowered, and
+/// gives its expression.
+pub fn unsupported(lx: !LX, reason: Str, at: Int, ty: Ty): Expr =
+  lx.unsup .= push(reason)
+  Expr(at, ty, EUnsupported(reason))
+
+/// An entry of the table.
+pub fn entryOf(lx: LX, id: Int): Entry = lx.db.entries[id]
+
+/// The name of an entry as core prints it:
+/// `Type.case` for a case or a member, the
+/// display name of its module before it when
+/// it is not in the file's module.
+pub fn entryName(lx: LX, id: Int): Str =
+  if id < 0 or id >= lx.db.entries.size then return "?"
+  let e = lx.db.entries[id]
+  var base = e.name
+  if e.parent >= 0 and (e.what == WCase or e.what == WMember
+      or e.what == WOp) then
+    base = lx.db.entries[e.parent].name + "." + e.name
+  if lx.fi >= 0 and e.module == lx.db.files[lx.fi].module then return base
+  let m = lx.db.mods[e.module].display
+  if m == "" or m == "std/core" then base else m + "." + base
+
+/// The text of a type.
+pub fn tyText(lx: LX, t: Ty): Str = check.tyKey(lx.db, t)
+
+/// A type with its aliases expanded.
+pub fn expandTy(lx: LX, t: Ty): Ty = check.expand(lx.db, check.stripMarks(t))
+
+/// Whether a type is a function that leaves its
+/// effects open: `{T needs ..E}` or `{T ..R}`.
+pub fn openEffects(lx: LX, t: Ty): Bool =
+  let row = match expandTy(lx, t)
+    YFn(_, _, row, _, _) => row
+    YBlock(_, row, _, _) => row
+    _ => return false
+  row.rests.any(r => not row.exitRests.has(r))
+
+/// A function with the handlers it is to run
+/// under (the op `scoped` of the form, whose
+/// numbers are those of `how`). It passes its
+/// arguments on in registers, so it has at most
+/// five.
+pub fn scopedL(lx: !LX, f: Expr, how: Int): Expr =
+  match expandTy(lx, f.ty)
+    YFn(ps, _, _, _, _) =>
+      if ps.size > 5 then
+        return unsupported(!lx, "a function of more than 5 parameters that "
+          + "an operation or an object takes, with open effects", f.at, f.ty)
+    _ => ()
+  Expr(f.at, f.ty, EPrim("scoped", [f,
+    Expr(f.at, coreTy(lx, "Int"), ELit("int", "{how}"))]))
+
+/// Whether a function of core makes a provider that
+/// keeps the function given to it: `answering(f)`. As
+/// the clauses of an object, `f` runs in the scope
+/// where the provider is made.
+pub fn keepsScope(lx: LX, id: Int): Bool =
+  if id < 0 or id >= lx.db.entries.size then return false
+  let e = lx.db.entries[id]
+  e.what == WFn and e.module >= 0 and e.name == "answering"
+    and lx.db.mods[e.module].display == "std/core"
+
+/// The entry of the outer type of a type;
+/// -1 for none.
+pub fn tyRef(lx: LX, t: Ty): Int =
+  match expandTy(lx, t)
+    YNamed(ref, _, _, _) => ref
+    YBorrow(inner) => tyRef(lx, inner)
+    _ => -1
+
+/// The name of the outer type of a type, or
+/// "".
+pub fn tyName(lx: LX, t: Ty): Str =
+  let r = tyRef(lx, t)
+  if r < 0 then "" else lx.db.entries[r].name
+
+/// Whether a type is a number type of core
+/// that the machine adds itself.
+pub fn isPrimNum(lx: LX, t: Ty): Bool =
+  let r = tyRef(lx, t)
+  if r < 0 then return false
+  let e = lx.db.entries[r]
+  if e.module != 0 or not e.builtin then return false
+  ["Int", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "ISize",
+    "USize", "F32", "F64", "Float", "Byte"].has(e.name)
+    or check.foreignInts.has(e.name)
+
+/// Whether two values of a type are compared
+/// by the machine: a number, Bool, Char,
+/// text, or unit.
+pub fn isPrimEq(lx: LX, t: Ty): Bool =
+  if isPrimNum(lx, t) then return true
+  match expandTy(lx, t)
+    YUnit => return true
+    _ => ()
+  let r = tyRef(lx, t)
+  if r < 0 then return false
+  let e = lx.db.entries[r]
+  e.module == 0 and e.builtin and ["Bool", "Char", "Str"].has(e.name)
+
+/// Whether a type is the text type.
+pub fn isStrTy(lx: LX, t: Ty): Bool =
+  let r = tyRef(lx, t)
+  r >= 0 and lx.db.entries[r].module == 0 and lx.db.entries[r].name == "Str"
+
+/// Whether a type is an in-out parameter's.
+pub fn isInOut(t: Ty): Bool =
+  match t
+    YInOut(_) => true
+    _ => false
+
+/// A type without its in-out mark.
+pub fn unInOut(t: Ty): Ty =
+  match t
+    YInOut(inner) => inner
+    _ => t
+
+/// The plain type variables of an entry,
+/// with those of its parent first for a
+/// member or an operation.
+pub fn typeVarsOf(lx: LX, id: Int): List<Str> =
+  let e = lx.db.entries[id]
+  var out: List<Str> = []
+  if e.parent >= 0 and (e.what == WMember or e.what == WOp
+      or e.what == WCase) then
+    for v in lx.db.entries[e.parent].tvars
+      if not v.rest and not v.isConst then out .= push(v.name)
+  if e.what == WCase then return out
+  for v in e.tvars
+    if not v.rest and not v.isConst then out .= push(v.name)
+  out
+
+/// Whether a need is an effect: it is not a
+/// hidden argument.
+pub fn isEffectNeed(lx: LX, t: Ty): Bool =
+  let r = tyRef(lx, t)
+  r >= 0 and lx.db.entries[r].what == WEffect
+
+/// The needs of an entry that are givens, in
+/// order: the hidden givens it takes. A
+/// function that writes no `needs` takes
+/// what the checker worked out.
+pub fn givenNeedsOf(lx: LX, id: Int): List<Ty> =
+  let e = lx.db.entries[id]
+  var all = e.row.needs
+  if e.what == WFn or e.what == WTypeFn then
+    all = all + (lx.db.worked.get(id) orelse [])
+  all.filter(n => not isEffectNeed(lx, n))
+
+/// The exits of an entry by name, sorted,
+/// and whether it passes on a rest of exits.
+pub fn exitsOfEntry(lx: LX, id: Int): (List<Str>, Bool) =
+  if id < 0 then return ([], false)
+  let e = lx.db.entries[id]
+  var names: List<Str> = []
+  var rest = not e.row.exitRests.isEmpty
+  // the rest that it writes, also where its exits are
+  // worked out
+  for v in e.row.rests
+    if not e.row.needRests.has(v) then rest = true
+  var xs = e.row.exits
+  if check.exitsWorked(e) then
+    if lx.db.xexits.has(id) then
+      // the exit pass's answer
+      for n in lx.db.xexits.get(id) orelse []
+        if n == ".." then rest = true
+        else if not names.has(n) then names .= push(n)
+      return (names.sort, rest)
+    xs = xs + (lx.db.exitsOf.get(id) orelse [])
+  for x in xs
+    if x.name == ".." then rest = true
+    else if not names.has(x.name) then names .= push(x.name)
+  (names.sort, rest)
+
+/// The exits of a call as the checker found
+/// them: by name, sorted, and whether a rest
+/// is passed on.
+pub fn callExits(r: YRow): (List<Str>, Bool) =
+  var names: List<Str> = []
+  for x in r.exits
+    if x.name == ".." then continue
+    if not names.has(x.name) then names .= push(x.name)
+  (names.sort, not r.rests.isEmpty)
+
+/// The type `List<T>`.
+pub fn listOfTy(lx: LX, t: Ty): Ty = listOfTyIn(lx.db, t)
+
+/// The type `List<T>`, from the declarations.
+pub fn listOfTyIn(db: check.Db, t: Ty): Ty =
+  let ls = (db.types.get(0) orelse [:]).get("List") orelse []
+  if ls.isEmpty then YHole else YNamed(ls[0], [t], -1, check.emptyRow())
+
+/// The item of an array or a slice, whose items
+/// are changed in place; none for another type.
+pub fn arrayItem(lx: LX, t: Ty): Option<Ty> =
+  match expandTy(lx, t)
+    YSlice(i) => Some(i)
+    YNamed(ref, args, _, _) =>
+      if isArrayRef(lx, ref) and not args.isEmpty then Some(args[0])
+      else None
+    _ => None
+
+fn isArrayRef(lx: LX, ref: Int): Bool =
+  ref >= 0 and ref < lx.db.entries.size and lx.db.entries[ref].name == "Array"
+    and lx.db.entries[ref].module == 0
+
+/// `Array` of std/core, or -1.
+pub fn arrayRef(lx: LX): Int =
+  let ids = (lx.db.types.get(0) orelse [:]).get("Array") orelse []
+  if ids.isEmpty then -1 else ids[0]
+
+/// Whether a type is `Captured` of std/core.
+pub fn isCapturedTy(lx: LX, t: Ty): Bool =
+  match expandTy(lx, t)
+    YNamed(ref, _, _, _) =>
+      ref >= 0 and ref < lx.db.entries.size
+        and lx.db.entries[ref].name == "Captured"
+        and lx.db.entries[ref].module == 0
+    _ => false

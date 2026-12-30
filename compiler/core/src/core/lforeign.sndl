@@ -1,0 +1,284 @@
+// compiler/core/src/core/lforeign.sndl
+// A call of a foreign function (FFI and unsafe
+// code). C takes words only, so what the
+// declaration adds is written out around the call,
+// with the functions of core.foreign:
+//
+//   let $t1 = path
+//   foreignCall("sqlite3_open")
+//   let $t2 = foreignText($t1)     // a CStr
+//   let $t3 = malloc(8)            // !T
+//   $t3.store(db)
+//   blockEnter()                   // blocking
+//   __errno_location().store(0)    // @lastError
+//   let $t4 = sqlite3_open($t2, $t3)
+//   let $t5 = __errno_location().load
+//   blockLeave()                   // blocking
+//   foreignBack(!db, $t3.load)
+//   free($t3)
+//   ($t4, $t5)
+//
+// With `@systemError` it is `setLastError(0)` before
+// the call and `getLastError()` after it, at the
+// places of the two lines of `@lastError`: nothing
+// stands between them and the call, so the runtime
+// asks the system for nothing there.
+//
+// A call with none of these is a plain call.
+//
+// The item of a `Ptr` that is data with C's layout
+// (`@layout(C)`) is read and written field by field,
+// each at its place in C, so what comes after knows
+// numbers and pointers only (`itemL`).
+
+import sndl/check
+import sndl/check { CExpr, Entry, Ty, What }
+
+// What is made around the call: the statements so
+// far, and those after it.
+data Around = (before: List<Stmt>, after: List<Stmt>)
+
+/// Whether a call of the entry is written out.
+pub fn isForeign(lx: LX, e: Entry): Bool =
+  if e.what != WExtern or e.hasBody then return false
+  if lx.db.mods[e.module].pkg == "sndl/runtime" then return false
+  e.annots.has("lastError") or e.annots.has("systemError") or e.variadic
+    or e.blocking or e.params.any(p => isInOut(p.ty) or isCStr(lx, p.ty))
+
+fn isCStr(lx: LX, t: Ty): Bool = isCoreTy(lx, t, "CStr")
+
+fn isCoreTy(lx: LX, t: Ty, name: Str): Bool =
+  let r = tyRef(lx, t)
+  r >= 0 and lx.db.entries[r].module == 0 and lx.db.entries[r].name == name
+
+/// The call of the foreign function `ref`, with
+/// its arguments in the order they run.
+pub fn foreignL(lx: !LX, ref: Int, args: List<Arg>, t: Ty, at: Int): Expr =
+  let e = entryOf(lx, ref)
+  let m = mark(lx)
+  var ar = Around([], [])
+  // the arguments first, as in any call
+  var vals: List<Arg> = []
+  for a in args
+    let k = match a.role
+      RParam(i) => i
+      _ => -1
+    let slot = k >= 0 and k < e.params.size
+      and isInOut(e.params[k].ty)
+    if slot then
+      vals .= push(Arg(a.role, placeOnce(!lx, !ar.before, a.value)))
+    else vals .= push(Arg(a.role, bound(!lx, !ar.before, a.value)))
+  let name = if e.symbol == "" then e.name else e.symbol
+  ar.before .= push(run(at, coreCall(!lx, "foreignCall",
+    [Expr(at, lx.strTy, EStr(name))], [], YUnit, at)))
+  var passed: List<Arg> = []
+  for a in vals
+    match a.role
+      RParam(k) =>
+        if k >= e.params.size then
+          // after `...`: a text goes as a `CStr` does
+          let v = if isCoreTy(lx, a.value.ty, "Str")
+            then textArg(!lx, !ar, a.value, at) else a.value
+          passed .= push(Arg(a.role, v))
+        else
+          let v = foreignArg(!lx, !ar, e.params[k].ty, a.value, at)
+          passed .= push(Arg(a.role, v))
+      _ => passed .= push(a)
+  let errs = e.annots.has("lastError")
+  let sysErrs = e.annots.has("systemError")
+  if e.blocking then
+    ar.before .= push(run(at, coreCall(!lx, "blockEnter", [], [], YUnit, at)))
+  let intTy = coreTy(lx, "CInt")
+  if errs then
+    ar.before .= push(run(at, coreCall(!lx, "store", [errorAt(!lx, at),
+      Expr(at, intTy, ELit("int", "0"))], [intTy], YUnit, at)))
+  let wordTy = coreTy(lx, "CUInt")
+  if sysErrs then
+    ar.before .= push(run(at, coreCall(!lx, "setLastError",
+      [Expr(at, wordTy, ELit("int", "0"))], [], YUnit, at)))
+  let res = if e.hasResult then e.result else YUnit
+  let isUnit = expandTy(lx, res) is YUnit
+  let call = Expr(at, res, ECall(FEntry(ref, entryName(lx, ref), []), passed,
+    [], false))
+  var out: List<Expr> = []
+  if isUnit then ar.before .= push(run(at, call))
+  else out .= push(bound(!lx, !ar.before, call))
+  if errs then
+    let n = coreCall(!lx, "load", [errorAt(!lx, at)], [intTy], intTy, at)
+    out .= push(bound(!lx, !ar.before, n))
+  if sysErrs then
+    let n = coreCall(!lx, "getLastError", [], [], wordTy, at)
+    out .= push(bound(!lx, !ar.before, n))
+  if e.blocking then
+    ar.before .= push(run(at, coreCall(!lx, "blockLeave", [], [], YUnit, at)))
+  let kind = if out.isEmpty then EUnit
+    else if out.size == 1 then out[0].kind
+    else ETuple(out)
+  leave(!lx, m)
+  Expr(at, t, EBlock(ar.before + ar.after
+    + [Stmt(at, SExpr(Expr(at, t, kind)))]))
+
+/// The name of a function of `export "C"` where a
+/// `Ptr` stands: the address of its entry for C.
+pub fn exportL(lx: !LX, c: CExpr): Expr =
+  let at = c.range.start
+  let e = entryOf(lx, c.ref)
+  let f = match expandTy(lx, c.ty)
+    YNamed(_, [t], _, _) => t
+    _ => YHole
+  let name = Expr(at, lx.strTy, EStr(check.exportName(e)))
+  let v = Expr(at, f, EGlobal(c.ref, entryName(lx, c.ref), []))
+  coreCall(!lx, "exportAddress", [name, v], [f], c.ty, at)
+
+/// A call of `load`, `store` or `offset` on a pointer
+/// to data with C's layout, written out, and `sizeOf`
+/// and `alignOf` of any type as their number; None for
+/// a call that the machine level does itself.
+pub fn itemL(lx: !LX, name: Str, t: Ty, args: List<Arg>, res: Ty, at: Int)
+    : Option<Expr> =
+  let (size, align) = check.cSize(lx.db, t)
+  if name == "sizeOf" or name == "alignOf" then
+    if size == 0 then return None
+    let n = if name == "sizeOf" then size else align
+    return Some(Expr(at, res, ELit("int", "{n}")))
+  let ref = check.cLayoutRef(lx.db, t)
+  if ref < 0 or args.size < 1 then return None
+  let m = mark(lx)
+  var out: List<Stmt> = []
+  var vals: List<Expr> = []
+  for a in args
+    match a.role
+      RParam(_) => vals .= push(bound(!lx, !out, a.value))
+      _ => ()
+  let p = bytesAt(!lx, vals[0], t, at)
+  let last = match name
+    "load" => loadAt(!lx, p, 0, t, at)
+    "store" =>
+      storeAt(!lx, !out, p, 0, t, vals[1], at)
+      Expr(at, res, EUnit)
+    _ =>
+      let it = coreTy(lx, "I64")
+      let by = Expr(at, it, EPrim("mul", [vals[1],
+        Expr(at, it, ELit("int", "{size}"))]))
+      fieldAt(!lx, p, by, t, at)
+  leave(!lx, m)
+  Some(Expr(at, res, EBlock(out + [Stmt(at, SExpr(last))])))
+
+// The value of type `t` at `off` bytes past `p`.
+fn loadAt(lx: !LX, p: Expr, off: Int, t: Ty, at: Int): Expr =
+  let ref = check.cLayoutRef(lx.db, t)
+  if ref < 0 then
+    return coreCall(!lx, "load", [fieldAt(!lx, p, byte(lx, off, at), t, at)],
+      [t], t, at)
+  let k = entryOf(lx, ref).kids[0]
+  var args: List<Arg> = []
+  for (i, (f, by)) in check.cFields(lx.db, ref).indexed
+    args .= push(Arg(RParam(i), loadAt(!lx, p, off + by, f.ty, at)))
+  Expr(at, t, ECall(FEntry(k, entryName(lx, k), []), args, [], false))
+
+// `v`, a read of a local, written there.
+fn storeAt(lx: !LX, out: !List<Stmt>, p: Expr, off: Int, t: Ty, v: Expr,
+           at: Int) =
+  let ref = check.cLayoutRef(lx.db, t)
+  if ref < 0 then
+    out .= push(run(at, coreCall(!lx, "store",
+      [fieldAt(!lx, p, byte(lx, off, at), t, at), v], [t], YUnit, at)))
+    return
+  for (f, by) in check.cFields(lx.db, ref)
+    let x = Expr(at, f.ty, EField(v, f.name))
+    storeAt(!lx, !out, p, off + by, f.ty, x, at)
+
+fn byte(lx: LX, n: Int, at: Int): Expr =
+  Expr(at, coreTy(lx, "I64"), ELit("int", "{n}"))
+
+// A pointer to a `t` as one to bytes.
+fn bytesAt(lx: !LX, p: Expr, t: Ty, at: Int): Expr =
+  let u = coreTy(lx, "U8")
+  coreCall(!lx, "cast", [p], [u, t], ptrTo(lx, u), at)
+
+// The pointer to a `t` that is `by` bytes past `p`.
+fn fieldAt(lx: !LX, p: Expr, by: Expr, t: Ty, at: Int): Expr =
+  let u = coreTy(lx, "U8")
+  let there = coreCall(!lx, "offset", [p, by], [u], ptrTo(lx, u), at)
+  coreCall(!lx, "cast", [there], [t, u], ptrTo(lx, t), at)
+
+// A value bound to a temporary: a read of it.
+fn bound(lx: !LX, out: !List<Stmt>, v: Expr): Expr =
+  let n = tempName(!lx)
+  let _ = bindLocal(!lx, n, LLet)
+  out .= push(Stmt(v.at, SLet(Pat(v.at, v.ty, PName(n)), v)))
+  Expr(v.at, v.ty, ELocal(localRead(lx, n), false))
+
+fn run(at: Int, e: Expr): Stmt = Stmt(at, SExpr(e))
+
+// The word C takes for an argument: the address of
+// a text's bytes, that of a word that holds an
+// in-out value, or the argument as it is.
+fn foreignArg(lx: !LX, ar: !Around, pt: Ty, v: Expr, at: Int): Expr =
+  if isCStr(lx, pt) then return textArg(!lx, !ar, v, at)
+  if not isInOut(pt) then return v
+  let t = unInOut(pt)
+  let size = Expr(at, coreTy(lx, "CSize"), ELit("int", "8"))
+  let word = bound(!lx, !ar.before,
+    coreCall(!lx, "malloc", [size], [], ptrTo(lx, t), at))
+  ar.before .= push(run(at, coreCall(!lx, "store", [word, v], [t], YUnit,
+    at)))
+  let got = coreCall(!lx, "load", [word], [t], t, at)
+  ar.after .= push(run(at, coreCall(!lx, "foreignBack", [v, got], [t], YUnit,
+    at)))
+  ar.after .= push(run(at, coreCall(!lx, "free", [word], [], YUnit, at)))
+  word
+
+// The address of a text's bytes, for C.
+fn textArg(lx: !LX, ar: !Around, v: Expr, at: Int): Expr =
+  bound(!lx, !ar.before, coreCall(!lx, "foreignText", [v], [],
+    ptrTo(lx, coreTy(lx, "CChar")), at))
+
+// A place that is read before the call and written
+// after it, with each index in it computed once:
+// `!xs[next()]`.
+fn placeOnce(lx: !LX, out: !List<Stmt>, v: Expr): Expr =
+  match v.kind
+    EField(r, name) => v with (kind: EField(placeOnce(!lx, !out, r), name))
+    EPrim(op, [r, i]) =>
+      if op != "index" then return v
+      let r2 = placeOnce(!lx, !out, r)
+      v with (kind: EPrim(op, [r2, indexOnce(!lx, !out, i)]))
+    ECall(FGiven(g, gt, id, name), [r, i], xs, rest) =>
+      if name != "index" then return v
+      let r2 = Arg(r.role, placeOnce(!lx, !out, r.value))
+      let i2 = Arg(i.role, indexOnce(!lx, !out, i.value))
+      v with (kind: ECall(FGiven(g, gt, id, name), [r2, i2], xs, rest))
+    _ => v
+
+fn indexOnce(lx: !LX, out: !List<Stmt>, i: Expr): Expr =
+  match i.kind
+    ELit(_, _) => i
+    _ => bound(!lx, !out, i)
+
+// The address of the thread's error number.
+fn errorAt(lx: !LX, at: Int): Expr =
+  coreCall(!lx, "__errno_location", [], [], ptrTo(lx, coreTy(lx, "CInt")), at)
+
+fn ptrTo(lx: LX, t: Ty): Ty =
+  match coreTy(lx, "Ptr")
+    YNamed(r, _, _, _) => YNamed(r, [t], -1, check.emptyRow())
+    other => other
+
+// A call of a function of core by its name; of two,
+// the one on a `Ptr`.
+fn coreCall(lx: !LX, name: Str, args: List<Expr>, tys: List<Ty>, t: Ty,
+            at: Int): Expr =
+  let ids = (lx.db.names.get(0) orelse [:]).get(name) orelse []
+  var id = -1
+  for i in ids
+    let ps = lx.db.entries[i].params
+    let onPtr = not ps.isEmpty and tyName(lx, ps[0].ty) == "Ptr"
+    if id < 0 or onPtr then id = i
+  if id < 0 then
+    return unsupported(!lx, "a foreign call with no `{name}` in core", at, t)
+  var as2: List<Arg> = []
+  for (i, a) in args.indexed
+    as2 .= push(Arg(RParam(i), a))
+  Expr(at, t, ECall(FEntry(id, entryName(lx, id), tys),
+    as2 + hiddenArgs(!lx, id, [], tys, at), [], false))

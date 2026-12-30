@@ -1,0 +1,230 @@
+// compiler/core/src/core/lobject.sndl
+// Objects, regions and what closes at their end:
+// `use`, `defer`, `with` and what an object keeps.
+
+import sndl/check
+import sndl/check {
+  CBlock, CClause, CExpr, CStmtKind, Ty,
+}
+
+// An object: its clauses, and what it delegates to.
+fn objectL(lx: !LX, b: CBlock): Expr =
+  let at = b.range.start
+  var cs: List<OpClause> = []
+  var ds: List<Delegate> = []
+  var other: List<Stmt> = []
+  var withs: List<Region> = []
+  let scopes = scopesOf(!lx, b)
+  for s in b.stmts
+    match s.kind
+      SKClause(c) =>
+        let k = clauseL(!lx, c, false)
+        cs .= push(inScope(lx, scopes, c, k))
+      SKWith(effect, p, None) => regionL(!lx, !other, !withs, effect, p, at)
+      SKForm(w, parts, _) =>
+        if w.startsWith("delegate") and not parts.isEmpty then
+          ds .= push(Delegate(exprL(!lx, parts[0]), w == "delegate self"))
+        else other = other + stmtsL(!lx, [s], YUnit, at)
+      _ => other = other + stmtsL(!lx, [s], YUnit, at)
+  let obj = Expr(at, b.ty, EObject(cs, ds))
+  let kept = keptFns(!lx, cs)
+  if other.isEmpty and withs.isEmpty and scopes.isEmpty and kept.isEmpty then
+    return obj
+  regionsL(lx, other, withs, scopes, kept, obj)
+
+// A function with open effects that the clauses of an
+// object run, as the parameter `f: keep {Str needs
+// ..E}` of the function that makes it: it runs in the
+// scope where the object is made too. These lines give
+// it that scope, under its own name.
+fn keptFns(lx: !LX, cs: List<OpClause>): List<Stmt> =
+  var fs: List<Expr> = []
+  for c in cs
+    openFns(lx, c.body, !fs)
+  var out: List<Stmt> = []
+  for f in fs
+    match f.kind
+      ELocal(l, _) => out .= push(Stmt(f.at,
+        SLet(Pat(f.at, f.ty, PName(l.name)), scopedL(!lx, f, 2))))
+      _ => ()
+  out
+
+// The functions with open effects that a clause reads
+// and that stand around it.
+fn openFns(lx: LX, e: Expr, out: !List<Expr>) =
+  match e.kind
+    ELocal(l, _) =>
+      if l.kind == LSlot or not openEffects(lx, e.ty) then return
+      if not lx.binds.any(b => b.name == l.name) then return
+      for x in out
+        if x.kind is ELocal(l2, _) and l2.name == l.name then return
+      out .= push(e with (kind: ELocal(Local(l.name, l.kind, false), false)))
+    _ => ()
+  for x in exprKids(e)
+    openFns(lx, x, !out)
+
+// A `with` among the lines of an object: its effect
+// and provider, and the line after it, by its number.
+data Region = (effect: Ty, provider: Expr, from: Int)
+
+// A clause of an object runs in the scope where the
+// object is made (Effects and providers). So the
+// object takes the providers its clauses need when it
+// is made, and a clause runs under them. These are the
+// effects, each with the local of its provider.
+fn scopesOf(lx: !LX, b: CBlock): List<(Ty, Str)> =
+  var out: List<(Ty, Str)> = []
+  for s in b.stmts
+    match s.kind
+      SKClause(c) =>
+        for t in scopeNeeds(lx, c)
+          let r = check.effectRef(t)
+          if not out.any(x => check.effectRef(x.0) == r) then
+            out .= push((t, bindLocal(!lx, "$scope", LLet)))
+      _ => ()
+  out
+
+fn scopeNeeds(lx: LX, c: CClause): List<Ty> =
+  lx.db.clauseNeeds.get(check.clauseKey(lx.fi, c.nameAt)) orelse []
+
+// The clause under the providers it needs. A block
+// that the operation takes has those of its caller
+// (`scopedL`).
+fn inScope(lx: LX, scopes: List<(Ty, Str)>, c: CClause, k: OpClause)
+    : OpClause =
+  var body = k.body
+  for t in scopeNeeds(lx, c)
+    let r = check.effectRef(t)
+    for (e, n) in scopes
+      if check.effectRef(e) != r then continue
+      let p = Expr(body.at, e, ELocal(Local(n, LLet, true), false))
+      body = Expr(body.at, body.ty, EProvide(e, p, body))
+  k with (body: body)
+
+fn regionL(lx: !LX, out: !List<Stmt>, withs: !List<Region>, effect: Ty,
+           provider: CExpr, at: Int) =
+  var p = exprL(!lx, provider)
+  if check.ownedInner(lx.db, check.expand(lx.db,
+      check.stripMarks(provider.ty))) is Some(_) then
+    let pn = tempName(!lx)
+    out .= push(Stmt(at, SUse(Pat(at, p.ty, PName(pn)), p)))
+    p = Expr(at, p.ty, ELocal(Local(pn, LLet, false), false))
+  withs .= push(Region(effect, p, out.size))
+
+// The lines of an object before its clauses, then
+// the object, each `with` over what follows it.
+fn regionsL(lx: LX, pre: List<Stmt>, withs: List<Region>,
+            scopes: List<(Ty, Str)>, kept: List<Stmt>, obj: Expr): Expr =
+  let at = obj.at
+  var ss = pre + kept
+  for (t, n) in scopes
+    // the provider in force, or none
+    let ref = check.effectRef(t)
+    let g = Expr(at, t, EGlobal(ref, entryName(lx, ref), []))
+    let one = Expr(at, coreTy(lx, "Int"), ELit("int", "1"))
+    let v = Expr(at, t, EPrim("provider", [g, one]))
+    ss .= push(Stmt(at, SLet(Pat(at, t, PName(n)), v)))
+  ss .= push(Stmt(at, SExpr(obj)))
+  for w in withs.reverse
+    let e = Expr(at, obj.ty, EProvide(w.effect, w.provider,
+      Expr(at, obj.ty, EBlock(ss.drop(w.from)))))
+    ss = ss.take(w.from) + [Stmt(at, SExpr(e))]
+  Expr(at, obj.ty, EBlock(ss))
+
+// An object of the type `resource E`. The compiler
+// writes its `close`, which closes the resources
+// that the clauses capture and the objects it
+// delegates to, the last bound first. A slot says
+// that it is closed: every operation reads it, since
+// something may still hold the provider then.
+fn ownedL(lx: !LX, b: CBlock, inner: Ty): Expr =
+  let at = b.range.start
+  let m = mark(lx)
+  let boolT = coreTy(lx, "Bool")
+  let closed = bindLocal(!lx, "$closed", LSlot)
+  let no = Expr(at, boolT, ELit("bool", "false"))
+  var pre: List<Stmt> = [Stmt(at, SVar(closed, boolT, no))]
+  let what = check.tyKey(lx.db, inner)
+  let guard = closedBug(lx, closed, what, at)
+  let from = lx.binds.size
+  var withs: List<Region> = []
+  let scopes = scopesOf(!lx, b)
+  var cs: List<OpClause> = []
+  var ds: List<Delegate> = []
+  for s in b.stmts
+    match s.kind
+      SKClause(c) =>
+        let k0 = clauseL(!lx, c, false)
+        let k = inScope(lx, scopes, c, k0)
+        let ka = k.body.at
+        cs .= push(k with (body: Expr(ka, k.body.ty, EBlock([
+          Stmt(ka, SExpr(guard)), Stmt(ka, SExpr(k.body))]))))
+      SKForm(w, parts, _) =>
+        if w.startsWith("delegate") and not parts.isEmpty then
+          // bound here, so that `close` sees it; a name
+          // is bound already
+          let v = exprL(!lx, parts[0])
+          var r = v
+          if v.kind is ELocal(l, _) then r = r with (kind: ELocal(l, false))
+          else
+            let n = bindLocal(!lx, "$inner", LLet)
+            pre .= push(Stmt(at, SLet(Pat(at, v.ty, PName(n)), v)))
+            r = r with (kind: ELocal(Local(n, LLet, false), false))
+          ds .= push(Delegate(r, w == "delegate self", Some(guard)))
+        else pre = pre + stmtsL(!lx, [s], YUnit, at)
+      SKWith(effect, p, None) => regionL(!lx, !pre, !withs, effect, p, at)
+      _ => pre = pre + stmtsL(!lx, [s], YUnit, at)
+  // what it holds, in the order of the bindings
+  var held: List<(Str, Ty)> = []
+  for c in cs
+    heldIn(lx, c.body, !held)
+  for d in ds
+    heldIn(lx, d.value, !held)
+  var body: List<Stmt> = [Stmt(at, SAssign(closed,
+    Expr(at, boolT, ELit("bool", "true"))))]
+  for l in lx.binds
+    for (n, t) in held
+      if n != l.name then continue
+      let v = Expr(at, t, ELocal(Local(n, l.kind, true), true))
+      body .= push(Stmt(at, SUse(Pat(at, t, PName(tempName(!lx))), v)))
+  body .= push(Stmt(at, SExpr(unitE(at))))
+  let op = closeOp(lx, b.ty)
+  cs .= push(OpClause(op, "close", [], Expr(at, YUnit, EBlock(body))))
+  let kept = keptFns(!lx, cs)
+  leave(!lx, m)
+  let obj = Expr(at, b.ty, EObject(cs, ds))
+  regionsL(lx, pre, withs, scopes, kept, obj)
+
+// The operation `close` of the type of an object.
+fn closeOp(lx: LX, t: Ty): Int =
+  match check.expand(lx.db, check.stripMarks(t))
+    YNamed(ref, _, _, _) =>
+      for k in lx.db.entries[ref].kids
+        if lx.db.entries[k].name == "close" then return k
+      -1
+    _ => -1
+
+// The resources of the scope that an expression
+// names.
+fn heldIn(lx: LX, e: Expr, out: !List<(Str, Ty)>) =
+  match e.kind
+    ELocal(l, _) =>
+      if check.kindOfTy(lx.db, check.stripMarks(e.ty), false) == 2
+          and not out.any(x => x.0 == l.name)
+          and lx.binds.any(b => b.name == l.name) then
+        out .= push((l.name, e.ty))
+    _ => ()
+  for x in exprKids(e)
+    heldIn(lx, x, !out)
+
+// A bug when the slot `closed` is set.
+fn closedBug(lx: LX, closed: Str, what: Str, at: Int): Expr =
+  let read = Expr(at, coreTy(lx, "Bool"), ELocal(Local(closed, LSlot, true), false))
+  let text = Expr(at, lx.strTy,
+    EStr("`{what}` is used after its provider was closed"))
+  var bug = -1
+  for id in (lx.db.names.get(0) orelse [:]).get("bug") orelse []
+    bug = id
+  let call = Expr(at, YUnit, ECall(FEntry(bug, "bug", []),
+    [Arg(RParam(0), text)], [], false))
+  Expr(at, YUnit, EIf(read, call, unitE(at)))

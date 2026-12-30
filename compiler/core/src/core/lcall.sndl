@@ -1,0 +1,412 @@
+// compiler/core/src/core/lcall.sndl
+// A call. The arguments as written run first, each
+// tagged with what it is to the callee; then what
+// the call adds: a rest list, a default, the
+// givens, the descriptors. The checker chose the callee, the
+// givens and the types; core writes them down.
+
+import sndl/check
+import sndl/check { CExpr, CKind, PInfo, Ty, What }
+import sndl/source
+
+/// A call: of an entry, or of a value. An item
+/// of an array lent in-out, `f(!a[i])`, is a
+/// variable of its own when the array may hold it
+/// packed: it is read before the call, and stored
+/// after it, also when the call leaves by an exit.
+pub fn callL(lx: !LX, c: CExpr, callee: Option<CExpr>, args: List<CExpr>,
+             places: List<Int>): Expr =
+  for (j, a) in args.indexed
+    match a.kind
+      KOp("!", [x]) =>
+        match x.kind
+          KIndex(recv, index) =>
+            if x.givens.size > 1 and mayPack(lx, recv.ty) then
+              return packedArgL(!lx, c, callee, args, places, j, x, recv,
+                index)
+          _ => ()
+        if throughOwn(lx, x) then
+          return storedArgL(!lx, c, callee, args, places, j, x)
+      _ => ()
+  plainCallL(!lx, c, callee, args, places)
+
+fn packedArgL(lx: !LX, c: CExpr, callee: Option<CExpr>, args: List<CExpr>,
+              places: List<Int>, j: Int, a: CExpr, recv: CExpr,
+              index: CExpr): Expr =
+  let at = c.range.start
+  let m = mark(lx)
+  let arr = exprL(!lx, recv)
+  let an = tempName(!lx)
+  let _ = bindLocal(!lx, an, LLet)
+  let ix = exprL(!lx, index)
+  let kn = tempName(!lx)
+  let _ = bindLocal(!lx, kn, LLet)
+  let ra = Expr(at, recv.ty, ELocal(localRead(lx, an), false))
+  let ri = Expr(at, index.ty, ELocal(localRead(lx, kn), false))
+  let x = givenCall(!lx, a.givens[1], "index", [ra, ri], a.ty, at)
+  let vn = tempName(!lx)
+  let _ = bindLocal(!lx, vn, LSlot)
+  let rv = Expr(at, a.ty, ELocal(localRead(lx, vn), false))
+  let st = givenCall(!lx, a.givens[0], "store", [ra, ri, rv], recv.ty, at)
+  let body = callL(!lx, c, callee,
+    args with [j: a with (kind: KLocal(vn), givens: [])], places)
+  leave(!lx, m)
+  Expr(at, c.ty, EBlock([
+    Stmt(at, SLet(Pat(at, recv.ty, PName(an)), arr)),
+    Stmt(at, SLet(Pat(at, index.ty, PName(kn)), ix)),
+    Stmt(at, SVar(vn, a.ty, x)),
+    Stmt(at, SDefer(Expr(at, YUnit, EBlock([Stmt(at, SExpr(st)),
+      Stmt(at, SExpr(unitE(at)))])))),
+    Stmt(at, SExpr(body))]))
+
+// Whether a place goes through an item of a type
+// of a library, as `g[i]` and `g[i].x`: the item
+// is read and stored by the type's own givens of
+// `Index` and `IndexStore`, so it has no address.
+fn throughOwn(lx: LX, c: CExpr): Bool =
+  match c.kind
+    KField(recv, _) => throughOwn(lx, recv)
+    KIndex(recv, _) =>
+      let r = tyRef(lx, recv.ty)
+      if c.givens.size > 1 and r >= 0
+          and lx.db.entries[r].module != 0 then return true
+      throughOwn(lx, recv)
+    _ => false
+
+// `f(!g[k])` for such a place: it is a
+// variable of its own. It is read before the
+// call and stored into the place after it, also
+// when the call leaves by an exit. Each index
+// of the place runs once.
+fn storedArgL(lx: !LX, c: CExpr, callee: Option<CExpr>, args: List<CExpr>,
+              places: List<Int>, j: Int, a: CExpr): Expr =
+  let at = c.range.start
+  let m = mark(lx)
+  var pre: List<Stmt> = []
+  let held = heldPlaceL(!lx, !pre, a)
+  let x = exprL(!lx, held)
+  let vn = tempName(!lx)
+  let _ = bindLocal(!lx, vn, LSlot)
+  let rv = Expr(at, a.ty, ELocal(localRead(lx, vn), false))
+  let st = writePlace(!lx, at, held, rv)
+  let body = callL(!lx, c, callee,
+    args with [j: a with (kind: KLocal(vn), givens: [])], places)
+  leave(!lx, m)
+  Expr(at, c.ty, EBlock(pre + [
+    Stmt(at, SVar(vn, a.ty, x)),
+    Stmt(at, SDefer(Expr(at, YUnit, EBlock(st + [
+      Stmt(at, SExpr(unitE(at)))])))),
+    Stmt(at, SExpr(body))]))
+
+// Whether an array of a type may hold its items
+// packed, as C lays them out: numbers of less
+// than 8 bytes, `Bool` and `Char`; or items of a
+// type variable.
+fn mayPack(lx: LX, t: Ty): Bool =
+  match arrayItem(lx, t)
+    Some(item) =>
+      let r = tyRef(lx, item)
+      if r < 0 then return expandTy(lx, item) is YVar(_, _)
+      lx.db.entries[r].module == 0 and ["I8", "U8", "I16", "U16", "I32",
+        "U32", "F32", "Bool", "Char", "CInt", "Byte"].has(tyName(lx, item))
+    None => false
+
+fn plainCallL(lx: !LX, c: CExpr, callee: Option<CExpr>, args: List<CExpr>,
+              places: List<Int>): Expr =
+  let at = c.range.start
+  let (xs, rest) = callExits(c.exits)
+  match callee
+    Some(f) =>
+      // `{ .. }()`: the block, where it stands
+      if f.kind is KLambda([], body, true) and args.isEmpty then
+        return blockL(!lx, body)
+      let fv = exprL(!lx, f)
+      var as2: List<Arg> = []
+      for (i, a) in args.indexed
+        let k = if i < places.size then places[i] else i
+        as2 .= push(Arg(RParam(k), exprL(!lx, a)))
+      let (vx, vr0) = valueExits(lx, f.ty)
+      // a parameter of a function that passes on a
+      // rest: its exits are passed on (a block)
+      var vr = vr0
+      if f.kind is KLocal(n) then
+        if lx.restParams.has(n) then
+          match findBind(lx, n)
+            Some(b) => if b.depth == 0 and b.kind == LParam then vr = true
+            None => ()
+      return Expr(at, c.ty, ECall(FValue(fv), as2, vx, vr))
+    None => ()
+  if c.ref < 0 then
+    return unsupported(!lx, "a call the checker did not resolve", at, c.ty)
+  let e = entryOf(lx, c.ref)
+  if e.module == 0 and e.name == "nameOf" and args.size == 1 then
+    // `nameOf(user.email)` is the text "email"
+    match args[0].kind
+      KLocal(n) => return Expr(at, c.ty, EStr(n))
+      KEntry(n) => return Expr(at, c.ty, EStr(n))
+      KField(_, n) => return Expr(at, c.ty, EStr(n))
+      _ => ()
+  if e.what == WData and e.module == 0 and e.builtin then
+    // `Set(xs)`, `Str(cs)`, `List(n)`: a value of a
+    // type the compiler supplies
+    var bargs: List<Arg> = []
+    if e.name == "Array" and args.size == 1 then
+      // the size is in the type
+      bargs .= push(Arg(RParam(0), sizeE(!lx, c.ty, at)))
+      bargs .= push(Arg(RParam(1), exprL(!lx, args[0])))
+      return Expr(at, c.ty, ECall(FEntry(c.ref, e.name, c.tys), bargs, xs,
+        rest))
+    for (i, a) in args.indexed
+      bargs .= push(Arg(RParam(i), exprL(!lx, a)))
+    for (i, g) in keyGivens(lx, c).indexed
+      bargs .= push(Arg(RGiven(i), givenE(!lx, g, at)))
+    return Expr(at, c.ty, ECall(FEntry(c.ref, e.name, c.tys), bargs, xs,
+      rest))
+  if e.what == WRefine then
+    // `Port(80)`: the check of a refinement
+    var rargs: List<Arg> = []
+    for (i, a) in args.indexed
+      rargs .= push(Arg(RParam(i), exprL(!lx, a)))
+    let made = Expr(at, c.ty, ECall(FEntry(c.ref, entryName(lx, c.ref), []),
+      rargs, xs, rest))
+    // a constant: compile time checks it
+    return if xs.isEmpty then Expr(at, c.ty, EComptime(made)) else made
+  if e.what == WData then
+    // `T.from(x)`
+    var fargs: List<Arg> = []
+    for (i, a) in args.indexed
+      fargs .= push(Arg(RParam(i), exprL(!lx, a)))
+    return Expr(at, c.ty, ECall(FEntry(c.ref, e.name + ".from", []), fargs,
+      xs, rest))
+  let ps = paramsOf(lx, c.ref)
+  var restAt = -1
+  for (i, p) in ps.indexed
+    if p.rest then restAt = i
+  let opens = e.what == WOp
+    or e.what == WMember
+    and (places.has(-2) or not check.isIfaceOp(lx.db, e))
+  let answers = keepsScope(lx, c.ref)
+  // the arguments as written, in order; the
+  // elements of a rest list are gathered where the
+  // first stands
+  var out: List<Arg> = []
+  var taken: List<Bool> = ps.map(p => false)
+  var restItems: List<(Expr, Bool)> = []
+  var restSlot = -1
+  for (i, a) in args.indexed
+    let k = if i < places.size then places[i] else -1
+    var spread = false
+    var a2 = a
+    match a.kind
+      KForm(w, parts, _) =>
+        if w == ".." and parts.size == 1 then
+          spread = true
+          a2 = parts[0]
+      _ => ()
+    var v = exprL(!lx, a2)
+    // a block given to an operation runs under the
+    // handlers in force here
+    if (opens or answers) and k >= 0 and k < ps.size and not spread
+        and openEffects(lx, ps[k].ty) then
+      v = scopedL(!lx, v, if answers then 2 else 0)
+    if k == -2 then out .= push(Arg(RRecv, v))
+    else if k == -3 then out .= push(Arg(RSelf, v))
+    // an argument of the `...` of a function of C
+    else if k >= ps.size and e.variadic then out .= push(Arg(RParam(k), v))
+    else if k < 0 or k >= ps.size then out .= push(Arg(RRun, v))
+    else if k == restAt then
+      if restSlot < 0 then
+        restSlot = out.size
+        out .= push(Arg(RParam(k), v))
+      restItems .= push((v, spread))
+    else
+      taken = taken with [k: true]
+      out .= push(Arg(RParam(k), v))
+  if restSlot >= 0 then
+    let lt = if restAt < ps.size then listOfTy(lx, ps[restAt].ty) else YHole
+    out = out with [restSlot: Arg(RParam(restAt), Expr(at, lt,
+      restList(restItems, lt, at)))]
+    taken = taken with [restAt: true]
+  // a parameter left out: its default, or an empty
+  // rest list
+  for (i, p) in ps.indexed
+    if taken[i] then continue
+    if i == restAt then
+      let lt = listOfTy(lx, p.ty)
+      out .= push(Arg(RParam(i), Expr(at, lt, EList([]))))
+    else if p.hasDefault and p.site then
+      out .= push(Arg(RParam(i), siteE(lx, at)))
+    else if p.hasDefault then
+      var gs: List<Expr> = []
+      for d in c.defaults
+        if d.param == i then
+          for g in d.givens
+            gs .= push(givenE(!lx, g, at))
+      // the field of a generic type: at the types
+      // of this call, so that its count is known
+      var t = p.ty
+      if e.what == WCase then
+        t = check.subst(t, allTypeVars(lx, c.ref).map(v => v.name), c.tys)
+      out .= push(Arg(RParam(i), Expr(at, t, EDefault(c.ref,
+        entryName(lx, c.ref), i, gs))))
+  out = condArgs(!lx, c.ref, out)
+  // an operation of an interface: the given of
+  // `Self` is the callee, called directly. A value of
+  // the interface answers itself
+  if not places.has(-2) and e.what == WMember and check.isIfaceOp(lx.db, e) then
+    if c.givens.isEmpty then
+      return unsupported(!lx, "an operation of an interface with no given",
+        at, c.ty)
+    let g = c.givens[0]
+    let more = hiddenArgs(!lx, c.ref, c.givens.drop(1),
+      ownTys(lx, c.ref, c.tys), at)
+    let callee2 = FGiven(givenOf(!lx, g, at), tyText(lx, g.goal), c.ref,
+      e.name)
+    return Expr(at, c.ty, ECall(callee2, out + more, xs, rest))
+  if e.what == WOp then
+    let more = hiddenArgs(!lx, c.ref, c.givens,
+      ownTys(lx, c.ref, c.tys), at)
+    return Expr(at, c.ty, ECall(FOp(c.ref, entryName(lx, c.ref)),
+      out + more, xs, rest))
+  if isForeign(lx, e) then return foreignL(!lx, c.ref, out, c.ty, at)
+  if check.isItemFn(e) and not c.tys.isEmpty then
+    if itemL(!lx, e.name, c.tys[0], out, c.ty, at) is Some(x) then return x
+  var hidden = hiddenArgs(!lx, c.ref, c.givens, c.tys, at)
+  // the default of a field of a generic type takes
+  // the descriptors; the constructor does not
+  if e.what == WCase and ps.indexed.any(ip => not taken[ip.0]
+      and ip.1.hasDefault and not ip.1.site) then
+    hidden = hidden + varArgs(!lx, c.ref, c.tys, at)
+  if not e.tvars.any(v => check.isPackName(v.name)) then
+    return Expr(at, c.ty, ECall(FEntry(c.ref, entryName(lx, c.ref), c.tys),
+      out + hidden, xs, rest))
+  // a pack of types: the callee sees each function
+  // over it with one parameter, the pack
+  var packed: List<Arg> = []
+  for a in out
+    match a.role
+      RParam(k) => packed .= push(if k < ps.size and overPack(ps[k].ty)
+        then Arg(a.role, packedFn(!lx, a.value, true)) else a)
+      _ => packed .= push(a)
+  let call = Expr(at, c.ty, ECall(FEntry(c.ref, entryName(lx, c.ref), c.tys),
+    packed + hidden, xs, rest))
+  if overPack(e.result) then packedFn(!lx, call, false) else call
+
+// Whether a type of a signature is a function over
+// a pack of types, `(..P) -> T`.
+fn overPack(t: Ty): Bool =
+  match check.stripMarks(t)
+    YFn([YVar(n, _)], _, _, _, _) => check.isPackName(n)
+    _ => false
+
+// A function of the parameters `a, b` as one of the
+// pack `(a, b)`, or back: a lambda that passes them
+// on, and every exit with them. A function over a
+// pack of the declaration around is one already. A
+// pack of one is its one value, as a tuple of one
+// type is that type in native code.
+fn packedFn(lx: !LX, f: Expr, gather: Bool): Expr =
+  let at = f.at
+  let (ps, res, row, keep, u) = match expandTy(lx, f.ty)
+    YFn(ps, res, row, k, u) => (ps, res, row, k, u)
+    _ => return f
+  match ps
+    [YVar(n, _)] => if check.isPackName(n) then return f
+    _ => ()
+  let pack: Ty = if ps.isEmpty then YUnit
+    else if ps.size == 1 then ps[0]
+    else YTuple(ps)
+  let m0 = mark(lx)
+  let fname = bindLocal(!lx, "$fn", LLet)
+  lx.depth += 1
+  let fv = Expr(at, f.ty, ELocal(Local(fname, LLet, true), false))
+  let (xs, _) = callExits(row)
+  let row2 = row with (rests: ["R"])
+  var lps: List<Param> = []
+  var args: List<Arg> = []
+  if gather then
+    let p = bindLocal(!lx, "$pack", LParam)
+    lps .= push(Param(p, pack, LParam))
+    for (i, t) in ps.indexed
+      let pv = Expr(at, pack, ELocal(Local(p, LParam, false), false))
+      let v = if ps.size == 1 then Expr(at, t, pv.kind)
+        else Expr(at, t, EField(pv, "{i}"))
+      args .= push(Arg(RParam(i), v))
+  else
+    var items: List<Expr> = []
+    for t in ps
+      let p = bindLocal(!lx, "$a", LParam)
+      lps .= push(Param(p, t, LParam))
+      items .= push(Expr(at, t, ELocal(Local(p, LParam, false), false)))
+    let pv = if items.isEmpty then EUnit
+      else if items.size == 1 then items[0].kind
+      else ETuple(items)
+    args .= push(Arg(RParam(0), Expr(at, pack, pv)))
+  let body = Expr(at, res, ECall(FValue(fv), args, xs, true))
+  lx.depth -= 1
+  leave(!lx, m0)
+  let one: List<Ty> = if gather then [pack] else ps
+  let lt = YFn(one, res, row2, keep, u)
+  let pat = Pat(at, f.ty, PName(fname))
+  Expr(at, lt, EBlock([Stmt(at, SLet(pat, f)),
+    Stmt(at, SExpr(Expr(at, lt, ELambda(lps, body, false))))]))
+
+// The gathered elements of a rest list: a run of
+// elements is a list, a spread `..xs` is its list,
+// and the parts are joined.
+fn restList(items: List<(Expr, Bool)>, lt: Ty, at: Int): ExprKind =
+  var parts: List<Expr> = []
+  var cur: List<Expr> = []
+  for (v, spread) in items
+    if spread then
+      if not cur.isEmpty then
+        parts .= push(Expr(at, lt, EList(cur)))
+        cur = []
+      parts .= push(v)
+    else cur .= push(v)
+  if not cur.isEmpty or parts.isEmpty then
+    parts .= push(Expr(at, lt, EList(cur)))
+  if parts.size == 1 then return parts[0].kind
+  var acc = parts[0]
+  for p in parts.drop(1)
+    acc = Expr(at, lt, EPrim("lcat", [acc, p]))
+  acc.kind
+
+/// The parameters of an entry as a call
+/// fills them: the fields of a case, else
+/// its parameters.
+pub fn paramsOf(lx: LX, id: Int): List<PInfo> =
+  let e = entryOf(lx, id)
+  if e.what == WCase then
+    return e.fields.map(f => PInfo(f.name, f.ty, true, false, f.hasDefault,
+      f.at))
+  e.params
+
+/// The exits of a call of a value of a
+/// function type.
+pub fn valueExits(lx: LX, t: Ty): (List<Str>, Bool) =
+  match expandTy(lx, t)
+    YFn(_, _, row, _, _) => callExits(row)
+    YBlock(_, row, _, _) => callExits(row)
+    _ => ([], false)
+
+/// `callSite()` as the default of a parameter
+/// a call leaves out: `Site(file, line, column,
+/// function, id)` of the call, its id the
+/// call's offset.
+pub fn siteE(lx: LX, at: Int): Expr =
+  var sid = -1
+  for (k, e) in lx.db.entries.indexed
+    if e.what == WCase and e.name == "Site" and e.module == 0 then sid = k
+  if sid < 0 then return Expr(at, YHole, EUnsupported("`callSite()`"))
+  let f = lx.db.files[lx.fi]
+  let lc = source.lineCol(f.src, at)
+  let t = YNamed(lx.db.entries[sid].parent, [], -1, check.emptyRow())
+  let it = lx.db.entries[sid].fields[1].ty
+  let args = [
+    Arg(RParam(0), Expr(at, lx.strTy, EStr(f.path))),
+    Arg(RParam(1), Expr(at, it, ELit("int", "{lc.line}"))),
+    Arg(RParam(2), Expr(at, it, ELit("int", "{lc.col}"))),
+    Arg(RParam(3), Expr(at, lx.strTy, EStr(lx.fnName))),
+    Arg(RParam(4), Expr(at, it, ELit("int", "{at}")))]
+  Expr(at, t, ECall(FEntry(sid, "Site", []), args, [], false))
