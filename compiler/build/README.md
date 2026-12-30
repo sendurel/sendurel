@@ -205,6 +205,49 @@ Two indexes let a build skip the checker:
 
 A file is known by the hash of its text, a folder by the names in it, from the folder of each file up to its package's root, so a new file or module is seen. A unit whose files call `embed` has no index.
 
+## The start of the interpreter
+
+The cache keeps the core library ready for a run
+on the interpreter, so `sndl eval` neither reads
+the bodies of core nor lowers it:
+
+```
+<cache>/start/<k0k1>/<key>
+```
+
+The key is a hash of the compiler, the target,
+the working folder and the folder of the standard
+library. An entry holds the surface of core with
+its hash, the forms of core after compile time,
+as binary forms, the names `@when` gave, and the
+files and folders the check of core read. It is
+read while none of those changed.
+
+```
+pub data Start = (
+  core: List<check.SurfaceFile>,
+  hash: Str,
+  ready: eval.Ready)
+
+pub fn keptStart(o: Options): Option<Start>
+    needs Fs, Clock
+pub fn keepStart(o: Options, db: check.Db,
+    ct: eval.Compiled)
+    needs Fs, Clock
+pub fn surfaceHash(
+    files: List<check.SurfaceFile>): Str
+```
+
+- `keptStart` reads the entry, or gives `None`.
+- `keepStart` writes it after a run that checked
+  core from its files. It writes none for a
+  table that read core by its surface, and none
+  when core is the unit.
+- `surfaceHash` is the hash of a surface.
+
+The forms of core do not depend on the program,
+since core is the first module of every table.
+
 ## Ready-built files
 
 A toolchain can carry the first entries of the cache, so the first build on a machine does not make them:

@@ -54,6 +54,8 @@ sndl eval src/app/main.sndl -- in.txt
 sndl eval -e '[1, 2].map(x => x * 2)'
 ```
 
+The first `sndl eval` on a machine keeps the core library ready in the cache: its surface, and its form after compile time. A later one reads them, and neither reads the bodies of core nor lowers it. `--times` writes on stderr how long each part of the start took.
+
 **The debugger** is planned. `sndl debug` runs the program in the interpreter of the sequent form and speaks the Debug Adapter Protocol to the editor. This is the first debugger: the interpreter knows every type, handler and task. Debug data for native code comes after it: DWARF on Linux, and on Windows CodeView records in the objects, from which the linker writes a `.pdb` file beside the program.
 
 **The model of a declaration.** `sndl doc --json` writes one model of every declaration: its name, signature, effects, exits and doc comment. The document site, the editor and `sndl doc` itself read it. It comes in version 0.2, and its format may change with any release until version 1.0. The fields are not designed.
@@ -217,7 +219,7 @@ out/
 - A package comes from a git tag or commit, or a local path. The registry is planned, with private registries and mirrors.
 - Package names carry their owner, as in `acme/billing`, which limits name squatting and look-alike names.
 - A published version will never change. `yank` hides a release from new resolutions without removing it.
-- The cache is addressed by content and shared between projects. It is one folder per user: the one the setting `cache.dir` names, else `$XDG_CACHE_HOME/sndl` or `~/.cache/sndl` on Linux, `~/Library/Caches/sndl` on macOS and `%LOCALAPPDATA%\sndl\cache` on Windows. It holds a native object for each module, keyed by the compiler, the target, the surfaces the module reads and its own code, so a change inside a body builds one object again. It also holds the form of each module, so a build lowers again only the modules whose source, or the source of a module they read, changed; a mark for each module of a dependency that the checker found right; and an index of each build, so a build with no change links the last one's objects and checks nothing. Past the size `cache.max-size` gives, 2 GB unless set, a build removes the entries used longest ago. `--no-cache` builds without it. A registry or a team cache that serves compiled objects, keyed by compiler version, target and flags, is planned.
+- The cache is addressed by content and shared between projects. It is one folder per user: the one the setting `cache.dir` names, else `$XDG_CACHE_HOME/sndl` or `~/.cache/sndl` on Linux, `~/Library/Caches/sndl` on macOS and `%LOCALAPPDATA%\sndl\cache` on Windows. It holds a native object for each module, keyed by the compiler, the target, the surfaces the module reads and its own code, so a change inside a body builds one object again. It also holds the form of each module, so a build lowers again only the modules whose source, or the source of a module they read, changed; a mark for each module of a dependency that the checker found right; and an index of each build, so a build with no change links the last one's objects and checks nothing; and the core library ready for `sndl eval`. Past the size `cache.max-size` gives, 2 GB unless set, a build removes the entries used longest ago. `--no-cache` builds without it. A registry or a team cache that serves compiled objects, keyed by compiler version, target and flags, is planned.
 
 **Adding a dependency**
 
