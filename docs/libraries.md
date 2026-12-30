@@ -56,7 +56,7 @@ The group `ext`: official packages that are useful to many programs but not to m
 | [cbor](../ext/cbor/README.md) | CBOR, a binary data format: data types, tags, sorted keys |
 | [collections](../ext/collections/README.md) | Search trees, heaps, range structures, caches, spatial indexes, sketches |
 | [color](../ext/color/README.md) | Colors: CSS text, color spaces, mixing, gamuts, difference, contrast by WCAG |
-| [diff](../ext/diff/README.md) | The differences of two texts or lists, and patches |
+| [diff](../ext/diff/README.md) | The differences of two texts or lists, patches, and the merge of three |
 | [emoji](../ext/emoji/README.md) | Emoji by name, by short code and in a text |
 | [glob](../ext/glob/README.md) | File patterns, walking a folder, `.gitignore` rules |
 | [graphs](../ext/graphs/README.md) | Strong components, paths with costs below zero, spanning trees, flow and cuts |
