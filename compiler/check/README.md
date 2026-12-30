@@ -606,7 +606,7 @@ The page is that of the reference.
 | U07 | a resource captured by a kept function or an object | [Resources][res] |
 | U08 | a resource bound with `let` or `var` | [Resources][res] |
 | U09 | a resource that is dropped | [Resources][res] |
-| U10 | one value lent or passed in-out twice in one call | [State and borrowing][bor] |
+| U10 | one place lent or passed in-out twice in one call, or used by a function of the call | [State and borrowing][bor] |
 | U11 | a borrow, a unique type or a resource for a type variable that does not take it, at a call | [State and borrowing][bor] |
 | U12 | a `become` that is not the last thing its function does, or that lends a local | [Blocks][blk] |
 | U13 | a `close` that leaves a captured resource open | [Resources][res] |
@@ -1031,16 +1031,23 @@ may lend:
   element of a loop, a function, a parameter of a
   lambda.
 - U10: two values lent in one call reach no common
-  state, nor does the function called.
-- U21: a borrow with a name holds its place from its
-  `let` to its last use (`holdsOf`, ureach.sndl). A
-  change of the place, or of what holds it, is
+  state, nor does the function called. A use of a
+  local has the way to the part that is used
+  (`uSteps`, urec.sndl), so two places that part at
+  a field before any index do not meet: a lambda, a
+  block or a local function of a call may use the
+  fields that the call does not hold (`usesPlace`).
+- U21: a borrow with a name, `let c = &s.child`,
+  holds its place from its `let` to its last use
+  (`holdsOf`, ureach.sndl). A change or a move of
+  the place, of what holds it or of a part of it is
   refused when the body can come from it to a use
   (`usedAfterEvent`): the other arms of its
   alternatives are skipped, a `return` ends the
   way, and the end of a loop around a use stands
   for the next round. A change in a local function
-  runs where the function is used.
+  runs where the function is used. Through a slice
+  an item may be stored.
 - U04: a kept function or a clause of an object
   gives away nothing that it captured.
 
