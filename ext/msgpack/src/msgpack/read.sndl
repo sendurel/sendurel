@@ -1,0 +1,245 @@
+// ext/msgpack/src/msgpack/read.sndl
+// Reading MessagePack. The bytes may come from
+// anyone: a count is compared with the bytes
+// that are left before it is used, and the
+// depth has a limit.
+
+import std/core.text { decode as utf8 }
+
+/// How deep arrays and maps may nest.
+pub let maxDepth: Int = 128
+
+fn wrong(at: Int, message: Str): Never
+    | bad: ParseError =
+  exit bad(Invalid(message, at))
+
+fn endsEarly(b: Bytes): Never
+    | bad: ParseError =
+  wrong(b.size, "the bytes end early")
+
+// the next `width` bytes as a number with no
+// sign, the highest first. Eight bytes fill all
+// 64 bits of the Int
+fn word(b: Bytes, at: !Int, width: Int): Int
+    | bad: ParseError =
+  if b.size - at < width then endsEarly(b)
+  var n = 0
+  for i in at..at + width
+    n = (n << 8) | b[i].toInt
+  at += width
+  n
+
+// the same number with a sign
+fn signed(b: Bytes, at: !Int, width: Int): Int
+    | bad: ParseError =
+  let shift = 64 - 8 * width
+  (word(b, !at, width) << shift) >> shift
+
+// a run of `n` bytes. A length has 32 bits at
+// most, so it is never below zero
+fn run(b: Bytes, at: !Int, n: Int): Bytes
+    | bad: ParseError =
+  if n > b.size - at then endsEarly(b)
+  let from = at
+  at = from + n
+  b[from..from + n]
+
+fn textRun(b: Bytes, at: !Int, n: Int,
+           start: Int): Msgpack
+    | bad: ParseError =
+  let got = run(b, !at, n)
+  Text(utf8(got) orelse
+    wrong(start, "a text is not UTF-8"))
+
+// a count that the bytes left cannot hold is
+// refused before anything is made for it
+fn itemsAt(b: Bytes, at: !Int, n: Int,
+           depth: Int): Msgpack
+    | bad: ParseError =
+  if n > b.size - at then endsEarly(b)
+  var out: List<Msgpack> = []
+  for _ in 0..n
+    out .= push(value(b, !at, depth + 1))
+  Items(out)
+
+fn fieldsAt(b: Bytes, at: !Int, n: Int,
+            depth: Int, start: Int): Msgpack
+    | bad: ParseError =
+  if n > (b.size - at) / 2 then endsEarly(b)
+  var out: List<(Msgpack, Msgpack)> = []
+  for _ in 0..n
+    let k = value(b, !at, depth + 1)
+    let v = value(b, !at, depth + 1)
+    out .= push((k, v))
+  if hasTwice(out) then
+    wrong(start, "a map has the same key twice")
+  Fields(out)
+
+// whether two keys are the same. Few keys are
+// compared with each other, and more are
+// sorted by their bytes
+fn hasTwice(fs: List<(Msgpack, Msgpack)>)
+    : Bool =
+  if fs.size <= 8 then
+    for i in 1..fs.size
+      for j in 0..i
+        if fs[i].0 == fs[j].0 then return true
+    return false
+  var texts: List<Str> = []
+  var others: List<Bytes> = []
+  for (k, _) in fs
+    match k
+      Text(s) => texts .= push(s)
+      _ => others .= push(encode(unsigned(k)))
+  twoSame(texts.sort) or twoSame(others.sort)
+
+// a key with each -0.0 as 0.0, which are one
+// key by `==` and have different bytes
+fn unsigned(k: Msgpack): Msgpack =
+  match k
+    Number(x) => Number(x + 0.0)
+    Items(xs) => Items(xs.map(unsigned))
+    Fields(fs) => Fields(fs.map(((a, b)) =>
+      (unsigned(a), unsigned(b))))
+    _ => k
+
+fn twoSame<T>(sorted: List<T>): Bool
+    needs Eq<T> =
+  for i in 1..sorted.size
+    if sorted[i] == sorted[i - 1] then return true
+  false
+
+fn extensionAt(b: Bytes, at: !Int, n: Int,
+               start: Int): Msgpack
+    | bad: ParseError =
+  let kind = signed(b, !at, 1)
+  if kind != -1 then
+    return Extension(kind, run(b, !at, n))
+  if n > b.size - at then endsEarly(b)
+  match n
+    4 => Stamp(fromUnix(word(b, !at, 4)))
+    8 =>
+      // 30 bits of nanoseconds, 34 of seconds
+      let both = word(b, !at, 8)
+      stampOf((both >> 34) & 0x3FFFFFFF,
+        both & 0x3FFFFFFFF, start)
+    12 =>
+      let nanos = word(b, !at, 4)
+      stampOf(nanos, word(b, !at, 8), start)
+    _ => wrong(start, "a point in time has {n} bytes")
+
+fn stampOf(nanos: Int, seconds: Int,
+           start: Int): Msgpack
+    | bad: ParseError =
+  if nanos > 999_999_999 then
+    wrong(start, "a point in time has more than "
+      + "a second of nanoseconds")
+  Stamp(fromUnix(seconds, nanos))
+
+// one value from `at` on, which is moved past
+// it
+fn value(b: Bytes, at: !Int, depth: Int): Msgpack
+    | bad: ParseError =
+  if at >= b.size then endsEarly(b)
+  if depth > maxDepth then
+    wrong(at, "nested too deep")
+  let start = at
+  let first = b[start].toInt
+  at += 1
+  if first < 0x80 then return Whole(first)
+  if first >= 0xE0 then return Whole(first - 256)
+  if first < 0x90 then
+    return fieldsAt(b, !at, first & 15, depth, start)
+  if first < 0xA0 then
+    return itemsAt(b, !at, first & 15, depth)
+  if first < 0xC0 then
+    return textRun(b, !at, first & 31, start)
+  match first
+    0xC0 => Nil
+    0xC2 => Flag(false)
+    0xC3 => Flag(true)
+    0xC4 => Blob(run(b, !at, word(b, !at, 1)))
+    0xC5 => Blob(run(b, !at, word(b, !at, 2)))
+    0xC6 => Blob(run(b, !at, word(b, !at, 4)))
+    0xC7 => extensionAt(b, !at, word(b, !at, 1), start)
+    0xC8 => extensionAt(b, !at, word(b, !at, 2), start)
+    0xC9 => extensionAt(b, !at, word(b, !at, 4), start)
+    0xCA =>
+      let bits = word(b, !at, 4).toU32
+      Number(f32FromBits(bits).toFloat)
+    0xCB =>
+      let bits = word(b, !at, 8).wrapU64
+      Number(floatFromBits(bits))
+    0xCC => Whole(word(b, !at, 1))
+    0xCD => Whole(word(b, !at, 2))
+    0xCE => Whole(word(b, !at, 4))
+    0xCF =>
+      let n = word(b, !at, 8)
+      if n < 0 then Wide(n.wrapU64) else Whole(n)
+    0xD0 => Whole(signed(b, !at, 1))
+    0xD1 => Whole(signed(b, !at, 2))
+    0xD2 => Whole(signed(b, !at, 4))
+    0xD3 => Whole(signed(b, !at, 8))
+    0xD4 => extensionAt(b, !at, 1, start)
+    0xD5 => extensionAt(b, !at, 2, start)
+    0xD6 => extensionAt(b, !at, 4, start)
+    0xD7 => extensionAt(b, !at, 8, start)
+    0xD8 => extensionAt(b, !at, 16, start)
+    0xD9 => textRun(b, !at, word(b, !at, 1), start)
+    0xDA => textRun(b, !at, word(b, !at, 2), start)
+    0xDB => textRun(b, !at, word(b, !at, 4), start)
+    0xDC => itemsAt(b, !at, word(b, !at, 2), depth)
+    0xDD => itemsAt(b, !at, word(b, !at, 4), depth)
+    0xDE => fieldsAt(b, !at, word(b, !at, 2), depth, start)
+    0xDF => fieldsAt(b, !at, word(b, !at, 4), depth, start)
+    _ => wrong(start,
+      "a first byte that MessagePack does not have")
+
+/// Reads bytes that hold one value.
+///
+/// @param(b) The bytes.
+/// @returns The value.
+/// @exit(bad) The bytes are not MessagePack, a
+///   map has a key twice, or bytes are left
+///   after the value. The error has the offset
+///   of the byte.
+pub fn parse(b: Bytes): Msgpack
+    | bad: ParseError =
+  if b.size == 0 then exit bad(Empty)
+  var at = 0
+  let m = value(b, !at, 1)
+  if at < b.size then
+    wrong(at, "bytes are left after the value")
+  m
+
+/// Reads the value that starts at an index, and
+/// moves the index past it.
+///
+/// @param(b) The bytes.
+/// @param(at) The index of the first byte. It
+///   is the index after the value then, and
+///   stays when `bad` is taken.
+/// @returns The value.
+/// @exit(bad) The bytes are not MessagePack.
+pub fn next(b: Bytes, at: !Int): Msgpack
+    | bad: ParseError =
+  if at < 0 or at > b.size then
+    bug("msgpack.next: {at} is outside {b.size} bytes")
+  var i = at
+  let m = value(b, !i, 1)
+  at = i
+  m
+
+/// Reads bytes that hold values one after
+/// another.
+///
+/// @param(b) The bytes, which may be none.
+/// @returns The values.
+/// @exit(bad) The bytes are not MessagePack.
+pub fn parseAll(b: Bytes): List<Msgpack>
+    | bad: ParseError =
+  var out: List<Msgpack> = []
+  var at = 0
+  while at < b.size
+    out .= push(value(b, !at, 1))
+  out
