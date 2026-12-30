@@ -1,0 +1,530 @@
+// std/compress/src/compress/flate/deflate.sndl
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2010-2014 Rich Geldreich
+//
+// Packing to deflate data (RFC 1951): matches
+// found through a hash of three bytes and its
+// chains, then blocks with the code that
+// makes each smallest: its own Huffman codes,
+// the fixed ones, or the bytes as they are.
+
+// the code of each match length 3 to 258
+let lenCodes: List<Int> = comptime {
+  var t: List<Int> = [0, 0, 0]
+  for len in 3..=258
+    var c = 28
+    while lenBase[c] > len
+      c -= 1
+    t = t + [c]
+  t
+}
+
+// the code of a distance: below 257 by
+// itself, above by its high bits
+let distCodes: List<Int> = comptime {
+  var t: List<Int> = []
+  for i in 0..512
+    let d =
+      if i < 256 then i + 1
+      else ((i - 256) << 7) + 1
+    var c = 29
+    while distBase[c] > d
+      c -= 1
+    t = t + [c]
+  t
+}
+
+fn distCode(d: Int): Int =
+  if d < 257 then distCodes[d - 1]
+  else distCodes[256 + ((d - 1) >> 7)]
+
+// what a level asks of the search: a match
+// this long is good enough to search less,
+// a match this long is not improved on, a
+// match this long ends the search, and the
+// most places to look at
+data Effort = (good: Int, lazy: Int,
+               nice: Int, chain: Int)
+
+fn effortOf(level: Int): Effort =
+  match level
+    1 => Effort(4, 0, 8, 4)
+    2 => Effort(4, 0, 16, 8)
+    3 => Effort(4, 0, 32, 32)
+    4 => Effort(4, 4, 16, 16)
+    5 => Effort(8, 16, 32, 32)
+    6 => Effort(8, 16, 128, 128)
+    7 => Effort(8, 32, 128, 256)
+    8 => Effort(32, 128, 258, 1024)
+    _ => Effort(32, 258, 258, 4096)
+
+let windowSize = 32768
+let windowMask = 32767
+// the most symbols of one block
+let blockSymbols = 32768
+
+// Gives each symbol the length of its code,
+// none longer than `limit`, from how often
+// it is used. At least two symbols get a
+// code, so the code is always complete.
+fn codeLengths(freq: &[Int], n: Int,
+               limit: Int, lens: &[U8]) =
+  var keys: List<Int> = []
+  for s in 0..n
+    lens[s] = 0.toU8
+    if freq[s] > 0 then
+      keys = keys + [(freq[s] << 9) | s]
+  var s = 0
+  while keys.size < 2
+    if freq[s] == 0 then
+      keys = keys + [(1 << 9) | s]
+    s += 1
+  let sorted = keys.sort
+  let m = sorted.size
+  // the tree: leaves 0 to m - 1 in the
+  // order of their weight, then each
+  // joined pair, which also come out in
+  // the order of their weight
+  var weight = Array<Int>(2 * m)
+  var parent = Array<Int>(2 * m)
+  for i in 0..m
+    weight[i] = sorted[i] >> 9
+  var leaf = 0
+  var inner = m
+  var next = m
+  while next < 2 * m - 1
+    var sum = 0
+    for k in 0..2
+      if leaf < m and (inner >= next
+          or weight[leaf] <= weight[inner])
+          then
+        sum += weight[leaf]
+        parent[leaf] = next
+        leaf += 1
+      else
+        sum += weight[inner]
+        parent[inner] = next
+        inner += 1
+    weight[next] = sum
+    next += 1
+  var depth = Array<Int>(2 * m)
+  var count = Array<Int>(limit + 1)
+  var node = 2 * m - 3
+  while node >= 0
+    let d = depth[parent[node]] + 1
+    depth[node] = d
+    if node < m then
+      let l = if d > limit then limit else d
+      count[l] = count[l] + 1
+    node -= 1
+  // too many long codes: shorten the code
+  // space until it fits
+  var total = 0
+  for l in 1..=limit
+    total += count[l] << (limit - l)
+  while total > 1 << limit
+    count[limit] = count[limit] - 1
+    var l = limit - 1
+    while count[l] == 0
+      l -= 1
+    count[l] = count[l] - 1
+    count[l + 1] = count[l + 1] + 2
+    total -= 1
+  // the rarest symbols get the longest
+  var at = 0
+  var l = limit
+  while l >= 1
+    for k in 0..count[l]
+      lens[sorted[at] & 511] = l.toU8
+      at += 1
+    l -= 1
+
+// The code of each symbol from its length,
+// turned around, since the bits of a code go
+// out high bit first.
+fn codesOf(lens: &[U8], n: Int,
+           codes: &[U16]) =
+  var count = Array<Int>(16)
+  for s in 0..n
+    let l = lens[s].toInt
+    count[l] = count[l] + 1
+  count[0] = 0
+  var first = Array<Int>(16)
+  var code = 0
+  for l in 1..16
+    code = (code + count[l - 1]) << 1
+    first[l] = code
+  for s in 0..n
+    let l = lens[s].toInt
+    if l != 0 then
+      var c = first[l]
+      first[l] = c + 1
+      var r = 0
+      for b in 0..l
+        r = (r << 1) | (c & 1)
+        c = c >> 1
+      codes[s] = r.toU16
+
+// Packs `data` from the offset `from` on.
+// The bytes before `from`, at most 32K of
+// them count, are what was packed before:
+// a match may reach into them. With `final`
+// the last block is marked as the last one
+// of the stream. Without it an empty stored
+// block follows, so the result ends at a
+// byte and more may come after it.
+fn pack(data: Bytes, from: Int, level: Int,
+        final: Bool): Bytes =
+  let n = data.size
+  // ---- the bits going out
+  var done = b""
+  // the arrays are no larger than the data
+  // asks for: many small inputs are packed
+  let held = if n < blockSymbols then n + 1
+    else blockSymbols
+  let room = if n < 65536 then n + 64
+    else 65536
+  var buf = Array<U8>(room)
+  var bufAt = 0
+  var bits = 0
+  var nbits = 0
+
+  fn byteOut(b: Int) =
+    if bufAt == room then
+      done = done + Bytes(buf.toList)
+      bufAt = 0
+    buf[bufAt] = b.toU8
+    bufAt += 1
+
+  fn put(v: Int, count: Int) =
+    bits = bits | (v << nbits)
+    nbits += count
+    while nbits >= 8
+      byteOut(bits & 255)
+      bits = bits >> 8
+      nbits -= 8
+
+  fn align() =
+    if nbits > 0 then
+      byteOut(bits & 255)
+      bits = 0
+      nbits = 0
+
+  // the bytes a to b as stored blocks
+  fn storeOut(a: Int, b: Int, last: Bool) =
+    var at = a
+    loop
+      let size =
+        if b - at > 65535 then 65535
+        else b - at
+      let isLast = last and at + size == b
+      put(if isLast then 1 else 0, 3)
+      align()
+      put(size, 16)
+      put(size ^ 0xFFFF, 16)
+      for i in at..at + size
+        byteOut(data[i].toInt)
+      at += size
+      if at == b then break
+
+  if level == 0 then
+    if n > from or final then
+      storeOut(from, n, final)
+    if not final then storeOut(n, n, false)
+    return done + Bytes((&buf[0..bufAt]).toList)
+
+  // ---- the symbols of a block
+  var symLit = Array<U16>(held)
+  var symDist = Array<U16>(held)
+  var symCount = 0
+  var blockAt = from  // its first byte
+  var covered = from  // after its last
+  var litFreq = Array<Int>(288)
+  var distFreq = Array<Int>(32)
+  var litLens = Array<U8>(288)
+  var distLens = Array<U8>(32)
+  var litCodes = Array<U16>(288)
+  var distCodes2 = Array<U16>(32)
+  var clFreq = Array<Int>(19)
+  var clLens = Array<U8>(19)
+  var clCodes = Array<U16>(19)
+  var runSym = Array<U8>(320)
+  var runMore = Array<U8>(320)
+  var allLens = Array<U8>(320)
+
+  fn symbolsOut(ll: &[U8], lc: &[U16],
+                dl: &[U8], dc: &[U16]) =
+    for i in 0..symCount
+      let dist = symDist[i].toInt
+      let lit = symLit[i].toInt
+      if dist == 0 then
+        put(lc[lit].toInt, ll[lit].toInt)
+      else
+        let c = lenCodes[lit]
+        put(lc[257 + c].toInt, ll[257 + c].toInt)
+        put(lit - lenBase[c], lenExtra[c])
+        let d = distCode(dist)
+        put(dc[d].toInt, dl[d].toInt)
+        put(dist - distBase[d], distExtra[d])
+    put(lc[256].toInt, ll[256].toInt)
+
+  // the bits the symbols take with a code
+  fn costOf(ll: &[U8], dl: &[U8]): Int =
+    var cost = 0
+    for s in 0..286
+      cost += litFreq[s] * ll[s].toInt
+      if s > 256 then
+        cost += litFreq[s] * lenExtra[s - 257]
+    for d in 0..30
+      cost += distFreq[d]
+        * (dl[d].toInt + distExtra[d])
+    cost
+
+  fn blockOut(last: Bool) =
+    for s in 0..288
+      litFreq[s] = 0
+    for d in 0..32
+      distFreq[d] = 0
+    for i in 0..symCount
+      let dist = symDist[i].toInt
+      let lit = symLit[i].toInt
+      if dist == 0 then
+        litFreq[lit] = litFreq[lit] + 1
+      else
+        let c = 257 + lenCodes[lit]
+        litFreq[c] = litFreq[c] + 1
+        let d = distCode(dist)
+        distFreq[d] = distFreq[d] + 1
+    litFreq[256] = 1
+    codeLengths(&litFreq, 286, 15, &litLens)
+    codeLengths(&distFreq, 30, 15, &distLens)
+    var nlit = 286
+    while nlit > 257 and litLens[nlit - 1].toInt == 0
+      nlit -= 1
+    var ndist = 30
+    while ndist > 1 and distLens[ndist - 1].toInt == 0
+      ndist -= 1
+    // the lengths of both codes as runs
+    for i in 0..nlit
+      allLens[i] = litLens[i]
+    for i in 0..ndist
+      allLens[nlit + i] = distLens[i]
+    let total = nlit + ndist
+    for i in 0..19
+      clFreq[i] = 0
+    var runs = 0
+    var i = 0
+    while i < total
+      let l = allLens[i].toInt
+      var run = 1
+      while (i + run < total
+          and allLens[i + run].toInt == l)
+        run += 1
+      i += run
+      if l == 0 then
+        while run >= 11
+          let r = if run > 138 then 138 else run
+          runSym[runs] = 18.toU8
+          runMore[runs] = (r - 11).toU8
+          runs += 1
+          run -= r
+        if run >= 3 then
+          runSym[runs] = 17.toU8
+          runMore[runs] = (run - 3).toU8
+          runs += 1
+          run = 0
+      else
+        runSym[runs] = l.toU8
+        runs += 1
+        run -= 1
+        while run >= 3
+          let r = if run > 6 then 6 else run
+          runSym[runs] = 16.toU8
+          runMore[runs] = (r - 3).toU8
+          runs += 1
+          run -= r
+      while run > 0
+        runSym[runs] = l.toU8
+        runs += 1
+        run -= 1
+    for k in 0..runs
+      let s = runSym[k].toInt
+      clFreq[s] = clFreq[s] + 1
+    codeLengths(&clFreq, 19, 7, &clLens)
+    var ncl = 19
+    while (ncl > 4
+        and clLens[clOrder[ncl - 1]].toInt == 0)
+      ncl -= 1
+    var ownCost = 3 + 14 + 3 * ncl
+      + costOf(&litLens, &distLens)
+    for s in 0..19
+      ownCost += clFreq[s] * clLens[s].toInt
+    ownCost += 2 * clFreq[16] + 3 * clFreq[17]
+      + 7 * clFreq[18]
+    // the same symbols with the fixed codes
+    var fixLit = Array<U8>(288)
+    var fixDist = Array<U8>(32)
+    for s in 0..288
+      fixLit[s] =
+        (if s < 144 then 8 else if s < 256 then 9
+          else if s < 280 then 7 else 8).toU8
+    for d in 0..30
+      fixDist[d] = 5.toU8
+    let fixCost = 3 + costOf(&fixLit, &fixDist)
+    let size = covered - blockAt
+    let storeCost =
+      ((size + 65534) / 65535) * 40 + 8 * size + 7
+    if size > 0 and storeCost < ownCost
+        and storeCost < fixCost then
+      storeOut(blockAt, covered, last)
+    else if fixCost <= ownCost then
+      var fixCodes = Array<U16>(288)
+      var fixDistCodes = Array<U16>(32)
+      codesOf(&fixLit, 288, &fixCodes)
+      codesOf(&fixDist, 30, &fixDistCodes)
+      put(if last then 3 else 2, 3)
+      symbolsOut(&fixLit, &fixCodes,
+        &fixDist, &fixDistCodes)
+    else
+      codesOf(&litLens, 286, &litCodes)
+      codesOf(&distLens, 30, &distCodes2)
+      codesOf(&clLens, 19, &clCodes)
+      put(if last then 5 else 4, 3)
+      put(nlit - 257, 5)
+      put(ndist - 1, 5)
+      put(ncl - 4, 4)
+      for k in 0..ncl
+        put(clLens[clOrder[k]].toInt, 3)
+      for k in 0..runs
+        let s = runSym[k].toInt
+        put(clCodes[s].toInt, clLens[s].toInt)
+        if s == 16 then
+          put(runMore[k].toInt, 2)
+        else if s == 17 then
+          put(runMore[k].toInt, 3)
+        else if s == 18 then
+          put(runMore[k].toInt, 7)
+      symbolsOut(&litLens, &litCodes,
+        &distLens, &distCodes2)
+    symCount = 0
+    blockAt = covered
+
+  fn emit(lit: Int, dist: Int) =
+    symLit[symCount] = lit.toU16
+    symDist[symCount] = dist.toU16
+    symCount += 1
+    covered += if dist == 0 then 1 else lit
+    if symCount == blockSymbols then
+      blockOut(false)
+
+  // ---- the search
+  let effort = effortOf(level)
+  // for each hash the last place with it,
+  // and for each place the one before it
+  // with the same hash; both plus one, so
+  // that zero means none
+  var head = Array<Int>(windowSize)
+  var prev = Array<Int>(
+    if n < windowSize then n else windowSize)
+
+  fn insert(at: Int) =
+    if at + 3 <= n then
+      let h = ((data[at].toInt << 10)
+        ^ (data[at + 1].toInt << 5)
+        ^ data[at + 2].toInt) & windowMask
+      prev[at & windowMask] = head[h]
+      head[h] = at + 1
+
+  var bestLen = 0
+  var bestDist = 0
+
+  // the longest match at `at` that is
+  // longer than `floor`
+  fn search(at: Int, floor: Int) =
+    bestLen = floor
+    bestDist = 0
+    if at + 3 > n then return
+    let most = if n - at > 258 then 258 else n - at
+    let h = ((data[at].toInt << 10)
+      ^ (data[at + 1].toInt << 5)
+      ^ data[at + 2].toInt) & windowMask
+    var chain =
+      if floor >= effort.good
+          then effort.chain >> 2 else effort.chain
+    var cand = head[h] - 1
+    while cand >= 0 and chain > 0
+      if at - cand > windowSize then return
+      if bestLen < most and data[cand + bestLen]
+          == data[at + bestLen] then
+        var len = 0
+        while (len < most
+            and data[cand + len] == data[at + len])
+          len += 1
+        if len > bestLen then
+          bestLen = len
+          bestDist = at - cand
+          if len >= effort.nice or len == most
+              then return
+      cand = prev[cand & windowMask] - 1
+      chain -= 1
+
+  let histAt =
+    if from > windowSize then from - windowSize
+    else 0
+  for at in histAt..from
+    insert(at)
+
+  var at = from
+  if effort.lazy == 0 then
+    while at < n
+      search(at, 2)
+      if bestDist > 0 then
+        let len = bestLen
+        emit(len, bestDist)
+        for k in at..at + len
+          insert(k)
+        at += len
+      else
+        emit(data[at].toInt, 0)
+        insert(at)
+        at += 1
+  else
+    var waiting = false
+    var prevLen = 2
+    var prevDist = 0
+    while at < n
+      if prevLen < effort.lazy then
+        search(at, 2)
+        // a short match far away costs more
+        // than its three bytes
+        if bestLen == 3 and bestDist > 4096 then
+          bestLen = 2
+          bestDist = 0
+      else
+        bestLen = 2
+        bestDist = 0
+      insert(at)
+      if prevLen >= 3 and bestLen <= prevLen then
+        // the match one byte back wins
+        emit(prevLen, prevDist)
+        let stop = at - 1 + prevLen
+        for k in at + 1..stop
+          insert(k)
+        at = stop
+        waiting = false
+        prevLen = 2
+        prevDist = 0
+      else
+        if waiting then
+          emit(data[at - 1].toInt, 0)
+        waiting = true
+        prevLen = if bestDist > 0 then bestLen else 2
+        prevDist = bestDist
+        at += 1
+    if waiting then
+      emit(data[n - 1].toInt, 0)
+
+  if symCount > 0 or final then blockOut(final)
+  if final then align()
+  else storeOut(n, n, false)
+  done + Bytes((&buf[0..bufAt]).toList)
