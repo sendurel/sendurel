@@ -1,0 +1,205 @@
+// compiler/link/src/link/coff.sndl
+// An ELF object of x64 as a COFF object, so
+// the own linker for Windows takes the objects
+// that the proper compiler writes for Linux.
+// Each section that is loaded becomes a
+// section of COFF; each symbol keeps its name;
+// each relocation becomes one of COFF, its
+// addend written into the bytes it patches.
+
+import sndl/elf
+import sndl/pe
+
+/// Whether the bytes are an ELF file.
+pub fn isElf(b: Bytes): Bool =
+  b.size >= 4 and b[0].toInt == 0x7f and b[1].toInt == 0x45
+    and b[2].toInt == 0x4c and b[3].toInt == 0x46
+
+/// An object for Windows as COFF: read as it
+/// is, or made from an object of ELF.
+pub fn objectFile(b: Bytes): pe.File | bad: Str =
+  if isElf(b) then
+    return coffOf(b) on bad(e) => exit bad(e)
+  pe.read(b) on bad(e) => exit bad(e.text)
+
+// The name and characteristics of COFF for a
+// loaded section of ELF. Data that is read
+// only once relocated goes with the read-only
+// data: the loader of Windows applies the base
+// relocations before it protects the pages.
+fn coffName(name: Str, flags: Int): Str =
+  if flags & 4 != 0 then return ".text"
+  if name == ".bss" or name.startsWith(".bss.") then return ".bss"
+  if name == ".data.rel.ro" or name.startsWith(".data.rel.ro.") then
+    return ".rdata$r"
+  // how to unwind the functions
+  if name.startsWith(".pdata") then return ".pdata"
+  if name == ".xdata" then return ".rdata$x"
+  if flags & 1 == 0 then ".rdata" else ".data"
+
+// The characteristics' bits of an alignment.
+fn alignBits(a: Int): Int =
+  var n = 1
+  var k = 1
+  while k < a and n < 14
+    k = k * 2
+    n += 1
+  n << 20
+
+// The relocations of COFF for ARM64 that are
+// used: an address from the base, a branch, a
+// page, the offset in it for `add` and for
+// memory, and an address.
+let armRva: U16 = 2
+let armBranch: U16 = 3
+let armPageBase: U16 = 4
+let armPageAdd: U16 = 6
+let armPageLoad: U16 = 7
+let armAddr64: U16 = 14
+
+// A relocation of ELF for ARM64 as one of COFF:
+// its kind, and the field that holds addend
+// `a`, or what stops it.
+fn armCoff(kd: Int, a: Int): (U16, Int) | bad: Str =
+  if kd == akCall26 or kd == akJump26 then
+    if a != 0 then exit bad("a call with an addend")
+    return (armBranch, 0)
+  if a < 0 or a > 4095 then exit bad("an addend of {a}")
+  if kd == akAdrPage then
+    return (armPageBase, ((a & 3) << 29) | ((a >> 2) << 5))
+  let low = lowScale(kd)
+  if low < 0 or kd == akGotLow then
+    exit bad("relocation {kd} of ELF is not taken")
+  if a % (1 << low) != 0 then exit bad("an addend is not aligned")
+  (if kd == akAddLow then armPageAdd else armPageLoad, (a >> low) << 10)
+
+/// The COFF object of an ELF object of x64 or
+/// of ARM64.
+/// Sections that are not loaded are left out.
+/// `R_X86_64_64` becomes `ADDR64`, `PC32` and
+/// `PLT32` become `REL32`, `32` becomes
+/// `ADDR32NB` (from the base), and `GOTPCREL`
+/// becomes `REL32` to the slot `__imp_name`
+/// of an imported name.
+pub fn coffOf(b: Bytes): pe.File | bad: Str =
+  let f = elf.read(b) on bad(e) => exit bad(e.text)
+  let arm = f.machine == elf.emAarch64
+  if f.machine != elf.emX64 and not arm or f.kind != elf.etRel then
+    exit bad("not an ELF object of x64 or ARM64")
+  let syms = elf.symbols(f)
+  // the sections kept, by index of ELF: the
+  // part of COFF, counted from 1, or 0
+  var partOf = List.repeat(0, f.sections.size)
+  var keep: List<Int> = []
+  var si = 0
+  while si < f.sections.size
+    let s = f.sections[si]
+    let fl = bits(s.flags)
+    if fl & 2 != 0 and (s.kind == elf.shtProgbits
+        or s.kind == elf.shtNobits) and bits(s.size) > 0 then
+      keep .= push(si)
+      partOf[si] = keep.size
+    si += 1
+  // a symbol of COFF has 16 bits for the number
+  // of its section; the tables of relocations are
+  // ELF's alone, and get none
+  if keep.size > pe.maxSections then
+    exit bad("an object with {keep.size} sections, too many for Windows")
+  // the symbols: those of ELF but the null one,
+  // the sections' and the files'; a GOTPCREL
+  // adds `__imp_name`
+  var out: List<pe.Symbol> = []
+  var symOf = List.repeat(-1, syms.size)
+  var k = 1
+  while k < syms.size
+    let s = syms[k]
+    if s.kind == elf.sttSection or s.kind == elf.sttFile or s.name == "" then
+      k += 1
+      continue
+    let sec = bits(s.section)
+    let part = if sec > 0 and sec < partOf.size then partOf[sec] else 0
+    if sec > 0 and sec != bits(elf.shnAbs) and part == 0 then
+      k += 1
+      continue
+    let num = if sec == bits(elf.shnAbs) then -1 else part
+    let storage = if s.bind == elf.stbLocal then pe.classStatic
+      else pe.classExternal
+    let kind = if s.kind == elf.sttFunc then 0x20 else 0
+    symOf[k] = out.size
+    out .= push(pe.Symbol(s.name, bits(s.value).wrapU32, num.wrapI32,
+      kind.wrapU16, storage, b""))
+    k += 1
+  // the relocation sections of each section
+  var relas: List<List<Int>> = List.repeat([], f.sections.size)
+  for (ri, r) in f.sections.indexed
+    let to = bits(r.info)
+    if r.kind == elf.shtRela and to >= 0 and to < relas.size then
+      relas[to] = relas[to] + [ri]
+  var imps: Map<Str, Int> = [:]
+  var parts: List<pe.Part> = []
+  for ix in keep
+    let s = f.sections[ix]
+    let fl = bits(s.flags)
+    let name = coffName(s.name, fl)
+    var ch = alignBits(bits(s.align)) | pe.scnRead.toInt
+    if fl & 4 != 0 then
+      ch = ch | pe.scnCode.toInt | pe.scnExecute.toInt
+    else if s.kind == elf.shtNobits then
+      ch = ch | pe.scnBss.toInt | pe.scnWrite.toInt
+    else
+      ch = ch | pe.scnData.toInt
+      if name == ".data" then ch = ch | pe.scnWrite.toInt
+    var data: List<U8> = s.data.toList
+    var rels: List<pe.Reloc> = []
+    // the relocations of this section
+    for ri in relas[ix]
+      for rl in elf.relocations(f, f.sections[ri])
+        let at = bits(rl.offset)
+        let sn = bits(rl.symbol)
+        let a = bits(rl.addend)
+        let kd = bits(rl.kind)
+        if sn <= 0 or sn >= syms.size then
+          exit bad("{s.name}: a relocation names no symbol")
+        var target = symOf[sn]
+        if kd == 9 then
+          // the slot of an imported name
+          let n = "__imp_" + syms[sn].name
+          target = imps.get(n) orelse -1
+          if target < 0 then
+            target = out.size
+            imps = imps with [n: target]
+            out .= push(pe.Symbol(n, 0.wrapU32, 0.wrapI32, 0.wrapU16,
+              pe.classExternal, b""))
+        if target < 0 then
+          exit bad("{s.name}: a relocation names {syms[sn].name}, which is left out")
+        if kd == 1 or kd == akAbs64 then
+          if at + 8 > data.size then exit bad("{s.name}: a relocation is broken")
+          set(!data, at, a, 8)
+          rels .= push(pe.Reloc(at.wrapU32, target.wrapU32,
+            if arm then armAddr64 else pe.relAddr64))
+        else if kd == 2 or kd == 4 or kd == 9 then
+          if at + 4 > data.size then exit bad("{s.name}: a relocation is broken")
+          // COFF counts from the end of the field
+          set(!data, at, a + 4, 4)
+          rels .= push(pe.Reloc(at.wrapU32, target.wrapU32, pe.relRel32))
+        else if not arm and kd == 10 then
+          if at + 4 > data.size then exit bad("{s.name}: a relocation is broken")
+          set(!data, at, a, 4)
+          rels .= push(pe.Reloc(at.wrapU32, target.wrapU32, pe.relAddr32Nb))
+        else if arm and kd == akAbs32 then
+          // an entry of `.pdata`: from the base
+          if at + 4 > data.size then exit bad("{s.name}: a relocation is broken")
+          set(!data, at, a, 4)
+          rels .= push(pe.Reloc(at.wrapU32, target.wrapU32, armRva))
+        else if arm then
+          let (ck, field) = armCoff(kd, a) on bad(t) =>
+            exit bad("{s.name}: {t}")
+          if at + 4 > data.size then exit bad("{s.name}: a relocation is broken")
+          orWord(!data, at, field)
+          rels .= push(pe.Reloc(at.wrapU32, target.wrapU32, ck))
+        else exit bad("{s.name}: relocation {kd} of ELF is not taken")
+    let isBss = s.kind == elf.shtNobits
+    parts .= push(pe.Part(name, ch.wrapU32,
+      if isBss then b"" else Bytes(data),
+      if isBss then bits(s.size).wrapU32 else 0.wrapU32, rels))
+  pe.object(parts, out, if arm then pe.machineArm64 else pe.machineX64)

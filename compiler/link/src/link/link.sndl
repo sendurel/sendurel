@@ -1,0 +1,251 @@
+// compiler/link/src/link/link.sndl
+// Linking a program: the job, and `link`, which
+// has the library's own linker make the program
+// (elfout.sndl, peout.sndl, machoout.sndl). For a
+// link with lld, the inputs lld lacks are made
+// in memory with its arguments: `plan` works it
+// all out and touches nothing, and `link` writes
+// the inputs and runs lld.
+
+import std/fs
+import std/fs { Fs, path }
+import std/io { IoError }
+import std/os { Env, Process }
+
+/// The system a program is linked for.
+pub data Target =
+  | LinuxX64 | LinuxArm64
+  | WindowsX64 | WindowsArm64
+  | MacosArm64
+  derives Eq, Show
+
+/// Whether a target is one of Linux.
+pub fn isLinux(t: Target): Bool =
+  t == LinuxX64 or t == LinuxArm64
+
+/// Whether a target is one of Windows.
+pub fn isWindows(t: Target): Bool =
+  t == WindowsX64 or t == WindowsArm64
+
+/// The name of a target's processor, as the
+/// folder of its musl has it.
+pub fn archName(t: Target): Str =
+  if t == LinuxX64 or t == WindowsX64 then "x64" else "arm64"
+
+/// The C library under a Linux program:
+/// musl, linked into the program, or the
+/// machine's glibc, loaded at run time.
+/// Other targets ignore it.
+pub data Libc = | Musl | Glibc
+  derives Eq, Show
+
+/// What the toolchain carries for a link:
+/// the folder of musl's `libc.a` and start
+/// files, and the names its `libc.a`
+/// defines, read from its index. Only a
+/// link with musl reads it.
+pub data Kit = (musl: Str, muslNames: List<Str>)
+  derives Eq, Show
+
+/// A kit with nothing in it, for a link
+/// that needs none.
+pub let noKit: Kit = Kit("", [])
+
+/// What to link: the target, the objects by
+/// path, the program to write, its entry,
+/// and the size of its stack in bytes. An
+/// entry of "" is `_start` on Linux, the
+/// routine of `linuxStart`; Windows has no
+/// default. A stack of 0 leaves the system's
+/// size. `pie` makes a Linux program that
+/// loads at any address, its relocations
+/// done at the start and their pages then
+/// made read only; its objects must be
+/// position independent. `libc` is the C
+/// library of a Linux program. A program
+/// for macOS is always position
+/// independent, and its imported names are
+/// bound at start in pages then made read
+/// only (chained fixups). `shadow` marks a
+/// program for Windows as one that works with
+/// shadow stacks (`/CETCOMPAT`): Windows then
+/// stops it when a `ret` does not go back to
+/// its call. `home` is the folder of the
+/// toolchain, where musl is looked for, or "".
+/// `foreign` are the functions of C that the
+/// program declares: a name that no object
+/// defines comes from the library it says.
+/// `archives` are the files of the static
+/// libraries that go into a program for Linux,
+/// in the order they are searched. Without
+/// `symbols` a program for Linux or macOS holds
+/// no names of its own functions and data; one
+/// for Windows never does.
+pub data Job = (
+  target: Target,
+  objects: List<Str>,
+  output: Str,
+  entry: Str,
+  stack: Int,
+  pie: Bool,
+  libc: Libc,
+  shadow: Bool = false,
+  home: Str = "",
+  foreign: List<Foreign> = [],
+  archives: List<Str> = [],
+  symbols: Bool = true,
+) derives Eq, Show
+
+/// A static library of a link: the name it has
+/// in a message, as `libz.a`, and its bytes.
+pub data Library = (name: Str, data: Bytes)
+  derives Eq, Show
+
+/// A file that the link reads and that
+/// sndl.link makes: its name in the folder
+/// of the link, and its bytes.
+pub data Input = (name: Str, data: Bytes)
+  derives Eq, Show
+
+/// The work of a link: the inputs to write
+/// into a folder, and the program to run
+/// with its arguments.
+pub data Plan = (
+  inputs: List<Input>,
+  program: Str,
+  args: List<Str>,
+) derives Eq, Show
+
+/// Why a link cannot be done: a text, and
+/// the names that no object and no system
+/// library defines, when that is the reason.
+pub data LinkError = (text: Str, undefined: List<Str>)
+  derives Eq, Show
+
+/// The flavor of lld for a target, its first
+/// argument when it is run by another name.
+pub fn lldFlavor(t: Target): Str =
+  match t
+    LinuxX64 => "gnu"
+    LinuxArm64 => "gnu"
+    WindowsX64 => "link"
+    WindowsArm64 => "link"
+    MacosArm64 => "darwin"
+
+// Marks a file as a program: the owner, the
+// group and the others may run it where they
+// may read it, as `chmod +x` does.
+fn markProgram(file: Str) | io: IoError needs Fs =
+  let p = path(file)
+  fs.setMode(p, fs.mode(p).runnable)
+
+/// Links the job. The program is made by
+/// the library's own linker (`image`).
+/// With the variable `SNDL_LINKER` set to
+/// `lld` it writes the inputs of the
+/// job's plan into the folder
+/// `<output>.link` and runs lld. The
+/// program is the one the variable
+/// `SNDL_LLD` names, given `-flavor`
+/// first, or else `lldName` on the path.
+/// The folder is removed when the link
+/// succeeds.
+pub fn link(job: Job) | bad: LinkError
+    needs Fs, Process, Env =
+  var objects: List<Bytes> = []
+  for o in job.objects
+    let b = fs.readBytes(path(o)) on io(e) =>
+      exit bad(LinkError("{o}: the file cannot be read", []))
+    objects .= push(b)
+  var libs: List<Library> = []
+  for a in job.archives
+    let b = fs.readBytes(path(a)) on io(e) =>
+      exit bad(LinkError("{a}: the file cannot be read", []))
+    libs .= push(Library(fs.name(path(a)), b))
+  // the own linker links unless lld is asked
+  // for
+  let which = variable("LINKER") orelse ""
+  if not libs.isEmpty and (which == "lld" or not isLinux(job.target)) then
+    exit bad(LinkError("a static library is linked only for Linux, and by "
+      + "the tool's own linker, not by lld", []))
+  if isWindows(job.target) and which != "lld" then
+    let b = windowsImage(job, objects) on bad(e) => exit bad(e)
+    fs.writeBytes(path(job.output), b) on io(e) =>
+      exit bad(LinkError("{job.output}: cannot be written", []))
+    // a host of Linux starts a program for
+    // Windows only when it is marked, as WSL
+    // does; a host that keeps no mode needs
+    // no mark
+    markProgram(job.output) on io(e) => ()
+    return
+  if isLinux(job.target) and which != "lld" then
+    var files = noFiles
+    if job.libc == Musl then
+      files = libcFiles(job.pie, archName(job.target), job.home) on bad(e) => exit bad(e)
+    let mapFile = variable("LINK_MAP") orelse ""
+    let (b, m) = linuxLinked(job, objects, files, libs, mapFile != "")
+      on bad(e) => exit bad(e)
+    fs.writeBytes(path(job.output), b) on io(e) =>
+      exit bad(LinkError("{job.output}: cannot be written", []))
+    if mapFile != "" then
+      fs.writeText(path(mapFile), m) on io(e) =>
+        exit bad(LinkError("{mapFile}: cannot be written", []))
+    markProgram(job.output) on io(e) =>
+      exit bad(LinkError("{job.output}: cannot be made a program", []))
+    return
+  if job.target == MacosArm64 and which != "lld" then
+    let b = macosImage(job, objects) on bad(e) => exit bad(e)
+    fs.writeBytes(path(job.output), b) on io(e) =>
+      exit bad(LinkError("{job.output}: cannot be written", []))
+    markProgram(job.output) on io(e) => ()
+    return
+  let dir = job.output + ".link"
+  var kit = noKit
+  if isLinux(job.target) and job.libc == Musl then
+    kit = muslKit(archName(job.target), job.home) on bad(e) => exit bad(e)
+  let p = plan(job, objects, dir, kit) on bad(e) => exit bad(e)
+  if not exists(path(dir)) then
+    makeDir(path(dir)) on io(e) =>
+      exit bad(LinkError("{dir}: the folder cannot be made", []))
+  for x in p.inputs
+    fs.writeBytes(path(dir + "/" + x.name), x.data) on io(e) =>
+      exit bad(LinkError("{dir}/{x.name}: cannot be written", []))
+  // a program named by the variable is told
+  // which linker of lld to be
+  var lld = p.program
+  var args = p.args
+  let named = variable("LLD") orelse ""
+  if named != "" then
+    lld = named
+    args = ["-flavor", lldFlavor(job.target)] + args
+  let r = run(lld, ..args, input: b"") on io(e) =>
+    exit bad(LinkError("{lld} did not start. This link takes LLVM's linker: "
+      + "install its package lld, or name the file in SNDL_LLD", []))
+  if r.code != 0 then
+    let text = (r.out.decode orelse "") + (r.err.decode orelse "")
+    exit bad(LinkError("{lld} failed:\n{text}", []))
+  fs.removeAll(path(dir)) on io(e) => ()
+
+/// A variable of the tool by its name with no
+/// prefix, as `HOME` for `SNDL_HOME`. `none`
+/// when it is not set.
+pub fn variable(name: Str): Str | none needs Env =
+  env("SNDL_" + name) on none => exit none
+
+/// The program of a link, as bytes, made by
+/// the library's own linker with no other
+/// tool and no effect. `objects` are the
+/// bytes of the job's objects, in order,
+/// `files` the C library's files for a
+/// static link, and `libs` the static
+/// libraries, which only Linux takes. They
+/// stand for the job's `archives`, which are
+/// not read.
+pub fn image(job: Job, objects: List<Bytes>,
+             files: LibcFiles, libs: List<Library> = [])
+    : Bytes | bad: LinkError =
+  if isLinux(job.target) then
+    linuxImage(job, objects, files, libs) on bad(e) => exit bad(e)
+  else if isWindows(job.target) then
+    windowsImage(job, objects) on bad(e) => exit bad(e)
+  else macosImage(job, objects) on bad(e) => exit bad(e)

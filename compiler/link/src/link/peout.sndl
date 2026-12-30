@@ -1,0 +1,533 @@
+// compiler/link/src/link/peout.sndl
+// The own linker for Windows: COFF objects of
+// x64, or ELF objects taken as COFF (coff.sndl),
+// placed in a console program, with its
+// table of imports, a stub for each imported
+// function that is called by its plain name,
+// and the base relocations that let the
+// program load at any address. The file is
+// written with sndl.pe.
+
+import sndl/pe
+
+// A COFF object of a link. `symOf[r]` is the
+// symbol at record `r` of its table, or -1.
+// `out[s]` is the output section of section
+// `s`, counted from 1, or -1, and `at[s]`
+// its offset there.
+data WObj = (
+  name: Str,
+  file: pe.File,
+  syms: List<pe.Symbol>,
+  symOf: List<Int>,
+  out: List<Int>,
+  at: List<Int>,
+)
+
+// A section of the program, at `rva` from
+// the base.
+data WOut = (
+  name: Str,
+  flags: Int,
+  size: Int,
+  rva: Int,
+  rank: Int,
+)
+
+data WChunk = (out: Int, obj: Int, sec: Int, at: Int)
+
+// Where a name that is not local is: symbol
+// `sym` of object `obj`.
+data WDef = (obj: Int, sym: Int)
+
+let wBase: Int = 0x140000000
+let scnRemove: Int = 0x800
+let scnInfo: Int = 0x200
+let dllHighEntropy: U16 = 0x20
+
+// the bits of a section's characteristics
+// that say what it holds and who may touch it
+let wKeep: Int = 0xe00000e0
+
+fn wRank(name: Str, flags: Int): Int =
+  if flags & 0x20000000 != 0 then return 1
+  if flags & 0x80 != 0 then return 5
+  if flags & 0x80000000 != 0 then return 4
+  if name == ".rdata" then 2 else 3
+
+// The alignment that a section's
+// characteristics ask for: 16 when they
+// name none.
+fn wAlign(flags: Int): Int =
+  let n = (flags >> 20) & 15
+  if n == 0 then 16 else 1 << (n - 1)
+
+// The name of a section up to its `$`: the
+// parts of one output section are named
+// `name$suffix`.
+fn beforeDollar(name: Str): Str =
+  let b = name.bytes
+  var i = 1
+  while i < b.size
+    if b[i].toInt == 0x24 then return name[0..i]
+    i += 1
+  name
+
+// The number in 8 bytes at `at` of a list.
+fn s64(b: List<U8>, at: Int): Int =
+  (s32(b, at) & 0xffffffff) | (s32(b, at + 4) << 32)
+
+// The kind of ELF for the offset in a page that
+// the load or store `w` of ARM64 holds. COFF
+// has one relocation for every size, so the
+// size is read from the instruction: its top
+// two bits, and for 128 bits, where these are
+// 0, the bits of a vector register and of the
+// wide form.
+fn loadKind(w: Int): Int | bad: Str =
+  // one register, with an offset that counts in
+  // its size
+  if w & 0x3b000000 != 0x39000000 then
+    exit bad("the offset in a page is not for a load or a store")
+  let s = w >> 30
+  if w & 0x04800000 == 0x04800000 then
+    if s != 0 then exit bad("a load or a store of no known size")
+    return akLdst128
+  if s == 0 then akLdst8 else if s == 1 then akLdst16
+  else if s == 2 then akLdst32 else akLdst64
+
+// Applies a relocation of COFF for ARM64 to the
+// instruction at `at` of `buf`, which is at `p`
+// in memory: symbol `sv` and the addend that
+// the instruction holds. An instruction that
+// the relocation is not for is refused.
+fn relocateArm(buf: !List<U8>, at: Int, kind: Int, sv: Int, p: Int)
+    | bad: Str =
+  let w = s32(buf, at) & 0xffffffff
+  let imm = (w >> 10) & 4095
+  var k = 0
+  var add = 0
+  var field = 0xfff << 10
+  match kind
+    2 =>
+      set(!buf, at, sv + s32(buf, at), 4)
+      return
+    3 =>
+      if w & 0x7c000000 != 0x14000000 then
+        exit bad("a branch is not at a branch")
+      if w & 0x3ffffff != 0 then exit bad("a call with an addend")
+      k = akCall26
+      field = 0
+    4 =>
+      if w & 0x9f000000 != 0x90000000 then
+        exit bad("a page is not for an adrp")
+      k = akAdrPage
+      add = ((w >> 29) & 3) | ((w >> 3) & 0x1ffffc)
+      if add >= 0x100000 then add -= 0x200000
+      field = (3 << 29) | (0x7ffff << 5)
+    6 =>
+      // an add of a number that is not shifted
+      if w & 0x5fc00000 != 0x11000000 then
+        exit bad("the offset in a page is not for an add")
+      k = akAddLow
+      add = imm
+    7 =>
+      k = loadKind(w) on bad(t) => exit bad(t)
+      add = imm << lowScale(k)
+    17 =>
+      set(!buf, at, sv - (p + 4) + s32(buf, at), 4)
+      return
+    _ => exit bad("relocation {kind} is not handled")
+  let f = armField(k, sv + add, p) on bad(t) => exit bad(t)
+  set(!buf, at, (w - (w & field)) | f, 4)
+
+/// The program of a link for Windows, as
+/// bytes, made with no other tool. `objects`
+/// are the job's objects in order; the
+/// routines object of `windowsStart` goes
+/// first. Each name that no object defines
+/// comes from the table of system names or
+/// from the job's functions of C, and its DLL
+/// is imported.
+pub fn windowsImage(job: Job, objects: List<Bytes>)
+    : Bytes | bad: LinkError =
+  if job.entry == "" then
+    exit bad(LinkError("a program for Windows needs an entry", []))
+  let arm = job.target == WindowsArm64
+  let machine = if arm then pe.machineArm64 else pe.machineX64
+  // the bytes of a stub of an imported function
+  let stubSize = if arm then 16 else 8
+  var all: List<Bytes> = [if arm then windowsStartArm() else windowsStart()]
+  for o in objects
+    all .= push(o)
+  // the objects and the names they define
+  var objs: List<WObj> = []
+  var defs: Map<Str, WDef> = [:]
+  var own: List<Bool> = []
+  var oi = 0
+  while oi < all.size
+    let name = if oi == 0 then "start.obj" else "object {oi}"
+    let f = objectFile(all[oi]) on bad(e) =>
+      exit bad(LinkError("{name}: {e}", []))
+    if f.dos.size > 0 or f.machine != machine then
+      exit bad(LinkError("{name}: not a COFF object of {archName(job.target)}", []))
+    let syms = pe.symbols(f)
+    let recs = pe.recordIndexes(syms)
+    var total = 0
+    if syms.size > 0 then
+      total = recs[syms.size - 1] + 1
+        + syms[syms.size - 1].aux.size / pe.symbolSize
+    var symOf = List.repeat(-1, total)
+    var si = 0
+    while si < syms.size
+      symOf[recs[si]] = si
+      let s = syms[si]
+      if s.storage == pe.classExternal and bits(s.section) != 0 then
+        if defs.has(s.name) then
+          exit bad(LinkError("{s.name} is defined twice", []))
+        defs = defs with [s.name: WDef(oi, si)]
+      else if s.storage == pe.classExternal
+          and bits(s.value) != 0 then
+        exit bad(LinkError("{name}: {s.name} is a common symbol, which is not linked", []))
+      si += 1
+    objs .= push(WObj(name, f, syms, symOf, [], []))
+    own .= push(isElf(all[oi]))
+    oi += 1
+  // what nothing reaches is left out
+  let kept = keptCoff(objs, own, defs,
+    defs.get(job.entry) orelse WDef(-1, 0))
+
+  // the names no object defines: a slot of the
+  // table of imports for `__imp_name`, a stub
+  // for `name`
+  let table = namesOf(job) on bad(e) => exit bad(e)
+  var slotNames: List<Str> = []
+  var stubNames: List<Str> = []
+  var missing: List<Str> = []
+  for (oi, o) in objs.indexed
+    for (si, s) in o.syms.indexed
+      if not kept.used[kept.symAt[oi] + si]
+          or s.storage != pe.classExternal or bits(s.section) != 0
+          or defs.has(s.name) or s.name == "__ImageBase" then
+        continue
+      let plain = not s.name.startsWith("__imp_")
+      let n = if plain then s.name
+        else s.name[6..s.name.byteSize]
+      let known = find(table, n) on none =>
+        if not missing.has(s.name) then missing .= push(s.name)
+        continue
+      if not slotNames.has(n) then slotNames .= push(n)
+      if plain and not stubNames.has(n) then stubNames .= push(n)
+  if missing.size > 0 then
+    exit bad(LinkError("undefined: " + missing.join(", "),
+      missing))
+  var libs: List<pe.Import> = []
+  for s in table
+    if not slotNames.has(s.name) then continue
+    var k = -1
+    var j = 0
+    while j < libs.size
+      if libs[j].dll == s.library then k = j
+      j += 1
+    if k < 0 then libs .= push(pe.Import(s.library, [s.name]))
+    else
+      libs[k] = pe.Import(s.library, libs[k].names.push(s.name))
+
+  // each section into its output section
+  var outs: List<WOut> = []
+  var index: Map<Str, Int> = [:]
+  var chunks: List<WChunk> = []
+  oi = 0
+  while oi < objs.size
+    let o = objs[oi]
+    let n = o.file.sections.size
+    var out = List.repeat(-1, n + 1)
+    var at = List.repeat(0, n + 1)
+    var si = 0
+    while si < n
+      let s = o.file.sections[si]
+      let fl = bits(s.characteristics)
+      let size = if s.data.size > 0 then s.data.size
+        else bits(s.rawSize)
+      if kept.live[kept.secAt[oi] + si] and fl & (scnRemove | scnInfo) == 0
+          and not s.name.startsWith(".debug") and size > 0 then
+        let name = beforeDollar(s.name)
+        var k = index.get(name) orelse -1
+        if k < 0 then
+          k = outs.size
+          outs .= push(WOut(name, fl & wKeep, 0, 0,
+            wRank(name, fl)))
+          index = index with [name: k]
+        let pos = alignUp(outs[k].size, wAlign(fl))
+        out[si + 1] = k
+        at[si + 1] = pos
+        outs[k] = outs[k] with (size: pos + size)
+        chunks .= push(WChunk(k, oi, si, pos))
+      si += 1
+    objs[oi] = o with (out: out, at: at)
+    oi += 1
+  // the stubs go at the end of the code
+  let textAt = index.get(".text") orelse -1
+  if textAt < 0 then
+    exit bad(LinkError("the objects have no code", []))
+  let stubsAt = alignUp(outs[textAt].size, 16)
+  outs[textAt] = outs[textAt] with (
+    size: stubsAt + stubSize * stubNames.size)
+  // the mark for shadow stacks: an entry of the
+  // debug table, then its four bytes, in the
+  // data that is read only
+  let roAt = index.get(".rdata") orelse -1
+  var markAt = -1
+  if job.shadow and not arm and roAt >= 0 then
+    markAt = alignUp(outs[roAt].size, 4)
+    outs[roAt] = outs[roAt] with (size: markAt + pe.debugSize + 4)
+  // the imports and the base relocations are
+  // sections of their own
+  let sized = pe.imports(0, libs)
+  let idataAt = outs.size
+  if libs.size > 0 then
+    outs .= push(WOut(".idata", 0x40000040,
+      sized.data.size, 0, 3))
+
+  // the layout: a new page for each section
+  var order: List<Int> = []
+  var k = 0
+  while k < outs.size
+    order .= push(k)
+    k += 1
+  let ranks = outs
+  order = order.sortBy(x => ranks[x].rank)
+  var rva = 0x1000
+  for x in order
+    outs[x] = outs[x] with (rva: rva)
+    rva = alignUp(rva + outs[x].size, 0x1000)
+  let relocRva = rva
+  var place = List.repeat(0, outs.size)
+  k = 0
+  while k < order.size
+    place[order[k]] = k + 1
+    k += 1
+  let imp = if libs.size > 0
+    then pe.imports(outs[idataAt].rva.wrapU32, libs) else sized
+  let textRva = outs[textAt].rva
+
+  // the address of each symbol, from the base,
+  // whether it moves with the program, and the
+  // place of its output section
+  var vals: List<List<Int>> = []
+  var mvs: List<List<Bool>> = []
+  var secOf: List<List<Int>> = []
+  var missed = ""
+  oi = 0
+  while oi < objs.size
+    let o = objs[oi]
+    var v = List.repeat(0, o.syms.size)
+    var m = List.repeat(true, o.syms.size)
+    var so = List.repeat(0, o.syms.size)
+    var si = 0
+    while si < o.syms.size
+      var s = o.syms[si]
+      var from = o
+      if s.storage == pe.classExternal and bits(s.section) == 0 then
+        let d = defs.get(s.name) orelse WDef(-1, 0)
+        if d.obj >= 0 then
+          from = objs[d.obj]
+          s = from.syms[d.sym]
+        else if s.name == "__ImageBase" then
+          v[si] = 0
+        else if s.name.startsWith("__imp_") then
+          let n = s.name[6..s.name.byteSize]
+          v[si] = bits(pe.slot(imp, n) orelse 0)
+          so[si] = place[idataAt]
+        else
+          let n = stubNames.indexOf(s.name) orelse 0
+          v[si] = textRva + stubsAt + stubSize * n
+          so[si] = place[textAt]
+      let sec = bits(s.section)
+      if sec == -1 then
+        v[si] = bits(s.value)
+        m[si] = false
+      else if sec > 0 then
+        if sec < from.out.size and from.out[sec] >= 0 then
+          v[si] = outs[from.out[sec]].rva + from.at[sec]
+            + bits(s.value)
+          so[si] = place[from.out[sec]]
+        else if s.storage == pe.classExternal and kept.used[kept.symAt[oi] + si] then
+          missed = s.name
+      si += 1
+    vals .= push(v)
+    mvs .= push(m)
+    secOf .= push(so)
+    oi += 1
+  if missed != "" then
+    exit bad(LinkError("{missed} is defined in a section that is left out", []))
+
+  // the bytes of each section, with its
+  // relocations applied
+  var datas: List<Bytes> = List.repeat(b"", outs.size)
+  var based: List<Int> = []
+  k = 0
+  while k < outs.size
+    let u = outs[k]
+    if u.flags & 0x80 != 0 or (libs.size > 0 and k == idataAt) then
+      k += 1
+      continue
+    var buf = List.repeat(0.toU8, u.size)
+    if k == textAt then
+      // a stub: a jump through the slot
+      var j = 0
+      while j < stubNames.size
+        let at = stubsAt + stubSize * j
+        let slot = bits(pe.slot(imp, stubNames[j]) orelse 0)
+        if arm then
+          // adrp x16; ldr x16, [x16]; br x16
+          let page = armField(akAdrPage, slot, u.rva + at) on bad(t) =>
+            exit bad(LinkError("a stub: {t}", []))
+          set(!buf, at, 0x90000010 | page, 4)
+          set(!buf, at + 4, 0xf9400210 | ((slot & 4095) >> 3 << 10), 4)
+          set(!buf, at + 8, 0xd61f0200, 4)
+          j += 1
+          continue
+        buf[at] = 0xff.toU8
+        buf[at + 1] = 0x25.toU8
+        set(!buf, at + 2, slot - (u.rva + at + 6), 4)
+        buf[at + 6] = 0xcc.toU8
+        buf[at + 7] = 0xcc.toU8
+        j += 1
+    for c in chunks
+      if c.out != k then continue
+      let o = objs[c.obj]
+      let s = o.file.sections[c.sec]
+      setBytes(!buf, c.at, s.data)
+      let what = "{o.name}, {s.name}"
+      for r in s.relocations
+        let off = bits(r.offset)
+        let rec = bits(r.symbol)
+        if rec >= o.symOf.size or o.symOf[rec] < 0
+            or off < 0 or off + 4 > s.data.size then
+          exit bad(LinkError("{what}: a relocation is broken", []))
+        let si = o.symOf[rec]
+        let sv = vals[c.obj][si]
+        let p = u.rva + c.at + off
+        let at = c.at + off
+        let kind = bits(r.kind)
+        if arm and kind != 0 and kind != armAddr64.toInt then
+          relocateArm(!buf, at, kind, sv, p) on bad(t) =>
+            exit bad(LinkError("{what}: {t}", []))
+        else if arm and kind != 0 or kind == 1 then
+          if off + 8 > s.data.size then
+            exit bad(LinkError("{what}: a relocation is broken", []))
+          if mvs[c.obj][si] then
+            set(!buf, at, wBase + sv + s64(buf, at), 8)
+            based .= push(p)
+          else set(!buf, at, sv + s64(buf, at), 8)
+        else if kind == 3 then
+          set(!buf, at, sv + s32(buf, at), 4)
+        else if kind >= 4 and kind <= 9 then
+          let v = sv - (p + kind) + s32(buf, at)
+          if v < -0x80000000 or v > 0x7fffffff then
+            exit bad(LinkError("{what}: a call or a reference does not reach", []))
+          set(!buf, at, v, 4)
+        else if kind == 10 then
+          set(!buf, at, secOf[c.obj][si], 2)
+        else if kind == 11 then
+          let sp = secOf[c.obj][si]
+          let start = if sp > 0 then outs[order[sp - 1]].rva else 0
+          set(!buf, at, sv - start + s32(buf, at), 4)
+        else if kind != 0 then
+          exit bad(LinkError("{what}: relocation {kind} is not handled", []))
+    // Windows searches the table of functions
+    // by address
+    datas[k] = if u.name != ".pdata" then Bytes(buf)
+      else if arm then pe.armFunctionTable(pe.readArmFunctions(Bytes(buf)))
+      else pe.functionTable(pe.readFunctions(Bytes(buf)))
+    k += 1
+  if libs.size > 0 then datas[idataAt] = imp.data
+
+  // the base relocations: for each page, the
+  // offsets of the addresses in it
+  let sortedBased = based.sort()
+  var rb: List<U8> = []
+  var i = 0
+  while i < sortedBased.size
+    let pg = sortedBased[i] & (0 - 0x1000)
+    var j = i
+    while j < sortedBased.size and
+        sortedBased[j] & (0 - 0x1000) == pg
+      j += 1
+    let n = j - i
+    put(!rb, pg, 4)
+    put(!rb, 8 + 2 * (n + n % 2), 4)
+    while i < j
+      put(!rb, 0xa000 | (sortedBased[i] - pg), 2)
+      i += 1
+    if n % 2 == 1 then put(!rb, 0, 2)
+
+  // the entry
+  let ed = defs.get(job.entry) orelse WDef(-1, 0)
+  if ed.obj < 0 then
+    exit bad(LinkError("the entry {job.entry} is not defined", [job.entry]))
+  let eo = objs[ed.obj]
+  let es = eo.syms[ed.sym]
+  let esec = bits(es.section)
+  if esec <= 0 or esec >= eo.out.size or eo.out[esec] < 0 then
+    exit bad(LinkError("the entry {job.entry} is in no section", [job.entry]))
+  let entry = outs[eo.out[esec]].rva + eo.at[esec]
+    + bits(es.value)
+
+  // the file
+  var secs: List<pe.Section> = []
+  for x in order
+    let u = outs[x]
+    secs .= push(pe.Section(u.name, b"", u.size.wrapU32,
+      u.rva.wrapU32, 0, 0, 0, 0, 0, u.flags.wrapU32,
+      datas[x], []))
+  var dirs = List.repeat(pe.Dir(0, 0), 16)
+  if libs.size > 0 then
+    dirs[pe.dirImport] = pe.Dir(imp.rva, imp.dirSize)
+    dirs[pe.dirIat] = pe.Dir(imp.iatRva, imp.iatSize)
+  if rb.size > 0 then
+    secs .= push(pe.Section(".reloc", b"", rb.size.wrapU32,
+      relocRva.wrapU32, 0, 0, 0, 0, 0,
+      pe.scnData | pe.scnRead | pe.scnDiscardable,
+      Bytes(rb), []))
+    dirs[pe.dirBaseReloc] = pe.Dir(relocRva.wrapU32,
+      rb.size.wrapU32)
+  let pd = index.get(".pdata") orelse -1
+  if pd >= 0 then
+    dirs[pe.dirException] = pe.Dir(outs[pd].rva.wrapU32,
+      outs[pd].size.wrapU32)
+  if markAt >= 0 then
+    dirs[pe.dirDebug] = pe.Dir((outs[roAt].rva + markAt).wrapU32,
+      pe.debugSize.wrapU32)
+  let stack = if job.stack > 0 then job.stack else 0x100000
+  let opt = pe.emptyOptional() with (
+    magic: pe.magicPe32Plus, entry: entry.wrapU32,
+    baseOfCode: textRva.wrapU32, imageBase: pe.imageBase,
+    sectionAlign: 0x1000, fileAlign: 0x200,
+    majorOs: 6, majorSubsystem: 6,
+    subsystem: pe.subsystemConsole,
+    dllCharacteristics: pe.dllDynamicBase | dllHighEntropy
+    | pe.dllNxCompat | pe.dllTerminalServer,
+    stackReserve: stack.wrapU64,
+    stackCommit: if job.stack > 0 then stack.wrapU64 else 0x1000,
+    heapReserve: 0x100000, heapCommit: 0x1000,
+    dirs: dirs)
+  var file = pe.layout(pe.File(pe.dosHeader(), machine,
+    0, 0, 0, pe.optionalSize.wrapU16,
+    pe.fileExecutable | pe.fileLargeAddress,
+    opt, secs, b"", b"", [], 0))
+  if markAt >= 0 then
+    // the entry also names its bytes by their
+    // place in the file
+    let i = place[roAt] - 1
+    let s = file.sections[i]
+    let at = markAt + pe.debugSize
+    var b = s.data.toList
+    set(!b, markAt + 12, pe.debugMore, 4)
+    set(!b, markAt + 16, 4, 4)
+    set(!b, markAt + 20, outs[roAt].rva + at, 4)
+    set(!b, markAt + 24, bits(s.rawAt) + at, 4)
+    set(!b, at, pe.moreShadowStack, 4)
+    file.sections[i] = s with (data: Bytes(b))
+  pe.write(file)

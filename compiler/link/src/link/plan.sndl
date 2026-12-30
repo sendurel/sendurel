@@ -1,0 +1,238 @@
+// compiler/link/src/link/plan.sndl
+// The command line of lld, for a link with that
+// linker.
+
+import std/os { Env, Process }
+import sndl/elf
+import sndl/macho
+import sndl/pe
+
+/// The program of lld for a target: `ld.lld`,
+/// `lld-link` or `ld64.lld`.
+pub fn lldName(t: Target): Str =
+  match t
+    LinuxX64 => "ld.lld"
+    LinuxArm64 => "ld.lld"
+    WindowsX64 => "lld-link"
+    WindowsArm64 => "lld-link"
+    MacosArm64 => "ld64.lld"
+
+/// The plan of a link. `objects` are the
+/// bytes of the job's objects, in the same
+/// order, and `dir` the folder where the
+/// inputs will be. Each name that no object
+/// defines is looked up among the system's
+/// names (`systemNames`), or for musl among
+/// the names of its `libc.a` in `kit`, and
+/// the stub or import library of each
+/// library needed is made.
+pub fn plan(job: Job, objects: List<Bytes>, dir: Str,
+            kit: Kit): Plan | bad: LinkError =
+  if isWindows(job.target) and job.entry == "" then
+    exit bad(LinkError("a program for Windows needs an entry", []))
+  let musl = isLinux(job.target) and job.libc == Musl
+  if musl and kit.musl == "" then
+    exit bad(LinkError("a link with musl needs its folder: set SNDL_MUSL", []))
+  let start = match job.target
+    LinuxX64 => if musl then muslStart() else linuxStart()
+    LinuxArm64 => if musl then muslStartArm() else linuxStartArm()
+    WindowsX64 => windowsStart()
+    WindowsArm64 => windowsStartArm()
+    MacosArm64 => b""
+  var all: List<Bytes> = []
+  if start.size > 0 then all .= push(start)
+  for o in objects
+    all .= push(o)
+  // the objects of ELF, made ones of Mach-O and
+  // written among the inputs
+  let sep = if dir == "" or dir.endsWith("/") then "" else "/"
+  var objs = job.objects
+  var made: List<Input> = []
+  if job.target == MacosArm64 then
+    for (i, o) in all.indexed
+      if not isElf(o) then continue
+      let m = machoOf(o) on bad(t) =>
+        exit bad(LinkError("{job.objects[i]}: {t}", []))
+      let b = macho.write(m)
+      made .= push(Input("{i}.o", b))
+      objs[i] = "{dir}{sep}{i}.o"
+      all[i] = b
+  let names = undefinedOf(job.target, all)
+    on bad(e) => exit bad(e)
+  let table = namesOf(job) on bad(e) => exit bad(e)
+  // the libraries needed, in the order of the
+  // table, each with its names
+  var libs: List<Str> = []
+  var missing: List<Str> = []
+  var loose = false
+  for n in names
+    if linkerNames.has(n) then continue
+    if musl then
+      if not kit.muslNames.has(n) then missing .= push(n)
+      continue
+    let s = find(table, n) on none =>
+      missing .= push(n)
+      continue
+    if not libs.has(s.library) then libs .= push(s.library)
+    if s.library == "libc.so.6" and s.version == "" then loose = true
+  if missing.size > 0 then
+    exit bad(LinkError("undefined: " + missing.join(", "), missing))
+  libs = ordered(table, withMath(libs, loose))
+  let startName = if isLinux(job.target) then "start.o"
+    else if isWindows(job.target) then "start.obj" else ""
+  var inputs: List<Input> = []
+  if startName != "" then inputs .= push(Input(startName, start))
+  if not musl then
+    for l in libs
+      var chosen: List<SystemName> = []
+      for n in names
+        let s = find(table, n) on none => continue
+        if s.library == l then chosen .= push(s)
+      inputs .= push(library(job.target, l, chosen))
+  let m = if kit.musl.endsWith("/") then kit.musl
+    else kit.musl + "/"
+  var args: List<Str> = []
+  var first: List<Str> = []
+  var last: List<Str> = []
+  let arm = archName(job.target) == "arm64"
+  if isLinux(job.target) then
+    args = ["-o", job.output, "-m",
+      if arm then "aarch64elf" else "elf_x86_64",
+      "--eh-frame-hdr", "-z", "noexecstack",
+      "-z", "relro", "-z", "now", "-e",
+      if job.entry == "" then "_start" else job.entry]
+    if musl then
+      args = args + ["-static"]
+      if job.pie then
+        args = args + ["-pie", "--no-dynamic-linker", "-z", "text"]
+      first = [m + (if job.pie then "rcrt1.o" else "crt1.o"),
+        m + "crti.o"]
+      last = [m + "libc.a", m + "crtn.o"]
+    else
+      args = args + ["--hash-style=gnu", "-dynamic-linker",
+        interpOf(arm)]
+      if job.pie then args = args + ["-pie"]
+    if job.stack > 0 then
+      args = args + ["-z", "stack-size={job.stack}"]
+    if not job.symbols then args = args + ["--strip-all"]
+  else if isWindows(job.target) then
+    args = ["/out:" + job.output, "/entry:" + job.entry,
+      "/subsystem:console", "/nodefaultlib",
+      "/machine:" + archName(job.target), "/Brepro"]
+    if job.stack > 0 then
+      args = args + ["/stack:{job.stack},{job.stack}"]
+    if job.shadow and not arm then args = args + ["/cetcompat"]
+  else
+    args = ["-o", job.output, "-arch", "arm64",
+      "-platform_version", "macos", "11.0", "11.0",
+      "-pie", "-dead_strip", "-fixup_chains"]
+    if job.entry != "" then args = args + ["-e", job.entry]
+    if job.stack > 0 then
+      args = args + ["-stack_size", hex(job.stack)]
+  args = args + first
+  if startName != "" then args = args + [dir + sep + startName]
+  args = args + objs
+  var k = if startName != "" then 1 else 0
+  while k < inputs.size
+    args = args + [dir + sep + inputs[k].name]
+    k += 1
+  args = args + last
+  Plan(inputs + made, lldName(job.target), args)
+
+// the names that lld defines in every
+// program it writes
+let linkerNames: List<Str> = ["__ehdr_start",
+  "_GLOBAL_OFFSET_TABLE_"]
+
+// a number in hexadecimal, as ld64 takes a size
+fn hex(n: Int): Str =
+  let digits = "0123456789abcdef"
+  if n == 0 then return "0x0"
+  var t = ""
+  var x = n
+  while x > 0
+    t = digits[x % 16..x % 16 + 1] + t
+    x = x / 16
+  "0x" + t
+
+// the libraries in the order of the table
+fn ordered(table: List<SystemName>, libs: List<Str>)
+    : List<Str> =
+  var out: List<Str> = []
+  for s in table
+    if libs.has(s.library) and not out.has(s.library) then
+      out .= push(s.library)
+  out
+
+fn find(table: List<SystemName>, name: Str)
+    : SystemName | none =
+  for s in table
+    if s.name == name then return s
+  exit none
+
+// the stub or import library of `lib`
+fn library(t: Target, lib: Str, names: List<SystemName>)
+    : Input =
+  let arm = archName(t) == "arm64"
+  if isLinux(t) then
+    var ex: List<Export> = []
+    for s in names
+      ex .= push(Export(s.name, s.version, elf.sttFunc, 0))
+    return Input(lib, stubLibrary(lib, ex,
+      if arm then elf.emAarch64 else elf.emX64))
+  var ns: List<Str> = []
+  for s in names
+    if not ns.has(s.name) then ns .= push(s.name)
+  if not isWindows(t) then
+    let stub = if lib == cLibrary(t) then "libSystem" else baseName(lib)
+    return Input(stub + ".tbd", textStub(lib, ns))
+  let base = if lib.endsWith(".dll")
+    then lib[0..lib.byteSize - 4] else lib
+  Input(base + ".lib", importLibrary(lib, ns, arm))
+
+/// The names that the objects use and none
+/// of them defines, each once, in the order
+/// first met. On Windows a use of
+/// `__imp_name` counts as a use of `name`. An
+/// object for macOS may be one of ELF.
+pub fn undefinedOf(t: Target, objects: List<Bytes>)
+    : List<Str> | bad: LinkError =
+  var defined: List<Str> = []
+  var used: List<Str> = []
+  var i = 0
+  while i < objects.size
+    // an object for macOS is one of ELF when the
+    // proper compiler wrote it
+    if isLinux(t) or (not isWindows(t) and isElf(objects[i])) then
+      let f = elf.read(objects[i]) on bad(e) =>
+        exit bad(LinkError("object {i + 1}: {e.text}", []))
+      for s in elf.symbols(f)
+        if s.name == "" or s.bind == elf.stbLocal then continue
+        if s.section == elf.shnUndef then
+          if s.bind == elf.stbGlobal then used .= push(s.name)
+        else defined .= push(s.name)
+    else if isWindows(t) then
+      let f = objectFile(objects[i]) on bad(e) =>
+        exit bad(LinkError("object {i + 1}: {e}", []))
+      for s in pe.symbols(f)
+        if s.storage != pe.classExternal then continue
+        if s.section == 0 and s.value == 0 then
+          let n = if s.name.startsWith("__imp_")
+            then s.name[6..s.name.byteSize] else s.name
+          used .= push(n)
+        else defined .= push(s.name)
+    else
+      let f = macho.read(objects[i]) on bad(e) =>
+        exit bad(LinkError("object {i + 1}: {e.text}", []))
+      for s in macho.symbols(f)
+        let k = s.kind
+        if k & macho.nStab != 0.toU8 then continue
+        if k & macho.nExt == 0.toU8 then continue
+        if k & macho.nType == macho.nUndf then
+          used .= push(s.name)
+        else defined .= push(s.name)
+    i += 1
+  var out: List<Str> = []
+  for n in used
+    if not defined.has(n) and not out.has(n) then out .= push(n)
+  out
