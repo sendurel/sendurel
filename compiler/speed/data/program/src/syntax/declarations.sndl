@@ -1,0 +1,783 @@
+// src/syntax/declarations.sndl
+// The declarations of a file. Each declaration
+// node starts with its doc comment (or an absent
+// node) and its head: its annotations and
+// modifiers. Then come its parts, each at a fixed
+// place.
+
+// `@name`, `@file:when`, `@prefix.name` or
+// `@name(args)`.
+fn annotation(r: !Reader): Syntax =
+  var kids = [expect(!r, "@")]
+  var name = [annotationName(!r)]
+  if sees(r, ":") then
+    name .= push(take(!r))
+    name = name + kidsOf(expectName(!r, "an annotation name"))
+  else if (sees(r, ".") and not cur(r).spaced
+      and nameLike(ahead(r, 1)) and not ahead(r, 1).spaced) then
+    // `@cli.flag`: the annotation `flag` of the
+    // module imported with the prefix `cli`
+    name .= push(take(!r))
+    name .= push(annotationName(!r))
+  kids .= push(Node(SynWord, name))
+  if sees(r, "(") and not cur(r).spaced then
+    var args = [take(!r)]
+    let l = intoBrackets(!r)
+    var more = true
+    while more and not sees(r, ")") and not atEnd(r)
+      let at = r.pos
+      args .= push(argument(!r))
+      more = r.pos != at and accept(!r, !args, ",")
+    restoreLayout(!r, l)
+    args .= push(expect(!r, ")", "to close the annotation"))
+    kids .= push(Node(SynAnnotArgs, args))
+  else kids .= push(absent())
+  Node(SynAnnot, kids)
+
+// The name of an annotation. A reserved word may
+// be one: core declares the doc tag `@exit`.
+fn annotationName(r: !Reader): Syntax =
+  if cur(r).kind == Reserved then return take(!r)
+  let n = expectName(!r, "an annotation name")
+  match n
+    Node(SynWord, ks) => ks[0]
+    _ => n
+
+let modifiers: Set<Str> = Set([
+  "pub", "opaque", "open", "resource", "durable", "unique",
+])
+
+fn marksBuiltin(r: Reader, annots: List<Syntax>): Bool =
+  for a in annots
+    if wordText(r, partAt(a, 0)) == "builtin" then return true
+  false
+
+// A declaration, or a statement, at the top.
+fn topItem(r: !Reader): Syntax =
+  let doc = docBefore(!r)
+  var annots: List<Syntax> = []
+  while sees(r, "@")
+    annots .= push(annotation(!r))
+  if (not annots.isEmpty
+      and wordText(r, partAt(annots[0], 0)) == "file:when"
+      and (atEnd(r) or (cur(r).first and annots.size == 1))) then
+    // a file annotation stands alone
+    return Node(SynFileAnnot, doc + annots)
+  var head = annots
+  while (nameLike(cur(r)) and modifiers.has(cur(r).text)
+      and nameLike(ahead(r, 1)))
+    head .= push(word(!r))
+  let wrote = head.size > annots.size
+  let pre = doc + [Node(SynHead, head)]
+  let builtin = marksBuiltin(r, annots)
+  let k1 = ahead(r, 1).kind
+  if sees(r, "fn") then return fnDecl(!r, pre)
+  if seesWord(r, "data") and k1 == Word then
+    return dataDecl(!r, pre, builtin)
+  if (seesWord(r, "codata") or seesWord(r, "effect")) and k1 == Word then
+    return codataDecl(!r, pre)
+  if seesWord(r, "given") and (k1 == Word or seesAt(r, 1, "<")) then
+    return givenDecl(!r, pre, builtin)
+  if sees(r, "import") then return importDecl(!r, pre)
+  if seesWord(r, "alias") then return aliasDecl(!r, pre)
+  if seesWord(r, "annotation") and (k1 == Word or k1 == Reserved) then
+    return annotationDecl(!r, pre)
+  if (seesWord(r, "derive") and k1 == Word
+      and startsUpper(ahead(r, 1).text)) then
+    return deriveDecl(!r, pre)
+  if seesWord(r, "test") and k1 == QuoteOpen then
+    return testDecl(!r, pre)
+  if ((seesWord(r, "extern") or seesWord(r, "export"))
+      and k1 == QuoteOpen) then
+    return externDecl(!r, pre)
+  if sees(r, "let") and builtin then return builtinLet(!r, pre)
+  if sees(r, "let") or sees(r, "var") then
+    return Node(SynTopLet, pre + [statement(!r)])
+  if wrote then
+    failHere(!r, "expected a declaration after the modifiers")
+  Node(SynTopStmt, pre + [statement(!r)])
+
+// `@builtin pub let hostFs: Fs`: a value the
+// compiler supplies has a type and no `=`.
+fn builtinLet(r: !Reader, pre: List<Syntax>): Syntax =
+  var kids = [take(!r)]
+  let name = expectName(!r, "a name")
+  requireLower(!r, name, "a value name")
+  kids .= push(Node(SynNamePat, [name]))
+  if sees(r, ":") then
+    let c = take(!r)
+    kids .= push(Node(SynTyped, [c, typeSyntax(!r)]))
+  else
+    failHere(!r, "expected ':' a value marked @builtin names its type")
+    kids .= push(absent())
+  if sees(r, "=") then
+    failHere(!r,
+      "a value marked @builtin has no `=`: the compiler supplies it")
+  kids .= push(absent())
+  Node(SynTopLet, pre + [Node(SynLet, kids)])
+
+// `: T` as a typed node, or an absent one.
+fn typedPart(r: !Reader): Syntax =
+  if not sees(r, ":") then return absent()
+  let c = take(!r)
+  Node(SynTyped, [c, typeSyntax(!r)])
+
+// The type parameters of a declaration. An
+// interface (`arrow`) may write `=>` once.
+fn typeParams(r: !Reader, arrow: Bool = false): Syntax =
+  if not sees(r, "<") then return Node(SynTypeParams, [])
+  var kids = [take(!r)]
+  var arrowSeen = false
+  var more = true
+  while more and not sees(r, ">") and not atEnd(r)
+    let at = r.pos
+    if sees(r, "..") then
+      let d = take(!r)
+      kids .= push(Node(SynRest, [d, expectName(!r, "a rest variable")]))
+    else
+      // `unique T` takes a unique type, `pinned T`
+      // a pinned one too; `const N: Int` is a
+      // value in a type
+      var v: List<Syntax> = []
+      if ((seesWord(r, "unique") or seesWord(r, "pinned")
+          or seesWord(r, "const"))
+          and ahead(r, 1).kind == Word) then
+        v .= push(take(!r))
+      let n = expectName(!r, "a type variable")
+      requireUpper(!r, n, "a type variable")
+      v .= push(n)
+      v .= push(typedPart(!r))
+      kids .= push(Node(SynTypeVar, v))
+      // `T ..R` after any type parameter
+      if sees(r, "..") and ahead(r, 1).kind == Word then
+        let d = take(!r)
+        kids .= push(Node(SynRest, [d, word(!r)]))
+    if arrow and not arrowSeen and sees(r, "=>") then
+      kids .= push(Node(SynArrow, [take(!r)]))
+      arrowSeen = true
+    else more = r.pos != at and accept(!r, !kids, ",")
+  closeAngle(!r, !kids)
+  Node(SynTypeParams, kids)
+
+fn fnDecl(r: !Reader, pre: List<Syntax>): Syntax =
+  var kids = pre
+  kids .= push(expect(!r, "fn"))
+  refuseReserved(!r)
+  if not nameLike(cur(r)) then
+    failHere(!r, "expected a function name")
+    kids .= push(missing())
+  else
+    var nk = [take(!r)]
+    if (startsUpper(leafText(r, nk[0])) and sees(r, ".")
+        and not cur(r).spaced) then
+      // `fn List.repeat<T>(x: T, n: Int)`
+      nk .= push(take(!r))
+      refuseReserved(!r)
+      if cur(r).kind != Word then
+        failHere(!r, "expected a function name after the type name")
+      else
+        let on = word(!r)
+        requireLower(!r, on, "a function name")
+        nk = nk + kidsOf(on)
+      kids .= push(Node(SynWord, nk))
+    else
+      let n = Node(SynWord, nk)
+      requireLower(!r, n, "a function name")
+      kids .= push(n)
+  kids .= push(typeParams(!r))
+  if sees(r, "(") then kids .= push(params(!r))
+  else if seesName(r) then
+    // a statement function: one parameter, no
+    // parentheses, no default
+    let pn = word(!r)
+    requireLower(!r, pn, "a parameter name")
+    var pk = [pn]
+    if sees(r, ":") then pk .= push(typedPart(!r))
+    else
+      failHere(!r,
+        "expected ':' after the parameter of a statement function")
+      pk .= push(absent())
+    pk .= push(absent())
+    kids .= push(Node(SynStmtParam, [Node(SynParam, pk)]))
+    if sees(r, ":") then
+      failHere(!r,
+        "a statement function gives no value, so it has no result type; " +
+        "its exits follow the parameter")
+  else kids .= push(Node(SynParams, []))
+  kids = kids + signature(!r)
+  if sees(r, "=") then
+    let eq = take(!r)
+    kids .= push(Node(SynBody, [eq, bodyAfter(!r, false)]))
+  else kids .= push(absent())
+  Node(SynFn, kids)
+
+// The result, the exits and the needs:
+// `: T | e1 | e2: E needs A, B`.
+fn signature(r: !Reader): List<Syntax> =
+  let result = typedPart(!r)
+  let exits = exitList(!r)
+  [result, exits, needsList(!r)]
+
+fn exitList(r: !Reader): Syntax =
+  var kids: List<Syntax> = []
+  var more = true
+  while more and sees(r, "|") and not atStop(r)
+    let bar = take(!r)
+    if sees(r, "..") then
+      // `| ..` or `| ..R`
+      let d = take(!r)
+      let rest =
+        if cur(r).kind == Word then Node(SynRest, [d, word(!r)])
+        else Node(SynRest, [d])
+      kids .= push(Node(SynExit, [bar, rest, absent()]))
+    else if cur(r).kind != Word then
+      failHere(!r, "expected an exit name after '|'")
+      kids .= push(Node(SynExit, [bar, missing(), absent()]))
+      more = false
+    else
+      let n = word(!r)
+      checkExitName(!r, n)
+      kids .= push(Node(SynExit, [bar, n, typedPart(!r)]))
+  Node(SynExits, kids)
+
+fn needsList(r: !Reader): Syntax =
+  var kids: List<Syntax> = []
+  if seesWord(r, "needs") and not atStop(r) then
+    kids .= push(take(!r))
+    var more = true
+    while more
+      let at = r.pos
+      if sees(r, "..") then
+        let d = take(!r)
+        kids .= push(Node(SynRest, [d, expectName(!r, "a rest variable")]))
+      else kids .= push(typeSyntax(!r))
+      more = r.pos != at and accept(!r, !kids, ",")
+  Node(SynNeeds, kids)
+
+fn params(r: !Reader): Syntax =
+  var kids = [expect(!r, "(")]
+  let l = intoBrackets(!r)
+  var rests = 0
+  let at0 = here(r)
+  var more = true
+  while more and not sees(r, ")") and not atEnd(r)
+    let at = r.pos
+    let p = param(!r)
+    if isRestParam(p) then rests += 1
+    kids .= push(p)
+    more = r.pos != at and accept(!r, !kids, ",")
+  restoreLayout(!r, l)
+  kids .= push(expect(!r, ")", "to close the parameters"))
+  if rests > 1 then
+    fail(!r, at0, "a function has at most one rest parameter")
+  Node(SynParams, kids)
+
+fn isRestParam(p: Syntax): Bool =
+  match p
+    Node(SynParam, ks) => not ks.isEmpty and isLeaf(ks[0])
+    _ => false
+
+// `name: T = default` or `..name: T`: an optional
+// `..` leaf, then the name, the type and the
+// default.
+fn param(r: !Reader): Syntax =
+  var kids: List<Syntax> = []
+  let rest = sees(r, "..")
+  if rest then kids .= push(take(!r))
+  refuseReserved(!r)
+  if cur(r).kind != Word then
+    failHere(!r, "expected a parameter name")
+    return Node(SynParam, kids + [missing(), absent(), absent()])
+  let n = word(!r)
+  requireLower(!r, n, "a parameter name")
+  kids .= push(n)
+  kids .= push(typedPart(!r))
+  if sees(r, "=") then
+    if rest then
+      failHere(!r,
+        "a rest parameter has no default: no argument gives an empty list")
+    let eq = take(!r)
+    kids .= push(Node(SynDefault, [eq, expr(!r)]))
+  else kids .= push(absent())
+  Node(SynParam, kids)
+
+fn dataDecl(r: !Reader, pre: List<Syntax>, builtin: Bool): Syntax =
+  var kids = pre
+  kids .= push(take(!r))
+  let n = expectName(!r, "a type name")
+  requireUpper(!r, n, "a type name")
+  kids .= push(n)
+  kids .= push(typeParams(!r))
+  // `data ErrorCode: U16 =`: cases with numbers
+  var backing = absent()
+  if sees(r, ":") then
+    let c = take(!r)
+    backing = Node(SynBacking, [c, typeSyntax(!r)])
+  kids .= push(backing)
+  // read so that the checker can refuse it
+  kids .= push(needsList(!r))
+  // `@builtin pub opaque data Regex`: no body
+  if not sees(r, "=") and builtin then
+    if not isAbsent(backing) then
+      failHere(!r, "a type marked @builtin has no backing type")
+    kids .= push(absent())
+    kids .= push(Node(SynDerives, []))
+    return Node(SynData, kids)
+  kids .= push(expect(!r, "=", "after the type name"))
+  var body = absent()
+  if sees(r, "|") then
+    var cases: List<Syntax> = []
+    while sees(r, "|") and (not cur(r).first or cur(r).col > r.col)
+      let doc = docBefore(!r)
+      let bar = take(!r)
+      var c = caseDecl(!r, doc + [bar])
+      if sees(r, "=") then
+        if isAbsent(backing) then
+          failHere(!r,
+            "a case has a number only where the type names a backing type, " +
+            "as `data ErrorCode: U16 =`")
+        var nk = [take(!r)]
+        if sees(r, "-") then nk .= push(take(!r))
+        if cur(r).kind != IntLit then
+          failHere(!r, "the number of a case is a whole number")
+          nk .= push(missing())
+        else nk .= push(Node(SynInt, [take(!r)]))
+        c = replaceLast(c, Node(SynCaseNum, nk))
+      cases .= push(c)
+    body = Node(SynCases, cases)
+  else if not isAbsent(backing) then
+    failHere(!r,
+      "a type with a backing type is a list of cases, each after `|`")
+  else if sees(r, "(") then
+    // a record: one case named as the type
+    body = fieldList(!r)
+  else if (seesName(r) and startsUpper(cur(r).text)
+      and seesAt(r, 1, "(") and not ahead(r, 1).spaced) then
+    body = caseDecl(!r, [absent()])
+  else
+    // a refinement: `data Port = Int where 1 <= it`
+    let t = typeSyntax(!r)
+    if not seesWord(r, "where") then
+      failHere(!r, "expected cases, a record, or a type with `where`")
+      body = Node(SynRefine, [t, missing()])
+    else
+      let w = take(!r)
+      body = Node(SynRefine, [t, w, expr(!r)])
+  kids .= push(body)
+  var derives: List<Syntax> = []
+  if seesWord(r, "derives") and (cur(r).col > r.col or not cur(r).first) then
+    derives .= push(take(!r))
+    var more = true
+    while more
+      let at = r.pos
+      derives .= push(typeSyntax(!r))
+      more = r.pos != at and accept(!r, !derives, ",")
+  kids .= push(Node(SynDerives, derives))
+  Node(SynData, kids)
+
+fn replaceLast(t: Syntax, k: Syntax): Syntax =
+  match t
+    Node(kind, ks) => Node(kind, ks.take(ks.size - 1).push(k))
+    _ => t
+
+// A case: its doc and bar (in `pre`), its
+// annotations, its name, its fields, and a place
+// for its number.
+fn caseDecl(r: !Reader, pre: List<Syntax>): Syntax =
+  var annots: List<Syntax> = []
+  while sees(r, "@")
+    annots .= push(annotation(!r))
+  var kids = pre + [Node(SynHead, annots)]
+  let t = cur(r)
+  let n = expectName(!r, "a case name")
+  if kindOf(n) == SynWord and not startsUpper(wordText(r, n)) then
+    fail(!r, t.start, "a case name starts with a capital letter")
+  kids .= push(n)
+  if sees(r, "(") and not cur(r).spaced then kids .= push(fieldList(!r))
+  else kids .= push(absent())
+  kids .= push(absent())
+  Node(SynCase, kids)
+
+// The fields of a case or a record, in
+// parentheses.
+fn fieldList(r: !Reader): Syntax =
+  var kids = [expect(!r, "(")]
+  let l = intoBrackets(!r)
+  var more = true
+  while more and not sees(r, ")") and not atEnd(r)
+    let at = r.pos
+    var fk = docBefore(!r)
+    var annots: List<Syntax> = []
+    while sees(r, "@")
+      annots .= push(annotation(!r))
+    fk .= push(Node(SynHead, annots))
+    if seesAt(r, 1, ":") then refuseReserved(!r)
+    let t = cur(r)
+    if (nameLike(t) and seesAt(r, 1, ":")
+        and t.text != "true" and t.text != "false") then
+      let n = word(!r)
+      requireLower(!r, n, "a field name")
+      fk .= push(n)
+      fk .= push(take(!r))
+      fk .= push(typeBy(!r))
+      if sees(r, "=") then
+        let eq = take(!r)
+        fk .= push(Node(SynDefault, [eq, expr(!r)]))
+      else fk .= push(absent())
+    else
+      fk .= push(absent())
+      fk .= push(typeBy(!r))
+      fk .= push(absent())
+    kids .= push(Node(SynField, fk))
+    more = r.pos != at and accept(!r, !kids, ",")
+  restoreLayout(!r, l)
+  kids .= push(expect(!r, ")", "to close the fields"))
+  Node(SynFields, kids)
+
+// What a line of an indented block of a
+// declaration holds.
+data LineOf =
+  | CodataLine
+  | GivenLine
+  | ExternLine
+
+fn oneLine(r: !Reader, what: LineOf): Syntax =
+  match what
+    CodataLine => codataLine(!r)
+    GivenLine => givenLine(!r)
+    ExternLine => externFn(!r)
+
+// Reads the lines of an indented block of members,
+// clauses or functions; a line with a mistake is
+// skipped to its end.
+fn memberLines(r: !Reader, what: LineOf): List<Syntax> =
+  var out: List<Syntax> = []
+  let l = saveLayout(r)
+  let col = cur(r).col
+  r.col = col
+  while cur(r).first and cur(r).col == col and not atEnd(r)
+    let at = r.pos
+    let before = r.msgs.size
+    var m = oneLine(!r, what)
+    if r.pos == at then m = Node(SynSkipped, [m, skipOne(!r)])
+    else if r.msgs.size > before then
+      m = Node(SynSkipped, [m, skipStatement(!r)])
+    out .= push(m)
+  restoreLayout(!r, l)
+  out
+
+fn codataDecl(r: !Reader, pre: List<Syntax>): Syntax =
+  var kids = pre
+  kids .= push(word(!r))
+  let n = expectName(!r, "a type name")
+  requireUpper(!r, n, "a type name")
+  kids .= push(n)
+  kids .= push(typeParams(!r, true))
+  kids .= push(needsList(!r))
+  kids .= push(expect(!r, "=", "after the type name"))
+  var members: List<Syntax> = []
+  if cur(r).first and cur(r).col > r.col then
+    let col = cur(r).col
+    members = memberLines(!r, CodataLine)
+    if cur(r).first and cur(r).col > col and not atEnd(r) then
+      failHere(!r, "unexpected indentation")
+  else if sees(r, ".") then members .= push(member(!r))
+  kids .= push(Node(SynMembers, members))
+  Node(SynCodata, kids)
+
+fn codataLine(r: !Reader): Syntax =
+  if seesWord(r, "law") and ahead(r, 1).kind == Word then law(!r)
+  else member(!r)
+
+// `law name(a: T) = condition` in an interface.
+fn law(r: !Reader): Syntax =
+  var kids = [take(!r)]
+  let n = expectName(!r, "the name of a law")
+  requireLower(!r, n, "the name of a law")
+  kids .= push(n)
+  if sees(r, "(") then kids .= push(params(!r))
+  else
+    failHere(!r, "expected the parameters of the law")
+    kids .= push(Node(SynParams, []))
+  kids .= push(expect(!r, "=", "after the parameters of a law"))
+  kids .= push(bodyAfter(!r, false))
+  Node(SynLaw, kids)
+
+fn noTypeMember(r: !Reader) =
+  failHere(!r,
+    "an interface or a given has no `type` member: write the type the " +
+    "given fixes after `=>`, as in `Add<A, B => Out>`")
+
+// A member of a codata type or an effect.
+fn member(r: !Reader): Syntax =
+  var kids = docBefore(!r)
+  var annots: List<Syntax> = []
+  while sees(r, "@")
+    annots .= push(annotation(!r))
+    if cur(r).first and cur(r).col != r.col then
+      failHere(!r, "expected a member after the annotation")
+  kids .= push(Node(SynHead, annots))
+  if seesWord(r, "type") then noTypeMember(!r)
+  if sees(r, "..") then
+    failHere(!r, "delegation belongs in an object, not in a type")
+  kids .= push(expect(!r, ".", "to start an observation"))
+  kids .= push(expectMember(!r))
+  if sees(r, "<") and not cur(r).spaced then kids .= push(typeParams(!r))
+  else kids .= push(absent())
+  if sees(r, "(") and not cur(r).spaced then kids .= push(params(!r))
+  else kids .= push(absent())
+  kids = kids + signature(!r)
+  if sees(r, "=") then
+    let eq = take(!r)
+    kids .= push(Node(SynDefault, [eq, bodyAfter(!r, true)]))
+  else kids .= push(absent())
+  Node(SynMember, kids)
+
+fn givenDecl(r: !Reader, pre: List<Syntax>, builtin: Bool): Syntax =
+  var kids = pre
+  let at = here(r)
+  for m in kidsOf(pre[pre.size - 1])
+    if kindOf(m) == SynWord and wordText(r, m) == "pub" then
+      fail(!r, at, "a given is always public: `pub` is not written on one")
+  kids .= push(take(!r))
+  if sees(r, "<") and not cur(r).spaced then kids .= push(typeParams(!r))
+  else kids .= push(Node(SynTypeParams, []))
+  kids .= push(typeSyntax(!r))
+  // `as noCase`: a named given
+  if seesWord(r, "as") and sameLine(r) and ahead(r, 1).kind == Word then
+    let a = take(!r)
+    kids .= push(Node(SynGivenName, [a, word(!r)]))
+  else kids .= push(absent())
+  kids .= push(needsList(!r))
+  // `@builtin given Seq<Chars => Char>`: read as
+  // `= ...`
+  if not sees(r, "=") and builtin then
+    kids .= push(Node(SynMembers, [Node(SynHole, [])]))
+    return Node(SynGiven, kids)
+  kids .= push(expect(!r, "=", "after the given's interface"))
+  var clauses: List<Syntax> = []
+  if cur(r).first and cur(r).col > r.col then
+    clauses = memberLines(!r, GivenLine)
+  else if sees(r, ".") then clauses .= push(clause(!r))
+  else if sees(r, "...") then
+    clauses .= push(Node(SynHole, [take(!r)]))
+  else clauses .= push(Node(SynGivenValue, [expr(!r)]))
+  kids .= push(Node(SynMembers, clauses))
+  Node(SynGiven, kids)
+
+// A line of a given: a clause, or `...` on a line
+// of its own.
+fn givenLine(r: !Reader): Syntax =
+  if seesWord(r, "type") then noTypeMember(!r)
+  if sees(r, "...") then return Node(SynHole, [take(!r)])
+  clause(!r)
+
+// `.name(params) => body` in an object, a given or
+// a handler.
+fn clause(r: !Reader): Syntax =
+  var kids = docBefore(!r)
+  kids .= push(expect(!r, ".", "to start a clause"))
+  kids .= push(expectMember(!r))
+  if sees(r, "(") and not cur(r).spaced then kids .= push(clauseParams(!r))
+  else kids .= push(absent())
+  if sees(r, "=") then
+    failHere(!r, "a clause is written with '=>'; '=' gives a default in a type")
+    kids .= push(take(!r))
+  else kids .= push(expect(!r, "=>", "in a clause"))
+  kids .= push(arrowBody(!r))
+  Node(SynClause, kids)
+
+// The parameters of a clause: typed names, or
+// patterns.
+fn clauseParams(r: !Reader): Syntax =
+  var kids = [expect(!r, "(")]
+  let l = intoBrackets(!r)
+  var more = true
+  while more and not sees(r, ")") and not atEnd(r)
+    let at = r.pos
+    if seesName(r) and seesAt(r, 1, ":") and not seesAt(r, 1, "::") then
+      let n = word(!r)
+      kids .= push(Node(SynParam, [n, typedPart(!r), absent()]))
+    else
+      let p = pattern(!r)
+      if kindOf(p) == SynNamePat then
+        kids .= push(Node(SynParam, [partAt(p, 0), absent(), absent()]))
+      else kids .= push(Node(SynPatParam, [p]))
+    more = r.pos != at and accept(!r, !kids, ",")
+  restoreLayout(!r, l)
+  kids .= push(expect(!r, ")"))
+  Node(SynParams, kids)
+
+fn importDecl(r: !Reader, pre: List<Syntax>): Syntax =
+  var kids = pre
+  kids .= push(take(!r))
+  // group/name.module.sub
+  var path = kidsOf(expectName(!r, "a module path"))
+  var more = true
+  while more and sameLine(r) and (sees(r, "/") or sees(r, "."))
+    path .= push(take(!r))
+    if cur(r).kind != Word then
+      failHere(!r, "expected a path segment")
+      more = false
+    else path .= push(take(!r))
+  kids .= push(Node(SynImportPath, path))
+  if seesWord(r, "as") and sameLine(r) then
+    let a = take(!r)
+    kids .= push(Node(SynRename, [a, expectName(!r, "a prefix")]))
+  else kids .= push(absent())
+  if sees(r, "\{") and sameLine(r) then
+    var items = [take(!r)]
+    let l = intoBrackets(!r)
+    var go = true
+    while go and not sees(r, "}") and not atEnd(r)
+      let at = r.pos
+      if sees(r, "*") then items .= push(Node(SynImportAll, [take(!r)]))
+      else if cur(r).kind != Word then
+        failHere(!r, "expected an imported name")
+        go = false
+      else
+        let n = word(!r)
+        var rename = absent()
+        if seesWord(r, "as") then
+          let a = take(!r)
+          rename = Node(SynRename, [a, expectName(!r, "a name")])
+        items .= push(Node(SynImportItem, [n, rename]))
+      go = go and r.pos != at and accept(!r, !items, ",")
+    restoreLayout(!r, l)
+    items .= push(expect(!r, "}", "to close the import list"))
+    kids .= push(Node(SynImportItems, items))
+  else kids .= push(absent())
+  Node(SynImport, kids)
+
+fn aliasDecl(r: !Reader, pre: List<Syntax>): Syntax =
+  var kids = pre
+  kids .= push(take(!r))
+  let n = expectName(!r, "an alias name")
+  requireUpper(!r, n, "a type name")
+  kids .= push(n)
+  kids .= push(typeParams(!r))
+  kids .= push(expect(!r, "="))
+  kids .= push(typeBy(!r))
+  Node(SynAlias, kids)
+
+// Where an annotation may stand; `doccomment` is
+// a tag of a doc comment.
+let annotationPlaces: List<Str> = [
+  "type", "case", "field", "fn", "operation", "given",
+  "test", "let", "var", "file", "doccomment",
+]
+
+fn annotationDecl(r: !Reader, pre: List<Syntax>): Syntax =
+  var kids = pre
+  kids .= push(take(!r))
+  kids .= push(Node(SynWord, [annotationName(!r)]))
+  if sees(r, "(") then kids .= push(params(!r))
+  else kids .= push(Node(SynParams, []))
+  // `as Route`: the record type of the note
+  if seesWord(r, "as") then
+    let a = take(!r)
+    kids .= push(Node(SynRename, [a, expectName(!r, "a type name")]))
+  else kids .= push(absent())
+  if cur(r).text != "on" then
+    failHere(!r,
+      "an annotation declares its places after `on`: write `on` and the " +
+      "places after the annotation, as in `on fn, test`")
+    kids .= push(missing())
+    return Node(SynAnnotationDecl, kids)
+  kids .= push(take(!r))
+  var places: List<Syntax> = []
+  var seen: List<Str> = []
+  var more = true
+  while more
+    let t = cur(r)
+    if not annotationPlaces.has(t.text) or not nameLike(t) then
+      failHere(!r,
+        "expected a place for the annotation: type, case, field, fn, " +
+        "operation, given, test, let, var, file or doccomment")
+      more = false
+    else
+      if seen.has(t.text) then
+        failHere(!r, "the place `{t.text}` is written twice")
+      seen .= push(t.text)
+      places .= push(Node(SynWord, [take(!r)]))
+      more = accept(!r, !places, ",")
+  kids .= push(Node(SynPlaces, places))
+  Node(SynAnnotationDecl, kids)
+
+// `derive Eq<T> = body`.
+fn deriveDecl(r: !Reader, pre: List<Syntax>): Syntax =
+  var kids = pre
+  kids .= push(take(!r))
+  let iface = typeSyntax(!r)
+  if not deriveShape(iface) then
+    fail(!r, startOfSyntax(r, iface),
+      "a derive names an interface and one type variable, as in `derive Eq<T>`")
+  kids .= push(iface)
+  kids .= push(expect(!r, "=", "after the interface of the derive"))
+  kids .= push(bodyAfter(!r, false))
+  Node(SynDerive, kids)
+
+// `Eq<T>`: a named type with one argument, a
+// named type with none.
+fn deriveShape(t: Syntax): Bool =
+  if kindOf(t) != SynNamedType then return false
+  let args = partAt(t, 1)
+  if kindOf(args) != SynTypeArgs then return false
+  let items = partsOf(args)
+  items.size == 1 and kindOf(items[0]) == SynNamedType
+    and isAbsent(partAt(items[0], 1))
+
+fn testDecl(r: !Reader, pre: List<Syntax>): Syntax =
+  var kids = pre
+  kids .= push(take(!r))
+  let name = textLiteral(!r)
+  if hasSplices(name) then
+    fail(!r, startOfSyntax(r, name), "the name of a test has no insertions")
+  if isTripleText(r, name) then
+    fail(!r, startOfSyntax(r, name),
+      "the name of a test is a single-line string")
+  kids .= push(name)
+  if sees(r, "(") then kids .= push(params(!r))
+  else kids .= push(Node(SynParams, []))
+  if not sees(r, "\{") then
+    failHere(!r, "expected '\{' to open the test")
+    kids .= push(missing())
+  else kids .= push(braces(!r))
+  Node(SynTest, kids)
+
+// `extern "C" lib "z" blocking` and its foreign
+// functions, or `export "C" fn ...`. The
+// functions follow on the line, in an indented
+// block, or as one declaration on the next line.
+fn externDecl(r: !Reader, pre: List<Syntax>): Syntax =
+  var kids = pre
+  kids .= push(word(!r))
+  kids .= push(textLiteral(!r))
+  if seesWord(r, "lib") and sameLine(r) then
+    let w = take(!r)
+    if cur(r).kind == QuoteOpen then
+      kids .= push(Node(SynExternLib, [w, textLiteral(!r)]))
+    else
+      failHere(!r, "expected the name of the library after `lib`")
+      kids .= push(Node(SynExternLib, [w, missing()]))
+  else kids .= push(absent())
+  if seesWord(r, "blocking") and sameLine(r) then kids .= push(take(!r))
+  if atEnd(r) then
+    failHere(!r, "expected the functions of the `extern`")
+    return Node(SynExtern, kids)
+  if cur(r).first and cur(r).col > r.col then
+    kids .= push(Node(SynExternFns, memberLines(!r, ExternLine)))
+  else kids .= push(externFn(!r))
+  Node(SynExtern, kids)
+
+// A function of an `extern`, with its doc comment
+// and annotations.
+fn externFn(r: !Reader): Syntax =
+  let doc = docBefore(!r)
+  var annots: List<Syntax> = []
+  while sees(r, "@")
+    annots .= push(annotation(!r))
+  if not sees(r, "fn") then
+    failHere(!r, "expected a function")
+    return Node(SynSkipped, doc + annots)
+  fnDecl(!r, doc + [Node(SynHead, annots)])
