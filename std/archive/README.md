@@ -107,11 +107,12 @@ pub resource codata Archive =
       | io: IoError
       | bad: ArchiveError
   .fs(): Fs
+  .limits(): Limits
   .close()
 ```
 
 - Of an entry the list gives the name. A name is UTF-8, or in the code page 437 of DOS when it does not read as UTF-8 and the archive does not say that it is. When the archive says so and is wrong, each wrong byte becomes a mark, and two such names may come out alike.
-- A list with more entries than the archive counts is `Corrupt`. An archive with other bytes before it, such as a program that unpacks itself, is not read.
+- A list with more entries than the archive counts is `Corrupt`. An archive with other bytes before it, such as a program that unpacks itself, is read: where the list of entries is not at the place it is said to be, it is taken from just before the end record, and every offset counts from there.
 - `open` reads the list of entries from the end of the file. The bytes of an entry are read and unpacked when they are asked for.
 - `read` does the same for an archive in memory.
 - `ar.read(name)` gives the bytes of an entry, checked against its size and its CRC-32. Of two entries with one name it is the later one.
@@ -294,6 +295,8 @@ pub let defaultLimits: Limits
 
 **Names.** `archive.safeName(name)` gives the name as a path that stays inside the folder an archive is unpacked into. A name that is absolute, has a part `..`, a part of dots and spaces alone, a backslash or a colon takes `bad` with `Unsafe`.
 
+On Windows a part such as `CON`, `NUL.txt` or `com1` names a device, so unpacking stops with `Unsafe` there. `archive.diskName(name)` is `safeName` with that check, and `archive.isDevice(part)` tells of one part.
+
 ## Unpacking to a folder
 
 ```
@@ -310,8 +313,8 @@ pub fn extract(src: Reader, to: Path,
     needs Fs
 ```
 
-- `extract` reads each file piece by piece, so the limit of an entry does not hold for it. The limit of all entries does.
-- Every file and directory is written under `to`, which is made when it is not there. A file gets its mode, but is never made writable for others than its owner.
+- `extract` reads each file piece by piece, and holds the limits: a file above the limit of one entry stops it with `TooLarge`. `zip.extract` takes the limits the archive was opened with, and then writes nothing.
+- Every file and directory is written under `to`, which is made when it is not there. A file gets its mode, but is never made writable for others than its owner. A directory gets its mode the same way, when all is written, and its owner may always read, write and enter it. The times of the entries are not set.
 - Nothing is written outside `to`. A name that would leave it stops the work with `Unsafe`. A path that leaves it through a link that is already on the disk takes `io` with `Denied`: the files are written through `fs.rooted(to)`.
 - A link is made when its target stays inside `to`: a target that is absolute, has a backslash or a colon, or rises above `to` stops the work with `Unsafe` and the name of the entry. So does a target with a `..` after a name, as `a/../b`: `a` may be a link that leads elsewhere. `safeLink(name, target)` is that check. A link in a folder that is reached through another link is judged from where it really lies.
 - A file or a link takes the place of a link that an earlier entry made at the same name. Nothing is written through it.
