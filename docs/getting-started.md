@@ -25,6 +25,7 @@ Each release has one archive for each target, on the releases page of `sendurel/
 | Windows on arm64 | `sendurel-0.1.0-windows-arm64.zip` |
 
 - On Linux, take the musl archive. It runs on every Linux. The glibc one holds the same tool as a glibc program, for glibc 2.34 or newer. Both build programs for either.
+- On a Mac, the tool should run from macOS 11 on. It is tested on macOS 26.
 - `SHA256SUMS` on the same page has the sum of each archive. Compare it before you unpack.
 - The tool finds its library from its own place. There is nothing to set but the path.
 - An archive holds one folder, `sendurel-0.1.0`. To remove Sendurel, delete it and the cache. [Where things are](guide.md#where-things-are) has the cache's folder on each system.

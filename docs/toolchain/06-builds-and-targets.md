@@ -179,7 +179,7 @@ Version 0.1 refuses `link = "system"`. A program over glibc is built with `--tar
 - If a dependency can only be shared, a self-contained build fails and names it. The tool does not switch by itself.
 - Everything of Sendurel is linked statically in both: the program's packages, its dependencies and the runtime, which holds the scheduler, reference counting and continuation support.
 
-**On macOS the target is arm64,** from macOS 11 on. The program links against `libSystem` and is position independent.
+**On macOS the target is arm64.** A program should run from macOS 11 on, and is tested on macOS 26. The program links against `libSystem` and is position independent.
 
 **On Windows the runtime calls the documented system DLLs,** `kernel32` and `ucrtbase`, imported by name, and `bcrypt`, which it loads from the folder of the system. So a DLL that somebody puts beside a program is not taken in place of one of these. It takes a few functions of `ntdll`, the layer below, for the owner and the group of a file; Windows takes that DLL from its own folder too. For a DLL that a program names with `extern "C" lib`, Windows looks beside the program first, but for a few of its own.
 

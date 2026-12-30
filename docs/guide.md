@@ -15,7 +15,7 @@ What comes after [Getting started](getting-started.md): more on packages, a rele
 | Windows arm64 | Works |
 | macOS arm64 | Works |
 
-The tool builds for the machine it runs on. `--target` names another. On Linux the default is musl, whose programs run on every Linux.
+The tool builds for the machine it runs on. `--target` names another. On Linux the default is musl, whose programs run on every Linux. On a Mac, a program should run from macOS 11 on, and is tested on macOS 26.
 
 ## A package from git
 
