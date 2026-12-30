@@ -9,7 +9,7 @@
 // every slot filled (B04), and give the node.
 
 import sndl/source { Range }
-import sndl/syntax { Arg, Expr, ExprKind, Type, TypeArg }
+import sndl/syntax { Arg, Expr, ExprKind, Ident, Type, TypeArg }
 
 /// An argument of a call: its name if named,
 /// the expression, whether it is spread, and
@@ -55,11 +55,14 @@ pub fn isLambdaExpr(e: Expr): Bool =
     EKeyPath(_) => true
     _ => false
 
+// Whether an expression names a function whose type the
+// place fixes: one of a module, or a generic local one.
 fn isFnName(bx: BX, ev: Env, e: Expr): Bool =
   match e.kind
     EName(n) =>
-      if isUpper(n.text) or findLocal(ev, n.text) is Some(_) then
-        return false
+      if isUpper(n.text) then return false
+      if findLocal(ev, n.text) is Some(l) then
+        return not l.tvars.isEmpty
       not scopeFns(bx, ev, n.text).isEmpty
     _ => false
 
@@ -652,6 +655,12 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
         let row = bx.db.entries[id].row
         argRows .= push((k, YRow(row.exits + (bx.exitsOf.get(id) orelse []),
           opNeed(bx, nodes[i]) + effectsOf(bx.db, row.needs), [])))
+      else if nodes[i] is Some(c) and c.kind is KLocal(_) then
+        // a generic local function
+        uArg(!ev, ps[k].ty, a.e, sig.name)
+        if fnRowOf(bx, ev, c.ty) is Some((row, _)) then
+          argRows .= push((k, row with (exits: row.exits
+            + localExits(ev, c))))
     let lam = if isLambdaExpr(a.e) then ev.xr.lastLam else -1
     xargs = xargs + xArgsOf(bx, !ev, sig, k, pt, a.e, nodes[i], lam, a.at)
   for n in inst.needs
@@ -1260,21 +1269,8 @@ pub fn callB(bx: BX, ev: !Env, r: Range, callee: Expr, args: List<Arg>,
             if l.uid >= 0 then
               uEv(!ev, UEv(82, l.uid, at: nat, name: oneShotOf(ev, l)))
             return resumeB(bx, !ev, r, cargs, want)
-      if findLocal(ev, name.text) is Some(l0) then
-        let cargs = if l0.more < 0 or packLocal(bx, ev, l0) then cargs
-          else gathered(cargs, l0.names[l0.more], l0.more, nat)
-        // a call that uses defaults goes to the
-        // function that fills them in (localdef.sndl)
-        let out = leftOutOf(l0.names, l0.dflts, cargs.map(a => a.name))
-        let fits = cargs.size + out.size == l0.names.size
-        let l = if fits then
-            findLocal(ev, filledName(l0.name, out)).get orelse l0
-          else l0
-        localUse(!ev, l, nat)
-        uUseKeep(!ev, l, nat)
-        let cn = node(callee.range, l.ty, KLocal(l.name))
-        ev.xr.callee = Some(l)
-        return callValue(bx, !ev, cn, cargs, want, r)
+      if findLocal(ev, name.text) is Some(l) then
+        return callLocal(bx, !ev, r, name, l, cargs, [], want)
       if isUpper(name.text) then
         return ctorB(bx, !ev, r, name.text, nat, cargs, [], want)
       if name.text == "resume" then
@@ -1312,11 +1308,35 @@ pub fn callB(bx: BX, ev: !Env, r: Range, callee: Expr, args: List<Arg>,
       if isUpper(name.text) then
         return ctorB(bx, !ev, r, name.text, callee.range.start, cargs, tys,
           want)
+      if findLocal(ev, name.text) is Some(l) then
+        if l.kind == 4 then
+          return callLocal(bx, !ev, r, name, l, cargs, tys, want)
       callNamed(bx, !ev, r, name.text, callee.range.start, cargs, tys, want)
     EParen(inner) => callB(bx, !ev, r, inner, args, hasArgs, blocks, want)
     _ =>
       let c = exprB(bx, !ev, callee, Found)
       callValue(bx, !ev, c, cargs, want, r)
+
+// A call of a local name. One that leaves defaults out
+// goes to the function that fills them in
+// (localdef.sndl).
+fn callLocal(bx: BX, ev: !Env, r: Range, name: Ident, l0: Local,
+             cargs0: List<CArg>, targs: List<Ty>, want: Want): CExpr =
+  let nat = name.range.start
+  let cargs = if l0.more < 0 or packLocal(bx, ev, l0) then cargs0
+    else gathered(cargs0, l0.names[l0.more], l0.more, nat)
+  let out = leftOutOf(l0.names, l0.dflts, cargs.map(a => a.name))
+  let fits = cargs.size + out.size == l0.names.size
+  let l = if fits then
+      findLocal(ev, filledName(l0.name, out)).get orelse l0
+    else l0
+  localUse(!ev, l, nat)
+  uUseKeep(!ev, l, nat)
+  let (used, tys) = openLocal(bx, !ev, l, targs, nat)
+  let cn = node(name.range, used.ty, KLocal(l.name))
+  ev.xr.callee = Some(used)
+  let c = callValue(bx, !ev, cn, cargs, want, r)
+  if tys.isEmpty then c else fillCall(bx, !ev, l, tys, c)
 
 /// A module value in scope by name, or -1.
 pub fn valueEntry(bx: BX, ev: Env, name: Str): Int =
@@ -1437,6 +1457,25 @@ fn carriesConst(bx: BX, ev: Env): Bool =
   let w = bx.db.entries[ev.entry].what
   w == WFn or w == WTypeFn or w == WGiven
 
+// A generic local function as a value: the type that is
+// expected fixes its type variables.
+fn localValue(bx: BX, ev: !Env, r: Range, l: Local, want: Want): CExpr =
+  let known = match want
+    Checked(w) => fnRowOf(bx, ev, w) is Some(_)
+    _ => false
+  if not known then
+    bmsg(!ev, r.start, "B19", "the function {q(writtenName(l.name))} is "
+      + "used as a value with nothing expected: write the type, or a lambda")
+    return holeNode(r)
+  let (used, tys) = openLocal(bx, !ev, l, [], r.start)
+  uFnValue(!ev, used, want, r.start)
+  uUse(!ev, l, r.start)
+  ev.xr.fitLocal = Some(used)
+  let t = fitW(bx, !ev, used.ty, want, r.start)
+  ev.xr.fitLocal = None
+  xLocalFit(bx, !ev, used, want, r.start)
+  fillLocal(bx, !ev, l, tys, node(r, t, KLocal(l.name)))
+
 // A borrow of a plain value is the value, as
 // `&` only passes it (State and borrowing): a
 // name whose type lends a plain named type with
@@ -1462,6 +1501,8 @@ pub fn nameB(bx: BX, ev: !Env, r: Range, name: Str, want: Want): CExpr =
         return node(r, fitW(bx, !ev, ft, want, r.start), KLocal(name))
       // read as a value, it is kept
       ev.xr.keptCount += 1
+    if not l.tvars.isEmpty then
+      return localValue(bx, !ev, r, l, want)
     if l.kind == 4 then uFnValue(!ev, l, want, r.start)
     uUse(!ev, l, r.start)
     let given = (l.frame >= 0 or l.pidx >= 0)

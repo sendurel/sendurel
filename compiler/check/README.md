@@ -177,7 +177,7 @@ The first letter of a file says its subject.
 | `tyops`, `kinds` | resolved types; plain, unique, resource and pinned |
 | `r*` | a rule of declarations: `rnames`, `rdata`, `rgivens`, `rnamed`, `rannot`, `rcond`, `rforeign`, `rdoc`, and `rrest` for the others |
 | `cvals` | values in types (V) |
-| `b*`, `localdef` | bodies (B): `bodies` runs the pass, `benv` has its state, `bexpr`, `bstmt`, `bcall`, `bdot`, `blambda`, `bflow` and `bpat` a form each, `bgoals` finds givens, `blookup` functions, `bcover` missing cases, and the others one rule or form each |
+| `b*`, `localdef`, `localvar` | bodies (B): `bodies` runs the pass, `benv` has its state, `bexpr`, `bstmt`, `bcall`, `bdot`, `blambda`, `bflow` and `bpat` a form each, `bgoals` finds givens, `blookup` functions, `bcover` missing cases, and the others one rule or form each |
 | `ctree`, `cwalk` | the checked tree, and a walk over it |
 | `special` | the copies of the functions marked `@specialize`: a checked body written again for a set of types |
 | `d*` | code added at compile time (D): `dgen` adds it, `dshape`, `dexpand` and `dblock` work it out, `dask` asks the interpreter, `dneeds` finds its needs |
