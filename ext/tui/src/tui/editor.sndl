@@ -1,0 +1,445 @@
+// src/tui/editor.sndl
+// A field of many lines.
+
+import std/terminal {
+  Cell, MouseAct, Style, Underline, plain, styled,
+}
+import std/text { graphemes }
+
+// What an editor keeps beside the cursor.
+data Edit = (
+  // the other end of what is marked, or the cursor
+  anchor: Int,
+  // the column that Up and Down go back to
+  goal: Int,
+  // the first column that is seen
+  left: Int,
+  // the last changes, and those that were undone
+  undo: List<Change>,
+  redo: List<Change>,
+  // the text that they lead to
+  text: Str,
+  // the one change since the last picture
+  just: Option<Change>,
+  // the last change was a character that was typed, so
+  // the next one belongs to it
+  typing: Bool,
+  // the line end that the text has, or had last
+  end: Str,
+  // the user looks for `find`, and began at `base`
+  finding: Bool,
+  find: Str,
+  base: Int)
+
+// A piece of text in the place of another. Only the pieces
+// are kept, so that a long text costs nothing more.
+data Change =
+  (at: Int, gone: Str, came: Str,
+   // where the cursor was before
+   caret: Int)
+
+fn freshEdit(at: Int): Edit =
+  Edit(at, -1, 0, [], [], "", None, false, "\n", false, "", at)
+
+// A row of an editor: a line, or a part of a wrapped one.
+data Piece = (from: Int, end: Int,
+              // the number of the line, or -1 when it is not its start
+              number: Int,
+              // the line ends here
+              last: Bool)
+  derives Eq, Show
+
+// The rows that a text was broken into.
+data Pieces = (text: Str, most: Int, rows: List<Piece>,
+               // and how its lines start, for the colors of code
+               syntax: Option<Syntax>, starts: List<Int>)
+
+/// A field of many lines. It changes the variable.
+///
+/// Shift with a key that moves the cursor marks text, and
+/// so does the mouse. Ctrl+Z undoes, Ctrl+Y does again,
+/// Ctrl+X cuts, Alt+C copies, Ctrl+V pastes, and Ctrl+A
+/// marks all. Ctrl+F finds a text: Enter goes to the next
+/// one, Up to the one before, and Escape ends it, with the
+/// text that was found marked. The text is copied for each change, so it
+/// is for notes and not for very large files.
+///
+/// @param(value) The text.
+/// @param(width) Its columns, or 0 for all there are.
+/// @param(height) Its rows, or 0 for as many as there are
+///   lines.
+/// @param(grow) Whether it takes the room that is left.
+///   It is so when no height is given.
+/// @param(numbers) Whether the lines are numbered.
+/// @param(wrap) Whether a line that is too long goes on in
+///   the next row. Without it the text moves sideways.
+/// @param(syntax) Colors the text as code. [syntaxFor] has
+///   some languages.
+/// @returns True when it changed the text.
+@discardable
+pub fn editor(value: !Str, width: Int = 0, height: Int = 0,
+              grow: Bool = height == 0,
+              numbers: Bool = false,
+              wrap: Bool = false,
+              syntax: Option<Syntax> = None): Bool
+    needs Ui =
+  let a = asked(typing: true)
+  let st = Ui.state()
+  let s = st.value
+  let old = value
+  var at = inText(value, s.carets.get(a.id) orelse 0)
+  var ed = s.edits.get(a.id) orelse freshEdit(at)
+  startEdit(!ed, value)
+  ed.end = breakOf(value, ed.end)
+  let was = s.pieces.get(a.id) orelse Pieces("", -1, [],
+    None, [])
+  let same = was.most >= 0 and was.text == value
+  let count = if same then linesIn(was.rows)
+    else lineOf(value, value.byteSize) + 1
+  let side = if numbers then "{count}".byteSize + 1 else 0
+  let first = s.from.get(a.id) orelse 0
+  let all = if width > 0 then width else a.at.columns
+  let wide = (all - side - 1).larger(1)
+  // before the first picture the width is not known, and
+  // then the picture is made again. A column is left for the
+  // cursor at the end of a full row
+  let most = if wrap and all > 0 then (wide - 1).larger(1)
+    else 0
+  if wrap and width == 0 then
+    st.update(t => t with (
+      wraps: t.wraps with [a.id: a.at.columns]))
+  // to wrap a long text takes longer than to compare it
+  var rows = if same and was.most == most then was.rows else piecesOf(value, most)
+  match a.event
+    Some(e) if finding(value, !at, !ed, e) => used()
+    Some(Press(k, m)) =>
+      if m.ctrl or m.alt then
+        if command(!value, !at, !ed, k, m) then used()
+        else if moved(value, !at, !ed, k, m, rows,
+            a.at.rows) then used()
+      else if edited(!value, !at, !ed, k) then used()
+      else if moved(value, !at, !ed, k, m, rows,
+          a.at.rows) then used()
+    Some(Paste(t)) =>
+      used()
+      replaceMarked(!value, !at, !ed,
+        withBreaks(t, ed.end), false)
+    Some(Mouse(act, spot, _)) =>
+      let row = first + spot.row - a.at.row
+      let column = ed.left + spot.column - a.at.column - side
+      match act
+        Pressed(LeftButton) =>
+          at = placeOf(value, rows, row, column)
+          ed.anchor = at
+          st.update(t => t with (marking: true))
+        Dragged(LeftButton) if s.down == a.id =>
+          at = placeOf(value, rows, row, column)
+        WheelUp =>
+          at = placeOf(value, rows, rowOf(rows, at) - 3, 0)
+          ed.anchor = at
+        WheelDown =>
+          at = placeOf(value, rows, rowOf(rows, at) + 3, 0)
+          ed.anchor = at
+        _ => ()
+      if act != Moved then used()
+      ed.goal = -1
+      ed.typing = false
+    _ => ()
+  if value != old then
+    rows = match ed.just
+      Some(c) => piecesAfter(rows, value, c, most)
+      None => piecesOf(value, most)
+  ed.text = value
+  let starts = match syntax
+    Some(x) =>
+      startsNow(value, rows, x, was, same, ed.just)
+    None => []
+  // sideways, so that the cursor is seen
+  let column = columnOf(value, rows, at)
+  if wrap then ed.left = 0
+  else if all > 0 then
+    if column < ed.left then ed.left = column
+    else if column >= ed.left + wide then
+      ed.left = column - wide + 1
+  st.update(t => t with (
+    carets: t.carets with [a.id: at],
+    edits: t.edits with [a.id: ed],
+    pieces: t.pieces with [a.id: Pieces(value, most,
+      rows, syntax, starts)]))
+  let made = rows
+  let shown = value
+  let focused = a.focused
+  let (lo, hi) = (at.smaller(ed.anchor),
+    at.larger(ed.anchor))
+  let left = ed.left
+  let here = at
+  let found = if ed.finding then placesOf(value, ed.find)
+    else []
+  let long = ed.find.byteSize
+  let t = currentTheme()
+  let text = Rows(a.id, made.size, (i, _) =>
+    let p = made[i]
+    let number: Row = if side == 0 then []
+      else cellsOf((filled(if p.number < 0 then ""
+        else "{p.number}", side - 1, true) + " ")
+        .styled(t.faint)).first orelse []
+    let code = match syntax
+      Some(x) => tokensOf(shown, made, i, x, starts, t)
+      None => []
+    let cells = pieceCells(shown, p, lo, hi,
+      if focused then here else -1, found, long, code, t)
+    number + cells[left.smaller(cells.size)..],
+    rowOf(made, at), 40,
+    if ed.finding then Room(0, 0, grow or height > 0)
+    else Room(width, height, grow))
+  if ed.finding then
+    put(Box(true, 0, None, Room(width, height, grow),
+      [text, Line("", findLine(ed, found, lo, t))]))
+  else put(text)
+  value != old
+
+// The line below the text while the user looks for some.
+fn findLine(ed: Edit, found: List<Int>, lo: Int,
+            t: Theme): Row =
+  let count = if ed.find == "" then ""
+    else if found.isEmpty then "not there"
+    else "{firstFrom(found, lo) + 1} of {found.size}"
+  cellsOf("Find: ".styled(t.faint) + ed.find
+    + " ".styled(t.focus)
+    + " " + count.styled(t.faint)).first orelse []
+
+// One row with what is marked, what was found and the
+// cursor in it.
+fn pieceCells(s: Str, p: Piece, lo: Int, hi: Int,
+              caret: Int, found: List<Int>, long: Int,
+              code: List<Token>, t: Theme): Row =
+  let marked = t.focus
+  var cells: Row = []
+  var at = p.from
+  // the place that was found at or before this one
+  var next = firstFrom(found, at - long + 1)
+  var token = 0
+  for g in s[p.from..p.end].graphemes
+    while next < found.size and found[next] + long <= at
+      next += 1
+    let hit = next < found.size and found[next] <= at
+    while token < code.size and code[token].end <= at
+      token += 1
+    let own = if token < code.size
+      and code[token].from <= at then code[token].look
+      else plain
+    let look = if at == caret then caretLook(marked, lo < hi)
+      else if lo <= at < hi then marked
+      else if hit then own with (bold: true,
+        underline: Straight)
+      else own
+    cells = cells + glyph(g, look)
+    at += g.byteSize
+  if p.last and (at == caret or lo <= at < hi) then
+    cells .= push(Cell(" ", marked))
+  cells
+
+// A character as it is seen. A tab takes four places.
+fn glyph(g: Str, look: Style): Row =
+  if isSimple(g) then [Cell(g, look)]
+  else if g == "\t" then List.repeat(Cell(" ", look), 4)
+  else cellsOf(g.styled(look)).first orelse []
+
+// The rows of a text, of which none is wider than `wide`. A
+// 0 breaks no line.
+fn piecesOf(s: Str, wide: Int): List<Piece> =
+  var out: List<Piece> = []
+  addPieces(s, 0, s.byteSize, 1, wide, !out)
+  out
+
+// Adds the rows of some lines, up to the end of a line.
+fn addPieces(s: Str, start: Int, stop: Int, first: Int,
+             wide: Int, out: !List<Piece>) =
+  let bs = s.bytes
+  var from = start
+  var number = first
+  // what is one byte for each column, as most lines are
+  var simple = true
+  // by number, since a loop over the bytes makes a list
+  var i = start
+  while i <= stop
+    if i == stop or bs[i] == 10 then
+      let end = if from < i < bs.size and bs[i - 1] == 13
+        then i - 1 else i
+      // no character has more columns than bytes, but a tab
+      if wide == 0 or simple and end - from <= wide then
+        out .= push(Piece(from, end, number, true))
+      else if simple then
+        breakSimple(bs, from, end, number, wide, !out)
+      else
+        for p in broken(s, from, end, number, wide)
+          out .= push(p)
+      from = i + 1
+      number += 1
+      simple = true
+    else if not (32 <= bs[i] < 127) and bs[i] != 13 then
+      simple = false
+    i += 1
+
+// The rows after a change: only the lines that it touches
+// are read again, and those below are moved.
+fn piecesAfter(rows: List<Piece>, s: Str, c: Change,
+               wide: Int): List<Piece> =
+  var a = rowOf(rows, c.at)
+  while rows[a].number < 0
+    a -= 1
+  // the first line below
+  var b = rowOf(rows, c.at + c.gone.byteSize) + 1
+  while b < rows.size and rows[b].number < 0
+    b += 1
+  let by = c.came.byteSize - c.gone.byteSize
+  var out = rows[..a]
+  let stop = if b < rows.size then rows[b].from + by - 1
+    else s.byteSize
+  addPieces(s, rows[a].from, stop, rows[a].number, wide,
+    !out)
+  if b >= rows.size then return out
+  let more = linesIn(out) + 1 - rows[b].number
+  if by == 0 and more == 0 then return out + rows[b..]
+  var i = b
+  while i < rows.size
+    let p = rows[i]
+    out .= push(Piece(p.from + by, p.end + by,
+      if p.number < 0 then -1 else p.number + more, p.last))
+    i += 1
+  out
+
+// How many lines some rows have: the number of the last.
+fn linesIn(rows: List<Piece>): Int =
+  var i = rows.size - 1
+  while i >= 0
+    if rows[i].number > 0 then return rows[i].number
+    i -= 1
+  0
+
+// One line in rows, of ASCII alone. It is broken after a
+// space, if there is one.
+fn breakSimple(bs: Bytes, from: Int, end: Int, number: Int,
+               wide: Int, out: !List<Piece>) =
+  var start = from
+  while end - start > wide
+    var cut = start + wide
+    // spaces may stand out at the end of a row
+    if bs[cut] == 32 then
+      while cut < end and bs[cut] == 32
+        cut += 1
+    else
+      while cut > start and bs[cut - 1] != 32
+        cut -= 1
+      if cut == start then cut = start + wide
+    if cut == end then break
+    out .= push(Piece(start, cut,
+      if start == from then number else -1, false))
+    start = cut
+  out .= push(Piece(start, end,
+    if start == from then number else -1, true))
+
+// The same for any line, by what each character takes.
+fn broken(s: Str, from: Int, end: Int, number: Int,
+          wide: Int): List<Piece> =
+  var out: List<Piece> = []
+  var start = from
+  var at = from
+  var seen = 0
+  // where the last word starts, and the columns before it
+  var word = from
+  var before = 0
+  for g in s[from..end].graphemes
+    let w = glyph(g, plain).size
+    let blank = g == " " or g == "\t"
+    // what is blank may stand out at the end of a row
+    if seen + w > wide and at > start and not blank then
+      if word == start then
+        word = at
+        before = seen
+      out .= push(Piece(start, word,
+        if start == from then number else -1, false))
+      start = word
+      seen -= before
+      before = 0
+    seen += w
+    at += g.byteSize
+    if blank then
+      word = at
+      before = seen
+  out.push(Piece(start, end,
+    if start == from then number else -1, true))
+
+// The row that a place is in.
+fn rowOf(rows: List<Piece>, at: Int): Int =
+  var lo = 0
+  var hi = rows.size
+  while hi - lo > 1
+    let mid = (lo + hi) / 2
+    if rows[mid].from <= at then lo = mid else hi = mid
+  lo
+
+fn lineOf(s: Str, at: Int): Int =
+  var n = 0
+  let bs = s.bytes
+  var i = 0
+  while i < at
+    if bs[i] == 10 then n += 1
+    i += 1
+  n
+
+fn columnOf(s: Str, rows: List<Piece>, at: Int): Int =
+  var n = 0
+  for g in s[rows[rowOf(rows, at)].from..at].graphemes
+    n += glyph(g, plain).size
+  n
+
+fn lineEnd(s: Str, at: Int): Int =
+  let bs = s.bytes
+  var i = at
+  while i < bs.size and bs[i] != 10
+    i += 1
+  // the two bytes of a line end of Windows are one
+  if at < i < bs.size and bs[i - 1] == 13 then i - 1 else i
+
+// The line end that a text has: that of its first line. A
+// text of one line keeps what it had.
+fn breakOf(s: Str, was: Str): Str =
+  let i = lineEnd(s, 0)
+  if i == s.byteSize then was
+  else if s.bytes[i] == 13 then "\r\n"
+  else "\n"
+
+// A text that comes in, with the line ends of the one that
+// it goes into.
+fn withBreaks(s: Str, end: Str): Str =
+  let t = s.replace("\r\n", "\n").replace("\r", "\n")
+  if end == "\n" then t else t.replace("\n", end)
+
+// The place in a text of a row and a column.
+fn placeOf(s: Str, rows: List<Piece>, row: Int,
+           column: Int): Int =
+  if row < 0 then return 0
+  if row >= rows.size then return s.byteSize
+  let p = rows[row]
+  var at = p.from
+  var seen = 0
+  for g in s[p.from..p.end].graphemes
+    seen += glyph(g, plain).size
+    if seen > column then return at
+    at += g.byteSize
+  endOf(s, p)
+
+// The last place in a row. The end of a row that goes on is
+// the start of the next one.
+fn endOf(s: Str, p: Piece): Int =
+  if p.last then p.end else before(s, p.end)
+
+// A place that is in the text and between two characters,
+// also when the program has changed the text.
+fn inText(s: Str, at: Int): Int =
+  var i = at.larger(0).smaller(s.byteSize)
+  while i < s.byteSize and s.bytes[i] & 0xC0 == 0x80
+    i -= 1
+  if 0 < i < s.byteSize and s.bytes[i] == 10
+      and s.bytes[i - 1] == 13 then i - 1 else i
