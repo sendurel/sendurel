@@ -323,7 +323,7 @@ let ceo = User(1, "Eve", None)
 let ann = User(2, "Ann", Some(ceo))
 ```
 
-- A module holds no `var`. A `var` at the top of a module is a compile error. State that outlives a call is behind an effect, or in a value that is passed along.
+- A module holds no `var`. A `var` at the top of a module is a compile error, but in a program file, where it is a line of the body. State that outlives a call is behind an effect, or in a value that is passed along.
 - Module-level values that name each other in a cycle are a compile error. A cycle through the body of a function counts: a value that calls a function which reads the value is refused.
 - `embed`, `embedHash` and `embedDir` are allowed in a module-level value.
 - A module-level value may use the built-in operators, as in `let limit = 60 * 1024`. An operator that a library type defines is a call, and is refused like any call.
@@ -336,3 +336,42 @@ let ann = User(2, "Ann", Some(ceo))
 
 - The lookup through an interface is the last step, after a name in scope that is tied to no type.
 - Two imports that give the same prefix are a compile error, until one of them is renamed with `as`.
+
+## Program files
+
+A program can be one file with lines outside its declarations. Those lines are its body, and the body is the body of `main(args: List<Str>)`.
+
+```
+// greet.sndl
+let greeting = "Hello"
+
+fn greet(who: Str): Str =
+  "{greeting}, {who}!"
+
+let who = args.first orelse return 2
+print(greet(who))
+```
+
+`sndl run greet.sndl Ann` prints `Hello, Ann!`.
+
+- The lines of the body start in column 1 and run in order. The declarations may stand between them, and where one stands changes nothing.
+- **A constant `let` is of the module.** One that a module may hold, such as `greeting`, is a module-level value, and the functions of the file see it. Every other `let`, and every `var`, is a line of the body.
+- **A function does not see a name of the body.** `greet` cannot read `who`: it takes it as a parameter.
+
+```
+let n = args.size
+
+fn twice(): Int = n * 2
+// error: `n` is a name of the program's body,
+// and `twice` is a function beside it: pass it
+// as an argument
+```
+
+- **The body gives the exit code,** as `main` does. Its last line and each `return` give nothing, a `U8` or a `U32`. Where one of them gives a code, a `return` with no value, or an end that gives nothing, gives 0. A last line with a value of another type is a compile error.
+- It gets the providers `main` gets, and leaves through no exit. `Fs` and `Process` are installed with a `with` line, as in any app.
+- A `test` in the file calls the program as `main(["a", "b"])`.
+- A file has a body or a `fn main`, not both.
+- `pub` in a program file is a warning, since no other file sees its declarations. The program is this one file, and it imports packages alone.
+- **A module holds no statement.** A line outside a declaration in a file of a package is a compile error: put it in a function.
+
+[Program files](../toolchain/08-program-files.md) has the manifest of such a file, and how it is run.

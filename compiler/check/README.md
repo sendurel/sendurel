@@ -470,6 +470,8 @@ The page is that of the reference.
 | R49 | an effect with two default providers in one program | [Effects][eff] |
 | R50 | `@omit` on a field that is no `Option` | [Data formats][fmt] |
 | R51 | two imports of a file that bring one name for two types, two values, or two functions whose first parameters fit one type. One for any type, `<T>(x: T)`, may stand beside one for a particular type | [Modules and imports][mod] |
+| R52 | a statement outside a declaration, in a file of a package or beside a `fn main` | [Modules and imports][mod] |
+| R53 | a `//:` line below the first line of code, or a `//:` or `#!` line in a file of a package | [Modules and imports][mod] |
 
 ### Values in types: V
 
@@ -615,6 +617,7 @@ The page is that of the reference.
 | W07 | an operator or a `for` that uses the default given, on a local whose type names another | [Givens][giv] |
 | W08 | a clause that only passes its operation on and yet stays as a level | [Handlers][hand] |
 | W09 | a `note`, whose text is never shown | [Diagnostics][diag] |
+| W10 | `pub` in a program file | [Modules and imports][mod] |
 
 ## More about declarations
 
@@ -641,6 +644,16 @@ in `src/`. A file given alone may have one.
 // src/billing/tax.sndl
 //! Taxes.   // R23
 ```
+
+A target that is one file may be a program file
+(`program.sndl`): its lines outside a declaration
+become the function `main`. `sndl/syntax` finds
+them. The bodies pass reads that `main` once more,
+before the others, to find what it gives, `U8`,
+`U32` or nothing, and writes it into its entry.
+R20 is for a program that gives another type, and
+R52 and R53 for lines that stand where they are
+not read.
 
 R28 and B37 are for the annotations of inlining. A
 function may not carry both, and an `@inline` one

@@ -157,6 +157,22 @@ match tree.decls[0]
 
 A text literal is `EText`, with its pieces: a `Piece` has the text as written and its value with the escapes read; an `Insert` has the code and its format specifier.
 
+## A program file
+
+```
+pub fn programFile(tree: FileTree)
+    : Option<ProgramFile>
+pub fn topLines(text: Str): TopLines
+pub fn manifestLines(text: Str): Str
+pub fn manifestInPlace(text: Str): Str
+pub fn asModule(text: Str, result: Str,
+  bare: List<Int>, falls: Bool): Str
+```
+
+- `programFile` gives a file with a body as a program: its declarations, and its other lines as the function `main(args: List<Str>)`. It is `None` for a file of declarations alone. [Modules and imports](../../docs/spec/28-modules-and-imports.md) says which lines are the body.
+- `topLines` finds the `#!` line and the `//:` lines, `manifestLines` gives their TOML, and `manifestInPlace` the same with each key at its offset in the file.
+- `asModule` writes a program file as a file of a package, with the body in a `fn main`.
+
 ## The dump
 
 `dumpTree` writes the typed tree as text: one line for each node, with its kind, its range as `line:col-line:col`, and its text in quotes when it has one. Each level indents two spaces. A part with no range shows `-`.

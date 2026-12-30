@@ -798,6 +798,25 @@ fn main(args: List<Str>): U8 =
   0
 ```
 
+```
+#!/usr/bin/env -S sndl run
+// a program of one file: the lines outside
+// its declarations are the body of `main`
+//: [dependencies]
+//: "acme/csv" = { path = "../csv" }
+
+import acme/csv
+
+let limit = 3   // constant: of the module
+
+fn shout(s: Str): Str = "{s.upper}!"
+
+let words = args.map(shout)
+for w in words
+  print(w)
+if words.size > limit then return 2
+```
+
 ## Modules
 
 ```

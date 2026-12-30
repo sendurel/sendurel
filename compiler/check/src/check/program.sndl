@@ -1,0 +1,341 @@
+// compiler/check/src/check/program.sndl
+// A program file: one file that is a whole program.
+// - Which target is one, and the text of the
+//   manifest at its top.
+// - The result of its `main`, which nothing writes:
+//   the last line of the body and each `return` say
+//   whether it is nothing, `U8` or `U32`.
+// - The rules of a body and of the lines `//:` and
+//   `#!` (R52, R53, W10), and what a message says of
+//   a name of the body that a declaration uses.
+//
+// `sndl/syntax` finds the body (program.sndl there).
+
+import std/fs
+import std/fs { Fs, path }
+import sndl/source
+import sndl/source { Range }
+import sndl/syntax
+import sndl/syntax { Decl, Expr, ExprKind, Stmt, StmtKind }
+
+/// The program file of a unit.
+/// - `file`: its index;
+/// - `at`: where its body starts, which is also the
+///   place of its `main`; -1 for a file with a
+///   `fn main` of its own;
+/// - `names`: the names the body binds at its top;
+/// - `gives`: what its `main` gives, `U8`, `U32` or ""
+///   for nothing, once the bodies are checked;
+/// - `bare`: where each `return` with no value stands,
+///   and `falls` whether the end of the body gives
+///   nothing: both give 0 in a program with a code.
+pub data Program = (
+  file: Int,
+  at: Int,
+  names: List<Str>,
+  gives: Str = "",
+  bare: List<Int> = [],
+  falls: Bool = true,
+)
+
+// ---- the file ----
+
+/// Whether a target is a file: a path that ends in
+/// `.sndl`, or a file whose name has no dot, as a
+/// script that a `#!` line starts.
+pub fn isFileTarget(target: Str): Bool needs Fs =
+  if source.isSourceFile(target) then return true
+  let p = path(target)
+  if fs.name(p).contains(".") then return false
+  let i = info(p) orelse return false
+  i.kind is Regular
+
+/// Whether a file is one of a package: it is under
+/// `src/` or `tests/` beside a package.toml.
+pub fn isPackageFile(file: Str): Bool needs Fs =
+  let parts = file.split("/")
+  var i = parts.size - 2
+  while i >= 0
+    if parts[i] == "src" or parts[i] == "tests" then
+      let above = parts[0..i].join("/")
+      let toml = if i == 0 then "package.toml" else above + "/package.toml"
+      if exists(path(toml)) then return true
+    i -= 1
+  false
+
+/// Whether a target is a program file: a file outside
+/// a package with a body, or with a manifest or a
+/// `#!` line at its top. What stands above its folder
+/// is not read for it.
+pub fn isProgramFile(target: Str): Bool needs Fs =
+  if not isFileTarget(target) or isPackageFile(target) then return false
+  let text = readText(target) orelse return false
+  isProgramText(text)
+
+/// Whether the text of a file is that of a program
+/// file.
+pub fn isProgramText(text: Str): Bool =
+  let top = syntax.topLines(text)
+  if top.script or not top.manifest.isEmpty then return true
+  let tree = syntax.typedTree(syntax.parse(text), text)
+  syntax.programFile(tree) is Some(_)
+
+/// The file that holds the manifest of a target: the
+/// program file itself, or the package.toml of its
+/// package. "" for none.
+pub fn manifestFileOf(target: Str): Str needs Fs =
+  if isProgramFile(target) then
+    let text = readText(target) orelse return ""
+    return if syntax.topLines(text).manifest.isEmpty then "" else target
+  let dir = packageDirOf(target)
+  if dir == "" then "" else joinPath(dir, "package.toml")
+
+/// The manifest in a file: the whole of a
+/// package.toml, or the `//:` lines of a program file,
+/// each key at the place it has in the file.
+pub fn manifestText(file: Str): Str | bad: Str needs Fs =
+  let text = readText(file) on bad(e) => exit bad(e)
+  if file.endsWith(".toml") then text else syntax.manifestInPlace(text)
+
+// Makes the one file of a unit a program, when it is
+// one: the body becomes the function `main`.
+fn takeProgram(db: !Db, fi: Int, target: Str) needs Fs =
+  if not isProgramFile(target) then return
+  let f = db.files[fi]
+  match syntax.programFile(f.tree)
+    None => db.program = Some(Program(fi, -1, []))
+    Some(p) =>
+      db.program = Some(Program(fi, p.at, p.names))
+      db.files[fi] = f with (tree: p.tree)
+
+// ---- the result of `main` ----
+
+// The entry of the `main` made of a body, or -1.
+fn bodyMain(db: Db, index: Map<Str, Int>): Int =
+  match db.program
+    Some(p) => if p.at < 0 then -1 else lookupAt(index, p.file, p.at)
+    None => -1
+
+/// Whether the function being read is the `main` made
+/// of a body, outside its lambdas.
+pub fn inBodyMain(bx: BX, ev: Env): Bool =
+  match bx.db.program
+    Some(p) => p.at >= 0 and p.file == ev.fi and ev.entry >= 0
+      and bx.db.entries[ev.entry].at == p.at
+    None => false
+
+/// What the end of the body or a `return` in it gives.
+pub data Gives =
+  | Nothing
+  // a `return` with no value
+  | Bare
+  // a number that is still a `U8` or a `U32`
+  | Number
+  | Code(ty: Ty)
+  | Other(ty: Ty)
+
+fn givesOf(bx: BX, ev: Env, t: Ty): Gives =
+  if isUnitTy(ev, t) or isNever(bx, ev, t) or isHoleTy(ev, t) then
+    return Nothing
+  if numericOf(ev, t) == 1 then return Number
+  let z = zonk(ev, t)
+  if hasHole(z) or hasFreeSlot(ev, z) then return Nothing
+  if tyEq(bx.db, z, coreTy(bx, "U8")) then return Code(coreTy(bx, "U8"))
+  if tyEq(bx.db, z, coreTy(bx, "U32")) then return Code(coreTy(bx, "U32"))
+  Other(z)
+
+/// Notes a `return` of the body with no value.
+pub fn noteBare(ev: !Env, at: Int) = ev.gives .= push((Bare, at))
+
+/// Notes what a `return` of the body gives.
+pub fn noteReturn(bx: BX, ev: !Env, t: Ty, at: Int) =
+  ev.gives .= push((givesOf(bx, ev, t), at))
+
+// Reads the body once to find what `main` gives, and
+// writes it into the entry of `main`. A body that
+// gives a code on one path and nothing at its end
+// gives 0 there.
+fn mainResult(db: !Db, bx: !BX, index: Map<Str, Int>) =
+  let id = bodyMain(db, index)
+  if id < 0 or db.entries[id].hasResult then return
+  let e = db.entries[id]
+  let decls = db.files[e.file].tree.decls
+  var k = -1
+  for (i, d) in decls.indexed
+    if isBodyMain(d, e.at) then k = i
+  if k < 0 then return
+  let f = match decls[k]
+    DFn(x) => x
+    _ => return
+  let body = f.body.get orelse return
+  var copy = bx.db
+  var ev = newEnv(e.file, e.module, fileValues(!copy, e.file),
+    fileCases(!copy, e.file))
+  ev.asks = true
+  ev.needs = e.row.needs
+  ev.entry = id
+  ev.exits = e.row.exits
+  ev.inBody = true
+  let _ = bindParams(bx, !ev, f.params, e.params)
+  let b = blockB(bx, !ev, body, Found)
+  let end = body.stmts[body.stmts.size - 1]
+  let atEnd = if dropsNothing(bx, ev, end) then Nothing
+    else givesOf(bx, ev, b.ty)
+  var number = false
+  var bare: List<Int> = []
+  var code: Option<Ty> = None
+  for (g, at) in ev.gives.push((atEnd, end.range.start))
+    match g
+      Nothing => ()
+      Bare => bare .= push(at)
+      Number => number = true
+      Code(t) => if code is None then code = Some(t)
+      Other(t) =>
+        addMessage(!db, e.file, at, "R20", "the program gives "
+          + "{q(showTy(bx, ev, t))} here: what it gives is its exit code, "
+          + "a `U8` or a `U32`, or it gives nothing; print the value, or "
+          + "drop it with `let _ =`")
+        giveResult(!db, id, k, YHole, false)
+        giveResult(!bx.db, id, k, YHole, false)
+        return
+  let result = match code
+    Some(t) => t
+    None => if number then coreTy(bx, "U8") else return
+  let falls = atEnd is Nothing and not isNever(bx, ev, b.ty)
+  giveResult(!db, id, k, result, falls)
+  giveResult(!bx.db, id, k, result, falls)
+  if db.program is Some(p) then
+    db.program = Some(p with (gives: showTy(bx, ev, result), bare: bare,
+      falls: falls))
+
+fn isBodyMain(d: Decl, at: Int): Bool =
+  match d
+    DFn(f) => f.name.text == "main" and f.name.range.start == at
+    _ => false
+
+// Whether the last line is a call whose value may be
+// left unused, as one of a `@discardable` function.
+fn dropsNothing(bx: BX, ev: Env, s: Stmt): Bool =
+  match s.kind
+    SExpr(e) => isCallExpr(e) and bx.discardable.has(ev.lastCall)
+    _ => false
+
+// Writes the result of `main` into the table. When
+// the end of the body `falls` out with nothing, a line
+// `0` is put after it.
+fn giveResult(db: !Db, id: Int, k: Int, result: Ty, falls: Bool) =
+  let e = db.entries[id]
+  db.entries[id] = e with (result: result, hasResult: true)
+  if not falls then return
+  let file = db.files[e.file]
+  if file.tree.decls[k] is DFn(f) then
+    let b = f.body.get orelse return
+    let r = Range(b.range.end, b.range.end)
+    let zero = Stmt(r, SExpr(Expr(r, EInt("0"))))
+    let main = f with (body: Some(b with (stmts: b.stmts.push(zero))))
+    let decls = file.tree.decls with [k: DFn(main)]
+    db.files[e.file] = file with (tree: file.tree with (decls: decls))
+
+// ---- names of the body in a declaration ----
+
+/// Says of a name that nothing declares, in a
+/// declaration beside the body, that the body binds it.
+pub fn hintBody(db: !Db) =
+  let p = db.program.get orelse return
+  if p.names.isEmpty then return
+  for (i, d) in db.diags.indexed
+    let m = d.message
+    if d.file != p.file or not ["B02", "B03", "B19"].has(m.rule) then
+      continue
+    let name = unknownName(m.text)
+    if not p.names.has(name) then continue
+    let where = besideBody(db.files[p.file].tree.decls, m.range.start, p.at)
+      orelse continue
+    db.diags[i] = d with (message: m with (text: "{q(name)} is a name of the "
+      + "program's body, and {where} beside it: pass it as an argument"))
+
+// The name in "no name `x` is known here", or in "no
+// function `x` is known here"; "" for another message.
+// A function of core may have the name too: then the
+// message is of that function "used as a value".
+fn unknownName(text: Str): Str =
+  let parts = text.split("`")
+  if parts.size < 3 then return ""
+  let known = parts[0] == "the function "
+    and parts[2].startsWith(" is used as a value with nothing expected")
+  let missing = (parts[0] == "no name " or parts[0] == "no function ")
+    and parts[2] == " is known here"
+  if known or missing then parts[1] else ""
+
+// The declaration around a place that is not the body,
+// as "`greet` is a function".
+fn besideBody(decls: List<Decl>, at: Int, body: Int): Str | none =
+  for d in decls
+    match d
+      DFn(f) =>
+        if f.name.range.start != body and holds(f.range, at) then
+          return "{q(f.name.text)} is a function"
+      DTest(t) => if holds(t.range, at) then return "the test stands"
+      DGiven(g) => if holds(g.range, at) then return "the `given` stands"
+      _ => ()
+  exit none
+
+fn holds(r: Range, at: Int): Bool = r.start <= at and at < r.end
+
+// ---- the rules ----
+
+/// R52: a statement at the top of a file that is no
+/// program file, or that has a `fn main` too.
+pub fn r52(db: !Db) =
+  for (fi, f) in db.files.indexed
+    if not isOwnFile(db, fi) or f.parsed.any(m => m.isError) then continue
+    let at = syntax.firstStatement(f.tree)
+    if at < 0 then continue
+    addMessage(!db, fi, at, "R52",
+      if db.lone and syntax.hasMain(f.tree) then "this line stands outside a "
+      + "declaration, and the file declares `main`: a program is the lines "
+      + "outside its declarations or a `fn main`, not both"
+      else "a module holds no statement; put it in a function")
+
+/// R53: a line of the manifest or a `#!` line stands
+/// where it is not read.
+pub fn r53(db: !Db) =
+  for (fi, f) in db.files.indexed
+    if not isOwnFile(db, fi) then continue
+    let text = f.src.text
+    let isProgram = db.program is Some(p) and p.file == fi
+    if text.startsWith("#!") then
+      let line = text.split("\n")[0]
+      if not isProgram then
+        addMessage(!db, fi, 0, "R53", "a `#!` line starts a program file, "
+          + "and this is a file of a package")
+      else if line.endsWith("\r") then
+        addMessage(!db, fi, line.byteSize - 1, "R53", "the `#!` line ends "
+          + "with a carriage return, which the system reads as part of the "
+          + "program's name: end the lines of the file with a line feed "
+          + "alone, as `sndl fmt` does")
+    if not text.contains("//:") then continue
+    let top = syntax.topLines(text)
+    var n = 0
+    for t in syntax.parse(text).tokens
+      if not (t.kind is Comment) or not text[t.start..t.end].startsWith("//:")
+          then continue
+      if not isProgram then
+        addMessage(!db, fi, t.start, "R53", "a `//:` line is a line of the "
+          + "manifest of a program file, and this is a file of a package: "
+          + "write it in the package.toml")
+        break
+      n += 1
+      if n > top.manifest.size then
+        addMessage(!db, fi, t.start, "R53", "a `//:` line stands above the "
+          + "first line of code: the manifest ends there")
+        break
+
+/// W10: `pub` in a program file, which no other file
+/// imports.
+pub fn w10(db: !Db) =
+  let p = db.program.get orelse return
+  for (id, e) in db.entries.indexed
+    if e.file != p.file or e.parent >= 0 or not e.mods.has("pub") then continue
+    addMessage(!db, e.file, e.at, "W10", "{q(e.name)} is marked `pub`, and "
+      + "no other file sees the declarations of a program file")

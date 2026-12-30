@@ -1172,6 +1172,11 @@ Each breaks one rule, which its text names.
 | T-379 | `pinned_var_dropped.sndl` | The body of a `pinned T` drops a `T`, which may be a resource |
 | T-1203 | `pointer_called.sndl` | A `Ptr` of a function type is called |
 | T-342 | `positional_after_named.sndl` | A positional argument after a named one |
+| T-1421 | `program_body_and_main.sndl` | A program file with a body and a `main` |
+| T-1360 | `program_body_exit.sndl` | An exit that leaves the body of a program |
+| T-1358 | `program_gives_text.sndl` | A program whose last line is a text |
+| T-1359 | `program_manifest_late.sndl` | A line of the manifest below the first line of code |
+| T-1422 | `program_name_in_function.sndl` | A function beside the body of a program that reads a name of the body |
 | T-825 | `provider_keeps_inout.sndl` | A function returns a provider that changes its in-out parameter |
 | T-618 | `provider_state_block.sndl` | A provider that keeps state runs a function whose effects are open |
 | T-361 | `provider_state_waits.sndl` | A provider that keeps state waits in a clause |

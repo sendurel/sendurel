@@ -160,7 +160,9 @@ header = expr
 ## Files
 
 ```grammar
-file   = {moduledoc LINE} {item LINE}
+file   = ["#!" text to the line's end]
+         {moduledoc LINE}
+         {(item | statement) LINE}
 item   = {doccomment LINE} {annot}
          {modifier} decl
        | "@" "file" ":" name [args]
@@ -174,6 +176,8 @@ decl   = import | fn | data | codata
 ```
 
 - Every declaration starts in column 1.
+- A `statement` at the top is a line of the body of a program file, and starts in column 1 too. A file of a package has none.
+- A comment that starts with `//:`, above the first line of code, is a line of the manifest of a program file.
 - An annotation stands before its declaration, on the same line or above it.
 - A modifier stands once, and only before a declaration it says something of:
 
