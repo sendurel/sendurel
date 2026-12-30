@@ -1,0 +1,317 @@
+// std/json/src/json/read.sndl
+// Reading JSON text one step at a time. A step
+// is one event. When the window of the text
+// ends inside a part, the step is `More`, and is
+// taken again when the window is longer.
+
+import std/io { IoError, Reader }
+
+/// A step in reading JSON text: the start and
+/// the end of an object or an array, the key of
+/// a member, and a value that has no parts.
+pub data Event =
+  | StartObject
+  | EndObject
+  | StartArray
+  | EndArray
+  | Key(Str)
+  | Value(Json)
+
+/// How strictly a text is read. Strict is
+/// RFC 8259. Lenient also takes comments,
+/// `//` to the end of the line and `/* */`,
+/// and a comma before a closing bracket.
+pub data Reading = | Strict | Lenient
+  derives Eq
+
+/// How deep arrays and objects may nest in a
+/// text.
+pub let maxDepth: Int = 128
+
+/// The bytes that a text, a number or a
+/// comment may have in [events] when the call
+/// names no other limit: 16 MiB. A quote that
+/// is never closed would else take the rest of
+/// the text into memory.
+pub let maxPart: Int = 16_777_216
+
+data Step =
+  | More
+  | Done
+  | Got(Event)
+
+// the next step of the text
+fn step(s: !Scan): Step | bad: ParseError =
+  loop
+    let ready = skip(!s)
+    if not ready then return More
+    let i = s.at
+    // 0 stands for the end, and is no part of a
+    // text
+    let c: U8 = if i < s.b.size then s.b[i] else 0
+    match s.want
+      AComma =>
+        let isObject = s.open.last
+          on empty =>
+            if i < s.b.size then
+              wrong(s, i, "text after the document")
+            return Done
+        if c == (if isObject then b'}' else b']') then
+          return closing(!s, isObject)
+        if c != b',' then
+          notComma(s, i, isObject)
+        s.at = i + 1
+        s.want = if isObject then NextKey
+          else NextItem
+      AColon =>
+        if c != b':' then
+          wrong(s, i, "a colon is expected")
+        s.at = i + 1
+        s.want = AValue
+      FirstKey | NextKey =>
+        if c == b'}' and mayEnd(s) then
+          return closing(!s, true)
+        return key(!s, c)
+      FirstItem | NextItem =>
+        if c == b']' and mayEnd(s) then
+          return closing(!s, false)
+        return value(!s, c)
+      AValue => return value(!s, c)
+
+// what a closing bracket may stand after: the
+// opening one, and a comma in lenient reading
+fn mayEnd(s: Scan): Bool =
+  s.lenient or s.want == FirstKey
+    or s.want == FirstItem
+
+fn notComma(s: Scan, i: Int, isObject: Bool)
+    : Never | bad: ParseError =
+  let end = i >= s.b.size
+  wrong(s, i,
+    if isObject then
+      if end then "an object is not closed"
+      else "a comma or } is expected"
+    else if end then "an array is not closed"
+    else "a comma or ] is expected")
+
+fn closing(s: !Scan, isObject: Bool): Step =
+  let _ = s.open.popLast() orelse ()
+  s.at += 1
+  s.want = AComma
+  Got(if isObject then EndObject else EndArray)
+
+fn opening(s: !Scan, isObject: Bool): Step =
+  s.open .= push(isObject)
+  s.at += 1
+  s.want = if isObject then FirstKey else FirstItem
+  Got(if isObject then StartObject else StartArray)
+
+fn key(s: !Scan, c: U8): Step
+    | bad: ParseError =
+  if c != b'"' then
+    wrong(s, s.at, "a key is expected")
+  let held = holds(!s, c)
+  if not held then return More
+  let (text, next) = string(s, s.at + 1)
+  moveTo(!s, next)
+  s.want = AColon
+  Got(Key(text))
+
+fn value(s: !Scan, c: U8): Step
+    | bad: ParseError =
+  if c == b'{' or c == b'[' then
+    if s.open.size >= maxDepth then
+      wrong(s, s.at, "nested too deep")
+    return opening(!s, c == b'{')
+  let held = holds(!s, c)
+  if not held then return More
+  let (j, next) = scalar(s, s.at)
+  moveTo(!s, next)
+  s.want = AComma
+  Got(Value(j))
+
+// goes past the part at s.at, which was read
+fn moveTo(s: !Scan, next: Int)
+    | bad: ParseError =
+  if next - s.at > s.limit then tooLong(s)
+  s.at = next
+  s.seen = 0
+
+fn tooLong(s: Scan): Never | bad: ParseError =
+  wrong(s, s.at,
+    "a part is longer than {s.limit} bytes")
+
+// goes past the blanks, and past the comments in
+// lenient reading. False when the window ends
+// before the next part is there
+fn skip(s: !Scan): Bool | bad: ParseError =
+  loop
+    s.at = blanks(s.b, s.at)
+    if s.at >= s.b.size then return s.last
+    if not s.lenient or s.b[s.at] != b'/' then
+      return true
+    if not s.last then
+      if s.at + 1 >= s.b.size then return false
+      let from = if s.seen > s.at then s.seen
+        else s.at + 2
+      if isComment(s) and commentEnd(s, s.at, from) < 0 then
+        // the last byte may be half of an end
+        s.seen = larger(s.at + 2, s.b.size - 1)
+        return false
+    let end = comment(s, s.at)
+    if end == s.at then return true
+    moveTo(!s, end)
+
+fn isComment(s: Scan): Bool =
+  s.b[s.at + 1] == b'/' or s.b[s.at + 1] == b'*'
+
+// whether the window holds the whole part that
+// starts with c at s.at. A part that is wrong is
+// held when the mistake is
+fn holds(s: !Scan, c: U8): Bool =
+  if s.last then return true
+  if c == b'"' then return holdsText(!s)
+  if c == b'-' or isDigit(c) then
+    return holdsNumber(!s)
+  let size = match c
+    b't' | b'n' => 4
+    b'f' => 5
+    _ => 1
+  s.at + size <= s.b.size
+
+fn holdsText(s: !Scan): Bool =
+  var i = larger(s.at + 1, s.seen)
+  loop
+    i = plainEnd(s.b, i)
+    if i >= s.b.size then break
+    if s.b[i] != b'\\' then return true
+    if i + 1 >= s.b.size then break
+    i += 2
+  s.seen = i
+  false
+
+fn holdsNumber(s: !Scan): Bool =
+  var i = larger(s.at + 1, s.seen)
+  while i < s.b.size
+    let c = s.b[i]
+    if not (isDigit(c) or c == b'.' or c == b'e'
+        or c == b'E' or c == b'+' or c == b'-') then
+      return true
+    i += 1
+  s.seen = i
+  false
+
+/// Reads the events of one document in a
+/// text.
+///
+/// @param(text) The JSON text.
+/// @param(reading) Strict or Lenient.
+/// @exit(bad) The text is not JSON.
+/// @needs(Yield) Gives each event.
+pub fn textEvents(text: Str,
+                  reading: Reading = Strict)
+    | bad: ParseError
+    needs Yield<Event> =
+  var s = whole(text, reading)
+  loop
+    match step(!s)
+      Got(ev) => yield(ev)
+      _ => return
+
+/// Reads the events of one document from a
+/// reader, as its bytes come. Only the text or
+/// the number that is being read is held, and
+/// the piece that was read last.
+///
+/// @param(r) The reader, borrowed.
+/// @param(reading) Strict or Lenient.
+/// @param(limit) The most bytes of one text,
+/// number or comment.
+/// @exit(io) The reader failed.
+/// @exit(bad) The bytes are not UTF-8, the
+/// text is not JSON, or a part of it is longer
+/// than the limit.
+/// @needs(Yield) Gives each event.
+pub fn events(r: &Reader,
+              reading: Reading = Strict,
+              limit: PositiveInt = maxPart)
+    | io: IoError
+    | bad: ParseError
+    needs Yield<Event> =
+  var s = scan(b"", false, reading, limit)
+  loop
+    match step(!s)
+      Got(ev) => yield(ev)
+      Done => return
+      More => fill(!s, &r)
+
+// what is read at once
+let chunk = 65536
+
+// a longer window; the text ends with it when the
+// reader has no more. What is done leaves its
+// front only when it is at least as much as what
+// stays, so a part in many small pieces is not
+// copied for each.
+fn fill(s: !Scan, r: &Reader)
+    | io: IoError
+    | bad: ParseError =
+  if s.b.size - s.at > s.limit then tooLong(s)
+  if s.at * 2 >= s.b.size then
+    s.b = s.b[s.at..]
+    s.base += s.at
+    s.seen = larger(s.seen - s.at, 0)
+    s.at = 0
+  let part = r.read(chunk)
+    on end =>
+      s.last = true
+      return
+  s.b = s.b + part
+
+// what is being built: the items or the
+// fields so far, and the key that waits
+data Open =
+  (items: List<Json>,
+   fields: Map<Str, Json>,
+   key: Str, isObject: Bool)
+
+fn put(o: Open, j: Json): Open =
+  if o.isObject then
+    return o with (fields: o.fields with [o.key: j])
+  o with (items: o.items + [j])
+
+/// Reads a text as a value.
+///
+/// @param(text) The JSON text.
+/// @param(reading) Strict or Lenient.
+/// @returns The value.
+/// @exit(bad) The text is not JSON.
+pub fn parse(text: Str,
+             reading: Reading = Strict): Json
+    | bad: ParseError =
+  var stack: List<Open> =
+    [Open([], [:], "", false)]
+  var s = whole(text, reading)
+  loop
+    let ev = match step(!s)
+      Got(ev) => ev
+      _ => break
+    let top = stack.size - 1
+    match ev
+      StartObject =>
+        stack = stack + [Open([], [:], "", true)]
+      StartArray =>
+        stack = stack + [Open([], [:], "", false)]
+      Key(k) =>
+        stack[top] = stack[top] with (key: k)
+      Value(j) =>
+        stack[top] = put(stack[top], j)
+      EndObject =>
+        let done = Fields(stack[top].fields)
+        stack = stack.take(top)
+        stack[top - 1] = put(stack[top - 1], done)
+      EndArray =>
+        let done = Items(stack[top].items)
+        stack = stack.take(top)
+        stack[top - 1] = put(stack[top - 1], done)
+  stack[0].items[0]
