@@ -1,0 +1,255 @@
+// ext/xlsx/src/xlsx/sheet.sndl
+// Reading the part of one sheet: its rows and
+// cells, one piece after another.
+
+import std/io { IoError, Reader }
+import std/time {
+  parseDate, parseLocalDateTime, parseTimeOfDay }
+import std/xml
+import std/xml { Event, Xml }
+
+data Piece =
+  | Line(Row)
+  | Width(from: Int, to: Int, width: Float)
+  | Frozen(rows: Int, columns: Int)
+
+// where the text that comes belongs
+data Inside =
+  | Nothing
+  | Value
+  | Formulas
+  | Inline
+  derives Eq
+
+// a cell while it is read
+data Raw = (
+  column: Int,
+  kind: Str,
+  style: Int,
+  value: Str,
+  // the text of the formula
+  formula: Str,
+  isFormula: Bool,
+  // the text that is in the cell itself
+  inline: Str,
+  isInline: Bool,
+)
+
+fn pieces(r: &Reader, part: Str, book: Book,
+          limits: Limits)
+    | io: IoError
+    | bad: XlsxError
+    needs Yield<Piece> =
+  var root = true
+  var skip = 0
+  var row = 0
+  var column = 0
+  var cells: List<Cell> = []
+  // of the cell that is being read
+  var kind = ""
+  var style = 0
+  var value = ""
+  var formula = ""
+  var isFormula = false
+  var inline = ""
+  var isInline = false
+  var inside = Nothing
+  var inCell = false
+  var count = 0
+  var bytes = 0
+  for e in eventsOf(&r, part)
+    match e
+      Start(x) =>
+        if skip > 0 then
+          skip += 1
+          continue
+        let name = x.name.local
+        if root then
+          if name != "worksheet"
+              or not spaces.has(x.name.space) then
+            exit bad(Corrupt("the part is no sheet", part))
+          root = false
+          continue
+        match name
+          "cols" | "sheetData" => ()
+          "sheetViews" | "sheetView" => ()
+          "pane" => yield(frozenOf(x) orelse continue)
+          "col" =>
+            yield(widthOf(x) orelse continue)
+          "row" =>
+            row = rowOf(x, row) orelse
+              exit bad(Corrupt("a row out of order after row {row}", part))
+            cells = []
+            column = 0
+          "c" =>
+            // cells in cells would be counted
+            // wrong, past the limit
+            if inCell then
+              exit bad(Corrupt("a cell inside a cell, at {here(row, column)}", part))
+            inCell = true
+            column = columnOf(x, row, column) orelse
+              exit bad(Corrupt("a cell out of order after {here(row, column)}", part))
+            kind = x.attr("t") orelse "n"
+            style = parseInt(x.attr("s") orelse "0") orelse 0
+            value = ""
+            formula = ""
+            isFormula = false
+            inline = ""
+            isInline = false
+          "v" => inside = Value
+          "f" =>
+            inside = Formulas
+            isFormula = true
+          "is" => isInline = true
+          "r" => ()
+          "t" => inside = Inline
+          _ => skip = 1
+      End(n) =>
+        if skip > 0 then
+          skip -= 1
+          continue
+        match n.local
+          "v" | "f" | "t" => inside = Nothing
+          "c" =>
+            inCell = false
+            let raw = Raw(column, kind, style, value,
+              formula, isFormula, inline, isInline)
+            let c = cellOf(raw, book) on wrong(message) =>
+              exit bad(Corrupt("{message}, in the cell {here(row, column)}", part))
+            if c is Blank then continue
+            // only now, so that blank cells at
+            // the end of a row cost nothing
+            count += column - cells.size
+            if count > limits.cells then
+              exit bad(TooLarge("cells", limits.cells))
+            while cells.size < column - 1
+              cells .= push(Blank)
+            cells .= push(c)
+          "row" =>
+            if not cells.isEmpty then
+              yield(Line(Row(row, cells)))
+            cells = []
+          _ => ()
+      Part(n) =>
+        if skip == 0 and n is xml.Node.Text(s) then
+          if inside != Nothing then
+            bytes += s.byteSize
+            if bytes > limits.text then
+              exit bad(TooLarge("bytes of text", limits.text))
+          match inside
+            Nothing => ()
+            Value => value += s
+            Formulas => formula += s
+            Inline => inline += s
+
+// the name of a cell, for a message
+fn here(row: Int, column: Int): Str =
+  if row < 1 or column < 1 then "the first cell"
+  else cellName(row, column)
+
+// the columns that a width is for
+fn widthOf(x: Xml): Piece | none =
+  let from = parseInt(x.attr("min") orelse "")
+    orelse exit none
+  let to = parseInt(x.attr("max") orelse "")
+    orelse exit none
+  let w = parseFloat(x.attr("width") orelse "")
+    orelse exit none
+  if from < 1 or to < from or to > maxColumns
+      or not (w >= 0.0 and w <= 255.0) then
+    exit none
+  Width(from, to, w)
+
+// the rows and columns that stay in view. A pane
+// that is only split has none
+fn frozenOf(x: Xml): Piece | none =
+  let state = x.attr("state") orelse exit none
+  if state != "frozen" and state != "frozenSplit" then
+    exit none
+  Frozen(splitAt(x, "ySplit", maxRows),
+    splitAt(x, "xSplit", maxColumns))
+
+fn splitAt(x: Xml, name: Str, limit: Int): Int =
+  let n = parseFloat(x.attr(name) orelse "0")
+    orelse return 0
+  if n >= 1.0 and n < limit.toFloat then
+    n.truncate on overflow => 0
+  else 0
+
+// the number of a row: the one it gives, or the
+// next. Rows come in order
+fn rowOf(x: Xml, last: Int): Int | none =
+  let n = match toOption { x.attr("r") }
+    None => last + 1
+    Some(s) => parseInt(s) orelse exit none
+  if n <= last or n > maxRows then exit none
+  n
+
+fn columnOf(x: Xml, row: Int, last: Int)
+    : Int | none =
+  let n = match toOption { x.attr("r") }
+    None => last + 1
+    Some(s) =>
+      let (at, column) = position(s)
+        orelse exit none
+      if at != row then exit none
+      column
+  if n <= last or n > maxColumns then exit none
+  n
+
+fn cellOf(raw: Raw, book: Book): Cell
+    | wrong: Str =
+  let result = resultOf(raw, book)
+  if raw.isFormula then
+    Formula(plainText(raw.formula), result)
+  else result
+
+fn resultOf(raw: Raw, book: Book): Cell
+    | wrong: Str =
+  let v = raw.value
+  match raw.kind
+    "n" =>
+      let t = v.trim
+      if t == "" then return Blank
+      let x = parseFloat(t)
+        orelse exit wrong("no number")
+      if not (x - x == 0.0) then
+        exit wrong("no number")
+      let shown =
+        if raw.style >= 0 and raw.style < book.styles.size then
+          book.styles[raw.style]
+        else Plainly
+      moment(x, shown, book.from1904)
+    "s" =>
+      if v.trim == "" then return Blank
+      let i = parseInt(v.trim)
+        orelse exit wrong("no number of a text")
+      if i < 0 or i >= book.texts.size then
+        exit wrong("a text that is not there")
+      Text(book.texts[i])
+    "str" => Text(plainText(v))
+    "inlineStr" =>
+      if raw.isInline then Text(plainText(raw.inline))
+      else Blank
+    "b" =>
+      match v.trim
+        "" => Blank
+        "1" | "true" => Flag(true)
+        "0" | "false" => Flag(false)
+        _ => exit wrong("neither true nor false")
+    "e" => Failure(v.trim)
+    "d" =>
+      let t = v.trim
+      if t == "" then return Blank
+      isoCell(t) orelse exit wrong("no date")
+    _ => exit wrong("an unknown kind of cell")
+
+// a day or a time as a text, which strict files
+// may have
+fn isoCell(s: Str): Cell | none =
+  let t = s.stripSuffix("Z") orelse s
+  if t.contains("T") then
+    LocalDateTime(parseLocalDateTime(t) orelse exit none)
+  else if t.contains(":") then
+    LocalTime(parseTimeOfDay(t) orelse exit none)
+  else LocalDate(parseDate(t) orelse exit none)

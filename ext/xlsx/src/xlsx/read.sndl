@@ -1,0 +1,383 @@
+// ext/xlsx/src/xlsx/read.sndl
+// Reading a workbook. A file may come from
+// anyone: nothing it says of a place, a count
+// or a size is trusted.
+
+import std/archive
+import std/archive.opc as opc
+import std/archive.opc { Package, Relationship }
+import std/fs { Fs, Path }
+import std/io { IoError, Reader }
+import std/xml
+import std/xml { Event, Xml }
+
+/// How much a workbook may hold.
+pub data Limits = (
+  /// The limits of the archive. A sheet is
+  /// read in steps, and only `total` holds for
+  /// it.
+  package: archive.Limits,
+  /// The most cells of one sheet, with the
+  /// blank ones before the last of a row, and
+  /// the most texts that the sheets share.
+  cells: Int,
+  /// The most bytes of text of one sheet, and
+  /// of the texts that the sheets share.
+  text: Int,
+)
+
+/// The limits that a call takes when none are
+/// given: 256 MiB for a part, 2 GiB for all,
+/// 65,535 parts, 10 million cells, and 256 MiB
+/// of text.
+pub let defaultLimits: Limits = Limits(
+  archive.Limits(entry: 256 << 20,
+    total: 2 << 30, entries: 65_535),
+  10_000_000, 256 << 20)
+
+// the most bytes of the list of sheets, which
+// is read as a tree
+let listLimit = 16 << 20
+
+/// An open workbook. Its sheets are read when
+/// they are asked for.
+pub resource codata Workbook =
+  /// The sheets of cells, in the order of
+  /// their tabs. A sheet that is only a chart
+  /// is not among them.
+  .sheets(): List<SheetInfo>
+  /// One sheet, whole. The name is matched as
+  /// it is written.
+  .sheet(name: Str): Sheet
+      | missing
+      | io: IoError
+      | bad: XlsxError
+  /// The rows of a sheet, one after another,
+  /// with none held.
+  .rows(name: Str)
+      | missing
+      | io: IoError
+      | bad: XlsxError
+      needs Yield<Row>
+  .close()
+
+/// Opens a workbook in a file.
+///
+/// @param(p) The file.
+/// @param(limits) How much it may hold.
+/// @returns The workbook, a resource.
+/// @exit(io) The file cannot be read.
+/// @exit(bad) It is no workbook, it is broken,
+///   or it is above a limit.
+/// @needs(Fs) Opens the file.
+pub fn open(p: Path,
+            limits: Limits = defaultLimits)
+    : Workbook
+    | io: IoError
+    | bad: XlsxError
+    needs Fs =
+  over(opc.open(p, limits.package)
+    on bad(e) => exit bad(Package(e)),
+    limits)
+
+/// Reads a workbook that is in memory.
+///
+/// @param(data) The bytes of the file.
+/// @param(limits) How much it may hold.
+/// @returns The workbook. Its `close` does
+///   nothing.
+/// @exit(bad) It is no workbook, it is broken,
+///   or it is above a limit.
+pub fn read(data: Bytes,
+            limits: Limits = defaultLimits)
+    : Workbook | bad: XlsxError =
+  over(opc.read(data, limits.package)
+    on bad(e) => exit bad(Package(e)),
+    limits)
+    on io(_) => bug("a workbook in memory failed")
+
+// what is known once a workbook is open
+data Book = (
+  sheets: List<SheetInfo>,
+  // the part of each sheet, by its name
+  parts: Map<Str, Str>,
+  from1904: Bool,
+  texts: List<Str>,
+  // what each style shows a number as
+  styles: List<Shown>,
+)
+
+fn over(package: Package, limits: Limits)
+    : Workbook
+    | io: IoError
+    | bad: XlsxError =
+  use pkg = package
+  let book = bookOf(&pkg, limits)
+  .sheets() => book.sheets
+  .sheet(name) =>
+    let part = book.parts.get(name)
+      orelse exit missing
+    let r = partReader(&pkg, part)
+    var rows: List<Row> = []
+    var widths: List<Float> = []
+    var columns = 0
+    var frozen = (0, 0)
+    for piece in pieces(&r, part, book, limits)
+      match piece
+        Line(row) =>
+          if row.cells.size > columns then
+            columns = row.cells.size
+          rows .= push(row)
+        Width(from, to, w) =>
+          // columns that overlap, or go back
+          if from > widths.size then
+            while widths.size < from - 1
+              widths .= push(0.0)
+            while widths.size < to
+              widths .= push(w)
+        Frozen(down, across) =>
+          frozen = (down, across)
+    Sheet(name, rows, widths.take(columns),
+      frozenRows: frozen.0, frozenColumns: frozen.1)
+  .rows(name) =>
+    let part = book.parts.get(name)
+      orelse exit missing
+    let r = partReader(&pkg, part)
+    for piece in pieces(&r, part, book, limits)
+      if piece is Line(row) then yield(row)
+  .close() => pkg.close()
+
+fn partReader(pkg: &Package, part: Str): Reader
+    | io: IoError
+    | bad: XlsxError =
+  pkg.open(part)
+    on missing =>
+      exit bad(Corrupt("the part is not there", part))
+    on bad(e) => exit bad(Package(e))
+
+// a broken entry of the archive fails in its
+// reader
+fn broken(e: IoError, part: Str): Never
+    | io: IoError
+    | bad: XlsxError =
+  match e
+    Invalid(message) => exit bad(Corrupt(message, part))
+    _ => exit io(e)
+
+// the events of a part, with its mistakes as
+// those of a workbook
+fn eventsOf(r: &Reader, part: Str)
+    | io: IoError
+    | bad: XlsxError
+    needs Yield<Event> =
+  xml.events(&r)
+    on io(e) => broken(e, part)
+    on bad(e) =>
+      let said = match e
+        Invalid(message, _) => message
+        Empty => "the part is empty"
+      exit bad(Corrupt(said, part))
+
+// ---- the list of sheets
+
+// Open XML has two sets of names: the one that
+// Excel writes, and the strict one
+let ties = [
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+  "http://purl.oclc.org/ooxml/officeDocument/relationships"]
+let spaces = [
+  "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+  "http://purl.oclc.org/ooxml/spreadsheetml/main"]
+
+fn isTie(r: Relationship, kind: Str): Bool =
+  not r.external
+    and ties.any(t => r.kind == "{t}/{kind}")
+
+fn bookOf(pkg: &Package, limits: Limits): Book
+    | io: IoError
+    | bad: XlsxError =
+  let top = tiesOf(&pkg, "/")
+  let tie = top.find(r => isTie(r, "officeDocument"))
+    orelse exit bad(Corrupt("no main part", "/"))
+  let named = target("/", tie)
+  let main = pkg.part(named)
+    orelse exit bad(Corrupt("the part is not there", named))
+  if main.size > listLimit then
+    exit bad(TooLarge("bytes in the list of sheets", listLimit))
+  let data = pkg.read(main.name)
+    on missing =>
+      exit bad(Corrupt("the part is not there", main.name))
+    on bad(e) => exit bad(Package(e))
+  let root = xml.parse(xml.decodeBytes(data))
+    on bad(e) =>
+      exit bad(Corrupt("the main part is no workbook", main.name))
+  if root.name.local != "workbook"
+      or not spaces.has(root.name.space) then
+    exit bad(Corrupt("the main part is no workbook", main.name))
+  let inside = tiesOf(&pkg, main.name)
+  var byId: Map<Str, Relationship> = [:]
+  for r in inside
+    byId[r.id] = r
+  var sheets: List<SheetInfo> = []
+  var parts: Map<Str, Str> = [:]
+  let list = root.child("sheets") orelse root
+  for s in list.children("sheet")
+    let name = plainText(s.attr("name") orelse "")
+    let id = tieId(s) orelse
+      exit bad(Corrupt("a sheet with no part", main.name))
+    let r = byId.get(id) orelse
+      exit bad(Corrupt("a sheet with no part", main.name))
+    if not isTie(r, "worksheet") then continue
+    if parts.has(name) then
+      exit bad(Corrupt("two sheets of one name", main.name))
+    let state = s.attr("state") orelse "visible"
+    sheets .= push(SheetInfo(name, state != "visible"))
+    parts[name] = target(main.name, r)
+  let settings = root.child("workbookPr") orelse root
+  let from1904 = isOn(settings.attr("date1904") orelse "")
+  var texts: List<Str> = []
+  if toOption { inside.find(r => isTie(r, "sharedStrings")) }
+      is Some(r) then
+    texts = textsOf(&pkg, target(main.name, r), limits)
+  var styles: List<Shown> = []
+  if toOption { inside.find(r => isTie(r, "styles")) }
+      is Some(r) then
+    styles = stylesOf(&pkg, target(main.name, r), limits)
+  Book(sheets, parts, from1904, texts, styles)
+
+fn tiesOf(pkg: &Package, source: Str)
+    : List<Relationship>
+    | io: IoError
+    | bad: XlsxError =
+  pkg.relationships(source)
+    on missing => []
+    on bad(e) => exit bad(Package(e))
+
+fn target(source: Str, r: Relationship): Str
+    | bad: XlsxError =
+  opc.follow(source, r.target)
+    on bad(e) => exit bad(Package(e))
+
+// `r:id`, whatever the prefix is
+fn tieId(x: Xml): Str | none =
+  for t in ties
+    let id = x.attr("id", space: t) orelse continue
+    return id
+  exit none
+
+fn isOn(s: Str): Bool = s == "1" or s == "true"
+
+// ---- the texts that the sheets share
+
+fn textsOf(pkg: &Package, part: Str,
+           limits: Limits): List<Str>
+    | io: IoError
+    | bad: XlsxError =
+  let r = partReader(&pkg, part)
+  var out: List<Str> = []
+  var bytes = 0
+  var now = ""
+  // how deep in an element that is not read
+  var skip = 0
+  var isText = false
+  for e in eventsOf(&r, part)
+    match e
+      Start(x) =>
+        if skip > 0 then skip += 1
+        else
+          match x.name.local
+            "sst" | "r" => ()
+            "si" => now = ""
+            "t" => isText = true
+            // how a text is spoken, among others
+            _ => skip = 1
+      End(n) =>
+        if skip > 0 then skip -= 1
+        else if n.local == "t" then isText = false
+        else if n.local == "si" then
+          if out.size >= limits.cells then
+            exit bad(TooLarge("texts", limits.cells))
+          out .= push(plainText(now))
+      Part(n) =>
+        if isText and skip == 0 then
+          if n is xml.Node.Text(s) then
+            // here, so that one text in many
+            // parts is not held past the limit
+            bytes += s.byteSize
+            if bytes > limits.text then
+              exit bad(TooLarge("bytes of text", limits.text))
+            now += s
+  out
+
+// A character that XML cannot hold is written
+// `_x0001_`, and an underscore that would start
+// such a form `_x005F_`
+fn plainText(s: Str): Str =
+  if not s.contains("_x") then return s
+  let b = s.bytes
+  var out = ""
+  var from = 0
+  var at = 0
+  while at + 7 <= b.size
+    if b[at] == b'_' and b[at + 1] == b'x'
+        and b[at + 6] == b'_' then
+      let c = codeAt(b, at + 2)
+      if c >= 0 then
+        // half of a pair of UTF-16 is no
+        // character, and stays as it is
+        let one = char(c.toU32)
+          on invalid =>
+            at += 1
+            continue
+        out += s[from..at]
+        out += "{one}"
+        at += 7
+        from = at
+        continue
+    at += 1
+  out + s[from..]
+
+// four hex digits, or -1
+fn codeAt(b: Bytes, at: Int): Int =
+  var n = 0
+  for i in at..at + 4
+    let c = b[i]
+    let d =
+      if c >= b'0' and c <= b'9' then (c - b'0').toInt
+      else if c >= b'A' and c <= b'F' then (c - b'A').toInt + 10
+      else if c >= b'a' and c <= b'f' then (c - b'a').toInt + 10
+      else return -1
+    n = n * 16 + d
+  n
+
+// ---- the styles
+
+fn stylesOf(pkg: &Package, part: Str,
+            limits: Limits): List<Shown>
+    | io: IoError
+    | bad: XlsxError =
+  let r = partReader(&pkg, part)
+  var formats: Map<Int, Shown> = [:]
+  var ids: List<Int> = []
+  var skip = 0
+  for e in eventsOf(&r, part)
+    match e
+      Start(x) =>
+        if skip > 0 then skip += 1
+        else
+          match x.name.local
+            "styleSheet" | "numFmts" | "cellXfs" => ()
+            "numFmt" =>
+              let id = parseInt(x.attr("numFmtId") orelse "")
+                orelse -1
+              formats[id] = shownAs(x.attr("formatCode") orelse "")
+            "xf" =>
+              ids .= push(parseInt(x.attr("numFmtId") orelse "")
+                orelse 0)
+              if ids.size > limits.cells then
+                exit bad(TooLarge("styles", limits.cells))
+            _ => skip = 1
+      End(_) =>
+        if skip > 0 then skip -= 1
+      Part(_) => ()
+  ids.map(id => formats.get(id) orelse shownAs(id))
