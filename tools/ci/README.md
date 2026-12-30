@@ -8,9 +8,11 @@ The workflow is `.github/workflows/ci.yml`. Here are the scripts it calls. A gua
 | --- | --- | --- |
 | `quick` | Linux x64 | The linters of the workflow, the scripts and the pages, and for a pull request the `Signed-off-by` line of each commit. Nothing else starts when it fails |
 | `changes` | Linux x64 | Plans the run: its level, and the reach of its change |
-| `tool` | each target of the level | Fetches the kept compiler, builds the tool from it, and builds the tool with itself to the same bytes |
-| `suite` | each target, in two parts | Each test block of `std/`, `ext/`, `tests/`, `compiler/` and `cli/`, the programs that must not compile, and the checker's messages. On `linux-x64-glibc` it runs with `SNDL_POISON=1`, which stops a program that uses freed memory |
-| `archive` | each target | Makes the release archive, then uses it as a new user does |
+| `tool` | each target of the level but macOS | Fetches the kept compiler, builds the tool from it, and builds the tool with itself to the same bytes |
+| `suite` | each target but macOS, in two parts | Each test block of `std/`, `ext/`, `tests/`, `compiler/` and `cli/`, the programs that must not compile, and the checker's messages. On `linux-x64-glibc` it runs with `SNDL_POISON=1`, which stops a program that uses freed memory |
+| `archive` | each target but macOS | Makes the release archive, then uses it as a new user does |
+| `mac`, `mac-2`, `mac-3` | macOS, at level `all` | What `tool`, `suite` and `archive` do, on one machine. The second and the third start only when the one before got no machine |
+| `mac-free-1`, `mac-free-2` | Linux x64 | Whether the try before got a machine |
 | `checks` | Linux x64 | The layout of the source, and the checks of the tool, the ready-built files and the cache |
 | `docs` | Linux x64 | The examples of the pages, when no other job with them runs |
 | `internals` | Linux x64, in five parts | The checks of the compiler's libraries over whole trees of source, its growth and its memory, and the encoders against LLVM |
@@ -56,6 +58,14 @@ A pull request whose run passed is merged by the queue of GitHub, not by hand: "
 - An owner who merges past the queue gets the full run on `main`, as before.
 - A target with no machine to be had fails its group like a fault does. The queue waits no longer than its rule says.
 
+## A run without a Mac
+
+GitHub cancels a job that waited 15 minutes for a machine. For macOS that happens. So one machine does all of macOS in the job `mac`, and a run waits for one Mac, not for four.
+
+When `mac` got no machine, `mac-2` starts, and after it `mac-3`. `no-machine.sh` decides: the job was canceled, had no machine and ran no step. A try that failed, or that a person stopped, starts no other try.
+
+`all` takes macOS as passed when one try passed and each try before it got no machine. A run can so wait 45 minutes for a Mac before its half hour of work.
+
 ## The tool from the cache
 
 The tool is the same bytes while its source is. `tool-source.sh` prints one hash of that source: the compiler, the tool, the standard library, `vendor/`, the name of the kept compiler and the scripts that build, less pages and tests.
@@ -73,6 +83,7 @@ So a pull request that leaves the compiler and the library alone starts testing 
 - `changes.sh` reads the names of the changed files and prints `docs`, `ext` or `full`.
 - `plan.py <level> <reach>` prints the jobs and targets of a run, for the job `changes`.
 - `tool-source.sh` prints the hash the cache keeps the tool under.
+- `no-machine.sh <job name>` says whether a job of the run ended because no machine came for it.
 - `fmt.sh` fails when a source file is not in the layout of `sndl fmt`.
 - `internals.sh [part]` runs the checks of the job `internals`, all or one part.
 - `signoff.sh <base> [<head>]` looks for the line in each commit that the base does not have.
