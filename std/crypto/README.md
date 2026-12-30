@@ -129,7 +129,7 @@ Many processors have instructions for SHA, for a CRC and for AES. A program asks
 
 - The environment variable `SNDL_CPU=plain` turns the instructions off for a run. It is for testing the code in Sendurel, and to find a fault again.
 - The interpreter, and so compile-time code, always runs the code in Sendurel.
-- `blake3`, `adler32` and ChaCha20-Poly1305 have no instructions of their own. `hmac`, `hkdf` and `pbkdf2` gain from the hash under them.
+- `adler32` sums 8 bytes in one word on every processor. `blake3` and ChaCha20-Poly1305 have no instructions of their own. `hmac`, `hkdf` and `pbkdf2` gain from the hash under them.
 
 ## Entropy
 
