@@ -1,0 +1,574 @@
+// compiler/syntax/src/syntax/reader.sndl
+// The state of the parser and what each part of
+// it uses: the significant tokens with their
+// lines and columns, taking a token as a leaf,
+// messages, the layout of blocks by column, and
+// recovery after a mistake. The parser is
+// recursive descent over the significant tokens;
+// the declarations, types, statements,
+// expressions, patterns and literals are in files
+// of their own.
+//
+// It never stops at a mistake. It gives a
+// message, puts a missing or a skipped node in the
+// tree, and goes on.
+
+import sndl/source
+import sndl/source { Message, Range }
+
+// A significant token, with what layout needs.
+data Sig = (
+  kind: TokenKind,
+  start: Int,
+  end: Int,
+  // its index among all the tokens
+  index: Int,
+  line: Int,
+  col: Int,
+  // the first significant token of its line
+  first: Bool,
+  // a blank or a line break before it
+  spaced: Bool,
+  // its text; "" for opening quotes and unknown
+  // bytes
+  text: Str,
+)
+
+data Reader = (
+  toks: List<Token>,
+  text: Str,
+  sig: List<Sig>,
+  // for each significant token, the index of the
+  // first token after its leaf
+  leafEnds: List<Int>,
+  // the current significant token
+  pos: Int,
+  // the first token not yet in a leaf
+  next: Int,
+  // the column of the block being read
+  col: Int,
+  // inside ( [ { of an expression: line breaks do
+  // not end anything
+  bracket: Bool,
+  // in the then-branch of an `if`: an `else`
+  // belongs to the `if`
+  thenBranch: Bool,
+  // in a match guard: `x =>` ends the guard
+  guard: Bool,
+  // in the one-line body of an `on` clause
+  onBody: Bool,
+  // the token where the current dot function
+  // starts, or -1
+  dotFn: Int,
+  // the token where the index being read starts, or
+  // -1: a range from there may leave out its end
+  indexAt: Int,
+  // tokens put in the place of others, by place:
+  // the halves of `>>` and `>=` that close type
+  // arguments
+  swapped: Map<Int, Sig>,
+  swappedMax: Int,
+  msgs: List<Message>,
+  // the offset of the last message: a place is
+  // reported once
+  lastAt: Int,
+  // inside a trial (type arguments of a call), and
+  // whether it met a mistake
+  trying: Int,
+  tryFailed: Bool,
+  // the start of a token that continues the line
+  // above, after a binary operator that ends it
+  carryAt: Int,
+)
+
+// The significant tokens of a list of tokens, and
+// where each one's leaf ends.
+fn significant(toks: List<Token>, text: Str): (List<Sig>, List<Int>) =
+  let bs = text.bytes
+  var sig: List<Sig> = []
+  var line = 1
+  var col = 1
+  var first = true
+  var spaced = true
+  // the first token of the code of an insertion
+  // stands as at the start of a line
+  var afterSplice = false
+  var i = 0
+  while i < toks.size
+    let t = toks[i]
+    let k = t.kind
+    match k
+      LineBreak =>
+        first = true
+        spaced = true
+      Blank => spaced = true
+      Comment => ()
+      DocLine => ()
+      ModuleDocLine => ()
+      ByteOrderMark => ()
+      TextPiece => ()
+      QuoteClose => ()
+      _ =>
+        let tx =
+          if k == QuoteOpen or k == Unknown then ""
+          else text[t.start..t.end]
+        sig .= push(Sig(k, t.start, t.end, i, line, col,
+          first or afterSplice, spaced or afterSplice, tx))
+        first = false
+        spaced = false
+        afterSplice = k == SpliceOpen
+    var j = t.start
+    while j < t.end
+      let c = bs[j].toInt
+      if c == 10 then
+        line += 1
+        col = 1
+      else if (c < 0x80 or c >= 0xC0) and k != ByteOrderMark then
+        col += 1
+      j += 1
+    if k == TextPiece or k == QuoteClose then
+      first = false
+      spaced = false
+    i += 1
+  var ends: List<Int> = []
+  for s in sig
+    var r = s.index + 1
+    while r < toks.size and trailing(toks[r].kind)
+      r += 1
+    ends .= push(r)
+  (sig, ends)
+
+// Trivia that stay with the token before them.
+fn trailing(k: TokenKind): Bool =
+  k == Blank or k == Comment or k == DocLine
+
+fn newReader(toks: List<Token>, text: Str): Reader =
+  let (sig, ends) = significant(toks, text)
+  Reader(toks, text, sig, ends, 0, 0, 1, false, false, false,
+    false, -1, -1, [:], -1, [], -1, 0, false, -1)
+
+// ---- tokens ----
+
+fn sigAt(r: Reader, i: Int): Sig =
+  if i <= r.swappedMax and r.swapped.has(i) then
+    return r.swapped.get(i) orelse r.sig[i]
+  r.sig[i]
+
+fn ahead(r: Reader, k: Int): Sig =
+  let i = r.pos + k
+  if i < r.sig.size then sigAt(r, i) else sigAt(r, r.sig.size - 1)
+
+fn cur(r: Reader): Sig = ahead(r, 0)
+
+// The end of the text, or of the code of an
+// insertion.
+fn endLike(t: Sig): Bool =
+  t.kind == EndOfText or t.kind == SpliceClose or t.kind == FormatSpec
+
+fn atEnd(r: Reader): Bool = endLike(cur(r))
+
+// The current token as a leaf; the next one is
+// current. The end is not taken: a missing node.
+fn take(r: !Reader): Syntax =
+  if endLike(cur(r)) then return Node(SynMissing, [])
+  takeAny(!r)
+
+// The current token as a leaf, also the end of an
+// insertion.
+fn takeAny(r: !Reader): Syntax =
+  let t = cur(r)
+  if t.kind == EndOfText then return Node(SynMissing, [])
+  let hi = r.leafEnds[r.pos]
+  let leaf = Leaf(r.next, hi, t.index)
+  r.next = hi
+  r.pos += 1
+  leaf
+
+// The last leaf: the end of the text, with all
+// that is left.
+fn takeLast(r: !Reader): Syntax =
+  let leaf = Leaf(r.next, r.toks.size, r.sig[r.sig.size - 1].index)
+  r.next = r.toks.size
+  leaf
+
+fn here(r: Reader): Int = cur(r).start
+
+fn isSym(t: Sig, s: Str): Bool =
+  (t.kind == Symbol or t.kind == Reserved) and t.text == s
+
+fn sees(r: Reader, s: Str): Bool = isSym(cur(r), s)
+
+fn seesAt(r: Reader, k: Int, s: Str): Bool = isSym(ahead(r, k), s)
+
+// A name (not a reserved word) with this text.
+fn seesWord(r: Reader, s: Str): Bool =
+  let t = cur(r)
+  t.kind == Word and t.text == s
+
+fn seesName(r: Reader): Bool = cur(r).kind == Word
+
+fn nameLike(t: Sig): Bool = t.kind == Word or t.kind == Reserved
+
+fn describe(t: Sig): Str =
+  match t.kind
+    EndOfText => "end of file"
+    SpliceClose => "the end of the insertion"
+    FormatSpec => "the end of the insertion"
+    QuoteOpen => "a string literal"
+    CharLit => "a character literal"
+    BytesLit => "a bytes literal"
+    Unknown => "a character that starts no token"
+    _ => "'{t.text}'"
+
+fn absent(): Syntax = Node(SynAbsent, [])
+
+fn missing(): Syntax = Node(SynMissing, [])
+
+// ---- messages ----
+
+// A mistake at an offset; a second one at the
+// same offset is dropped.
+fn fail(r: !Reader, at: Int, text: Str) =
+  if r.trying > 0 then r.tryFailed = true
+  if at == r.lastAt then return
+  r.lastAt = at
+  r.msgs = r.msgs.push(source.error(Range(at, at), text))
+
+fn failHere(r: !Reader, text: Str) =
+  fail(!r, here(r), "{text}, found {describe(cur(r))}")
+
+fn expect(r: !Reader, s: Str, what: Str = ""): Syntax =
+  if sees(r, s) then return take(!r)
+  let tail = if what == "" then "" else " " + what
+  failHere(!r, "expected '{s}'{tail}")
+  missing()
+
+// Takes the symbol `s` into `out` when it comes.
+fn accept(r: !Reader, out: !List<Syntax>, s: Str): Bool =
+  if not sees(r, s) then return false
+  out .= push(take(!r))
+  true
+
+// A name token as a node.
+fn word(r: !Reader): Syntax = Node(SynWord, [take(!r)])
+
+// A reserved word where a name is wanted is said
+// to be one.
+fn refuseReserved(r: !Reader) =
+  let t = cur(r)
+  if t.kind == Reserved and t.text != "true" and t.text != "false" then
+    fail(!r, t.start,
+      "`{t.text}` is a reserved word and cannot be a name")
+
+// A name, or a missing node. A reserved word is
+// taken as the name after its message.
+fn expectName(r: !Reader, what: Str): Syntax =
+  refuseReserved(!r)
+  let t = cur(r)
+  if t.kind == Reserved and t.text != "true" and t.text != "false" then
+    return word(!r)
+  if t.kind != Word then
+    failHere(!r, "expected {what}")
+    return missing()
+  word(!r)
+
+// A name after a dot: also a number or a
+// reserved word.
+fn expectMember(r: !Reader): Syntax =
+  refuseReserved(!r)
+  let k = cur(r).kind
+  if k == Word or k == IntLit or k == Reserved then return word(!r)
+  failHere(!r, "expected a name after '.'")
+  missing()
+
+// The text of the significant token of a leaf.
+fn leafText(r: Reader, t: Syntax): Str =
+  match t
+    Leaf(_, _, m) =>
+      if m < 0 then ""
+      else r.text[r.toks[m].start..r.toks[m].end]
+    Node(_, _) => ""
+
+// The text of a word node: its leaves joined.
+fn wordText(r: Reader, t: Syntax): Str =
+  if kindOf(t) != SynWord then return ""
+  var out: List<Str> = []
+  for k in childrenOf(t)
+    out .= push(leafText(r, k))
+  out.join("")
+
+// The offset of a node's first significant token,
+// or -1.
+fn startOfSyntax(r: Reader, t: Syntax): Int =
+  match t
+    Leaf(_, _, m) => if m >= 0 then r.toks[m].start else -1
+    Node(_, ks) =>
+      for k in ks
+        let s = startOfSyntax(r, k)
+        if s >= 0 then return s
+      -1
+
+fn startsUpper(s: Str): Bool =
+  let c = s.charAt(0) orelse ' '
+  c >= 'A' and c <= 'Z'
+
+fn requireLower(r: !Reader, t: Syntax, what: Str) =
+  let s = wordText(r, t)
+  if s == "" then return
+  let c = s.charAt(0) orelse ' '
+  if not ((c >= 'a' and c <= 'z') or c == '_') then
+    fail(!r, startOfSyntax(r, t),
+      "{what} starts with a lower-case letter or an underscore: `{s}`")
+
+fn requireUpper(r: !Reader, t: Syntax, what: Str) =
+  let s = wordText(r, t)
+  if s == "" then return
+  if not startsUpper(s) then
+    fail(!r, startOfSyntax(r, t), "{what} starts with a capital letter: `{s}`")
+
+// `done` and a capital are not exit names.
+fn checkExitName(r: !Reader, t: Syntax) =
+  let s = wordText(r, t)
+  if startsUpper(s) then
+    fail(!r, startOfSyntax(r, t),
+      "an exit name starts with a lower-case letter")
+  if s == "done" then
+    fail(!r, startOfSyntax(r, t),
+      "an exit may not be named `done`: its case would be `Done`, the case " +
+      "of the result")
+
+// `bad` as the name of its case: `Bad`.
+fn capitalized(s: Str): Str =
+  let cs = s.chars.toList
+  if cs.isEmpty then return s
+  Str([cs[0]]).upper + Str(cs[1..])
+
+// ---- layout ----
+
+// The token ends the expression being read: the
+// end, or a line that starts at or left of the
+// block's column, outside brackets.
+fn endsAt(r: Reader, t: Sig): Bool =
+  if endLike(t) then return true
+  if r.bracket or not t.first then return false
+  if t.start == r.carryAt and t.col >= r.col then return false
+  t.col <= r.col
+
+fn atStop(r: Reader): Bool = endsAt(r, cur(r))
+
+fn sameLine(r: Reader): Bool = not cur(r).first
+
+// A binary operator was taken: when it ends its
+// line, the next line goes on with the
+// expression, at the same column too.
+fn carryLine(r: !Reader) =
+  let t = cur(r)
+  if t.first and not endLike(t) then r.carryAt = t.start
+
+// Symbols and words that only continue an
+// expression: a line cannot start with one.
+//   ** * / % *% + +% -% << >> ^ | :: == != < <=
+//   > >= ..= => and or is
+let continuing: Set<Str> = Set([
+  "**", "*", "/", "%", "*%", "+", "+%", "-%", "<<",
+  ">>", "^", "|", "::", "==", "!=", "<", "<=", ">",
+  ">=", "..=", "=>", "and", "or", "is",
+])
+
+fn lineOnlyContinues(r: Reader): Bool =
+  let t = cur(r)
+  if not t.first then return false
+  if t.kind != Symbol and t.kind != Reserved then return false
+  if continuing.has(t.text) then return true
+  if (t.kind == Reserved and t.text == "with"
+      and (seesAt(r, 1, "(") or seesAt(r, 1, "["))) then
+    return true
+  t.kind == Symbol and t.text == "." and not clauseAhead(r)
+
+fn checkNewLine(r: !Reader) =
+  if lineOnlyContinues(r) then
+    failHere(!r,
+      "a line at the same column starts a new statement; indent this line " +
+      "to continue the one above")
+
+fn checkHeaderEnd(r: !Reader, what: Str) =
+  if lineOnlyContinues(r) then
+    failHere(!r,
+      "the header of `{what}` ends with its line; to wrap it, put it in " +
+      "parentheses")
+
+// `.name =>`, `.name(params) =>` or `.name =`: a
+// clause.
+fn clauseAhead(r: Reader): Bool =
+  if not (seesAt(r, 0, ".") and nameLike(ahead(r, 1))) then
+    return false
+  let k = if seesAt(r, 2, "(") and not ahead(r, 2).spaced then
+      afterParens(r, 2)
+    else 2
+  seesAt(r, k, "=>") or seesAt(r, k, "=")
+
+// How far ahead the token after a bracket's end is:
+// the bracket opens `k` tokens ahead. The end of the
+// text ends it too.
+fn afterParens(r: Reader, k: Int): Int =
+  var i = k
+  var depth = 0
+  loop
+    let t = ahead(r, i)
+    if endLike(t) then return i
+    if t.kind == Symbol and (t.text == "(" or t.text == "[") then
+      depth += 1
+    if t.kind == Symbol and (t.text == ")" or t.text == "]") then
+      depth -= 1
+      if depth == 0 then return i + 1
+    i += 1
+
+// `.name` or `.name(params)`, then `=>`, `if`, `as`,
+// `|` or `::`: a call as data, as the pattern of an
+// arm, or as the head of a list there.
+fn callArmAhead(r: Reader): Bool =
+  if not (seesAt(r, 0, ".") and ahead(r, 1).kind == Word) then
+    return false
+  let k = if seesAt(r, 2, "(") and not ahead(r, 2).spaced then
+      afterParens(r, 2)
+    else 2
+  let t = ahead(r, k)
+  isSym(t, "=>") or isSym(t, "if") or isSym(t, "|")
+    or isSym(t, "::") or (t.kind == Word and t.text == "as")
+
+// What a nested construct changes and puts back.
+data Layout = (
+  col: Int,
+  bracket: Bool,
+  thenBranch: Bool,
+  guard: Bool,
+  onBody: Bool,
+)
+
+fn saveLayout(r: Reader): Layout =
+  Layout(r.col, r.bracket, r.thenBranch, r.guard, r.onBody)
+
+fn restoreLayout(r: !Reader, l: Layout) =
+  r.col = l.col
+  r.bracket = l.bracket
+  r.thenBranch = l.thenBranch
+  r.guard = l.guard
+  r.onBody = l.onBody
+
+// Into brackets: line breaks do not count.
+fn intoBrackets(r: !Reader): Layout =
+  let l = saveLayout(r)
+  r.bracket = true
+  r.thenBranch = false
+  r.guard = false
+  r.onBody = false
+  l
+
+// ---- recovery ----
+
+// After a mistake in a statement: the tokens up
+// to a line at or left of the block's column, or
+// a closing bracket not opened here.
+fn skipStatement(r: !Reader): Syntax =
+  var kids: List<Syntax> = []
+  var depth = 0
+  loop
+    let t = cur(r)
+    if endLike(t) then break
+    if t.first and t.col <= r.col and depth == 0 then break
+    if t.kind == Symbol and (t.text == "(" or t.text == "["
+        or t.text == "\{") then
+      depth += 1
+    if t.kind == Symbol and (t.text == ")" or t.text == "]"
+        or t.text == "}") then
+      if depth == 0 then break
+      depth -= 1
+    kids .= push(take(!r))
+  Node(SynSkipped, kids)
+
+// One token nothing can read, so a loop moves on.
+fn skipOne(r: !Reader): Syntax = Node(SynSkipped, [take(!r)])
+
+// After a mistake at the top: the tokens up to
+// the next line that starts in column 1.
+fn skipToColumnOne(r: !Reader): Syntax =
+  var kids: List<Syntax> = []
+  while not atEnd(r) and not (cur(r).first and cur(r).col == 1)
+    kids .= push(take(!r))
+  Node(SynSkipped, kids)
+
+// ---- doc comments ----
+
+// The `//!` lines before the first token, as a
+// module doc node with the trivia before them.
+fn moduleDoc(r: !Reader): List<Syntax> =
+  let first = cur(r).index
+  var d0 = -1
+  var d1 = -1
+  var i = r.next
+  while i < first
+    if r.toks[i].kind == ModuleDocLine then
+      if d0 < 0 then d0 = i
+      d1 = i + 1
+    i += 1
+  if d0 < 0 then return []
+  var out: List<Syntax> = []
+  if d0 > r.next then out .= push(Leaf(r.next, d0, -1))
+  out .= push(Node(SynModuleDoc, [Leaf(d0, d1, -1)]))
+  r.next = d1
+  out
+
+// The `///` lines before the current token as a
+// doc node, with the trivia before them as a
+// leaf; an absent node when there are none.
+fn docBefore(r: !Reader): List<Syntax> =
+  let first = cur(r).index
+  var d0 = -1
+  var i = r.next
+  while i < first and d0 < 0
+    if r.toks[i].kind == DocLine then d0 = i
+    i += 1
+  if d0 < 0 then return [absent()]
+  var out: List<Syntax> = []
+  if d0 > r.next then out .= push(Leaf(r.next, d0, -1))
+  out .= push(Node(SynDoc, [Leaf(d0, first, -1)]))
+  r.next = first
+  out
+
+// ---- the file ----
+
+fn fileNode(r: !Reader, fragment: Bool): Syntax =
+  var kids = moduleDoc(!r)
+  while not atEnd(r)
+    let before = r.msgs.size
+    if not cur(r).first then
+      failHere(!r, "expected the end of the line")
+      kids .= push(skipToColumnOne(!r))
+      continue
+    r.col = cur(r).col
+    if cur(r).col != 1 and not fragment then
+      failHere(!r, "a top-level declaration starts in column 1")
+    let start = r.pos
+    kids .= push(topItem(!r))
+    if r.pos == start then kids .= push(skipOne(!r))
+    // a fragment holds statements, with `;`
+    // between them on a line
+    var more = fragment
+    while more and sees(r, ";") and not cur(r).first
+      kids .= push(take(!r))
+      if atEnd(r) or cur(r).first then more = false
+      else
+        let at = r.pos
+        kids .= push(topItem(!r))
+        if r.pos == at then more = false
+    if not atEnd(r) and not cur(r).first then
+      failHere(!r, "expected the end of the declaration")
+      kids .= push(skipToColumnOne(!r))
+    else if not atEnd(r) and cur(r).col > 1 and not fragment then
+      failHere(!r, "unexpected indentation after a declaration")
+      kids .= push(skipToColumnOne(!r))
+    else if r.msgs.size > before then
+      kids .= push(skipToColumnOne(!r))
+    r.col = 1
+  kids .= push(takeLast(!r))
+  Node(SynFile, kids)
