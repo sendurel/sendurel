@@ -5,7 +5,7 @@ A provider can be written as a handler, which sees the caller's continuation. Ge
 **Generators** are an effect whose provider resumes the caller later.
 
 ```
-effect Yield<T> =
+effect Yield<unique T> =
   .yield(x: T)
 
 fn walk<T>(t: Tree<T>) =
@@ -21,6 +21,18 @@ for x in walk(tree)
 A generator that also gives a value may stand under `for` only when its function is `@discardable`: the value is then dropped. Otherwise the `for` is a compile error. When the value is a collection that `for` could walk, the `for` is always a compile error, since it could mean either: `let xs = both()` sends the yields out, and `for x in xs` walks the collection.
 
 A generator is control flow, not a value. Calling `walk(tree)` runs it, and each `yield` goes to the handler around the call. `for` supplies that handler for its `in` expression, and so do `toList`, `toMap` and `toSet` for their block. A lazy sequence that is a value, one that can be stored or passed where a `Seq` is wanted, is codata such as `Stream`.
+
+A generator gives each value away. A unique value moves to the body of the `for`, which owns it.
+
+```
+fn frames(n: Int)
+    needs Yield<Array<Int>> =
+  for i in 0..n
+    yield(Array<Int>(4, fill: i))
+
+for frame in frames(3)
+  total += frame[0]
+```
 
 An exit of the generator leaves at the `for` line, as an exit of a call in that place does. A `capture`, `on` or `orelse` around the `for` handles it.
 

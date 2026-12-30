@@ -161,7 +161,7 @@ for (i, line) in lines.indexed
 A function that needs `Yield<T>` is a generator. A `for` loop walks it, and three functions collect it.
 
 ```
-pub effect Yield<T> =
+pub effect Yield<unique T> =
   .yield(x: T)
 
 pub fn toList<T, ..R>(
@@ -178,6 +178,7 @@ pub fn take<T, ..R>(n: NonNegInt,
     : List<T> ..R
 ```
 
+- `yield` gives its value away, and the value may be unique. The body of a `for` over the generator owns it. `toList`, `toMap`, `toSet` and `take` collect plain values.
 - `toMap { }` collects pairs. A later pair with the same key replaces an earlier one.
 - `take(n) { }` collects the first `n` values and leaves the block after the last of them, so an endless generator ends.
 
