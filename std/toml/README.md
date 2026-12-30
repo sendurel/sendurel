@@ -108,7 +108,7 @@ pub let inlineWidth: Int = 80
 - `inf` and `nan` are a `Number`. A number with a fraction or an exponent that is too large for a `Float` is `bad`.
 - A value whose `Codec` writes a whole number past an `Int`, as a `U128` may, cannot be written: it is a `bug`.
 - Every rule of TOML 1.1 is checked: a key or a table is defined once, a table of dotted keys takes no header, a table with a header takes no dotted keys, and an inline table is closed.
-- Arrays and tables nest at most `toml.maxDepth` deep, which is 128. Each part of a dotted key and of the header above it counts as one: in `[a.b]`, the key `c.d` is four deep. Deeper is `bad`. A deeper table made in code is written, and cannot be read back.
+- Arrays and tables nest at most `toml.maxDepth` deep, which is 128. Each part of a dotted key and of the header above it counts as one: in `[a.b]`, the key `c.d` is four deep. Deeper is `bad`, also from `set`. `encode` stops with a bug on a deeper value made in code.
 - `encode` writes the plain keys of a table first, then each table under its header, then each array of tables. A table that holds only tables gets no header of its own. A table inside a table of the top that holds plain values is written inline when its line fits in `inlineWidth`, 80 columns: `"x/y" = { path = "../y" }`. `encode` of a value that is not a table is a `bug`.
 - `inline` writes one value as it stands after `=`, an array and a table on one line.
 
@@ -153,7 +153,9 @@ let name =
 
 ```
 pub data Document =
-  (lines: List<Line>, end: List<Str>)
+  (lines: List<Line>, end: List<Str>,
+   bom: Bool = false,
+   crlf: Bool = false)
 pub data Line =
   | Header(comments: List<Str>,
       key: List<Str>, array: Bool,
@@ -178,9 +180,9 @@ pub fn remove(d: Document,
 - `document` reads a text as its lines, and checks it as `parse` does.
 - The comments and blank lines before a line are in its `comments`, a blank line as an empty text. Those after the last line are in `end`.
 - A line keeps how it was written: `text` is the header or the value, `head` is what stands before a value, as `name    = `, and `note` what follows it, as ` # its name`.
-- `render` gives the text back as it was read, each line ended by a line feed. A mark of the byte order is left out.
-- `set` changes the value of a key of a table and keeps the line's comments. A new key goes after the last key of its table, and a new table at the end. `table` is `[]` for the keys before the first header. It is `bad` when the result would not be TOML. A table counts by its header: a key of one written with dotted keys, inline or as `[[name]]` cannot be set, and `set` is `bad`.
-- `remove` takes a key away with its comments.
+- `render` gives the text back as it was read. The lines end as the first line of the text did, in LF or CR LF, and a mark of the byte order stays.
+- `set` changes the value of a key of a table and keeps the line's comments. A new key goes after the last key of its table, and a new table at the end. `table` is `[]` for the keys before the first header. A table is found by its header or by the dotted keys that make it, and in an array of tables the last row is meant. It is `bad` when the result would not be TOML, as for a key of an inline table, or would nest too deep.
+- `remove` takes a key away with its comments. It finds the table as `set` does.
 - `tree` gives the value as a `Toml`.
 
 ```
