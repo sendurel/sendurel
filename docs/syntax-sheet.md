@@ -535,6 +535,7 @@ retry(3) { attempts += 1; fetch(url) }
 let ids = words.map(w => intern(!table, w))
 
 let xs = drain(&c, 3)   // lend
+let ch = &s.child       // a name for a borrow
 
 let buf = Array<U8>(64)  // zeros
 buf[0] = 7               // no var needed
