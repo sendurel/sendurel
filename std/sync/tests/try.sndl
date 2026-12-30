@@ -1,0 +1,359 @@
+// std/sync/tests/try.sndl
+// What does not wait: trySend, and tryHold of a lock and of a semaphore.
+
+import std/sync { Atomic, Channel, Lock, Semaphore, acquire, add, atomic }
+import std/sync { channel, close, drain, get, giveWay, hold }
+import std/sync { lock, parMap, receive, release, semaphore, send }
+import std/sync { tryHold, tryReceive, trySend }
+import std/test { expectBug }
+import std/time { sleep }
+
+fn put(ch: Channel<Str>, x: Str): Str =
+  ch.trySend(x)
+    on full => return "full"
+    on closed => return "closed"
+  "sent"
+
+fn taken(ch: Channel<Str>): Str =
+  ch.tryReceive()
+    on empty => "empty"
+    on closed => "closed"
+
+// a text that is made as the test runs, so its
+// memory is counted
+fn made(n: Int): Str = "item {n}"
+
+// ---- trySend
+
+test "trySend sends while there is room, and full sends nothing" {
+  let ch = channel<Str>(2)
+  let last = made(3)
+  assert put(ch, made(1)) == "sent"
+  assert put(ch, made(2)) == "sent"
+  assert put(ch, last) == "full"
+  assert taken(ch) == "item 1"
+  // the value that was not sent is still ours
+  assert put(ch, last) == "sent"
+  assert put(ch, last) == "full"
+  assert taken(ch) == "item 2"
+  assert taken(ch) == "item 3"
+  assert taken(ch) == "empty"
+}
+
+test "trySend to a closed channel takes closed, also to a full one" {
+  let ch = channel<Str>(1)
+  assert put(ch, made(1)) == "sent"
+  ch.close()
+  assert put(ch, made(2)) == "closed"
+  assert taken(ch) == "item 1"
+  assert put(ch, made(3)) == "closed"
+  assert taken(ch) == "closed"
+}
+
+test "with no capacity, trySend needs a task that waits to receive" {
+  with Async = deterministic()
+  let ch = channel<Str>()
+  let got = Shared("")
+  assert put(ch, made(1)) == "full"
+  scope s
+    s.spawn {
+      let x = ch.receive() orelse "closed"
+      got.update(_ => x)
+    }
+    sleep(1.ms)
+    assert put(ch, made(2)) == "sent"
+    // the one that waited has its value
+    assert put(ch, made(3)) == "full"
+  assert got.value == "item 2"
+}
+
+test "with no capacity, a task that waits to send is no receiver" {
+  with Async = deterministic()
+  let ch = channel<Str>()
+  scope s
+    s.spawn { ch.send(made(1)) orelse () }
+    sleep(1.ms)
+    assert put(ch, made(2)) == "full"
+    assert taken(ch) == "item 1"
+}
+
+test "trySend reaches a select that waits" {
+  with Async = deterministic()
+  let a = channel<Str>()
+  let b = channel<Str>()
+  let got = Shared("")
+  scope s
+    s.spawn {
+      select
+        x = a.receive() orelse "closed" => got.update(_ => "a {x}")
+        x = b.receive() orelse "closed" => got.update(_ => "b {x}")
+    }
+    sleep(1.ms)
+    assert put(b, made(1)) == "sent"
+    // the select has its one value
+    assert put(a, made(2)) == "full"
+    assert put(b, made(3)) == "full"
+  assert got.value == "b item 1"
+}
+
+test "a task that waits to send comes before trySend" {
+  with Async = deterministic()
+  let ch = channel<Str>(1)
+  scope s
+    s.spawn {
+      for n in 1..=3
+        ch.send(made(n)) orelse break
+    }
+    sleep(1.ms)
+    // each value that goes makes room for the
+    // one that waits
+    assert taken(ch) == "item 1"
+    assert put(ch, "late") == "full"
+    assert taken(ch) == "item 2"
+    sleep(1.ms)
+    assert put(ch, "late") == "full"
+    assert taken(ch) == "item 3"
+    assert put(ch, "last") == "sent"
+  assert taken(ch) == "last"
+}
+
+test "trySend is no point: no other task runs" {
+  for seed in 1..=20
+    with Async = deterministic(seed: seed)
+    let ch = channel<Str>(10)
+    let steps = Shared(0)
+    scope s
+      s.spawn { steps.update(n => n + 1) }
+      let before = steps.value
+      for n in 0..10
+        assert put(ch, made(n)) == "sent"
+      assert steps.value == before
+}
+
+// ---- tryHold of a lock
+
+fn odd(n: Int): Int | even =
+  if n % 2 == 0 then exit even
+  n
+
+// the value of a block that holds the lock, or -1
+fn tried(l: Lock, x: Int): Int =
+  l.tryHold { x } on busy => -1
+
+test "tryHold runs its block when the lock is free" {
+  let l = lock()
+  assert tried(l, 5) == 5
+  // and the lock is free again
+  assert tried(l, 6) == 6
+}
+
+test "tryHold does not run its block when the lock is taken" {
+  with Async = deterministic()
+  let l = lock()
+  let ran = Shared(false)
+  scope s
+    s.spawn { l.hold { sleep(5.ms) } }
+    sleep(1.ms)
+    let r = capture { l.tryHold { ran.update(_ => true) } }
+    assert r is Busy
+    assert not ran.value
+    sleep(9.ms)
+    assert tried(l, 7) == 7
+}
+
+test "a task that holds a lock does not wait for itself in tryHold" {
+  with Async = deterministic()
+  let l = lock()
+  assert l.hold { tried(l, 1) } == -1
+  assert (l.tryHold { tried(l, 1) } orelse 0) == -1
+  assert tried(l, 1) == 1
+}
+
+test "hold waits for a block of tryHold" {
+  with Async = deterministic()
+  let l = lock()
+  let seen = Shared("")
+  scope s
+    s.spawn {
+      l.tryHold {
+        sleep(5.ms)
+        seen.update(t => t + "a")
+      } on busy => ()
+    }
+    s.spawn {
+      sleep(1.ms)
+      l.hold { seen.update(t => t + "b") }
+    }
+  assert seen.value == "ab"
+}
+
+test "a task that waits for a lock comes before tryHold" {
+  with Async = deterministic()
+  let l = lock()
+  let got = Shared(0)
+  scope s
+    s.spawn { l.hold { sleep(5.ms) } }
+    s.spawn {
+      sleep(1.ms)
+      l.hold { sleep(5.ms) }
+    }
+    sleep(7.ms)
+    got.update(_ => tried(l, 1))
+  assert got.value == -1
+}
+
+fn slow(): Int needs Async =
+  sleep(1.sec)
+  1
+
+fn failing() =
+  bug("inside")
+
+fn early(l: Lock, leave: Bool): Int =
+  l.tryHold {
+    if leave then return 8
+    1
+  } on busy => -1
+
+test "a lock is free again however the block of tryHold ends" {
+  with Async = deterministic()
+  let l = lock()
+  // an exit
+  let r = capture { l.tryHold { odd(4) } }
+  assert r is Even
+  assert tried(l, 1) == 1
+  // a return
+  assert early(l, true) == 8
+  assert early(l, false) == 1
+  assert tried(l, 2) == 2
+  // a bug
+  let b = expectBug { l.tryHold { failing() } orelse () }
+  assert b.message == "inside"
+  assert tried(l, 3) == 3
+  // a cancel
+  let t = capture {
+    timeout(5.ms) { l.tryHold { slow() } orelse 0 }
+  }
+  assert t is Late
+  assert tried(l, 4) == 4
+}
+
+// ---- tryHold of a semaphore
+
+fn triedOne(s: Semaphore, x: Int): Int =
+  s.tryHold { x } on busy => -1
+
+test "tryHold takes a permit when one is free" {
+  with Async = deterministic()
+  let s = semaphore(2)
+  assert triedOne(s, 1) == 1
+  s.acquire()
+  assert triedOne(s, 2) == 2
+  s.acquire()
+  assert triedOne(s, 3) == -1
+  s.release()
+  assert triedOne(s, 4) == 4
+  s.release()
+  // one inside the other takes both
+  let r = s.tryHold { s.tryHold { triedOne(s, 5) } orelse -2 }
+    orelse -3
+  assert r == -1
+}
+
+test "a permit is free again however the block of tryHold ends" {
+  with Async = deterministic()
+  let s = semaphore(1)
+  let r = capture { s.tryHold { odd(4) } }
+  assert r is Even
+  assert triedOne(s, 1) == 1
+  let b = expectBug { s.tryHold { failing() } orelse () }
+  assert b.message == "inside"
+  assert triedOne(s, 2) == 2
+  let t = capture {
+    timeout(5.ms) { s.tryHold { slow() } orelse 0 }
+  }
+  assert t is Late
+  assert triedOne(s, 3) == 3
+}
+
+// ---- on the threads of a pool
+
+// Waits for the other tasks and keeps the thread
+// meanwhile, so that each task gets a thread of its
+// own. The limit is for a machine that has one.
+fn together(here: Atomic<Int>, all: Int) =
+  here.add(1)
+  let end = now() + 200.ms
+  while here.get() < all and now() < end
+    ()
+
+test "threads that try send each value once" {
+  with Async = threadPool(4)
+  for room in [0, 1, 64]
+    let ch = channel<Str>(room)
+    let full = atomic(0)
+    let sum = atomic(0)
+    let count = atomic(0)
+    let here = atomic(0)
+    par
+      a =
+        let _ = (0..3).toList.parMap(k =>
+          together(here, 3)
+          for n in 0..5000
+            while put(ch, made(3 * n + k)) == "full"
+              full.add(1)
+              giveWay())
+        ch.close()
+      b = (0..3).toList.parMap(_ =>
+        for x in ch.drain()
+          sum.add(parseInt(x[5..]) orelse -1)
+          count.add(1))
+    assert count.get() == 15000
+    assert sum.get() == 15000 * 14999 / 2
+}
+
+test "threads that try hold a lock one at a time" {
+  with Async = threadPool(4)
+  let l = lock()
+  // a read and a write that are two steps: only the
+  // lock keeps another thread out
+  let held = Shared(0)
+  let ran = atomic(0)
+  let missed = atomic(0)
+  let here = atomic(0)
+  let _ = (0..4).toList.parMap(_ =>
+    together(here, 4)
+    for n in 0..50000
+      l.tryHold {
+        let now = held.value
+        held.update(_ => now + 1)
+        ran.add(1)
+      } on busy => missed.add(1)
+      if n % 64 == 0 then giveWay())
+  assert held.value == ran.get()
+  assert ran.get() + missed.get() == 200000
+  assert tried(l, 1) == 1
+}
+
+test "threads that try take no more permits than there are" {
+  with Async = threadPool(4)
+  let s = semaphore(2)
+  let inside = atomic(0)
+  let tooMany = atomic(0)
+  let ran = atomic(0)
+  let here = atomic(0)
+  let _ = (0..4).toList.parMap(_ =>
+    together(here, 4)
+    for n in 0..50000
+      s.tryHold {
+        if inside.add(1) >= 2 then tooMany.add(1)
+        ran.add(1)
+        inside.add(-1)
+        ()
+      } on busy => ()
+      if n % 64 == 0 then giveWay())
+  assert tooMany.get() == 0
+  assert inside.get() == 0
+  assert ran.get() > 0
+  assert triedOne(s, 1) == 1
+}
