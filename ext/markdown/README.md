@@ -227,13 +227,15 @@ page.toHtml(anchors: true)
 - `anchors: true` writes the ids into the HTML. Without it no heading has one, as in CommonMark's examples, and the links lead nowhere.
 - With `Untrusted`, `user-content-` stands before each id, and in links such as `[up](#tea)` too. So a stranger's heading can't take a name that the page around it uses.
 - Headings in footnotes have no id and are not listed.
+- The ids of footnotes are `fn-x` and `fnref-x`, as on GitHub. Where two texts stand on one page, give each its own `notePrefix`.
 
 ## HTML
 
 ```
 pub fn toHtml(d: Document,
     trust: Trust = Untrusted,
-    anchors: Bool = false): Str
+    anchors: Bool = false,
+    notePrefix: Str = ""): Str
 
 pub data Trust = | Untrusted | Trusted
 ```
