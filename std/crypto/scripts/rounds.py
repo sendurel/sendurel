@@ -3,8 +3,10 @@
 # in std/crypto/src/crypto/hash.sndl anew: from the comment
 # of `block1` to the constants of FIPS 180-4. Sixteen rounds
 # are written out, as the language has no macro for them.
+# And MD5 in md5.sndl and Keccak in sha3.sndl.
 #
 #   python3 std/crypto/scripts/rounds.py
+import math
 import os
 p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                  "..", "src", "crypto", "hash.sndl")
@@ -80,3 +82,84 @@ body=sha1()+"\n"+sha2("block256","U32",64,4,"k256",(6,11,25),(2,13,22),(17,19,10
 a=s.index("// A block of SHA-1 at `at`"); b=s.index("// the constants of FIPS 180-4")
 s=s[:a]+body+s[b:]
 open(p,"w").write(s)
+
+# The part of md5.sndl and of sha3.sndl after this line
+# is written the same way.
+MARK = "// ---- written by scripts/rounds.py\n"
+
+
+def rest(name, body):
+    q = os.path.join(os.path.dirname(p), name)
+    t = open(q).read()
+    open(q, "w").write(t[:t.index(MARK)] + MARK + "\n" + body)
+
+
+def md5():
+    o = ["""// A block of MD5 at `at` of `msg` into the
+// state: 64 steps, each with its constant.
+fn block5(st: !Array<U32>, msg: Bytes, at: Int) =
+  var a = st[0]
+  var b = st[1]
+  var c = st[2]
+  var d = st[3]"""]
+    o += ["  let w%d = lowWord(msg, at + %d)" % (i, 4 * i) for i in range(16)]
+    turns = ((7, 12, 17, 22), (5, 9, 14, 20), (4, 11, 16, 23), (6, 10, 15, 21))
+    v = "abcd"
+    for t in range(64):
+        a, b, c, d = [v[(i - t) % 4] for i in range(4)]
+        mix, g = ((f"({d} ^ ({b} & ({c} ^ {d})))", t),
+                  (f"({c} ^ ({d} & ({b} ^ {c})))", 5 * t + 1),
+                  (f"({b} ^ {c} ^ {d})", 3 * t + 5),
+                  (f"({c} ^ ({b} | ~{d}))", 7 * t))[t // 16]
+        k = int(abs(math.sin(t + 1)) * 2 ** 32)
+        o.append(f"  {a} = {b} +% ({a} +% {mix} +% w{g % 16}")
+        o.append(f"    +% 0x{k:08x}).rotateLeft({turns[t // 16][t % 4]})")
+    o += [f"  st[{i}] = st[{i}] +% {c}" for i, c in enumerate(v)]
+    return "\n".join(o) + "\n"
+
+
+def keccak():
+    o = ["""// The permutation of Keccak, 24 rounds over 25
+// words. The word in column x and row y is at
+// x + 5 * y.
+fn keccak(st: !Array<U64>) ="""]
+    o += [f"  var a{i} = st[{i}]" for i in range(25)]
+    o += ["  var r = 0", "  while r < 24",
+          "    // theta: the parity of the columns beside"]
+    for x in range(5):
+        o.append(f"    let c{x} = " + " ^ ".join(f"a{x + 5 * y}" for y in range(5)))
+    for x in range(5):
+        o.append(f"    let d{x} = c{(x + 4) % 5} ^ c{(x + 1) % 5}.rotateLeft(1)")
+    o.append("    // rho and pi: each word turned, in a new place")
+    turn, x, y = {(0, 0): 0}, 1, 0
+    for t in range(24):
+        turn[x, y] = (t + 1) * (t + 2) // 2 % 64
+        x, y = y, (2 * x + 3 * y) % 5
+    b = {}
+    for (x, y), n in turn.items():
+        b[y + 5 * ((2 * x + 3 * y) % 5)] = f"(a{x + 5 * y} ^ d{x})" + (
+            f".rotateLeft({n})" if n else "")
+    o += [f"    let b{i} = {b[i]}" for i in range(25)]
+    o.append("    // chi, and iota on the first word")
+    for i in range(25):
+        x, y = i % 5, i - i % 5
+        last = " ^ roundWords[r]" if i == 0 else ""
+        o.append(f"    a{i} = b{i} ^ (~b{y + (x + 1) % 5} & b{y + (x + 2) % 5}){last}")
+    o.append("    r += 1")
+    o += [f"  st[{i}] = a{i}" for i in range(25)]
+    o += ["", "// The constants of the rounds.",
+          "let roundWords: List<U64> = ["]
+    words, s = [], 1
+    for r in range(24):
+        w = 0
+        for j in range(7):
+            w |= (s & 1) << (2 ** j - 1)
+            s = s << 1 ^ (0x171 if s & 0x80 else 0)
+        words.append(f"0x{w:016x}")
+    o += ["  " + ", ".join(words[i:i + 2]) + ("," if i < 22 else "]")
+          for i in range(0, 24, 2)]
+    return "\n".join(o) + "\n"
+
+
+rest("md5.sndl", md5())
+rest("sha3.sndl", keccak())
