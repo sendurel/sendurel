@@ -40,7 +40,8 @@ pub fn checkUnit(
     more: List<Str> = [],
     run: TestRun = TestRun(),
     arch: Str = "X64",
-    given: Map<Str, Str> = [:]): Db
+    given: Map<Str, Str> = [:],
+    core: List<SurfaceFile> = []): Db
     needs Fs
 ```
 
@@ -115,6 +116,52 @@ main check [--decls|--bodies|--exits]
            [--allow R]... <path>...
 ```
 
+## The surface of a module
+
+```
+pub data SurfaceFile =
+  (path: Str, text: Str)
+
+pub fn moduleSurface(
+    db: Db, m: Int): List<SurfaceFile>
+pub fn surfaceOfText(text: Str): Str
+pub fn surfaceText(
+    files: List<SurfaceFile>): Str
+```
+
+- `moduleSurface` gives the surface of module
+  `m`: each of its files with the body of every
+  top-level function replaced by `= ()` and with
+  no comment. A token that stays is on its line
+  and at its column. A file that compile time
+  added is not in it.
+- `surfaceOfText` does the same for one text.
+- `surfaceText` is the text a hash of the surface
+  is taken of: each path and text in order, with
+  no blank line and no blank at the end of a
+  line. A change inside a body or a comment
+  leaves it as it was.
+
+```
+// before
+/// Says whether there is a value.
+pub fn isSome<T>(o: Option<T>): Bool =
+  o is Some(_)
+
+// its surface
+pub fn isSome<T>(o: Option<T>): Bool = ()
+```
+
+`checkUnit` with `core` reads the core library
+from these files and not from its folder. The
+module is marked `surface` in the table: its
+bodies are not checked, and the lowering leaves
+it out. When a rule asks for a body of core,
+the table's `wantsFull` is true at the end and
+the caller checks again with no `core`. The
+package `std/core` itself, and a file of it, is
+always read from its files.
+
 ## The files
 
 The first letter of a file says its subject.
@@ -122,6 +169,7 @@ The first letter of a file says its subject.
 | Files | Subject |
 | --- | --- |
 | `check`, `load`, `manifest`, `builtin` | the entry; the files of a unit; what it reads of `package.toml`; what the compiler declares for core |
+| `surface` | the surface of a module |
 | `db`, `table`, `entries`, `decls` | the table of answers and the declarations in it |
 | `tyops`, `kinds` | resolved types; plain, unique, resource and pinned |
 | `r*` | a rule of declarations: `rnames`, `rdata`, `rgivens`, `rnamed`, `rannot`, `rcond`, `rforeign`, `rdoc`, and `rrest` for the others |
@@ -1060,7 +1108,8 @@ compiler/check/scripts/check-outcomes.sh \
 ```
 
 `sndl test compiler/check` runs the tests of the
-library.
+library. `tests/surface.sndl` has those of the
+surface.
 
 [com]: ../../docs/spec/02-comments.md
 [lit]: ../../docs/spec/03-literals.md

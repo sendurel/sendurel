@@ -278,6 +278,17 @@ sndf/billing/tax.pos.sndf   positions, docs
 - It keeps test blocks, the count words and the spelling of a literal. So reading it gives the form in memory as it was written, number for number.
 - `compiler/form/README.md`, "The binary form", has the layout byte by byte.
 
+**The surface of a module** is what another module can read of it: every declaration with its types, effects and exits, and no body of a function. It is written as source. Each file of the module is kept with the body of every top-level function replaced by `= ()` and with no comment, and each token that stays is on its line and at its column, so a message about a declaration names the place in the file.
+
+```
+// std/core/src/core/option.sndl
+pub fn isSome<T>(o: Option<T>): Bool = ()
+```
+
+A surface has one hash, over the files in order with their paths, less blank lines and blanks at the end of a line. A change inside a body, a comment or a blank line leaves the hash as it was. A change to a signature, a type, a given or a constant changes it. The declarations that are not `pub` are in it too.
+
+The checker reads the core library from its surface in place of its files. A module read so has no bodies to check and none to lower. A rule that needs a body of core says so, and the unit is then checked again from the files. A unit of the core library's own package always reads the files.
+
 **Three kinds of continuation**
 
 | Kind | Can be stored | Invoked | Used for |
