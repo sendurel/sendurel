@@ -1,0 +1,494 @@
+// std/terminal/src/terminal/decode.sndl
+// The bytes a terminal sends, as events.
+
+// The bytes not yet understood, and whether they are
+// inside a paste. The first `looked` of them are known
+// not to start the end of a paste, so a long paste is
+// not searched again for each part that comes.
+data Pending =
+  (bytes: Bytes, pasting: Bool, looked: Int)
+
+let nothingPending: Pending =
+  Pending(bytes: b"", pasting: false, looked: 0)
+
+data Step =
+  // an event, or none for a code that says nothing
+  // to a program, and where the next one starts
+  | Got(event: Option<Event>, next: Int)
+  | PasteStarts(next: Int)
+  // the bytes end inside a code or a character
+  | Incomplete
+
+/// Reads events from what a terminal sent.
+///
+/// This is what `readEvent` does with the bytes. A
+/// program needs it only for bytes from elsewhere,
+/// such as a recording.
+///
+/// @param(sent) Everything that was sent.
+/// @returns The events in it.
+pub fn events(sent: Bytes): List<Event> =
+  let (a, rest) =
+    decode(nothingPending with (bytes: sent), false)
+  let (b, _) = decode(rest, true)
+  a + b
+
+// The events in the bytes and what is left. With
+// `quiet` nothing more came for a moment, so a lone
+// escape byte is the key and no start of a code.
+fn decode(p: Pending, quiet: Bool)
+    : (List<Event>, Pending) =
+  let bs = p.bytes
+  var out: List<Event> = []
+  var at = 0
+  var pasting = p.pasting
+  var looked = p.looked
+  while at < bs.size
+    if pasting then
+      let end = findPasteEnd(bs, at + looked)
+      if end < 0 then
+        // the last five may be the start of the end
+        looked = larger(bs.size - at - 5, 0)
+        break
+      looked = 0
+      out = out.push(
+        Paste(pasted(bs[at..end])))
+      at = end + 6
+      pasting = false
+      continue
+    match step(bs, at, quiet)
+      Got(e, next) =>
+        if e is Some(event) then
+          out = out.push(event)
+        at = next
+      PasteStarts(next) =>
+        pasting = true
+        at = next
+      Incomplete => break
+  (out, Pending(bytes: bs[at..], pasting: pasting,
+    looked: looked))
+
+// A terminal sends a line break of a paste as a
+// carriage return.
+fn pasted(b: Bytes): Str =
+  b.decodeLossy.replace("\r\n", "\n")
+    .replace("\r", "\n")
+
+// Where `ESC [ 201 ~` starts, or -1.
+fn findPasteEnd(bs: Bytes, from: Int): Int =
+  for i in from..bs.size - 5
+    if bs[i] == 27 and bs[i + 1] == b'['
+        and bs[i + 2] == b'2' and bs[i + 3] == b'0'
+        and bs[i + 4] == b'1' and bs[i + 5] == b'~'
+        then return i
+  -1
+
+fn press(k: Key, m: Mods, next: Int): Step =
+  Got(Some(Press(k, m)), next)
+
+fn step(bs: Bytes, at: Int, quiet: Bool): Step =
+  let b = bs[at].toInt
+  if b == 27 then return escape(bs, at, quiet)
+  if b < 32 or b == 127 then
+    let (k, m) = controlKey(b)
+    return press(k, m, at + 1)
+  character(bs, at, quiet, noMods)
+
+// The key behind a control byte.
+fn controlKey(b: Int): (Key, Mods) =
+  match b
+    0 => (Typed(' '), ctrl)
+    8 | 127 => (Backspace, noMods)
+    9 => (Tab, noMods)
+    13 => (Enter, noMods)
+    27 => (Escape, noMods)
+    _ =>
+      let base = if b < 27 then 96 else 64
+      (Typed(charAt(base + b)), ctrl)
+
+fn charAt(code: Int): Char =
+  if code < 0 or code > 0x10FFFF then
+    return '\u{fffd}'
+  code.toU32.char orelse '\u{fffd}'
+
+// A character of UTF-8.
+fn character(bs: Bytes, at: Int, quiet: Bool,
+             m: Mods): Step =
+  let b = bs[at].toInt
+  let n = if b < 0x80 then 1
+    else if 0xC2 <= b < 0xE0 then 2
+    else if 0xE0 <= b < 0xF0 then 3
+    else if 0xF0 <= b < 0xF5 then 4 else 0
+  if n == 0 then
+    return press(Typed('\u{fffd}'), m, at + 1)
+  for i in 1..n
+    if at + i >= bs.size then
+      if not quiet then return Incomplete
+      return press(Typed('\u{fffd}'), m, at + i)
+    if bs[at + i].toInt & 0xC0 != 0x80 then
+      return press(Typed('\u{fffd}'), m, at + i)
+  let s = bs[at..at + n].decodeLossy
+  let c = s.chars.first orelse '\u{fffd}'
+  press(Typed(c), m, at + n)
+
+// What starts with an escape byte.
+fn escape(bs: Bytes, at: Int, quiet: Bool): Step =
+  if at + 1 >= bs.size then
+    if not quiet then return Incomplete
+    return press(Escape, noMods, at + 1)
+  let b = bs[at + 1].toInt
+  let last = at + 2 >= bs.size
+  if b == 27 then
+    // the key twice, or the key and then a code
+    return press(Escape, noMods, at + 1)
+  let opens = b == 91 or b == 79 or b == 93
+    or b == 80 or b == 95
+  if opens and last and not quiet then
+    return Incomplete
+  if opens and not last then
+    if b == 91 then return sequence(bs, at, quiet)
+    if b == 79 then return shortCode(bs, at)
+    return skipString(bs, at, quiet)
+  if b < 32 or b == 127 then
+    let (k, m) = controlKey(b)
+    return press(k, m with (alt: true), at + 2)
+  character(bs, at + 1, quiet, alt)
+
+// `ESC O` and a letter: arrows and the first
+// function keys of many terminals.
+fn shortCode(bs: Bytes, at: Int): Step =
+  let b = bs[at + 2].toInt
+  if b == 77 then
+    return press(Enter, noMods, at + 3)
+  let k = letterKey(b)
+  match k
+    Some(key) => press(key, noMods, at + 3)
+    None => press(Typed('O'), alt, at + 2)
+
+// An answer of the terminal, which ends with a bell
+// or `ESC \`. Nothing here asks for one.
+fn skipString(bs: Bytes, at: Int, quiet: Bool)
+    : Step =
+  for i in at + 2..bs.size
+    if bs[i] == 7 then return Got(None, i + 1)
+    if bs[i] == 27 and i + 1 < bs.size
+        and bs[i + 1] == b'\\' then
+      return Got(None, i + 2)
+  if quiet then Got(None, bs.size) else Incomplete
+
+// `ESC [`, numbers, and a last byte that says what
+// it is.
+fn sequence(bs: Bytes, at: Int, quiet: Bool): Step =
+  var i = at + 2
+  // the console of Linux: ESC [ [ A is F1
+  if bs[i] == b'[' then
+    if i + 1 >= bs.size then
+      if not quiet then return Incomplete
+      return Got(None, bs.size)
+    let n = bs[i + 1].toInt - 64
+    if 1 <= n <= 5 then
+      return press(Function(n), noMods, i + 2)
+    return Got(None, i + 2)
+  while i < bs.size and 32 <= bs[i].toInt < 64
+    i += 1
+  if i >= bs.size then
+    return if quiet then Got(None, i)
+      else Incomplete
+  let final = bs[i].toInt
+  let next = i + 1
+  if final < 64 or final > 126 then
+    // another code or a control byte cuts it short
+    return Got(None, i)
+  if bs[at + 2] == b'<' then
+    let ns = numbers(bs, at + 3, i)
+    return Got(mouse(ns, final == 77), next)
+  let ns = numbers(bs, at + 2, i)
+  let mods = modsOf(nth(ns, 1, 1))
+  match final
+    73 => Got(Some(Focused(true)), next)
+    79 => Got(Some(Focused(false)), next)
+    90 =>
+      press(Tab, mods with (shift: true), next)
+    // where the cursor is, too late: F3 has a 1
+    82 if nth(ns, 0, 1) > 1 => Got(None, next)
+    117 =>
+      let shifted = shiftedKey(bs, at + 2, i)
+      coded(ns, shifted, mods, next)
+    126 =>
+      let n = nth(ns, 0, 0)
+      if n == 200 then return PasteStarts(next)
+      Got(pressOf(numberKey(n), mods), next)
+    _ =>
+      Got(pressOf(letterKey(final), mods), next)
+
+// The first `ESC [ row ; column R` in the bytes, and
+// where it starts and ends.
+fn cursorAnswer(bs: Bytes)
+    : Option<(Spot, Int, Int)> =
+  for from in 0..bs.size
+    if bs[from] != 27 or from + 1 >= bs.size
+        or bs[from + 1] != b'[' then continue
+    var i = from + 2
+    while i < bs.size and 48 <= bs[i].toInt < 60
+      i += 1
+    if i >= bs.size or bs[i] != b'R' then continue
+    let ns = numbers(bs, from + 2, i)
+    if ns.size != 2 then continue
+    return Some((
+      Spot(row: ns[0] - 1, column: ns[1] - 1),
+      from, i + 1))
+  None
+
+// The color in `ESC ] 11 ; rgb:rr/gg/bb` and its end,
+// with 1 to 4 digits each, and the bytes without it.
+fn backgroundAnswer(bs: Bytes)
+    : (Option<Color>, Bytes) =
+  let head = "\u{1b}]11;".bytes
+  for from in 0..bs.size
+    if from + head.size > bs.size
+        or bs[from..from + head.size] != head then
+      continue
+    for i in from + head.size..bs.size
+      if bs[i] != 7 and bs[i] != 27 then continue
+      let end = if bs[i] == 7 then i + 1
+        else if i + 2 < bs.size then i + 2
+        else bs.size
+      let c = colorOf(
+        bs[from + head.size..i].decodeLossy)
+      return (c, bs[..from] + bs[end..])
+  (None, bs)
+
+// What a terminal says of pictures, and the bytes
+// without its answers: `ESC _ G ... ;OK ESC \` when it
+// takes them as pixels, the size of a cell in
+// `ESC [ 6 ; height ; width t`, and a 4 among what it
+// has in `ESC [ ? 65 ; 4 ; ... c` for sixels.
+// Without the size it is `usual`.
+fn picturesAnswer(bs: Bytes, usual: (Int, Int))
+    : (PictureForm, Bytes) =
+  var kitty = false
+  var sixels = false
+  var cell = usual
+  var rest = b""
+  var at = 0
+  while at < bs.size
+    let kind = if bs[at] == 27 and at + 1 < bs.size
+      then bs[at + 1].toInt else 0
+    if kind == 95 then
+      var end = at + 2
+      while end < bs.size and bs[end] != 27
+        end += 1
+      kitty = kitty or bs[at..end].decodeLossy
+        .endsWith(";OK")
+      at = if end + 2 > bs.size then bs.size
+        else end + 2
+      continue
+    if kind == 91 then
+      var end = at + 2
+      while end < bs.size and 32 <= bs[end].toInt < 64
+        end += 1
+      let asked = end < bs.size and bs[at + 2] == b'?'
+        and bs[end] == b'c'
+      let ns = numbers(bs,
+        if asked then at + 3 else at + 2, end)
+      if asked then
+        sixels = ns.drop(1).any(n => n == 4)
+        at = end + 1
+        continue
+      if end < bs.size and bs[end] == b't'
+          and ns.size == 3 and ns[0] == 6 then
+        if 0 < ns[1] < 1000 and 0 < ns[2] < 1000 then
+          cell = (ns[1], ns[2])
+        at = end + 1
+        continue
+    rest = rest.push(bs[at])
+    at += 1
+  let way = if kitty then Pixels
+    else if sixels then Sixels else Blocks
+  let (height, width) = cell
+  (PictureForm(way, height, width), rest)
+
+// The color of `rgb:rrrr/gggg/bbbb`, or of `rgba:`.
+fn colorOf(s: Str): Option<Color> =
+  let i = s.indexOf(":") orelse return None
+  let ps = s[i + 1..].split("/").toList
+  if not s.startsWith("rgb") or ps.size < 3 then
+    return None
+  let r = part(ps[0]) orelse return None
+  let g = part(ps[1]) orelse return None
+  let b = part(ps[2]) orelse return None
+  Some(Rgb(r, g, b))
+
+fn part(s: Str): U8 | none =
+  if not (1 <= s.bytes.size <= 4) then exit none
+  var n = 0
+  var most = 0
+  for b in s.bytes
+    let c = b.toInt
+    let d = if 48 <= c < 58 then c - 48
+      else if 97 <= c < 103 then c - 87
+      else if 65 <= c < 71 then c - 55
+      else exit none
+    n = n * 16 + d
+    most = most * 16 + 15
+  (n * 255 / most).wrapU8
+
+fn pressOf(k: Option<Key>, m: Mods)
+    : Option<Event> =
+  match k
+    Some(key) => Some(Press(key, m))
+    None => None
+
+// The number at a place, or `other` when the code
+// has fewer.
+fn nth(ns: List<Int>, at: Int, other: Int): Int =
+  if at < ns.size then ns[at] else other
+
+// `ESC [ code : shifted ; mods u`, which newer
+// terminals send for keys that had no code of their
+// own. `shifted` is what the key gives with Shift, or
+// 0.
+fn coded(ns: List<Int>, shifted: Int, mods: Mods,
+         next: Int): Step =
+  let code = nth(ns, 0, 0)
+  if code == 0 then return Got(None, next)
+  if 57344 <= code <= 63743 then
+    return Got(pressOf(privateKey(code), mods),
+      next)
+  match code
+    8 | 127 => press(Backspace, mods, next)
+    9 => press(Tab, mods, next)
+    13 => press(Enter, mods, next)
+    27 => press(Escape, mods, next)
+    _ =>
+      // Shift is in the character
+      let c = if not mods.shift then code
+        else if shifted > 0 then shifted
+        else if 97 <= code < 123 then code - 32
+        else code
+      press(Typed(charAt(c)),
+        mods with (
+          shift: mods.shift and c == code),
+        next)
+
+// The keys that these terminals number themselves:
+// F13 on, and those of the keypad. A key held alone,
+// such as Shift, gives none.
+fn privateKey(code: Int): Option<Key> =
+  match code
+    57376..=57398 => Some(Function(code - 57363))
+    57399..=57408 =>
+      Some(Typed(charAt(code - 57351)))
+    57409 => Some(Typed('.'))
+    57410 => Some(Typed('/'))
+    57411 => Some(Typed('*'))
+    57412 => Some(Typed('-'))
+    57413 => Some(Typed('+'))
+    57414 => Some(Enter)
+    57415 => Some(Typed('='))
+    57416 => Some(Typed(','))
+    57417 => Some(Left)
+    57418 => Some(Right)
+    57419 => Some(Up)
+    57420 => Some(Down)
+    57421 => Some(PageUp)
+    57422 => Some(PageDown)
+    57423 => Some(Home)
+    57424 => Some(End)
+    57425 => Some(Insert)
+    57426 => Some(Delete)
+    _ => None
+
+// The number after the first `:`, when that comes
+// before any `;`, or 0.
+fn shiftedKey(bs: Bytes, from: Int, to: Int): Int =
+  var i = from
+  while i < to and bs[i] != b':' and bs[i] != b';'
+    i += 1
+  if i >= to or bs[i] == b';' then return 0
+  var end = i + 1
+  while end < to and 48 <= bs[end].toInt < 58
+    end += 1
+  nth(numbers(bs, i + 1, end), 0, 0)
+
+// The numbers between `from` and `to`, split at `;`.
+// What follows a `:` in one is left out. One that is
+// missing is 0.
+fn numbers(bs: Bytes, from: Int, to: Int): List<Int> =
+  if from >= to then return []
+  var out: List<Int> = []
+  var n = 0
+  var extra = false
+  for i in from..to
+    let b = bs[i].toInt
+    if b == 59 then
+      out = out.push(n)
+      n = 0
+      extra = false
+    else if b == 58 then extra = true
+    else if 48 <= b < 58 and not extra
+        and n < 100_000_000 then
+      n = n * 10 + b - 48
+  out.push(n)
+
+// The number is 1 and a bit for each key held.
+fn modsOf(n: Int): Mods =
+  let bits = if n < 1 then 0 else n - 1
+  Mods(shift: bits & 1 != 0,
+    // 32 is the Meta key
+    alt: bits & 2 != 0 or bits & 32 != 0,
+    ctrl: bits & 4 != 0)
+
+fn letterKey(b: Int): Option<Key> =
+  match b
+    65 => Some(Up)
+    66 => Some(Down)
+    67 => Some(Right)
+    68 => Some(Left)
+    70 => Some(End)
+    72 => Some(Home)
+    80 => Some(Function(1))
+    81 => Some(Function(2))
+    82 => Some(Function(3))
+    83 => Some(Function(4))
+    _ => None
+
+fn numberKey(n: Int): Option<Key> =
+  match n
+    1 | 7 => Some(Home)
+    2 => Some(Insert)
+    3 => Some(Delete)
+    4 | 8 => Some(End)
+    5 => Some(PageUp)
+    6 => Some(PageDown)
+    11..=15 => Some(Function(n - 10))
+    17..=21 => Some(Function(n - 11))
+    23..=26 => Some(Function(n - 12))
+    28 | 29 => Some(Function(n - 13))
+    31..=34 => Some(Function(n - 14))
+    _ => None
+
+// `ESC [ < bits ; column ; row` and `M`, or `m` when
+// the button was let go.
+fn mouse(ns: List<Int>, down: Bool): Option<Event> =
+  if ns.size < 3 then return None
+  let bits = ns[0]
+  let at = Spot(row: ns[2] - 1, column: ns[1] - 1)
+  let mods = Mods(shift: bits & 4 != 0,
+    alt: bits & 8 != 0, ctrl: bits & 16 != 0)
+  let low = bits & 3
+  if bits & 128 != 0 then return None
+  if bits & 64 != 0 then
+    if low > 1 then return None
+    let act = if low == 0 then WheelUp
+      else WheelDown
+    return Some(Mouse(act, at, mods))
+  if low == 3 then
+    return Some(Mouse(Moved, at, mods))
+  let button = if low == 0 then LeftButton
+    else if low == 1 then MiddleButton
+    else RightButton
+  let act = if bits & 32 != 0 then Dragged(button)
+    else if down then Pressed(button)
+    else Released(button)
+  Some(Mouse(act, at, mods))
