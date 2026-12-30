@@ -46,6 +46,12 @@ machine test --target windows-x64 \
   into one program and runs it. Each block
   writes the line of `sndl test`. A block
   the checker refuses is refused alone.
+  The runtime is checked and lowered once, for
+  all the files of a run. `SNDL_TEST_ENV` has
+  variables for the tests alone, as
+  `SNDL_POISON=1 SNDL_LIVE=1`: with `SNDL_POISON`
+  the tool itself would keep up to 1 GB that it
+  freed.
 - `mach` prints the machine code of each
   function before registers are chosen,
   then a line on where its locations are.
