@@ -227,7 +227,7 @@ describe(Json.Null)
 
 - At step 2 the function is declared in the file's module, or in another module of the package that the file imports it from. An operation of an effect or an interface does not count there.
 - To call the library's function instead, write its module: `json.describe(x)`.
-- Two imports that bring in the same name for the same first parameter type are a compile error, like any two imports of one name. The same holds when a prelude brings one in.
+- Two imports that bring in the same name for the same first parameter type are a compile error, like any two imports of one name. Two types that differ only between their brackets, as `List<Int>` and `List<Str>`, are the same here, since a call finds a function by the name of the type. The same holds when a prelude brings one in.
 - Two imports that bring in a value and a function of one name are a compile error too. Rename one with `as`.
 
 **Three cases of the lookup.**
