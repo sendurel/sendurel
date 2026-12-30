@@ -1,0 +1,514 @@
+// ext/jsonschema/src/jsonschema/check.sndl
+// Checks a value against the nodes of a schema.
+
+import std/json
+import std/json { Json }
+import std/text { Regex }
+import jsonschema.formats { hasFormat }
+import jsonschema.numbers {
+  isMultiple, isWhole, key, num, order,
+}
+
+// how far the check has come. `quiet` stops at the
+// first mistake and keeps none
+data Run =
+  (steps: Int, depth: Int, told: Int, quiet: Bool)
+
+// the way to a place in the value, from its end
+data Way =
+  | Top
+  | Under(up: Way, name: Str)
+  | Nth(up: Way, index: Int)
+
+// what the schemas of one place have looked at, for
+// `unevaluatedProperties` and `unevaluatedItems`
+data Seen =
+  (allProps: Bool, props: Set<Str>,
+   // the first items, up to this one
+   upTo: Int, items: Set<Int>)
+
+let nothing: Seen = Seen(false, Set.empty, 0, Set.empty)
+let toEnd: Int = 9_223_372_036_854_775_807
+
+fn joined(a: Seen, b: Seen): Seen =
+  Seen(a.allProps or b.allProps, both(a.props, b.props),
+    if a.upTo > b.upTo then a.upTo else b.upTo,
+    both(a.items, b.items))
+
+// the smaller one goes into the larger one, so a long
+// way up with a few names more at each step is no work
+fn both<T>(a: Set<T>, b: Set<T>): Set<T> needs Ord<T> =
+  if b.isEmpty then a
+  else if a.size < b.size then b.union(a)
+  else a.union(b)
+
+fn placeOf(w: Way): Str =
+  var names: List<Str> = []
+  var here = w
+  loop
+    match here
+      Top => break
+      Under(up, name) =>
+        names .= push(name)
+        here = up
+      Nth(up, index) =>
+        names .= push("{index}")
+        here = up
+  json.pointerText(names.reverse)
+
+fn run(s: Schema, value: Json, r: !Run,
+       found: !List<Mistake>): Bool | limit: Limit =
+  var seen = nothing
+  apply(s, 0, value, Top, [], !r, !found, !seen)
+
+fn spend(s: Schema, r: !Run, n: Int)
+    | limit: Limit =
+  r.steps += n
+  if r.steps > s.options.maxSteps then
+    exit limit(Steps)
+
+// the characters of a text are counted one by one
+fn spendText(s: Schema, r: !Run, v: Json)
+    | limit: Limit =
+  if v is Text(x) then spend(s, !r, x.byteSize / 64)
+
+// one value against one schema
+fn apply(s: Schema, id: Int, v: Json, at: Way,
+         within: List<Int>, r: !Run,
+         found: !List<Mistake>, seen: !Seen): Bool
+    | limit: Limit =
+  spend(s, !r, 1)
+  r.depth += 1
+  if r.depth > s.options.maxDepth then
+    exit limit(Depth)
+  let node = s.nodes[id]
+  // only the first of each resource on the way counts
+  let now = if within.has(node.res) then within
+    else within + [node.res]
+  var ok = true
+  for rule in node.rules
+    if not test(s, node, rule, v, at, now, !r, !found,
+        !seen) then
+      ok = false
+      if r.quiet then break
+  r.depth -= 1
+  ok
+
+// tells a mistake, and says that the value does not
+// fit
+fn told(s: Schema, node: Node, rule: Rule, at: Way,
+        r: !Run, found: !List<Mistake>, message: Str,
+        more: Str = "", causes: List<Mistake> = []): Bool =
+  if r.quiet or r.told >= s.options.maxMistakes then
+    return false
+  r.told += 1
+  let word = if rule.word == "" then ""
+    else "/" + rule.word
+  found .= push(Mistake(message, placeOf(at),
+    node.path + word + more, node.source, causes))
+  false
+
+// a schema beside this one, on the same value. What
+// it has seen counts when the value fits
+fn beside(s: Schema, id: Int, v: Json, at: Way,
+          within: List<Int>, r: !Run,
+          found: !List<Mistake>, seen: !Seen): Bool
+    | limit: Limit =
+  var inner = nothing
+  let ok = apply(s, id, v, at, within, !r, !found, !inner)
+  if ok and s.tracks then
+    spend(s, !r,
+      seen.props.size.smaller(inner.props.size)
+      + seen.items.size.smaller(inner.items.size))
+    seen = joined(seen, inner)
+  ok
+
+// the same, and its mistakes are of no interest
+fn probe(s: Schema, id: Int, v: Json, at: Way,
+         within: List<Int>, r: !Run, seen: !Seen): Bool
+    | limit: Limit =
+  let before = r.quiet
+  r.quiet = true
+  var none: List<Mistake> = []
+  let ok = beside(s, id, v, at, within, !r, !none, !seen)
+  r.quiet = before
+  ok
+
+// a schema on a part of the value
+fn inside(s: Schema, id: Int, v: Json, at: Way,
+          within: List<Int>, r: !Run,
+          found: !List<Mistake>): Bool | limit: Limit =
+  var inner = nothing
+  apply(s, id, v, at, within, !r, !found, !inner)
+
+fn test(s: Schema, node: Node, rule: Rule, v: Json,
+        at: Way, within: List<Int>, r: !Run,
+        found: !List<Mistake>, seen: !Seen): Bool
+    | limit: Limit =
+  match rule.test
+    Never(message) =>
+      told(s, node, rule, at, !r, !found, message)
+    Refer(id) =>
+      beside(s, id, v, at, within, !r, !found, !seen)
+    ReferDynamic(name, id) =>
+      beside(s, dynamic(s, name, id, within), v, at,
+        within, !r, !found, !seen)
+    AllOf(ids) =>
+      var ok = true
+      for id in ids
+        if not beside(s, id, v, at, within, !r, !found,
+            !seen) then
+          ok = false
+          if r.quiet then break
+      ok
+    AnyOf(ids) | OneOf(ids) =>
+      choice(s, node, rule, ids, v, at, within, !r,
+        !found, !seen)
+    NotFit(id) =>
+      var none = nothing
+      if not probe(s, id, v, at, within, !r, !none) then
+        return true
+      told(s, node, rule, at, !r, !found,
+        "the value fits what `not` refuses")
+    When(cond, yes, no) =>
+      let next = if probe(s, cond, v, at, within, !r,
+        !seen) then yes else no
+      next < 0 or beside(s, next, v, at, within, !r,
+        !found, !seen)
+    Types(names) =>
+      if names.any(n => isType(v, n)) then return true
+      let want = names.join(" or ")
+      told(s, node, rule, at, !r, !found,
+        "expected {want}, found {typeOf(v)}")
+    OneOfValues(keys) =>
+      spend(s, !r, sizeOf(v, s.options.maxDepth))
+      let k = key(v, s.options.maxDepth)
+        on deeper => exit limit(Depth)
+      if keys.has(k) then return true
+      told(s, node, rule, at, !r, !found,
+        if rule.word == "const" then
+          "not the one value that is allowed"
+        else "not one of the {keys.size} allowed values")
+    Format(name) =>
+      match v
+        Text(x) =>
+          // a pattern is read, which is more work
+          spend(s, !r, if name == "regex" then x.byteSize
+            else x.byteSize / 16)
+          if hasFormat(name, x) then return true
+          told(s, node, rule, at, !r, !found,
+            "not a text of the format {name}")
+        _ => true
+    NoLess(sort, n) =>
+      spendText(s, !r, v)
+      let size = measure(v, sort) orelse return true
+      if size >= n then return true
+      told(s, node, rule, at, !r, !found,
+        "{amount(size, sort)}, and at least {n} "
+        + (if n == 1 then "is" else "are") + " needed")
+    NoMore(sort, n) =>
+      spendText(s, !r, v)
+      let size = measure(v, sort) orelse return true
+      if size <= n then return true
+      told(s, node, rule, at, !r, !found,
+        "{amount(size, sort)}, and at most {n} "
+        + (if n == 1 then "is" else "are") + " allowed")
+    Least(_, _) | Most(_, _) | Multiple(_, _) =>
+      number(s, node, rule, v, at, !r, !found)
+    Matches(p, source) =>
+      match v
+        Text(x) =>
+          if finds(s, p, x, !r) then return true
+          told(s, node, rule, at, !r, !found,
+            "does not match the pattern {source}")
+        _ => true
+    Props(..) | Names(_) | Needs(_) | NeedsWith(_)
+      | FitsWith(_) | RestProps(_) =>
+      match v
+        Fields(m) =>
+          object(s, node, rule, v, m, at, within, !r,
+            !found, !seen)
+        _ => true
+    Distinct | Elements(..) | Has(..)
+      | RestElements(_) =>
+      match v
+        Items(xs) =>
+          array(s, node, rule, xs, at, within, !r,
+            !found, !seen)
+        _ => true
+
+// the node a `$dynamicRef` means: that of the first
+// resource on the way that has the name
+fn dynamic(s: Schema, name: Str, id: Int,
+           within: List<Int>): Int =
+  let all = s.dynamics.get(name) orelse return id
+  for res in within
+    if all.has(res) then return all.get(res) orelse id
+  id
+
+fn finds(s: Schema, p: Regex, text: Str, r: !Run): Bool
+    | limit: Limit =
+  spend(s, !r, text.byteSize / 64)
+  capture { p.find(text) } is Done(_)
+
+fn choice(s: Schema, node: Node, rule: Rule,
+          ids: List<Int>, v: Json, at: Way,
+          within: List<Int>, r: !Run,
+          found: !List<Mistake>, seen: !Seen): Bool
+    | limit: Limit =
+  let one = rule.word == "oneOf"
+  var fit = 0
+  for id in ids
+    if probe(s, id, v, at, within, !r, !seen) then
+      fit += 1
+      // the others may see more, and only count then
+      if not one and not s.tracks then break
+      if fit > 1 and one and r.quiet then break
+  if fit == 1 or (fit > 1 and not one) then return true
+  if fit > 1 then
+    return told(s, node, rule, at, !r, !found,
+      "fits {fit} of the {ids.size} choices, and only "
+      + "one is allowed")
+  if r.quiet or r.told >= s.options.maxMistakes then
+    return false
+  var causes: List<Mistake> = []
+  // keeps a place for the choice itself
+  r.told += 1
+  for id in ids
+    var none = nothing
+    let _ = beside(s, id, v, at, within, !r, !causes,
+      !none)
+  r.told -= 1
+  told(s, node, rule, at, !r, !found,
+    "fits none of the {ids.size} choices", "", causes)
+
+// ---- types and sizes
+
+fn typeOf(v: Json): Str =
+  match v
+    Null => "null"
+    Flag(_) => "boolean"
+    Whole(_) | Wide(_) => "integer"
+    Number(_) => if v.isWhole then "integer" else "number"
+    Text(_) => "string"
+    Items(_) => "array"
+    Fields(_) => "object"
+
+fn isType(v: Json, name: Str): Bool =
+  let has = typeOf(v)
+  has == name or (name == "number" and has == "integer")
+
+// about how large a value is, to count the work
+fn sizeOf(v: Json, deep: Int): Int =
+  // a deeper value is refused elsewhere
+  if deep == 0 then return 0
+  match v
+    Text(x) => x.byteSize / 64
+    Wide(x) => x.byteSize / 64
+    Items(xs) =>
+      var n = 1
+      for x in xs
+        n += 1 + sizeOf(x, deep - 1)
+      n
+    Fields(m) =>
+      var n = 1
+      for (name, x) in m
+        n += 1 + name.byteSize / 64 + sizeOf(x, deep - 1)
+      n
+    _ => 0
+
+fn measure(v: Json, sort: Sort): Int | none =
+  match (v, sort)
+    (Text(x), Chars) => x.charSize
+    (Items(xs), Entries) => xs.size
+    (Fields(m), Members) => m.size
+    _ => exit none
+
+fn amount(n: Int, sort: Sort): Str =
+  let word = match sort
+    Chars => if n == 1 then "character" else "characters"
+    Entries => if n == 1 then "item" else "items"
+    Members => if n == 1 then "property"
+      else "properties"
+  "{n} {word}"
+
+fn number(s: Schema, node: Node, rule: Rule, v: Json,
+          at: Way, r: !Run, found: !List<Mistake>): Bool
+    | limit: Limit =
+  spend(s, !r, sizeOf(v, s.options.maxDepth))
+  match rule.test
+    Least(than, open) =>
+      let o = order(v, than) orelse return true
+      if o > 0 or (o == 0 and not open) then return true
+      told(s, node, rule, at, !r, !found,
+        (if open then "must be more than "
+          else "must be at least ") + json.encode(than))
+    Most(than, open) =>
+      let o = order(v, than) orelse return true
+      if o < 0 or (o == 0 and not open) then return true
+      told(s, node, rule, at, !r, !found,
+        (if open then "must be less than "
+          else "must be at most ") + json.encode(than))
+    Multiple(by, shown) =>
+      let n = num(v) orelse return true
+      // each digit of the one goes over all of the other
+      spend(s, !r,
+        n.digits.byteSize * by.digits.byteSize / 64)
+      if isMultiple(n, by) then return true
+      told(s, node, rule, at, !r, !found,
+        "not a multiple of {json.encode(shown)}")
+    _ => true
+
+// ---- objects
+
+fn object(s: Schema, node: Node, rule: Rule, v: Json,
+          m: Map<Str, Json>, at: Way, within: List<Int>,
+          r: !Run, found: !List<Mistake>, seen: !Seen): Bool
+    | limit: Limit =
+  var ok = true
+  match rule.test
+    Needs(names) =>
+      spend(s, !r, names.size / 16)
+      for name in names
+        if not m.has(name) then
+          ok = told(s, node, rule, at, !r, !found,
+            "the property {json.encode(Text(name))} "
+            + "is missing")
+          if r.quiet then break
+      ok
+    NeedsWith(all) =>
+      spend(s, !r, all.size / 16)
+      for (first, names) in all
+        if not m.has(first) then continue
+        spend(s, !r, names.size / 16)
+        for name in names
+          if not m.has(name) then
+            ok = told(s, node, rule, at, !r, !found,
+              "with {json.encode(Text(first))}, the "
+              + "property {json.encode(Text(name))} "
+              + "is needed",
+              json.pointerText([first]))
+      ok
+    FitsWith(all) =>
+      spend(s, !r, all.size / 16)
+      for (first, id) in all
+        if m.has(first) and not beside(s, id, v, at,
+            within, !r, !found, !seen) then
+          ok = false
+          if r.quiet then break
+      ok
+    Names(id) =>
+      for (name, _) in m
+        let here = Under(at, name)
+        var causes: List<Mistake> = []
+        r.told += 1
+        let fine = inside(s, id, Text(name), here,
+          within, !r, !causes)
+        r.told -= 1
+        if not fine then
+          ok = told(s, node, rule, here, !r, !found,
+            "the name {json.encode(Text(name))} is not "
+            + "allowed", "", causes)
+          if r.quiet then break
+      ok
+    Props(named, patterns, rest) =>
+      spend(s, !r, m.size / 4)
+      for (name, x) in m
+        var known = false
+        let here = Under(at, name)
+        if capture { named.get(name) } is Done(id) then
+          known = true
+          if not inside(s, id, x, here, within, !r,
+              !found) then ok = false
+        for (p, id) in patterns
+          spend(s, !r, 1)
+          if not finds(s, p, name, !r) then continue
+          known = true
+          if not inside(s, id, x, here, within, !r,
+              !found) then ok = false
+        if not known and rest >= 0 then
+          known = true
+          if not inside(s, rest, x, here, within, !r,
+              !found) then ok = false
+        if not ok and r.quiet then return false
+        if known and s.tracks then
+          seen.props = seen.props.add(name)
+      ok
+    RestProps(id) =>
+      if seen.allProps then return true
+      spend(s, !r, m.size / 4)
+      for (name, x) in m
+        if seen.props.has(name) then continue
+        if not inside(s, id, x, Under(at, name), within,
+            !r, !found) then
+          ok = false
+          if r.quiet then break
+      seen.allProps = true
+      ok
+    _ => ok
+
+// ---- arrays
+
+fn array(s: Schema, node: Node, rule: Rule,
+         xs: List<Json>, at: Way, within: List<Int>,
+         r: !Run, found: !List<Mistake>, seen: !Seen): Bool
+    | limit: Limit =
+  var ok = true
+  match rule.test
+    Elements(first, rest) =>
+      let end = if rest >= 0 then xs.size
+        else if first.size < xs.size then first.size
+        else xs.size
+      for i in 0..end
+        let id = if i < first.size then first[i]
+          else rest
+        if not inside(s, id, xs[i], Nth(at, i), within,
+            !r, !found) then
+          ok = false
+          if r.quiet then return false
+      let upTo = if rest >= 0 then toEnd else end
+      if upTo > seen.upTo then seen.upTo = upTo
+      ok
+    Has(id, least, most, counts) =>
+      var fit = 0
+      for (i, x) in xs.indexed
+        var none = nothing
+        if probe(s, id, x, Nth(at, i), within, !r,
+            !none) then
+          fit += 1
+          if s.tracks and counts then
+            seen.items = seen.items.add(i)
+          else if fit >= least and most == toEnd then
+            break
+      if fit < least then
+        return told(s, node, rule, at, !r, !found,
+          "{fit} of the items fit `contains`, and at "
+          + "least {least} must")
+      if fit > most then
+        return told(s, node, rule, at, !r, !found,
+          "{fit} of the items fit `contains`, and at "
+          + "most {most} may")
+      true
+    Distinct =>
+      var keys: Map<Str, Int> = [:]
+      for (i, x) in xs.indexed
+        spend(s, !r, 1 + sizeOf(x, s.options.maxDepth))
+        let k = key(x, s.options.maxDepth)
+          on deeper => exit limit(Depth)
+        if capture { keys.get(k) } is Done(j) then
+          return told(s, node, rule, at, !r, !found,
+            "the items {j} and {i} are the same")
+        keys[k] = i
+      true
+    RestElements(id) =>
+      spend(s, !r, xs.size / 4)
+      for (i, x) in xs.indexed
+        if i < seen.upTo or seen.items.has(i) then
+          continue
+        if not inside(s, id, x, Nth(at, i), within, !r,
+            !found) then
+          ok = false
+          if r.quiet then return false
+      seen.upTo = toEnd
+      ok
+    _ => ok

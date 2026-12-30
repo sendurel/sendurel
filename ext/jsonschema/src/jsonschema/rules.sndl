@@ -1,0 +1,392 @@
+// ext/jsonschema/src/jsonschema/rules.sndl
+// Makes one node of a schema from its keywords.
+
+import std/json
+import std/json { Json }
+import std/text { Regex }
+import jsonschema.numbers { key, num, order }
+import jsonschema.pattern { pattern }
+import jsonschema.uri { cut }
+
+// ---- which keywords count
+
+fn wordsOf(l: !Loader, res: Int, at: Spot): Words
+    | bad: SchemaError =
+  let name = l.resources[res].dialect
+  let all = Words(true, true, true, l.options.formats)
+  if name == "" or name == draft7
+      or name == draft2019 + "schema"
+      or name == draft2020 + "schema" then
+    return all
+  if capture { l.words.get(name) } is Done(w) then
+    return w
+  let found = l.byUri.get(name) orelse
+    wrong(at, "the $schema {name} is not known; only "
+      + "drafts 7, 2019-09 and 2020-12 are")
+  let home = l.resources[found].spot
+  let doc = json.lookup(
+    l.docs.get(home.source) orelse Null, home.path)
+    orelse Null
+  let vocabulary = doc["$vocabulary"].fields
+    orelse return all
+  var w = Words(false, false, false, false)
+  for (uri, needed) in vocabulary
+    let short = uri.stripPrefix(draft2020 + "vocab/")
+      orelse uri.stripPrefix(draft2019 + "vocab/")
+      orelse ""
+    match short
+      "core" | "meta-data" | "content" => ()
+      "applicator" =>
+        w.applies = true
+        // draft 2019-09 has them in this one
+        if uri.startsWith(draft2019) then
+          w.unevaluated = true
+      "unevaluated" => w.unevaluated = true
+      "validation" => w.validates = true
+      "format-annotation" =>
+        w.formats = w.formats or l.options.formats
+      "format-assertion" => w.formats = true
+      "format" =>
+        w.formats = l.options.formats
+          or needed == Flag(true)
+      _ =>
+        if needed == Flag(true) then
+          wrong(at, "the $schema {name} needs the "
+            + "vocabulary {uri}, which is not known")
+  l.words[name] = w
+  w
+
+// ---- one node
+
+let typeNames: List<Str> = [
+  "null", "boolean", "integer", "number", "string",
+  "array", "object",
+]
+
+fn nodeAt(l: !Loader, task: Task): Node
+    | bad: SchemaError =
+  let at = task.spot
+  let res = task.res
+  let node = Node(at.source, at.path, res, [])
+  match task.json
+    Flag(true) => node
+    Flag(false) =>
+      node with (rules: [Rule("", Never(refused(at)))])
+    Fields(all) =>
+      let d = l.resources[res].draft
+      let m = if d == Draft7 and all.has("$ref") then
+          ["$ref": all.get("$ref") orelse Null]
+        else trimmed(all, d)
+      let w = wordsOf(!l, res, at)
+      let rules = rulesOf(!l, at, m, res, w)
+      node with (rules: rules)
+    _ => wrong(at,
+      "a schema is an object, true or false")
+
+// what a schema `false` says, by where it stands
+fn refused(at: Spot): Str =
+  let path = at.path
+  if path.endsWith("/additionalProperties")
+      or path.endsWith("/unevaluatedProperties") then
+    "a property that is not known"
+  else if path.endsWith("/items")
+      or path.endsWith("/additionalItems")
+      or path.endsWith("/unevaluatedItems") then
+    "an item too many"
+  else "nothing is allowed here"
+
+fn child(l: !Loader, at: Spot, names: List<Str>,
+         j: Json, res: Int): Int =
+  let spot = below(at, names)
+  nodeOf(!l, spot, j, l.spots.get(spot) orelse res)
+
+fn rulesOf(l: !Loader, at: Spot, m: Map<Str, Json>,
+           res: Int, w: Words): List<Rule>
+    | bad: SchemaError =
+  var out: List<Rule> = []
+  for word in ["$ref", "$dynamicRef"]
+    let j = m.get(word) orelse continue
+    let here = below(at, [word])
+    let text = j.str orelse
+      wrong(here, "{word} is a text")
+    let (spot, to, own) = targetOf(!l, here, text, res)
+    let id = nodeOf(!l, spot, to, own)
+    let (_, name) = cut(text)
+    let moves = word == "$dynamicRef"
+      and (to["$dynamicAnchor"].str orelse "") == name
+      and name != ""
+    if moves then
+      l.used = l.used.add(name)
+      out .= push(Rule(word, ReferDynamic(name, id)))
+    else out .= push(Rule(word, Refer(id)))
+  if capture { m.get("$recursiveRef") } is Done(j) then
+    let here = below(at, ["$recursiveRef"])
+    if j != Text("#") then
+      wrong(here, "$recursiveRef is always #")
+    let (spot, to, own) = targetOf(!l, here, "#", res)
+    let id = nodeOf(!l, spot, to, own)
+    if to["$recursiveAnchor"].bool orelse false then
+      l.used = l.used.add(recursive)
+      out .= push(Rule("$recursiveRef",
+        ReferDynamic(recursive, id)))
+    else out .= push(Rule("$recursiveRef", Refer(id)))
+  if w.validates then
+    for word in checkWords
+      let j = m.get(word) orelse continue
+      out .= push(Rule(word,
+        checkOf(!l, below(at, [word]), word, j)))
+  if w.formats then
+    if capture { m.get("format") } is Done(j) then
+      let name = j.str orelse
+        wrong(below(at, ["format"]), "format is a text")
+      out .= push(Rule("format", Format(name)))
+  if w.applies then
+    out = out + applied(!l, at, m, res, w)
+  // the last ones, as they ask what the others saw
+  if w.unevaluated then
+    for word in ["unevaluatedProperties",
+        "unevaluatedItems"]
+      let j = m.get(word) orelse continue
+      let id = child(!l, at, [word], j, res)
+      l.tracks = true
+      out .= push(Rule(word,
+        if word == "unevaluatedItems" then
+          RestElements(id)
+        else RestProps(id)))
+  out
+
+let checkWords: List<Str> = [
+  "type", "const", "enum", "minimum",
+  "exclusiveMinimum", "maximum", "exclusiveMaximum",
+  "multipleOf", "minLength", "maxLength", "pattern",
+  "minItems", "maxItems", "uniqueItems",
+  "minProperties", "maxProperties", "required",
+  "dependentRequired",
+]
+
+// a keyword that checks the value itself
+fn checkOf(l: !Loader, at: Spot, word: Str, j: Json)
+    : Test | bad: SchemaError =
+  match word
+    "type" =>
+      let names = match j
+        Text(s) => [s]
+        Items(_) => namesOf(at, j)
+        _ => wrong(at, "type is a text or a list of them")
+      // each once, as they are tried one by one
+      var once: List<Str> = []
+      for name in names
+        if not typeNames.has(name) then
+          wrong(at, "there is no type {name}")
+        if not once.has(name) then once .= push(name)
+      Types(once)
+    "const" => OneOfValues(Set([keyOf(l, at, j)]))
+    "enum" =>
+      let js = j.items orelse wrong(at, "enum is a list")
+      var keys: List<Str> = []
+      for x in js
+        keys .= push(keyOf(l, at, x))
+      OneOfValues(keys.toSet)
+    "minimum" => Least(numberOf(at, word, j), false)
+    "exclusiveMinimum" =>
+      Least(numberOf(at, word, j), true)
+    "maximum" => Most(numberOf(at, word, j), false)
+    "exclusiveMaximum" =>
+      Most(numberOf(at, word, j), true)
+    "multipleOf" =>
+      let n = num(j) orelse
+        wrong(at, "multipleOf is a number")
+      if n.below or n.digits == "" then
+        wrong(at, "multipleOf is above zero")
+      Multiple(n, j)
+    "minLength" => NoLess(Chars, countOf(at, word, j))
+    "maxLength" => NoMore(Chars, countOf(at, word, j))
+    "minItems" => NoLess(Entries, countOf(at, word, j))
+    "maxItems" => NoMore(Entries, countOf(at, word, j))
+    "minProperties" =>
+      NoLess(Members, countOf(at, word, j))
+    "maxProperties" =>
+      NoMore(Members, countOf(at, word, j))
+    "pattern" =>
+      let s = j.str orelse
+        wrong(at, "pattern is a text")
+      Matches(patternOf(!l, at, s), s)
+    "uniqueItems" =>
+      let yes = j.bool orelse
+        wrong(at, "uniqueItems is true or false")
+      if yes then Distinct else Needs([])
+    "required" => Needs(namesOf(at, j))
+    _ =>
+      let m = j.fields orelse
+        wrong(at, "dependentRequired is an object")
+      var all: Map<Str, List<Str>> = [:]
+      for (name, x) in m
+        all[name] = namesOf(below(at, [name]), x)
+      NeedsWith(all)
+
+fn keyOf(l: Loader, at: Spot, j: Json): Str
+    | bad: SchemaError =
+  key(j, l.options.maxDepth)
+    on deeper => wrong(at, "nested too deep")
+
+fn namesOf(at: Spot, j: Json): List<Str>
+    | bad: SchemaError =
+  let js = j.items orelse
+    wrong(at, "a list of texts is expected")
+  var out: List<Str> = []
+  for x in js
+    out .= push(x.str orelse
+      wrong(at, "a list of texts is expected"))
+  out
+
+fn numberOf(at: Spot, word: Str, j: Json): Json
+    | bad: SchemaError =
+  let _ = num(j) orelse wrong(at, "{word} is a number")
+  j
+
+// a size, which may be written as 2.0
+fn countOf(at: Spot, word: Str, j: Json): Int
+    | bad: SchemaError =
+  let said = "{word} is a whole number, not below zero"
+  let sign = order(j, Whole(0)) orelse wrong(at, said)
+  if sign < 0 then wrong(at, said)
+  match j
+    Whole(n) => n
+    Wide(_) => toEnd
+    Number(x) =>
+      if x != x.floor then wrong(at, said)
+      x.truncate orelse toEnd
+    _ => wrong(at, said)
+
+fn patternOf(l: !Loader, at: Spot, text: Str): Regex
+    | bad: SchemaError =
+  if capture { l.patterns.get(text) } is Done(r) then
+    return r
+  let r = pattern(text, l.options.fullPatterns)
+    on bad(e) =>
+      let said = match e
+        Invalid(message, _) => message
+        Empty => "it is empty"
+      wrong(at, "the pattern {text}: {said}")
+  l.patterns[text] = r
+  r
+
+// the keywords that hold other schemas
+fn applied(l: !Loader, at: Spot, m: Map<Str, Json>,
+           res: Int, w: Words): List<Rule>
+    | bad: SchemaError =
+  var out: List<Rule> = []
+  for word in ["allOf", "anyOf", "oneOf"]
+    let j = m.get(word) orelse continue
+    let ids = listed(!l, at, word, j, res)
+    if ids.isEmpty then
+      wrong(below(at, [word]), "{word} is an empty list")
+    out .= push(Rule(word, match word
+      "allOf" => AllOf(ids)
+      "anyOf" => AnyOf(ids)
+      _ => OneOf(ids)))
+  if capture { m.get("not") } is Done(j) then
+    out .= push(Rule("not",
+      NotFit(child(!l, at, ["not"], j, res))))
+  if capture { m.get("if") } is Done(j) then
+    let id = child(!l, at, ["if"], j, res)
+    let yes = optional(!l, at, "then", m, res)
+    let no = optional(!l, at, "else", m, res)
+    out .= push(Rule("if", When(id, yes, no)))
+  out = out + dependent(!l, at, m, res, w)
+  let named = nodesBy(!l, at, "properties", m, res)
+  var patterns: List<(Regex, Int)> = []
+  let byPattern =
+    nodesBy(!l, at, "patternProperties", m, res)
+  for (text, id) in byPattern
+    let here = below(at, ["patternProperties", text])
+    patterns .= push((patternOf(!l, here, text), id))
+  let rest =
+    optional(!l, at, "additionalProperties", m, res)
+  if named.size > 0 or patterns.size > 0 or rest >= 0 then
+    out .= push(Rule("properties",
+      Props(named, patterns, rest)))
+  if capture { m.get("propertyNames") } is Done(j) then
+    out .= push(Rule("propertyNames",
+      Names(child(!l, at, ["propertyNames"], j, res))))
+  let latest = l.resources[res].draft == Draft2020
+  let isList = (m.get("items") orelse Null) is Items(_)
+  if isList and latest then
+    wrong(below(at, ["items"]),
+      "items is one schema; a list of them is prefixItems")
+  let firstWord = if isList then "items"
+    else "prefixItems"
+  let first =
+    if capture { m.get(firstWord) } is Done(j) then
+      listed(!l, at, firstWord, j, res)
+    else []
+  let after = optional(!l, at,
+    if isList then "additionalItems" else "items", m, res)
+  if first.size > 0 or after >= 0 then
+    out .= push(Rule("items", Elements(first, after)))
+  if capture { m.get("contains") } is Done(j) then
+    let id = child(!l, at, ["contains"], j, res)
+    var least = 1
+    var most = toEnd
+    if w.validates then
+      if capture { m.get("minContains") } is Done(n) then
+        least = countOf(below(at, ["minContains"]),
+          "minContains", n)
+      if capture { m.get("maxContains") } is Done(n) then
+        most = countOf(below(at, ["maxContains"]),
+          "maxContains", n)
+    out .= push(Rule("contains", Has(id, least, most, latest)))
+  out
+
+// `dependentSchemas`, and `dependencies` of earlier
+// drafts, which holds schemas and lists of names
+fn dependent(l: !Loader, at: Spot, m: Map<Str, Json>,
+             res: Int, w: Words): List<Rule>
+    | bad: SchemaError =
+  var out: List<Rule> = []
+  let all = nodesBy(!l, at, "dependentSchemas", m, res)
+  if all.size > 0 then
+    out .= push(Rule("dependentSchemas", FitsWith(all)))
+  let j = m.get("dependencies") orelse return out
+  let old = j.fields orelse
+    wrong(below(at, ["dependencies"]),
+      "dependencies is an object")
+  var schemas: Map<Str, Int> = [:]
+  var names: Map<Str, List<Str>> = [:]
+  for (name, x) in old
+    if x is Items(_) then
+      names[name] =
+        namesOf(below(at, ["dependencies", name]), x)
+    else
+      schemas[name] =
+        child(!l, at, ["dependencies", name], x, res)
+  if schemas.size > 0 then
+    out .= push(Rule("dependencies", FitsWith(schemas)))
+  if names.size > 0 and w.validates then
+    out .= push(Rule("dependencies", NeedsWith(names)))
+  out
+
+fn optional(l: !Loader, at: Spot, word: Str,
+            m: Map<Str, Json>, res: Int): Int =
+  let j = m.get(word) orelse return -1
+  child(!l, at, [word], j, res)
+
+fn listed(l: !Loader, at: Spot, word: Str, j: Json,
+          res: Int): List<Int> | bad: SchemaError =
+  let js = j.items orelse
+    wrong(below(at, [word]), "{word} is a list of schemas")
+  var ids: List<Int> = []
+  for (i, x) in js.indexed
+    ids .= push(child(!l, at, [word, "{i}"], x, res))
+  ids
+
+fn nodesBy(l: !Loader, at: Spot, word: Str,
+           m: Map<Str, Json>, res: Int): Map<Str, Int>
+    | bad: SchemaError =
+  let j = m.get(word) orelse return [:]
+  let js = j.fields orelse
+    wrong(below(at, [word]), "{word} is an object")
+  var out: Map<Str, Int> = [:]
+  for (name, x) in js
+    out[name] = child(!l, at, [word, name], x, res)
+  out
