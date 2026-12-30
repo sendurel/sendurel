@@ -97,7 +97,37 @@ pub fn clamp<T>(x: T, low: T, high: T): T
 - `abs(-0.0)` is `0.0`.
 - `clamp` with `low` above `high` is a `bug`.
 
-The larger and the smaller of two values are `larger(a, b)` and `smaller(a, b)`, in [compare](compare.md).
+```
+pub fn min(a: Int, b: Int): Int
+pub fn max(a: Int, b: Int): Int
+```
+
+- `min` and `max` of two numbers exist for the integer types that have `divTrunc`, and for `Float`, `F32` and `Decimal`. Of two equal numbers they give `a`.
+- For floats they follow the order of `<`, where `nan` comes first: `min(nan, 1.0)` is `nan`, and `max(nan, 1.0)` is `1.0`.
+- `min` and `max` of a collection are in [seq](seq.md). For two values of any type with an order there are `larger(a, b)` and `smaller(a, b)`, in [compare](compare.md).
+
+```
+let width = max(columns, 80)
+```
+
+## Arithmetic that can overflow
+
+```
+pub fn checkedAdd(a: Int, b: Int): Int
+    | overflow
+pub fn checkedSub(a: Int, b: Int): Int
+    | overflow
+pub fn checkedMul(a: Int, b: Int): Int
+    | overflow
+```
+
+- A result that does not fit takes the exit `overflow`, where an operator is a `bug`.
+- All three are written for `I8`, `I16`, `I32`, `Int`, `U8`, `U16`, `U32` and `U64`.
+
+```
+let size = rows.checkedMul(columns)
+  on overflow => return tooLarge()
+```
 
 ## Arithmetic that saturates
 
@@ -296,10 +326,11 @@ pub fn parseDecimal(s: Str): Decimal
 
 - The whole text must be the number. Spaces around it are `bad`.
 - An empty text is `bad` with `Empty`.
-- `parseInt` reads base ten, with an optional `-` and no `+`. A number that does not fit an `Int` is `bad`.
-- `parseHex`, `parseBin` and `parseOct` read base 16, 2 and 8, as `hex`, `bin` and `oct` write them. The letters may be large or small. No prefix is read: `s.stripPrefix("0x")` takes one off.
+- `parseInt` reads base ten, with an optional `-` or `+`. A number that does not fit an `Int` is `bad`.
+- `parseHex`, `parseBin` and `parseOct` read base 16, 2 and 8, as `hex`, `bin` and `oct` write them, so with no `+`. The letters may be large or small. No prefix is read: `s.stripPrefix("0x")` takes one off.
 - `parseFloat` and `parseDecimal` read an optional `-` or `+`, digits with at most one point, and an optional exponent: `-1.5e-3`, `.5`, `5.`.
-- `parseFloat` gives the nearest `Float`, a tie to the even one. A number past the range is an infinity, not `bad`. The texts `nan` and `infinity` are `bad`.
+- `parseFloat` gives the nearest `Float`, a tie to the even one. A number past the range is an infinity, not `bad`.
+- `parseFloat` also reads `nan`, `inf` and `infinity`, with an optional sign and in small letters. `parseDecimal` does not.
 - `parseDecimal` keeps the digits after the point as the scale. More than 34 digits are `bad`, zeros at the end included.
 
 ```

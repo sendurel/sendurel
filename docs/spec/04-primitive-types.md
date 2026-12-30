@@ -131,4 +131,6 @@ Integers of 128 bits and floats of 16 bits are not primitive. `I128` and `U128` 
 
 Saturating arithmetic stops at the largest or the smallest value of the type. It has no operators, only the functions `saturatingAdd`, `saturatingSub` and `saturatingMul` of core: `a.saturatingAdd(b)`.
 
+Checked arithmetic takes the exit `overflow` where an operator is a `bug`: `checkedAdd`, `checkedSub` and `checkedMul` of core.
+
 The wrapping operators `+%`, `-%` and `*%` go through the interfaces `WrapAdd`, `WrapSub` and `WrapMul` of core, so a type of a library can define them. Operators has the list.
