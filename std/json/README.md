@@ -335,6 +335,9 @@ pub data PatchError =
 pub fn changes(doc: Json)
     : List<Change>
     | bad: PatchError
+pub fn changes(text: Str)
+    : List<Change>
+    | bad: PatchError
 pub fn patch(doc: Json,
     list: List<Change>): Json
     | bad: PatchError
@@ -343,6 +346,7 @@ pub fn patchDocument(
 ```
 
 - `changes` reads a patch document, and `patchDocument` writes one. A member that an operation does not use is passed over.
+- A `Json` keeps the last of two members with one name. So read a patch from outside with `changes(text)`, which refuses a change with two `op`, `path`, `from` or `value` members.
 - `patch` applies the changes in order and gives the new document. When one fails, the whole patch fails: the document that went in is not changed.
 - `change` of the error is the place of the change, from zero, and -1 when the patch is not a list.
 - `Add` puts a member into an object, over one that is there, or puts an item into a list before the index. `-` adds at the end.

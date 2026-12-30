@@ -115,7 +115,8 @@ pub fn parse(c: Command, args: List<Str>,
 - Options and positionals may be mixed in any order.
 - A long name is written in full. A shortened one is not guessed.
 - An option given twice without `many` keeps the last value.
-- An argument that starts with a dash and a digit, such as `-5`, is a positional argument when the command has no short name that is a digit.
+- An argument that starts with a dash and a digit, such as `-5` or `-.5`, is a positional argument when the command has no short name that is its first character.
+- A short option takes its value as `-o value`, `-ovalue` or `-o=value`.
 
 **What takes `usage`.**
 
