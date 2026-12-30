@@ -238,7 +238,23 @@ loud(plain()).greet   // "hello, WORLD"
 ```
 
 - `..inner` stays the plain form. The inner object remains itself, which is what a decorator wants.
-- `..inner(self: self)` is the form that behaves like inheritance. It brings the same risk: when the author of the inner object changes which observations it calls on itself, the wrapper's behavior changes, and the version check cannot see it.
+- `..inner(self: self)` is the form that behaves like inheritance. It brings the same risk: when the author of the inner object changes which observations it calls on itself, the wrapper's behavior changes, and no signature shows it.
+
+**A wrapper that restricts.** A wrapper that takes something away writes out every clause and leaves `..inner` out.
+
+```
+codata Store =
+  .read(key: Str): Str
+  .write(key: Str, value: Str) | denied
+
+fn readOnly(inner: Store): Store =
+  .read(key) => inner.read(key)
+  .write(key, value) => exit denied
+```
+
+- `..inner` also forwards an observation that the interface gains later. If `Store` gains `.remove`, a `readOnly` with `..inner` would pass it through, and nothing would say so.
+- Written out, the new observation has no clause, and a missing clause is a compile error. The author of `readOnly` then decides what it does.
+- A wrapper that adds something, as `logged` above, is the place for `..inner`.
 
 **Objects with state.** Passing `self` on is allowed for them as well. The inner object then calls back into the wrapper while its own call is still running, as `withdraw` already does when it reads `self.balance`.
 

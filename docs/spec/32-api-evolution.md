@@ -26,9 +26,9 @@ match e        // another package
 - The same holds where a pattern must not fail: a `let` on the only case of an `open data` of another package needs an `orelse`.
 - A pattern with field names, as `(x: a, y: b)`, counts as reading the fields. It needs no default branch.
 - **Defaults for new effects.** A function that starts to need a new effect breaks no private caller and no `main` when the effect has a default provider, declared with `given` in the effect's module. The effect is still written in `needs`, like any other, so a public caller adds it to its own clause when it upgrades: a one-line change. Effects and providers describes it.
-- **Computed versioning.** The compiler diffs public signatures and reports whether a release is major or minor.
-- Adding a field to a public record whose fields are visible is a breaking change for the version check, because a function of that name in another module becomes an error.
-- Adding a given with a type variable to a published interface is a breaking change for the version check, because it can overlap a given of another package.
+- **A check of versions** that compares the public signatures of two releases is planned, not in version 0.1. [The roadmap](../roadmap.md) says when. Until then the author of a package judges what breaks.
+- Adding a field to a public record whose fields are visible is a breaking change, because a function of that name in another module becomes an error.
+- Adding a given with a type variable to a published interface is a breaking change, because it can overlap a given of another package.
 
 **`@obsolete`** marks a declaration that should no longer be used. Every use of it is reported with the message, and the declaration keeps working.
 
