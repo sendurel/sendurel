@@ -9,6 +9,7 @@
 | `python` | `ruff` over the `.py` files, with the rules of `ruff.toml` |
 | `pages` | A link to a file or a heading of the repository finds it, and a fence that opens is closed |
 | `changes` | The rules of `tools/ci/changes.sh` |
+| `plan` | The rules of `tools/ci/plan.py` |
 | `list` | `tests/list.md` is the list of the programs |
 | `notices` | `THIRD-PARTY-NOTICES` names what the archives carry |
 | `fmt` | The source is in the layout of `sndl fmt` |

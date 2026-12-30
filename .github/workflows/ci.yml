@@ -15,6 +15,11 @@ on:
         type: choice
         options: [full, ext, docs]
         default: full
+      level:
+        description: On which targets
+        type: choice
+        options: [all, pr]
+        default: all
 
 permissions:
   contents: read
@@ -57,20 +62,25 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: tools/ci/signoff.sh "$BASE" "$HEAD"
 
-  # what the change can reach: `docs` for pages only,
-  # `ext` for extended packages only, else `full`.
-  # A pull request alone is sorted: main, a tag and a
-  # run by hand are full. tools/ci/README.md has what
-  # each one runs
+  # what the run does. Its reach is what the change
+  # can touch: `docs` for pages only, `ext` for extended
+  # packages only, else `full`. Its level is `pr` for a
+  # pull request, which is tested on Linux on x64 alone,
+  # and `all` for main and a tag, on the seven targets.
+  # tools/ci/plan.py has what each runs, and
+  # tools/ci/README.md says it in words
   changes:
     needs: quick
     if: github.repository == 'sendurel/sendurel'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      reach: ${{ steps.reach.outputs.reach }}
-      tools: ${{ steps.reach.outputs.tools }}
-      archives: ${{ steps.reach.outputs.archives }}
+      reach: ${{ steps.plan.outputs.reach }}
+      level: ${{ steps.plan.outputs.level }}
+      tools: ${{ steps.plan.outputs.tools }}
+      suites: ${{ steps.plan.outputs.suites }}
+      archives: ${{ steps.plan.outputs.archives }}
+      skip: ${{ steps.plan.outputs.skip }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,15 +88,19 @@ jobs:
           # a pull request is checked out as merged:
           # its first parent is the base
           fetch-depth: 2
-      - id: reach
+      - id: plan
         env:
           EVENT: ${{ github.event_name }}
           ASKED: ${{ inputs.reach }}
+          LEVEL: ${{ inputs.level }}
         run: |
           reach=full
+          level=all
           if [ "$EVENT" = workflow_dispatch ]; then
             reach=${ASKED:-full}
+            level=${LEVEL:-all}
           elif [ "$EVENT" = pull_request ]; then
+            level="pr"
             # the script of the base sorts, so a pull
             # request cannot sort itself
             git show HEAD^1:tools/ci/changes.sh > "$RUNNER_TEMP/changes.sh" \
@@ -96,34 +110,12 @@ jobs:
             reach=$(bash "$RUNNER_TEMP/changes.sh" < "$RUNNER_TEMP/names")
           fi
           case "$reach" in docs | ext | full) ;; *) reach=full ;; esac
-          one='[{"target":"linux-x64-musl","os":"ubuntu-24.04"}]'
-          seven='[{"target":"linux-x64-musl","os":"ubuntu-24.04"},
-            {"target":"linux-x64-glibc","os":"ubuntu-24.04"},
-            {"target":"linux-arm64-musl","os":"ubuntu-24.04-arm"},
-            {"target":"linux-arm64-glibc","os":"ubuntu-24.04-arm"},
-            {"target":"windows-x64","os":"windows-2025"},
-            {"target":"windows-arm64","os":"windows-11-arm"},
-            {"target":"macos-arm64","os":"macos-26"}]'
-          seven=$(printf '%s' "$seven" | tr -d ' \n')
-          # pages need one tool; an extended package is
-          # tested on all seven, and the archive that
-          # carries it is made on one
-          case "$reach" in
-            docs) tools=$one; archives=$one ;;
-            ext) tools=$seven; archives=$one ;;
-            *) tools=$seven; archives=$seven ;;
-          esac
-          echo "reach: $reach"
-          {
-            echo "reach=$reach"
-            echo "tools=$tools"
-            echo "archives=$archives"
-          } >> "$GITHUB_OUTPUT"
+          python3 tools/ci/plan.py "$level" "$reach" | tee -a "$GITHUB_OUTPUT"
 
   # the tool from the kept compiler, to a fixed point
   tool:
     needs: changes
-    if: github.repository == 'sendurel/sendurel'
+    if: ${{ !contains(format(' {0} ', needs.changes.outputs.skip), ' tool ') && github.repository == 'sendurel/sendurel' }}
     name: tool ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -160,14 +152,38 @@ jobs:
         run: |
           brew install lld
           echo "SNDL_LLD=$(brew --prefix lld)/bin/lld" >> "$GITHUB_ENV"
+      # the tool is the same bytes while its source is.
+      # A pull request takes the one that main built
+      # from that source, when there is one. Only a run
+      # on main writes to the cache, and no run on main
+      # or for a tag reads it: there the tool is built
+      - name: What the tool is built from
+        id: source
+        if: matrix.target == 'linux-x64-musl'
+        run: echo "key=tool-$TARGET-$(tools/ci/tool-source.sh)" >> "$GITHUB_OUTPUT"
+      - name: The tool that main built from this source
+        id: built
+        if: ${{ matrix.target == 'linux-x64-musl' && needs.changes.outputs.level == 'pr' }}
+        uses: actions/cache/restore@v6
+        with:
+          path: out/ci/sndl
+          key: ${{ steps.source.outputs.key }}
       # while the repository is private, its releases
       # need a token
       - name: The kept compiler
+        if: steps.built.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: tools/ci/kept.sh "$TARGET"
       - name: The tool, to a fixed point
+        if: steps.built.outputs.cache-hit != 'true'
         run: tools/ci/tool.sh "$TARGET"
+      - name: Keep the tool for the pull requests
+        if: ${{ matrix.target == 'linux-x64-musl' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v6
+        with:
+          path: out/ci/sndl
+          key: ${{ steps.source.outputs.key }}
       - &shadow-says
         # Linux on x64: whether the machine has one
         name: The shadow stack of this machine
@@ -191,28 +207,12 @@ jobs:
   suite:
     needs: [changes, tool]
     # one target that fails does not stop the others
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.reach != 'docs' && github.repository == 'sendurel/sendurel' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && !contains(format(' {0} ', needs.changes.outputs.skip), ' suite ') && github.repository == 'sendurel/sendurel' }}
     name: suite ${{ matrix.target }} ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - linux-x64-musl
-          - linux-x64-glibc
-          - linux-arm64-musl
-          - linux-arm64-glibc
-          - windows-x64
-          - windows-arm64
-          - macos-arm64
-        part: [1/2, 2/2]
-        include:
-          - { target: linux-x64-musl, os: ubuntu-24.04 }
-          - { target: linux-x64-glibc, os: ubuntu-24.04 }
-          - { target: linux-arm64-musl, os: ubuntu-24.04-arm }
-          - { target: linux-arm64-glibc, os: ubuntu-24.04-arm }
-          - { target: windows-x64, os: windows-2025 }
-          - { target: windows-arm64, os: windows-11-arm }
-          - { target: macos-arm64, os: macos-26 }
+        include: ${{ fromJSON(needs.changes.outputs.suites) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
@@ -266,7 +266,7 @@ jobs:
   # the release archive, made and used on its target
   archive:
     needs: [changes, tool]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.reach != 'docs' && github.repository == 'sendurel/sendurel' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && !contains(format(' {0} ', needs.changes.outputs.skip), ' archive ') && github.repository == 'sendurel/sendurel' }}
     name: archive ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -298,7 +298,7 @@ jobs:
   # system is enough for
   checks:
     needs: [changes, tool]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.reach != 'docs' && github.repository == 'sendurel/sendurel' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && !contains(format(' {0} ', needs.changes.outputs.skip), ' checks ') && github.repository == 'sendurel/sendurel' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -333,7 +333,7 @@ jobs:
   # them runs
   docs:
     needs: [changes, tool]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.reach != 'full' && github.repository == 'sendurel/sendurel' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && !contains(format(' {0} ', needs.changes.outputs.skip), ' docs ') && github.repository == 'sendurel/sendurel' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -351,7 +351,7 @@ jobs:
   # target, so it runs on one
   internals:
     needs: [changes, tool]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.reach == 'full' && github.repository == 'sendurel/sendurel' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && !contains(format(' {0} ', needs.changes.outputs.skip), ' internals ') && github.repository == 'sendurel/sendurel' }}
     name: internals ${{ matrix.part }}
     strategy:
       fail-fast: false
@@ -379,7 +379,7 @@ jobs:
   # and each job may get another, so five try
   shadow:
     needs: [changes, tool]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.reach == 'full' && github.repository == 'sendurel/sendurel' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && !contains(format(' {0} ', needs.changes.outputs.skip), ' shadow ') && github.repository == 'sendurel/sendurel' }}
     name: shadow stack, try ${{ matrix.try }}
     strategy:
       fail-fast: false
@@ -402,7 +402,7 @@ jobs:
   # approved counts
   speed:
     needs: [changes, tool]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.reach == 'full' && github.repository == 'sendurel/sendurel' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && !contains(format(' {0} ', needs.changes.outputs.skip), ' speed ') && github.repository == 'sendurel/sendurel' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -423,10 +423,12 @@ jobs:
     if: ${{ always() && github.repository == 'sendurel/sendurel' }}
     runs-on: ubuntu-24.04
     steps:
-      # a job may be skipped only where the reach of
-      # the change leaves it out
+      # a job may be skipped only where the plan of
+      # the run leaves it out
       - name: Every job passed
         env:
+          SKIP: ${{ needs.changes.outputs.skip }}
+          LEVEL: ${{ needs.changes.outputs.level }}
           REACH: ${{ needs.changes.outputs.reach }}
           QUICK: ${{ needs.quick.result }}
           CHANGES: ${{ needs.changes.result }}
@@ -439,22 +441,17 @@ jobs:
           SHADOW: ${{ needs.shadow.result }}
           SPEED: ${{ needs.speed.result }}
         run: |
-          case "$REACH" in
-            docs) left="suite archive checks internals shadow speed" ;;
-            ext) left="internals shadow speed" ;;
-            full) left="docs" ;;
-            *) echo "no reach"; exit 1 ;;
-          esac
+          echo "level: $LEVEL, reach: $REACH"
+          [ -n "$LEVEL" ] || { echo "no plan"; exit 1; }
           bad=0
           for j in quick changes tool suite archive checks docs internals shadow speed; do
             v=$(echo "$j" | tr '[:lower:]' '[:upper:]')
             r=${!v}
             want=success
-            case " $left " in *" $j "*) want=skipped ;; esac
+            case " $SKIP " in *" $j "*) want=skipped ;; esac
             echo "$j: $r"
             [ "$r" = "$want" ] || { bad=1; echo "  expected $want"; }
           done
-          echo "reach: $REACH"
           exit $bad
 
   # a tag v<version> makes a draft of a release with

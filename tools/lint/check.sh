@@ -10,6 +10,7 @@
 #   python    ruff with the rules of ruff.toml
 #   pages     tools/lint/pages.py: links and fences
 #   changes   the rules of tools/ci/changes.sh
+#   plan      the rules of tools/ci/plan.py
 #   list      tests/list.md is the list of the programs
 #   notices   THIRD-PARTY-NOTICES names what the
 #             archives carry
@@ -61,6 +62,7 @@ run shell shell
 run python python
 run pages python3 tools/lint/pages.py
 run changes bash tools/ci/changes.sh --self-test
+run plan python3 tools/ci/plan.py --self-test
 run list python3 tests/list.py --check
 run notices python3 dist/release/stage.py --notices --check
 
