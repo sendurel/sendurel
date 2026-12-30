@@ -1,0 +1,75 @@
+# Bugs and assertions
+
+A bug is a defect in the program, such as an index out of range or a failed assertion, as opposed to an error that a caller handles. This page covers the `bug` exit, `supervise` and `assert`.
+
+**Bugs are separate from errors.** Index out of range, failed assertions and similar defects use an implicit `bug` exit that every function has. It cannot be handled with `on`, only at a task boundary:
+
+```
+supervise
+  on bug(b) =>
+    error(b.message)
+    restart
+  serve(8080, routes)
+```
+
+`supervise` runs its block as a task and waits for it. The block borrows, like any block argument: it may read and change a `var` around it, and nothing can race because the caller waits. After a bug and a `restart`, such a `var` keeps what the failed attempt wrote. The clause receives a `Bug`, a plain value with a `message` and a `trace`.
+
+```
+let n = supervise
+  on bug(b) =>
+    error(b.message)
+    0
+  compute()
+```
+
+- `supervise` gives the value of its block. After a bug it gives the value of the clause.
+- The cleanups of the failed task run first, and the clause runs after them.
+- `restart` in the clause runs the block again from the start.
+- The clause can also leave by `return` or by an exit of the function around it.
+
+**What a `Bug` holds.**
+
+- `b.message` is exactly the text given to `bug`. For a built-in bug it is a sentence for a person, and its wording may change.
+- `b.kind` is a case that tells bugs apart: `Raised` for a call of `bug`, and one case for each built-in bug, such as `DivisionByZero`, `Overflow` and `IndexOutOfRange`. The core library page has the list.
+- `b.attached` is a `List<Bug>`: the bugs raised while `b` was unwinding, such as one in a cleanup. A bug raised during another's teardown is attached to the one raised first in time. The list is flat: a third bug is attached to the first, not to the second. Resources describes the teardown.
+
+```
+let b = expectBug { xs[9] }
+assert b.kind is IndexOutOfRange
+```
+
+`b.trace` is a list of `Site`, the record of core with `file`, `line`, `column` and `function`, the innermost call first. A `Site` has no `Show`, so a program that prints a trace writes out the fields. `supervise` needs `Async`, since it runs a task. `restart` takes no limit and no delay: a limit is written with a counter around `supervise`.
+
+```
+for s in b.trace
+  print("{s.file}:{s.line} {s.function}")
+```
+
+The kinds are `Raised`, `DivisionByZero`, `Overflow`, `IndexOutOfRange`, `KeyMissing`, `AssertFailed`, `ExitInCleanup`, `Deadlock`, `NotImplemented`, `StackOverflow` and `NoProvider`. A program whose stack passes its cap takes a bug of the kind `StackOverflow`, which `supervise` can catch. The runtime keeps a reserve of stack so that the cleanup can run. `NoProvider` is the kind of an operation called with no handler and no provider around it. The compiler refuses that in `main` and in a test, so the kind is a guard.
+
+**`notImplemented()` stands for code that is not written yet.** It is a core function that gives `Never`, as `bug` does, so it fits wherever a value is wanted. Reaching it is a `bug` whose `kind` is `NotImplemented`.
+
+```
+pub fn fixed(x: Float, digits: Int)
+    : Str =
+  notImplemented()
+
+fn fold(op: Op): Value =
+  match op
+    Add(a, b) => a + b
+    Shift(_)  => notImplemented("shifts")
+```
+
+- It is for a declaration whose body is not ready, as many functions of the library are. The signature is checked, and callers compile.
+- There is no new syntax. A function still needs a body, so a forgotten one is still an error.
+- A test expects it with `expectBug`, and a tool can list every use by its name.
+- It takes an optional text, which is added to the message.
+- A `pub` function of a published package that still holds one is a warning.
+
+**`assert` states what must hold.** It is a core function, usable anywhere and not only in tests. A failed assertion is a `bug`, and it reports the expression and its values. Assertions stay on in release builds. The values are written in the literal form of `Show`, so a failed `assert name == "Bob"` reports `name = "Ann"`: text in quotes.
+
+```
+fn share(total: Money, parts: Int): Money =
+  assert parts > 0
+  total / parts
+```

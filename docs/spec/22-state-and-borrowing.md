@@ -1,0 +1,340 @@
+# State and borrowing
+
+Mutation, like resource ownership, requires uniqueness. This page covers local variables, what a function argument and a kept function may do with them, borrowing, slices and in-out arguments. Resources are described under Resources.
+
+**Local state.** A `var` is local to its function.
+
+```
+fn sum(xs: List<Int>): Int =
+  var total = 0
+  for x in xs
+    total += x
+  total
+```
+
+**A function argument borrows.** A lambda or a block passed to a call may read and change a `var` of the function around it, and pass it on in-out.
+
+```
+var attempts = 0
+let page = retry(3) {
+  attempts += 1
+  fetch(url)
+}
+
+var table: Map<Str, Int> = Map.empty
+let ids = words.map(w => intern(!table, w))
+```
+
+- This is safe because a function argument can be called but not stored. It cannot outlive the variable.
+- The body of a `for` and an `on` clause work the same way.
+- The function that receives two such arguments may not run them in parallel. So a borrowed function parameter may not be used inside a branch of `par` or `race`, or a `spawn` block of the function that received it.
+
+**A kept function owns.** When a function is stored, returned or handed to another task, a `var` it captures moves into it. The code around it can no longer use the variable, and the type of the kept function must be one that is marked unique.
+
+```
+var runs = 0
+let v = lazy { runs += 1; 42 }
+print(runs)
+// error: `runs` moved into `v`
+```
+
+- A signature says which parameters are kept, with `keep` in front of the type. `lazy` is one. Function values and blocks describes it.
+- The variable itself moves: the kept function holds it, and nothing outside does. A later assignment to the name makes a new variable, which the function does not see.
+- A kept function that only assigns the variable captures it as well, and so does one that stands inside another kept function.
+- A kept function may run more than once, so it gives away nothing that it captured. The same holds for a clause of an object. It may lend a captured value, and `close` may close one. A continuation may move on, since a second `resume` of it is a bug.
+- The block of `spawn` runs in another task and is a plain `keep` function, so it captures no `var`. It is a compile error.
+- A use of a local function is a use of what it reaches. So a kept block that calls one captures each `var` that the local function reads or changes, also through another local function. A local function that is stored, returned or given to a `keep` parameter captures them itself.
+
+```
+var n = 0
+fn bump() = n += 1
+s.spawn { bump() }   // error: it captures `n`
+```
+
+- A lambda in a list, a tuple or a map, or one that fills a type variable, as in `Some(() => 1)`, is stored, so it is kept.
+- State that both sides need goes into a `Shared` cell. A count of calls inside a kept block, read from outside it, needs one even on one task: it is shared state, and `Shared` says so.
+- Swift draws the same line between closures that escape and closures that do not.
+
+A branch of `par` or `race` may read a `var` from outside the branch. It reads the value the `var` had when the `par` or `race` began. It may not change one, also not through `!` or a local function.
+
+```
+par
+  a = n + 1   // reads `n`
+  n += 1      // error: a branch changes `n`
+```
+
+The block of `supervise` and the block of `timeout` may change a `var` around them, because the caller waits for the block to end.
+
+**Stateful objects.** An object that captures a `var` owns it. Its codata type is declared `unique`, and a value of a unique type can be moved, but not copied or shared between `par` branches. At most one branch of a `par` or a `race` may use a unique value from outside, as a lend, and the value is owned again after it.
+
+It is the object that counts, and not the name it is reached by. An element of a list reaches the list, a function reaches what it uses, and the parameter of a lambda may be anything else that its call is given. So these are errors too:
+
+```
+let step = (n: Int) => c.next() + n
+par
+  a = step(1)
+  b = c.next()   // error: `step` uses `c`
+
+for x in cs
+  par
+    a = x.next()
+    b = sum(cs)  // error: `x` is in `cs`
+```
+
+**The kind is read from the type.** A codata type and a `keep` type are plain unless they are marked unique. An effect is never marked: a provider is installed and not passed around as a value, so `Random` carries no mark. An object of a plain type may capture no `var` and nothing unique: that is a compile error that names the mark. So a signature says everything about a value's kind, and a value never changes kind with what it captured.
+
+**A provider may keep state.** An object of an effect type is the one exception: it may capture a `var` or a unique value, and it is then unique. It moves into the `with`, and its state is reached only through the effect. Its clauses may not suspend: a clause of such an object may not need `Async`. So a clause runs whole, also when tasks reach the provider from several threads, where its calls take turns behind a lock as a `Shared` does.
+
+```
+fn counting(): Lines =
+  var n = 0
+  .add(line) => n += 1
+  .count() => n
+
+with Lines = counting()
+```
+
+Such an object may not run a block whose effects are open either, because the block may wait. A block that may only exit is allowed. A provider that needs the first keeps its state in a `Shared`.
+
+```
+effect Tx =
+  .atomic<T, ..R>(f: {T ..R}): T ..R
+  .tried<T, ..X>(f: {T | ..X}): T | ..X
+
+fn counting(): Tx =
+  var n = 0
+  .atomic(f) =>   // error: f may wait
+    n += 1
+    f()
+  .tried(f) =>    // fine
+    n += 1
+    f()
+```
+
+Two providers that call each other from two threads may each wait for the other. That is a bug in one of the threads.
+
+A data type takes its kind from its fields. A type with no fields, as one the compiler supplies, is plain unless its declaration is marked: `@builtin pub unique data Lazy<T ..R>`.
+
+```
+unique codata Counter = ...
+
+// a kept function that captures a var
+fn ticker(): unique keep () -> Int =
+  var n = 0
+  () => n += 1; n
+
+// a variable that takes a unique type
+fn push<unique T>(xs: !List<T>, x: T)
+```
+
+```
+unique codata Counter =
+  @discardable
+  .next(): Int
+
+fn counter(start: Int): Counter =
+  var n = start
+  .next() =>
+    n += 1
+    n
+```
+
+**What a move is.** Binding a unique value to another name, passing it without `&`, storing it or returning it moves it. Using the old name afterwards is a compile error.
+
+```
+let c = counter(0)
+let d = c          // moved
+c.next()           // error: c was moved
+```
+
+**A move is followed in the order the body runs.**
+
+- Where two paths meet, as after an `if` or a `match`, a binding is moved if either path moved it.
+- A move inside a loop, of a binding from outside the loop, is an error: the second round would find it moved. A `var` that is owned again at the end of every round is the exception.
+- A `var` that was moved from may be assigned again, and is then owned. So `s = step(s)` is accepted.
+- A borrowed lambda or block may lend a unique value of the function around it. It may not move one out, since it may run more than once. A local function and a clause of `handle` follow the same rule.
+
+```
+let c = counter(0)
+if fast then
+  consume(c)         // moved here
+c.next()
+// error: c may have been moved
+```
+
+**Holding a unique value makes the holder unique.** A record or a list with a unique value inside cannot be copied either. A part comes out by a move, or is lent with `&`.
+
+- A `Route` with a plain `Handler` type is plain for every value, and `routes.find(...)` may copy one out. A handler that counts its calls keeps the count in a `Shared` cell.
+- A `Route` whose handler type is marked unique is unique, and so is the table that holds it.
+
+**A type variable stands for a plain type, unless its declaration marks it.** `fn pair<T>(x: T): (T, T)` may copy a `T`, since no unique type can fill it. A marked variable may be filled with a unique type, and the body then only moves and lends its values. The core collections mark theirs, so a list of counters exists, and so do `Option` and `Result`: `Option<Counter>` is unique, and `Option<Int>` stays plain. A variable marked `unique` is never a resource. One marked `pinned` may be, as the next paragraph shows.
+
+**A value tied to its thread is pinned.** Some handles of a system work only on the thread that made them, as a window of a GUI toolkit. Their type is marked `@pinned`, an annotation of core. A pinned type is unique, and a value that holds a pinned one is pinned too.
+
+```
+@pinned
+pub resource opaque data Window =
+  (ptr: Ptr<NativeWindow>)
+```
+
+- A pinned value does not leave its task. It is not captured by `spawn`, not moved or lent into a branch of `par` or `race`, not sent on a channel, and not stored in a `Shared`. Each is a compile error that names the pinned type.
+- A type variable marked `pinned` may be filled with a pinned type, as well as a unique or a plain one, and its body keeps the value in its task. The core collections, `Option` and `Result` mark theirs so: `fn first<pinned T>(xs: &List<T>)`. A variable marked `unique` refuses a pinned type.
+- A type variable marked `pinned` also takes a resource, pinned or not. So `List<Window>` and `Option<File>` exist, and each is a resource, as Resources says of a type that holds one.
+- The body of a function with `<pinned T>` treats a `T` as a resource. It binds none with `let` or `var`, and moves each one it owns: into the result, a call that takes it, or a value it builds. A variable marked `unique` or not marked refuses a resource.
+
+```
+fn swap<pinned T>(p: (T, T)): (T, T) =
+  match p
+    (a, b) => (b, a)
+
+fn forget<pinned T>(x: T) = ()
+// error: x may be a resource, dropped
+```
+- Concurrency says which thread such a task runs on.
+
+**Library values that are meant to be shared are plain.** A `Channel`, the `deterministic` scheduler, a `Mock` and the in-memory providers of the library are plain handles to a shared cell inside. They can be copied and given to several tasks.
+
+- Every plain value may cross to any thread. Plain code cannot break this, since a plain value is immutable or holds a `Shared`. A plain type built with `unsafe` keeps what changes behind a lock or atomic steps: that is a duty of the `unsafe` code, not checked by the compiler.
+- Two holders of such a value affect each other. The type does not show that, so the page of each type says it.
+- A `Lazy` is unique, whatever its block captured: it changes what it remembers. It has a lock, so any number of branches may read one.
+
+**A value is lent once in one call.** `f(&c, &c)` is a compile error, and so is a lambda of the same call that uses `c`. The value must be owned at the call, and is owned again after it. Here too it is the object that counts: the elements of two loops over one list may be one object, so a call is not given both. Nor is a function lent an object that it uses itself.
+
+```
+for x in cs
+  for y in cs
+    both(x, y)   // error: may be one
+```
+
+**`&` on a plain value** is allowed. It only passes the value.
+
+**What lends without `&`.**
+
+- A dot call passes its receiver as the first parameter takes it. An operation of a codata type and a `&` parameter lend it, `c.next()`; a `!` parameter takes it in-out; any other parameter takes it over, so `c.consume()` moves `c`. A dot call that lends on a field path lends the root: `self.inner.next()` lends `self`.
+- An operator lends its operands: `a == b` leaves `a` and `b` as they are. A `+` whose value is a resource takes its operands, since the list it gives holds their items: `xs + [w]` moves `xs`.
+- `match c` and `c is P` lend `c`, unless a pattern binds a part that is not plain. Then the parts are taken out, and `c` is moved.
+- `for c in cs` lends `cs`, and the body gets each element as a borrow.
+- An index lends its collection and its key: `xs[i]` leaves `xs` owned.
+
+**A part of a unique value.**
+
+- Reading a plain field copies the field. The value stays owned.
+- Moving a part that is not plain moves the whole binding, and the other parts are dropped.
+- A pattern that binds the parts takes them all at once: `let Route(path, h) = r`.
+- An element leaves a collection by an operation that removes it, as `pop` does.
+- A collection lends one element to a block with `read`, the name `Shared` uses. The block gets the element as a borrow, as the block of `Shared.read` gets the contents, and the element stays where it is. A missing index or key is the exit `none`.
+
+```
+fn bump(cs: &List<Counter>): Int =
+  cs.read(2) { c => c.next() }
+    orelse 0
+```
+
+**Borrowing.** A unique value can be lent for the duration of a call.
+
+```
+fn drain(c: &Counter, n: Int)
+    : List<Int> =
+  (1..=n).map(_ => c.next())
+
+let c  = counter(0)
+let xs = drain(&c, 3)  // lend
+let y  = c.next()      // still mine
+```
+
+A borrow is second-class. It can be lent on to another call, and nothing more. It is not moved to another name or to a parameter that takes it over, stored, returned, or given as the value of an exit. A kept function, an object and a spawned block cannot capture it. That removes the need for lifetime annotations.
+
+```
+fn grab(c: &Counter): Counter =
+  c   // error: a borrow
+      // is not returned
+```
+
+A borrow fills no type variable either: `List<&Counter>` is an error. Nor is it the type of a result: `fn first(cs: &List<Counter>): &Counter` is an error. The one exception is `split` of core, whose two slices do not overlap. An alias does not hide a borrow: a name for `&Counter` or for a function type without `keep` counts as the type itself.
+
+**Slices.** A slice is a borrowed view of part of an array: a pointer and a length, with no copy. It follows the borrowing rules, so it cannot be stored or outlive the call.
+
+```
+fn checksum(bytes: &[U8]): U32 = ...
+
+let header = &buf[0..16]
+let body   = &buf[16..]
+checksum(body)
+
+let (left, right) = buf.split(at: mid)
+par
+  sort(left)
+  sort(right)
+```
+
+`split` lends two views that do not overlap, so both halves can be changed in parallel safely.
+
+- An array can be changed through a slice of it, so a slice counts as the array it views, also when its items are plain. Two slices of one array, or a slice and its array, are not used in two branches. The halves of one `split` are the exception, where a pattern binds them: `let (left, right) = ...`.
+- One slice is not lent twice in one call. `copyFrom` of core takes two slices that overlap.
+- A slice is a borrow like any other: no kept function, object or task captures it, and it fills no type variable, as in `[&buf[0..2]]`. The functions of core over a `Seq` do take one, such as `map` and `sum`.
+- It is the one borrow that is bound to a name. `let x = &c`, where `c` is not plain, is an error: write `&c` where the call is.
+
+**In-out arguments.** A parameter marked `!` is passed in and handed back. The call site repeats the mark, so a change to a variable is always visible where it happens.
+
+```
+fn pop<T>(xs: !List<T>): T | empty =
+  match xs
+    []        => exit empty
+    x :: rest =>
+      xs = rest
+      x
+
+var todo = [1, 2, 3]
+let x = pop(!todo)
+// x is 1, todo is [2, 3]
+```
+
+`pop(!todo)` lends the variable `todo` to the call. Inside the function the parameter is that variable, so a write to it is a write to `todo`. The function cannot keep the parameter: no kept function, spawned task or object may capture it. So nothing refers to `todo` when the call is over. The idea comes from Wybe.
+
+**When to use it.** A function that only changes its argument returns the new value, and the caller writes `x .= f(a)`. A function that also hands something back, as `pop` does, takes the argument in-out. Each operation therefore has one form, and no name is needed twice.
+
+- The argument must be a place: a `var` or an in-out parameter, followed by any fields and indexes, such as `!order.lines` or `!f.buf[i].arg[0]`. It rebuilds the root the way `with` does.
+- `!` stands only there. Before a condition, a value or an argument that is not in-out it is a compile error. The word for "not" is `not`, as in `if not ok then`.
+- Only a function has in-out parameters. An observation of a codata type and an operation of an effect or an interface may not declare one, and a clause may not mark a parameter with `!`. They give the new value back as the result.
+- The indexes of the place are evaluated once, before the call. One that is out of range is a `bug` there.
+- An index into a type of a library goes through its givens: the item is read by `Index` before the call and stored by `IndexStore` after it, also when the call ends in an exit or a `bug`. So `bump(!m[i, j])` works for a matrix. A part of such an item, as in `bump(!g[i].x)`, is read and stored the same way. A type with no given of `IndexStore` is refused there.
+- The root of the place is what is lent. Another argument of the call may read it, and do nothing else with it.
+- Inside the function the parameter behaves like a `var`.
+- The mark is part of a function type. A `(!Int) -> ()` takes `x => x += 2`, or a function that is declared with `x: !Int`, and an `(Int) -> ()` takes neither of them.
+- A write is visible at once. Writes made before a named exit, a bug or a cancellation are kept, also after a `restart`.
+- Under a `resume` that runs many times, the variable keeps every write, as any `var` outside the captured part does.
+- A `var` that holds plain data or a unique value can be passed this way: it moves in and comes back. A resource cannot. As a rule of thumb, `!` replaces a value and `&` lends an object.
+- When the variable is the only holder, the value is updated in place, with no copy. A function of the program that takes the value of an in-out parameter and gives a new one, as in `x .= f(a)` with `x: !T`, is the exception: it can end in a bug, so it works on a copy of what it changes. Only a small function needs no copy, when all it does is push a value it is given or store one item of a list: the index is looked at first. In a loop, declare it as `fn f(x: !T, a: A)` and call `f(!x, a)`, which changes the value in place.
+- The operands of an expression are evaluated left to right, and a lend ends with its call. So `s.find(a) == s.find(b)` is fine: the first call is over before the second lends `s` again.
+- In an assignment the right side runs first, and its lends end. Then the left side is written into the variable as the call left it. So in `p.thead = lex(!p)` both changes hold: what `lex` wrote to `p`, and the new `thead`.
+- A compound assignment follows the same rule. In `p.pos += lex(!p)` the call runs first, and `+=` then reads `p.pos` as the call left it.
+- An index of the place runs after the right side, and once. In `xs[next(!i)] += read()`, `read` runs first, then `next` a single time.
+- Another argument of the same call may read the variable, as in `f(!x, g(x))`. All arguments are worked out before the call starts, so `g` gets the value from before the change.
+- The variable cannot be passed in-out twice in one call, lent to another parameter, or used by a lambda or a block of the same call. Two places inside one variable may both be passed, as in `swap(!xs[0], !xs[2])`.
+- Two different fields of one record count as two values. A call may change one and be lent the other, as in `up(!s.order, &s.act[0..])`, also where a name stands for the slice: `let act = &s.act[0..]` and then `up(!s.order, act)`. Two items of one list, and two slices of one array, do not count so. A lambda of the call that uses `s` is still refused.
+- The function that is called may not use the variable by its own name, as a local function could: it would have two names for one variable. A number, a `Bool` or a `Char` may be used there.
+- A clause of a `handle` around the call may read the variable while it runs. It sees it as the last finished change left it.
+- A change that does not finish leaves the variable as it was. In `a .= push(100 / i)`, a bug in the division leaves `a` with the items it had. So does a clause that does not resume.
+
+```
+merge(!table, w => intern(!table, w))
+// error: `table` is lent to `merge`
+```
+
+A lambda may still lend a variable to a call of its own, when the variable is not lent to the call that takes the lambda:
+
+```
+let ids = words.map(w => intern(!table, w))
+```
+
+**In a dot call** the receiver is passed in-out when the function's first parameter is marked `!`. No `!` is written at the call.
+
+```
+var todo = [1, 2, 3]
+let x = todo.pop()     // todo changes
+let y = pop(!todo)     // the same call
+```
+
+- Such a call always keeps its parentheses, even with no other argument, because it changes something.
+- The receiver must be a `var`, or a field path of one.
+- With other arguments the call looks like any dot call, as it does on a stateful object such as `counter.next()`. The plain form with `!` stays available where the change should stand out.
