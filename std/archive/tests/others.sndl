@@ -1,0 +1,337 @@
+// std/archive/tests/others.sndl
+// Archives as other tools write them, built
+// here byte by byte, and the small public
+// names.
+
+import std/archive
+import std/archive {
+  ArchiveError, EntryKind, Item, Limits, bytesFile,
+  clearLink, defaultLimits, le16, le32, le64, modeBits,
+  putLe }
+import std/archive.opc as opc
+import std/archive.tar as tar
+import std/archive.zip as zip
+import std/fs
+import std/fs { Fs, memoryFs, path }
+import std/io
+import std/io { IoError, Reader }
+
+// a tar header with some bytes replaced, and
+// its check made to fit again
+fn patch(data: Bytes, at: Int, with_: Bytes): Bytes =
+  var out = data
+  for i in 0..with_.size
+    out[at + i] = with_[i]
+  let head = (at / 512) * 512
+  for i in head + 148..head + 156
+    out[i] = b' '
+  var sum = 0
+  for i in head..head + 512
+    sum += out[i].toInt
+  for i in 0..6
+    out[head + 148 + i] =
+      (48 + ((sum >> (3 * (5 - i))) & 7)).toU8
+  out[head + 154] = 0.toU8
+  out
+
+fn entries(data: Bytes): List<tar.Entry> | bad: ArchiveError =
+  tar.read(data).map(((e, _)) => e)
+
+test "GNU's header keeps times where ustar keeps a prefix" {
+  let data = tar.pack([("name", b"1")])
+  // "ustar  " and two times of 12 digits
+  let gnu = patch(patch(data, 257, b"ustar  \x00"),
+    345, b"14113136220\x00")
+  assert entries(gnu)[0].name == "name"
+  // in ustar it is the front of the name
+  assert entries(patch(data, 345, b"dir"))[0].name == "dir/name"
+}
+
+test "a time before 1970 is read and written" {
+  let data = tar.pack([("a", b"1")])
+  // base 256: -100
+  let gnu = patch(data, 136,
+    b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x9C")
+  assert entries(gnu)[0].modified == fromUnix(-100)
+
+  let packed = io.collect { w =>
+    let t = tar.writer(w)
+    t.addEntry(tar.entry(Item("old", Regular, 0, 0o644,
+      fromUnix(-100))), b"")
+    t.addEntry(tar.entry(Item("late", Regular, 0, 0o644,
+      fromUnix(10_000_000_000))), b"")
+    t.finish()
+  }
+  let back = entries(packed)
+  assert back[0].modified == fromUnix(-100)
+  assert back[1].modified == fromUnix(10_000_000_000)
+}
+
+test "a size below zero is refused" {
+  let data = patch(tar.pack([("a", b"1")]), 124,
+    b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x9C")
+  assert capture { tar.read(data) } is Bad(Corrupt(_))
+}
+
+test "a sparse file and a second part are refused" {
+  let data = tar.pack([("a", b"1")])
+  assert capture { tar.read(patch(data, 156, b"S")) }
+    is Bad(Unsupported("a sparse file"))
+  assert capture { tar.read(patch(data, 156, b"M")) }
+    is Bad(Unsupported(_))
+  // the extended header of pax
+  let note = tar.pack([("x", b"22 GNU.sparse.major=1\n")])
+  let ext = patch(note, 156, b"x")[0..1024]
+  assert capture { tar.read(ext + data) }
+    is Bad(Unsupported("a sparse file"))
+}
+
+test "a folder of an incremental archive has its list passed over" {
+  let dir = patch(tar.pack([("d", b"Yfile\x00\x00")]), 156, b"D")
+  let data = dir[0..1024] + tar.pack([("d/file", b"body")])
+  let back = tar.read(data)
+  assert back.map(((e, _)) => e.name) == ["d", "d/file"]
+  assert back.map(((e, _)) => e.kind) == [Directory, Regular]
+  assert back.map(((_, b)) => b) == [b"", b"body"]
+}
+
+test "the bytes of an unknown type are passed over" {
+  let odd = patch(tar.pack([("a", b"hidden")]), 156, b"Z")
+  let data = odd[0..1024] + tar.pack([("b", b"2")])
+  let back = entries(data)
+  assert back.map(.name) == ["a", "b"]
+  assert back[0].kind == Special
+}
+
+test "a list with more entries than it counts is refused" {
+  var data = zip.pack([("a", b"1"), ("b", b"2")])
+  // the two counts of the end record
+  data[data.size - 14] = 1.toU8
+  data[data.size - 12] = 1.toU8
+  assert capture { zip.read(data) } is Bad(Corrupt(_))
+}
+
+test "an entry with no mode says nothing of one" {
+  let data = io.collect { w =>
+    let z = zip.writer(w)
+    z.addEntry(Item("a", Regular, 0, 0, fromUnix(0)), b"1")
+    z.finish()
+  }
+    on bad(_) => b""
+  use ar = zip.read(data)
+  assert ar.entries()[0].mode == 0
+  // made on DOS, with no Unix bits
+  let list = le32(data, data.size - 6)
+  assert data[list + 5] == 0.toU8
+  assert le32(data, list + 38) == 0
+}
+
+test "numbers in bytes" {
+  var out: List<U8> = []
+  putLe(!out, 0x0807060504030201, 8)
+  let b = Bytes(out)
+  assert le16(b, 0) == 0x0201
+  assert le32(b, 2) == 0x06050403
+  assert le64(b, 0) == 0x0807060504030201
+  assert le64(Bytes.repeat(0xFF.toU8, 8), 0) == -1
+}
+
+test "the shared values" {
+  assert defaultLimits.entry == 1 << 30
+  assert defaultLimits.total == 4 << 30
+  assert defaultLimits.entries == 65535
+  assert modeBits == 0o755
+  assert opc.relationshipsType.endsWith("relationships+xml")
+  assert archive.file("a", 3).mode == 0o644
+  assert archive.directory("d").kind == Directory
+  assert archive.text(ArchiveError.Checksum) ==
+    "the bytes of an entry do not fit its check"
+  assert archive.text(Unsafe("..")) ==
+    "the name .. would leave the folder"
+}
+
+test "a file of bytes is read from any place" {
+  use f = bytesFile(b"abcdef")
+  assert f.size() == 6
+  assert f.readAt(2, 3) == b"cde"
+  assert f.readAt(4, 100) == b"ef"
+  assert f.readAt(9, 1) == b""
+  assert io.readAll(&f.reader()) == b"abcdef"
+}
+
+test "a link is cleared and a file is left" {
+  with Fs = memoryFs([path("f"): b"1"])
+  fs.makeLink(path("f"), path("l"))
+  clearLink(path("l"))
+  clearLink(path("f"))
+  clearLink(path("none"))
+  assert not fs.exists(path("l"))
+  assert fs.exists(path("f"))
+}
+
+fn take(r: &Reader): Str =
+  let got = capture { r.read(100) }
+  match got
+    Done(_) => "bytes"
+    End => "end"
+    Io(_) => "io"
+
+test "a broken entry never comes to an end" {
+  var data = zip.pack([("a", b"some bytes")])
+  // the first byte of the entry
+  data[31] = b'X'
+  use ar = zip.read(data)
+  let r = ar.open("a")
+    on missing => bug("no entry")
+  assert take(&r) == "bytes"
+  assert take(&r) == "io"
+  assert take(&r) == "io"
+}
+
+// one header of a hard link from `name` to
+// `target`
+fn hard(name: Str, target: Str): Bytes =
+  let data = tar.pack([(name, b"")])
+  let t = target.bytes
+  patch(patch(data, 156, b"1"), 157, t)[0..512]
+
+fn unpack(data: Bytes): () | bad: ArchiveError | io: IoError needs Fs =
+  tar.extract(io.reader(data), path("out"))
+
+test "a hard link is unpacked as a copy of the file it names" {
+  with Fs = memoryFs([:])
+  let a = tar.pack([("a", b"body")])[0..1024]
+  let end = Bytes.repeat(0.toU8, 1024)
+  unpack(a + hard("d/b", "a") + hard("c", "d/b") + end)
+  assert fs.readBytes(path("out/d/b")) == b"body"
+  assert fs.readBytes(path("out/c")) == b"body"
+  // to itself, as `tar -cf x.tar a a` writes
+  unpack(a + hard("a", "a") + end)
+  assert fs.readBytes(path("out/a")) == b"body"
+  // the list still says it is special
+  assert entries(a + hard("b", "a") + end)[1].kind == Special
+}
+
+test "a hard link needs an earlier file inside the folder" {
+  with Fs = memoryFs([path("out/a"): b"old", path("secret"): b"s"])
+  let end = Bytes.repeat(0.toU8, 1024)
+  // on the disk, but in no earlier entry
+  assert capture { unpack(hard("b", "a") + end) }
+    is Bad(Corrupt(_))
+  assert capture { unpack(hard("b", "../secret") + end) }
+    is Bad(Unsafe(_))
+  assert capture { unpack(hard("b", "/secret") + end) }
+    is Bad(Unsafe(_))
+  assert not fs.exists(path("out/b"))
+  // to a folder and to a link
+  let dir = io.collect { w =>
+    let t = tar.writer(w)
+    t.addEntry(tar.entry(archive.directory("d")), b"")
+    t.addEntry(tar.entry(Item("l", Link("d"), 0, 0o777, fromUnix(0))), b"")
+    t.finish()
+  }
+    on bad(_) => b""
+  let two = dir[0..1024]
+  assert capture { unpack(two + hard("b", "d") + end) }
+    is Bad(Unsupported("a hard link to what is no file: b"))
+  assert capture { unpack(two + hard("b", "l") + end) }
+    is Bad(Unsupported(_))
+}
+
+test "a hard link counts toward the limit of all entries" {
+  with Fs = memoryFs([:])
+  let data = tar.pack([("a", b"body")])[0..1024]
+    + hard("b", "a") + Bytes.repeat(0.toU8, 1024)
+  let small = Limits(100, 7, 100)
+  assert capture { tar.extract(io.reader(data), path("out"), small) }
+    is Bad(TooLarge(7))
+  tar.extract(io.reader(data), path("out"), Limits(100, 8, 100))
+}
+
+// the byte `from` of every name replaced
+fn renamed(data: Bytes, from: U8, to: U8): Bytes =
+  var out = data
+  for i in 0..out.size
+    if out[i] == from then out[i] = to
+  out
+
+fn tarOf(a: Str, b: Str): Bytes =
+  // `~` and `^` stand for two bytes that are
+  // not UTF-8
+  let data = tar.pack([(a, b""), (b, b"")])
+  var out = patch(data, 0, raw(a))
+  patch(out, 512, raw(b))
+
+fn raw(name: Str): Bytes =
+  renamed(renamed(name.bytes, b'~', 0x81.toU8), b'^', 0x82.toU8)
+
+fn zipOf(names: List<Str>): Bytes =
+  let data = zip.pack(names.map(n => (n, b"x")))
+    on bad(_) => b""
+  renamed(renamed(data, b'~', 0x81.toU8), b'^', 0x82.toU8)
+
+test "two names that are one only as lossy text stop the work" {
+  for (a, b) in [("e~", "e^"), ("d~/a", "d^/a"), ("e~", "e\u{FFFD}")]
+    with Fs = memoryFs([:])
+    assert capture { unpack(tarOf(a, b)) } is Bad(Unsupported(_))
+    use ar = zip.read(zipOf([a, b]))
+    assert capture { zip.extract(&ar, path("zip")) }
+      is Bad(Unsupported(_))
+    // nothing was written
+    assert not fs.exists(path("zip"))
+}
+
+test "one name twice in a tar is no clash, though it is not UTF-8" {
+  for (a, b) in [("e~", "e~"), ("d~/a", "./d~/b"), ("\u{FFFD}", "\u{FFFD}")]
+    with Fs = memoryFs([:])
+    unpack(tarOf(a, b))
+}
+
+// the zip without the bit that says a name is UTF-8
+fn unmarked(data: Bytes): Bytes =
+  var out = data
+  for i in 0..out.size - 8
+    let mark = out[i..i + 4]
+    if mark == b"PK\x03\x04" then out[i + 7] = 0
+    if mark == b"PK\x01\x02" then out[i + 9] = 0
+  out
+
+test "a name of a zip without the mark of UTF-8 is in code page 437" {
+  // 0x81 is ü there, and 0x82 is é
+  let two = ["f~r", "caf^/a", "plain"]
+  use ar = zip.read(unmarked(zipOf(two)))
+  assert ar.entries().map(.name) == ["f\u{FC}r", "caf\u{E9}/a", "plain"]
+  assert ar.read("f\u{FC}r") == b"x"
+  // with the mark each wrong byte is lost
+  use other = zip.read(zipOf(two))
+  assert other.entries()[0].name == "f\u{FFFD}r"
+}
+
+test "a name that reads as UTF-8 is that, with the mark or without" {
+  for data in [zipOf(["\u{E9}\u{20AC}"]), unmarked(zipOf(["\u{E9}\u{20AC}"]))]
+    use ar = zip.read(data)
+    assert ar.entries()[0].name == "\u{E9}\u{20AC}"
+}
+
+test "names of code page 437 that differ are unpacked apart" {
+  with Fs = memoryFs([:])
+  use ar = zip.read(unmarked(zipOf(["e~", "e^"])))
+  zip.extract(&ar, path("zip"))
+  assert fs.exists(path("zip/e\u{FC}"))
+  assert fs.exists(path("zip/e\u{E9}"))
+}
+
+test "every byte of code page 437 has a character of its own" {
+  let all = Bytes((128..256).map(i => i.toU8))
+  let marks = Bytes.repeat(0x81, 128)
+  var data = zipOf(["~".repeat(128)])
+  for i in 0..data.size - 128
+    if data[i..i + 128] == marks then
+      for k in 0..128
+        data[i + k] = all[k]
+  use ar = zip.read(unmarked(data))
+  let read = ar.entries()[0].name
+  assert Set(read.chars.toList).size == 128
+  assert read.startsWith("\u{C7}\u{FC}")
+  assert read.endsWith("\u{25A0}\u{A0}")
+}

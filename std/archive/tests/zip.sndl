@@ -1,0 +1,203 @@
+// std/archive/tests/zip.sndl
+
+import std/archive
+import std/archive { ArchiveError, EntryKind, Item, Limits }
+import std/archive.zip as zip
+import std/compress { Level }
+import std/crypto { crc32 }
+import std/io
+import std/io { IoError }
+
+fn text(n: Int): Bytes =
+  var out = b""
+  for i in 0..n
+    out = out + b"line {i} of the text\n"
+  out
+
+test "what is packed is read back" {
+  let files = [("a.txt", b"alpha"), ("dir/b.txt", text(200)), ("empty", b"")]
+
+  let data = zip.pack(files)
+  use ar = zip.read(data)
+
+  assert ar.entries().map(.name) == ["a.txt", "dir/b.txt", "empty"]
+  assert ar.read("a.txt") == b"alpha"
+  assert ar.read("dir/b.txt") == text(200)
+  assert ar.read("empty") == b""
+  assert ar.entries()[1].size == text(200).size
+  assert data.size < text(200).size
+}
+
+test "a name that is not there is missing" {
+  use ar = zip.read(zip.pack([("a", b"1")]))
+  assert capture { ar.read("b") } is Missing
+}
+
+test "a name that leaves the folder is not written" {
+  assert capture { zip.pack([("../up", b"")]) } is Bad(Unsafe("../up"))
+  assert capture { zip.pack([("/root", b"")]) } is Bad(Unsafe("/root"))
+  assert capture { zip.pack([("a\\b", b"")]) } is Bad(Unsafe(_))
+}
+
+test "bytes that are no archive are refused" {
+  assert capture { zip.read(b"") } is Bad(Corrupt(_))
+  assert capture { zip.read(text(10)) } is Bad(Corrupt(_))
+}
+
+test "an archive cut short is refused at every length" {
+  let data = zip.pack([("a.txt", text(20)), ("b.txt", b"beta")])
+  for n in 0..data.size
+    let r = capture {
+      use ar = zip.read(data[0..n])
+      ar.read("a.txt")
+    }
+    assert r is Bad(_)
+}
+
+test "a changed byte of an entry is found" {
+  var data = zip.pack([("a.txt", b"some bytes that are stored")], Level(0))
+  data[35] = b'X'
+  use ar = zip.read(data)
+  assert capture { ar.read("a.txt") } is Bad(Checksum)
+}
+
+test "the limits stop an archive that holds too much" {
+  let data = zip.pack([("a", text(100)), ("b", text(100)), ("c", b"")])
+  let size = text(100).size
+
+  let few = capture { zip.read(data, limits: Limits(1 << 30, 1 << 30, 2)) }
+  let all = capture { zip.read(data, limits: Limits(1 << 30, size + 5, 10)) }
+  use ar = zip.read(data, limits: Limits(size - 1, 1 << 30, 10))
+  let one = capture { ar.read("a") }
+
+  assert few is Bad(TooLarge(2))
+  assert all is Bad(ArchiveError.TooLarge(_))
+  assert one is Bad(ArchiveError.TooLarge(_))
+  assert ar.read("c") == b""
+}
+
+test "a directory and a mode are kept" {
+  let data = io.collect { w =>
+    let z = zip.writer(w)
+    z.addEntry(archive.directory("bin"), b"")
+    z.addEntry(archive.file("bin/run", 2) with (mode: 0o755, modified: fromUnix(1_700_000_000)), b"#!")
+    z.addEntry(Item("bin/link", Link("run"), 0, 0o777, fromUnix(0)), b"")
+    z.finish()
+  }
+  use ar = zip.read(data)
+  let es = ar.entries()
+
+  assert es[0].name == "bin"
+  assert es[0].kind == Directory
+  assert es[1].mode == 0o755
+  assert es[1].modified == fromUnix(1_700_000_000)
+  assert es[2].kind == Link("run")
+}
+
+test "the name of an entry is made safe or refused" {
+  assert archive.safeName("a/./b//c") == "a/b/c"
+  assert capture { archive.safeName("a/../../b") } is Bad(Unsafe(_))
+  assert capture { archive.safeName("C:\\x") } is Bad(Unsafe(_))
+  assert capture { archive.safeName("") } is Bad(Unsafe(_))
+}
+
+test "a date and its days agree" {
+  assert archive.daysOf(1970, 1, 1) == 0
+  assert archive.daysOf(2000, 3, 1) == 11017
+  assert archive.dateOf(11017) == (2000, 3, 1)
+  assert archive.dateOf(19722) == (2023, 12, 31)
+}
+
+test "an entry says how it is packed" {
+  let text = Bytes.repeat(b'a', 1000)
+  use ar = zip.read(zip.pack([("a.txt", text), ("b", b"xy")]))
+
+  let es = ar.entries()
+
+  assert es[0].method == 8
+  assert es[0].packedSize < 100
+  assert es[0].size == 1000
+  assert es[0].crc == crc32(text)
+  assert es[1].crc == crc32(b"xy")
+  assert zip.item(es[1]).name == "b"
+}
+
+test "an entry is read piece by piece" {
+  let text = Bytes.repeat(b'q', 300_000) + b"end"
+  use ar = zip.read(zip.pack([("big", text), ("small", b"xy")]))
+
+  let r = ar.open("big")
+  var got = b""
+  var pieces = 0
+  loop
+    let b = r.read(1000) on end => break
+    got = got + b
+    pieces += 1
+
+  assert got == text
+  assert pieces >= 300
+  assert capture { ar.open("none") } is Missing
+}
+
+test "a broken entry read piece by piece is invalid at its end" {
+  var data = zip.pack([("a.txt", b"some bytes that are stored")], Level(0))
+  data[35] = b'X'
+  use ar = zip.read(data)
+
+  let r = ar.open("a.txt")
+
+  assert capture { io.readAll(&r) } is Io(IoError.Invalid(_))
+}
+
+test "a stored entry is read no more at a time than asked" {
+  use ar = zip.read(zip.pack([("a", b"abcdefgh")]))
+  let r = ar.open("a")
+
+  assert r.read(3) == b"abc"
+  assert r.read(3) == b"def"
+  assert r.read(3) == b"gh"
+  let after = r.read(3) on end => b"end"
+  assert after == b"end"
+}
+
+test "a file is written piece by piece" {
+  for level in [Level(0), Level(6)]
+    let data = io.collect { w =>
+      let z = zip.writer(w, level)
+      z.add("first", b"alpha")
+      z.start("dir/long")
+      for i in 0..400
+        z.write(text(20))
+      z.start("empty")
+      z.start("short")
+      z.write(b"beta")
+      z.write(b"")
+      z.add("last", b"gamma")
+      z.finish()
+    }
+    use ar = zip.read(data)
+
+    assert ar.entries().map(.name) == ["first", "dir/long", "empty", "short", "last"]
+    assert ar.entries()[1].size == 400 * text(20).size
+    var all = b""
+    for i in 0..400
+      all = all + text(20)
+    assert ar.read("dir/long") == all
+    assert ar.read("empty") == b""
+    assert ar.read("short") == b"beta"
+    assert ar.read("last") == b"gamma"
+    assert ar.entries()[1].mode == 0o644
+}
+
+fn nowhere(): io.Writer =
+  .write(_) => ()
+  .flush() => ()
+
+test "pieces need a file that was started" {
+  let z = zip.writer(nowhere())
+  z.add("a", b"1")
+  assert capture { z.start("../up") } is Bad(Unsafe("../up"))
+  z.finish()
+  assert capture { z.start("b") } is Io(Closed)
+  assert capture { z.write(b"b") } is Io(Closed)
+}
