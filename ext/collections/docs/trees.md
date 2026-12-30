@@ -22,7 +22,7 @@ import ext/collections.trees.skiplist
 
 All seven have the same functions, but `SkipList` has no `popLast` and no `depth`:
 
-- `Xxx.empty()`, `xs.toXxx`: a new map. `BTreeMap.empty(degree)` and `BPlusMap.empty(degree)` take a minimum degree, 16 when left out, a `bug` below 2. `TreapMap.empty(seed)` takes the seed of its priorities.
+- `Xxx.empty()`, `xs.toXxx`: a new map. `BTreeMap.empty(degree)` and `BPlusMap.empty(degree)` take a minimum degree, 16 when left out, a `bug` below 2. `TreapMap.empty(seed)` takes the seed of its priorities, and `SkipList.empty(seed)` that of its heights.
 - `put`, `remove`, `m[k] = v`: the changed map, in place when it has one owner. `m .= put(k, v)`.
 - `get` (exit `none`), `hasKey`, `m[k]` (a `bug` when missing).
 - `first`, `last` (exit `empty`), `floor`, `ceiling` (exit `none`): pairs at the ends and next to a key.

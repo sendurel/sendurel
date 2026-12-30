@@ -47,7 +47,7 @@ A pattern with braces is written `r"*.{c,h}"` in a program, since a plain string
 - `*`, `?` and `[..]` never take a `/`.
 - `**` is special when it is a whole name: between two slashes, or at an end. `src/**/a` also fits `src/a`. `a/**` is all that is in `a`, and not `a`. Inside a name it reads as `*`.
 - A class may hold a name: `[[:digit:]]`, `[[:alpha:]]` and the others of git. They are of ASCII.
-- `{a,b}` may stand anywhere and may nest. All the braces of a pattern together give at most 256 patterns.
+- `{a,b}` may stand anywhere and may nest. All the braces of a pattern together give at most 256 patterns. Thousands of braces in one pattern are refused too, since each is taken apart on its own.
 - A `/` at the end asks for a directory.
 - A name that starts with a dot is taken only where the pattern writes the dot: `.*` or `.git/*`. With `hidden: true` it is a name as any other.
 - Matching takes time that grows with the path times the pattern. Many stars do not make it slow.
