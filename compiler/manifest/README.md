@@ -67,7 +67,7 @@ pub data Manifest = (
 - A line of `[dependencies]` is a `Dependency`: a `VersionRange` of versions, a path, a `Git` with a `Tag` or a `Rev`, the `url` of an archive, the effects it may use and its grants. `allow` is `None` when the line has none.
 - A line is checked: it has a version, a path, git or a url; not two of path, git and url; git with a tag or a rev, one of the two; grants among the five.
 - `[vars]` gives each a `Var`, with its type from its value or from `type`.
-- `[native]` is `Native`: the library's name, `static` or `shared`, and `bundled` or `system`. A package of kind `native` has it, and no other does. `libraryFile` gives the file of `[native.TARGET]`: for a shared library of the system or a static one of the package.
+- `[native]` is `Native`: the library's name, `static` or `shared`, and `bundled` or `system`. A package of kind `native` has it, and no other does. Each `[native.TARGET]` is a `NativeTarget` in `targets`, by its name. `wayFor` gives the `Way` of a target by its full name, as `linux-x64-musl`: the pair of `link` and `provider`, the carried file's name, the system's copy and what the library needs, each from the longest section that has it.
 - `[app]` is `AppSettings`, with `[app.TARGET]` in `targets` and `[app.service]` in `service`. It is a mistake on a package that is not an app.
 - `write` writes the sections and keys in the order of the manifest page, and leaves out a key that has its default. `parse` of the text gives the same manifest, but for a `[build.TARGET]` or an `[app.service]` with no keys, which is left out. It keeps no comments: `std/toml`'s `Document` changes a file and keeps them.
 - `minimal` is a library with only its name and version.

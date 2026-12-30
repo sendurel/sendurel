@@ -9,8 +9,9 @@
 # targets, where `grep` finds the library's name.
 # With gcc it also makes a static library of C, puts
 # it in a package, and runs programs with it for
-# linux-x64-musl and linux-x64-glibc; without gcc
-# those checks are left out.
+# linux-x64-musl and linux-x64-glibc, and a shared
+# library that the package carries, for glibc;
+# without gcc those checks are left out.
 # SNDL is the tool. Run from the root.
 SNDL=$(realpath "${SNDL:-out/p9/sndl}")
 export SNDL_HOME=$(pwd)
@@ -40,13 +41,13 @@ link     = "shared"
 provider = "system"
 
 [native.linux]
-file = "libz.so.1"
+system = "libz.so.1"
 
 [native.windows]
-file = "zlib1.dll"
+system = "zlib1.dll"
 
 [native.macos]
-file = "/usr/lib/libz.1.dylib"
+system = "/usr/lib/libz.1.dylib"
 X
 cat > $D/zlib/package.toml <<'X'
 [package]
@@ -105,6 +106,25 @@ fn main() =
   let _ = unsafe zlibVersion()
 X
 glibc=linux-x64-glibc
+# a library that must be installed needs a build on
+# the system; one of the system itself does not
+refuses "a library to install, self-contained" $glibc $D/app \
+  "a self-contained build takes no such library: write link = \"system\" under [build.linux] in"
+refuses "a self-contained program" linux-x64-musl $D/app \
+  "a self-contained program cannot load one"
+mkdir -p $D/zlib/tests
+printf 'import demo/zlib\n\ntest "crc" {\n  assert zlib.crcOf(b"") == 0\n}\n' \
+  > $D/zlib/tests/crc.sndl
+"$SNDL" test --target linux-x64-musl $D/zlib >$D/log 2>&1
+if grep -qF "test with --target linux-x64-glibc" $D/log; then
+  echo "pass  a test of a self-contained program"
+else bad=1; echo "FAIL  a test of a self-contained program"; cat $D/log; fi
+for p in app zlib; do
+  sed -i 's/^\[dependencies\]/[build]\nlink = "system"\n\n&/' \
+    $D/$p/package.toml
+done
+refuses "a build on the system with musl" linux-x64-musl $D/app \
+  "loads its libraries from the machine's musl, which is not built"
 "$SNDL" build --target $glibc -o $D/a $D/app >$D/log 2>&1 || cat $D/log
 expect "a library of the system" "3421780262" "$($D/a 2>&1)"
 # the index of the last build has the libraries
@@ -124,15 +144,6 @@ has windows-x64 $D/app zlib1.dll
 has windows-arm64 $D/app zlib1.dll
 has macos-arm64 $D/app /usr/lib/libz.1.dylib
 has windows-x64 $D/win.sndl lstrlenA
-refuses "a self-contained program" linux-x64-musl $D/app \
-  "a self-contained program cannot load one"
-mkdir -p $D/zlib/tests
-printf 'import demo/zlib\n\ntest "crc" {\n  assert zlib.crcOf(b"") == 0\n}\n' \
-  > $D/zlib/tests/crc.sndl
-"$SNDL" test --target linux-x64-musl $D/zlib >$D/log 2>&1
-if grep -qF "test with --target linux-x64-glibc" $D/log; then
-  echo "pass  a test of a self-contained program"
-else bad=1; echo "FAIL  a test of a self-contained program"; cat $D/log; fi
 "$SNDL" test --target $glibc $D/zlib >$D/log 2>&1
 expect "a test with a library of the system" "1" \
   "$(grep -c "1 passed, 0 failed" $D/log)"
@@ -154,7 +165,7 @@ sed -i '1i @symbol("my_random")' $D/taken.sndl
 expect "its name in C is another" "false" "$($D/x)"
 sed -i '/native.windows/,+1d' $D/zsys/package.toml
 refuses "no file for a system" windows-x64 $D/app \
-  "its [native.windows] is missing"
+  "has no library for windows-x64: no [native.windows] in"
 sed -i 's/, grant = .*]//' $D/app/package.toml
 refuses "no grant" $glibc $D/app "needs the grant \`native\`"
 echo '"ext/zlib" = { path = "../zsys" }' >> $D/app/package.toml
@@ -182,7 +193,8 @@ expect "another name with @symbol" "65 97" "$($D/s 2>&1)"
 
 # ---- a static library ----
 
-# library <link> <provider>: the package ext/t
+# library <link> <provider> <line>...: the package
+# ext/t, with more lines for its manifest
 library() {
   cat > $D/tlib/package.toml <<X
 [package]
@@ -195,6 +207,8 @@ lib      = "t"
 link     = "$1"
 provider = "$2"
 X
+  shift 2
+  for l in "$@"; do echo "$l" >> $D/tlib/package.toml; done
 }
 N=$D/tlib/native
 mkdir -p $N/linux-x64 $D/tapp/src/tapp
@@ -236,8 +250,12 @@ library static system
 refuses "a static library of the system" $glibc $D/tapp \
   "a build reads no library of its machine"
 library shared bundled
-refuses "a shared library of the package" $glibc $D/tapp \
-  "which this version does not put beside a program"
+refuses "no shared library for the target" $glibc $D/tapp \
+  "has no shared library for linux-x64-glibc: there is no "
+refuses "a carried shared library with musl" linux-x64-musl $D/tapp \
+  "is one static file that loads no library"
+refuses "a carried shared library on Windows" windows-x64 $D/tapp \
+  "puts beside a program only for Linux with glibc"
 library static bundled
 if ! command -v gcc >/dev/null || [ "$(uname -m)" != x86_64 ]; then
   echo "left out: the static library, which takes gcc on x86-64"
@@ -360,6 +378,65 @@ echo 'fn main() = print(1)' > $D/tapp/src/tapp/tapp.sndl
 sed -i '1i extern "C" lib "t"\n  fn t_none(): Int\n' $D/tapp/src/tapp/tapp.sndl
 refuses "a function that the library lacks" $glibc $D/tapp \
   '`t_none` is not in the static library'
+
+# ---- what a static library needs, and the system's copy ----
+
+echo 'long t_none(void) { return 7; }' > $D/n.c
+printf 'extern "C" lib "t"\n  fn t_none(): Int\n\nfn main() = %s\n' \
+  'print(unsafe t_none())' > $D/tapp/src/tapp/tapp.sndl
+gcc -O2 -fPIC -c -o $D/n.o $D/n.c
+ar rcs $N/linux-x64/libt.a $D/n.o
+# needed <name> <library>: the program names it
+needed() {
+  "$SNDL" build --target $glibc -o $D/t $D/tapp >$D/log 2>&1 || cat $D/log
+  if grep -qaF -- "$2" $D/t; then echo "pass  $1"
+  else bad=1; echo "FAIL  $1"; fi
+}
+library static bundled '[native.linux]' 'needs = ["libdl.so.2"]'
+needed "a library of glibc that a static library needs" libdl.so.2
+expect "the program runs with it" "7" "$($D/t 2>&1)"
+library static bundled '[native.linux]' 'needs = ["libnone.so.3"]'
+refuses "a library to install that a static library needs" $glibc $D/tapp \
+  "needs libnone.so.3, which somebody must install"
+sed -i 's/^\[dependencies\]/[build.linux]\nlink = "system"\n\n&/' \
+  $D/tapp/package.toml
+needed "the same, in a build on the system" libnone.so.3
+library static bundled '[native.linux]' 'system = "libt.so.9"'
+needed "the system's copy in a build on the system" libt.so.9
+sed -i '/^\[build.linux\]/,+2d' $D/tapp/package.toml
+"$SNDL" build --target $glibc -o $D/t $D/tapp >$D/log 2>&1 || cat $D/log
+if grep -qaF libt.so.9 $D/t; then
+  bad=1; echo "FAIL  the carried library in a self-contained build"
+else echo "pass  the carried library in a self-contained build"; fi
+
+# ---- a shared library that the package carries ----
+
+# a way of its own for glibc: musl takes the static one
+library static bundled '[native.linux-x64-glibc]' 'link = "shared"' \
+  'provider = "bundled"'
+mkdir -p $N/$glibc $D/far
+gcc -O2 -fPIC -shared -o $N/$glibc/libt.so $D/n.c
+"$SNDL" build --target $glibc -o $D/bin/t $D/tapp >$D/log 2>&1 || cat $D/log
+expect "the build names the file beside the program" \
+  "build: beside the program, and needed where it runs: $D/bin/libt.so" \
+  "$(grep beside $D/log)"
+expect "a carried shared library" "7" "$(cd $D/far && ../bin/t 2>&1)"
+rm $D/bin/libt.so
+"$SNDL" build --target $glibc -o $D/bin/t $D/tapp >$D/log 2>&1 || cat $D/log
+expect "the same, from the cache" "7" "$(cd $D/far && ../bin/t 2>&1)"
+"$SNDL" build --target linux-x64-musl -o $D/t $D/tapp >$D/log 2>&1 ||
+  cat $D/log
+expect "the static one of the same package with musl" "7" "$($D/t 2>&1)"
+if grep -q "The license of t" $D/bin/t.notices.txt; then
+  echo "pass  the notice of a carried shared library"
+else bad=1; echo "FAIL  the notice of a carried shared library"; fi
+echo 'long t_other(void) { return 7; }' > $D/n.c
+gcc -O2 -fPIC -shared -o $N/$glibc/libt.so $D/n.c
+refuses "a function that the shared library lacks" $glibc $D/tapp \
+  '`t_none` is not in the shared library libt.so'
+cp $D/n.o $N/$glibc/libt.so
+refuses "a file that is no shared library" $glibc $D/tapp \
+  "libt.so: the file is no shared library"
 fi
 [ $bad = 0 ] && echo "all passed"
 rm -r $D

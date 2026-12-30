@@ -34,13 +34,14 @@ It binds `ext/zlib`, a package of kind `native` that names the zlib of the syste
 | Windows | `zlib1.dll` | Put beside the program |
 
 - It takes zlib 1.2.9 or later.
-- On Linux it needs a program for glibc, since a self-contained one loads no shared library.
+- zlib must be installed where the program runs, so the package builds on the system: `link = "system"` under `[build]`. A program that uses the binding writes the same line.
+- On Linux it needs a program for glibc, since one for musl loads no shared library.
 
 ```
 sndl test --target linux-x64-glibc
 ```
 
-- With a static `libz.a` in the native package, its `link` is `static` and its `provider` is `bundled`. The binding stays the same, and it links into a self-contained program too.
+- With a static `libz.a` in the native package, its `link` is `static` and its `provider` is `bundled`. The binding stays the same, and it links into a self-contained program too, with no `link = "system"`.
 
 ## Checksums
 

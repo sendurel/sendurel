@@ -39,13 +39,13 @@ link     = "shared"
 provider = "system"
 
 [native.linux]
-file = "libcprobe.so"
+system = "libcprobe.so"
 
 [native.windows]
-file = "cprobe.dll"
+system = "cprobe.dll"
 
 [native.macos]
-file = "libcprobe.dylib"
+system = "/usr/lib/libcprobe.dylib"
 T
 cat > "$D/app/package.toml" <<'T'
 [package]
@@ -55,6 +55,9 @@ kind    = "app"
 
 [dependencies]
 "demo/cprobe" = { path = "../c" }
+
+[build.linux]
+link = "system"
 T
 build() { "$M" build --target "$1" -o "$2" "$D/app" > "$D/log" 2>&1; }
 check() {
