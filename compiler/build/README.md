@@ -98,7 +98,8 @@ pub fn members(dir: Str): List<Str>
 ```
 
 - `findPackages` reads the manifest of the target's package and of every package it depends on, fetches those from git repositories that are not in the cache, and gives the folder of each. It writes `package.lock` when it changes, beside the manifest or beside the `workspace.toml` the package is a member of.
-- `manifest` is a text to take in place of the target's own `package.toml`, which `sndl add` tries before it writes.
+- A program file is a package of its own: its manifest is its `//:` lines, and its lockfile stands beside it, as `count.sndl.lock` (`program.sndl`). The lockfile is written when a line names a package by git or grants something.
+- `manifest` is a text to take in place of the target's own `package.toml`, or of the whole program file, which `sndl add` tries before it writes.
 - `locked` makes a `package.lock` that would change an error, for a build on a server.
 - `ext` is the folder of the extras that come with the toolchain, or `""` for none.
 - `members` gives the folders of the packages of a workspace.

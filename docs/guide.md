@@ -190,10 +190,12 @@ sndl run --target linux-x64-glibc
 
 ```
 sndl new <group/name>
+sndl new <group/name> --from <file>
 sndl init [group/name]
 sndl check [input]
 sndl build [input] [-o program]
 sndl run [input] [-- args...]
+sndl <file> [args...]
 sndl eval [input] [-- args...]
 sndl eval -e <expression>
 sndl test [input...]
@@ -212,6 +214,7 @@ sndl version
 - `build` writes the program to `out/bin/<name>`. Beside it is `<name>.notices.txt`, the license texts to pass on with the program.
 - `run` builds to `out/debug/` and runs, with the arguments after `--`.
 - `build` builds for release, `run` and `test` for debug. `--debug` and `--release` name the other. A program means the same and has the same checks in both; `build.debug` says which it is.
+- A program can be one file, with its manifest at the top: [Program files](toolchain/08-program-files.md).
 - `eval` runs on the interpreter, with no build.
 - `test` builds one runner for the package, and runs it. `--name` and `--tag` choose the tests, and `--timeout` limits each one. `--values` and `--seed` set the values of a property test, and `--accept` takes new baselines. [Testing](toolchain/05-testing.md) has them.
 - `clean` removes `out/`.

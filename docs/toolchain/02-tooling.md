@@ -19,6 +19,8 @@ The compiler, formatter, test runner and package manager share one front end, an
 | Editors | `lsp`, `debug` | The language server; the debugger |
 | Deploy | `package` | Bundle an app and generate its service registration |
 
+**A program of one file.** `run`, `build`, `check`, `eval`, `test` and `fmt` take a file, and `sndl count.sndl` is `sndl run count.sndl`. [Program files](08-program-files.md) has its manifest and its commands.
+
 These commands are there: `new`, `init`, `check`, `build`, `run`, `clean`, `eval`, `test`, `fmt`, `add`, `config`, `version` and `help`. The others are planned, and [the roadmap](../roadmap.md) says in short what each version brings.
 
 **The language server** is planned. It is the same program, started as `sndl lsp`. The editor and the compiler therefore share one front end and cannot disagree. An editor extension is a thin launcher for it and is distributed separately.

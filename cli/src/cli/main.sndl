@@ -1,10 +1,11 @@
 // cli/src/cli/main.sndl
 // The `sndl` tool:
-//   sndl new <group/name>
+//   sndl new <group/name> [--from <file>]
 //   sndl init [group/name]
 //   sndl check [input]
 //   sndl build [input] [-o <program>]
 //   sndl run [input] [-- args...]
+//   sndl <file> [args...]
 //   sndl eval [input] [-- args...]
 //   sndl eval -e <expression>
 //   sndl test [input...] [--accept] [--tag t]
@@ -55,10 +56,13 @@ fn usageText(): Str =
     "usage: sndl <command> [arguments]",
     "",
     "  new <group/name>   a package in a new folder",
+    "  new <group/name> --from <file>",
+    "                     a package from a program file",
     "  init [group/name]  a package in this folder",
     "  check [input]      check, with no build",
     "  build [input] [-o program]",
     "  run [input] [-- args...]",
+    "  <file> [args...]   run a program file",
     "  eval [input] [-- args...]",
     "  eval -e <expression>",
     "                     run with no build, on the interpreter",
@@ -70,6 +74,7 @@ fn usageText(): Str =
     "  add [group/name] --git <address> | --path <folder>",
     "  add ext/<name>     an extended package of the toolchain",
     "                     write a dependency into package.toml",
+    "      --file <file>  or into the `//:` lines of a program file",
     "  clean [input]      remove out/",
     "  config             show and change settings",
     "  version            the version, the commit and the system",
@@ -165,8 +170,8 @@ fn compilerId(): Str needs Fs, Env =
 
 // The folder of a target: the package's folder,
 // or the folder of a file.
-fn folderOf(target: Str): Str =
-  if source.isSourceFile(target) then
+fn folderOf(target: Str): Str needs Fs =
+  if check.isFileTarget(target) then
     let d = build.parentOf(target)
     if d == "" then "." else d
   else target
@@ -175,9 +180,9 @@ fn folderOf(target: Str): Str =
 // part of the package's name, or the file's
 // name without `.sndl`.
 fn programOf(target: Str): Str needs Fs =
-  if source.isSourceFile(target) then
-    let n = fs.name(path(target))
-    return n[0..n.byteSize - 5]
+  if check.isProgramFile(target) then return nameOfProgram(target)
+  if check.isFileTarget(target) then
+    return source.withoutEnding(fs.name(path(target)))
   let toml = target + "/package.toml"
   let b = fs.readBytes(path(toml)) on io(e) => return "main"
   let text = b.decode orelse return "main"
@@ -187,7 +192,7 @@ fn programOf(target: Str): Str needs Fs =
 
 // The folder of the output: `$SNDL_OUT`, else
 // `out/` beside the target.
-fn outOf(target: Str): Str needs Env =
+fn outOf(target: Str): Str needs Fs, Env =
   let o = build.variable("OUT") orelse ""
   if o != "" then return o
   let d = folderOf(target)
@@ -288,7 +293,7 @@ fn plain(args: List<Str>): List<Str> =
     let a = args[i]
     if a == "--" then break
     if ["-o", "--target", "--values", "--seed", "--as", "--tag", "--name",
-        "--timeout"].has(a) then
+        "--timeout", "--from"].has(a) then
       i += 2
       continue
     if not a.startsWith("--") then out .= push(build.slashed(a))
@@ -338,7 +343,7 @@ fn targetsOf(target: Str): List<Str> | bad: U8 needs Fs, Env, Console =
     exit bad(1.toU8)
   let toml = if target == "." then "package.toml"
     else target + "/package.toml"
-  if source.isSourceFile(target) or exists(path(toml)) then return [target]
+  if check.isFileTarget(target) or exists(path(toml)) then return [target]
   let ms = build.members(target)
     on bad(m) =>
       printError(m)
@@ -437,7 +442,8 @@ fn buildOne(target: Str, output: Str, args: List<Str>, st: Settings): U8
   if notices != "" then printError("build: {notices}")
   0.toU8
 
-fn runCommand(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+fn runCommand(args0: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+  let args = programArgs(args0)
   let at = args.indexOf("--") orelse args.size
   let mine = args[0..at]
   let rest = if at < args.size then args.drop(at + 1) else []
@@ -453,8 +459,10 @@ fn runCommand(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
     return 2.toU8
   let target = oneTarget("run", targetOf(mine)) on bad(c) => return c
   let st = loadSettings() on bad(c) => return c
-  let (out, _) = buildTarget(target, "", mine, st, false)
+  let place = runPlace(target, t, st)
+  let (made, _) = buildTarget(target, place, mine, st, false)
     on bad(c) => return c
+  let out = runName(made, place, target, t)
   let code = runAttached((via + [out])[0], ..(via + [out]).drop(1), ..rest)
     on io(e) =>
       printError("run: {out} did not start")
@@ -580,7 +588,7 @@ fn evalChecked(target: Str, o: Options, core: List<check.SurfaceFile>)
 // `tests/`, else the package. The package comes
 // first when its `src/` holds test blocks too.
 fn testFiles(target: Str): List<Str> needs Fs =
-  if source.isSourceFile(target) then return [target]
+  if check.isFileTarget(target) then return [target]
   let dir = if target == "." then "" else target + "/"
   let tests = check.filesUnder(dir + "tests")
   if tests.isEmpty then [target]
@@ -592,10 +600,10 @@ fn testFiles(target: Str): List<Str> needs Fs =
 // values: a package tries those of all its givens,
 // a file those of its own.
 fn testRunOf(target: Str, args: List<Str>): check.TestRun | bad: U8
-    needs Console =
+    needs Fs, Console =
   let values = numberOpt(args, "--values", 100) on bad(c) => exit bad(c)
   let seed = numberOpt(args, "--seed", 0) on bad(c) => exit bad(c)
-  let laws = if source.isSourceFile(target) then check.OwnLaws
+  let laws = if check.isFileTarget(target) then check.OwnLaws
     else check.PackageLaws
   let pick = pickOf(args) on bad(c) => exit bad(c)
   TestRun(laws, values, seed, pick)
@@ -675,7 +683,7 @@ fn testOne(target: Str, files: List<Str>, args: List<Str>, st: Settings)
     return (if code == 0.toU8 then 1.toU8 else code, noTotals)
   // the results of a block that was left out are not
   // unused
-  let whole = not source.isSourceFile(target) and laws.pick == TestPick()
+  let whole = not check.isFileTarget(target) and laws.pick == TestPick()
   let kept = endResults(setup, text, whole)
   let sums = totalsOf(text)
   // a block that was not built did not run
@@ -739,7 +747,7 @@ fn testCommand(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
     let fsOf = testFiles(t)
     // with more than one file the runner heads
     // each file's blocks itself
-    if fsOf.size == 1 and (not source.isSourceFile(t) or targets.size > 1) then
+    if fsOf.size == 1 and (not check.isFileTarget(t) or targets.size > 1) then
       print("== {fsOf[0]}")
     let (c, n) = testOne(t, fsOf, args, st)
     if c != 0.toU8 then code = 1.toU8
@@ -788,7 +796,8 @@ fn cleanOne(target: Str): U8 needs Fs, Env, Console =
 
 // ---- new and init ----
 
-fn newCommand(args: List<Str>): U8 needs Fs, Env, Console =
+fn newCommand(args: List<Str>): U8
+    needs Fs, Process, Env, Console, Clock =
   let ps = plain(args)
   if ps.isEmpty then return usage()
   let st = loadSettings() on bad(c) => return c
@@ -800,6 +809,7 @@ fn newCommand(args: List<Str>): U8 needs Fs, Env, Console =
       + "name joined by `/`, of a to z, 0 to 9 and -")
     return 2.toU8
   let dir = name.split("/")[1]
+  if args.has("--from") then return newFrom(dir, name, args)
   if exists(path(dir)) then
     printError("new: {dir} is there already")
     return 1.toU8
@@ -911,7 +921,7 @@ fn optionsOf(cmd: Str): Option<(List<Str>, List<Str>)> =
       "--tag", "--name", "--timeout"]))
     "fmt" => Some((["--check"], none))
     "ready-built" => Some((["--times"], ["--target", "--as"]))
-    "new" => Some((none, none))
+    "new" => Some((none, ["--from"]))
     "init" => Some((none, none))
     "clean" => Some((none, none))
     _ => None
@@ -920,13 +930,13 @@ fn optionsOf(cmd: Str): Option<(List<Str>, List<Str>)> =
 // up to a `--`: an option that is not is said, with
 // those there are, since one left unread would be a
 // wish that silently does nothing.
-fn knownOptions(cmd: Str, args: List<Str>): Bool needs Console =
+fn knownOptions(cmd: Str, args: List<Str>): Bool needs Fs, Console =
   let known = optionsOf(cmd).get orelse return true
   let (alone, valued) = known
   var i = 0
   while i < args.size
     let a = args[i]
-    if a == "--" then return true
+    if a == "--" or cmd == "run" and isProgramWord(a) then return true
     if valued.has(a) then
       if a == "-o" and (i + 1 >= args.size or args[i + 1].startsWith("-"))
           then
@@ -945,12 +955,13 @@ fn knownOptions(cmd: Str, args: List<Str>): Bool needs Console =
 
 // Whether a command has no more words than it takes.
 // One that is left unread is said too.
-fn fewEnough(cmd: Str, args: List<Str>): Bool needs Console =
+fn fewEnough(cmd: Str, args: List<Str>): Bool needs Fs, Console =
   if not ["new", "init", "check", "build", "run", "eval", "clean"].has(cmd)
       or args.has("-e") then
     return true
   let words = plain(args)
-  if words.size < 2 then return true
+  if words.size < 2 or cmd == "run" and isProgramWord(words[0]) then
+    return true
   let what = if ["new", "init"].has(cmd) then "name" else "input"
   printError("{cmd}: it takes one {what}, and `{words[1]}` is one more"
     + (if cmd == "run" or cmd == "eval" then
@@ -979,15 +990,16 @@ fn versionCommand(): U8 needs Fs, Env, Console =
   print("target " + build.host.name)
   0.toU8
 
-fn command(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
-  if args.isEmpty then return usage()
+fn command(args0: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+  if args0.isEmpty then return usage()
+  let args = withRun(args0)
   let rest = args.drop(1)
   if args[0] == "--version" or args[0] == "version" then
     if not rest.isEmpty then
       printError("version: it takes no argument")
       return 2.toU8
     return versionCommand()
-  let mine = rest.take(rest.indexOf("--") orelse rest.size)
+  let mine = wordsOfTool(args[0], rest)
   if ["help", "--help", "-h"].has(args[0])
       or args[0] != "eval" and (mine.has("--help") or mine.has("-h")) then
     print(usageText())
