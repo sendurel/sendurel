@@ -28,6 +28,7 @@ pub fn toList<T>(s: Set<T>): List<T>
 
 - `add` of an element that is there, and `remove` of one that is not, give the same set. So of two elements that the `Ord` calls equal, the first one stays.
 - `minus` gives what is in `a` and not in `b`.
+- `union` and `intersect` take time by the size of the smaller set. An element in both sets is the one of `a`.
 - `toList` is in ascending order.
 
 ```

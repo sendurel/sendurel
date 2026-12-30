@@ -88,6 +88,7 @@ pub fn mapValues<K, V, W, ..R>(
 - `update` stores `f(v)` when the key holds `v`, and `f(default)` when the key is missing.
 - `remove` of a key that is not there gives the same map.
 - In `merge`, a key in both takes the value of `b`.
+- `mapValues` calls `f` in the order of the keys. It walks the map once and searches for no key.
 
 ```
 var counts: Map<Str, Int> = [:]
