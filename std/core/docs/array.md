@@ -35,8 +35,11 @@ pub fn sort<T, ..R>(a: &[T],
     order: SortOrder = Ascending,
     less: (T, T) -> Bool ..R = less)
     : () ..R
+pub fn swapAt<unique T>(a: &[T],
+                        i: Int, j: Int)
 ```
 
+- `swapAt` swaps two elements. Equal indexes do nothing, and an index out of range is a `bug`. An element that is not plain moves.
 - `read` lends the element at `i` to `f`, as a borrow. A missing index is the exit `none`.
 
 - `sort` puts the elements in order, in place. It takes what the `sort` of a [list](list.md) takes, and is stable too. It works in a copy, so an exit of `less` leaves the slice as it was.
