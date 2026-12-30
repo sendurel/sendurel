@@ -669,6 +669,7 @@ grid[3] = 7
 dist = dist with [n: 0]
 
 var big = List<Int>(capacity: 1000)
+var raw = Bytes(capacity: 1000)
 
 let s   = "area {a}"
 let t   = "{price:.2} {id:08x}"
