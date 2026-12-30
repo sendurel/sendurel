@@ -98,17 +98,68 @@ pub fn open(path: Path): Db
 
 | The library | Links on |
 | --- | --- |
-| Shared, of the system | Linux with glibc, Windows, macOS |
 | Static, in the package | Linux, with musl and with glibc |
+| Shared, in the package | Linux with glibc |
+| Shared, of the system | Linux with glibc, Windows, macOS |
 
 - **With no `lib`,** a function is one of the C library of the target: musl or glibc, `ucrtbase.dll`, `libSystem`.
 - **The system DLLs of Windows need no package.** `extern "C" lib "kernel32"` is enough, and so for `user32`, `ws2_32`, `advapi32` and the others of the system.
-- **A shared library is not read at the build.** The program names the file, and the system's loader finds it at the start. A name that the library does not have shows then, with the loader's message.
-- **A static library is read at the build.** A declared function that is not in it is an error at the declaration.
-- **A self-contained Linux program loads no shared library.** The build stops and says to build for glibc, or to use a static library.
+- **A package says its way for each target.** A library can be static on Linux and the system's own on macOS. [The manifest](04-manifest.md), "[native]", has the keys.
+- **A library that a package carries is read at the build,** a static one and a shared one. A declared function that is not in it is an error at the declaration.
+- **A shared library of the system is not read at the build.** The program names the file, and the system's loader finds it at the start. A name that the library does not have shows then, with the loader's message.
+- **A program for musl loads no shared library.** It is one static file. The build stops and says to build for glibc, or to use a static library.
+
+**A carried shared library goes beside the program.** The build copies the file into the folder of the program, and the program looks for it there first.
+
+```
+out/bin/app
+out/bin/libvendor.so
+```
+
+```
+$ sndl build
+build: beside the program, and needed where
+it runs: out/bin/libvendor.so
+```
+
+- It is the same in every folder a build writes: `out/bin/`, `out/debug/` for `sndl run` and `out/test/` for `sndl test`.
+- The program names the file by its own name, and looks in its own folder before the folders of the system.
+- Someone who copies only the program gets the loader's message at the start.
+- Two packages that carry a file of one name are an error, since one folder holds them.
+
+**What a self-contained build takes.** Self-contained means that nothing must be installed for the program to run. Such a build takes:
+
+- a static library;
+- a carried shared library, which goes beside the program;
+- a library of the system that is a part of the system itself: a DLL that every Windows has, a path under `/usr/lib/` or `/System/` of macOS, and on Linux the files of glibc itself, for a glibc target.
+
+Any other library of the system stops the build. The message names the package and the line to write:
+
+```
+src/zlib/raw.sndl:4:16: the library `z` of
+the package `ext/zlib` is libz.so.1, which
+somebody must install on the machine that
+runs the program, and a self-contained
+build takes no such library: write
+link = "system" under [build.linux] in
+package.toml [LIB]
+```
+
+**A build on the system** may need what is installed. It takes any library of the system. Where a package's section has `system`, the program names that file, and the carried file is left out.
+
+| The package has | Self-contained | On the system |
+| --- | --- | --- |
+| Static | Linked in | Linked in |
+| Static, and `system` | Linked in | The system's copy |
+| Carried, shared | Beside the program | Beside the program |
+| Carried, shared, and `system` | Beside the program | The system's copy |
+| Of the system, a part of it | Named | Named |
+| Of the system, installed | Refused | Named |
+
 - **One name of C is one function in a program.** Two declarations that take it from two libraries are an error.
 - The static library is built as position-independent code. What the linker cannot link is refused by name: a library built without `-fPIC`, one that picks functions at the start of the program (`ifunc`), and C++ with exceptions.
 - On glibc, a static library's own calls into the C library are bound when the program starts. One that uses threads needs glibc 2.34.
+- A static library says which other libraries of the system it calls with `needs`, and a program for glibc names them.
 
 ```
 src/zlib/zlib.sndl:3:16: no package gives
@@ -171,12 +222,12 @@ An `app` is built in one of two ways, on every platform.
 link = "self-contained"  # or "system"
 ```
 
-Version 0.1 refuses `link = "system"`. A program over glibc is built with `--target linux-x64-glibc` or `--target linux-arm64-glibc`.
+`link = "system"` chooses which libraries a build may take; "Native libraries" above has the table. It does not change the C library of a Linux program: a program over glibc is built with `--target linux-x64-glibc` or `--target linux-arm64-glibc`. With a musl target the line is refused, since a program that loads the machine's musl is not built yet.
 
-- **Self-contained is the default.** The result is one file that needs nothing installed.
+- **Self-contained is the default.** The result needs nothing installed: one file, or a program with the shared libraries that its packages carry beside it.
 - **On the system** is for a program with a GUI, a driver, or a library that exists only as a shared file.
 - The same source builds both ways, and `std` behaves the same in both.
-- If a dependency can only be shared, a self-contained build fails and names it. The tool does not switch by itself.
+- If a library must be installed on the machine, a self-contained build fails and names it. The tool does not switch by itself.
 - Everything of Sendurel is linked statically in both: the program's packages, its dependencies and the runtime, which holds the scheduler, reference counting and continuation support.
 
 **On macOS the target is arm64.** A program should run from macOS 11 on, and is tested on macOS 26. The program links against `libSystem` and is position independent.

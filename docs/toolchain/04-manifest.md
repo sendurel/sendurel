@@ -65,7 +65,6 @@ kind = "c-library"     [package]
 toolchain              [package]
 [imports]              with an entry
 [vars]                 with a variable
-link = "system"        [build]
 entry, stopTimeout     [app]
 interface              [app], but "console"
 [app.TARGET]
@@ -394,17 +393,19 @@ license = "Zlib"
 
 [native]
 lib      = "z"
-link     = "shared"
-provider = "system"
-
-[native.linux]
-file = "libz.so.1"
+link     = "static"
+provider = "bundled"
+source   = "https://example.org/z.tar.gz"
 
 [native.windows]
-file = "zlib1.dll"
+link     = "shared"
+provider = "system"
+system   = "zlib1.dll"
 
 [native.macos]
-file = "/usr/lib/libz.1.dylib"
+link     = "shared"
+provider = "system"
+system   = "/usr/lib/libz.1.dylib"
 ```
 
 | Key | Type | Says |
@@ -412,23 +413,38 @@ file = "/usr/lib/libz.1.dylib"
 | `lib` | text | The name `extern "C" lib` uses |
 | `link` | text | `static` or `shared` |
 | `provider` | text | `bundled` or `system` |
+| `source` | text | Where the carried files came from |
+| `hash` | text | The hash of what is at `source` |
 
-- The three keys are required, and a package of another kind has no `[native]`.
-- Two pairs link: a `shared` library of the `system`, and a `static` one that is `bundled`. The other two are errors.
+- `lib`, `link` and `provider` are required, and a package of another kind has no `[native]`.
+- `link` and `provider` together are the way the library links. The pair of `[native]` is for each target that gives none of its own.
+- Three ways link: a `static` library that is `bundled`, a `shared` one that is `bundled`, and a `shared` one of the `system`. A static library of the system is an error.
 - One native package provides a library in a build. Two that name the same `lib` are an error, so two bindings share one copy and one version.
 - The version is the library's own. A rebuild from the same source adds build data: `3.4.1+2`.
 - A package that binds the library needs the grant `native` from its users. The native package has no code to grant.
+- The build does not read `source` and `hash`.
 
-**`[native.TARGET]`** names the library's file on a system. `TARGET` is `linux`, `windows` or `macos`, or one with the processor, such as `linux-arm64`; the longer name wins.
+**`[native.TARGET]`** says what differs on a target. `TARGET` is `linux`, `windows` or `macos`, one with the processor, such as `linux-arm64`, or the full name of a Linux target, such as `linux-x64-musl`. The longest name wins.
 
 | Key | Type | Says |
 | --- | --- | --- |
-| `file` | text | The library's file on that system |
+| `link` | text | `static` or `shared`, for this target |
+| `provider` | text | `bundled` or `system`, for this target |
+| `file` | text | The carried file's name in the folder of the target |
+| `system` | text | The name the system's loader looks for |
+| `needs` | list of text | Libraries of the system that the carried one calls |
+| `source` | text | Where the files of this target came from |
+| `hash` | text | The hash of what is at `source` |
 
-- **A shared library of the system** has no files in the package, so each system it serves needs its `file`: the name the system's loader looks for. On macOS it is a full path. A target with no entry is an error of the build. A program owes no notice for the library.
-- **A static library** is in the package, at `native/<target>/lib<NAME>.a`. `<target>` is the full name, such as `linux-x64-musl`. With no such folder, `native/linux-x64/` serves both C libraries of that processor. A `file` replaces `lib<NAME>.a`; it may name folders below the target's, and no others.
-- The license and notice files of a static library's package go into the notices file of a program that links it.
-- A static library links on Linux only. On Windows and macOS the build says so.
+- A section that gives `link` gives `provider` too. The pair comes from the longest section that has one, then from `[native]`.
+- `file` is for a file that the package carries. It counts from the section that gives the way and from the longer ones.
+- `system` and `needs` each come from the longest section that has the key.
+
+**A carried library** is in the package, one file in the folder of its target:
+
+| | Static | Shared |
+| --- | --- | --- |
+| Linux | `lib<NAME>.a` | `lib<NAME>.so` |
 
 ```
 ext/zlib/
@@ -439,6 +455,25 @@ ext/zlib/
     linux-x64-glibc/libz.a
     linux-arm64/libz.a
 ```
+
+- The folder is `native/<target>/`, by the full name, such as `linux-x64-musl`. With no such file, `native/linux-x64/` serves both C libraries of that processor.
+- A `file` replaces the usual name. It may name folders below the target's, and no others.
+- The license and notice files of the package go into the notices file of a program that links a carried library.
+- A carried library links on Linux only: a static one with musl and with glibc, a shared one with glibc. On Windows and macOS the build says so.
+
+**A library of the system** has no files in the package. `system` is the name the system's loader looks for, and on macOS a full path. A target whose way is the system's and that has no `system` is an error of the build. A program owes no notice for the library.
+
+A section may have `system` beside a carried file. A build on the system, with `link = "system"` under `[build]`, then names the system's copy and leaves the carried file out.
+
+**`needs`** lists the shared libraries of the system that a static library calls, by the names the loader looks for:
+
+```
+[native.linux]
+needs = ["libm.so.6", "libdl.so.2"]
+```
+
+- A program for glibc names them. With musl the C library is inside the program, and the list is not read.
+- A self-contained build takes only the files of glibc itself there. Another one needs `link = "system"`.
 
 Builds and targets, "Native libraries", has the rest.
 
@@ -463,7 +498,7 @@ signReturns = false
 
 | Key | Values | Says |
 | --- | --- | --- |
-| `link` | `self-contained`, `system` | One file that needs nothing, or a program over the system's libraries |
+| `link` | `self-contained`, `system` | A program that needs nothing installed, or one over the system's libraries |
 | `signReturns` | `true`, `false` | Whether functions sign the return addresses they put on the stack |
 | `shadowStack` | `true`, `false` | Whether the program asks the system for a shadow stack |
 | `symbols` | `true`, `false` | Whether the program's file holds the names of its functions |
