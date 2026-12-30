@@ -17,6 +17,8 @@
 #   tools     the targets of the job `tool`, as JSON
 #   suites    the targets and parts of `suite`
 #   archives  the targets of `archive`
+#   mac       what the job `mac` does: `suite`, or
+#             `suite archive`, or nothing
 #   skip      the jobs that do not run. `all` wants
 #             each of these skipped and each other
 #             one passed
@@ -30,13 +32,16 @@ OS = {
     "linux-arm64-glibc": "ubuntu-24.04-arm",
     "windows-x64": "windows-2025",
     "windows-arm64": "windows-11-arm",
-    "macos-arm64": "macos-26",
 }
 FIRST = "linux-x64-musl"
+# one machine does all of this target, in the job
+# `mac`: a run then waits for one Mac, not for four.
+# The workflow names its system
+MAC = "macos-arm64"
 PARTS = ["1/2", "2/2"]
 # the jobs between `changes` and `all`
 JOBS = ["tool", "suite", "archive", "checks", "docs", "internals",
-        "shadow", "speed"]
+        "shadow", "speed", "mac"]
 
 
 def plan(level, reach):
@@ -45,6 +50,7 @@ def plan(level, reach):
         raise SystemExit("plan: no such level or reach: %s %s"
                          % (level, reach))
     every = list(OS) if level == "all" else [FIRST]
+    mac = []
     if level == "tested":
         tools, suites, archives, run = [FIRST], [], [], ["tool"]
     elif reach == "docs":
@@ -56,6 +62,7 @@ def plan(level, reach):
         # the archive that carries it is made on one
         tools, suites, archives = every, every, [FIRST]
         run = ["tool", "suite", "archive", "checks", "docs"]
+        mac = ["suite"]
     else:
         tools, suites, archives = every, every, every
         run = ["tool", "suite", "archive", "checks", "internals", "speed"]
@@ -63,6 +70,11 @@ def plan(level, reach):
         # is asked for before a merge, not at each push
         if level == "all":
             run.append("shadow")
+        mac = ["suite", "archive"]
+    if level != "all":
+        mac = []
+    if mac:
+        run.append("mac")
 
     def rows(targets, parts=None):
         return [dict({"target": t, "os": OS[t]},
@@ -76,6 +88,7 @@ def plan(level, reach):
         "tools": rows(tools or [FIRST]),
         "suites": rows(suites or [FIRST], PARTS),
         "archives": rows(archives or [FIRST]),
+        "mac": " ".join(mac),
         "skip": " ".join(j for j in JOBS if j not in run),
     }
 
@@ -86,26 +99,31 @@ def self_test():
     def expect(level, reach, name, want):
         nonlocal bad
         p = plan(level, reach)
-        got = p[name] if name == "skip" else len(p[name])
+        got = p[name] if name in ("skip", "mac") else len(p[name])
         ok = got == want
         bad += not ok
         print("%s %s %s %s: %s" % ("ok  " if ok else "FAIL", level, reach,
                                    name, got))
     expect("pr", "docs", "skip",
-           "suite archive checks internals shadow speed")
+           "suite archive checks internals shadow speed mac")
     expect("pr", "docs", "tools", 1)
-    expect("pr", "ext", "skip", "internals shadow speed")
+    expect("pr", "ext", "skip", "internals shadow speed mac")
+    expect("pr", "ext", "mac", "")
     expect("pr", "ext", "suites", 2)
-    expect("pr", "full", "skip", "docs shadow")
+    expect("pr", "full", "skip", "docs shadow mac")
     expect("pr", "full", "tools", 1)
     expect("pr", "full", "suites", 2)
     expect("all", "docs", "tools", 1)
-    expect("all", "ext", "tools", 7)
-    expect("all", "ext", "suites", 14)
+    expect("all", "ext", "tools", 6)
+    expect("all", "ext", "mac", "suite")
+    expect("all", "ext", "skip", "internals shadow speed")
+    expect("all", "ext", "suites", 12)
     expect("all", "ext", "archives", 1)
     expect("all", "full", "skip", "docs")
-    expect("all", "full", "suites", 14)
-    expect("all", "full", "archives", 7)
+    expect("all", "full", "suites", 12)
+    expect("all", "full", "archives", 6)
+    expect("all", "full", "mac", "suite archive")
+    expect("all", "docs", "mac", "")
     expect("tested", "full", "skip", " ".join(JOBS[1:]))
     expect("tested", "docs", "tools", 1)
     return bad
