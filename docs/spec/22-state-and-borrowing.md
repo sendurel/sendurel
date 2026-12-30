@@ -274,6 +274,20 @@ par
 - One slice is not lent twice in one call. `copyFrom` of core takes two slices that overlap.
 - A slice is a borrow like any other: no kept function, object or task captures it, and it fills no type variable, as in `[&buf[0..2]]`. The functions of core over a `Seq` do take one, such as `map` and `sum`.
 - It is the one borrow that is bound to a name. `let x = &c`, where `c` is not plain, is an error: write `&c` where the call is.
+- A slice with a name holds its array until the name is used for the last time. Till then the array gets no new value and is not passed in-out, by its own name or as a part of what holds it: the slice would view an array that the place no longer has. An item may still be stored, and the other fields stay free. After the last use the place is free again.
+
+```
+var s = S(Array<Float>(3, fill: 0.5), 0)
+let act = &s.act[0..]
+s.n = 4            // another field
+s.act[1] = 2.0     // an item
+s.act = grown(act)
+// error: `act` is used below
+print(act[0])
+s.act = other      // fine: `act` is done
+```
+
+- A use far below can turn an earlier line into an error, so the message names both lines. The other arms of an `if` or a `match` are not on the way, nor is what follows a `return`. A use in a loop counts for the next round.
 
 **In-out arguments.** A parameter marked `!` is passed in and handed back. The call site repeats the mark, so a change to a variable is always visible where it happens.
 
