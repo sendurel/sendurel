@@ -1,0 +1,1043 @@
+// compiler/check/src/check/bodies.sndl
+// The bodies pass over the unit's own files. It
+// runs in rounds:
+//
+// 1. the types of module values that write none,
+//    read from their values (two rounds);
+// 2. the needs of private functions that write
+//    none, worked out to a fixed point;
+// 3. every body, which gives the messages and the
+//    checked tree.
+
+import sndl/syntax {
+  Arg, Block, DataBody, DataDecl, Decl, Expr, ExprKind, Field, FnDecl,
+  Ident, Param, Params, PatKind, Stmt, StmtKind, TextPart,
+  Type,
+}
+
+/// What the bodies pass gives: the checked
+/// bodies of each own file.
+pub data BodiesOut = (
+  files: List<CFileOut>,
+  checked: Int,
+  // the records of exits and effects, one a body
+  xbodies: List<XBody> = [],
+  // the messages of uniqueness
+  umsgs: List<Diag> = [],
+  // the names whose types are open (B04)
+  open: List<Diag> = [],
+  // what was worked out of the functions that
+  // write none: their needs, and their exits
+  worked: Map<Int, List<Ty>> = [:],
+  exitsOf: Map<Int, List<YExit>> = [:],
+  // the state the bodies read, and the module
+  // values each module value names
+  bx: Option<BX> = None,
+  deps: Map<Int, List<Int>> = [:],
+)
+
+data FileOut = (
+  msgs: List<Diag>,
+  values: List<(Int, Ty)>,
+  worked: List<(Int, List<Ty>)>,
+  deps: List<(Int, List<Int>)>,
+  bodies: List<CBody>,
+  checked: Int,
+  yields: List<(Int, Ty)> = [],
+  exits: List<(Int, List<YExit>)> = [],
+  xbodies: List<XBody> = [],
+  umsgs: List<Diag> = [],
+  // the names whose types are open (B04)
+  open: List<Diag> = [],
+)
+
+fn entryIndex(db: Db): Map<Str, Int> =
+  var out: Map<Str, Int> = [:]
+  for (id, e) in db.entries.indexed
+    if e.file < 0 then continue
+    let k = "{e.file}:{e.at}"
+    if not out.has(k) then out = out with [k: id]
+    // the function made from a test with `@cases`
+    // stands at the place of the test
+    if e.what == WTest then out = out with ["test:{k}": id]
+    // what keeps a fixture stands at a `@uses`
+    if isKeptName(e.name) then
+      out = out with ["kept:{e.file}:{e.name}": id]
+  out
+
+fn lookupAt(index: Map<Str, Int>, fi: Int, at: Int): Int =
+  index.get("{fi}:{at}") orelse -1
+
+/// Whether the needs of a function are
+/// worked out from its body: a private
+/// function that writes no needs and has a
+/// type variable.
+pub fn canWorkOut(e: Entry): Bool =
+  (e.what == WFn or e.what == WTypeFn) and isInner(e)
+    and e.row.needs.isEmpty and e.tvars.any(v => not v.rest)
+
+fn hasCanWork(db: Db, fi: Int): Bool =
+  for e in db.entries
+    if e.file == fi and canWorkOut(e) then return true
+  false
+
+fn hasUntypedValue(db: Db, fi: Int): Bool =
+  for e in db.entries
+    if e.file == fi and (e.what == WValue or e.what == WVar)
+        and not e.hasTarget then return true
+  false
+
+/// Checks the bodies of the unit's own
+/// files. The messages go to `db.diags`.
+pub fn checkBodies(db: !Db): BodiesOut =
+  var own: List<Int> = []
+  for fi in 0..db.files.size
+    if isOwnFile(db, fi) then own .= push(fi)
+  let (bo, msgs) = runBodies(!db, own)
+  for m in msgs
+    db.diags .= push(m)
+  for m in valueCycles(db, bo.deps)
+    db.diags .= push(m)
+  bo
+
+/// The checked bodies of a module, for core:
+/// worked out when first asked and kept. The
+/// messages of a module that is not the
+/// unit's own are dropped; the unit's own
+/// modules give the bodies the check made.
+pub fn moduleBodies(db: !Db, m: Int): List<CFileOut> =
+  if db.modBodies.has(m) then return db.modBodies.get(m) orelse []
+  var files: List<Int> = []
+  for fi in 0..db.files.size
+    if db.files[fi].module == m then files .= push(fi)
+  var out: List<CFileOut> = []
+  if db.mods[m].own and not db.checked.isEmpty then
+    for f in db.checked
+      if files.has(f.file) then out .= push(f)
+  else
+    var copy = db
+    let (bo, msgs) = runBodies(!copy, files)
+    out = bo.files
+    db.worked = mergeWorked(db.worked, bo.worked)
+    db.exitsOf = mergeExits(db.exitsOf, bo.exitsOf)
+    noteFar(!db, copy, m, bo.xbodies)
+  db.modBodies = db.modBodies with [m: out]
+  out
+
+/// The checked bodies and the records of
+/// exits of some files, worked out on a copy
+/// of the table, which it gives back: the
+/// copy may hold more entries. Their
+/// messages are dropped. For X17.
+pub fn bodiesOf(db: Db, files: List<Int>): (Db, BodiesOut) =
+  var copy = db
+  let (bo, msgs) = runBodies(!copy, files)
+  (copy, bo)
+
+fn mergeWorked(a: Map<Int, List<Ty>>, b: Map<Int, List<Ty>>)
+    : Map<Int, List<Ty>> =
+  var out = a
+  for k in b.keys
+    if not out.has(k) then out = out with [k: b.get(k) orelse []]
+  out
+
+fn mergeExits(a: Map<Int, List<YExit>>, b: Map<Int, List<YExit>>)
+    : Map<Int, List<YExit>> =
+  var out = a
+  for k in b.keys
+    if not out.has(k) then out = out with [k: b.get(k) orelse []]
+  out
+
+// The rounds of the bodies pass over some files:
+// the checked bodies and the messages.
+fn runBodies(db: !Db, own: List<Int>): (BodiesOut, List<Diag>) =
+  // the answers the bodies read, all asked now:
+  // the bodies read a copy of the table
+  for m in 0..db.mods.size
+    let _ = typesOf(!db, m)
+    let _ = namesOf(!db, m)
+  for fi in 0..db.files.size
+    let _ = scopeOf(!db, fi)
+  var bx = makeBX(!db)
+  let index = entryIndex(db)
+  bx = bx with (defGoals: defaultGoals(bx, index))
+  var vals: Map<Int, Ty> = [:]
+  for round in 0..2
+    for fi in 0..db.files.size
+      if not hasUntypedValue(db, fi) then continue
+      let out = fileBodies(bx, fi, index, 1)
+      for (id, t) in out.values
+        vals = vals with [id: t]
+    bx = bx with (valueTys: vals)
+  var worked: Map<Int, List<Ty>> = [:]
+  var pass = 0
+  var changed = true
+  while changed and pass < 8
+    changed = false
+    pass += 1
+    for fi in own
+      if not hasCanWork(db, fi) then continue
+      let out = fileBodies(bx, fi, index, 2)
+      for (id, ns) in out.worked
+        let old = worked.get(id) orelse []
+        if ns.size > old.size then
+          worked = worked with [id: ns]
+          changed = true
+    bx = bx with (worked: worked)
+  // what the private functions that write no needs
+  // yield, and their exits, to a fixed point
+  var ys: Map<Int, Ty> = [:]
+  var none: Set<Int> = Set([])
+  var xo: Map<Int, List<YExit>> = [:]
+  var ychanged = true
+  while ychanged
+    ychanged = false
+    for fi in own
+      let out = fileBodies(bx, fi, index, 4)
+      for (id, xs) in out.exits
+        let old = xo.get(id) orelse []
+        if xs.size > old.size then
+          xo = xo with [id: xs]
+          ychanged = true
+      for (id, t) in out.yields
+        if t is YUnit then
+          if not none.has(id) then none = none.add(id)
+        else if not ys.has(id) then
+          ys = ys with [id: t]
+          ychanged = true
+    bx = bx with (yieldsOf: ys, noYields: none, exitsOf: xo)
+  var files: List<CFileOut> = []
+  var deps: Map<Int, List<Int>> = [:]
+  var checked = 0
+  var xbodies: List<XBody> = []
+  var umsgs: List<Diag> = []
+  var msgs: List<Diag> = []
+  var open: List<Diag> = []
+  for fi in own
+    let out = fileBodies(bx, fi, index, 3)
+    for (id, refs) in out.deps
+      deps = deps with [id: refs]
+    msgs = msgs + out.msgs
+    open = open + out.open
+    files .= push(CFileOut(fi, out.bodies))
+    xbodies = xbodies + out.xbodies
+    umsgs = umsgs + out.umsgs
+    checked += out.checked
+  (BodiesOut(files, checked, xbodies: xbodies, umsgs: umsgs,
+    open: open,
+    worked: bx.worked, exitsOf: bx.exitsOf, bx: Some(bx), deps: deps), msgs)
+
+fn hasGenericDefault(e: Entry): Bool =
+  (e.what == WFn or e.what == WTypeFn) and e.file >= 0
+    and e.tvars.any(v => not v.rest) and e.params.any(p => p.hasDefault)
+
+// The goals the defaults of a generic function's
+// parameters need, asked again at each call that
+// leaves the parameter out.
+fn defaultGoals(bx: BX, index: Map<Str, Int>): Map<Int, List<DefGoal>> =
+  var files: List<Int> = []
+  for e in bx.db.entries
+    if hasGenericDefault(e) and not files.has(e.file) then
+      files .= push(e.file)
+  var out: Map<Int, List<DefGoal>> = [:]
+  for fi in files
+    let mod = bx.db.files[fi].module
+    var db = bx.db
+    let values = fileValues(!db, fi)
+    let cases = fileCases(!db, fi)
+    for d in bx.db.files[fi].tree.decls
+      match d
+        DFn(f) =>
+          let id = lookupAt(index, fi, f.name.range.start)
+          if id < 0 then continue
+          let e = bx.db.entries[id]
+          if not hasGenericDefault(e) then continue
+          var ev = newEnv(fi, mod, values, cases)
+          let gs = paramDefaultGoals(bx, !ev, id, f.params)
+          if not gs.isEmpty then out = out with [id: gs]
+        _ => ()
+  out
+
+fn paramDefaultGoals(bx: BX, ev: !Env, id: Int, ps: Params)
+    : List<DefGoal> =
+  let e = bx.db.entries[id]
+  ev.tvs = e.tvars
+  ev.needs = e.row.needs
+  ev.entry = id
+  ev.canWork = true
+  var gs: List<DefGoal> = []
+  for (i, p) in ps.items.indexed
+    var t: Ty = if i < e.params.size then e.params[i].ty else YHole
+    match p
+      PlainParam(pr, name, rest, type, typeAt, def, defAt) =>
+        t = unInOut(t)
+        if def is Some(dv) then
+          ev.worked = []
+          let _ = exprB(bx, !ev, dv, Checked(t))
+          var goals: List<Ty> = []
+          for w in ev.worked
+            let z = zonk(ev, w)
+            if not hasFreeSlot(ev, z) and not hasHole(z) then
+              goals .= push(z)
+          if not goals.isEmpty then gs .= push(DefGoal(i, goals))
+        if rest then t = listOf(bx, t)
+        bind(!ev, name.text, t, 2, name.range.start)
+      _ => ()
+  gs
+
+fn reaches(deps: Map<Int, List<Int>>, from: Int, to: Int): Bool =
+  var seen: List<Int> = []
+  var todo = [from]
+  while not todo.isEmpty
+    let v = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    if v == to then return true
+    if seen.has(v) then continue
+    seen .= push(v)
+    todo = todo + (deps.get(v) orelse [])
+  false
+
+// B24: module values that name each other in a
+// cycle.
+fn valueCycles(db: Db, deps: Map<Int, List<Int>>): List<Diag> =
+  var out: List<Diag> = []
+  var done: Set<Int> = Set([])
+  let ids = deps.keys.sort
+  for id in ids
+    if done.has(id) then continue
+    var seen: List<Int> = []
+    var todo = deps.get(id) orelse []
+    var found = false
+    while not todo.isEmpty and not found
+      let v = todo[todo.size - 1]
+      todo = todo.take(todo.size - 1)
+      if v == id then found = true
+      else if not seen.has(v) then
+        seen .= push(v)
+        todo = todo + (deps.get(v) orelse [])
+    if found then
+      let e = db.entries[id]
+      var ev = newEnv(e.file, e.module, [:], [:])
+      bmsg(!ev, e.at, "B24", "the module value {q(e.name)} names itself "
+        + "through module values: a cycle")
+      out = out + ev.msgs
+      done = done.add(id)
+      for v in seen
+        if reaches(deps, v, id) then done = done.add(v)
+  out
+
+fn fileBodies(bx: BX, fi: Int, index: Map<Str, Int>, mode: Int)
+    : FileOut =
+  var db = bx.db
+  let values = fileValues(!db, fi)
+  let cases = fileCases(!db, fi)
+  var out = FileOut([], [], [], [], [], 0)
+  for d in bx.db.files[fi].tree.decls
+    declBody(bx, fi, index, values, cases, d, mode, !out)
+  out
+
+fn declBody(bx: BX, fi: Int, index: Map<Str, Int>,
+            values: Map<Str, List<Int>>, cases: Map<Str, List<Int>>,
+            d: Decl, mode: Int, out: !FileOut) =
+  let mod = bx.db.files[fi].module
+  match d
+    DFn(f) =>
+      if f.body is None then return
+      let id = lookupAt(index, fi, f.name.range.start)
+      if id < 0 or mode == 1 then return
+      let e = bx.db.entries[id]
+      if mode == 2 and not canWorkOut(e) then return
+      if mode == 4 and not effectsWorkedOut(bx, id) then return
+      var ev = newEnv(fi, mod, values, cases)
+      let (ps, b) = fnBody(bx, !ev, id, f)
+      finish(bx, ev, id, mode, !out, e.at, ps, b)
+    DGiven(g) =>
+      if mode != 3 or g.hole then return
+      let id = lookupAt(index, fi, g.iface.range.start)
+      if id < 0 then return
+      let e = bx.db.entries[id]
+      var ev = newEnv(fi, mod, values, cases)
+      ev.tvs = e.tvars
+      ev.needs = e.row.needs
+      ev.entry = id
+      ev.inBody = true
+      var stmts: List<CStmt> = []
+      if g.value is Some(v) then
+        let m0 = ev.slots.size
+        let c = exprB(bx, !ev, v, Found)
+        endStmt(bx, !ev, m0, YHole, v.range.start)
+        if e.what == WProvider then
+          providerFits(bx, !ev, c.ty, e.target, v.range.start)
+        else fitTo(bx, !ev, c.ty, e.target, v.range.start)
+        stmts .= push(CStmt(v.range, SKExpr(c)))
+      else
+        for cc in givenBody(bx, !ev, id, g.clauses, g.iface.range.start)
+          stmts .= push(CStmt(cc.range, SKClause(cc)))
+        // no statement stands around the clauses
+        endStmt(bx, !ev, 0, YHole, g.range.start)
+      finish(bx, ev, id, mode, !out, e.at, [], CBlock(g.range, stmts,
+        YUnit))
+    DCodata(c) =>
+      if mode != 3 then return
+      for m in c.members
+        if m.default is Some(b) then
+          let id = lookupAt(index, fi, m.name.range.start)
+          if id < 0 then continue
+          var ev = newEnv(fi, mod, values, cases)
+          let (ps, cb) = memberDefault(bx, !ev, id, m.params, b)
+          finish(bx, ev, id, mode, !out, m.name.range.start, ps, cb)
+        else if hasParamDefault(m.params) then
+          // an operation with a default for a parameter
+          // and no body: each default is checked, and
+          // its record runs at each call that leaves
+          // it out (Effects and providers)
+          let id = lookupAt(index, fi, m.name.range.start)
+          if id < 0 then continue
+          var ev = newEnv(fi, mod, values, cases)
+          let ps = opDefaults(bx, !ev, id, m.params)
+          finish(bx, ev, id, mode, !out, m.name.range.start, ps,
+            CBlock(m.range, [], YUnit))
+    DData(x) =>
+      if mode != 3 then return
+      match x.body
+        DRefine(at, type, pred) =>
+          let id = lookupAt(index, fi, x.name.range.start)
+          if id < 0 then return
+          predicateB(bx, fi, mod, values, cases, id, type, pred, at, mode,
+            !out)
+        _ => fieldDefaults(bx, fi, mod, index, values, cases, x, !out)
+    DAlias(a) =>
+      if mode != 3 then return
+      if a.cond is Some(pred) then
+        let id = lookupAt(index, fi, a.name.range.start)
+        if id < 0 then return
+        predicateB(bx, fi, mod, values, cases, id, a.type, pred,
+          a.type.range.start, mode, !out)
+    DLet(h, s) =>
+      if mode == 2 or mode == 4 then return
+      letBody(bx, fi, mod, index, values, cases, s, mode, !out)
+    DTest(t) =>
+      if mode != 3 then return
+      var ev = newEnv(fi, mod, values, cases)
+      ev.inBody = true
+      ev.inTest = true
+      let root = xFrame(ev, 0)
+      xSet(!ev, 0, root with (at: t.name.range.start))
+      let ps = bindParams(bx, !ev, t.params, [])
+      var block = CBlock(t.body.range, [], YUnit)
+      var done = false
+      match t.body.kind
+        EBraces(bps, single, b) =>
+          if bps.items.isEmpty then
+            let id = index.get("test:{fi}:{t.name.range.start}") orelse -1
+            let fs = bx.db.fixtures.get(id) orelse []
+            block = blockB(bx, !ev, withFixtures(bx.db, fs, b), Found)
+            done = true
+        _ => ()
+      if not done then
+        let m0 = ev.slots.size
+        let c = exprB(bx, !ev, t.body, Found)
+        endStmt(bx, !ev, m0, c.ty, t.body.range.start)
+        block = CBlock(t.body.range, [CStmt(t.body.range, SKExpr(c))], c.ty)
+      finish(bx, ev, -1, mode, !out, t.name.range.start, ps, block)
+    _ => ()
+
+// The condition of a refinement or of an alias: a
+// body with the one parameter `it`.
+fn predicateB(bx: BX, fi: Int, mod: Int, values: Map<Str, List<Int>>,
+              cases: Map<Str, List<Int>>, id: Int, type: Type, pred: Expr,
+              at: Int, mode: Int, out: !FileOut) =
+  var ev = newEnv(fi, mod, values, cases)
+  ev.tvs = bx.db.entries[id].tvars
+  ev.inBody = true
+  let bt = resolveTy(bx, !ev, type)
+  bind(!ev, "it", bt, 0, at)
+  let m0 = ev.slots.size
+  let c = exprB(bx, !ev, pred, Checked(bx.boolTy))
+  endStmt(bx, !ev, m0, c.ty, pred.range.start)
+  finish(bx, ev, id, mode, !out, bx.db.entries[id].at,
+    [CParam("it", bt, at)], CBlock(pred.range,
+      [CStmt(pred.range, SKExpr(c))], c.ty))
+
+// The defaults of the fields of a case: each is
+// checked against its field, with the fields before
+// it in scope. The case gets a body with no block,
+// whose params are its fields with their defaults.
+fn fieldDefaults(bx: BX, fi: Int, mod: Int, index: Map<Str, Int>,
+                 values: Map<Str, List<Int>>, cases: Map<Str, List<Int>>,
+                 x: DataDecl, out: !FileOut) =
+  let did = lookupAt(index, fi, x.name.range.start)
+  if did < 0 then return
+  var groups: List<(Str, List<Field>)> = []
+  match x.body
+    DCases(at, cs) =>
+      for c in cs
+        if c.fields is Some(fs) then groups .= push((c.name.text, fs))
+    DSingle(at, c) =>
+      if c.fields is Some(fs) then groups .= push((c.name.text, fs))
+    DRecord(at, fs) => groups .= push((x.name.text, fs))
+    _ => ()
+  for (cname, fs) in groups
+    if not fs.any(f => f.default is Some(_)) then continue
+    var cid = -1
+    for k in bx.db.entries[did].kids
+      if bx.db.entries[k].name == cname and cid < 0 then cid = k
+    if cid < 0 then continue
+    var ev = newEnv(fi, mod, values, cases)
+    ev.tvs = bx.db.entries[did].tvars
+    ev.inBody = true
+    var ps: List<CParam> = []
+    for (j, f) in fs.indexed
+      let ft = resolveTy(bx, !ev, f.type)
+      var dflt: Option<CExpr> = None
+      if f.default is Some(dx) then
+        let m0 = ev.slots.size
+        let c = exprB(bx, !ev, dx, Checked(ft))
+        endStmt(bx, !ev, m0, c.ty, dx.range.start)
+        dflt = Some(c)
+      let n = match f.name
+        Some(id) => id.text
+        None => "_{j}"
+      if f.name is Some(id) then bind(!ev, id.text, ft, 0, f.range.start)
+      ps .= push(CParam(n, ft, f.range.start, dflt: dflt))
+    for m in ev.msgs
+      if m.message.rule.startsWith("U") then out.umsgs .= push(m)
+      else out.msgs .= push(m)
+    out.msgs = out.msgs + needMsgs(ev) + markMsgs(bx, ev)
+    var zps: List<CParam> = []
+    for p in ps
+      zps .= push(zonkParam(ev, p))
+    out.bodies .= push(CBody(cid, fi, x.range.start, zps,
+      CBlock(x.range, [], YUnit)))
+    out.xbodies .= push(xBody(!ev, -1, x.range.start) with (part: true))
+
+fn finish(bx: BX, ev0: Env, id: Int, mode: Int, out: !FileOut, at: Int,
+          ps: List<CParam>, b: CBlock) =
+  var ev = ev0
+  settleVals(bx, !ev, 0, at, true)
+  if mode == 4 then
+    if id < 0 then return
+    if exitsWorked(bx.db.entries[id]) then
+      var xs: List<YExit> = []
+      for x in ev.exitOut
+        let t = if x.ty is Some(v) then Some(zonk(ev, v)) else None
+        var skip = false
+        if t is Some(v) then
+          if hasHole(v) or hasFreeSlot(ev, v) then skip = true
+        if skip then continue
+        var at2 = -1
+        for (i, y) in xs.indexed
+          if y.name == x.name then at2 = i
+        if at2 < 0 then xs .= push(x with (ty: t))
+        else if xs[at2].ty is None and t is Some(_) then
+          xs = xs with [at2: x with (ty: t)]
+      if not xs.isEmpty then out.exits .= push((id, xs))
+    var found: Ty = YHole
+    for t in ev.yieldOut
+      let z = zonk(ev, t)
+      if found is YHole and not hasHole(z) and not hasFreeSlot(ev, z) then
+        found = z
+    if not (found is YHole) then out.yields .= push((id, found))
+    else if ev.yieldOut.isEmpty and ev.workedCalls == 0
+        and yieldsNothing(bx.db.entries[id]) then
+      out.yields .= push((id, YUnit))
+    return
+  if mode == 2 then
+    if id >= 0 and not ev.worked.isEmpty then
+      out.worked .= push((id, ev.worked))
+    return
+  litsFit(bx, !ev)
+  // the messages of uniqueness are kept apart: they
+  // are given at the last stop only
+  for m in ev.msgs
+    if m.message.rule.startsWith("U") then out.umsgs .= push(m)
+    else out.msgs .= push(m)
+  out.msgs = out.msgs + needMsgs(ev) + markMsgs(bx, ev)
+  out.open = out.open + openMsgs(bx, ev)
+  out.checked += 1
+  var zps: List<CParam> = []
+  for p in ps
+    zps .= push(zonkParam(ev, p))
+  out.bodies .= push(CBody(id, ev.fi, at, zps, zonkBlock(ev, b)))
+  var xe = ev
+  let xat = if id >= 0 then bx.db.entries[id].at else -1
+  out.xbodies .= push(xBody(!xe, id, xat))
+  // uniqueness, inside this body only
+  let uname = if id >= 0 then bx.db.entries[id].name else "the body"
+  let uo = uniqueOut(bx, !xe, uname)
+  out.umsgs = out.umsgs + uo.msgs
+  let nb = out.bodies.size - 1
+  out.bodies = out.bodies with [nb: out.bodies[nb] with (moves: uo.moves)]
+  // the uses that hold a pinned value, for U17
+  let lx = out.xbodies.size - 1
+  let waits = uo.waits
+    + heldTemps(bx, xe, out.bodies[nb].block, out.xbodies[lx], uo.waits)
+  if not (uo.pins.isEmpty and waits.isEmpty) then
+    out.xbodies = out.xbodies with [lx: out.xbodies[lx] with (pins: uo.pins,
+      waits: waits)]
+  if not uo.owned.isEmpty then
+    let nx = out.xbodies.size - 1
+    out.xbodies = out.xbodies with [nx: out.xbodies[nx] with (owned:
+      uo.owned)]
+  // the clauses of a provider with state, for X18
+  if not uo.stateful.isEmpty then
+    let nx = out.xbodies.size - 1
+    out.xbodies = out.xbodies with [nx: out.xbodies[nx] with (stateful:
+      uo.stateful)]
+
+// B04: a name whose type is still open when the
+// body ends. What the program does with its value
+// depends on the type, so it can't be built.
+fn openMsgs(bx: BX, ev: Env): List<Diag> =
+  var e2 = ev
+  e2.msgs = []
+  for l in ev.ur.locals
+    if l.name == "self" then continue
+    let t = zonk(ev, l.ty)
+    // a number nothing else fixes has a default
+    let open = freeSlots(ev, t).any(s => numericOf(ev, slotTy(s)) == 0)
+    if hasHole(t) or open then
+      bmsg(!e2, l.at, "B04", "nothing fixes the type of {q(l.name)}, found "
+        + "{q(showTy(bx, ev, t))}")
+  e2.msgs
+
+// B51: a mark `!` that is not the one of an
+// argument for an in-out parameter, or that stands
+// before what is no place. It is known only when
+// the body ends, since the arguments of a call are
+// read before its function is chosen.
+fn markMsgs(bx: BX, ev: Env): List<Diag> =
+  var taken: List<Int> = []
+  for e in ev.ur.evs
+    if e.k == 79 then taken .= push(e.at)
+  var said: List<Int> = []
+  var e2 = ev
+  e2.msgs = []
+  for e in ev.ur.evs
+    if e.k != 78 or said.has(e.at) then continue
+    let mine = taken.has(e.at)
+    if mine and e.a == 1 then continue
+    said .= push(e.at)
+    let isBool = match expand(bx.db, stripMarks(zonk(ev, e.ty)))
+      YNamed(ref, _, _, _) => ref == coreRefB(bx, "Bool")
+      _ => false
+    bmsg(!e2, e.at, "B51", if mine then "an in-out argument is a `var` or "
+      + "an in-out parameter, or a field or an item of one: the write "
+      + "to this one is lost"
+      else if isBool then "`!` marks an argument that is passed in-out, "
+      + "and is not the word for \"not\": write `not`"
+      else "`!` marks an argument for a parameter that is written with "
+      + "`!`, and this is none: leave the mark out")
+  e2.msgs
+
+// B06: the goals of one place that the function's
+// needs do not answer, in one message.
+fn needMsgs(ev: Env): List<Diag> =
+  var ats: List<Int> = []
+  for m in ev.missingNeeds
+    if not ats.has(m.at) then ats .= push(m.at)
+  var e2 = ev
+  e2.msgs = []
+  for at in ats
+    var texts: List<Str> = []
+    for m in ev.missingNeeds
+      if m.at == at and not texts.has(m.text) then texts .= push(m.text)
+    let shown = texts.map(t => q(t)).join(", ")
+    bmsg(!e2, at, "B06", "no given is known for {shown}: add `needs "
+      + "{texts.join(", ")}` to the function")
+  e2.msgs
+
+/// Binds the parameters of a function; a
+/// default is checked against its parameter.
+fn bindParams(bx: BX, ev: !Env, ps: Params, infos: List<PInfo>)
+    : List<CParam> =
+  var out: List<CParam> = []
+  for (i, p) in ps.items.indexed
+    var t: Ty = if i < infos.size then infos[i].ty else YHole
+    match p
+      PlainParam(pr, name, rest, type, typeAt, def, defAt) =>
+        if i >= infos.size and type is Some(tt) then
+          t = resolveTy(bx, !ev, tt)
+        var kind = 2
+        match t
+          YInOut(inner) =>
+            t = inner
+            kind = 3
+          _ => ()
+        var dflt: Option<CExpr> = None
+        if def is Some(dv) then
+          let saved = ev.canWork
+          let savedW = ev.worked
+          ev.canWork = true
+          let xf = xOpen(!ev, 12, dv.range.start)
+          xSet(!ev, xf, xFrame(ev, xf) with (ref: i))
+          let m0 = ev.slots.size
+          let c = exprB(bx, !ev, dv, Checked(t))
+          // as an argument for the parameter
+          if isBorrowTy(t) then uKeep(!ev, dv, 1)
+          endStmt(bx, !ev, m0, c.ty, dv.range.start)
+          if i < infos.size then
+            let why = condWhy(bx.db, infos[i], c)
+            if why != "" then bmsg(!ev, dv.range.start, "B52", why)
+          dflt = Some(c)
+          xClose(!ev, xf)
+          ev.canWork = saved
+          ev.worked = savedW
+        if rest then t = listOf(bx, t)
+        bind(!ev, name.text, t, kind, name.range.start)
+        var goals: List<Ty> = []
+        if ev.entry >= 0 then
+          for dg in bx.defGoals.get(ev.entry) orelse []
+            if dg.param == i then goals = dg.goals
+        out .= push(CParam(name.text, t, name.range.start, dflt: dflt,
+          goals: goals))
+      PatternParam(pr, pat) =>
+        let cp = bindPat(bx, !ev, pat, t, false)
+        fitsAll(bx, !ev, pat, t)
+        out .= push(CParam("", t, pr.start, pat: Some(cp)))
+  out
+
+fn fnBody(bx: BX, ev: !Env, id: Int, f: FnDecl, work: Bool = false)
+    : (List<CParam>, CBlock) =
+  let e = bx.db.entries[id]
+  ev.tvs = e.tvars
+  ev.needs = e.row.needs
+  ev.canWork = work or canWorkOut(e)
+  ev.worked = bx.worked.get(id) orelse []
+  ev.entry = id
+  ev.result = if e.hasResult then e.result else YUnit
+  ev.hasResult = e.hasResult
+  ev.exits = e.row.exits
+  ev.inBody = true
+  let ps = bindParams(bx, !ev, f.params, e.params)
+  xMarkParams(!ev, e.params)
+  let w: Want = if e.hasResult then Checked(e.result) else Discard("B16")
+  let body = f.body.get orelse Block(f.range, [])
+  (ps, blockB(bx, !ev, body, w))
+
+fn memberDefault(bx: BX, ev: !Env, id: Int, params: Option<Params>,
+                 b: Block): (List<CParam>, CBlock) =
+  let me = bx.db.entries[id]
+  let pe = bx.db.entries[me.parent]
+  ev.tvs = pe.tvars + me.tvars
+  var vars: List<Ty> = []
+  for v in varNames(pe)
+    vars .= push(YVar(v, false))
+  let self = YNamed(me.parent, vars, pe.arrow, emptyRow())
+  ev.needs = [self] + me.row.needs
+  ev.entry = id
+  ev.result = if me.hasResult then me.result else YUnit
+  ev.hasResult = me.hasResult
+  ev.exits = me.row.exits
+  ev.inBody = true
+  let sig = sigOf(bx, id)
+  var ps: List<CParam> = []
+  if params is Some(xs) then ps = bindParams(bx, !ev, xs, sig.params)
+  ev.selfTy .= push(self)
+  ev.selfUid .= push(uBind(!ev, "self", YBorrow(self), 2, 0))
+  let w: Want = if me.hasResult then Checked(me.result) else Found
+  (ps, blockB(bx, !ev, b, w))
+
+fn hasParamDefault(params: Option<Params>): Bool =
+  if params is Some(xs) then
+    for p in xs.items
+      match p
+        PlainParam(pr, name, rest, type, typeAt, def, defAt) =>
+          if def is Some(_) then return true
+        _ => ()
+  false
+
+// The defaults of the parameters of an operation
+// with no body, checked against their types; a
+// default may name an earlier parameter.
+fn opDefaults(bx: BX, ev: !Env, id: Int, params: Option<Params>)
+    : List<CParam> =
+  let me = bx.db.entries[id]
+  let pe = bx.db.entries[me.parent]
+  ev.tvs = pe.tvars + me.tvars
+  ev.needs = me.row.needs
+  ev.entry = id
+  ev.inBody = true
+  let sig = sigOf(bx, id)
+  if params is Some(xs) then bindParams(bx, !ev, xs, sig.params) else []
+
+fn letBody(bx: BX, fi: Int, mod: Int, index: Map<Str, Int>,
+           values: Map<Str, List<Int>>, cases: Map<Str, List<Int>>,
+           s: Stmt, mode: Int, out: !FileOut) =
+  var at = -1
+  var value = Expr(s.range, EMissing)
+  var typed = false
+  // the entry of what keeps a fixture, or -1
+  var fixture = -1
+  match s.kind
+    SLet(pat, type, typeAt, v) =>
+      match pat.kind
+        PName(n) =>
+          at = n.range.start
+          fixture = index.get("kept:{fi}:{n.text}") orelse -1
+        _ => at = s.range.start
+      value = v
+      typed = type is Some(_)
+    SVar(n, type, typeAt, v) =>
+      at = n.range.start
+      value = v
+      typed = type is Some(_)
+    _ => return
+  let id = if fixture >= 0 then fixture else lookupAt(index, fi, at)
+  if id < 0 then return
+  let e = bx.db.entries[id]
+  if mode == 1 and (typed or fixture >= 0) then return
+  var ev = newEnv(fi, mod, values, cases)
+  ev.inBody = true
+  ev.inValue = true
+  let c = if e.hasTarget then exprB(bx, !ev, value, Checked(e.target))
+    else exprB(bx, !ev, value, Found)
+  endStmt(bx, !ev, 0, YHole, value.range.start)
+  if mode == 1 then
+    let z = zonk(ev, c.ty)
+    if not hasHole(z) and not hasFreeSlot(ev, z) then
+      out.values .= push((id, z))
+    return
+  // a fixture that is kept is made by a call
+  let refs: List<Int> = if fixture >= 0 then []
+    else valueRules(bx, !ev, id, value)
+  out.deps .= push((id, refs))
+  // a value written with none, which the compiler
+  // supplies: for core, the form `builtin`
+  let c2 = if value.kind is EMissing
+    then CExpr(c.range, e.target, KForm("builtin", [], [])) else c
+  finish(bx, ev, id, mode, !out, e.at, [], CBlock(value.range,
+    [CStmt(value.range, SKExpr(c2))], c2.ty))
+
+// B24: a module value calls no function.
+fn valueRules(bx: BX, ev: !Env, id: Int, value: Expr): List<Int> =
+  var vw = VW([], -1, "")
+  vwalk(value, !vw)
+  let calls = ev.valueCallAt >= 0
+  if calls and (vw.callAt < 0 or ev.valueCallAt < vw.callAt) then
+    vw.callAt = ev.valueCallAt
+    vw.callName = ev.valueCallName
+  if vw.callAt >= 0 then
+    bmsg(!ev, vw.callAt, "B24", "a module value calls no function, "
+      + "and this one calls {q(vw.callName)}: make it a function, or "
+      + "compute it in a `comptime` block")
+  valueRefs(bx, bx.db.entries[id].module, vw.names)
+
+fn valueRefs(bx: BX, mod: Int, names: List<Str>): List<Int> =
+  var out: List<Int> = []
+  let ns = bx.db.names.get(mod) orelse [:]
+  for n in names
+    for id in ns.get(n) orelse []
+      let w = bx.db.entries[id].what
+      if (w == WValue or w == WVar) and not out.has(id) then
+        out .= push(id)
+  out
+
+data VW = (names: List<Str>, callAt: Int, callName: Str)
+
+/// Whether a module value may call a function of
+/// core: one that the compiler answers.
+pub fn allowedInValue(n: Str): Bool =
+  n == "embed" or n == "embedHash" or n == "embedDir" or n == "callSite"
+    or n == "nameOf"
+
+fn vwalkArgs(args: List<Arg>, vw: !VW) =
+  for a in args
+    match a
+      Positional(x) => vwalk(x, !vw)
+      Named(_, _, x) => vwalk(x, !vw)
+      Spread(_, x) => vwalk(x, !vw)
+
+fn vcallee(n: Ident, vw: !VW) =
+  if not isUpper(n.text) and not allowedInValue(n.text) and vw.callAt < 0
+      then
+    vw.callAt = n.range.start
+    vw.callName = n.text
+
+fn vwalk(e: Expr, vw: !VW) =
+  match e.kind
+    EName(name) =>
+      if not vw.names.has(name.text) then vw.names .= push(name.text)
+    ECall(callee, args, hasArgs, blocks) =>
+      match callee.kind
+        EName(name) => vcallee(name, !vw)
+        ETypeApp(name, targs, targsAt) => vcallee(name, !vw)
+        _ => vwalk(callee, !vw)
+      vwalkArgs(args, !vw)
+    EDotCall(dotAt, recv, name, targs, targsAt, args, hasArgs, blocks) =>
+      if not isUpper(name.text) and vw.callAt < 0 then
+        vw.callAt = name.range.start
+        vw.callName = name.text
+      vwalk(recv, !vw)
+      vwalkArgs(args, !vw)
+    EParen(x) => vwalk(x, !vw)
+    ETuple(xs) =>
+      for x in xs
+        vwalk(x, !vw)
+    EList(xs) =>
+      for x in xs
+        vwalk(x, !vw)
+    EMap(xs) =>
+      for x in xs
+        vwalk(x, !vw)
+    EPair(k, v) =>
+      vwalk(k, !vw)
+      vwalk(v, !vw)
+    EBinary(op, opAt, l, r) =>
+      vwalk(l, !vw)
+      vwalk(r, !vw)
+    EChain(ops, opAt, xs) =>
+      for x in xs
+        vwalk(x, !vw)
+    EUnary(op, x) => vwalk(x, !vw)
+    EDot(dotAt, recv, name, targs, targsAt) => vwalk(recv, !vw)
+    EIndex(at, recv, ix) =>
+      vwalk(recv, !vw)
+      vwalk(ix, !vw)
+    EText(quoting, parts) =>
+      for p in parts
+        match p
+          Insert(_, x, spec) => vwalk(x, !vw)
+          _ => ()
+    EUpdate(at, recv, what) =>
+      vwalk(recv, !vw)
+      vwalk(what, !vw)
+    EFieldSets(sets) =>
+      for fs in sets
+        vwalk(fs.value, !vw)
+    _ => ()
+
+// ---- the checked tree, zonked ----
+
+fn zonkBlock(ev: Env, b: CBlock): CBlock =
+  var ss: List<CStmt> = []
+  for s in b.stmts
+    ss .= push(zonkStmt(ev, s))
+  CBlock(b.range, ss, zonk(ev, b.ty))
+
+fn zonkOptB(ev: Env, b: Option<CBlock>): Option<CBlock> =
+  if b is Some(x) then Some(zonkBlock(ev, x)) else None
+
+fn zonkParam(ev: Env, p: CParam): CParam =
+  let pat: Option<CPat> = if p.pat is Some(x) then Some(zonkPat(ev, x))
+    else None
+  let d: Option<CExpr> = if p.dflt is Some(x) then Some(zonkExpr(ev, x))
+    else None
+  p with (ty: zonk(ev, p.ty), pat: pat, dflt: d)
+
+fn zonkClause(ev: Env, c: CClause): CClause =
+  c with (params: c.params.map(p => zonkParam(ev, p)),
+    body: zonkBlock(ev, c.body))
+
+fn zonkOn(ev: Env, c: COn): COn =
+  let pat: Option<CPat> = if c.pat is Some(x) then Some(zonkPat(ev, x))
+    else None
+  c with (pat: pat, body: zonkBlock(ev, c.body))
+
+fn zonkOpt(ev: Env, c: Option<CExpr>): Option<CExpr> =
+  if c is Some(x) then Some(zonkExpr(ev, x)) else None
+
+fn zonkStmt(ev: Env, s: CStmt): CStmt =
+  let k = match s.kind
+    SKExpr(v) => SKExpr(zonkExpr(ev, v))
+    SKLet(p, v) => SKLet(zonkPat(ev, p), zonkExpr(ev, v))
+    SKVar(n, t, v) => SKVar(n, zonk(ev, t), zonkExpr(ev, v))
+    SKAssign(op, t, v) => SKAssign(op, zonkExpr(ev, t), zonkExpr(ev, v))
+    SKFn(n, ps, b) =>
+      SKFn(n, ps.map(p => zonkParam(ev, p)), zonkBlock(ev, b))
+    SKForm(w, parts, bs) =>
+      SKForm(w, zonkAll(ev, parts), bs.map(b => zonkBlock(ev, b)))
+    SKUse(p, v) => SKUse(zonkPat(ev, p), zonkExpr(ev, v))
+    SKWith(t, p, b) => SKWith(zonk(ev, t), zonkExpr(ev, p), zonkOptB(ev, b))
+    SKClause(c) => SKClause(zonkClause(ev, c))
+    SKOn(c) => SKOn(zonkOn(ev, c))
+    SKHole => SKHole
+  CStmt(s.range, k)
+
+fn zonkAll(ev: Env, xs: List<CExpr>): List<CExpr> =
+  var out: List<CExpr> = []
+  for x in xs
+    out .= push(zonkExpr(ev, x))
+  out
+
+fn zonkGiven(ev: Env, g: CGiven): CGiven =
+  var subs: List<CGiven> = []
+  for x in g.subs
+    subs .= push(zonkGiven(ev, x))
+  g with (goal: zonk(ev, g.goal), subs: subs, tys: g.tys.map(t => zonk(ev, t)))
+
+fn zonkExpr(ev: Env, c: CExpr): CExpr =
+  let k = match c.kind
+    KText(ps, xs, ss, gs) =>
+      KText(ps, zonkAll(ev, xs), ss, gs.map(g => zonkGiven(ev, g)))
+    KTuple(xs) => KTuple(zonkAll(ev, xs))
+    KList(xs) => KList(zonkAll(ev, xs))
+    KMap(xs) => KMap(zonkAll(ev, xs))
+    KPair(a, b) => KPair(zonkExpr(ev, a), zonkExpr(ev, b))
+    KCall(callee, args, ps) => KCall(zonkOpt(ev, callee), zonkAll(ev, args),
+      ps)
+    KField(r, n) => KField(zonkExpr(ev, r), n)
+    KIndex(r, i) => KIndex(zonkExpr(ev, r), zonkExpr(ev, i))
+    KOp(op, xs) => KOp(op, zonkAll(ev, xs))
+    KLambda(ps, b, br) =>
+      KLambda(ps.map(p => zonkParam(ev, p)), zonkBlock(ev, b), br)
+    KIf(cnd, t, e) => KIf(zonkExpr(ev, cnd), zonkBlock(ev, t), zonkOpt(ev, e))
+    KMatch(s, arms) =>
+      var as2: List<CArm> = []
+      for a in arms
+        as2 .= push(CArm(a.range, zonkPat(ev, a.pat), zonkOpt(ev, a.guard),
+          zonkBlock(ev, a.body)))
+      KMatch(zonkExpr(ev, s), as2)
+    KFor(p, it, b) => KFor(zonkPat(ev, p), zonkExpr(ev, it), zonkBlock(ev, b))
+    KWhile(cnd, b) => KWhile(zonkExpr(ev, cnd), zonkBlock(ev, b))
+    KLoop(b) => KLoop(zonkBlock(ev, b))
+    KJump(w, v) => KJump(w, zonkOpt(ev, v))
+    KBlock(b) => KBlock(zonkBlock(ev, b))
+    KIs(s, p) => KIs(zonkExpr(ev, s), zonkPat(ev, p))
+    KForm(w, parts, bs) =>
+      KForm(w, zonkAll(ev, parts), bs.map(b => zonkBlock(ev, b)))
+    KOrElse(s, f) => KOrElse(zonkExpr(ev, s), zonkExpr(ev, f))
+    KSelect(arms) =>
+      var as3: List<CSelectArm> = []
+      for a in arms
+        let p2: Option<CPat> = if a.pat is Some(x) then Some(zonkPat(ev, x))
+          else None
+        as3 .= push(CSelectArm(a.range, a.word, zonkExpr(ev, a.op),
+          zonkOpt(ev, a.fallback), zonkOpt(ev, a.guard), p2,
+          zonkBlock(ev, a.body)))
+      KSelect(as3)
+    KOn(s, cs) => KOn(zonkExpr(ev, s), cs.map(x => zonkOn(ev, x)))
+    KHandle(s, ops, d, ons) =>
+      let d2: Option<COn> = if d is Some(x) then Some(zonkOn(ev, x)) else None
+      KHandle(zonkExpr(ev, s), ops.map(x => zonkClause(ev, x)), d2,
+        ons.map(x => zonkOn(ev, x)))
+    KUpdate(r, ns, vs) => KUpdate(zonkExpr(ev, r), ns, zonkAll(ev, vs))
+    other => other
+  c with (ty: zonk(ev, c.ty), kind: k, tys: c.tys.map(t => zonk(ev, t)),
+    givens: c.givens.map(g => zonkGiven(ev, g)),
+    defaults: c.defaults.map(d => d with (givens: d.givens.map(g =>
+      zonkGiven(ev, g)))))
+
+fn zonkPats(ev: Env, ps: List<CPat>): List<CPat> =
+  var out: List<CPat> = []
+  for p in ps
+    out .= push(zonkPat(ev, p))
+  out
+
+fn zonkPat(ev: Env, p: CPat): CPat =
+  let k = match p.kind
+    PKCase(xs) => PKCase(zonkPats(ev, xs))
+    PKTuple(xs) => PKTuple(zonkPats(ev, xs))
+    PKList(xs) => PKList(zonkPats(ev, xs))
+    PKField(n, x) => PKField(n, zonkPat(ev, x))
+    PKCall(c, x) => PKCall(zonkExpr(ev, c), zonkPat(ev, x))
+    PKOther(w, xs) => PKOther(w, zonkPats(ev, xs))
+    other => other
+  p with (ty: zonk(ev, p.ty), kind: k, givens: p.givens.map(g =>
+    zonkGiven(ev, g)))
+
+fn yieldsNothing(e: Entry): Bool =
+  if not e.hasResult then return false
+  match e.result
+    YUnit => false
+    _ => true

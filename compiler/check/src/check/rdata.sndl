@@ -1,0 +1,430 @@
+// compiler/check/src/check/rdata.sndl
+// The rules on data types: R04, a data type has a
+// value (T 3); R05, a field that every case has has
+// one type (T 5); R06, the numbers of a backing
+// type fit and none is used twice; R07, a data type
+// declares no `needs` (D 2). And R08 and R09, the
+// rules on kinds (U 1, U 2, U 8).
+
+/// The type entries of the unit's own
+/// modules.
+pub fn ownTypes(db: Db): List<Int> =
+  var out: List<Int> = []
+  for (id, e) in db.entries.indexed
+    if isTypeWhat(e.what) and isOwn(db, e) then out .= push(id)
+  out
+
+// ---- R04 ----
+
+// Whether a value of a type can be built with no
+// value of a type on `stack`. What is not data, a
+// type variable and a hole count as having a value.
+// `known` keeps the types found to have one.
+fn inhabited(db: Db, t: Ty, stack: List<Str>, depth: Int,
+             known: !Set<Str>): Bool =
+  match expand(db, t)
+    YNamed(ref, args, arrow, row) =>
+      let e = db.entries[ref]
+      if e.what == WRefine then
+        return inhabited(db, e.target, stack, depth + 1, !known)
+      if e.what != WData or not e.hasBody or e.kids.isEmpty then
+        return true
+      let key = tyText(db, t, true)
+      if known.has(key) then return true
+      if stack.has(key) then return false
+      // a type that grows with each step, as
+      // `Nest<List<T>>`, is not followed further
+      let head = key.split("<")[0] + "<"
+      if stack.count(k => k.startsWith(head)) > 4 then return true
+      let names = varNames(e)
+      let inner = stack.push(key)
+      for c in e.kids
+        var ok = true
+        for f in db.entries[c].fields
+          if ok and not inhabited(db, subst(f.ty, names, args), inner,
+              depth + 1, !known) then
+            ok = false
+        if ok then
+          known = known.add(key)
+          return true
+      false
+    YTuple(items) =>
+      for x in items
+        if not inhabited(db, x, stack, depth + 1, !known) then return false
+      true
+    _ => true
+
+fn selfType(e: Entry, id: Int): Ty =
+  let vars = e.tvars.filter(v => not v.rest)
+    .map(v => YVar(v.name, v.unique))
+  YNamed(id, vars, -1, emptyRow())
+
+/// R04: some case of a data type can be
+/// built.
+pub fn r04(db: !Db) =
+  var known: Set<Str> = Set([])
+  for id in ownTypes(db)
+    let e = db.entries[id]
+    if e.what != WData or e.kids.isEmpty then continue
+    if not inhabited(db, selfType(e, id), [], 0, !known) then
+      addMessage(!db, e.file, e.at, "R04",
+        "no value of the data type {q(e.name)} can be built: every "
+        + "case needs a value of the type itself; a field of a "
+        + "`List`, an `Option` or a kept function ends the chain")
+
+// ---- R05 ----
+
+/// R05: a field that every case has is given
+/// one type in each.
+pub fn r05(db: !Db) =
+  for id in ownTypes(db)
+    let e = db.entries[id]
+    if e.what != WData or e.kids.size < 2 then continue
+    let first = db.entries[e.kids[0]]
+    for f0 in first.fields
+      if f0.name == "" then continue
+      var inAll = true
+      var badCase = ""
+      var badAt = 0
+      var badFile = first.file
+      var badTy = f0.ty
+      for c in e.kids.drop(1)
+        let ce = db.entries[c]
+        var has = false
+        for f in ce.fields
+          if f.name == f0.name then
+            has = true
+            if badCase == "" and not tyEq(db, f0.ty, f.ty) then
+              badCase = ce.name
+              badAt = f.at
+              badFile = ce.file
+              badTy = f.ty
+        if not has then inAll = false
+      if inAll and badCase != "" then
+        addMessage(!db, badFile, badAt, "R05",
+          "the field {q(f0.name)} is {q(tyText(db, badTy, false))} in "
+          + "{q(badCase)} and {q(tyText(db, f0.ty, false))} in "
+          + "{q(first.name)}: a field that every case has has one type")
+
+// ---- R06 ----
+
+/// A number as written: `12`, `-3`, `0xFF`,
+/// `0b1010`, `0o17`, with `_` between
+/// digits. `big` when it is beyond the range
+/// of an Int.
+pub data Num = (value: Int, big: Bool, ok: Bool)
+
+/// Reads a number as written.
+pub fn parseNum(text: Str): Num =
+  var t = text.replace("_", "")
+  var neg = false
+  if t.startsWith("-") then
+    neg = true
+    t = t[1..]
+  var base = 10
+  if t.startsWith("0x") or t.startsWith("0X") then base = 16
+  else if t.startsWith("0b") or t.startsWith("0B") then base = 2
+  else if t.startsWith("0o") or t.startsWith("0O") then base = 8
+  if base != 10 then t = t[2..]
+  if t == "" then return Num(0, false, false)
+  var v = 0
+  var big = false
+  for c in t.chars
+    let d = digitOf(c)
+    if d < 0 or d >= base then return Num(0, false, false)
+    if not big then
+      if v > (9223372036854775807 - d) / base then big = true
+      else v = v * base + d
+  Num(if neg then -v else v, big, true)
+
+fn digitOf(c: Char): Int =
+  let n = c.code.toInt
+  if n >= 48 and n <= 57 then n - 48
+  else if n >= 97 and n <= 102 then n - 87
+  else if n >= 65 and n <= 70 then n - 55
+  else -1
+
+// The range of a built-in integer type, by name,
+// as (low, high, highIsU64); none for another.
+fn rangeOf(name: Str): (Int, Int, Bool) | none =
+  match name
+    "I8" => (-128, 127, false)
+    "I16" => (-32768, 32767, false)
+    "I32" => (-2147483648, 2147483647, false)
+    "I64" => (-9223372036854775807 - 1, 9223372036854775807, false)
+    "ISize" => (-9223372036854775807 - 1, 9223372036854775807, false)
+    "U8" => (0, 255, false)
+    "U16" => (0, 65535, false)
+    "U32" => (0, 4294967295, false)
+    "U64" => (0, 9223372036854775807, true)
+    "USize" => (0, 9223372036854775807, true)
+    _ => exit none
+
+fn isRange(n: Str): Bool =
+  let _ = rangeOf(n) orelse return false
+  true
+
+// The built-in type a backing type names, after its
+// aliases, or "".
+fn builtinName(db: Db, t: Ty): Str =
+  match expand(db, t)
+    YNamed(ref, args, arrow, row) =>
+      let e = db.entries[ref]
+      if e.module == 0 and e.builtin then sizedOf(e.name, db.os) else ""
+    _ => ""
+
+/// R06: a backing type is a built-in integer
+/// type; each number fits it and is used
+/// once; at most one case, the rest case,
+/// has a field.
+pub fn r06(db: !Db) =
+  for id in ownTypes(db)
+    let e = db.entries[id]
+    if e.what != WData or not e.hasTarget or isHole(e.target) then continue
+    let bname = builtinName(db, e.target)
+    let shown = tyText(db, e.target, false)
+    if not isRange(bname) then
+      addMessage(!db, e.file, e.at, "R06",
+        "the backing type of {q(e.name)} is {q(shown)}, and a backing "
+        + "type is one of the built-in integer types")
+      continue
+    let (low, high, u64) = rangeOf(bname) orelse (0, 0, false)
+    let highText = if u64 then "18446744073709551615" else "{high}"
+    var next = 0
+    var nextBig = false
+    var nums: List<Int> = []
+    var owners: List<Str> = []
+    var rest = ""
+    for c in e.kids
+      let ce = db.entries[c]
+      if ce.hasFields then
+        let one = ce.fields.size == 1 and tyEq(db, ce.fields[0].ty, e.target)
+        if not one then
+          addMessage(!db, ce.file, ce.at, "R06",
+            "the case {q(ce.name)} of {q(e.name)} has fields: with a "
+            + "backing type, only the rest case has one, a single field "
+            + "of {q(shown)}")
+        else if rest != "" then
+          addMessage(!db, ce.file, ce.at, "R06",
+            "{q(e.name)} has two rest cases, {q(rest)} and {q(ce.name)}: "
+            + "one case holds the numbers no other has")
+        else rest = ce.name
+        continue
+      var v = next
+      var big = nextBig
+      var where = ce.at
+      if ce.num != "" then
+        let n = parseNum(ce.num)
+        if not n.ok then continue
+        v = n.value
+        big = n.big
+        where = ce.numAt
+      let shownNum = if ce.num != "" then ce.num
+        else if big then "beyond the range of an Int" else "{v}"
+      let fits = if big then u64 and not ce.num.startsWith("-")
+        else v >= low and v <= high
+      if not fits then
+        addMessage(!db, ce.file, where, "R06",
+          "the number of a case does not fit the backing type: "
+          + "{q(ce.name)} is {shownNum}, and {q(shown)} holds "
+          + "{low} to {highText}")
+      else if not big then
+        for (i, x) in nums.indexed
+          if x == v then
+            addMessage(!db, ce.file, where, "R06",
+              "two cases of one data type have the same number: "
+              + "{q(owners[i])} and {q(ce.name)} are {v}")
+        nums .= push(v)
+        owners .= push(ce.name)
+      if big or v == 9223372036854775807 then nextBig = true
+      else
+        next = v + 1
+        nextBig = false
+
+// ---- R07 ----
+
+/// R07: a data type declares no `needs`.
+pub fn r07(db: !Db) =
+  for id in ownTypes(db)
+    let e = db.entries[id]
+    if e.what != WData and e.what != WRefine then continue
+    if e.row.needs.isEmpty and e.row.rests.isEmpty then continue
+    let shown = e.row.needs.map(n => tyText(db, n, false)).join(", ")
+    addMessage(!db, e.file, if e.numAt >= 0 then e.numAt else e.at, "R07",
+      "the data type {q(e.name)} declares `needs {shown}`, and a data "
+      + "type declares none: the functions that build and read it write "
+      + "what they need")
+
+// ---- R08 ----
+
+/// R08: a data type that holds a resource is
+/// declared `resource data`, and a resource
+/// codata type has `.close()` with no
+/// parameter and no exit.
+pub fn r08(db: !Db) =
+  for id in ownTypes(db)
+    let e = db.entries[id]
+    if e.what == WData and not e.mods.has("resource") then
+      var done = false
+      for c in e.kids
+        for f in db.entries[c].fields
+          if done then continue
+          if kindOfTy(db, f.ty, true) == 2 then
+            let fname = if f.name == "" then "a field"
+              else "the field {q(f.name)}"
+            addMessage(!db, db.entries[c].file, f.at, "R08",
+              "the data type {q(e.name)} holds a resource in {fname} "
+              + "({q(tyText(db, f.ty, false))}), so it is declared "
+              + "`resource data`")
+            done = true
+    if e.what == WCodata and e.mods.has("resource") then
+      var close = false
+      for m in e.kids
+        let me = db.entries[m]
+        if me.name == "close" and me.params.isEmpty and me.row.exits.isEmpty
+            then
+          close = true
+      if not close then
+        addMessage(!db, e.file, e.at, "R08",
+          "the resource type {q(e.name)} has a `.close()` observation "
+          + "with no parameters and no exits")
+
+// ---- R09 ----
+
+fn kindName(k: Int): Str =
+  if k == 2 then "a resource" else if k == 1 then "unique" else "plain"
+
+fn isBorrowed(t: Ty): Bool =
+  match t
+    YBorrow(_) => true
+    YSlice(_) => true
+    YInOut(_) => true
+    _ => false
+
+fn borrowedFn(t: Ty): Bool =
+  match t
+    YFn(_, _, _, keep, _) => not keep
+    YBlock(_, _, keep, _) => not keep
+    _ => false
+
+// A function type with no `keep` where a value is
+// given back or held: a borrow does not outlive the
+// call. The items of a tuple are looked at too.
+fn keepNeeded(db: !Db, e: Entry, at: Int, t: Ty, place: Str) =
+  if borrowedFn(t) then
+    addMessage(!db, e.file, at, "R09", "{q(tyText(db, t, false))} is a borrowed "
+      + "function type, and {place} is kept: write `keep`")
+    return
+  // `split` gives two parts of one array, which only the
+  // compiler can write
+  if isBorrowed(t) and not e.annots.has("builtin") then
+    addMessage(!db, e.file, at, "R09", "{q(tyText(db, t, false))} is a borrow, and "
+      + "{place} outlives the call, so a borrow cannot be one: give the "
+      + "value itself, or take a function that is lent it")
+    return
+  match t
+    YTuple(items) =>
+      for x in items
+        keepNeeded(!db, e, at, x, place)
+    _ => ()
+
+// Checks every type argument inside a type.
+fn walkTy(db: !Db, e: Entry, at: Int, t: Ty) =
+  match t
+    YNamed(ref, args, arrow, row) =>
+      let d = db.entries[ref]
+      let vars = d.tvars.filter(v => not v.rest and not v.isConst)
+      for (i, a) in typeArgsOf(d, args).indexed
+        walkTy(!db, e, at, a)
+        if i >= vars.size then continue
+        let v = vars[i]
+        let shown = tyText(db, t, false)
+        if isBorrowed(a) then
+          addMessage(!db, e.file, at, "R09",
+            "{q(shown)}: a borrow cannot fill the type variable "
+            + "{q(v.name)} of {q(d.name)}, since it cannot be stored")
+          continue
+        // a `Ptr` to a function holds the address that C
+        // calls, and borrows nothing
+        let address = d.module == 0 and d.name == "Ptr"
+        if borrowedFn(a) and not address then
+          addMessage(!db, e.file, at, "R09",
+            "{q(shown)}: a borrowed function type cannot fill the type "
+            + "variable {q(v.name)} of {q(d.name)}: write `keep`")
+          continue
+        let k = kindOfTy(db, a, false)
+        let ashown = tyText(db, a, false)
+        let pvars = e.tvars.filter(x => x.pinned).map(x => x.name)
+        if not v.pinned and pinnedTy(db, a, pvars) then
+          let root = pinnedRoot(db, a, pvars)
+          let what = if ashown == root then "{q(root)} is pinned"
+            else "{q(ashown)} holds the pinned type {q(root)}"
+          let one = YNamed(ref, args.take(i) + [YVar(v.name, true)], arrow,
+            row)
+          let by = leavesBy(db, one, v.name)
+          if by != "" then
+            addMessage(!db, e.file, at, "U14", "{q(shown)}: {what}, and a pinned "
+              + "value does not leave its task, so it is not {by}")
+          else
+            addMessage(!db, e.file, at, "U15", "{q(shown)}: the type variable "
+              + "{q(v.name)} of {q(d.name)} is not marked `pinned`, and "
+              + "{what}")
+          continue
+        // the compiler's own given of an array, which
+        // it supplies with no copy of one
+        if suppliedGiven(e) then continue
+        if not v.unique and k > 0 then
+          addMessage(!db, e.file, at, "R09",
+            "{q(shown)}: the type variable {q(v.name)} of {q(d.name)} "
+            + "takes a plain type, and {q(ashown)} is {kindName(k)}; only "
+            + "a variable marked `unique` takes a unique type")
+        else if v.unique and not v.pinned and k == 2 then
+          addMessage(!db, e.file, at, "R09",
+            "{q(shown)}: the type variable {q(v.name)} of {q(d.name)} is "
+            + "marked `unique`, and takes no resource: {q(ashown)} is one; "
+            + "a variable marked `pinned` does")
+      walkRow(!db, e, at, row)
+    YTuple(items) =>
+      for x in items
+        walkTy(!db, e, at, x)
+    YFn(ps, r, row, k, u) =>
+      for x in ps
+        walkTy(!db, e, at, x)
+      keepNeeded(!db, e, at, r, "what a function gives back")
+      walkTy(!db, e, at, r)
+      walkRow(!db, e, at, row)
+    YBlock(r, row, k, u) =>
+      keepNeeded(!db, e, at, r, "what a block gives back")
+      walkTy(!db, e, at, r)
+      walkRow(!db, e, at, row)
+    YBorrow(i) => walkTy(!db, e, at, i)
+    YSlice(i) => walkTy(!db, e, at, i)
+    YInOut(i) => walkTy(!db, e, at, i)
+    YBy(i, _) => walkTy(!db, e, at, i)
+    _ => ()
+
+fn walkRow(db: !Db, e: Entry, at: Int, r: YRow) =
+  for x in r.exits
+    if x.ty is Some(t) then walkTy(!db, e, at, t)
+  for n in r.needs
+    walkTy(!db, e, at, n)
+
+/// R09: a type variable takes a plain type
+/// unless it is marked `unique`, one marked
+/// `unique` takes no resource, one marked
+/// `pinned` takes any type, and none takes a
+/// borrow or a function type without `keep`.
+/// Nor is a result or a field a function type
+/// without `keep`.
+pub fn r09(db: !Db) =
+  for e in db.entries
+    if not isOwn(db, e) or e.derived then continue
+    for p in e.params
+      walkTy(!db, e, p.at, p.ty)
+    walkTy(!db, e, e.at, e.result)
+    keepNeeded(!db, e, e.at, e.result, "a result")
+    walkRow(!db, e, e.at, e.row)
+    if e.hasTarget then walkTy(!db, e, e.at, e.target)
+    for f in e.fields
+      walkTy(!db, e, f.at, f.ty)
+      keepNeeded(!db, e, f.at, f.ty, "a field")

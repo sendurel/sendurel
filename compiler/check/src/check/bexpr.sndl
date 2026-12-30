@@ -1,0 +1,1328 @@
+// compiler/check/src/check/bexpr.sndl
+// The types of expressions, in two directions: an
+// expression is checked against the type its place
+// expects (`Checked`), or its type is found
+// (`Found`). Each expression gives its checked
+// node: its range, its type and its parts. Calls
+// are in bcall, dots in bdot, lambdas in blambda,
+// statements and blocks in bstmt.
+
+import sndl/source { Range }
+import sndl/syntax {
+  Block, Expr, ExprKind, Ident, TextPart,
+}
+
+/// A checked node.
+pub fn node(r: Range, t: Ty, k: CKind): CExpr = CExpr(r, t, k)
+
+/// A node for what was skipped or could not
+/// be read.
+pub fn holeNode(r: Range): CExpr = CExpr(r, YHole, KHole)
+
+/// The checked node of an expression,
+/// against what its place wants.
+pub fn exprB(bx: BX, ev: !Env, e: Expr, want: Want): CExpr =
+  let c = exprInner(bx, !ev, e, want)
+  if want is Checked(w) then
+    if isHoleTy(ev, c.ty) then
+      let _ = unifyB(bx, !ev, c.ty, w)
+    if ownedOf(bx, ev, w) is Some(_) then return ownPlain(bx, ev, c, w)
+  c
+
+/// The type of an expression only.
+pub fn exprT(bx: BX, ev: !Env, e: Expr, want: Want): Ty =
+  exprB(bx, !ev, e, want).ty
+
+fn exprInner(bx: BX, ev: !Env, e: Expr, want: Want): CExpr =
+  let r = e.range
+  match e.kind
+    EInt(text) => litNode(bx, !ev, r, intLit(bx, !ev, r, text, false, want),
+      text, "IntLiteral")
+    EFloat(text) => litNode(bx, !ev, r, floatLit(bx, !ev, r, want), text,
+      "FloatLiteral")
+    EChar(text, code) =>
+      let t = if text.startsWith("b") then bx.u8Ty else bx.charTy
+      node(r, simple(bx, !ev, r, t, want), KLit(text))
+    EBytes(text, bytes) =>
+      node(r, simple(bx, !ev, r, bx.bytesTy, want), KLit(text))
+    EBool(v) =>
+      node(r, simple(bx, !ev, r, bx.boolTy, want),
+        KLit(if v then "true" else "false"))
+    EText(quoting, parts) => strLit(bx, !ev, r, parts, want)
+    ETemplate(tag, text) => templateB(bx, !ev, r, tag, text, want)
+    EUnit => node(r, simple(bx, !ev, r, YUnit, want), KUnit)
+    EParen(inner) => exprB(bx, !ev, inner, want)
+    ETuple(items) => tupleB(bx, !ev, r, items, want)
+    EList(items) => listB(bx, !ev, r, items, want)
+    EMap(items) => mapB(bx, !ev, r, items, want)
+    EPair(key, value) =>
+      let k = exprB(bx, !ev, key, Found)
+      let v = exprB(bx, !ev, value, Found)
+      node(r, YHole, KPair(k, v))
+    EHole => holeNode(r)
+    EMissing => holeNode(r)
+    EName(name) => nameB(bx, !ev, r, name.text, want)
+    ETypeApp(name, targs, targsAt) => nameB(bx, !ev, r, name.text, want)
+    EShape(type) => holeNode(r)
+    EComptime(body) =>
+      let saved = ev.inValue
+      ev.inValue = false
+      var c = holeNode(r)
+      match body.kind
+        EBraces(ps, single, b) =>
+          if ps.items.isEmpty then
+            let cb = blockB(bx, !ev, b, want)
+            c = node(r, cb.ty, KForm("comptime", [], [cb]))
+          else c = exprB(bx, !ev, body, want)
+        _ => c = exprB(bx, !ev, body, want)
+      ev.inValue = saved
+      c
+    ELambda(params, single, body) => lambdaB(bx, !ev, e, want)
+    EBraces(params, single, body) => lambdaB(bx, !ev, e, want)
+    EDotFn(body) => lambdaB(bx, !ev, e, want)
+    EKeyPath(path) => lambdaB(bx, !ev, e, want)
+    ECall(callee, args, hasArgs, blocks) =>
+      if callFormCall(bx, !ev, r, callee, args, want) is Some(c) then
+        return c
+      callB(bx, !ev, r, callee, args, hasArgs, blocks, want)
+    EDotCall(dotAt, recv, name, targs, targsAt, args, hasArgs, blocks) =>
+      dotCallB(bx, !ev, e, want)
+    EDot(dotAt, recv, name, targs, targsAt) =>
+      if opFormB(bx, !ev, e, want) is Some(o) then return o
+      dotCallB(bx, !ev, e, want)
+    EIndex(at, recv, index) =>
+      let c = indexB(bx, !ev, r, recv, index, want)
+      // an index lends the collection
+      uKeep(!ev, recv, 1)
+      uKeep(!ev, index, 1)
+      c
+    EUpdate(at, recv, what) => updateB(bx, !ev, r, recv, what, want)
+    EFieldSets(sets) =>
+      var parts: List<CExpr> = []
+      var names: List<Str> = []
+      for s in sets
+        parts .= push(exprB(bx, !ev, s.value, Found))
+        names .= push(s.name.text)
+      // a nested update: its value is the field it
+      // stands for, a hole here
+      node(r, YHole, KUpdate(holeNode(r), names, parts))
+    EBinary(op, opAt, lhs, rhs) =>
+      let c = binaryB(bx, !ev, r, op, opAt, lhs, rhs, want)
+      // an operator lends its operands; `::` builds
+      // a list of them, and `+` that gives a
+      // resource takes them: the list it gives
+      // holds their items
+      if op == "+" and uKindOf(bx, ev, c.ty) == 2 then
+        uWhat(!ev, lhs, "into `+`")
+        uWhat(!ev, rhs, "into `+`")
+      else if op != "::" then
+        uKeep(!ev, lhs, 1)
+        uKeep(!ev, rhs, 1)
+        if ["==", "!=", "<", ">", "<=", ">="].has(op)
+            and uRootAt(lhs) >= 0 and uRootAt(rhs) >= 0 then
+          uCall(!ev, [lhs, rhs], [YBorrow(YHole), YBorrow(YHole)], op, r,
+            mark: "operator")
+      c
+    EChain(ops, opAt, operands) =>
+      let c = chainB(bx, !ev, r, ops, operands, want)
+      for x in operands
+        uKeep(!ev, x, 1)
+      c
+    EUnary(op, operand) =>
+      let c = unaryB(bx, !ev, r, op, operand, want)
+      uKeep(!ev, operand, if op == "&" and not isSlice(c.ty) then 2 else 1)
+      c
+    EIs(at, x, pat) =>
+      let mark = scopeMark(ev)
+      let c = exprB(bx, !ev, x, Found)
+      let u0 = uCount(ev)
+      let p = bindPat(bx, !ev, pat, c.ty, false)
+      uPattern(!ev, x, u0, r.start)
+      leaveScope(!ev, mark)
+      node(r, simple(bx, !ev, r, bx.boolTy, want), KIs(c, p))
+    ERange(op, opAt, lo, hi, hiAt) => rangeB(bx, !ev, r, op, lo, hi, want)
+    EDotSelf =>
+      let t = if ev.dotSelf.isEmpty then YHole
+        else ev.dotSelf[ev.dotSelf.size - 1]
+      node(r, t, KLocal("."))
+    EIf(cond, body, els, elseAt) => ifB(bx, !ev, r, cond, body, els, want)
+    EMatch(subject, arms) => matchB(bx, !ev, r, subject, arms, want)
+    EFor(pat, iter, body) => forB(bx, !ev, r, pat, iter, body, want)
+    EWhile(cond, body) =>
+      let mark = scopeMark(ev)
+      uOpen(!ev, 20, r.start)
+      let c = condB(bx, !ev, cond)
+      ev.loops += 1
+      ev.breaks .= push(0)
+      // the condition may stop the loop at once
+      uOpen(!ev, 10, r.start)
+      uOpen(!ev, 11, r.start)
+      uEnd(!ev, 1, r.start)
+      uOpen(!ev, 11, r.start)
+      uOpen(!ev, 12, r.start)
+      let b = blockB(bx, !ev, body, Discard("B09"))
+      uOpen(!ev, 21, r.end)
+      ev.breaks = ev.breaks.take(ev.breaks.size - 1)
+      ev.loops -= 1
+      leaveScope(!ev, mark)
+      node(r, unitAs(bx, !ev, r, want), KWhile(c, b))
+    ELoop(body) =>
+      ev.loops += 1
+      ev.breaks .= push(0)
+      uOpen(!ev, 20, r.start)
+      let b = blockB(bx, !ev, body, Discard("B09"))
+      uOpen(!ev, 21, r.end)
+      let n = ev.breaks[ev.breaks.size - 1]
+      ev.breaks = ev.breaks.take(ev.breaks.size - 1)
+      ev.loops -= 1
+      if n == 0 then return node(r, neverTy(bx), KLoop(b))
+      node(r, unitAs(bx, !ev, r, want), KLoop(b))
+    EBreak =>
+      jumpFits(!ev, "break", r.start)
+      if not ev.breaks.isEmpty then
+        let k = ev.breaks.size - 1
+        ev.breaks = ev.breaks with [k: ev.breaks[k] + 1]
+      uEnd(!ev, 1, r.start)
+      node(r, neverTy(bx), KJump("break", None))
+    EContinue =>
+      jumpFits(!ev, "continue", r.start)
+      uEnd(!ev, 2, r.start)
+      node(r, neverTy(bx), KJump("continue", None))
+    EReturn(value) =>
+      if ev.inTest and fnAround(ev) < 0 then
+        bmsg(!ev, r.start, "B41", "`return` is not allowed in a test: "
+          + "the test would pass with its rest not run")
+      if not ev.defers.isEmpty
+          and fnAround(ev) < ev.defers[ev.defers.size - 1].1 then
+        leavesDefer(!ev, "return", r.start)
+      var v: Option<CExpr> = None
+      if value is Some(x) then
+        // a lambda may give a function whose type nothing
+        // says
+        let open = headOfTy(ev, returnTarget(ev)) is YVar(_, _)
+        let c = exprB(bx, !ev, x, Checked(returnTarget(ev)))
+        if open then xItem(bx, !ev, c, c.ty, 5)
+        v = Some(c)
+        uWhat(!ev, x, "out with `return`")
+      else
+        // a function or a lambda that gives a value
+        let t = returnTarget(ev)
+        if not isUnitTy(ev, t) and not isHoleTy(ev, t) then
+          fitTo(bx, !ev, YUnit, t, r.start)
+      uEnd(!ev, 3, r.start, ev.lambdaRes.size - 1 - fnAround(ev))
+      node(r, neverTy(bx), KJump("return", v))
+    EExit(name, arg, argAt) =>
+      var v: Option<CExpr> = None
+      var xt: Option<Ty> = None
+      if arg is Some(a) then
+        let w = exitWant(ev, name.text)
+        let c = exprB(bx, !ev, a, w)
+        v = Some(c)
+        xt = Some(if w is Checked(wt) then wt else c.ty)
+        uWhat(!ev, a, "out as the value of the exit {q(name.text)}")
+      xExit(!ev, name.text, xt, r.start)
+      let ox = YExit(name.text, if xt is Some(x) then Some(zonk(ev, x))
+        else None)
+      addExitOut(!ev, ox)
+      ev.capExits .= push(ox)
+      uEnd(!ev, 0, r.start)
+      node(r, neverTy(bx), KJump("exit " + name.text, v))
+    EBecome(call) =>
+      let c = exprB(bx, !ev, call, Checked(returnTarget(ev)))
+      uBecome(bx, !ev, r, call)
+      uEnd(!ev, 0, r.start)
+      node(r, neverTy(bx), KJump("become", Some(c)))
+    EHandle(subject, clauses) => handleB(bx, !ev, r, subject, clauses, want)
+    ESupervise(body) =>
+      // `supervise` runs its block as a task: it
+      // needs `Async`
+      let asy = coreRefB(bx, "Async")
+      if asy >= 0 and bx.db.entries[asy].what == WEffect then
+        xUse(!ev, XUse(5, 0, r.start, -1, needs: [YNamed(asy, [], -1,
+          emptyRow())], name: "supervise"))
+      let res = if want is Checked(w) then w
+        else newSlot(!ev, r.start, "the value of `supervise`")
+      ev.supRes .= push(res)
+      let bw: Want = if want is Checked(_) then want
+        else if want is Found then Checked(res) else want
+      let xf = xPending(!ev, "supervise", r.start)
+      uPend(!ev, ev.depth + 1, "supervise")
+      let b = blockB(bx, !ev, body, bw)
+      xClose(!ev, xf)
+      ev.supRes = ev.supRes.take(ev.supRes.size - 1)
+      // a statement whose clause restarts or leaves:
+      // nothing reads the value
+      if hasFreeSlot(ev, zonk(ev, res)) then
+        let _ = unifyB(bx, !ev, res, if isNever(bx, ev, b.ty) then YUnit
+          else b.ty)
+      node(r, if want is Found then res else b.ty,
+        KForm("supervise", [], [b]))
+    EPar(body) => parB(bx, !ev, r, body, want)
+    ERace(body) => raceB(bx, !ev, r, body, want)
+    EEither(branches) => eitherB(bx, !ev, r, branches, want)
+    ESelect(arms) => selectB(bx, !ev, r, arms, want)
+    EOrElse(at, subject, fallback) =>
+      orElseB(bx, !ev, r, at, subject, fallback, want)
+    EOn(subject, clauses) => onB(bx, !ev, r, subject, clauses, want)
+    ENote(at, subject, text) =>
+      let c = exprB(bx, !ev, subject, want)
+      let t = exprB(bx, !ev, text, Found)
+      if not hasMsg(ev, at, "W09") then
+        bmsg(!ev, at, "W09", "the text of `note` is never shown: an exit "
+          + "has no trace in this version")
+      node(r, c.ty, KForm("note", [c, t], []))
+    EBlock(block) =>
+      let b = blockB(bx, !ev, block, want)
+      node(r, b.ty, KBlock(b))
+    EStmt(stmt) =>
+      let s = stmtB(bx, !ev, stmt, want)
+      node(r, s.ty, KBlock(CBlock(r, [s.stmt], s.ty)))
+    EUnsafe(inner) =>
+      ev.inUnsafe += 1
+      let c = exprB(bx, !ev, inner, want)
+      ev.inUnsafe -= 1
+      node(r, c.ty, KForm("unsafe", [c], []))
+
+/// The unit type, fitted to what the place
+/// wants.
+pub fn unitAs(bx: BX, ev: !Env, r: Range, want: Want): Ty =
+  simple(bx, !ev, r, YUnit, want)
+
+/// A type that needs nothing more, fitted.
+pub fn simple(bx: BX, ev: !Env, r: Range, t: Ty, want: Want): Ty =
+  fitW(bx, !ev, t, want, r.start)
+
+// B53: `break` and `continue` stand in a loop. A
+// lambda or a block may leave a loop around it; a
+// local function and a clause of an object may not.
+fn jumpFits(ev: !Env, word: Str, at: Int) =
+  let base = if ev.loopBase.isEmpty then 0
+    else ev.loopBase[ev.loopBase.size - 1]
+  if ev.loops <= base then
+    bmsg(!ev, at, "B53", "{q(word)} stands in no loop: it leaves a `for`, a "
+      + "`while` or a `loop` around it"
+      + (if base > 0 then ", in the same function" else ""))
+  else if not ev.defers.isEmpty
+      and ev.loops <= ev.defers[ev.defers.size - 1].0 then
+    leavesDefer(!ev, word, at)
+
+// X09: only its end leaves a `defer` block.
+fn leavesDefer(ev: !Env, word: Str, at: Int) =
+  bmsg(!ev, at, "X09", "{q(word)} would leave a `defer` block: only its end "
+    + "leaves cleanup code")
+
+// The place in `lambdaRes` of the innermost lambda
+// or local function, past blocks in braces, or -1.
+fn fnAround(ev: Env): Int =
+  var i = ev.lambdaRes.size - 1
+  while i >= 0 and ev.braceAt.has(i)
+    i -= 1
+  i
+
+/// What `return` gives to: the innermost
+/// lambda or local function, past blocks in
+/// braces, else the function.
+pub fn returnTarget(ev: Env): Ty =
+  let i = fnAround(ev)
+  if i >= 0 then ev.lambdaRes[i]
+  else if ev.hasResult then ev.result else YUnit
+
+fn exitWant(ev: Env, name: Str): Want =
+  for x in ev.exits
+    if x.name == name then
+      if x.ty is Some(t) then return Checked(t)
+  Found
+
+// ---- literals ----
+
+/// The digits of a whole number literal in
+/// base 10.
+pub fn litDigits(text: Str): Str =
+  var t = text.replace("_", "")
+  var base = 10
+  if t.startsWith("0x") or t.startsWith("0X") then
+    base = 16
+    t = t[2..]
+  else if t.startsWith("0b") or t.startsWith("0B") then
+    base = 2
+    t = t[2..]
+  else if t.startsWith("0o") or t.startsWith("0O") then
+    base = 8
+    t = t[2..]
+  var ds: List<Int> = [0]
+  for c in t.chars
+    let n = c.code.toInt
+    var d = -1
+    if n >= 48 and n <= 57 then d = n - 48
+    else if n >= 97 and n <= 102 then d = n - 87
+    else if n >= 65 and n <= 70 then d = n - 55
+    if d < 0 or d >= base then continue
+    var carry = d
+    var out: List<Int> = []
+    for x in ds
+      let v = x * base + carry
+      out .= push(v % 10)
+      carry = v / 10
+    while carry > 0
+      out .= push(carry % 10)
+      carry = carry / 10
+    ds = out
+  var i = ds.size - 1
+  while i > 0 and ds[i] == 0
+    i -= 1
+  var parts: List<Str> = []
+  while i >= 0
+    parts .= push("{ds[i]}")
+    i -= 1
+  parts.join("")
+
+/// Whether the number whose digits are `a` is at
+/// most that of `b`: neither starts with a zero.
+pub fn digitsAtMost(a: Str, b: Str): Bool =
+  if a.byteSize != b.byteSize then a.byteSize < b.byteSize
+  else a <= b
+
+/// The digits of the largest number of a type of
+/// whole numbers and of its smallest, without the
+/// sign: `("127", "128")` for `I8`. Two empty texts
+/// for any other name.
+pub fn intBounds(name: Str): (Str, Str) =
+  match name
+    "I8" => ("127", "128")
+    "I16" => ("32767", "32768")
+    "I32" => ("2147483647", "2147483648")
+    "I64" => ("9223372036854775807", "9223372036854775808")
+    "Int" => ("9223372036854775807", "9223372036854775808")
+    "ISize" => ("9223372036854775807", "9223372036854775808")
+    "U8" => ("255", "0")
+    "Byte" => ("255", "0")
+    "U16" => ("65535", "0")
+    "U32" => ("4294967295", "0")
+    "U64" => ("18446744073709551615", "0")
+    "USize" => ("18446744073709551615", "0")
+    _ => ("", "")
+
+/// The name of a core number type, or "".
+pub fn numberName(bx: BX, t: Ty): Str =
+  match expand(bx.db, t)
+    YNamed(ref, args, arrow, row) => bx.db.entries[ref].name
+    _ => ""
+
+/// Whether a whole number literal fits a
+/// type.
+pub fn intFits(bx: BX, t: Ty, text: Str, neg: Bool): Bool =
+  if numberKind(bx, t) == 2 then return true
+  let (hi, lo) = intBounds(sizedOf(numberName(bx, t), bx.db.os))
+  if hi == "" then return true
+  let d = litDigits(text)
+  if d == "0" then return true
+  if neg then digitsAtMost(d, lo) else digitsAtMost(d, hi)
+
+/// A whole number literal (B15).
+pub fn intLit(bx: BX, ev: !Env, r: Range, text: Str, neg: Bool,
+              want: Want): Ty =
+  match want
+    Checked(t0) =>
+      let t = headOfTy(ev, t0)
+      match t
+        YVar(n, _) =>
+          if isSlotName(n) then
+            let s = newIntSlot(!ev, r.start, text, neg)
+            let _ = unifyB(bx, !ev, s, t)
+            return s
+        _ => ()
+      if refinedOf(bx, t) is Some(b) then
+        // the literal is one of the base
+        let bt = intLit(bx, !ev, r, text, neg, Checked(b))
+        return if isHoleTy(ev, bt) then bt else t
+      if literalNeed(bx, !ev, t, "IntLiteral", r.start) then
+        // the given takes an `Int`
+        let d = litDigits(text)
+        let top = if neg then "9223372036854775808"
+          else "9223372036854775807"
+        if isLibraryTy(bx, ev, t) and not digitsAtMost(d, top) then
+          let sign = if neg then "-" else ""
+          bmsg(!ev, r.start, "B15", "the literal {sign}{text} does not "
+            + "fit an `Int`, which the given of `IntLiteral` for "
+            + "{q(showTy(bx, ev, t))} takes")
+        return t
+      if numberKind(bx, t) > 0 then
+        let sign = if neg then "-" else ""
+        if not intFits(bx, t, text, neg) then
+          bmsg(!ev, r.start, "B15", "the literal {sign}{text} does not "
+            + "fit {q(showTy(bx, ev, t))}")
+        return t
+      if isHoleTy(ev, t) then return YHole
+      litMismatch(bx, !ev, r, t, "the number literal {text}")
+      YHole
+    _ => newIntSlot(!ev, r.start, text, neg)
+
+/// The literals whose type was open when they were
+/// met, each against the type it got: one of
+/// `if b then 300 else 2` given for a `U8` (B15).
+pub fn litsFit(bx: BX, ev: !Env) =
+  for (id, s) in ev.slots.indexed
+    if s.lit == "" then continue
+    let t = stripMarks(headOfTy(ev, slotTy(id)))
+    if numberKind(bx, t) == 0 then continue
+    let neg = s.lit.startsWith("-")
+    let text = if neg then s.lit[1..] else s.lit
+    if not intFits(bx, t, text, neg) then
+      bmsg(!ev, s.at, "B15", "the literal {s.lit} does not fit "
+        + "{q(showTy(bx, ev, t))}")
+
+/// A number literal takes the type `T` of a
+/// type variable where the function needs
+/// `IntLiteral<T>`, or `FloatLiteral<T>` for
+/// a literal with a point. It takes the type
+/// of a library that has a given of the
+/// interface too, as `U128` of `std/numerics`.
+pub fn literalNeed(bx: BX, ev: !Env, t: Ty, iname: Str, at: Int): Bool =
+  let iface = bx.ifaces.get(iname) orelse -1
+  if iface < 0 then return false
+  match headOfTy(ev, t)
+    YVar(n, _) =>
+      if isSlotName(n) then return false
+      let g = syntaxGoal(bx, !ev, YNamed(iface, [t], -1, emptyRow()), at,
+        false, 0)
+      g.how != "?" and g.how != ""
+    _ =>
+      if refinedOf(bx, headOfTy(ev, t)) is Some(b) then
+        let k = numberKind(bx, b)
+        return k == 2 or k > 0 and iname == "IntLiteral"
+          or literalNeed(bx, !ev, b, iname, at)
+      if not isLibraryTy(bx, ev, t) then return false
+      let g = syntaxGoal(bx, !ev, YNamed(iface, [t], -1, emptyRow()), at,
+        false, 0)
+      g.how != "?" and g.how != ""
+
+// The base of a refinement, or none.
+fn refinedOf(bx: BX, t: Ty): Option<Ty> =
+  match t
+    YNamed(ref, _, _, _) =>
+      if ref < 0 or ref >= bx.db.entries.size then return None
+      let e = bx.db.entries[ref]
+      if e.what == WRefine and e.hasTarget then Some(e.target) else None
+    _ => None
+
+/// Whether a type is a named type that is not
+/// a number type of core: one whose literal,
+/// if it has any, is made by a given.
+pub fn isLibraryTy(bx: BX, ev: Env, t: Ty): Bool =
+  match headOfTy(ev, t)
+    YNamed(ref, _, _, _) =>
+      if ref < 0 or ref >= bx.db.entries.size then return false
+      let e = bx.db.entries[ref]
+      (e.what == WData or e.what == WRefine) and numberKind(bx, t) == 0
+        and not (e.module == 0 and coreLitTypes.has(e.name))
+    _ => false
+
+// types of core that a literal never makes
+let coreLitTypes = ["Bool", "Str", "Char", "Bytes", "List", "Map", "Set",
+  "Option", "Result", "Array"]
+
+// A number literal; one of a type variable has the
+// given that makes it. One of a refinement is the
+// constant `Port(80)`, so compile time checks it.
+fn litNode(bx: BX, ev: !Env, r: Range, t: Ty, text: Str, iname: Str)
+    : CExpr =
+  let h = headOfTy(ev, t)
+  if refinedOf(bx, h) is Some(b) then
+    let x = litNode(bx, !ev, r, b, text, iname)
+    return CExpr(r, t, KCall(None, [x], []), ref: outerRef(bx.db, h))
+  let iface = bx.ifaces.get(iname) orelse -1
+  match headOfTy(ev, t)
+    YVar(n, _) =>
+      if iface >= 0 and not isSlotName(n) then
+        let g = syntaxGoal(bx, !ev, YNamed(iface, [t], -1, emptyRow()),
+          r.start, false, 0)
+        return CExpr(r, t, KLit(text), givens: [g])
+    _ =>
+      if iface >= 0 and isLibraryTy(bx, ev, t) then
+        let g = syntaxGoal(bx, !ev, YNamed(iface, [t], -1, emptyRow()),
+          r.start, false, 0)
+        if g.how != "?" and g.how != "" then
+          return CExpr(r, t, KLit(text), givens: [g])
+  node(r, t, KLit(text))
+
+fn litMismatch(bx: BX, ev: !Env, r: Range, t: Ty, what: Str) =
+  let other = match expand(bx.db, stripMarks(t))
+    YNamed(ref, _, _, _) => numberKind(bx, t) == 0
+    YVar(_, _) => false
+    _ => true
+  if other then
+    bmsg(!ev, r.start, "B01", "expected {q(showTy(bx, ev, t))}, found "
+      + "a number")
+  else
+    bmsg(!ev, r.start, "B15", "{what} does not fit "
+      + "{q(showTy(bx, ev, t))}")
+
+/// A number literal with a fraction.
+pub fn floatLit(bx: BX, ev: !Env, r: Range, want: Want): Ty =
+  match want
+    Checked(t0) =>
+      let t = headOfTy(ev, t0)
+      match t
+        YVar(n, _) =>
+          if isSlotName(n) then
+            let s = newNumSlot(!ev, r.start, true)
+            let _ = unifyB(bx, !ev, s, t)
+            return s
+        _ => ()
+      if refinedOf(bx, t) is Some(b) then
+        let bt = floatLit(bx, !ev, r, Checked(b))
+        return if isHoleTy(ev, bt) then bt else t
+      if numberKind(bx, t) == 2 then return t
+      if literalNeed(bx, !ev, t, "FloatLiteral", r.start) then return t
+      if isHoleTy(ev, t) then return YHole
+      litMismatch(bx, !ev, r, t, "a number with a fraction")
+      YHole
+    _ => newNumSlot(!ev, r.start, true)
+
+fn strLit(bx: BX, ev: !Env, r: Range, parts: List<TextPart>, want: Want)
+    : CExpr =
+  var ins: List<CExpr> = []
+  var pieces: List<Str> = []
+  var specs: List<Str> = []
+  var shows: List<CGiven> = []
+  var cur = ""
+  for p in parts
+    match p
+      Piece(pr, raw, value) => cur = cur + value
+      Insert(pr, code, spec) =>
+        pieces .= push(cur)
+        cur = ""
+        let c0 = exprB(bx, !ev, code, Found)
+        // a kind such as `x` or `.2` is a function
+        // of the type, `?` and a width are of Show
+        let (c, left) = specCall(bx, !ev, code, c0,
+          if spec is Some(sp) then sp.text else "")
+        // an insertion lends
+        uKeep(!ev, code, 1)
+        ins .= push(c)
+        specs .= push(left)
+        var g = CGiven(c.ty, -1, "")
+        if ofShow(left) then
+          let gs = showGoal(bx, !ev, c.ty, pr.start)
+          if not gs.isEmpty then g = gs[0]
+        shows .= push(g)
+  pieces .= push(cur)
+  node(r, simple(bx, !ev, r, bx.strTy, want), KText(pieces, ins, specs,
+    shows))
+
+// Whether a specifier has no digits and no kind
+// but `?`: then it lays out what `Show` gives.
+fn ofShow(spec: Str): Bool =
+  let sp = specParts(spec)
+  sp.digits == "" and (sp.kind == "" or sp.kind == "?")
+
+/// The goal `Show<T>` of an insertion in a
+/// text.
+pub fn showGoal(bx: BX, ev: !Env, t: Ty, at: Int): List<CGiven> =
+  let show = bx.ifaces.get("Show") orelse -1
+  if show < 0 then return []
+  if numericOf(ev, headOfTy(ev, t)) > 0 then return []
+  [syntaxGoal(bx, !ev, YNamed(show, [t], -1, emptyRow()), at, true, 0)]
+
+fn templateB(bx: BX, ev: !Env, r: Range, tag: Ident, text: Expr,
+             want: Want): CExpr =
+  match text.kind
+    EText(_, parts) =>
+      for p in parts
+        match p
+          Insert(pr, _, spec) =>
+            if spec is Some(_) then
+              bmsg(!ev, pr.start, "B15", "an insertion of a template takes "
+                + "no specifier: its function decides how the value is "
+                + "written")
+          _ => ()
+    _ => ()
+  let c = exprB(bx, !ev, text, Found)
+  let tmpl = coreTy(bx, "Template")
+  // the text cut at its insertions, the one
+  // argument of the function
+  let made = node(text.range, tmpl, KForm("template", [c], []))
+  let id = findFn(bx, !ev, tag.text, Some(tmpl), tag.range.start)
+  if id < 0 then return node(r, YHole, KForm("template", [c], []))
+  let sig = sigOf(bx, id)
+  let inst = instSig(bx, !ev, sig, tag.range.start)
+  let call = callSig(bx, !ev, sig, inst, [CArg("", text, false, Some(made),
+    text.range.start, false)], [], want, r, tag.range.start)
+  call with (ty: fitW(bx, !ev, call.ty, want, r.start))
+
+/// A core type by name, with no arguments.
+pub fn coreTy(bx: BX, name: Str): Ty =
+  let ids = bx.db.types.get(0) orelse [:]
+  let xs = ids.get(name) orelse []
+  if xs.isEmpty then YHole else YNamed(xs[0], [], -1, emptyRow())
+
+// What an item of a tuple or a list expects when
+// nothing says: a lambda there is stored, so it is kept,
+// as one that fills a type variable.
+fn storedWant(ev: !Env, x: Expr): Want =
+  if isLam(x) then Checked(newSlot(!ev, x.range.start, "the function"))
+  else Found
+
+fn isLam(x: Expr): Bool =
+  match x.kind
+    EParen(inner) => isLam(inner)
+    ELambda(_, _, _) => true
+    EBraces(_, _, _) => true
+    _ => false
+
+fn tupleB(bx: BX, ev: !Env, r: Range, items: List<Expr>, want: Want)
+    : CExpr =
+  var expected: List<Ty> = []
+  match want
+    Checked(t0) =>
+      match expand(bx.db, headOfTy(ev, t0))
+        YTuple(ts) => if ts.size == items.size then expected = ts
+        _ => ()
+    _ => ()
+  var out: List<Ty> = []
+  var cs: List<CExpr> = []
+  for (i, x) in items.indexed
+    let w = if i < expected.size then Checked(expected[i])
+      else storedWant(!ev, x)
+    let c = exprB(bx, !ev, x, w)
+    if i >= expected.size then xItem(bx, !ev, c, c.ty)
+    cs .= push(c)
+    out .= push(c.ty)
+  let t = YTuple(out)
+  if not expected.isEmpty then return node(r, t, KTuple(cs))
+  node(r, fitW(bx, !ev, t, want, r.start), KTuple(cs))
+
+/// Whether an expression is `[]` or `[:]`.
+pub fn isEmptyLit(e: Expr): Bool =
+  match e.kind
+    EList(items) => items.isEmpty
+    EMap(items) => items.isEmpty
+    EParen(inner) => isEmptyLit(inner)
+    _ => false
+
+/// Whether an expression is a number
+/// literal.
+pub fn isNumLit(e: Expr): Bool =
+  match e.kind
+    EInt(_) => true
+    EFloat(_) => true
+    EParen(inner) => isNumLit(inner)
+    EUnary(op, inner) => op == "-" and isNumLit(inner)
+    _ => false
+
+/// Whether an expression is a number literal
+/// with a fraction.
+pub fn isFloatLit(e: Expr): Bool =
+  match e.kind
+    EFloat(_) => true
+    EParen(inner) => isFloatLit(inner)
+    EUnary(op, inner) => isFloatLit(inner)
+    _ => false
+
+/// The element of a list, an array or a
+/// slice.
+pub fn listElemOf(bx: BX, ev: Env, t: Ty): Option<Ty> =
+  match expand(bx.db, headOfTy(ev, t))
+    YNamed(ref, args, arrow, row) =>
+      let e = bx.db.entries[ref]
+      let ok = (ref == bx.listRef or e.name == "Array") and e.module == 0
+      if ok and not args.isEmpty then Some(args[0]) else None
+    YSlice(inner) => Some(inner)
+    _ => None
+
+fn listB(bx: BX, ev: !Env, r: Range, items: List<Expr>, want: Want)
+    : CExpr =
+  var elem: Ty = YHole
+  var known = false
+  // whether no type is written for the items
+  var open = false
+  match want
+    Checked(t0) =>
+      let h = headOfTy(ev, t0)
+      match h
+        YVar(n, _) =>
+          if isSlotName(n) then
+            let s = newSlot(!ev, r.start, "the element of a list")
+            let _ = unifyB(bx, !ev, h, listOf(bx, s))
+            elem = s
+            known = true
+            open = true
+        _ => ()
+      if not known then
+        if listElemOf(bx, ev, h) is Some(x) then
+          elem = x
+          known = true
+    _ => ()
+  if items.isEmpty then
+    if not known then
+      if want is Checked(t) then
+        if not isHoleTy(ev, t) then
+          bmsg(!ev, r.start, "B01", "expected {q(showTy(bx, ev, t))}, "
+            + "found a list")
+        return node(r, YHole, KList([]))
+      bmsg(!ev, r.start, "B10", "an empty list with nothing expected: "
+        + "a List of what? Write the type, as `let xs: List<Int> = []`")
+      return node(r, YHole, KList([]))
+    if want is Checked(w) then arrayLit(bx, !ev, w, 0, false, r.start)
+    return node(r, listOf(bx, elem), KList([]))
+  let inferred = not known
+  open = open or inferred
+  if not known then
+    // the first element that is not a number
+    // literal gives the element type; it is
+    // checked again below
+    for x in items
+      if not isNumLit(x) then
+        // walked again below: the uses of this walk
+        // are taken back
+        let e0 = uEvMark(ev)
+        match x.kind
+          EUnary(op, inner) =>
+            if op == ".." then
+              let lt = exprT(bx, !ev, inner, Found)
+              if listElemOf(bx, ev, lt) is Some(et) then elem = et
+              else elem = newSlot(!ev, r.start, "the element of a list")
+            else elem = exprT(bx, !ev, x, Found)
+          _ => elem = exprT(bx, !ev, x, storedWant(!ev, x))
+        uTruncate(!ev, e0)
+        known = true
+        break
+    if not known then
+      elem = newNumSlot(!ev, r.start, false)
+      known = true
+  var cs: List<CExpr> = []
+  for x in items
+    var spread = false
+    match x.kind
+      EUnary(op, inner) =>
+        if op == ".." then
+          spread = true
+          // the form `..` around the list it joins in
+          let c = exprB(bx, !ev, inner, Checked(listOf(bx, elem)))
+          cs .= push(CExpr(c.range, c.ty, KForm("..", [c], [])))
+      _ => ()
+    if not spread then
+      // the type of the first one says nothing of the
+      // effects of a function
+      ev.xr.stored = inferred and isLam(x)
+      ev.xr.guess = if inferred then x.range.start else -1
+      let c = exprB(bx, !ev, x, Checked(elem))
+      if open then xItem(bx, !ev, c, elem)
+      cs .= push(c)
+  let t = listOf(bx, elem)
+  match want
+    Checked(w) =>
+      let spreads = cs.any(c => c.kind is KForm("..", _, _))
+      arrayLit(bx, !ev, w, cs.size, spreads, r.start)
+      if listElemOf(bx, ev, w) is Some(_) then return node(r, w, KList(cs))
+      node(r, fitW(bx, !ev, t, want, r.start), KList(cs))
+    _ => node(r, t, KList(cs))
+
+fn mapB(bx: BX, ev: !Env, r: Range, items: List<Expr>, want: Want)
+    : CExpr =
+  var k: Ty = YHole
+  var v: Ty = YHole
+  var known = false
+  // whether no type is written for the values
+  var open = false
+  match want
+    Checked(t0) =>
+      match expand(bx.db, headOfTy(ev, t0))
+        YNamed(ref, args, arrow, row) =>
+          if ref == bx.mapRef and args.size == 2 then
+            k = args[0]
+            v = args[1]
+            known = true
+        YVar(n, _) =>
+          if isSlotName(n) then
+            k = newSlot(!ev, r.start, "the key of a map")
+            v = newSlot(!ev, r.start, "the value of a map")
+            let _ = unifyB(bx, !ev, t0, YNamed(bx.mapRef, [k, v], -1,
+              emptyRow()))
+            known = true
+            open = true
+        _ => ()
+    _ => ()
+  if items.isEmpty and not known then
+    if want is Checked(t) then
+      if not isHoleTy(ev, t) then
+        bmsg(!ev, r.start, "B01", "expected {q(showTy(bx, ev, t))}, "
+          + "found a map")
+      return node(r, YHole, KMap([]))
+    bmsg(!ev, r.start, "B10", "an empty map with nothing expected: a "
+      + "Map of what? Write the type, as `let m: Map<Str, Int> = [:]`")
+    return node(r, YHole, KMap([]))
+  var cs: List<CExpr> = []
+  let inferred = not known
+  open = open or inferred
+  for x in items
+    match x.kind
+      EPair(key, value) =>
+        if not known then
+          let kc = exprB(bx, !ev, key, Found)
+          let vc = exprB(bx, !ev, value, storedWant(!ev, value))
+          k = kc.ty
+          v = vc.ty
+          known = true
+          xItem(bx, !ev, vc, v)
+          cs .= push(node(x.range, YTuple([k, v]), KPair(kc, vc)))
+        else
+          let kc = exprB(bx, !ev, key, Checked(k))
+          ev.xr.stored = inferred and isLam(value)
+          ev.xr.guess = if inferred then value.range.start else -1
+          let vc = exprB(bx, !ev, value, Checked(v))
+          if open then xItem(bx, !ev, vc, v)
+          cs .= push(node(x.range, YTuple([k, v]), KPair(kc, vc)))
+      _ => cs .= push(exprB(bx, !ev, x, Found))
+  let t = YNamed(bx.mapRef, [k, v], -1, emptyRow())
+  let res = fitW(bx, !ev, t, want, r.start)
+  let gs = keyOrdGoal(bx, !ev, k, r.start)
+  CExpr(r, res, KMap(cs), givens: gs)
+
+/// Where a set or a map is built, its key
+/// has an `Ord`. A key whose type is not
+/// known yet asks nothing. The key is the set's
+/// or the map's type argument, so a name on it
+/// stays: `Set<Str by noCase>` keeps the `Ord`
+/// of `noCase`, and the runtime orders by it.
+pub fn keyOrdGoal(bx: BX, ev: !Env, k: Ty, at: Int): List<CGiven> =
+  let ord = bx.ifaces.get("Ord") orelse -1
+  if ord < 0 then return []
+  let z = zonkKeep(ev, k)
+  if isHoleTy(ev, z) then return []
+  // a number literal inside a key, as in
+  // `(big, 0)`, takes its default in solving
+  if not freeSlots(ev, z).all(id => numericOf(ev, slotTy(id)) > 0) then
+    return []
+  if numericOf(ev, z) > 0 then return []
+  [solveGoal(bx, !ev, YNamed(ord, [z], -1, emptyRow()), at, true, 0)]
+
+fn rangeB(bx: BX, ev: !Env, r: Range, op: Str, lo: Option<Expr>,
+          hi: Option<Expr>, want: Want): CExpr =
+  var elem: Ty = YHole
+  var known = false
+  match want
+    Checked(t0) =>
+      match expand(bx.db, headOfTy(ev, t0))
+        YNamed(ref, args, arrow, row) =>
+          if ref == bx.rangeRef and args.size == 1 then
+            elem = args[0]
+            known = true
+        _ => ()
+    _ => ()
+  var parts: List<Expr> = []
+  if lo is Some(l) then parts .= push(l)
+  if hi is Some(h) then parts .= push(h)
+  if not known then
+    for x in parts
+      if not isNumLit(x) then
+        elem = exprT(bx, !ev, x, Found)
+        known = true
+        break
+    if not known then elem = newNumSlot(!ev, r.start, false)
+  var cs: List<CExpr> = []
+  for x in parts
+    cs .= push(exprB(bx, !ev, x, Checked(elem)))
+  let t = YNamed(bx.rangeRef, [elem], -1, emptyRow())
+  let w = rangeWord(op, lo is Some(_), hi is Some(_))
+  node(r, fitW(bx, !ev, t, want, r.start), KOp(w, cs))
+
+// ---- operators ----
+
+/// The interface of an arithmetic operator.
+pub fn operatorInterface(op: Str): Str =
+  match op
+    "+" => "Add"
+    "-" => "Sub"
+    "*" => "Mul"
+    "/" => "Div"
+    "%" => "Rem"
+    "**" => "Pow"
+    "&" => "BitAnd"
+    "|" => "BitOr"
+    "^" => "BitXor"
+    "<<" => "Shl"
+    ">>" => "Shr"
+    "+%" => "WrapAdd"
+    "-%" => "WrapSub"
+    "*%" => "WrapMul"
+    _ => ""
+
+fn isCompare(op: Str): Bool =
+  op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">"
+    or op == ">="
+
+// The two operands: a number literal beside an
+// operator takes the type of the other operand.
+fn operands(bx: BX, ev: !Env, lhs: Expr, rhs: Expr): (CExpr, CExpr) =
+  let ll = isNumLit(lhs) or isEmptyLit(lhs)
+  let rl = isNumLit(rhs) or isEmptyLit(rhs)
+  if ll and not rl then
+    let b = exprB(bx, !ev, rhs, Found)
+    let a = exprB(bx, !ev, lhs, Checked(b.ty))
+    return (a, b)
+  if rl and not ll then
+    let a = exprB(bx, !ev, lhs, Found)
+    let b = exprB(bx, !ev, rhs, Checked(a.ty))
+    return (a, b)
+  if ll and rl then
+    let a = exprB(bx, !ev, lhs, Found)
+    let b = exprB(bx, !ev, rhs, Checked(a.ty))
+    return (a, b)
+  let a = exprB(bx, !ev, lhs, Found)
+  // `address + .city`: a path after a path starts
+  // where the first ends
+  match expand(bx.db, headOfTy(ev, a.ty))
+    YNamed(ref, args, arrow, row) =>
+      if bx.db.entries[ref].name == "KeyPath" and args.size == 2
+          and bx.db.entries[ref].module == 0 then
+        var isPath = false
+        match rhs.kind
+          EDotFn(_) => isPath = true
+          EKeyPath(_) => isPath = true
+          _ => ()
+        if isPath then
+          let c = newSlot(!ev, rhs.range.start, "the end of a key path")
+          let w = YNamed(ref, [args[1], c], arrow, emptyRow())
+          return (a, exprB(bx, !ev, rhs, Checked(w)))
+    _ => ()
+  let b = exprB(bx, !ev, rhs, Found)
+  (a, b)
+
+// The operands of an arithmetic operator: a number
+// literal beside a value that is not a number takes
+// the type a given of the operator asks for (B32).
+fn arithOperands(bx: BX, ev: !Env, op: Str, opAt: Int, lhs: Expr,
+                 rhs: Expr, want: Want): (CExpr, CExpr) =
+  let ll = isNumLit(lhs)
+  let rl = isNumLit(rhs)
+  let iface = bx.ifaces.get(operatorInterface(op)) orelse -1
+  if ll == rl or iface < 0 or isEmptyLit(lhs) or isEmptyLit(rhs) then
+    return operands(bx, !ev, lhs, rhs)
+  let other = if ll then rhs else lhs
+  let lit = if ll then lhs else rhs
+  let x = exprB(bx, !ev, other, Found)
+  // the count of a shift says nothing of the number:
+  // `1 << n` for a `U64` is one
+  if ll and (op == "<<" or op == ">>") and want is Checked(w) then
+    if numberKind(bx, stripMarks(headOfTy(ev, w))) == 1
+        and not isFloatLit(lit) then
+      return (exprB(bx, !ev, lit, Checked(w)), x)
+  let need = if isFloatLit(lit) then "FloatLiteral" else "IntLiteral"
+  // beside a type of a library the given of the
+  // operator says what the literal is: `x << 3`
+  // of a `U128` takes an `Int`
+  if not isLibraryTy(bx, ev, x.ty)
+      and literalNeed(bx, !ev, x.ty, need, opAt) then
+    let lc = exprB(bx, !ev, lit, Checked(x.ty))
+    return if ll then (lc, x) else (x, lc)
+  let t = litBeside(bx, !ev, iface, x.ty, ll, isFloatLit(lit), op, opAt)
+  let lc = if isHoleTy(ev, t) then exprB(bx, !ev, lit, Checked(YHole))
+    else exprB(bx, !ev, lit, Checked(t))
+  if ll then (lc, x) else (x, lc)
+
+// A number whose type is open, as that of
+// `(if b then 1 else 2)`, takes the number type of
+// the other operand.
+fn numberBeside(bx: BX, ev: !Env, open: Ty, other: Ty) =
+  let k = numericOf(ev, open)
+  if k == 0 or numericOf(ev, other) > 0 then return
+  let n = numberKind(bx, stripMarks(headOfTy(ev, other)))
+  if n == 0 or (k == 2 and n == 1) then return
+  let _ = unifyB(bx, !ev, open, stripMarks(headOfTy(ev, other)))
+
+// The operands of a comparison. A literal beside a
+// refinement is a number to compare with, not a
+// value of the type: `port > 0` is no error.
+fn cmpOperands(bx: BX, ev: !Env, lhs: Expr, rhs: Expr): (CExpr, CExpr) =
+  let (a, b) = cmpSides(bx, !ev, lhs, rhs)
+  (if isNumLit(lhs) then bareLit(a) else a,
+    if isNumLit(rhs) then bareLit(b) else b)
+
+// A literal without the check of its refinement.
+fn bareLit(c: CExpr): CExpr =
+  match c.kind
+    KCall(None, xs, _) =>
+      if xs.size == 1 then bareLit(xs[0] with (ty: c.ty)) else c
+    _ => c
+
+// The right side is checked against the left.
+fn cmpSides(bx: BX, ev: !Env, lhs: Expr, rhs: Expr): (CExpr, CExpr) =
+  if isNumLit(lhs) or isEmptyLit(lhs) then
+    return operands(bx, !ev, lhs, rhs)
+  let a = exprB(bx, !ev, lhs, Found)
+  if isHoleTy(ev, a.ty) then
+    return (a, exprB(bx, !ev, rhs, Checked(YHole)))
+  if hasFreeSlot(ev, a.ty) then return (a, exprB(bx, !ev, rhs, Found))
+  if dotCaseB(bx, !ev, rhs, a.ty) is Some(b) then return (a, b)
+  (a, exprB(bx, !ev, rhs, Checked(a.ty)))
+
+// The goal of a comparison: `Eq<A>` or `Ord<A>`.
+fn compareGoal(bx: BX, ev: !Env, op: Str, a: Ty, b: Ty, at: Int)
+    : List<CGiven> =
+  if not isNever(bx, ev, b) and not tryUnify(bx, !ev, b, a) then
+    bmsg(!ev, at, "B01", "the two sides of {q(op)} have different "
+      + "types: {q(showTy(bx, ev, a))} and {q(showTy(bx, ev, b))}")
+    return []
+  let name = if op == "==" or op == "!=" then "Eq" else "Ord"
+  let iface = bx.ifaces.get(name) orelse -1
+  if iface < 0 then return []
+  if numericOf(ev, a) > 0 then return []
+  [syntaxGoal(bx, !ev, YNamed(iface, [a], -1, emptyRow()), at, true, 0)]
+
+/// An arithmetic operator: the goal `Add<A,
+/// B => ?>`, whose result comes out of the
+/// given.
+pub fn arithGoal(bx: BX, ev: !Env, op: Str, a: Ty, b: Ty, at: Int)
+    : (Ty, List<CGiven>) =
+  let iface = bx.ifaces.get(operatorInterface(op)) orelse -1
+  if iface < 0 then return (YHole, [])
+  // two number literals: the one type of both
+  if numericOf(ev, a) > 0 and numericOf(ev, b) > 0 then
+    let _ = unifyB(bx, !ev, a, b)
+    return (a, [])
+  let out = newSlot(!ev, at, "the result of {q(op)}")
+  let g = syntaxGoal(bx, !ev, YNamed(iface, [a, b, out], 2, emptyRow()),
+    at, true, 0)
+  if g.how == "?" then return (YHole, [g])
+  // shown as the operand is written when it is the
+  // same type: `Int`, not `I64`
+  if tyEq(bx.db, zonk(ev, out), zonk(ev, a)) then return (a, [g])
+  (out, [g])
+
+fn binaryB(bx: BX, ev: !Env, r: Range, op: Str, opAt: Int, lhs: Expr,
+           rhs: Expr, want: Want): CExpr =
+  if op == "and" or op == "or" then
+    let mark = scopeMark(ev)
+    let a = if op == "and" then condB(bx, !ev, lhs)
+      else exprB(bx, !ev, lhs, Checked(bx.boolTy))
+    let b = exprB(bx, !ev, rhs, Checked(bx.boolTy))
+    leaveScope(!ev, mark)
+    return node(r, simple(bx, !ev, r, bx.boolTy, want), KOp(op, [a, b]))
+  if op == "::" then
+    var hw: Want = Found
+    if want is Checked(w) then
+      if listElemOf(bx, ev, w) is Some(el) then hw = Checked(el)
+    let dotted = match hw
+      Checked(el) => dotCaseB(bx, !ev, lhs, el)
+      _ => None
+    let a = match dotted
+      Some(c) => c
+      None => exprB(bx, !ev, lhs, hw)
+    let l = listOf(bx, a.ty)
+    let b = exprB(bx, !ev, rhs, Checked(l))
+    return node(r, fitW(bx, !ev, l, want, r.start), KOp(op, [a, b]))
+  if isCompare(op) then
+    let (a, b) = cmpOperands(bx, !ev, lhs, rhs)
+    let gs = compareGoal(bx, !ev, op, a.ty, b.ty, opAt)
+    let cmpIface = if op == "==" or op == "!=" then "Eq" else "Ord"
+    warnBy(bx, !ev, a, cmpIface, opAt)
+    warnBy(bx, !ev, b, cmpIface, opAt)
+    return CExpr(r, fitW(bx, !ev, bx.boolTy, want, r.start),
+      KOp(op, [a, b]), givens: gs)
+  let (a, b) = arithOperands(bx, !ev, op, opAt, lhs, rhs, want)
+  numberBeside(bx, !ev, a.ty, b.ty)
+  numberBeside(bx, !ev, b.ty, a.ty)
+  if isHoleTy(ev, a.ty) or isHoleTy(ev, b.ty) then
+    return node(r, YHole, KOp(op, [a, b]))
+  let (t, gs) = arithGoal(bx, !ev, op, a.ty, b.ty, opAt)
+  warnBy(bx, !ev, a, operatorInterface(op), opAt)
+  warnBy(bx, !ev, b, operatorInterface(op), opAt)
+  CExpr(r, fitW(bx, !ev, t, want, r.start), KOp(op, [a, b]), givens: gs)
+
+fn chainB(bx: BX, ev: !Env, r: Range, ops: List<Str>,
+          operands: List<Expr>, want: Want): CExpr =
+  var first: Ty = YHole
+  for x in operands
+    if not isNumLit(x) then
+      first = exprT(bx, !ev, x, Found)
+      break
+  var cs: List<CExpr> = []
+  for x in operands
+    cs .= push(exprB(bx, !ev, x, if isHoleTy(ev, first) then Found
+      else Checked(first)))
+  var gs: List<CGiven> = []
+  var i = 0
+  while i < ops.size and i + 1 < cs.size
+    gs = gs + compareGoal(bx, !ev, ops[i], cs[i].ty, cs[i + 1].ty,
+      r.start)
+    i += 1
+  CExpr(r, simple(bx, !ev, r, bx.boolTy, want), KOp(ops.join(" "), cs),
+    givens: gs)
+
+/// What an in-out argument may be: a `var`
+/// or an in-out parameter, and fields and
+/// indexes of it. The items of an array or a
+/// slice are written through it.
+pub fn isPlace(bx: BX, ev: Env, c: CExpr): Bool =
+  match c.kind
+    KLocal(name) =>
+      match findLocal(ev, name)
+        Some(l) => l.kind == 1 or l.kind == 3
+        None => false
+    KField(recv, _) => isPlace(bx, ev, recv)
+    KIndex(recv, _) =>
+      holdsItems(bx, ev, recv.ty) or isPlace(bx, ev, recv)
+    KHole => true
+    _ => false
+
+fn unaryB(bx: BX, ev: !Env, r: Range, op: Str, operand: Expr,
+          want: Want): CExpr =
+  if op == "not" then
+    let mark = scopeMark(ev)
+    let c = exprB(bx, !ev, operand, Checked(bx.boolTy))
+    leaveScope(!ev, mark)
+    return node(r, simple(bx, !ev, r, bx.boolTy, want), KOp(op, [c]))
+  if op == "-" then
+    match operand.kind
+      EInt(text) =>
+        return litNode(bx, !ev, r, intLit(bx, !ev, r, text, true, want),
+          "-" + text, "IntLiteral")
+      EFloat(text) =>
+        return litNode(bx, !ev, r, floatLit(bx, !ev, r, want), "-" + text,
+          "FloatLiteral")
+      _ => ()
+  if op == "&" or op == "!" or op == ".." then
+    let c = exprB(bx, !ev, operand, want)
+    if op == "!" then
+      uChange(!ev, operand)
+      uMark(!ev, r.start, isPlace(bx, ev, c), c.ty)
+    return node(r, c.ty, KOp(op, [if op == "!" then lentItem(bx, !ev, c)
+      else c]))
+  let name = if op == "-" then "Neg" else if op == "~" then "BitNot"
+    else ""
+  let c = exprB(bx, !ev, operand, Found)
+  if name == "" then return node(r, c.ty, KOp(op, [c]))
+  if numericOf(ev, c.ty) > 0 then
+    return node(r, fitW(bx, !ev, c.ty, want, r.start), KOp(op, [c]))
+  let iface = bx.ifaces.get(name) orelse -1
+  if iface < 0 or isHoleTy(ev, c.ty) then return node(r, YHole, KOp(op, [c]))
+  let out = newSlot(!ev, r.start, "the result of {q(op)}")
+  let g = syntaxGoal(bx, !ev, YNamed(iface, [c.ty, out], 1, emptyRow()),
+    r.start, true, 0)
+  if g.how == "?" then
+    return CExpr(r, YHole, KOp(op, [c]), givens: [g])
+  CExpr(r, fitW(bx, !ev, out, want, r.start), KOp(op, [c]), givens: [g])
+
+/// A condition: `x is p` binds the names of
+/// `p` in what follows, through `and`.
+pub fn condB(bx: BX, ev: !Env, e: Expr): CExpr =
+  match e.kind
+    EIs(at, x, pat) =>
+      let c = exprB(bx, !ev, x, Found)
+      let u0 = uCount(ev)
+      let p = bindPat(bx, !ev, pat, c.ty, false)
+      uPattern(!ev, x, u0, e.range.start)
+      node(e.range, bx.boolTy, KIs(c, p))
+    EBinary(op, opAt, lhs, rhs) =>
+      if op == "and" then
+        let a = condB(bx, !ev, lhs)
+        let b = condB(bx, !ev, rhs)
+        return node(e.range, bx.boolTy, KOp("and", [a, b]))
+      exprB(bx, !ev, e, Checked(bx.boolTy))
+    EParen(inner) => condB(bx, !ev, inner)
+    _ => exprB(bx, !ev, e, Checked(bx.boolTy))
+
+/// What a later branch wants: the type of
+/// the first branch with a value when
+/// nothing is expected.
+pub fn branchWant(want: Want, joined: Option<Ty>): Want =
+  match want
+    Found => if joined is Some(t) then Checked(t) else Found
+    _ => want
+
+/// The type the branches agree on so far.
+pub fn joinBranch(bx: BX, ev: Env, joined: Option<Ty>, t: Ty)
+    : Option<Ty> =
+  if joined is Some(_) then return joined
+  if isNever(bx, ev, t) then None else Some(t)
+
+fn ifB(bx: BX, ev: !Env, r: Range, cond: Expr, body: Block,
+       els: Option<Expr>, want: Want): CExpr =
+  let mark = scopeMark(ev)
+  let c = condB(bx, !ev, cond)
+  // the two ways are alternatives
+  uOpen(!ev, 10, r.start)
+  uOpen(!ev, 11, r.start)
+  if els is Some(other) then
+    let b1 = blockB(bx, !ev, body, want)
+    leaveScope(!ev, mark)
+    let joined = joinBranch(bx, ev, None, b1.ty)
+    uOpen(!ev, 11, other.range.start)
+    let c2 = exprB(bx, !ev, other, branchWant(want, joined))
+    uOpen(!ev, 12, r.end)
+    let res = match want
+      Checked(w) => w
+      Discard(_) => YUnit
+      Found => if joined is Some(j) then j else c2.ty
+    return node(r, res, KIf(c, b1, Some(c2)))
+  let b = blockB(bx, !ev, body, Discard("B09"))
+  uOpen(!ev, 11, r.end)
+  uOpen(!ev, 12, r.end)
+  leaveScope(!ev, mark)
+  node(r, unitAs(bx, !ev, r, want), KIf(c, b, None))
+
+fn emptyLiteral(e: Expr): Bool =
+  match e.kind
+    EList(items) => items.isEmpty
+    EMap(pairs) => pairs.isEmpty
+    _ => false
+
+fn orElseB(bx: BX, ev: !Env, r: Range, at: Int, subject: Expr,
+           fallback: Expr, want: Want): CExpr =
+  // the subject is a frame that removes every
+  // exit; the fallback stands outside it
+  let letFail = ev.xr.letFail
+  ev.xr.letFail = false
+  let outer = xTop(ev)
+  let xf = xOpen(!ev, 1, at)
+  if subject.kind is EOn(_, _) then ev.xr.clauseAt = outer
+  var s = holeNode(subject.range)
+  var t: Ty = YHole
+  var tf: Ty = YHole
+  var isName = false
+  let marks = (ev.capExits.size, ev.exitOut.size)
+  match subject.kind
+    EName(_) => isName = true
+    _ => ()
+  if isName and want is Checked(_) then
+    let w = match want
+      Checked(x) => x
+      _ => YHole
+    s = exprB(bx, !ev, subject, Found)
+    t = s.ty
+    tf = t
+    match headOfTy(ev, t)
+      YNamed(ref, args, _, _) =>
+        if ref == bx.optionRef and args.size == 1
+            and tryUnify(bx, !ev, args[0], w) then
+          t = w
+        else fitTo(bx, !ev, t, w, subject.range.start)
+      _ => fitTo(bx, !ev, t, w, subject.range.start)
+  else
+    s = exprB(bx, !ev, subject, want)
+    t = s.ty
+    tf = t
+  let xfl = (if letFail then 1 else 0) + (if isHoleTy(ev, t) then 2 else 0)
+  xSet(!ev, xf, xFrame(ev, xf) with (allExits: true, ty: tf, flag: xfl))
+  xClose(!ev, xf)
+  // it takes each exit of the subject
+  ev.capExits = ev.capExits.take(marks.0)
+  ev.exitOut = ev.exitOut.take(marks.1)
+  let fw = match want
+    // `orelse []`: the subject says of what
+    Discard(rule) =>
+      if emptyLiteral(fallback) and not isUnitTy(ev, t) then Checked(t)
+      else Discard(rule)
+    _ => Checked(t)
+  // the fallback runs on one way only
+  uOpen(!ev, 10, at)
+  uOpen(!ev, 11, at)
+  let f = exprB(bx, !ev, fallback, fw)
+  // a value given in place of no value is lost, as
+  // in `assert a.get orelse false`
+  if want is Discard(rule) then
+    if isUnitTy(ev, t) then dropped(bx, !ev, fallback, f.ty, rule)
+  uOpen(!ev, 11, r.end)
+  uOpen(!ev, 12, r.end)
+  node(r, t, KOrElse(s, f))

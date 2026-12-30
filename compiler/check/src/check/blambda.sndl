@@ -1,0 +1,339 @@
+// compiler/check/src/check/blambda.sndl
+// Lambdas, blocks in braces, dot functions and key
+// paths. A lambda takes its parameter types from
+// the function type its place expects; with
+// nothing expected, it writes them (B18).
+
+import sndl/source { Range }
+import sndl/syntax { Arg, Block, Expr, ExprKind, Param, Params, Pat }
+
+data LamWant = (known: Bool, params: List<Ty>, result: Ty,
+                keep: Bool, block: Bool, quiet: Bool = false,
+                yieldT: Option<Ty> = None, pack: Option<Ty> = None,
+                stored: Bool = false)
+
+fn yieldIn(bx: BX, row: YRow): Option<Ty> =
+  let y = bx.ifaces.get("Yield") orelse -1
+  for n in row.needs
+    match n
+      YNamed(ref, args, arrow, r) =>
+        if ref == y and args.size == 1 then return Some(args[0])
+      _ => ()
+  None
+
+fn lamWant(bx: BX, ev: Env, want: Want): LamWant =
+  match want
+    Checked(w) =>
+      match expand(bx.db, stripMarks(headOfTy(ev, w)))
+        YFn(ps, r, row, k, u) =>
+          LamWant(true, ps, r, k, false, yieldT: yieldIn(bx, row),
+            pack: if packParams(ev, ps) then Some(ps[0]) else None)
+        YBlock(r, row, k, u) =>
+          LamWant(true, [], r, k, true, yieldT: yieldIn(bx, row))
+        YHole => LamWant(false, [], YHole, false, false, true)
+        // what fills a type variable is stored, so it
+        // is kept (State and borrowing). Its effects are
+        // not written, and stay open (`stored`)
+        YVar(n, _) => LamWant(false, [], YHole, isSlotName(n), false)
+        _ => LamWant(false, [], YHole, false, false)
+    _ => LamWant(false, [], YHole, false, false)
+
+/// A lambda, a block in braces, a dot
+/// function or a key path.
+pub fn lambdaB(bx: BX, ev: !Env, e: Expr, want: Want): CExpr =
+  let lw = lamWant(bx, ev, want) with (stored: ev.xr.stored or want is Checked(w)
+    and headOfTy(ev, w) is YVar(_, _))
+  ev.xr.stored = false
+  if want is Checked(w) then
+    match expand(bx.db, stripMarks(headOfTy(ev, w)))
+      YNamed(ref, args, arrow, row) =>
+        let fk = formKind(bx, ref)
+        if fk != "" and not args.isEmpty then
+          match e.kind
+            EDotFn(body) =>
+              return callFormB(bx, !ev, e.range, body, w, fk, args[0])
+            EKeyPath(path) =>
+              return callFormB(bx, !ev, e.range, path, w, fk, args[0])
+            _ => ()
+      _ => ()
+  match e.kind
+    ELambda(params, single, body) =>
+      let c = lambdaBody(bx, !ev, e.range, params, body, lw, want)
+      noFunction(bx, !ev, c, lw, want, false)
+      c
+    EBraces(params, single, body) =>
+      ev.braceAt .= push(ev.lambdaRes.size)
+      let c = lambdaBody(bx, !ev, e.range, params, body, lw, want, true)
+      ev.braceAt = ev.braceAt.take(ev.braceAt.size - 1)
+      noFunction(bx, !ev, c, lw, want, params.items.isEmpty)
+      c
+    EDotFn(body) =>
+      if isKeyPathWant(bx, ev, want) and isDotPath(body) then
+        return keyPathB(bx, !ev, e.range, body, lw, want)
+      dotFnB(bx, !ev, e.range, body, lw, want)
+    EKeyPath(path) => keyPathB(bx, !ev, e.range, path, lw, want)
+    _ => holeNode(e.range)
+
+// A lambda where the place expects a type that is
+// not one of functions, as `let n: Int = { 2 }`
+// (B01). Where it expects a function type, the
+// lambda was read against it. A lambda is also
+// the way to write a `Code<F>`.
+fn noFunction(bx: BX, ev: !Env, c: CExpr, lw: LamWant, want: Want,
+              block: Bool) =
+  if lw.known or lw.quiet then return
+  match want
+    Checked(w) =>
+      let h = expand(bx.db, stripMarks(headOfTy(ev, w)))
+      let code = match h
+        YNamed(ref, _, _, _) => bx.db.entries[ref].name == "Code"
+        _ => false
+      if code or tryUnify(bx, !ev, c.ty, w) then return
+      bmsg(!ev, c.range.start, "B01", "expected {q(showTy(bx, ev, w))}, found "
+        + q(showTy(bx, ev, c.ty))
+        + (if block then ": braces make a block, which does not run here; "
+          + "leave out the braces" else ""))
+    _ => ()
+
+fn lambdaBody(bx: BX, ev: !Env, r: Range, params: Params, body: Block,
+              lw: LamWant, want: Want, braces: Bool = false): CExpr =
+  let mark = scopeMark(ev)
+  let was = uFrame(!ev, true)
+  uLamOpen(!ev, lw.keep, ev.xr.inline, want, r.start)
+  let xf = xLamOpen(!ev, r.start, (lw.keep or lw.known) and not lw.stored, want)
+  var ptys: List<Ty> = []
+  var cps: List<CParam> = []
+  var told = false
+  let n = params.items.size
+  // a pack of types is taken whole, as
+  // `(..args) =>`, or the parameters say what it
+  // holds
+  let whole = match params.items
+    [PlainParam(_, _, true, None, _, _, _)] => true
+    _ => false
+  let fills = lw.pack is Some(_) and not whole
+  if whole and lw.pack is None and lw.known then
+    bmsg(!ev, r.start, "B11", "a lambda takes `..` for a pack of types only, "
+      + "and none is expected here")
+  if lw.known and not lw.block and not fills and n != lw.params.size then
+    bmsg(!ev, r.start, "B11", "the lambda takes {n} parameters, and "
+      + "{lw.params.size} are expected")
+  for (i, p) in params.items.indexed
+    let exp: Option<Ty> =
+      if lw.known and not fills and i < lw.params.size
+          then Some(lw.params[i])
+      else None
+    match p
+      PlainParam(pr, name, rest, type, typeAt, def, defAt) =>
+        var t: Ty = YHole
+        if type is Some(tt) then
+          t = resolveTy(bx, !ev, tt)
+          if exp is Some(x) then
+            fitTo(bx, !ev, x, t, pr.start)
+            markFits(bx, !ev, x, t, pr.start)
+        else if exp is Some(x) then t = x
+        else if (not lw.known or lw.block or fills) and not told
+            and not lw.quiet then
+          told = true
+          bmsg(!ev, pr.start, "B18", "the type of the parameter "
+            + "{q(name.text)} is not known: write it, as "
+            + "`({name.text}: Int) => ...`, or give the lambda where a "
+            + "function type is expected")
+        ptys .= push(t)
+        cps .= push(CParam(name.text, t, pr.start))
+        // an in-out parameter behaves like a `var`,
+        // as the one of a function does
+        match t
+          YInOut(inner) => bind(!ev, name.text, inner, 3, pr.start)
+          _ => bind(!ev, name.text, t, 2, pr.start)
+      PatternParam(pr, pat) =>
+        let t = if exp is Some(x) then x else YHole
+        ptys .= push(t)
+        let cp = bindPat(bx, !ev, pat, t, false)
+        fitsAll(bx, !ev, pat, t)
+        cps .= push(CParam("", t, pr.start, pat: Some(cp)))
+  if fills and lw.pack is Some(p) then
+    fitTo(bx, !ev, packOf(ptys), p, r.start)
+  let res = if lw.known then lw.result
+    else newSlot(!ev, r.start, "the result of a lambda")
+  ev.lambdaRes .= push(res)
+  if lw.yieldT is Some(y) then ev.yields .= push(y)
+  let bw: Want = if isUnitTy(ev, res) then Discard("B09")
+    else Checked(res)
+  let cmark = ev.capExits.size
+  // a function that it gives, where nothing says of
+  // what type
+  let open = headOfTy(ev, res) is YVar(_, _)
+  let b = blockB(bx, !ev, body, bw)
+  if open then xItemOf(bx, !ev, b)
+  if ev.capExits.size > cmark then
+    ev.frameExits .= push((xf, xOnce(bx.db, ev.capExits.drop(cmark))))
+  if lw.yieldT is Some(_) then ev.yields = ev.yields.take(ev.yields.size - 1)
+  let rh = headOfTy(ev, res)
+  if isNever(bx, ev, b.ty) and rh is YVar(_, _)
+      and not freeSlots(ev, rh).isEmpty then
+    let _ = unifyB(bx, !ev, rh, neverTy(bx))
+  ev.lambdaRes = ev.lambdaRes.take(ev.lambdaRes.size - 1)
+  uFrameEnd(!ev, was)
+  leaveScope(!ev, mark)
+  xClose(!ev, xf)
+  uLamClose(!ev, r.end)
+  ev.xr.lastLam = xf
+  let rt = if isUnitTy(ev, res) then YUnit else res
+  let t = if lw.block then YBlock(rt, emptyRow(), lw.keep, false)
+    else YFn(ptys, rt, emptyRow(), lw.keep, false)
+  if braces and lw.keep then keptStays(!ev, b)
+  node(r, t, KLambda(cps, b, braces))
+
+// B08: a parameter takes every value of its type, as
+// nothing says what a call with another would do.
+pub fn fitsAll(bx: BX, ev: !Env, pat: Pat, t: Ty) =
+  if canFail(bx, ev, pat, t) then
+    bmsg(!ev, pat.range.start, "B08", "this pattern can fail, so it "
+      + "cannot stand for a parameter")
+
+// X11: a block that is kept may run when the function
+// around it is over, so no `return` leaves that one,
+// and no `break` or `continue` a loop of it.
+fn keptStays(ev: !Env, body: CBlock) =
+  if jumpOut(body) is Some((w, at)) then
+    bmsg(!ev, at, "X11", "{q(w)} would leave a block that is kept, which "
+      + "may run when the code around it is over")
+
+// A lambda that writes the type of a parameter
+// writes its mark `!` too, or leaves out both.
+fn markFits(bx: BX, ev: !Env, want: Ty, found: Ty, at: Int) =
+  let w = headOfTy(ev, want)
+  let f = headOfTy(ev, found)
+  if w is YHole or f is YHole then return
+  if (w is YInOut(_)) != (f is YInOut(_)) then
+    bmsg(!ev, at, "B01", "expected a parameter of type "
+      + "{q(showTy(bx, ev, want))}, found {q(showTy(bx, ev, found))}")
+
+fn dotFnB(bx: BX, ev: !Env, r: Range, body: Expr, lw: LamWant,
+          want: Want): CExpr =
+  if not lw.known or lw.params.size != 1 then
+    if not lw.known then
+      bmsg(!ev, r.start, "B18", "a dot function needs a function "
+        + "type where it stands: its parameter is not known")
+    else
+      bmsg(!ev, r.start, "B11", "a dot function takes 1 parameter, "
+        + "and {lw.params.size} are expected")
+    return holeNode(r)
+  if headOfTy(ev, lw.params[0]) is YInOut(_) then
+    bmsg(!ev, r.start, "B51", "a dot function has no name for its parameter, "
+      + "and an in-out parameter needs one: write a lambda, as "
+      + "`x => x.push(1)`")
+    return holeNode(r)
+  uLamOpen(!ev, lw.keep, ev.xr.inline, want, r.start)
+  let xf = xLamOpen(!ev, r.start, (lw.keep or lw.known) and not lw.stored, want)
+  ev.dotSelf .= push(lw.params[0])
+  ev.lambdaRes .= push(lw.result)
+  let bw: Want = if isUnitTy(ev, lw.result) then Discard("B09")
+    else Checked(lw.result)
+  let c = exprB(bx, !ev, body, bw)
+  ev.lambdaRes = ev.lambdaRes.take(ev.lambdaRes.size - 1)
+  ev.dotSelf = ev.dotSelf.take(ev.dotSelf.size - 1)
+  xClose(!ev, xf)
+  uLamClose(!ev, r.end)
+  ev.xr.lastLam = xf
+  let t = YFn([lw.params[0]], lw.result, emptyRow(), lw.keep, false)
+  let b = CBlock(body.range, [CStmt(body.range, SKExpr(c))], c.ty)
+  node(r, t, KLambda([CParam(".", lw.params[0], r.start)], b, false))
+
+fn keyPathB(bx: BX, ev: !Env, r: Range, path: Expr, lw: LamWant,
+            want: Want): CExpr =
+  if want is Checked(w) then
+    match expand(bx.db, headOfTy(ev, w))
+      YNamed(ref, args, arrow, row) =>
+        if bx.db.entries[ref].name == "KeyPath" and args.size == 2 then
+          ev.dotSelf .= push(args[0])
+          let c = exprB(bx, !ev, path, Checked(args[1]))
+          // the path as a place, with the givens
+          // that store: a path is written too
+          var parts = [c]
+          if hasIndex(path) then parts .= push(placeB(bx, !ev, path))
+          else parts .= push(c)
+          ev.dotSelf = ev.dotSelf.take(ev.dotSelf.size - 1)
+          return node(r, w, KForm("keypath", parts, []))
+      _ => ()
+  dotFnB(bx, !ev, r, path, lw, want)
+
+// Whether a path goes through an item, `.tags[0]`.
+fn hasIndex(e: Expr): Bool =
+  match e.kind
+    EDot(_, recv, _, _, _) => hasIndex(recv)
+    EIndex(_, _, _) => true
+    EParen(x) => hasIndex(x)
+    _ => false
+
+fn callFormB(bx: BX, ev: !Env, r: Range, body: Expr, w: Ty, kind: Str,
+             eff: Ty): CExpr =
+  var name = ""
+  var argEs: List<Expr> = []
+  match body.kind
+    EDotCall(dat, recv, n, targs, tat, args, has, blocks) =>
+      name = n.text
+      argEs = argExprs(args)
+    EDot(dat, recv, n, targs, tat) => name = n.text
+    _ => ()
+  dataFormB(bx, !ev, r, name, argEs, w, kind, eff)
+
+fn argExprs(args: List<Arg>): List<Expr> =
+  var out: List<Expr> = []
+  for a in args
+    match a
+      Positional(x) => out .= push(x)
+      Named(ar, an, x) => out .= push(x)
+      Spread(ar, x) => out .= push(x)
+  out
+
+/// `.name(args)` where a `Call<E>` of core, or
+/// a `Pattern` or a `Match` of std/test, is
+/// expected, also after an operator.
+pub fn callFormCall(bx: BX, ev: !Env, r: Range, callee: Expr,
+                    args: List<Arg>, want: Want): Option<CExpr> =
+  if want is Checked(w) then
+    match callee.kind
+      EKeyPath(path) =>
+        match path.kind
+          EDot(dat, recv, n, targs, tat) =>
+            match expand(bx.db, stripMarks(headOfTy(ev, w)))
+              YNamed(ref, ts, arrow, row) =>
+                let fk = formKind(bx, ref)
+                if fk != "" and not ts.isEmpty then
+                  return Some(dataFormB(bx, !ev, r, n.text, argExprs(args),
+                    w, fk, ts[0]))
+              _ => ()
+          _ => ()
+      _ => ()
+  None
+
+fn isKeyPathWant(bx: BX, ev: Env, want: Want): Bool =
+  match want
+    Checked(w) =>
+      match expand(bx.db, headOfTy(ev, w))
+        YNamed(ref, args, arrow, row) =>
+          bx.db.entries[ref].name == "KeyPath" and args.size == 2
+        _ => false
+    _ => false
+
+fn isDotPath(e: Expr): Bool =
+  match e.kind
+    EDotSelf => true
+    EDot(dat, recv, n, targs, tat) => isDotPath(recv)
+    EIndex(at, recv, index) => isDotPath(recv)
+    _ => false
+
+// The frame of a lambda or a block; one that runs
+// where it stands (`capture`) bounds nothing. `held`:
+// it does nothing beyond the type it is read against.
+fn xLamOpen(ev: !Env, at: Int, held: Bool, want: Want): Int =
+  let inline = ev.xr.inline
+  ev.xr.inline = false
+  let xf = xOpen(!ev, if inline then 11 else 7, at)
+  let t: Ty = match want
+    Checked(w) => w
+    _ => YHole
+  xSet(!ev, xf, xFrame(ev, xf) with (flag: if held then 1 else 0, ty: t))
+  xf

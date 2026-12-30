@@ -1,0 +1,698 @@
+// compiler/check/src/check/decls.sndl
+// The declarations of a module into the table, on
+// demand. Three answers, each asked by the one
+// after it:
+// - `typesOf`: the type names of a module, each an
+//   entry with its name and type variables;
+// - `scopeOf`: what the imports of a file bring,
+//   by name, by `*` and by prefix;
+// - `tableOf`: every declaration of a module, with
+//   its signature resolved.
+// Resolving a name of a file asks for the type
+// names of the modules it imports, never their
+// declarations or their bodies.
+
+import sndl/source { Range }
+import sndl/syntax {
+  DataBody, Decl, Exits, FnDecl, Head, Ident, ImportDecl, ImportItem,
+  Need, Needs, Param, Type, TypeArg, TypeParams,
+}
+
+fn modsOf(h: Head): List<Str> =
+  var out: List<Str> = []
+  for m in h.modifiers
+    out .= push(m.text)
+  out
+
+fn annotNames(h: Head): List<Str> =
+  var out: List<Str> = []
+  for a in h.annotations
+    out .= push(a.name.text)
+  out
+
+fn nameAt(n: Ident, r: Range): Int =
+  if n.range.start >= 0 then n.range.start else r.start
+
+fn addName(m: Map<Str, List<Int>>, name: Str, id: Int)
+    : Map<Str, List<Int>> =
+  m with [name: (m.get(name) orelse []).push(id)]
+
+/// The offset of the last dot of a name, or
+/// -1.
+pub fn lastDot(s: Str): Int =
+  var at = -1
+  for (i, c) in s.offsets
+    if c == '.' then at = i
+  at
+
+/// The type variables of brackets, and how many
+/// stand before `=>` (-1 when there is no `=>`).
+pub fn tvarsOf(tp: TypeParams, file: Int): (List<TV>, Int) =
+  var out: List<TV> = []
+  var arrow = -1
+  for p in tp.items
+    match p
+      TPVar(r, unique, name, bound, pinned) =>
+        // a pinned variable takes a unique type too
+        out .= push(TV(name.text, unique or pinned, false, false,
+          name.range.start, pinned: pinned))
+      TPRest(r, name) =>
+        out .= push(TV(name.text, false, true, false, name.range.start))
+      TPConst(r, name, type) =>
+        out .= push(TV(name.text, false, false, true, name.range.start,
+          cty: type, file: file))
+      TPArrow(at) => arrow = out.filter(v => not v.rest).size
+  (out, arrow)
+
+/// The type variables of a function. A rest
+/// variable that stands in a parameter list, as
+/// `(..P) -> T`, is a pack of types: a type
+/// variable like any other from here on, named
+/// `..P`, that stands for the types of the
+/// parameters together.
+pub fn fnTvars(f: FnDecl, file: Int): (List<TV>, Int) =
+  let (tvs, arrow) = tvarsOf(f.typeParams, file)
+  if not tvs.any(v => v.rest) then return (tvs, arrow)
+  var packs: List<Str> = []
+  for p in f.params.items
+    match p
+      PlainParam(_, _, _, Some(t), _, _, _) => packsIn(t, !packs)
+      _ => ()
+  if f.result is Some(t) then packsIn(t, !packs)
+  (tvs.map(v => if v.rest and packs.has(v.name)
+    then v with (name: ".." + v.name, rest: false) else v), arrow)
+
+/// Whether a type variable is a pack of types.
+pub fn isPackName(n: Str): Bool = n.startsWith("..")
+
+// The rest variables that stand in a parameter
+// list of a type.
+fn packsIn(t: Type, out: !List<Str>) =
+  match t.kind
+    TRest(name) => out .= push(name.text)
+    TNamed(_, args, _) =>
+      for a in args
+        if a is ArgType(x) then packsIn(x, !out)
+    TList(x) => packsIn(x, !out)
+    TTuple(xs, _) =>
+      for x in xs
+        packsIn(x, !out)
+    TParen(x) => packsIn(x, !out)
+    TFn(p, r, _, _, _) =>
+      packsIn(p, !out)
+      packsIn(r, !out)
+    TBlock(Some(x), _, _, _, _, _) => packsIn(x, !out)
+    TKeep(_, x) => packsIn(x, !out)
+    TWithRest(x, _, _) => packsIn(x, !out)
+    TRef(x) => packsIn(x, !out)
+    TSlice(x) => packsIn(x, !out)
+    TInOut(x) => packsIn(x, !out)
+    TOwned(x) => packsIn(x, !out)
+    _ => ()
+
+// ---- the type names of a module ----
+
+// The entry a type declaration starts with: its
+// name and type variables, its parts not filled.
+fn typeHead(file: Int, module: Int, d: Decl): Option<Entry> =
+  match d
+    DData(x) =>
+      let (tvs, arrow) = tvarsOf(x.typeParams, file)
+      let w = match x.body
+        DRefine(_, _, _) => WRefine
+        _ => WData
+      let mods = modsOf(x.head)
+      Some(Entry(module, file, x.name.text, w, mods.has("pub"), mods,
+        tvs, arrow: arrow, at: nameAt(x.name, x.range),
+        builtin: annotNames(x.head).has("builtin"), filled: false))
+    DCodata(c) =>
+      let (tvs, arrow) = tvarsOf(c.typeParams, file)
+      let mods = modsOf(c.head)
+      Some(Entry(module, file, c.name.text,
+        if c.isEffect then WEffect else WCodata, mods.has("pub"),
+        mods, tvs, arrow: arrow, at: nameAt(c.name, c.range),
+        builtin: annotNames(c.head).has("builtin"), filled: false))
+    DAlias(a) =>
+      let (tvs, arrow) = tvarsOf(a.typeParams, file)
+      let mods = modsOf(a.head)
+      Some(Entry(module, file, a.name.text, WAlias, mods.has("pub"),
+        mods, tvs, arrow: arrow, at: nameAt(a.name, a.range),
+        hasBody: a.cond is Some(_), filled: false))
+    _ => None
+
+/// The types a module declares, by name:
+/// asked for once, then kept. Each type gets
+/// its entry here, with its parts filled in
+/// by `tableOf`.
+pub fn typesOf(db: !Db, m: Int): Map<Str, List<Int>> =
+  if db.types.has(m) then return db.types.get(m) orelse [:]
+  var out: Map<Str, List<Int>> = [:]
+  for fi in db.mods[m].files
+    for d in db.files[fi].tree.decls
+      if typeHead(fi, m, d) is Some(e) then
+        if e.name != "" then
+          out = addName(out, e.name, db.entries.size)
+          db.entries .= push(e)
+  db.types = db.types with [m: out]
+  makeNamed(!db, m)
+  out
+
+/// The functions and values a module
+/// declares, by name, once its table is
+/// built.
+pub fn namesOf(db: !Db, m: Int): Map<Str, List<Int>> =
+  tableOf(!db, m)
+  db.names.get(m) orelse [:]
+
+// ---- the scope of a file ----
+
+/// The prefix of an import with no braces:
+/// the path as written without its group, or
+/// the name after `as`.
+pub fn prefixOf(i: ImportDecl): Str =
+  if i.rename is Some(r) then return r.text
+  let p = i.path.text
+  let slash = p.indexOf("/") orelse -1
+  if slash >= 0 then p[slash + 1..] else p
+
+fn preludeOf(db: Db, mod: Int): Option<List<Str>> =
+  let m = db.mods[mod]
+  let key = "{m.pkg}|{m.name}"
+  if db.preludes.has(key) then Some(db.preludes.get(key) orelse [])
+  else None
+
+/// The module an import of a file names, or
+/// -1.
+pub fn importTarget(db: Db, fi: Int, i: ImportDecl): Int =
+  let pkg = db.mods[db.files[fi].module].pkg
+  db.index.get(importKey(pkg, i.path.text)) orelse -1
+
+fn buildScope(db: !Db, fi: Int): FileScope =
+  let f = db.files[fi]
+  let pkg = db.mods[f.module].pkg
+  var sc = FileScope([:], [:], [:], [:], Set([]))
+  for i in importsOf(f.tree)
+    let target = importTarget(db, fi, i)
+    if target < 0 then continue
+    let tm = db.mods[target]
+    if i.items is None or i.rename is Some(_) then
+      let p = prefixOf(i)
+      sc.prefixes = sc.prefixes with [p: target]
+      sc.prefixPaths = sc.prefixPaths with [p: i.path.text]
+    let items: List<ImportItem> = if i.items is Some(xs) then xs else []
+    for it in items
+      match it
+        IName(r, name, rename) =>
+          let alias = if rename is Some(x) then x.text else name.text
+          if not tm.found then
+            sc.missing = sc.missing.add(alias)
+            continue
+          for id in typesOf(!db, target).get(name.text) orelse []
+            sc.named = addName(sc.named, alias, id)
+        IAll(r) =>
+          if not tm.found then
+            sc.missing = sc.missing.add("*")
+            continue
+          // from a module of the same package, `*` is
+          // every type; from another, its prelude
+          let types = typesOf(!db, target)
+          var names: List<Str> = []
+          if tm.pkg == pkg then names = types.keys
+          else if preludeOf(db, target) is Some(ns) then names = ns
+          else
+            addMessage(!db, fi, r.start, "load",
+              "`*` from {q(tm.display)}, which has no prelude in the "
+              + "manifest of its package")
+          for n in names
+            for id in types.get(n) orelse []
+              if db.entries[id].isPub then sc.star = addName(sc.star, n, id)
+  // a file of added code sees every type of the
+  // module of a derive written elsewhere
+  if db.gens.has(fi) then
+    let g = db.gens.get(fi) orelse DvGen(-1, [])
+    for m in g.sees
+      let types = typesOf(!db, m)
+      for n in types.keys
+        for id in types.get(n) orelse []
+          sc.star = addName(sc.star, n, id)
+    // an example sees what a user of the module does
+    if g.shows >= 0 then
+      sc.prefixes = sc.prefixes with [db.mods[g.shows].name: g.shows]
+      let types = typesOf(!db, g.shows)
+      for n in types.keys
+        for id in types.get(n) orelse []
+          if db.entries[id].isPub then sc.star = addName(sc.star, n, id)
+  sc
+
+/// What the imports of a file bring: asked
+/// for once, then kept.
+pub fn scopeOf(db: !Db, fi: Int): FileScope =
+  if db.scopes.has(fi) then
+    return db.scopes.get(fi) orelse FileScope([:], [:], [:], [:], Set([]))
+  let s = buildScope(!db, fi)
+  db.scopes = db.scopes with [fi: s]
+  s
+
+// ---- resolving a type name ----
+
+fn isPrivateTo(db: Db, id: Int, mod: Int): Bool =
+  let e = db.entries[id]
+  not e.isPub and e.module != mod
+
+/// The entry of a type name seen from a
+/// file, or -1 with a message (none when the
+/// name would come from a module that is not
+/// found). R02.
+pub fn lookupType(db: !Db, fi: Int, n: Str, at: Int): Int =
+  let sc = scopeOf(!db, fi)
+  let m = db.files[fi].module
+  let dot = lastDot(n)
+  if dot > 0 then
+    let pre = n[0..dot]
+    let last = n[dot + 1..]
+    let mod = sc.prefixes.get(pre) orelse -1
+    if mod < 0 then
+      addMessage(!db, fi, at, "R02",
+        "the type {q(n)}: no import has the prefix {q(pre)}")
+      return -1
+    if not db.mods[mod].found then return -1
+    let ids = typesOf(!db, mod).get(last) orelse []
+    if ids.isEmpty then
+      addMessage(!db, fi, at, "R02", "the module "
+        + "{q(db.mods[mod].display)} declares no type {q(last)}")
+      return -1
+    if isPrivateTo(db, ids[0], m) then
+      addMessage(!db, fi, at, "R02", "the type {q(last)} is private to the "
+        + "module {q(db.mods[mod].display)}")
+      return -1
+    return ids[0]
+  let own = typesOf(!db, m).get(n) orelse []
+  if not own.isEmpty then return own[0]
+  let named = sc.named.get(n) orelse []
+  if not named.isEmpty then
+    if isPrivateTo(db, named[0], m) then
+      addMessage(!db, fi, at, "R02", "the type {q(n)} is private to the "
+        + "module {q(db.mods[db.entries[named[0]].module].display)}")
+      return -1
+    return named[0]
+  let star = sc.star.get(n) orelse []
+  if not star.isEmpty then return star[0]
+  let core = typesOf(!db, 0).get(n) orelse []
+  if not core.isEmpty and not isPrivateTo(db, core[0], m) then
+    return core[0]
+  if sc.missing.has(n) or sc.missing.has("*") then return -1
+  addMessage(!db, fi, at, "R02", "no type {q(n)} is known here: it is not "
+    + "declared in the module, imported, or in core")
+  -1
+
+/// The type a bare name means in a file, or
+/// -1, with no message.
+pub fn typeVisible(db: !Db, fi: Int, n: Str): Int =
+  let m = db.files[fi].module
+  let sc = scopeOf(!db, fi)
+  let own = typesOf(!db, m).get(n) orelse []
+  if not own.isEmpty then return own[0]
+  let named = sc.named.get(n) orelse []
+  if not named.isEmpty then return named[0]
+  let star = sc.star.get(n) orelse []
+  if not star.isEmpty then return star[0]
+  let core = typesOf(!db, 0).get(n) orelse []
+  if not core.isEmpty and db.entries[core[0]].isPub then core[0]
+  else -1
+
+/// A core type by name, or -1.
+pub fn coreType(db: !Db, n: Str): Int =
+  let ids = typesOf(!db, 0).get(n) orelse []
+  if ids.isEmpty then -1 else ids[0]
+
+// ---- resolving a type ----
+
+/// Where a type is resolved: the file, and
+/// the type variables in scope.
+pub data RC = (file: Int, tvs: List<TV>)
+
+fn findTv(rc: RC, n: Str): Option<TV> =
+  for v in rc.tvs
+    if v.name == n then return Some(v)
+  None
+
+fn restName(db: !Db, rc: RC, n: Ident): Str =
+  if n.text == ".." or n.text == "" then return ".."
+  if findTv(rc, n.text) is Some(v) then
+    if v.rest then return n.text
+  if findTv(rc, ".." + n.text) is Some(_) then
+    addMessage(!db, rc.file, n.range.start, "R02",
+      "{q(".." + n.text)} stands in a parameter list, so it is a pack of "
+      + "types, and it is no rest of exits and effects as well: declare "
+      + "another variable")
+    return n.text
+  addMessage(!db, rc.file, n.range.start, "R02",
+    "the rest variable {q(".." + n.text)} is not declared in the "
+    + "brackets of the declaration")
+  n.text
+
+/// The row of the exits and needs of a
+/// signature.
+pub fn rowOf(db: !Db, rc: RC, ex: Exits, nd: Needs): YRow =
+  var exits: List<YExit> = []
+  var needs: List<Ty> = []
+  var rests: List<Str> = []
+  var exitRests: List<Str> = []
+  var needRests: List<Str> = []
+  for x in ex.items
+    if x.rest then
+      let rn = restName(!db, rc, x.name)
+      rests .= push(rn)
+      exitRests .= push(rn)
+    else
+      if reservedExit(x.name.text) then
+        addMessage(!db, rc.file, x.name.range.start, "R22",
+          reservedExitText(x.name.text))
+      let t: Option<Ty> =
+        if x.type is Some(tt) then Some(ty(!db, rc, tt)) else None
+      exits .= push(YExit(x.name.text, t))
+  for n in nd.items
+    match n
+      NeedType(t) => needs .= push(ty(!db, rc, t))
+      NeedRest(r, name) =>
+        let rn = restName(!db, rc, name)
+        rests .= push(rn)
+        needRests .= push(rn)
+  YRow(exits, needs, rests, exitRests: exitRests, needRests: needRests)
+
+/// R22: `bug` and `cancel` are not exits, so
+/// no signature or type declares an exit of
+/// either name.
+pub fn reservedExit(n: Str): Bool = n == "bug" or n == "cancel"
+
+/// The message of R22 for the exit `n`.
+pub fn reservedExitText(n: Str): Str =
+  "an exit may not be named {q(n)}: a bug and a cancellation are not "
+    + "exits, and no `on` or `orelse` takes them"
+
+fn addRest(r: YRow, name: Str): YRow = r with (rests: r.rests.push(name))
+
+/// The text of a range of a file.
+pub fn srcText(db: Db, fi: Int, r: Range): Str =
+  let t = db.files[fi].src.text
+  if r.start < 0 or r.end > t.byteSize or r.end < r.start then
+    return "?"
+  t[r.start..r.end]
+
+// The row of `..R` after a type: a declared rest
+// variable, or an effect as a need, as
+// `Resume<Int, Int ..Ask>` and `() ..Yield<T>`.
+fn restRow(db: !Db, rc: RC, rest: Ident, args: List<TypeArg>): YRow =
+  if args.isEmpty then
+    if findTv(rc, rest.text) is Some(v) then
+      if v.rest then return addRest(emptyRow(), rest.text)
+  YRow([], [named(!db, rc, rest.range, rest, args)], [])
+
+// What stands before the rests of a type argument,
+// and the row of those rests.
+fn restsUnder(db: !Db, rc: RC, t: Type): (Type, YRow) =
+  match t.kind
+    TWithRest(inner, rest, args) =>
+      let (base, row) = restsUnder(!db, rc, inner)
+      (base, joinRows(row, restRow(!db, rc, rest, args)))
+    _ => (t, emptyRow())
+
+fn withRow(base: Ty, row: YRow): Ty =
+  match base
+    YFn(ps, r, rw, k, u) => YFn(ps, r, joinRows(rw, row), k, u)
+    YBlock(r, rw, k, u) => YBlock(r, joinRows(rw, row), k, u)
+    YNamed(ref, as, ar, rw) => YNamed(ref, as, ar, joinRows(rw, row))
+    _ => base
+
+/// A type as written, resolved in a file.
+pub fn ty(db: !Db, rc: RC, t: Type): Ty =
+  match t.kind
+    TNamed(name, args, hasArgs) => named(!db, rc, t.range, name, args)
+    TList(elem) =>
+      let e = ty(!db, rc, elem)
+      let id = coreType(!db, "List")
+      if id < 0 then YHole else YNamed(id, [e], -1, emptyRow())
+    TTuple(elems, names) =>
+      var items: List<Ty> = []
+      for x in elems
+        items .= push(ty(!db, rc, x))
+      YTuple(items)
+    TUnit => YUnit
+    TParen(inner) => ty(!db, rc, inner)
+    TFn(param, result, rests, exits, needs) =>
+      var ps: List<Ty> = []
+      match param.kind
+        TTuple(es, _) =>
+          for x in es
+            ps .= push(ty(!db, rc, x))
+        TUnit => ()
+        _ => ps .= push(ty(!db, rc, param))
+      var row = rowOf(!db, rc, exits, needs)
+      for r in rests
+        row = addRest(row, restName(!db, rc, r))
+      let res = ty(!db, rc, result)
+      // `A -> B ..R`: the rest stands on the result
+      match res
+        YNamed(ref, as, ar, rw) =>
+          if result.kind is TWithRest(_, _, _) then
+            YFn(ps, YNamed(ref, as, ar, emptyRow()), joinRows(row, rw),
+              false, false)
+          else YFn(ps, res, row, false, false)
+        _ => YFn(ps, res, row, false, false)
+    TBlock(result, resultAt, bare, exits, needs, after) =>
+      var row = rowOf(!db, rc, exits, needs)
+      if after is Some(a) then
+        row = joinRows(row, rowOf(!db, rc, Exits(-1, []), a))
+      var res = YUnit
+      if result is Some(r) then
+        match r.kind
+          TWithRest(inner, rest, args) =>
+            res = ty(!db, rc, inner)
+            row = joinRows(row, restRow(!db, rc, rest, args))
+          _ => res = ty(!db, rc, r)
+      // `{Tx -> T}` is a block with a parameter: a
+      // function of `Tx`
+      if res is YFn(ps, fr, frw, false, false) then
+        return YFn(ps, fr, joinRows(row, frw), false, false)
+      YBlock(res, row, false, false)
+    TKeep(unique, inner) =>
+      match ty(!db, rc, inner)
+        YFn(ps, r, rw, k, u) => YFn(ps, r, rw, true, unique)
+        YBlock(r, rw, k, u) => YBlock(r, rw, true, unique)
+        other => other
+    TWithRest(inner, rest, args) =>
+      withRow(ty(!db, rc, inner), restRow(!db, rc, rest, args))
+    TRef(inner) => YBorrow(ty(!db, rc, inner))
+    TSlice(elem) => YSlice(ty(!db, rc, elem))
+    TInOut(inner) => YInOut(ty(!db, rc, inner))
+    TRest(name) =>
+      let n = ".." + name.text
+      if findTv(rc, n) is Some(_) then YVar(n, false)
+      else
+        let _ = restName(!db, rc, name)
+        YHole
+    TNum(text) => YValue(litDigits(text))
+    // `T by noCase` alone: an alias, a field, a
+    // type argument of a call
+    TBy(inner, name) => byTy(!db, rc, inner, name, -1, "type")
+    TOwned(inner) => ownedTy(!db, rc, t.range.start, ty(!db, rc, inner))
+    THole => YHole
+
+// `resource E`, for an effect E with no `close` of
+// its own (R35).
+fn ownedTy(db: !Db, rc: RC, at: Int, inner: Ty): Ty =
+  match inner
+    YNamed(ref, _, _, _) =>
+      let e = db.entries[ref]
+      if e.what != WEffect then
+        let hint = if e.mods.has("resource")
+          then ": {q(e.name)} is a resource already"
+          else ""
+        addMessage(!db, rc.file, at, "R35", "`resource` stands before an effect, "
+          + "and {q(e.name)} is not one{hint}")
+        return YHole
+      for k in e.kids
+        if db.entries[k].name == "close" then
+          addMessage(!db, rc.file, at, "R35", "`resource {e.name}` needs a `close` "
+            + "of its own, and {q(e.name)} has an operation of that name")
+          return YHole
+    YHole => return YHole
+    _ =>
+      addMessage(!db, rc.file, at, "R35", "`resource` stands before an effect, and "
+        + "{q(tyText(db, inner, false))} is not one")
+      return YHole
+  let id = coreType(!db, "OwnedProvider")
+  if id < 0 then YHole else YNamed(id, [inner], -1, emptyRow())
+
+/// `T by name`: the type with the name of a
+/// given, recorded where it stands for R26.
+pub fn byTy(db: !Db, rc: RC, inner: Type, name: Ident, outer: Int,
+            place: Str): Ty =
+  let it = ty(!db, rc, inner)
+  let n = lookupNamed(!db, rc.file, name)
+  if n < 0 then return it
+  addByUse(!db, ByUse(rc.file, name.range.start, it, n, outer, place))
+  YBy(it, n)
+
+// The place of the last name recorded since
+// `from`, when it stands at the top of a type.
+fn placeBy(db: !Db, from: Int, t: Type, place: Str, owner: Int) =
+  if not (t.kind is TBy(_, _)) then return
+  if db.byUses.size <= from then return
+  let i = db.byUses.size - 1
+  db.byUses = db.byUses with [i: db.byUses[i] with (place: place,
+    owner: owner)]
+
+fn named(db: !Db, rc: RC, r: Range, name: Ident,
+         args: List<TypeArg>): Ty =
+  let n = name.text
+  if n == "" then return YHole
+  let gives = entryNamed(n, "$t")
+  if gives >= 0 then
+    let given = db.entries[gives].result
+    return ownedInner(db, given).get orelse given
+  // the arguments first, so that a mistake inside
+  // them is reported too
+  var targs: List<Ty> = []
+  var arrow = -1
+  var row = emptyRow()
+  let usesFrom = db.byUses.size
+  // a `CStr` is a parameter, not a part of one
+  let foreign = db.inForeign
+  db.inForeign = false
+  let condAt = db.condAt
+  db.condAt = -1
+  var direct: List<Int> = []
+  let vals: List<Option<TV>> = if args.isEmpty then [] else constsOf(!db, rc, n)
+  for a in args
+    let isArg = a is ArgType(_) or a is ArgValue(_)
+    if isArg and targs.size < vals.size then
+      if vals[targs.size] is Some(v) then
+        targs .= push(valueArg(!db, rc, a, v))
+        continue
+      if notType(!db, rc, a) then
+        targs .= push(YHole)
+        continue
+    match a
+      ArgType(t) =>
+        match t.kind
+          TWithRest(inner, rest, rargs) =>
+            // `T ..Ask ..R` is one rest inside another
+            let (base, first) = restsUnder(!db, rc, inner)
+            targs .= push(ty(!db, rc, base))
+            row = joinRows(joinRows(row, first),
+              restRow(!db, rc, rest, rargs))
+          TBy(_, _) =>
+            targs .= push(ty(!db, rc, t))
+            if db.byUses.size > usesFrom then
+              let i = db.byUses.size - 1
+              direct .= push(i)
+              db.byUses = db.byUses with [i: db.byUses[i] with (
+                arg: targs.size - 1)]
+          _ => targs .= push(ty(!db, rc, t))
+      ArgExits(ex) => row = joinRows(row, rowOf(!db, rc, ex, Needs(-1, [])))
+      ArgNeeds(nd) => row = joinRows(row, rowOf(!db, rc, Exits(-1, []), nd))
+      ArgArrow(at) => arrow = targs.size
+      ArgValue(e) => targs .= push(YValue(srcText(db, rc.file, e.range)))
+  if not n.contains(".") then
+    if findTv(rc, n) is Some(v) then
+      if v.rest then
+        addMessage(!db, rc.file, r.start, "R02",
+          "the rest variable {q(n)} stands where a type is expected")
+        return YHole
+      if not targs.isEmpty then
+        addMessage(!db, rc.file, r.start, "R02",
+          "the type variable {q(n)} takes no type arguments: a type "
+          + "variable stands for a whole type")
+      if v.isConst then
+        addMessage(!db, rc.file, r.start, "V01", "{q(n)} is a value, the `const` "
+          + "parameter, and a type is expected")
+        return YHole
+      return YVar(n, v.unique)
+  let ref = lookupType(!db, rc.file, n, r.start)
+  if ref < 0 then return YHole
+  if db.entries[ref].module == 0 and db.entries[ref].name == "CStr"
+      and not foreign then
+    addMessage(!db, rc.file, r.start, "R39", "`CStr` is the type of a parameter "
+      + "of a foreign function only: the call makes it from a `Str`; a "
+      + "string that C gives is a `Ptr<CChar>`, and `Str.fromCStr` "
+      + "copies it")
+    return YHole
+  // a name in an argument of this type
+  for i in direct
+    db.byUses = db.byUses with [i: db.byUses[i] with (outer: ref)]
+  checkArgs(!db, rc, r, n, ref, targs.size, arrow, row)
+  if isCondAlias(db.entries[ref]) and r.start != condAt then
+    addMessage(!db, rc.file, r.start, "R43", condMisplaced(n))
+  if isOwnFile(db, rc.file) then
+    if db.entries[ref].module != db.files[rc.file].module
+        and db.entries[ref].module != 0 then
+      db.typeUses .= push((rc.file, r.start, ref))
+  YNamed(ref, targs, arrow, row)
+
+// For each type argument a name takes: the `const`
+// parameter it fills, or nothing for a type.
+fn constsOf(db: !Db, rc: RC, n: Str): List<Option<TV>> =
+  let dot = lastDot(n)
+  var ref = -1
+  if dot < 0 then
+    if findTv(rc, n) is Some(_) then return []
+    ref = typeVisible(!db, rc.file, n)
+  else
+    let m = scopeOf(!db, rc.file).prefixes.get(n[0..dot]) orelse -1
+    if m >= 0 and db.mods[m].found then
+      let ids = typesOf(!db, m).get(n[dot + 1..]) orelse []
+      if not ids.isEmpty then ref = ids[0]
+  if ref < 0 then return []
+  let e = db.entries[ref]
+  let vs: List<Option<TV>> = e.tvars.filter(v => not v.rest)
+    .map(v => if v.isConst then Some(v) else None)
+  // the size of `Array<T, N>`, which is built in
+  if e.name == "Array" and e.module == 0 then vs.push(Some(sizeTv())) else vs
+
+/// The size of `Array<T, N>` as a parameter.
+pub fn sizeTv(): TV = TV("N", false, false, true, -1)
+
+// V01: a value stands where a type is expected.
+fn notType(db: !Db, rc: RC, a: TypeArg): Bool =
+  let r = match a
+    ArgValue(e) => e.range
+    ArgType(t) => if t.kind is TNum(_) then t.range else return false
+    _ => return false
+  addMessage(!db, rc.file, r.start, "V01", "{q(srcText(db, rc.file, r))} is a "
+    + "value, and a type is expected")
+  true
+
+fn plural(n: Int, one: Str): Str =
+  if n == 1 then "1 {one}" else "{n} {one}s"
+
+// R02: the count of the arguments, the place of
+// `=>`, and exits or needs only where the type has
+// a rest variable.
+fn checkArgs(db: !Db, rc: RC, r: Range, n: Str, ref: Int,
+             written: Int, arrow: Int, row: YRow) =
+  let e = db.entries[ref]
+  let want = e.tvars.filter(v => not v.rest).size
+  let hasRest = e.tvars.any(v => v.rest)
+  // Array<T> and Array<T, N> are two built-in types
+  let arrayLike = e.name == "Array" and e.module == 0 and written == 2
+  if written != want and not arrayLike then
+    let says = if written == 0 then "none is written"
+      else if written == 1 then "1 is written"
+      else "{written} are written"
+    addMessage(!db, rc.file, r.start, "R02",
+      "{q(n)} takes {plural(want, "type argument")}, and {says}")
+    return
+  if arrow != e.arrow and not arrayLike then
+    if e.arrow < 0 then
+      addMessage(!db, rc.file, r.start, "R02",
+        "{q(n)} has no `=>` in its declaration, and one is written")
+    else
+      addMessage(!db, rc.file, r.start, "R02",
+        "{q(n)} writes `=>` after its first "
+        + "{plural(e.arrow, "argument")}, as its declaration does")
+    return
+  if not rowEmpty(row) and not hasRest then
+    addMessage(!db, rc.file, r.start, "R02",
+      "{q(n)} has no rest variable, so no exits or needs are written "
+      + "in its arguments")

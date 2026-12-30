@@ -1,0 +1,839 @@
+// compiler/check/src/check/bflow.sndl
+// The forms that branch, loop and handle: `match`,
+// `for`, `handle`, `on`, `par`, `race`, `either`,
+// and `resume` in a clause of a handler.
+
+import sndl/source { Range }
+import sndl/syntax {
+  Arm, Block, Clause, Expr, ExprKind, HandlerClause, OnClause, Param, Pat,
+  StmtKind,
+}
+
+/// `match`: each arm binds its pattern, then
+/// the arms must cover every value (B07).
+// A `match` of a block's `capture { }`, or of a local
+// bound to one: its cases wait for the exits of the
+// block.
+fn captureCases(bx: BX, ev: !Env, r: Range, sc: CExpr, lam: Int,
+                arms: List<Arm>) =
+  var frame = -1
+  match sc.kind
+    KForm("capture", _, _) => frame = lam
+    KLocal(n) =>
+      if findLocal(ev, n) is Some(l) then frame = l.frame
+    _ => ()
+  match expand(bx.db, stripMarks(zonk(ev, sc.ty)))
+    YNamed(ref, _, _, row) =>
+      let e = bx.db.entries[ref]
+      if e.name != "Captured" or e.module != 0 then return
+      let cs = coverCaptured(bx, !ev, r, sc.ty, arms)
+      if frame >= 0 and ev.xr.frames[frame].kind == 3 then
+        let f = ev.xr.frames[frame]
+        xSet(!ev, frame, f with (cases: f.cases + cs))
+        return
+      // a parameter or a field: its type names the exits
+      let text = captureGap(row.exits.map(x => x.name),
+        not (row.rests.isEmpty and row.exitRests.isEmpty), cs)
+      if text != "" then bmsg(!ev, r.start, "B07", text)
+    _ => ()
+
+/// `match`: the type of the subject, then
+/// each arm against it, and the coverage of
+/// the arms.
+pub fn matchB(bx: BX, ev: !Env, r: Range, subject: Expr, arms: List<Arm>,
+              want: Want): CExpr =
+  let sc = exprB(bx, !ev, subject, Found)
+  let lam = ev.xr.lastLam
+  let st = sc.ty
+  var joined: Option<Ty> = None
+  var carms: List<CArm> = []
+  var pats: List<Pat> = []
+  // the arms are alternatives; the subject is
+  // lent, or moved in an arm whose pattern takes a
+  // part that is not plain
+  uKeep(!ev, subject, 1)
+  uOpen(!ev, 10, r.start)
+  for a in arms
+    pats .= push(a.pat)
+    let mark = scopeMark(ev)
+    uOpen(!ev, 11, a.pat.range.start)
+    let u0 = uCount(ev)
+    let cp = bindPat(bx, !ev, a.pat, st, true)
+    uPattern(!ev, subject, u0, a.pat.range.start)
+    var g: Option<CExpr> = None
+    if a.guard is Some(gx) then g = Some(condB(bx, !ev, gx))
+    let b = blockB(bx, !ev, a.body, branchWant(want, joined))
+    joined = joinBranch(bx, ev, joined, b.ty)
+    leaveScope(!ev, mark)
+    carms .= push(CArm(a.range, cp, g, b))
+  uOpen(!ev, 12, r.end)
+  oneView(bx, !ev, r, st, pats)
+  coverMatch(bx, !ev, r, st, arms)
+  captureCases(bx, !ev, r, sc, lam, arms)
+  let res = match want
+    Checked(w) => w
+    Discard(_) => YUnit
+    Found =>
+      if joined is Some(j) then j
+      else if arms.isEmpty then YUnit
+      else neverTy(bx)
+  node(r, res, KMatch(sc, carms))
+
+/// `for p in xs`: the element comes from the
+/// given of `Seq` for the type of `xs`, or
+/// from what a generator yields.
+pub fn forB(bx: BX, ev: !Env, r: Range, pat: Pat, iter: Expr,
+            body: Block, want: Want): CExpr =
+  ev.lastNeeds = []
+  ev.lastCall = -1
+  ev.lastYield = YHole
+  // the subject is a frame that removes `Yield`
+  let xf = xOpen(!ev, 6, iter.range.start)
+  // what it yields goes to the loop, and says
+  // nothing about the generator around it
+  let yieldMark = ev.yieldOut.size
+  let around = ev.yields
+  ev.yields = []
+  let e0 = uEvMark(ev)
+  let ic = exprB(bx, !ev, iter, Found)
+  ev.yields = around
+  ev.yieldOut = ev.yieldOut.take(yieldMark)
+  xClose(!ev, xf)
+  // the subject is lent
+  uKeep(!ev, iter, 1)
+  let e1 = uEvMark(ev)
+  let ct = ic.ty
+  warnBy(bx, !ev, ic, "Seq", iter.range.start)
+  var xflag = 0
+  if isUnitTy(ev, ct) then xflag += 1
+  if bx.discardable.has(ev.lastCall) then xflag += 4
+  var elem: Ty = YHole
+  var gs: List<CGiven> = []
+  // what a generator that also gives a value yields: its
+  // `needs` say it, or a `@discardable` one that writes
+  // none has it worked out from its body
+  let writes = yieldOf(bx, ev, ev.lastNeeds)
+  let yieldT = if writes is None and not isUnitTy(ev, ct)
+    and bx.discardable.has(ev.lastCall) and not (ev.lastYield is YHole)
+    then Some(ev.lastYield)
+    else writes
+  if isUnitTy(ev, ct) and yieldT is Some(y) then elem = y
+  else if isUnitTy(ev, ct) and effectsWorkedOut(bx, ev.lastCall) then
+    elem = ev.lastYield
+  else if not isHoleTy(ev, ct) then
+    // `for` walks through `Each<C => T>` where the
+    // type has one, else through `Seq<C => T>`
+    let each = bx.ifaces.get("Each") orelse -1
+    var iface = bx.ifaces.get("Seq") orelse -1
+    if each >= 0 then
+      let v0 = newSlot(!ev, iter.range.start, "the element of the loop")
+      // `Each` is tried first and never worked out: a
+      // body that writes no `needs` walks through
+      // `Seq`, as before `Each` was declared
+      let canWork = ev.canWork
+      ev.canWork = false
+      let g0 = syntaxGoal(bx, !ev, YNamed(each, [ct, v0], 1, emptyRow()),
+        iter.range.start, false, 0)
+      ev.canWork = canWork
+      if g0.how != "?" and g0.how != "" then
+        gs .= push(g0)
+        elem = v0
+        iface = -1
+        xflag += 2
+        eachRow(bx, !ev, g0, iter.range.start)
+      else
+        let _ = unifyB(bx, !ev, v0, YHole)
+    if iface >= 0 then
+      let v = newSlot(!ev, iter.range.start, "the element of the loop")
+      let g = syntaxGoal(bx, !ev, YNamed(iface, [ct, v], 1, emptyRow()),
+        iter.range.start, yieldT is None, 0)
+      gs .= push(g)
+      if g.how != "?" then xflag += 2
+      if g.how == "?" then
+        let _ = unifyB(bx, !ev, v, YHole)
+      elem = if g.how != "?" then v
+        else if yieldT is Some(y) then y
+        else YHole
+      if hasFreeSlot(ev, elem) then
+        let _ = unifyB(bx, !ev, elem, YHole)
+  let yref = bx.ifaces.get("Yield") orelse -1
+  let yeff: List<Ty> = if yref >= 0 then [YNamed(yref, [], -1,
+    emptyRow())] else []
+  xSet(!ev, xf, xFrame(ev, xf) with (flag: xflag, effects: yeff, ty: ct))
+  let mark = scopeMark(ev)
+  // a loop; each element of a collection is lent
+  uOpen(!ev, 20, r.start)
+  uOpen(!ev, 10, r.start)
+  uOpen(!ev, 11, r.start)
+  uEnd(!ev, 1, r.start)
+  uOpen(!ev, 11, r.start)
+  uOpen(!ev, 12, r.start)
+  let u0 = uCount(ev)
+  let cp = bindPat(bx, !ev, pat, elem, false)
+  if (xflag / 2) % 2 == 1 and not isUnitTy(ev, ct) then
+    uBorrowSince(!ev, u0)
+    uEv(!ev, UEv(75, a: u0, b: uCount(ev), c: e0, d: e1))
+  if canFail(bx, ev, pat, elem) then
+    bmsg(!ev, pat.range.start, "B08", "this pattern can fail, so it "
+      + "cannot stand in a `for`")
+  ev.loops += 1
+  ev.breaks .= push(0)
+  // the generator waits while the body runs
+  let through = if not gs.isEmpty and gs[0].how == "given" then gs[0].given
+    else -1
+  let xw = xWaiting(!ev, "for", xf, through, r.start)
+  let b = blockB(bx, !ev, body, Discard("B09"))
+  xClose(!ev, xw)
+  uOpen(!ev, 21, r.end)
+  ev.breaks = ev.breaks.take(ev.breaks.size - 1)
+  ev.loops -= 1
+  leaveScope(!ev, mark)
+  CExpr(r, unitAs(bx, !ev, r, want), KFor(cp, ic, b), givens: gs)
+
+// The row of the given of `Each` a `for` walks
+// through: what its `each` writes in `R`, as
+// `Async` for a channel, is taken where the `for`
+// stands. A given from the function's `needs`
+// whose row has a rest brings what its caller
+// fills, which is not known here.
+fn eachRow(bx: BX, ev: !Env, g: CGiven, at: Int) =
+  if g.how == "given" and g.given >= 0 then
+    let row = givenRow(bx, bx.db.entries[g.given], g.goal)
+    let needs = effectsOf(bx.db, row.needs)
+    if not realRests(row).isEmpty then
+      xUse(!ev, XUse(6, 0, at, -1))
+    else if not (row.exits.isEmpty and needs.isEmpty) then
+      xUse(!ev, XUse(5, 0, at, -1, exits: row.exits, needs: needs,
+        name: "given"))
+    return
+  if g.how.startsWith("needs #") then
+    let k = parseInt(g.how.dropChars(7)) orelse -1
+    let all = ev.needs + ev.worked
+    if k < 0 or k >= all.size then return
+    match all[k]
+      YNamed(_, _, _, nrow) =>
+        if not realRests(nrow).isEmpty then xUse(!ev, XUse(6, 0, at, -1))
+      _ => ()
+
+fn yieldOf(bx: BX, ev: Env, needs: List<Ty>): Option<Ty> =
+  let y = bx.ifaces.get("Yield") orelse -1
+  if y < 0 then return None
+  for n in needs
+    match zonk(ev, n)
+      YNamed(ref, args, arrow, row) =>
+        if ref == y and args.size == 1 then return Some(args[0])
+      _ => ()
+  None
+
+fn opsNamed(bx: BX, ev: Env, name: Str): List<Int> =
+  var out: List<Int> = []
+  for id in ev.values.get(name) orelse []
+    if bx.db.entries[id].what == WOp then out .= push(id)
+  if not out.isEmpty then return out
+  // the module's own come first, then those of what
+  // it imports: another module of the unit may have
+  // an operation of the same name
+  for id in (bx.opsOf.get(ev.mod) orelse [:]).get(name) orelse []
+    if bx.db.entries[id].what == WOp then out .= push(id)
+  if not out.isEmpty then return out
+  for m in visibleModules(bx.db, ev.fi)
+    for id in (bx.opsOf.get(m) orelse [:]).get(name) orelse []
+      let e = bx.db.entries[id]
+      if e.what == WOp and e.isPub then out .= push(id)
+  if not out.isEmpty then return out
+  for m in bx.opsOf.keys
+    for id in (bx.opsOf.get(m) orelse [:]).get(name) orelse []
+      if bx.db.entries[id].what == WOp and not out.has(id) then
+        out .= push(id)
+  out
+
+fn quietSlots(bx: BX, ev: !Env, slots: List<Ty>) =
+  for s in slots
+    for id in freeSlots(ev, s)
+      if numericOf(ev, slotTy(id)) == 0 then
+        let _ = unifyB(bx, !ev, slotTy(id), YHole)
+
+// Whether a clause is one for `yield` of core, and
+// for no other operation of that name.
+fn answersYield(bx: BX, ev: Env, c: HandlerClause): Bool =
+  match c
+    HOp(cl) =>
+      if cl.name.text != "yield" then return false
+      let y = bx.ifaces.get("Yield") orelse -1
+      let ops = opsNamed(bx, ev, "yield")
+      ops.size > 0 and ops.all(o => bx.db.entries[o].parent == y)
+    _ => false
+
+// Whether each operation of an effect has a clause,
+// or a body of its own.
+fn allAnswered(bx: BX, clauses: List<List<Int>>, effect: Int): Bool =
+  effect < 0 or not bx.db.entries[effect].kids.any(k =>
+    bx.db.entries[k].what == WOp and not bx.db.entries[k].hasBody
+      and not clauses.any(ops => ops.has(k)))
+
+/// `handle`: the clauses of operations,
+/// `done` and `on` around a subject.
+pub fn handleB(bx: BX, ev: !Env, r: Range, subject: Expr,
+               clauses: List<HandlerClause>, want: Want): CExpr =
+  var hasDone = false
+  for c in clauses
+    match c
+      HDone(_, _, _, _) => hasDone = true
+      _ => ()
+  let xf = xOpen(!ev, 4, r.start)
+  let u0 = ev.xr.uses.size
+  let e0 = uEvMark(ev)
+  let l0 = uCount(ev)
+  let (cmark, omark) = (ev.capExits.size, ev.exitOut.size)
+  // a clause takes what the block yields, so it says
+  // nothing about the generator around the `handle`
+  let own = clauses.any(c => answersYield(bx, ev, c))
+  let yieldMark = ev.yieldOut.size
+  let around = ev.yields
+  if own then ev.yields = []
+  let sc = if hasDone then exprB(bx, !ev, subject, Found)
+    else exprB(bx, !ev, subject, want)
+  var yielded: List<Ty> = []
+  if own then
+    ev.yields = around
+    yielded = ev.yieldOut.drop(yieldMark)
+    ev.yieldOut = ev.yieldOut.take(yieldMark)
+  let u1 = ev.xr.uses.size
+  let e1 = uEvMark(ev)
+  let kept0 = ev.xr.keptCount
+  let st = sc.ty
+  let exits = ev.capExits.drop(cmark)
+  // `handle` removes the exits of its `on` clauses
+  // and the effects of its operation clauses
+  var xons: List<OnClause> = []
+  var xeffs: List<Ty> = []
+  var opsOfClause: List<List<Int>> = []
+  // the effects that the block uses, each with its
+  // type arguments
+  var used: List<(Int, List<Ty>)> = []
+  for u in ev.xr.uses.drop(u0).take(u1 - u0)
+    for n in u.needs
+      match n
+        YNamed(ref, args, _, _) =>
+          if not answeredInside(ev, u0, u.frame, xf, ref) then
+            used .= push((ref, args))
+        _ => ()
+  // what a function whose effects are worked out
+  // yields stands in no need
+  for t in yielded
+    let z = zonk(ev, t)
+    if not hasHole(z) and not hasFreeSlot(ev, z) then
+      used .= push((bx.ifaces.get("Yield") orelse -1, [z]))
+  for c in clauses
+    match c
+      HOn(oc) => xons .= push(oc)
+      HOp(cl) =>
+        let ops = clauseOps(bx, ev, cl, used)
+        opsOfClause .= push(ops)
+        if not ops.isEmpty then
+          let pe = bx.db.entries[ops[0]].parent
+          if pe >= 0 then xeffs .= push(YNamed(pe, [], -1, emptyRow()))
+      _ => ()
+  let handled = xons.map(c => c.name.text)
+  ev.capExits = ev.capExits.take(cmark) + exits.filter(
+    x => not handled.has(x.name))
+  exitsTaken(!ev, omark, handled)
+  xOnClauses(bx, !ev, xf, xons, exits)
+  // one with an operation left out goes on to the
+  // handler around, which answers the others
+  let whole = xeffs.filter(e => allAnswered(bx, opsOfClause, effectRef(e)))
+  var some: List<Int> = []
+  for ops in opsOfClause
+    if ops.isEmpty then continue
+    let pe = bx.db.entries[ops[0]].parent
+    if pe >= 0 and not whole.any(e => effectRef(e) == pe) then some = some + ops
+  xSet(!ev, xf, xFrame(ev, xf) with (effects: whole, answered: some))
+  xClose(!ev, xf)
+  var res: Ty = st
+  if hasDone then
+    res = match want
+      Checked(w) => w
+      _ => newSlot(!ev, r.start, "the value of the handler")
+  var cops: List<CClause> = []
+  var cdone: Option<COn> = None
+  var cons: List<COn> = []
+  // the clauses are ways of their own; a clause of
+  // an operation may run more than once
+  uOpen(!ev, 10, r.start)
+  var nop = 0
+  var keeping: List<Int> = []
+  var answered: List<Int> = []
+  for c in clauses
+    match c
+      HDone(dr, pat, patAt, body) =>
+        uOpen(!ev, 11, dr.start)
+        let mark = scopeMark(ev)
+        var cp: Option<CPat> = None
+        if pat is Some(p) then cp = Some(bindPat(bx, !ev, p, st, false))
+        let db = blockB(bx, !ev, body, Checked(res))
+        cdone = Some(COn(dr, "done", cp, db))
+        leaveScope(!ev, mark)
+      HOp(cl) =>
+        uEv(!ev, UEv(30, at: cl.name.range.start,
+          what: "a clause of `handle`", c: e0, d: e1))
+        if not opsOfClause[nop].isEmpty then
+          let o = opsOfClause[nop][0]
+          if answered.has(o) then twiceClause(!ev, cl)
+          answered .= push(o)
+        ev.resumeFrame .= push(xf)
+        ev.resumeExits .= push(exits.filter(x =>
+          not xons.any(o => o.name.text == x.name)))
+        let before = ev.xr.keptCount
+        let xw = xWaiting(!ev, "handle", xf, -1, cl.name.range.start)
+        let oc = opClause(bx, !ev, cl, opsOfClause[nop], used, res, st)
+        xClose(!ev, xw)
+        if ev.xr.keptCount > before and not opsOfClause[nop].isEmpty then
+          let pe = bx.db.entries[opsOfClause[nop][0]].parent
+          if pe >= 0 and not keeping.has(pe) then keeping .= push(pe)
+        warnPassOn(bx, !ev, oc)
+        cops .= push(oc)
+        nop += 1
+        ev.resumeFrame = ev.resumeFrame.take(ev.resumeFrame.size - 1)
+        ev.resumeExits = ev.resumeExits.take(ev.resumeExits.size - 1)
+        uLamClose(!ev, cl.name.range.start)
+      HOn(oc) =>
+        uOpen(!ev, 11, oc.range.start)
+        var vt: Ty = YHole
+        for x in exits
+          if x.name == oc.name.text then
+            if x.ty is Some(v) then vt = v
+        cons .= push(onClauseC(bx, !ev, oc, vt, Checked(res)))
+      HBroken(_) => ()
+  uOpen(!ev, 11, r.end)
+  uOpen(!ev, 12, r.end)
+  // a clause keeps `resume`: what the parameters
+  // called in the block do beyond their types
+  // goes into the kept continuation, so it cannot
+  // be followed through the call (X11)
+  if ev.xr.keptCount > kept0 then
+    for u in ev.xr.uses.drop(u0).take(u1 - u0)
+      if u.kind == 4 and not ev.xr.keptRests.has(u.ref) then
+        ev.xr.keptRests .= push(u.ref)
+    // U16: what the block borrows
+    uEv(!ev, UEv(80, a: l0, at: r.start, c: e0, d: e1))
+  if not keeping.isEmpty then
+    // U17: what the block holds that is pinned
+    ev.xr.kept .= push(XKept(xf, u0, u1, l0,
+      ev.ur.evs.drop(e0).take(e1 - e0).filter(e => e.k == 2).map(e => e.a),
+      keeping))
+  node(r, res, KHandle(sc, cops, cdone, cons))
+
+// Whether a use of effect `ref` in frame `from`
+// is answered before it reaches frame `to`: by a
+// `handle` or a `with` between them, or by the
+// function that the block around it is given to,
+// as `toList` answers a `yield`. The uses from
+// `u0` on are those inside `to`.
+pub fn answeredInside(ev: Env, u0: Int, from: Int, to: Int, ref: Int): Bool =
+  var k = from
+  while k >= 0 and k != to
+    let f = xFrame(ev, k)
+    if f.effects.any(e => effectRef(e) == ref) then return true
+    if f.kind == 7 then
+      for u in ev.xr.uses.drop(u0)
+        for a in u.args
+          if a.src == 0 and a.ref == k
+              and a.namedEff.any(n => effectRef(n) == ref) then return true
+    k = f.parent
+  false
+
+// The operations that a clause of `handle` may
+// answer, the first of which it does. Of two
+// effects with an operation of the name, the one
+// that the block uses (`used`) goes
+// first, then the one with as many parameters.
+fn clauseOps(bx: BX, ev: Env, cl: Clause, used: List<(Int, List<Ty>)>)
+    : List<Int> =
+  var ops = opsNamed(bx, ev, cl.name.text)
+  if ops.size < 2 then return ops
+  let performed = ops.filter(o =>
+    used.any(((e, _)) => e == bx.db.entries[o].parent))
+  if not performed.isEmpty then ops = performed
+  let n = if cl.params is Some(ps) then ps.items.size else 0
+  let fits = ops.filter(o => bx.db.entries[o].params.size == n)
+  if fits.isEmpty then ops else fits
+
+fn opClause(bx: BX, ev: !Env, cl: Clause, ops: List<Int>,
+            used: List<(Int, List<Ty>)>, res: Ty, st: Ty): CClause =
+  let mark = scopeMark(ev)
+  let shots = ev.oneShot.size
+  var b = CBlock(cl.range, [], YHole)
+  var cps: List<CParam> = []
+  var hidden: List<(Str, Ty)> = []
+  var own: List<TV> = []
+  let savedTvs = ev.tvs
+  if ops.isEmpty then
+    if not isMissingName(bx, ev, cl.name.text) then
+      bmsg(!ev, cl.name.range.start, "B13", "no operation "
+        + "{q(cl.name.text)} is known here, so the handler cannot "
+        + "have a clause for it")
+    cps = bindClauseParams(bx, !ev, cl, [])
+    ev.resumeArg .= push(YHole)
+    ev.resumeRes .= push(res)
+    b = blockB(bx, !ev, cl.body, Checked(res))
+  else
+    // the operation's own type variables are types
+    // the clause does not know: only the effect's
+    // are worked out
+    let mine = plainOf(bx.db.entries[ops[0]].tvars)
+    own = ownVars(ev, mine)
+    let sig = fixVars(sigOf(bx, ops[0]), mine.map(v => v.name),
+      own.map(v => v.name))
+    ev.tvs = ev.tvs + own
+    let inst = instSig(bx, !ev, sig, cl.name.range.start)
+    // the types that the block uses the effect at
+    for (e, args) in used
+      if e == bx.db.entries[ops[0]].parent then
+        for (i, a) in args.indexed
+          if i < inst.slots.size and not hasHole(zonk(ev, a)) then
+            if not tryUnify(bx, !ev, inst.slots[i], a) then
+              bmsg(!ev, cl.name.range.start, "B04", "the block performs "
+                + "{q(cl.name.text)} at {q(showTy(bx, ev, inst.slots[i]))} "
+                + "and at {q(showTy(bx, ev, a))}, and one clause cannot "
+                + "answer both")
+    let needMark = ev.clauseNeeds.size
+    hidden = openNeeds(bx, !ev, ops[0], inst.needs)
+    cps = bindClauseParams(bx, !ev, cl, inst.params)
+    bindResume(bx, !ev, ops[0], inst, st, cl.name.range.start)
+    if not isMultishot(bx.db, ops[0]) then
+      if findLocal(ev, "resume") is Some(l) then
+        ev.oneShot .= push((l.uid, bx.db.entries[ops[0]].name))
+    ev.resumeArg .= push(inst.result)
+    ev.resumeRes .= push(res)
+    b = blockB(bx, !ev, cl.body, Checked(res))
+    ev.clauseNeeds = ev.clauseNeeds.take(needMark)
+    quietSlots(bx, !ev, inst.slots)
+  ev.resumeArg = ev.resumeArg.take(ev.resumeArg.size - 1)
+  ev.resumeRes = ev.resumeRes.take(ev.resumeRes.size - 1)
+  ev.oneShot = ev.oneShot.take(shots)
+  ev.tvs = savedTvs
+  leaveScope(!ev, mark)
+  CClause(cl.range, if ops.isEmpty then -1 else ops[0], cl.name.text, cps,
+    b, hidden: hidden, own: own.map(v => v.name))
+
+/// The givens the operation of a clause
+/// needs, put in scope of the clause: a name
+/// for each, and its goal. An effect it needs
+/// is not one.
+pub fn openNeeds(bx: BX, ev: !Env, op: Int, needs: List<Ty>)
+    : List<(Str, Ty)> =
+  var out: List<(Str, Ty)> = []
+  for n0 in needs
+    let n = zonk(ev, n0)
+    match n
+      YNamed(ref, _, _, _) =>
+        if bx.db.entries[ref].what != WEffect then
+          ev.clauseCount += 1
+          out .= push(("$gc{ev.clauseCount}", n))
+      _ => ()
+  ev.clauseNeeds = ev.clauseNeeds + out
+  out
+
+// A signature whose type variables `from` are the
+// types `to`, no longer worked out by a call.
+fn fixVars(sig: Sig, from: List<Str>, to: List<Str>): Sig =
+  if from.isEmpty then return sig
+  let tys = to.map(n => YVar(n, false))
+  var ps: List<PInfo> = []
+  for p in sig.params
+    ps .= push(p with (ty: subst(p.ty, from, tys)))
+  sig with (params: ps, result: subst(sig.result, from, tys),
+    needs: sig.needs.map(n => subst(n, from, tys)),
+    tvars: sig.tvars.filter(n => not from.has(n)))
+
+/// Whether an operation is marked
+/// `@multishot`.
+pub fn isMultishot(db: Db, op: Int): Bool =
+  db.uses.any(u => u.entry == op and u.name == "multishot"
+    and u.prefix == "")
+
+/// The operation whose one-shot `resume` a
+/// local holds, or "" (B35).
+pub fn oneShotOf(ev: Env, l: Local): Str =
+  for (uid, op) in ev.oneShot
+    if uid == l.uid then return op
+  ""
+
+/// `let k = resume` in a clause of an
+/// operation that is not `@multishot`: `k`
+/// holds it too (B35). Gives the operation,
+/// or "", before the `let` binds.
+pub fn oneShotInit(ev: Env, value: Expr): Str =
+  if ev.oneShot.isEmpty then return ""
+  match value.kind
+    EName(n) =>
+      if findLocal(ev, n.text) is Some(l) then oneShotOf(ev, l) else ""
+    EParen(inner) => oneShotInit(ev, inner)
+    _ => ""
+
+/// B35: `copy` of the `resume` of a clause
+/// whose operation is not `@multishot`, or
+/// of a local bound from it.
+pub fn copyOneShot(bx: BX, ev: !Env, sig: Sig, cargs: List<CArg>) =
+  if ev.oneShot.isEmpty or sig.name != "copy" or cargs.isEmpty then
+    return
+  let a = cargs[0]
+  if a.name != "" then return
+  var e = a.e
+  while e.kind is EParen(inner)
+    e = inner
+  match e.kind
+    EName(n) =>
+      if findLocal(ev, n.text) is Some(l) then
+        let op = oneShotOf(ev, l)
+        if op == "" or not isResumeTy(bx, ev, l.ty) then return
+        let what = if l.name == "resume" then "`resume`"
+          else "{q(l.name)}, the `resume` of {q(op)},"
+        bmsg(!ev, e.range.start, "B35", "{what} cannot be copied: "
+          + "the operation {q(op)} is not marked `@multishot`, so its "
+          + "continuation runs once")
+    _ => ()
+
+// `resume` as a value in a clause of an operation:
+// a `Resume<A, T ..R>`, where `A` is what the
+// operation answers, `T` what the handled block
+// gives, and `R` the operation's effect.
+fn bindResume(bx: BX, ev: !Env, op: Int, inst: Inst, st: Ty, at: Int) =
+  let rr = bx.ifaces.get("Resume") orelse -1
+  if rr < 0 then return
+  let oe = bx.db.entries[op]
+  var needs: List<Ty> = []
+  if oe.what == WOp and oe.parent >= 0 then
+    let p = bx.db.entries[oe.parent]
+    let n = p.tvars.filter(v => not v.rest).size
+    needs .= push(YNamed(oe.parent, inst.slots.take(n), p.arrow,
+      emptyRow()))
+  bind(!ev, "resume", YNamed(rr, [inst.result, st], -1,
+    YRow([], needs, [])), 0, at)
+
+/// Whether a type is `Resume<A, T ..R>`.
+pub fn isResumeTy(bx: BX, ev: Env, t: Ty): Bool =
+  let rr = bx.ifaces.get("Resume") orelse -1
+  match headOfTy(ev, t)
+    YNamed(ref, _, _, _) => rr >= 0 and ref == rr
+    _ => false
+
+/// Binds the parameters of a clause to the
+/// types of the operation's parameters.
+pub fn bindClauseParams(bx: BX, ev: !Env, cl: Clause, ps: List<PInfo>)
+    : List<CParam> =
+  var out: List<CParam> = []
+  if cl.params is Some(params) then
+    for (i, p) in params.items.indexed
+      // a rest parameter is a list in the clause
+      let t = if i >= ps.size then YHole
+        else if ps[i].rest then listOf(bx, ps[i].ty)
+        else unInOut(ps[i].ty)
+      match p
+        PlainParam(pr, name, rest, type, typeAt, def, defAt) =>
+          var pt = t
+          if type is Some(tt) then
+            pt = resolveTy(bx, !ev, tt)
+            // no operation declares one (R41)
+            if pt is YInOut(inner) then
+              pt = inner
+              if i >= ps.size or not ps[i].ty is YInOut(_) then
+                bmsg(!ev, pr.start, "B51", "{q(name.text)} is marked `!`, "
+                  + "and a clause gets the value of an argument: what it "
+                  + "writes does not reach the caller. Leave out the `!`, "
+                  + "and give a new value back as the result")
+            if i < ps.size then fitTo(bx, !ev, pt, t, pr.start)
+          bind(!ev, name.text, pt, 2, name.range.start)
+          out .= push(CParam(name.text, pt, name.range.start))
+        PatternParam(pr, pat) =>
+          let cp = bindPat(bx, !ev, pat, t, false)
+          fitsAll(bx, !ev, pat, t)
+          out .= push(CParam("", t, pr.start, pat: Some(cp)))
+  out
+
+/// `resume(v)` in a clause of a handler
+/// (B30).
+pub fn resumeB(bx: BX, ev: !Env, r: Range, cargs: List<CArg>,
+               want: Want): CExpr =
+  if ev.resumeArg.isEmpty then
+    bmsg(!ev, r.start, "B30", "`resume` stands only in a clause of "
+      + "a handler")
+    return node(r, YHole, KForm("resume", skipArgs(bx, !ev, cargs), []))
+  let arg = ev.resumeArg[ev.resumeArg.size - 1]
+  let res = ev.resumeRes[ev.resumeRes.size - 1]
+  // an exit of the block is an exit of this call
+  if not ev.resumeFrame.isEmpty then
+    let k = ev.resumeFrame.size - 1
+    xResumeUse(!ev, ev.resumeFrame[k], r.start)
+    noteExits(!ev, YRow(ev.resumeExits[k], [], []))
+  var parts: List<CExpr> = []
+  if cargs.isEmpty then
+    if not isUnitTy(ev, arg) and not isHoleTy(ev, arg) then
+      bmsg(!ev, r.start, "B11", "`resume` takes a value of type "
+        + "{q(showTy(bx, ev, arg))} here")
+  else
+    for (i, a) in cargs.indexed
+      if i == 0 then parts .= push(exprB(bx, !ev, a.e, Checked(arg)))
+      else parts .= push(exprB(bx, !ev, a.e, Found))
+    if cargs.size > 1 then
+      bmsg(!ev, r.start, "B11", "`resume` takes one value")
+  node(r, fitW(bx, !ev, res, want, r.start), KForm("resume", parts, []))
+
+/// An `on` clause, checked: its pattern, with
+/// the value of its exit bound, and its body.
+pub fn onClauseC(bx: BX, ev: !Env, c: OnClause, vt: Ty, want: Want): COn =
+  let mark = scopeMark(ev)
+  var cp: Option<CPat> = None
+  if c.pat is Some(p) then cp = Some(bindPat(bx, !ev, p, vt, false))
+  let b = blockB(bx, !ev, c.body, want)
+  leaveScope(!ev, mark)
+  COn(c.range, c.name.text, cp, b)
+
+/// The type of the value that an `on` clause
+/// takes: that of the exits of its name.
+pub fn onValueTy(bx: BX, ev: !Env, c: OnClause, exits: List<YExit>): Ty =
+  var vt: Ty = YHole
+  for x in exits
+    if x.name == c.name.text and x.ty is Some(v) then
+      if isHoleTy(ev, vt) then vt = v
+      else
+        // two types that differ are told by X04
+        let _ = tryUnify(bx, !ev, v, vt)
+  vt
+
+/// The exits found since `from` that a clause takes do
+/// not leave the function.
+pub fn exitsTaken(ev: !Env, from: Int, handled: List<Str>) =
+  ev.exitOut = ev.exitOut.take(from) + ev.exitOut.drop(from).filter(
+    x => not handled.has(x.name))
+
+/// `x on e => ...`: clauses for the exits of
+/// the call `x`.
+pub fn onB(bx: BX, ev: !Env, r: Range, subject: Expr,
+           clauses: List<OnClause>, want: Want): CExpr =
+  let clauseAt = ev.xr.clauseAt
+  ev.xr.clauseAt = -1
+  let xf = xOpen(!ev, 2, r.start)
+  let cmark = ev.capExits.size
+  let omark = ev.exitOut.size
+  let sc = exprB(bx, !ev, subject, want)
+  // those of the call, and those that leave
+  // from inside the subject: `for`, `if`, a block.
+  // One that is taken inside is not among them
+  let exits = ev.capExits.drop(cmark)
+  // what the clauses handle does not leave the
+  // block around: `capture` and the rest of a
+  // block given to a function do not see it
+  let handled = clauses.map(c => c.name.text)
+  ev.capExits = ev.capExits.take(cmark) + ev.capExits.drop(cmark).filter(
+    x => not handled.has(x.name))
+  exitsTaken(!ev, omark, handled)
+  if isHoleTy(ev, sc.ty) then xSet(!ev, xf, xFrame(ev, xf) with (flag: 2))
+  xOnClauses(bx, !ev, xf, clauses, exits)
+  xClose(!ev, xf)
+  // under an `orelse`, the clauses run outside it
+  if clauseAt >= 0 then ev.xr.stack .= push(clauseAt)
+  // each clause is a way of its own
+  uOpen(!ev, 10, r.start)
+  var cons: List<COn> = []
+  for c in clauses
+    uOpen(!ev, 11, c.range.start)
+    let vt = onValueTy(bx, !ev, c, exits)
+    let w: Want = match want
+      Discard(rule) => Discard(rule)
+      _ => Checked(sc.ty)
+    cons .= push(onClauseC(bx, !ev, c, vt, w))
+  uOpen(!ev, 11, r.end)
+  uOpen(!ev, 12, r.end)
+  if clauseAt >= 0 then ev.xr.stack = ev.xr.stack.take(ev.xr.stack.size - 1)
+  node(r, sc.ty, KOn(sc, cons))
+
+/// `par`: each statement runs at once; a
+/// name it assigns is bound after.
+pub fn parB(bx: BX, ev: !Env, r: Range, body: Block, want: Want): CExpr =
+  var stmts: List<CStmt> = []
+  let xf = xPending(!ev, "par", r.start)
+  for s in body.stmts
+    uBranch(!ev, "a branch of `par`", r.start)
+    var done = false
+    match s.kind
+      SAssign(op, target, value) =>
+        match target.kind
+          EName(name) =>
+            // `_` binds nothing, so a later `_` is no
+            // assignment to it
+            let none = name.text == "_"
+            if op == "=" and (none or findLocal(ev, name.text) is None) then
+              let c = exprB(bx, !ev, value, Found)
+              if not none then
+                bind(!ev, name.text, c.ty, 0, target.range.start)
+              stmts .= push(CStmt(s.range, SKAssign(op, node(target.range,
+                c.ty, KLocal(name.text)), c)))
+              done = true
+          _ => ()
+      _ => ()
+    if not done then stmts .= push(stmtB(bx, !ev, s, Discard("B09")).stmt)
+    uBranchEnd(!ev)
+  xClose(!ev, xf)
+  let b = CBlock(body.range, stmts, YUnit)
+  node(r, unitAs(bx, !ev, r, want), KForm("par", [], [b]))
+
+/// `race`: the first statement to end gives
+/// the value.
+pub fn raceB(bx: BX, ev: !Env, r: Range, body: Block, want: Want): CExpr =
+  var joined: Option<Ty> = None
+  var stmts: List<CStmt> = []
+  let xf = xPending(!ev, "race", r.start)
+  for s in body.stmts
+    uBranch(!ev, "a branch of `race`", r.start)
+    match s.kind
+      SExpr(e) =>
+        let c = exprB(bx, !ev, e, branchWant(want, joined))
+        joined = joinBranch(bx, ev, joined, c.ty)
+        stmts .= push(CStmt(s.range, SKExpr(c)))
+      _ => stmts .= push(stmtB(bx, !ev, s, Discard("B09")).stmt)
+    uBranchEnd(!ev)
+  xClose(!ev, xf)
+  let t = match want
+    Checked(w) => w
+    Discard(_) => YUnit
+    Found => if joined is Some(j) then j else YUnit
+  node(r, t, KForm("race", [], [CBlock(body.range, stmts, t)]))
+
+/// `either`: a choice of the number of a branch
+/// (`branchOf` of std/search), then that branch.
+pub fn eitherB(bx: BX, ev: !Env, r: Range, branches: List<Block>,
+               want: Want): CExpr =
+  let id = searchFn(bx, "branchOf")
+  if id < 0 then
+    bmsg(!ev, r.start, "B03", "`either` is a choice of `Search`: the file "
+      + "imports it from `std/search`")
+    return node(r, YHole, KHole)
+  let sig = sigOf(bx, id)
+  let inst = instSig(bx, !ev, sig, r.start)
+  let many = Expr(r, EInt("{branches.size}"))
+  let pick = callSig(bx, !ev, sig, inst, [CArg("", many, false, None,
+    r.start, false)], [], Checked(bx.intTy), r, r.start)
+  var joined: Option<Ty> = None
+  var blocks: List<CBlock> = []
+  // each branch is a way of its own
+  uOpen(!ev, 10, r.start)
+  for b in branches
+    uOpen(!ev, 11, b.range.start)
+    let cb = blockB(bx, !ev, b, branchWant(want, joined))
+    joined = joinBranch(bx, ev, joined, cb.ty)
+    blocks .= push(cb)
+  uOpen(!ev, 11, r.end)
+  uOpen(!ev, 12, r.end)
+  let t = match want
+    Checked(w) => w
+    Discard(_) => YUnit
+    Found => if joined is Some(j) then j else neverTy(bx)
+  node(r, t, KForm("either", [pick], blocks))
+
+// A function of std/search by its name, or -1.
+fn searchFn(bx: BX, name: Str): Int =
+  for (id, e) in bx.db.entries.indexed
+    if e.what == WFn and e.name == name and e.module >= 0
+        and bx.db.mods[e.module].display == "std/search" then return id
+  -1

@@ -1,0 +1,171 @@
+// compiler/check/src/check/xtask.sndl
+// X21 through functions: a function that performs an
+// operation in a task of its own, or that calls a
+// parameter in one. A `handle` around its call does
+// not reach that task, so the operation has no
+// handler there.
+
+/// A frame of a body, 0 for the function itself or
+/// the frame of a lambda or a local function, that
+/// needs an effect in a task of its own.
+data TaskNeed = (body: Int, frame: Int, ref: Int)
+  derives Eq
+
+/// A parameter that a function calls in a task of its
+/// own, and the effects that the function supplies
+/// around that task.
+data TaskParam = (entry: Int, param: Int, given: List<Int>)
+
+/// What the functions do in tasks of their own.
+pub data TaskFacts = (needs: List<TaskNeed>, params: List<TaskParam>)
+
+// The nearest `par` or `race` around frame `f`, or -1.
+fn taskAbove(b: XBody, f: Int): Int =
+  var k = f
+  while k >= 0
+    let fr = b.frames[k]
+    if fr.kind == 14 and (fr.name == "par" or fr.name == "race") then return k
+    k = fr.parent
+  -1
+
+// The effects that frames supply, from `f` out.
+fn givenAbove(b: XBody, f: Int): List<Int> =
+  var out: List<Int> = []
+  var k = f
+  while k >= 0
+    for e in b.frames[k].effects
+      out .= push(effectRef(e))
+    k = b.frames[k].parent
+  out
+
+// Whether a frame from `f` up to `stop` supplies `ref`.
+fn suppliedWithin(b: XBody, f: Int, stop: Int, ref: Int): Bool =
+  var k = f
+  while k >= 0 and k != stop
+    if supplies(b, k, ref) then return true
+    k = b.frames[k].parent
+  false
+
+// Whether frame `f` supplies `ref`: with a provider or a
+// handler, or as a lambda given to a call whose
+// parameter names the effect, as `toList` does.
+fn supplies(b: XBody, f: Int, ref: Int): Bool =
+  let fr = b.frames[f]
+  if fr.effects.any(e => effectRef(e) == ref) then return true
+  if fr.kind != 7 then return false
+  b.uses.any(u => u.args.any(a => a.src == 0 and a.ref == f
+    and a.namedEff.any(e => effectRef(e) == ref)))
+
+// The effects that use `u` needs in a task that the
+// function it calls starts, or that it is given to.
+fn needsInTask(st: XState, bi: Int, u: XUse, t: TaskFacts): List<XEnt> =
+  let b = st.bodies[bi]
+  var out: List<XEnt> = []
+  if u.frame < 0 then return out
+  let (body, frame) = if u.kind == 0 and u.ref >= 0 then
+      (st.byEntry.get(u.ref) orelse -1, 0)
+    else if u.kind == 3 then (bi, u.ref)
+    else (-1, 0)
+  if body >= 0 and t.needs.any(n => n.body == body and n.frame == frame) then
+    for x in contribution(st, b, st.sets[bi], u).needs
+      if not x.rest and t.needs.has(TaskNeed(body, frame, x.ref)) then
+        out .= push(x)
+  if u.kind != 0 or u.ref < 0 then return out
+  for a in u.args
+    let given = calledInTask(st, t, u.ref, a.param).get orelse continue
+    for x in argSet(st, b, st.sets[bi], a).needs
+      if not x.rest and x.ref >= 0 and not given.has(x.ref) then
+        out .= push(x)
+  out
+
+// `parMap` of std/sync has no body: it calls its
+// function in tasks.
+fn isParMap(st: XState, entry: Int): Bool =
+  let e = st.db.entries[entry]
+  e.name == "parMap" and (st.byEntry.get(entry) orelse -1) < 0
+    and st.db.mods[e.module].display == "std/sync"
+
+// The effects given around the task in which a function
+// calls its parameter, when it does.
+fn calledInTask(st: XState, t: TaskFacts, entry: Int, param: Int)
+    : Option<List<Int>> =
+  let e = st.db.entries[entry]
+  if e.name == "spawn" and e.module == 0 or isParMap(st, entry) then
+    return Some([])
+  for p in t.params
+    if p.entry == entry and p.param == param then return Some(p.given)
+  None
+
+/// What each function does in tasks of its own. It goes
+/// round until nothing is added.
+pub fn taskFacts(st: XState): TaskFacts =
+  var t = TaskFacts([], [])
+  var grew = true
+  while grew
+    grew = false
+    for (bi, b) in st.bodies.indexed
+      for u in b.uses
+        if u.frame < 0 then continue
+        let task = taskAbove(b, u.frame)
+        if task >= 0 then
+          for x in contribution(st, b, st.sets[bi], u).needs
+            if x.rest or x.ref < 0 or suppliedWithin(b, u.frame, task, x.ref)
+                then continue
+            if addNeed(st, bi, task, x, !t) then grew = true
+        for x in needsInTask(st, bi, u, t)
+          if addNeed(st, bi, u.frame, x, !t) then grew = true
+        if b.entry < 0 then continue
+        // a parameter called in a task, or passed on
+        // to a function that does
+        if u.kind == 4 and task >= 0 then
+          if addParam(b, u.ref, givenAbove(b, task), !t) then grew = true
+        if u.kind != 0 or u.ref < 0 then continue
+        for a in u.args
+          if a.src != 2 then continue
+          let given = if task >= 0 then givenAbove(b, task)
+            else (calledInTask(st, t, u.ref, a.param).get orelse continue)
+            + givenAbove(b, u.frame)
+          if addParam(b, a.ref, given, !t) then grew = true
+  t
+
+// The effect `x`, needed in a task that starts in frame
+// `f`: each function around it that does not supply it
+// needs it in a task of its own.
+fn addNeed(st: XState, bi: Int, f: Int, x: XEnt, t: !TaskFacts): Bool =
+  let b = st.bodies[bi]
+  var grew = false
+  var k = f
+  while k >= 0
+    let fr = b.frames[k]
+    if supplies(b, k, x.ref) then return grew
+    if k == 0 or isBoundary(fr.kind) then
+      let n = TaskNeed(bi, k, x.ref)
+      if not t.needs.has(n) then
+        t.needs .= push(n)
+        grew = true
+    k = fr.parent
+  grew
+
+fn addParam(b: XBody, param: Int, given: List<Int>, t: !TaskFacts): Bool =
+  if t.params.any(p => p.entry == b.entry and p.param == param) then
+    return false
+  t.params .= push(TaskParam(b.entry, param, given))
+  true
+
+/// X21 for what a function that is called does in a task
+/// of its own, under a `handle` of this body.
+pub fn farTasks(st: XState, bi: Int, t: TaskFacts, out: !List<Diag>) =
+  let b = st.bodies[bi]
+  for u in b.uses
+    if u.kind == 0 and u.ref >= 0 then
+      let e = st.db.entries[u.ref]
+      // the block of a task: `taskChecks` has it
+      if e.name == "spawn" and e.module == 0 then continue
+    for x in needsInTask(st, bi, u, t)
+      if suppliedFrom(st, bi, u.frame, x) != 1 then continue
+      let name = if u.kind == 0 then st.db.entries[u.ref].name else u.name
+      xmsg(!out, b.fi, u.at, "X21", "{q(name)} starts a task that performs an "
+        + "operation of {q(x.name)}, and the handler of {q(x.name)} is "
+        + "outside that task: the operation does not reach it. Install a "
+        + "provider, which each task gets")
+      break

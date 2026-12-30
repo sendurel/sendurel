@@ -1,0 +1,545 @@
+// compiler/check/src/check/bcover.sndl
+// Whether a match covers every value (B07), and
+// whether an arm is reached at all (W01). The
+// usual matrix of rows, one column per value: a
+// column of constructors is split by each one, a
+// column with none goes to its default rows.
+//
+// A list is `[]` or `x :: rest`. Where a pattern
+// names an end after its rest, as `[..init, last]`,
+// the column is split by length instead (`byLength`).
+
+import sndl/source { Range }
+import sndl/syntax { Arm, Expr, ExprKind, Ident, Pat, PatKind }
+
+data CCon = (key: Str, arity: Int, parts: List<Ty>, fields: List<Str>)
+
+// `later` is the name of an `open data` that may get
+// more cases than these; "" for every other type.
+data CSig = (cons: List<CCon>, finite: Bool, later: Str = "")
+
+/// Whether a type may get cases that a match here
+/// does not know of: it is `open data` of another
+/// package.
+pub fn mayGrow(bx: BX, ev: Env, e: Entry): Bool =
+  e.mods.has("open")
+    and bx.db.mods[e.module].pkg != bx.db.mods[ev.mod].pkg
+
+fn headKey(p: Pat): Str =
+  match p.kind
+    PWild => ""
+    PName(_) => ""
+    PHole => ""
+    PRest(_) => ""
+    PParen(inner) => headKey(inner)
+    PAs(inner, _) => headKey(inner)
+    PCase(name, _, _) => caseName(name.text)
+    PTuple(items) => "()"
+    PUnit => "()"
+    PRecord(items) => if items.any(hasViewCall) then "~" else "\{}"
+    PCons(_, _) => "::"
+    PList(items) => listKey(items)
+    PLit(_, lit) =>
+      match lit.kind
+        EBool(v) => if v then "true" else "false"
+        _ => "~"
+    _ => "~"
+
+fn hasViewCall(p: Pat): Bool =
+  match p.kind
+    PField(_, call, _, _) => call is Some(_)
+    _ => false
+
+fn isRestPat(p: Pat): Bool =
+  match p.kind
+    PRest(_) => true
+    _ => false
+
+fn listKey(items: List<Pat>): Str =
+  if items.isEmpty then return "[]"
+  if isRestPat(items[0]) then
+    if items.size == 1 then return ""
+    return "~"
+  "::"
+
+fn unwrap(p: Pat): Pat =
+  match p.kind
+    PParen(inner) => unwrap(inner)
+    PAs(inner, _) => unwrap(inner)
+    _ => p
+
+fn wild(r: Range): Pat = Pat(r, PWild)
+
+fn partsOf(p0: Pat, c: CCon): List<Pat> =
+  let p = unwrap(p0)
+  let w = wild(p.range)
+  var out: List<Pat> = []
+  for i in 0..c.arity
+    out .= push(w)
+  match p.kind
+    PCase(name, args, _) =>
+      var i = 0
+      for a in args
+        match a.kind
+          PRest(_) => ()
+          PField(fname, _, _, pat) =>
+            let k = strIdx(c.fields, fname.text)
+            if k >= 0 and k < out.size then out = out with [k: pat]
+          _ =>
+            if i < out.size then out = out with [i: a]
+            i += 1
+    PRecord(items) =>
+      for a in items
+        match a.kind
+          PField(fname, call, _, pat) =>
+            if call is None then
+              let k = strIdx(c.fields, fname.text)
+              if k >= 0 and k < out.size then out = out with [k: pat]
+              else if k < 0 and headKey(pat) != "" and not out.isEmpty then
+                out = out with [0: Pat(p.range, PLit(false, Expr(p.range,
+                  EInt("0"))))]
+          PName(fname) =>
+            let k = strIdx(c.fields, fname.text)
+            if k >= 0 and k < out.size then out = out with [k: w]
+          _ => ()
+    PTuple(items) =>
+      for (i, a) in items.indexed
+        if i < out.size then out = out with [i: a]
+    PCons(head, tail) =>
+      if out.size == 2 then out = [head, tail]
+    PList(items) =>
+      if out.size == 2 and not items.isEmpty then
+        out = [items[0], Pat(p.range, PList(items.drop(1)))]
+    _ => ()
+  out
+
+fn strIdx(xs: List<Str>, x: Str): Int =
+  for (i, y) in xs.indexed
+    if y == x then return i
+  -1
+
+fn wilds(n: Int, r: Range): List<Pat> =
+  var out: List<Pat> = []
+  for i in 0..n
+    out .= push(wild(r))
+  out
+
+fn spread(rows: List<List<Pat>>): List<List<Pat>> =
+  var out: List<List<Pat>> = []
+  for r in rows
+    if r.isEmpty then
+      out .= push(r)
+      continue
+    match unwrap(r[0]).kind
+      PAlt(alts) =>
+        for a in alts
+          out = out + spread([[a] + r.drop(1)])
+      _ => out .= push(r)
+  out
+
+// The items of a list pattern: those before its rest,
+// whether it has one, and those after it.
+data Ends = (front: List<Pat>, rest: Bool, back: List<Pat>)
+
+// The lists that a pattern takes, one for each
+// alternative of a tail. None for a pattern that is
+// no list, and for one that takes every list.
+fn endsOf(p0: Pat): Option<List<Ends>> =
+  let p = unwrap(p0)
+  match p.kind
+    PList(items) =>
+      if listKey(items) == "" then return None
+      var front: List<Pat> = []
+      var back: List<Pat> = []
+      var rest = false
+      for x in items
+        if isRestPat(x) then rest = true
+        else if rest then back .= push(x)
+        else front .= push(x)
+      Some([Ends(front, rest, back)])
+    PCons(head, tail) =>
+      var out: List<Ends> = []
+      for row in spread([[tail]])
+        if endsOf(row[0]) is Some(es) then
+          for e in es
+            out .= push(e with (front: [head] + e.front))
+        else if headKey(row[0]) == "" then
+          out .= push(Ends([head], true, []))
+      Some(out)
+    _ => None
+
+// A column of lists where an item stands after a
+// rest, split by length: with at most `f` items in
+// front and `b` behind, a list has 0, 1, .. items up
+// to `f + b - 1`, or more. Each length is a
+// constructor with its items as parts, and the last
+// one has the first `f` and the last `b`. Any other
+// column stays as it is.
+fn byLength(rows: List<List<Pat>>): List<List<Pat>> =
+  let (f, b) = mostEnds(rows)
+  splitBy(rows, f, b)
+
+fn mostEnds(rows: List<List<Pat>>): (Int, Int) =
+  var f = 0
+  var b = 0
+  for r in rows
+    if r.isEmpty then continue
+    if endsOf(r[0]) is Some(es) then
+      for e in es
+        if e.front.size > f then f = e.front.size
+        if e.back.size > b then b = e.back.size
+  (f, b)
+
+fn splitBy(rows: List<List<Pat>>, f: Int, b: Int): List<List<Pat>> =
+  if b == 0 then return rows
+  var out: List<List<Pat>> = []
+  for r in rows
+    if endsOf(r[0]) is Some(es) then
+      for e in es
+        for p in lengths(e, f, b, r[0].range)
+          out .= push([p] + r.drop(1))
+    else out .= push(r)
+  out
+
+fn lengths(e: Ends, f: Int, b: Int, r: Range): List<Pat> =
+  let least = e.front.size + e.back.size
+  let most = if e.rest then f + b else least
+  var out: List<Pat> = []
+  for n in least..=most
+    let items = e.front + wilds(n - least, r) + e.back
+    out .= push(Pat(r, PCase(Ident("#{n}/{f}/{b}", r), items, true)))
+  out
+
+// The constructors of a column split by length, from
+// the name of one of them.
+fn lengthSig(bx: BX, tt: Ty, name: Str): CSig =
+  let ns = name[1..].split("/").map(x => x.parseInt orelse 0)
+  let elem = listSig(bx, tt).cons[1].parts[0]
+  var cons: List<CCon> = []
+  for n in 0..=ns[1] + ns[2]
+    var parts: List<Ty> = []
+    for _ in 0..n
+      parts .= push(elem)
+    cons .= push(CCon("#{n}/{ns[1]}/{ns[2]}", n, parts, []))
+  CSig(cons, true)
+
+// `[_, _]`, or `[_, .., _]` for the longest.
+fn lengthText(name: Str, args: List<Str>): Str =
+  let ns = name[1..].split("/").map(x => x.parseInt orelse 0)
+  let shown = if ns[0] < ns[1] + ns[2] then args
+    else args.take(ns[1]) + [".."] + args.drop(ns[1])
+  "[" + shown.join(", ") + "]"
+
+fn colSig(bx: BX, ev: Env, t: Ty, rows: List<List<Pat>>): CSig =
+  var first = wild(Range(0, 0))
+  var found = false
+  for r in rows
+    let k = headKey(r[0])
+    if k != "" and k != "~" then
+      if not found then first = unwrap(r[0])
+      found = true
+  if not found then return CSig([], false)
+  let tt = expand(bx.db, stripMarks(zonk(ev, t)))
+  match first.kind
+    PTuple(items) =>
+      var parts: List<Ty> = []
+      match tt
+        YTuple(ts) => parts = ts
+        _ => ()
+      while parts.size < items.size
+        parts .= push(YHole)
+      CSig([CCon("()", items.size, parts, [])], true)
+    PUnit => CSig([CCon("()", 0, [], [])], true)
+    PLit(_, _) =>
+      CSig([CCon("true", 0, [], []), CCon("false", 0, [], [])], true)
+    PCons(_, _) => listSig(bx, tt)
+    PList(_) => listSig(bx, tt)
+    PCase(name, _, _) =>
+      if name.text.startsWith("#") then lengthSig(bx, tt, name.text)
+      else dataSig(bx, ev, tt, caseName(name.text))
+    PRecord(_) =>
+      let r = outerRef(bx.db, tt)
+      if r < 0 then return CSig([], false)
+      let e = bx.db.entries[r]
+      if e.what != WData or e.kids.size != 1 then return CSig([], false)
+      dataSig(bx, ev, tt, bx.db.entries[e.kids[0]].name)
+    _ => CSig([], false)
+
+fn listSig(bx: BX, tt: Ty): CSig =
+  var elem: Ty = YHole
+  match tt
+    YNamed(ref, args, _, _) =>
+      if ref == bx.listRef and args.size == 1 then elem = args[0]
+    _ => ()
+  CSig([CCon("[]", 0, [], []), CCon("::", 2, [elem, tt], [])], true)
+
+fn dataSig(bx: BX, ev: Env, tt: Ty, name: Str): CSig =
+  // a call of an effect, as data: a case for
+  // each operation
+  match expand(bx.db, stripMarks(tt))
+    YNamed(cr, cargs, _, _) =>
+      if isCallType(bx, cr) and cargs.size == 1 then
+        return callSigOf(bx, cargs[0])
+      // the exits of a captured value are not all
+      // known yet, and its cases are no type's
+      let e = bx.db.entries[cr]
+      if e.name == "Captured" and e.module == 0 then
+        return CSig([], false, "captured")
+    _ => ()
+  var t = tt
+  var ref = outerRef(bx.db, tt)
+  if ref < 0 or caseOfType(bx, ref, name) < 0 then
+    let cands = casesInScope(bx, ev, name)
+    if cands.isEmpty then return CSig([], false)
+    ref = bx.db.entries[cands[0]].parent
+    t = YHole
+  let pe = bx.db.entries[ref]
+  if pe.what != WData then return CSig([], false)
+  let names = varNames(pe)
+  let targs = match t
+    YNamed(_, a, _, _) => a
+    _ => []
+  var cons: List<CCon> = []
+  for k in pe.kids
+    let ce = bx.db.entries[k]
+    var parts: List<Ty> = []
+    var fields: List<Str> = []
+    for f in ce.fields
+      var pt: Ty = YHole
+      if targs.size == names.size then pt = subst(f.ty, names, targs)
+      parts .= push(pt)
+      fields .= push(f.name)
+    cons .= push(CCon(ce.name, ce.fields.size, parts, fields))
+  CSig(cons, true,
+    if mayGrow(bx, ev, pe) and not ev.covClosed then pe.name else "")
+
+fn specialize(rows: List<List<Pat>>, c: CCon): List<List<Pat>> =
+  var out: List<List<Pat>> = []
+  for r in rows
+    let k = headKey(r[0])
+    if k == "" then out .= push(wilds(c.arity, r[0].range) + r.drop(1))
+    else if k == c.key then out .= push(partsOf(r[0], c) + r.drop(1))
+    else if k == "\{}" and c.fields.size == c.arity then
+      out .= push(partsOf(r[0], c) + r.drop(1))
+  out
+
+fn defaults(rows: List<List<Pat>>): List<List<Pat>> =
+  var out: List<List<Pat>> = []
+  for r in rows
+    if headKey(r[0]) == "" then out .= push(r.drop(1))
+  out
+
+fn complete(s: CSig, keys: List<Str>): Bool =
+  if not s.finite or s.cons.isEmpty then return false
+  // fields by name go with the type, as `x.name`
+  if s.later != "" and not keys.has("\{}") then return false
+  for c in s.cons
+    if not keys.has(c.key) and not keys.has("\{}") then return false
+  true
+
+fn usedKeys(rows: List<List<Pat>>): List<Str> =
+  var out: List<Str> = []
+  for r in rows
+    let k = headKey(r[0])
+    if k != "" and not out.has(k) then out .= push(k)
+  out
+
+fn anyNotOpen(keys: List<Str>): Bool =
+  for k in keys
+    if k != "~" then return true
+  false
+
+fn missing(bx: BX, ev: !Env, rows0: List<List<Pat>>, tys: List<Ty>)
+    : Option<List<Str>> =
+  ev.covSteps += 1
+  if ev.covSteps > 20000 then return None
+  if tys.isEmpty then
+    return if rows0.isEmpty then Some([]) else None
+  let rows = byLength(spread(rows0))
+  let sig = colSig(bx, ev, tys[0], rows)
+  let keys = usedKeys(rows)
+  let rest = tys.drop(1)
+  if complete(sig, keys) then
+    for c in sig.cons
+      let sub = specialize(rows, c)
+      if missing(bx, !ev, sub, c.parts + rest) is Some(ws) then
+        return Some([conText(c, ws.take(c.arity))] + ws.drop(c.arity))
+    return None
+  if sig.cons.isEmpty and anyNotOpen(keys) then return None
+  if missing(bx, !ev, defaults(rows), rest) is Some(ws) then
+    var head = "_"
+    if sig.finite then
+      for c in sig.cons
+        if head == "_" and not keys.has(c.key) then
+          head = conText(c, wildTexts(c.arity))
+      if head == "_" and sig.later != "" then ev.covOpen = sig.later
+    return Some([head] + ws)
+  None
+
+fn wildTexts(n: Int): List<Str> =
+  var out: List<Str> = []
+  for i in 0..n
+    out .= push("_")
+  out
+
+fn conText(c: CCon, args: List<Str>): Str =
+  if c.key == "()" then
+    if args.isEmpty then return "()"
+    return "(" + args.join(", ") + ")"
+  if c.key == "[]" then return "[]"
+  if c.key.startsWith("#") then return lengthText(c.key, args)
+  if c.key == "::" then
+    let h = if args.isEmpty then "_" else args[0]
+    return "[{h}, ..]"
+  if args.isEmpty then return c.key
+  c.key + "(" + args.join(", ") + ")"
+
+fn useful(bx: BX, ev: !Env, rows0: List<List<Pat>>, qs0: List<Pat>,
+          tys: List<Ty>): Bool =
+  ev.covSteps += 1
+  if ev.covSteps > 20000 then return true
+  if qs0.isEmpty then return rows0.isEmpty
+  let spreadRows = spread(rows0)
+  match unwrap(qs0[0]).kind
+    PAlt(alts) =>
+      for a in alts
+        if useful(bx, !ev, spreadRows, [a] + qs0.drop(1), tys) then
+          return true
+      return false
+    _ => ()
+  let (f, b) = mostEnds(spreadRows + [qs0])
+  let rows = splitBy(spreadRows, f, b)
+  // a list with a rest is one pattern for each length
+  let each = splitBy([qs0], f, b)
+  if each.size != 1 then return each.any(q => useful(bx, !ev, rows, q, tys))
+  let qs = each[0]
+  let k = headKey(qs[0])
+  let rest = tys.drop(1)
+  if k == "~" then return true
+  let sig = colSig(bx, ev, tys[0], rows + [qs])
+  if k != "" then
+    for c in sig.cons
+      if c.key == k or (k == "\{}" and sig.cons.size == 1) then
+        let sub = specialize(rows, c)
+        return useful(bx, !ev, sub, partsOf(qs[0], c) + qs.drop(1),
+          c.parts + rest)
+    return true
+  let keys = usedKeys(rows)
+  if sig.cons.isEmpty and sig.later == "" and anyNotOpen(keys) then
+    return false
+  if complete(sig, keys) then
+    for c in sig.cons
+      let sub = specialize(rows, c)
+      if useful(bx, !ev, sub, wilds(c.arity, qs[0].range) + qs.drop(1),
+          c.parts + rest) then return true
+    return false
+  useful(bx, !ev, defaults(rows), qs.drop(1), rest)
+
+// A pattern for the matrix: a function in a record
+// pattern that can fail makes the record match
+// nothing for sure; one that cannot is left out.
+fn openPat(ev: Env, p: Pat): Pat =
+  match p.kind
+    PParen(inner) => p with (kind: PParen(openPat(ev, inner)))
+    PAs(inner, n) => p with (kind: PAs(openPat(ev, inner), n))
+    PCase(n, args, h) => p with (kind: PCase(n, openPats(ev, args), h))
+    PTuple(items) => p with (kind: PTuple(openPats(ev, items)))
+    PList(items) => p with (kind: PList(openPats(ev, items)))
+    PCons(h, t) => p with (kind: PCons(openPat(ev, h), openPat(ev, t)))
+    PAlt(alts) => p with (kind: PAlt(openPats(ev, alts)))
+    PField(n, c, at, inner) =>
+      p with (kind: PField(n, c, at, openPat(ev, inner)))
+    PRecord(items) =>
+      var out: List<Pat> = []
+      for it in items
+        if not ev.fnPats.has(it.range.start) then
+          out .= push(openPat(ev, it))
+        else if ev.fnPats.get(it.range.start) orelse false then
+          return Pat(p.range, PLit(false, Expr(p.range, EInt("0"))))
+      if out.isEmpty then wild(p.range) else p with (kind: PRecord(out))
+    _ => p
+
+fn openPats(ev: Env, ps: List<Pat>): List<Pat> =
+  var out: List<Pat> = []
+  for p in ps
+    out .= push(openPat(ev, p))
+  out
+
+/// B07 and W01 for the arms of a match.
+pub fn coverMatch(bx: BX, ev: !Env, r: Range, st: Ty, arms: List<Arm>) =
+  if arms.isEmpty then return
+  ev.covSteps = 0
+  var rows: List<List<Pat>> = []
+  for a in arms
+    let ap = openPat(ev, a.pat)
+    if not rows.isEmpty and a.guard is None then
+      if not useful(bx, !ev, rows, [ap], [st]) then
+        bmsg(!ev, a.pat.range.start, "W01", "this arm is never reached: "
+          + "the arms above it take every value it matches")
+    if a.guard is None then rows .= push([ap])
+  ev.covSteps = 0
+  ev.covOpen = ""
+  var gap = missing(bx, !ev, rows, [st])
+  if gap is Some(_) and ev.covOpen != "" then
+    // whether a case of today is missing too
+    ev.covSteps = 0
+    ev.covClosed = true
+    gap = missing(bx, !ev, rows, [st])
+    ev.covClosed = false
+    if gap is None then
+      bmsg(!ev, r.start, "B07", "the match has no arm for a later case of "
+        + "{q(ev.covOpen)}: it is `open data` of another package, which may "
+        + "add one, so add an arm with `_`")
+  if gap is Some(ws) then
+    let shown = if ws.isEmpty then "_" else ws[0]
+    bmsg(!ev, r.start, "B07", "the match does not cover the case "
+      + "{q(shown)}: add an arm for it, or `_`")
+
+/// What the arms of a `match` of a captured value
+/// take, for the check once the exits of the block
+/// are known: a mark with no name for the match, then
+/// each case, `full` when the arms take every value
+/// of it. `_` stands for every case.
+pub fn coverCaptured(bx: BX, ev: !Env, r: Range, st: Ty, arms: List<Arm>)
+    : List<XOn> =
+  var out = [XOn("", r.start, false, false)]
+  var names: List<(Str, Int)> = []
+  // the patterns inside each case, with no guard
+  var inner: List<List<List<Pat>>> = []
+  for a in arms
+    for row in spread([[openPat(ev, a.pat)]])
+      let p = unwrap(row[0])
+      match p.kind
+        PCase(name, args, _) =>
+          let n = caseName(name.text)
+          var i = -1
+          for (j, x) in names.indexed
+            if x.0 == n then i = j
+          if i < 0 then
+            i = names.size
+            names .= push((n, name.range.start))
+            inner .= push([])
+          if a.guard is None then
+            let one = if args.size == 1 then args[0] else wild(p.range)
+            inner[i] .= push([one])
+        PWild => if a.guard is None then
+          out .= push(XOn("_", p.range.start, true, false))
+        PName(_) => if a.guard is None then
+          out .= push(XOn("_", p.range.start, true, false))
+        _ => ()
+  let (done, exits) = match expand(bx.db, stripMarks(zonk(ev, st)))
+    YNamed(_, targs, _, row) =>
+      (if targs.isEmpty then YHole else targs[0], row.exits)
+    _ => (YHole, [])
+  for (i, n) in names.indexed
+    var t: Ty = YHole
+    if n.0 == "Done" then t = done
+    for x in exits
+      if capitalized(x.name) == n.0 and x.ty is Some(v) then t = v
+    ev.covSteps = 0
+    let full = not inner[i].isEmpty
+      and missing(bx, !ev, inner[i], [t]) is None
+    out .= push(XOn(n.0, n.1, full, false))
+  // a block that never ends has no result to match
+  if isNever(bx, ev, done) then out .= push(XOn("Done", r.start, true, false))
+  out

@@ -1,0 +1,1284 @@
+// compiler/check/src/check/bstmt.sndl
+// Blocks and statements. A statement is the unit:
+// when it ends, every slot it made is filled, or
+// it is B04. The last line of a block gives its
+// value; a value on another line is dropped (B09).
+// A block of clauses is an object of a codata type
+// (B13, B14).
+
+import sndl/source { Range }
+import sndl/syntax {
+  Arg, Block, Clause, Exits, Expr, ExprKind, FnDecl, Ident, Needs,
+  OnClause, Param, Pat, PatKind, Stmt, StmtKind, Type,
+}
+
+/// A checked statement and the type of its
+/// value.
+pub data SOut = (stmt: CStmt, ty: Ty)
+
+/// The end of a statement: a number literal
+/// no one fixed takes its default, any other
+/// slot made since `mark` and not filled is
+/// B04. With `open` the statement is the value of
+/// a block that stands inside another statement: a
+/// number literal that is that value waits for the
+/// end of that one, as in `n + (if b then 1 else 2)`.
+pub fn endStmt(bx: BX, ev: !Env, mark: Int, value: Ty, at: Int,
+               open: Bool = false) =
+  let top = ev.slots.size
+  let keep = freeSlots(ev, value)
+  var id = mark
+  while id < top
+    if not ev.sub.has(id) then
+      let info = ev.slots[id]
+      if info.numeric > 0 then
+        if not open or not keep.has(id) then defaultNumber(bx, !ev, id)
+      else if not keep.has(id) then
+        bmsg(!ev, if info.at >= 0 then info.at else at, "B04",
+          "cannot tell what {info.what} is when the statement ends: "
+          + "write the type")
+        ev.sub = ev.sub with [id: YHole]
+    id += 1
+
+fn isCallExpr(e: Expr): Bool =
+  match e.kind
+    ECall(_, _, _, _) => true
+    EDotCall(_, _, _, _, _, _, _, _) => true
+    EDot(_, _, _, _, _) => true
+    EParen(inner) => isCallExpr(inner)
+    EOn(subject, _) => isCallExpr(subject)
+    EOrElse(_, subject, _) => isCallExpr(subject)
+    _ => false
+
+// A value that stands alone: B09, or B16 on the
+// last line of a function with no result type.
+fn dropped(bx: BX, ev: !Env, e: Expr, t: Ty, rule: Str) =
+  if isUnitTy(ev, t) or isNever(bx, ev, t) or isHoleTy(ev, t) then
+    return
+  if hasHole(zonk(ev, t)) then return
+  let h = headOfTy(ev, t)
+  if h is YVar(_, _) and not freeSlots(ev, h).isEmpty then
+    let _ = unifyB(bx, !ev, h, YUnit)
+    return
+  if isCallExpr(e) and ev.lastCall >= 0 then
+    if bx.discardable.has(ev.lastCall) then return
+  // `let _ =` drops what the clauses of its value
+  // give
+  if rule == "" then return
+  let shown = showTy(bx, ev, t)
+  if rule == "B16" then
+    bmsg(!ev, e.range.start, "B16", "the function writes no result type, "
+      + "so it gives no value, and its last line has a value of type "
+      + "{q(shown)}: write the result type")
+  else
+    let what = if isCallExpr(e) then "a call that gives a value other "
+      + "than unit stands alone" else "a value stands alone"
+    bmsg(!ev, e.range.start, "B09", "{what}: its value of type "
+      + "{q(shown)} is dropped; bind it with `let _ =`, or mark the "
+      + "function `@discardable`")
+
+// A statement without the annotations above it.
+fn plainStmt(s: Stmt): Stmt =
+  match s.kind
+    SAnnotated(_, inner) => plainStmt(inner)
+    _ => s
+
+fn localFns(bx: BX, ev: !Env, b: Block): List<Local> =
+  var out: List<Local> = []
+  for (i, s) in b.stmts.indexed
+    match plainStmt(s).kind
+      SFn(f) =>
+        let (ft, needs) = localFnTy(bx, !ev, f)
+        out .= push(Local(f.name.text, ft, 4, f.name.range.start, i,
+          ev.depth + 1, frame: xMake(!ev, 8, f.name.range.start,
+            writtenName(f.name.text)), needs: needs, names: paramNames(f),
+          dflts: defaultsOf(f), rests: restsOf(f), more: moreOf(f)))
+      _ => ()
+  out
+
+// The place of the parameter that takes the arguments
+// left over, as `more` of `(s: Str, ..more: Int)`, or -1.
+fn moreOf(f: FnDecl): Int =
+  for (i, p) in f.params.items.indexed
+    if p is PlainParam(_, _, true, _, _, _, _) then return i
+  -1
+
+// The rests that a function writes itself, after its
+// result or among its exits.
+fn restsOf(f: FnDecl): List<Str> =
+  var out = f.exits.items.filter(x => x.rest).map(x => x.name.text)
+  if f.result is Some(t) then
+    if t.kind is TWithRest(_, rest, _) then out .= push(rest.text)
+  out
+
+/// The names of the parameters of a function, "" for
+/// a pattern.
+pub fn paramNames(f: FnDecl): List<Str> =
+  f.params.items.map(p => match p
+    PlainParam(_, name, _, _, _, _, _) => name.text
+    _ => "")
+
+// The type of a local function, and the needs that it
+// writes. Its type has none: they are worked out from
+// its body, as those of a private function.
+fn localFnTy(bx: BX, ev: !Env, f: FnDecl): (Ty, List<Ty>) =
+  let saved = ev.tvs
+  ev.tvs = ev.tvs + tvsOf(f, ev.fi)
+  var ps: List<Ty> = []
+  for p in f.params.items
+    match p
+      PlainParam(pr, name, rest, type, typeAt, def, defAt) =>
+        let t = if type is Some(x) then resolveTy(bx, !ev, x) else YHole
+        // a pack is passed on whole, any other rest is a list
+        ps .= push(if rest and not packParams(ev, [t]) then listOf(bx, t)
+          else t)
+      _ => ps .= push(YHole)
+  let r = if f.result is Some(t) then resolveTy(bx, !ev, t) else YUnit
+  // the row of its exits, for the calls; its
+  // messages are given where the function is checked
+  var db = bx.db
+  db.diags = []
+  let row = if f.exits.items.isEmpty then emptyRow()
+    else rowOf(!db, RC(ev.fi, ev.tvs), f.exits, Needs(-1, []))
+  let needs: List<Ty> = if f.needs.items.isEmpty then []
+    else rowOf(!db, RC(ev.fi, ev.tvs), Exits(-1, []), f.needs).needs
+  ev.tvs = saved
+  (YFn(ps, r, row, true, false), needs)
+
+/// The type variables a function declares.
+pub fn tvsOf(f: FnDecl, fi: Int): List<TV> =
+  let (tvs, arrow) = fnTvars(f, fi)
+  tvs
+
+/// A block: its local functions are seen
+/// from its first line; its last line gives
+/// its value.
+pub fn blockB(bx: BX, ev: !Env, b0: Block, want: Want): CBlock =
+  let mark = scopeMark(ev)
+  // a function for each set of defaults that a call
+  // of a local function uses
+  var badDflts: List<(Int, Str)> = []
+  let b = withFilled(b0, !badDflts)
+  for (at, text) in badDflts
+    bmsg(!ev, at, "B17", text)
+  // the `with` lines of the block cover it to its
+  // end
+  let xs0 = ev.xr.stack.size
+  let lfns = localFns(bx, !ev, b)
+  ev.blockFns .= push(lfns)
+  for lf in lfns
+    ev.locals .= push(lf)
+  ev.depth += 1
+  let isObj = blockHasClauses(b)
+  if isObj then
+    ev.objTy .= push(objectWant(want))
+    ev.objHas .= push(clausesOf(!ev, b))
+    // the clauses of one object capture once
+    ev.ur.objGroup .= push(b.range.start)
+  let n = b.stmts.size
+  var last: Ty = YUnit
+  var lastIsValue = false
+  var stmts: List<CStmt> = []
+  var taken: List<YExit> = []
+  for (i, s) in b.stmts.indexed
+    let isLast = i == n - 1
+    let w: Want = if isLast and not isObj then want else Discard("B09")
+    let smark = ev.slots.size
+    ev.line .= push(i)
+    // `on` lines after a statement handle the exits
+    // its block takes: a frame around it
+    var after: List<OnClause> = []
+    var j = i + 1
+    var more = true
+    while more and j < n
+      match b.stmts[j].kind
+        SOnClause(c) =>
+          if c.name.text != "bug" then after .= push(c)
+          j += 1
+        _ => more = false
+    let isOn = s.kind is SOnClause(_)
+    let xon = if after.isEmpty or isOn then -1
+      else xOpen(!ev, 2, s.range.start)
+    let cmark = ev.capExits.size
+    let omark = ev.exitOut.size
+    if isOn then ev.stmtExits = taken
+    let so = stmtB(bx, !ev, s, w)
+    if xon >= 0 then
+      // the exits it takes, with their values' types;
+      // those handled do not leave the block
+      taken = ev.capExits.drop(cmark)
+      let handled = after.map(c => c.name.text)
+      ev.capExits = ev.capExits.take(cmark)
+        + taken.filter(x => not handled.has(x.name))
+      exitsTaken(!ev, omark, handled)
+      xOnClauses(bx, !ev, xon, after, taken)
+      xClose(!ev, xon)
+    // cleanup is pending on the lines after a
+    // `use` or a `defer`, to the block's end (X20)
+    match s.kind
+      SUse(_, _) => xPending(!ev, "use", s.range.start)
+      SDefer(_) => xPending(!ev, "defer", s.range.start)
+      SWith(_, _, None, _) =>
+        if so.stmt.kind is SKWith(_, pc, _) then
+          if ownedOf(bx, ev, pc.ty) is Some(_) then
+            xPending(!ev, "with", s.range.start)
+      _ => ()
+    var t = so.ty
+    stmts .= push(so.stmt)
+    // a line that never ends ends the path
+    if isNever(bx, ev, t) then uEnd(!ev, 0, s.range.start)
+    ev.line = ev.line.take(ev.line.size - 1)
+    if ev.lambdaRes.isEmpty then
+      endStmt(bx, !ev, smark, t, s.range.start,
+        open: isLast and w is Found and isValueStmt(s))
+      t = zonk(ev, t)
+    if isLast then
+      last = t
+      lastIsValue = isValueStmt(s)
+  if not lfns.isEmpty then checkLocalUses(bx, !ev, lfns, ev.depth)
+  xCloseTo(!ev, xs0)
+  ev.ur.pend = ev.ur.pend.filter(d => d.0 < ev.depth)
+  ev.depth -= 1
+  ev.blockFns = ev.blockFns.take(ev.blockFns.size - 1)
+  leaveScope(!ev, mark)
+  if isObj then
+    let ot = ev.objTy[ev.objTy.size - 1]
+    ev.ur.objGroup = ev.ur.objGroup.take(ev.ur.objGroup.size - 1)
+    objectEnd(bx, !ev, b, ot)
+    ev.objTy = ev.objTy.take(ev.objTy.size - 1)
+    ev.objHas = ev.objHas.take(ev.objHas.size - 1)
+    return CBlock(b.range, stmts, ot)
+  if n == 0 or not lastIsValue then
+    return CBlock(b.range, stmts, unitIn(bx, !ev, b.range, want))
+  CBlock(b.range, stmts, last)
+
+fn blockHasClauses(b: Block): Bool =
+  for s in b.stmts
+    match s.kind
+      SClause(_) => return true
+      SDelegate(_) => return true
+      _ => ()
+  false
+
+fn objectWant(want: Want): Ty =
+  match want
+    Checked(t) => t
+    _ => YHole
+
+// B25: a call that may run a local function before
+// its line, directly or through other local
+// functions.
+fn checkLocalUses(bx: BX, ev: !Env, lfns: List<Local>, d: Int) =
+  var lineOf: Map<Str, Int> = [:]
+  for lf in lfns
+    lineOf = lineOf with [lfKey(lf): lf.line]
+  var keep: List<LUse> = []
+  for u in ev.lfUses
+    if u.depth != d then
+      keep .= push(u)
+      continue
+    var seen: Set<Str> = Set([])
+    var todo = [u.key]
+    var bad = ""
+    while not todo.isEmpty and bad == ""
+      let k = todo[todo.size - 1]
+      todo = todo.take(todo.size - 1)
+      if seen.has(k) then continue
+      seen = seen.add(k)
+      let j = lineOf.get(k) orelse -1
+      if j > u.line then bad = k
+      for nk in ev.lfEdges.get(k) orelse []
+        todo .= push(nk)
+    if bad != "" then
+      let name = bad.split(":")[1]
+      bmsg(!ev, u.at, "B25", "this call may run the local function "
+        + "{q(name)} before its line: move the call below it")
+  ev.lfUses = keep
+  var edges: Map<Str, List<Str>> = [:]
+  for k in ev.lfEdges.keys
+    if not lineOf.has(k) then
+      edges = edges with [k: ev.lfEdges.get(k) orelse []]
+  ev.lfEdges = edges
+
+fn unitIn(bx: BX, ev: !Env, r: Range, want: Want): Ty =
+  match want
+    Checked(t) =>
+      if not isUnitTy(ev, t) and not isHoleTy(ev, t) then
+        fitTo(bx, !ev, YUnit, t, r.end)
+      YUnit
+    _ => YUnit
+
+fn isValueStmt(s: Stmt): Bool =
+  match s.kind
+    SExpr(_) => true
+    SWith(_, _, body, _) => body is Some(_)
+    SAnnotated(_, inner) => isValueStmt(inner)
+    _ => false
+
+fn sout(s: Stmt, k: CStmtKind, t: Ty): SOut = SOut(CStmt(s.range, k), t)
+
+/// A statement.
+pub fn stmtB(bx: BX, ev: !Env, s: Stmt, want: Want): SOut =
+  match s.kind
+    SExpr(e) =>
+      match want
+        Discard(rule) =>
+          ev.lastCall = -1
+          let c = exprB(bx, !ev, e, want)
+          dropped(bx, !ev, e, c.ty, rule)
+          sout(s, SKExpr(c), YUnit)
+        _ =>
+          let c = exprB(bx, !ev, e, want)
+          sout(s, SKExpr(c), c.ty)
+    SLet(pat, type, typeAt, value) =>
+      let shot = oneShotInit(ev, value)
+      let c = letB(bx, !ev, s.range, pat, type, value)
+      if shot != "" then
+        if pat.kind is PName(name) then
+          if findLocal(ev, name.text) is Some(l) then
+            ev.oneShot .= push((l.uid, shot))
+      sout(s, c, YUnit)
+    SVar(name, type, typeAt, value) =>
+      var c = holeNode(value.range)
+      if type is Some(tt) then
+        let t = resolveTy(bx, !ev, tt)
+        c = exprB(bx, !ev, value, Checked(t))
+        c = c with (ty: t)
+      else
+        // another function may be stored later, so its
+        // type says what a call of it does
+        c = exprB(bx, !ev, bareFn(value), Found)
+        xItem(bx, !ev, c, c.ty, 5)
+      uWhat(!ev, value, "into {q(name.text)}")
+      uResourceBound(bx, !ev, c.ty, "`var`", value.range.start)
+      bind(!ev, name.text, c.ty, 1, name.range.start)
+      sout(s, SKVar(name.text, c.ty, c), YUnit)
+    SUse(pat, value) =>
+      let c = exprB(bx, !ev, value, Found)
+      match pat.kind
+        PName(name) => uWhat(!ev, value, "into {q(name.text)}")
+        _ => uWhat(!ev, value, "into the `use` pattern")
+      // each name it binds is a `use` binding
+      let z = zonk(ev, c.ty)
+      if not isHoleTy(ev, c.ty) and not hasHole(z)
+          and uKindOf(bx, ev, c.ty) != 2 then
+        bmsg(!ev, value.range.start, "U19", "`use` binds a resource, which "
+          + "it closes, and {q(showTy(bx, ev, c.ty))} is not one: bind it "
+          + "with `let` or `var`")
+      let u0 = uCount(ev)
+      let cp = bindPat(bx, !ev, pat, c.ty, false)
+      uUseLines(!ev, u0)
+      uEv(!ev, UEv(52, at: s.range.start))
+      uPend(!ev, ev.depth, "use")
+      sout(s, SKUse(cp, c), YUnit)
+    SDefer(e) =>
+      // cleanup code has no exits: they get X09 and
+      // go no further
+      let xf = xOpen(!ev, 9, s.range.start)
+      xSet(!ev, xf, xFrame(ev, xf) with (allExits: true))
+      // the block runs at the way out; a pending
+      // `defer` is what `become` looks for
+      uPend(!ev, ev.depth, "defer")
+      uEv(!ev, UEv(51, at: s.range.start))
+      uLam(!ev, 7, -1, YHole, "a `defer` block", s.range.start)
+      ev.defers .= push((ev.loops, ev.lambdaRes.size))
+      match e.kind
+        EBraces(params, single, body) =>
+          let b = blockB(bx, !ev, body, Discard("B09"))
+          ev.defers = ev.defers.take(ev.defers.size - 1)
+          xClose(!ev, xf)
+          uLamClose(!ev, s.range.end)
+          return sout(s, SKForm("defer", [], [b]), YUnit)
+        _ => ()
+      let c = exprB(bx, !ev, e, Discard("B09"))
+      dropped(bx, !ev, e, c.ty, "B09")
+      ev.defers = ev.defers.take(ev.defers.size - 1)
+      xClose(!ev, xf)
+      uLamClose(!ev, s.range.end)
+      sout(s, SKForm("defer", [c], []), YUnit)
+    SWith(effect, provider, body, bodyAt) =>
+      let et = resolveTy(bx, !ev, effect)
+      let er = outerRef(bx.db, et)
+      if er >= 0 and bx.db.entries[er].what == WCodata then
+        bmsg(!ev, effect.range.start, "B31", "`with` installs effects "
+          + "only, and {q(bx.db.entries[er].name)} is an interface with "
+          + "givens: a given is found by type, never by scope")
+        let pc = exprB(bx, !ev, provider, Found)
+        if body is Some(b) then
+          let cb = blockB(bx, !ev, b, want)
+          return sout(s, SKWith(et, pc, Some(cb)), cb.ty)
+        return sout(s, SKWith(et, pc, None), YUnit)
+      if er >= 0 and bx.db.entries[er].what != WEffect then
+        let e = bx.db.entries[er]
+        bmsg(!ev, effect.range.start, "B31", "`with` installs effects "
+          + "only, and {q(e.name)} is a data type")
+      if er < 0 and not isHoleTy(ev, et) then
+        // which effect it is, is not known while the
+        // program runs: nothing would be installed
+        bmsg(!ev, effect.range.start, "B31", "`with` installs an effect by "
+          + "its name, and {q(showTy(bx, ev, et))} names none: "
+          + "write the `with` where the effect is known")
+      let pc = exprB(bx, !ev, provider, Found)
+      // `with` takes a `resource E` over, and closes
+      // it after the lines it covers, as `use` does
+      let owned = ownedOf(bx, ev, pc.ty)
+      if owned is Some(oe) then
+        providerFits(bx, !ev, oe, et, provider.range.start)
+        uWhat(!ev, provider, "into the `with`")
+        uPend(!ev, ev.depth, "use")
+      else providerFits(bx, !ev, pc.ty, et, provider.range.start)
+      // `with E = p` removes E from the lines it
+      // covers; p stands outside
+      let xf = xOpen(!ev, 5, s.range.start)
+      xSet(!ev, xf, xFrame(ev, xf) with (effects: [et]))
+      if body is Some(b) then
+        uPend(!ev, ev.depth + 1, "with")
+        if owned is Some(_) then xPending(!ev, "with", s.range.start)
+        let cb = blockB(bx, !ev, b, want)
+        xClose(!ev, xf)
+        return sout(s, SKWith(et, pc, Some(cb)), cb.ty)
+      uPend(!ev, ev.depth, "with")
+      sout(s, SKWith(et, pc, None), YUnit)
+    SFn(f) => sout(s, localFnBody(bx, !ev, f), YUnit)
+    SClause(c) =>
+      // its exits leave the call of the clause, not the
+      // function that makes the object
+      let (cmark, omark) = (ev.capExits.size, ev.exitOut.size)
+      let cc = objClause(bx, !ev, c)
+      ev.capExits = ev.capExits.take(cmark)
+      ev.exitOut = ev.exitOut.take(omark)
+      sout(s, SKClause(cc), YUnit)
+    SDelegate(e) =>
+      let ot = if ev.objTy.isEmpty then YHole
+        else ev.objTy[ev.objTy.size - 1]
+      match e.kind
+        ECall(callee, args, hasArgs, blocks) =>
+          if args.size == 1 then
+            match args[0]
+              Named(ar, an, x) =>
+                if an.text == "self" then
+                  forwardsAll(!ev)
+                  let cc = exprB(bx, !ev, callee, Checked(ot))
+                  if not isSelfName(x) then
+                    bmsg(!ev, x.range.start, "B17", "only `self` is passed "
+                      + "as `self`")
+                  return sout(s, SKForm("delegate self", [cc], []), YUnit)
+              _ => ()
+        _ => ()
+      let c = delegateB(bx, !ev, e, ot)
+      sout(s, SKForm("delegate", [c], []), YUnit)
+    SOnClause(c) =>
+      let mark = scopeMark(ev)
+      if c.name.text == "bug" then
+        bind(!ev, "restart", neverTy(bx), 0, c.range.start)
+      var cw: Want = Discard("B09")
+      if c.name.text == "bug" and not ev.supRes.isEmpty then
+        let r = ev.supRes[ev.supRes.size - 1]
+        if not isUnitTy(ev, r) then cw = Checked(r)
+      // the clause is a way of its own
+      uOpen(!ev, 10, c.range.start)
+      uOpen(!ev, 11, c.range.start)
+      // `on bug(b)`: the payload is a `Bug`
+      let pt = if c.name.text == "bug" then coreTy(bx, "Bug")
+        else onValueTy(bx, !ev, c, ev.stmtExits)
+      let oc = onClauseC(bx, !ev, c, pt, cw)
+      uOpen(!ev, 11, c.range.start)
+      uOpen(!ev, 12, c.range.start)
+      leaveScope(!ev, mark)
+      sout(s, SKOn(oc), YUnit)
+    SScope(name, body) =>
+      let mark = scopeMark(ev)
+      bind(!ev, name.text, coreTy(bx, "Scope"), 0, name.range.start)
+      uPend(!ev, ev.depth + 1, "scope")
+      // a statement: a value of its last line is one
+      // that nothing takes
+      let b = blockB(bx, !ev, body, Discard("B09"))
+      leaveScope(!ev, mark)
+      sout(s, SKForm("scope " + name.text, [], [b]), b.ty)
+    SStmtCall(name, arg) =>
+      sout(s, SKExpr(stmtCallB(bx, !ev, s.range, name, arg)), YUnit)
+    SAssign(op, target, value) => sout(s, assignB(bx, !ev, s.range, op,
+      target, value), YUnit)
+    SAnnotated(annots, inner) =>
+      if inner.kind is SFn(f) and annotList(annots).has("inline") then
+        localInline(!ev, f.name.text, f.name.range.start)
+      if inner.kind is SFn(f) and annotList(annots).has("total") then
+        bmsg(!ev, f.name.range.start, "B40", "{q(f.name.text)} is a local "
+          + "function: mark the function around it `@total`, which looks "
+          + "at its local functions too")
+      let done = stmtB(bx, !ev, inner, want)
+      if inner.kind is SVar(_, _, _, _) and annotList(annots).has("inplace")
+          then uInplace(!ev)
+      done
+    SBroken => sout(s, SKHole, YUnit)
+
+/// The effect of a provider that owns, as
+/// `resource E`.
+pub fn ownedOf(bx: BX, ev: Env, t: Ty): Option<Ty> =
+  ownedInner(bx.db, expand(bx.db, stripMarks(headOfTy(ev, t))))
+
+/// Whether a provider fits the effect `with`
+/// installs: the effect itself, or a function
+/// or block that gives it.
+pub fn providerFits(bx: BX, ev: !Env, pt: Ty, et: Ty, at: Int) =
+  if isHoleTy(ev, pt) or hasHole(et) then return
+  if tryUnify(bx, !ev, pt, et) then return
+  match expand(bx.db, headOfTy(ev, pt))
+    YFn(ps, r, row, k, u) =>
+      if tryUnify(bx, !ev, r, et) then return
+    YBlock(r, row, k, u) =>
+      if tryUnify(bx, !ev, r, et) then return
+    _ => ()
+  bmsg(!ev, at, "B01", "the provider has the type "
+    + "{q(showTy(bx, ev, pt))}, and `with` installs "
+    + "{q(showTy(bx, ev, et))}")
+
+fn hasOrElse(e: Expr): Bool =
+  match e.kind
+    EOrElse(_, _, _) => true
+    EOn(subject, _) => hasOrElse(subject)
+    _ => false
+
+fn exprHasClauses(e: Expr): Bool =
+  match e.kind
+    EOn(_, _) => true
+    EOrElse(_, _, _) => true
+    _ => false
+
+fn letB(bx: BX, ev: !Env, r: Range, pat: Pat, type: Option<Type>,
+        written: Expr): CStmtKind =
+  let value = bareFn(written)
+  var c = holeNode(value.range)
+  var t: Ty = YHole
+  if type is Some(tt) then
+    t = resolveTy(bx, !ev, tt)
+    c = exprB(bx, !ev, value, Checked(t))
+  else
+    var w: Want = Found
+    if pat.kind is PWild and exprHasClauses(value) then w = Discard("")
+    // the `orelse` of a `let` whose pattern can
+    // fail has something to handle
+    ev.xr.letFail = not xTakesAll(pat) and value.kind is EOrElse(_, _, _)
+    ev.xr.lastLam = -1
+    ev.xr.lastFn = -1
+    ev.xr.carry = -1
+    c = exprB(bx, !ev, value, w)
+    ev.xr.letFail = false
+    t = c.ty
+  // the value moves into the binding
+  match pat.kind
+    PName(name) => uWhat(!ev, value, "into {q(name.text)}")
+    _ => uWhat(!ev, value, "into the pattern")
+  uResourceBound(bx, !ev, t, "`let`", value.range.start)
+  // `let g = f`: a call of `g` is one of `f`
+  let other: Option<Local> = match c.kind
+    KLocal(n) => if type is None then findLocal(ev, n) else None
+    _ => None
+  let known = c.kind is KLambda(_, _, _) or c.kind is KEntry(_)
+    or c.kind is KLocal(_)
+  if type is None and not known then xItem(bx, !ev, c, t, 5)
+  match pat.kind
+    PName(name) =>
+      bind(!ev, name.text, t, 0, name.range.start)
+      if isSlice(t) and value.kind is EUnary("&", _) then uViews(!ev, value)
+      if other is Some(l) then
+        let k = ev.locals.size - 1
+        ev.locals[k] = ev.locals[k] with (frame: l.frame, pidx: l.pidx)
+        xClaim(!ev, value.range.start)
+      // a lambda bound to a name is a local
+      // function: a call of it brings its sets
+      if (isLambdaExpr(value) or isCaptureValue(value))
+          and ev.xr.lastLam >= 0 and type is None then
+        let k = ev.locals.size - 1
+        if k >= 0 then
+          ev.locals = ev.locals with [k: ev.locals[k] with (
+            frame: ev.xr.lastLam)]
+        xClaim(!ev, value.range.start)
+      else if c.kind is KEntry(_) and ev.xr.lastFn >= 0
+          and type is None then
+        // `let f = Money.add`, the same
+        let k = ev.locals.size - 1
+        if k >= 0 then
+          ev.locals = ev.locals with [k: ev.locals[k] with (
+            frame: ev.xr.lastFn)]
+        xClaim(!ev, value.range.start)
+      else if ev.xr.carry >= 0 and type is None
+          and value.kind is ECall(_, _, _, _) then
+        // `let v = lazy { ... }`: the value carries
+        // the block's row, and `get` brings it
+        let k = ev.locals.size - 1
+        if k >= 0 then
+          ev.locals = ev.locals with [k: ev.locals[k] with (
+            frame: ev.xr.carry)]
+      SKLet(CPat(pat.range, t, PKName(name.text)), c)
+    PWild => SKLet(CPat(pat.range, t, PKWild), c)
+    _ =>
+      let u0 = uCount(ev)
+      let cp = bindPat(bx, !ev, pat, t, false)
+      if isSplit(bx, c) then uEv(!ev, UEv(76, a: u0, b: uCount(ev)))
+      if canFail(bx, ev, pat, t) and not hasOrElse(value) then
+        bmsg(!ev, pat.range.start, "B08", "this pattern can fail, so the "
+          + "`let` needs an `orelse` that leaves the block")
+      SKLet(cp, c)
+
+// Whether a value is a call of core's `split` of a
+// slice.
+fn isSplit(bx: BX, c: CExpr): Bool =
+  if c.ref < 0 or c.ref >= bx.db.entries.size then return false
+  let e = bx.db.entries[c.ref]
+  match c.kind
+    KCall(_, _, _) =>
+      e.module == 0 and e.name == "split" and not e.params.isEmpty
+        and isSlice(e.params[0].ty)
+    _ => false
+
+fn stmtCallB(bx: BX, ev: !Env, r: Range, name: Ident, arg: Expr): CExpr =
+  let fns = scopeFns(bx, ev, name.text)
+  if fns.isEmpty then
+    if not isMissingName(bx, ev, name.text) then
+      bmsg(!ev, name.range.start, "B03", "no function {q(name.text)} is "
+        + "known here")
+    let c = exprB(bx, !ev, arg, Found)
+    return node(r, YUnit, KCall(None, [c], [0]))
+  let sig = sigOf(bx, fns[0])
+  let inst = instSig(bx, !ev, sig, name.range.start)
+  yieldsOfCall(bx, !ev, sig, inst)
+  // a statement call takes the exits and needs of
+  // its function, as any call
+  xCallUse(bx, !ev, sig, inst, [], [], name.range.start)
+  noteExits(!ev, YRow(inst.exits, [], []))
+  if inst.params.isEmpty then
+    let c = exprB(bx, !ev, arg, Found)
+    return CExpr(r, YUnit, KCall(None, [c], [-1]), ref: fns[0])
+  var pt = inst.params[0].ty
+  match expand(bx.db, pt)
+    YNamed(ref, args, arrow, row) =>
+      if bx.db.entries[ref].name == "Code" and args.size == 1 then
+        pt = args[0]
+    _ => ()
+  let c = exprB(bx, !ev, arg, Checked(pt))
+  if ev.yields.isEmpty and sig.kind == 2 and sig.name == "yield"
+      and not inst.slots.isEmpty then
+    ev.yieldOut .= push(zonk(ev, inst.slots[0]))
+  var gs: List<CGiven> = []
+  for n in inst.needs
+    gs .= push(solveGoal(bx, !ev, n, name.range.start, true, 0))
+  useEntry(bx, !ev, r.start, fns[0])
+  CExpr(r, YUnit, KCall(None, [c], [0]), ref: fns[0], tys: inst.slots,
+    givens: gs)
+
+// The place an assignment writes (B27). `read` when it is
+// read too, for the place inside it that is written.
+// `free` on the way to an array whose item is written:
+// its root need not be a `var`.
+fn placeB(bx: BX, ev: !Env, e: Expr, read: Bool = false,
+          free: Bool = false): CExpr =
+  match e.kind
+    EName(name) =>
+      if findLocal(ev, name.text) is Some(l) then
+        if not free and l.kind != 1 and l.kind != 3 then
+          bmsg(!ev, e.range.start, "B27", "{q(name.text)} is not a `var` "
+            + "or an in-out parameter, so it cannot be assigned")
+        return node(e.range, l.ty, KLocal(name.text))
+      let v = valueEntry(bx, ev, name.text)
+      if v >= 0 then
+        if bx.db.entries[v].what != WVar then
+          bmsg(!ev, e.range.start, "B27", "{q(name.text)} is a module "
+            + "`let`, so it cannot be assigned")
+        return CExpr(e.range, valueTy(bx, v), KEntry(name.text), ref: v)
+      if isMissingName(bx, ev, name.text) then return holeNode(e.range)
+      bmsg(!ev, e.range.start, "B02", "no name {q(name.text)} is known "
+        + "here")
+      holeNode(e.range)
+    EDot(dotAt, recv, name, targs, targsAt) =>
+      let rc = placeB(bx, !ev, recv, true, free: free)
+      if isHoleTy(ev, rc.ty) then return node(e.range, YHole, KField(rc,
+        name.text))
+      let (kind, ft) = fieldOf(bx, ev, rc.ty, name.text)
+      if kind == "ok" then return node(e.range, ft, KField(rc, name.text))
+      bmsg(!ev, name.range.start, "B12", "the type "
+        + "{q(showTy(bx, ev, rc.ty))} has no field {q(name.text)} that "
+        + "every case has")
+      node(e.range, YHole, KField(rc, name.text))
+    EIndex(at, recv, index) =>
+      let cc = if free then placeB(bx, !ev, recv, true, free: true)
+        else match itemsOf(bx, !ev, recv)
+          Some(c) => c
+          None => placeB(bx, !ev, recv, true)
+      let kc = exprB(bx, !ev, index, Found)
+      if isHoleTy(ev, cc.ty) or isHoleTy(ev, kc.ty) then
+        return node(e.range, YHole, KIndex(cc, kc))
+      let iface = bx.ifaces.get("IndexStore") orelse -1
+      if iface < 0 then return node(e.range, YHole, KIndex(cc, kc))
+      if numericOf(ev, kc.ty) > 0 then
+        let _ = unifyB(bx, !ev, kc.ty, bx.intTy)
+      let v = newSlot(!ev, e.range.start, "the value of `[]`")
+      let tp = plainKey(bx, ev, cc.ty)
+      let g = syntaxGoal(bx, !ev, YNamed(iface, [tp, kc.ty, v], 2,
+        emptyRow()), e.range.start, true, 0)
+      // a place is read too, to store into the place
+      // around it or for `+=`: for core, the given of
+      // `Index` after the store's
+      var gs = [g]
+      let ix = bx.ifaces.get("Index") orelse -1
+      if g.how != "?" and ix >= 0 then
+        let gi = syntaxGoal(bx, !ev, YNamed(ix, [tp, kc.ty, v], 2,
+          emptyRow()), e.range.start, read, 0)
+        if gi.how != "?" and gi.how != "" then gs .= push(gi)
+      CExpr(e.range, if g.how == "?" then YHole else v, KIndex(cc, kc),
+        givens: gs)
+    EParen(inner) => placeB(bx, !ev, inner, read, free: free)
+    ETuple(_) =>
+      bmsg(!ev, e.range.start, "B27", "an assignment changes one place, and "
+        + "this is a tuple: take the value apart with `let`, and assign "
+        + "each name in a line of its own")
+      holeNode(e.range)
+    // the root of a key path, as `.tags[0]`
+    EDotSelf => exprB(bx, !ev, e, Found)
+    _ =>
+      bmsg(!ev, e.range.start, "B27", "only a variable, a field of one or "
+        + "an item of one can be assigned")
+      holeNode(e.range)
+
+// The array or the slice whose item is written.
+// The items of both change in place, so the way to
+// it need not be a `var`: a name, or fields and
+// indexes of one, as `m.head` with `m: &Mem`.
+fn itemsOf(bx: BX, ev: !Env, e: Expr): Option<CExpr> =
+  if sliceName(ev, e) is Some(c) then return Some(c)
+  let root = uRootName(e)
+  let fixed = match findLocal(ev, root)
+    Some(l) => l.kind != 1 and l.kind != 3
+    None => false
+  if not fixed or not isPath(e) then return None
+  var probe = ev
+  let t = placeB(bx, !probe, e, true, free: true).ty
+  if not holdsItems(bx, ev, t) then return None
+  Some(placeB(bx, !ev, e, true, free: true))
+
+// Whether a type is an array or a slice.
+fn holdsItems(bx: BX, ev: Env, t: Ty): Bool =
+  match headOfTy(ev, stripMarks(headOfTy(ev, t)))
+    YSlice(_) => true
+    YNamed(ref, _, _, _) =>
+      ref >= 0 and bx.db.entries[ref].name == "Array"
+        and bx.db.entries[ref].module == 0
+    _ => false
+
+// A name with fields and indexes after it.
+fn isPath(e: Expr): Bool =
+  match e.kind
+    EName(_) => true
+    EParen(inner) => isPath(inner)
+    EDot(_, recv, _, _, _) => isPath(recv)
+    EIndex(_, recv, _) => isPath(recv)
+    _ => false
+
+// A name of a slice: its items are written through
+// it, so it need not be a `var`.
+fn sliceName(ev: Env, e: Expr): Option<CExpr> =
+  match e.kind
+    EName(name) =>
+      if findLocal(ev, name.text) is Some(l) then
+        if headOfTy(ev, l.ty) is YSlice(_) then
+          return Some(node(e.range, l.ty, KLocal(name.text)))
+      None
+    EParen(inner) => sliceName(ev, inner)
+    _ => None
+
+fn assignB(bx: BX, ev: !Env, r: Range, op: Str, target: Expr,
+           value: Expr): CStmtKind =
+  let pc = placeB(bx, !ev, target)
+  let pt = pc.ty
+  // the root of the place is read, unless the
+  // place is the name alone and `=` gives it anew
+  let root = uRootName(target)
+  let rl = if root == "" then None else findLocal(ev, root)
+  let whole = op == "=" and uIsName(target)
+  uChange(!ev, target)
+  if rl is Some(l) and not whole then uUseKeep(!ev, l, target.range.start)
+  if op == "=" then
+    let vc = exprB(bx, !ev, value, Checked(pt))
+    uWhat(!ev, value, "into {q(root)}")
+    if rl is Some(l) then uAssign(!ev, l, target.range.start)
+    return SKAssign(op, pc, vc)
+  if op == ".=" then
+    ev.dotSelf .= push(pt)
+    let c = exprB(bx, !ev, value, Checked(pt))
+    ev.dotSelf = ev.dotSelf.take(ev.dotSelf.size - 1)
+    if rl is Some(l) then uAssign(!ev, l, target.range.start)
+    return SKAssign(op, pc, c)
+  let bop = op[0..op.byteSize - 1]
+  if isHoleTy(ev, pt) then
+    return SKAssign(op, pc, exprB(bx, !ev, value, Found))
+  var listLit = false
+  match value.kind
+    EList(_) => listLit = listElemOf(bx, ev, pt) is Some(_)
+    _ => ()
+  var vw: Want = if listLit then Checked(pt) else Found
+  let iface = bx.ifaces.get(operatorInterface(bop)) orelse -1
+  if isNumLit(value) then
+    vw = Checked(if iface < 0 then pt
+      else litBeside(bx, !ev, iface, pt, false, isFloatLit(value), bop,
+        r.start))
+  let vc = exprB(bx, !ev, value, vw)
+  let (res, gs) = arithGoal(bx, !ev, bop, pt, vc.ty, r.start)
+  if not isHoleTy(ev, res) then fitTo(bx, !ev, res, pt, r.start)
+  // `x += e` is `x = x + e`, the operator with its
+  // given
+  SKAssign(op, pc, CExpr(vc.range, res, KOp(bop, [pc, vc]), givens: gs))
+
+fn localFnBody(bx: BX, ev: !Env, f: FnDecl): CStmtKind =
+  for x in f.exits.items
+    if not x.rest and reservedExit(x.name.text) then
+      bmsg(!ev, x.name.range.start, "R22", reservedExitText(x.name.text))
+  if f.body is None then return SKHole
+  let mark = scopeMark(ev)
+  // a local function is borrowed while it is only
+  // called
+  uLam(!ev, 0, -1, YHole, "a local function", f.range.start,
+    name: f.name.text, own: f.name.range.start)
+  let was = uFrame(!ev, false)
+  if not ev.blockFns.isEmpty then
+    for lf in ev.blockFns[ev.blockFns.size - 1]
+      if findLocal(ev, lf.name) is None then ev.locals .= push(lf)
+  let savedTvs = ev.tvs
+  ev.tvs = ev.tvs + tvsOf(f, ev.fi)
+  for v in tvsOf(f, ev.fi)
+    if v.isConst then
+      bmsg(!ev, v.at, "V04", "a local function has no `const` parameter: "
+        + "{q(v.name)} belongs to a function of the module")
+  var res = YUnit
+  if f.result is Some(t) then res = resolveTy(bx, !ev, t)
+  var cps: List<CParam> = []
+  for p in f.params.items
+    match p
+      PlainParam(pr, name, rest, type, typeAt, def, defAt) =>
+        var t = if type is Some(tt) then resolveTy(bx, !ev, tt) else YHole
+        var kind = 2
+        match t
+          YInOut(inner) =>
+            t = inner
+            kind = 3
+          _ => ()
+        if rest then t = listOf(bx, t)
+        // the tree keeps an in-out parameter's mark
+        let ct = if kind == 3 then YInOut(t) else t
+        cps .= push(CParam(name.text, ct, name.range.start))
+        bind(!ev, name.text, t, kind, name.range.start)
+      PatternParam(pr, pat) =>
+        let cp = bindPat(bx, !ev, pat, YHole, false)
+        cps .= push(CParam("", YHole, pr.start, pat: Some(cp)))
+  ev.lambdaRes .= push(res)
+  ev.loopBase .= push(ev.loops)
+  let self = findLocal(ev, f.name.text)
+  if self is Some(l) then ev.fnStack .= push(l)
+  let xf = if self is Some(l) then l.frame else -1
+  xReopen(!ev, xf)
+  let w: Want = if f.result is Some(_) then Checked(res)
+    else Discard("B16")
+  let body = f.body.get orelse Block(f.range, [])
+  let cmark = ev.capExits.size
+  let b = blockB(bx, !ev, body, w)
+  if ev.capExits.size > cmark then
+    ev.frameExits .= push((xf, xOnce(bx.db, ev.capExits.drop(cmark))))
+  uFrameEnd(!ev, was)
+  uLamClose(!ev, f.range.end)
+  if xf >= 0 then xClose(!ev, xf)
+  if self is Some(_) then ev.fnStack = ev.fnStack.take(ev.fnStack.size - 1)
+  ev.lambdaRes = ev.lambdaRes.take(ev.lambdaRes.size - 1)
+  ev.loopBase = ev.loopBase.take(ev.loopBase.size - 1)
+  ev.tvs = savedTvs
+  leaveScope(!ev, mark)
+  SKFn(f.name.text, cps, b)
+
+// ---- objects and givens with clauses ----
+
+// `..p` in an object. One of type `resource E`
+// takes over a `resource E`, or passes on to an E.
+fn delegateB(bx: BX, ev: !Env, e: Expr, ot: Ty): CExpr =
+  // a name is captured, as by a clause, so that the
+  // clauses may use it too
+  let named = e.kind is EName(_)
+  let inner = ownedOf(bx, ev, ot).get orelse
+    let own = named and uKindOf(bx, ev, ot) > 0
+    if own then uClauseOpen(!ev, ot, e.range.start, "..")
+    let c = forwardB(bx, !ev, e, ot)
+    if own then
+      uKeep(!ev, e, 1)
+      uLamClose(!ev, e.range.end)
+    return c
+  forwardsAll(!ev)
+  if named then uClauseOpen(!ev, ot, e.range.start, "..")
+  let c = exprB(bx, !ev, e, Found)
+  if named then
+    uKeep(!ev, e, 1)
+    uLamClose(!ev, e.range.end)
+  if ownedOf(bx, ev, c.ty) is Some(_) then
+    fitTo(bx, !ev, c.ty, ot, e.range.start)
+    if not named then uWhat(!ev, e, "into the object")
+  else fitTo(bx, !ev, c.ty, inner, e.range.start)
+  c
+
+// The object being checked forwards every observation
+// that it does not write.
+fn forwardsAll(ev: !Env) =
+  let top = ev.objHas.size - 1
+  if top >= 0 then ev.objHas[top] = ev.objHas[top] + [".."]
+
+// `..p` in an object of a codata type. An object of
+// another type passes on what both types have.
+fn forwardB(bx: BX, ev: !Env, e: Expr, ot: Ty): CExpr =
+  let (outer, args) = codataOf(bx, ev, ot)
+  // its type is asked in a copy: one of the same type
+  // is checked as any value that is given
+  var probe = ev
+  let c = exprB(bx, !probe, e, Found)
+  let (inner, given) = codataOf(bx, probe, c.ty)
+  let top = ev.objHas.size - 1
+  if outer < 0 or inner < 0 or inner == outer then
+    forwardsAll(!ev)
+    return exprB(bx, !ev, e, Checked(ot))
+  ev = probe
+  uWhat(!ev, e, "into the object")
+  let own = bx.db.entries[inner]
+  var passed = 0
+  for k in bx.db.entries[outer].kids
+    let m = bx.db.entries[k]
+    if m.what != WMember and m.what != WOp then continue
+    let ik = memberNamed(bx, inner, m.name)
+    if ik < 0 then continue
+    passed += 1
+    if top < 0 or ev.objHas[top].has(m.name) then continue
+    ev.objHas[top] = ev.objHas[top] + [m.name]
+    let gap = memberGap(bx, !ev, ik, given, k, args)
+    if gap != "" then
+      bmsg(!ev, e.range.start, "B14", "{q("." + m.name)} of {q(own.name)} "
+        + "cannot be forwarded as that of "
+        + "{q(bx.db.entries[outer].name)}: {gap}. Write a clause for it")
+  if passed == 0 then
+    bmsg(!ev, e.range.start, "B14", "{q(own.name)} has no observation of "
+      + "{q(bx.db.entries[outer].name)}, so this forwards nothing")
+  c
+
+// Why member `f` of the type of an inner object, whose
+// arguments are `fargs`, cannot answer for member `w` of
+// the object around it; "" when it can.
+fn memberGap(bx: BX, ev: !Env, f: Int, fargs: List<Ty>, w: Int,
+             wargs: List<Ty>): Str =
+  let fe = bx.db.entries[f]
+  let we = bx.db.entries[w]
+  if fe.params.any(p => p.name == "self") or we.params.any(p =>
+    p.name == "self") then
+    return "it takes the object over"
+  let other = "the two have different types"
+  if fe.params.size != we.params.size or fe.tvars.size != we.tvars.size
+      or fe.hasResult != we.hasResult then return other
+  for i in 0..fe.tvars.size
+    let a = fe.tvars[i]
+    let b = we.tvars[i]
+    if a.rest != b.rest or a.unique != b.unique or a.pinned != b.pinned
+        or a.isConst != b.isConst or a.rest and a.name != b.name then
+      return other
+  // the inner one's own type variables by the names of
+  // the other's
+  let fnames = plainNames(bx.db.entries[fe.parent].tvars)
+    + plainNames(fe.tvars)
+  let ftys = fargs + plainNames(we.tvars).map(n => YVar(n, false))
+  let wnames = plainNames(bx.db.entries[we.parent].tvars)
+  let inF = (t: Ty) => subst(t, fnames, ftys)
+  let inW = (t: Ty) => subst(t, wnames, wargs)
+  for (i, p) in fe.params.indexed
+    let r = we.params[i]
+    if p.rest != r.rest or not tryUnify(bx, !ev, inF(p.ty), inW(r.ty)) then
+      return other
+  if fe.hasResult and not tryUnify(bx, !ev, inF(fe.result), inW(we.result))
+      then return other
+  let isGiven = (t: Ty) => not isEffectTy(bx.db, expand(bx.db, t))
+  let fgs = fe.row.needs.filter(isGiven)
+  let wgs = we.row.needs.filter(isGiven)
+  if fgs.size != wgs.size or fe.row.rests != we.row.rests
+      or fe.row.exitRests != we.row.exitRests
+      or fe.row.needRests != we.row.needRests then return other
+  for (i, g) in fgs.indexed
+    if not tryUnify(bx, !ev, inF(g), inW(wgs[i])) then return other
+  for x in fe.row.exits
+    let y = we.row.exits.find(y => y.name == x.name)
+      orelse return "it can leave through {q(x.name)}"
+    match (x.ty, y.ty)
+      (Some(a), Some(b)) =>
+        if not tryUnify(bx, !ev, inF(a), inW(b)) then return other
+      (None, None) => ()
+      _ => return other
+  let ft = YFn(fe.params.map(p => inF(p.ty)), inF(fe.result), fe.row, false,
+    false)
+  let wt = YFn(we.params.map(p => inW(p.ty)), inW(we.result), we.row, false,
+    false)
+  let why = rowsGap(bx, ev, ft, wt, false, 0)
+  if why == "" then "" else "it {why}"
+
+fn plainNames(vs: List<TV>): List<Str> =
+  vs.filter(v => not v.rest).map(v => v.name)
+
+/// A provider of E where a `resource E` is
+/// expected: an object that passes every call on
+/// to it, and whose `close` has nothing to do.
+pub fn ownPlain(bx: BX, ev: Env, c: CExpr, want: Ty): CExpr =
+  let inner = ownedOf(bx, ev, want).get orelse return c
+  if c.kind is KHole or isHoleTy(ev, c.ty) or isNever(bx, ev, c.ty)
+      or ownedOf(bx, ev, c.ty) is Some(_) then
+    return c
+  let s = CStmt(c.range, SKForm("delegate", [c], []))
+  CExpr(c.range, want, KBlock(CBlock(c.range, [s], want)))
+
+// The type whose operations an object of type `t`
+// answers: for `resource E`, the effect E.
+fn servedTy(bx: BX, ev: Env, t: Ty): Ty =
+  let z = expand(bx.db, stripMarks(zonk(ev, t)))
+  ownedInner(bx.db, z).get orelse z
+
+fn codataOf(bx: BX, ev: Env, t: Ty): (Int, List<Ty>) =
+  match servedTy(bx, ev, t)
+    YNamed(ref, args, _, _) =>
+      let w = bx.db.entries[ref].what
+      if w == WCodata or w == WEffect then (ref, args) else (-1, [])
+    _ => (-1, [])
+
+fn memberNamed(bx: BX, ref: Int, name: Str): Int =
+  for k in bx.db.entries[ref].kids
+    let ke = bx.db.entries[k]
+    if (ke.what == WMember or ke.what == WOp) and ke.name == name then
+      return k
+  -1
+
+// B58: one clause for each observation or operation.
+pub fn twiceClause(ev: !Env, c: Clause) =
+  bmsg(!ev, c.name.range.start, "B58", "there is a clause for "
+    + "{q("." + clauseName(c))} above: only one can answer")
+
+fn clauseName(c: Clause): Str =
+  let n = c.name.text
+  if n.startsWith(".") then n[1..n.byteSize] else n
+
+fn objClause(bx: BX, ev: !Env, c: Clause): CClause =
+  let ot = if ev.objTy.isEmpty then YHole else ev.objTy[ev.objTy.size - 1]
+  let (ref, args) = codataOf(bx, ev, ot)
+  let mark = scopeMark(ev)
+  uClauseOpen(!ev, ot, c.name.range.start, clauseName(c))
+  var b = CBlock(c.range, [], YHole)
+  var ps: List<CParam> = []
+  var hidden: List<(Str, Ty)> = []
+  var own: List<Str> = []
+  var op = -1
+  if ref < 0 then
+    ps = bindClauseParams(bx, !ev, c, [])
+    ev.selfTy .= push(ot)
+    b = blockB(bx, !ev, c.body, Found)
+    ev.selfTy = ev.selfTy.take(ev.selfTy.size - 1)
+  else
+    let m = memberNamed(bx, ref, clauseName(c))
+    if m < 0 then
+      bmsg(!ev, c.name.range.start, "B13", "{q(bx.db.entries[ref].name)} "
+        + "has no operation {q(clauseName(c))}")
+      ps = bindClauseParams(bx, !ev, c, [])
+      b = blockB(bx, !ev, c.body, Found)
+    else
+      op = m
+      let (mps, mb, mh, vs) = memberClause(bx, !ev, c, ref, args, m,
+        if ownedInner(bx.db, zonk(ev, ot)) is Some(e) then e else ot)
+      ps = mps
+      b = mb
+      hidden = mh
+      own = vs
+  leaveScope(!ev, mark)
+  uLamClose(!ev, c.name.range.start)
+  CClause(c.range, op, clauseName(c), ps, b, hidden: hidden, own: own,
+    nameAt: c.name.range.start)
+
+fn memberClause(bx: BX, ev: !Env, c: Clause, ref: Int, args: List<Ty>,
+                m: Int, self: Ty)
+    : (List<CParam>, CBlock, List<(Str, Ty)>, List<Str>) =
+  let me = bx.db.entries[m]
+  let names = varNames(bx.db.entries[ref])
+  let savedTvs = ev.tvs
+  let own = ownVars(ev, me.tvars)
+  ev.tvs = ev.tvs + own + me.tvars.filter(v => v.rest or v.isConst)
+  let from = names + plainOf(me.tvars).map(v => v.name)
+  let to = args + own.map(v => YVar(v.name, false))
+  var ps: List<PInfo> = []
+  for p in me.params
+    ps .= push(p with (ty: subst(p.ty, from, to)))
+  let res = subst(if me.hasResult then me.result else YUnit, from, to)
+  let was = uFrame(!ev, false)
+  let cps = bindClauseParams(bx, !ev, c, ps)
+  ev.selfTy .= push(self)
+  ev.selfUid .= push(uBind(!ev, "self", YBorrow(self), 2,
+    c.name.range.start))
+  ev.lambdaRes .= push(res)
+  ev.loopBase .= push(ev.loops)
+  let w: Want = if me.hasResult then Checked(res)
+    else if me.hasBody then Found else Discard("B09")
+  // a clause takes its sets from the operation
+  let xf = xOpen(!ev, 10, c.name.range.start)
+  xSet(!ev, xf, xFrame(ev, xf) with (ref: m, name: clauseName(c),
+    ty: self))
+  // the value of an `exit` is read against the exit
+  // that the operation names
+  let savedExits = ev.exits
+  ev.exits = me.row.exits.map(x => match x.ty
+    Some(t) => x with (ty: Some(subst(t, from, to)))
+    None => x)
+  let needMark = ev.clauseNeeds.size
+  let hidden = openNeeds(bx, !ev, m,
+    me.row.needs.map(n => subst(n, from, to)))
+  let b = blockB(bx, !ev, c.body, w)
+  ev.clauseNeeds = ev.clauseNeeds.take(needMark)
+  ev.exits = savedExits
+  uFrameEnd(!ev, was)
+  xClose(!ev, xf)
+  ev.lambdaRes = ev.lambdaRes.take(ev.lambdaRes.size - 1)
+  ev.loopBase = ev.loopBase.take(ev.loopBase.size - 1)
+  ev.selfTy = ev.selfTy.take(ev.selfTy.size - 1)
+  ev.selfUid = ev.selfUid.take(ev.selfUid.size - 1)
+  ev.tvs = savedTvs
+  (cps, b, hidden, own.map(v => v.name))
+
+fn objectEnd(bx: BX, ev: !Env, b: Block, ot: Ty) =
+  let (ref, args) = codataOf(bx, ev, ot)
+  if ref < 0 then return
+  let named = ev.objHas[ev.objHas.size - 1]
+  // `..inner` of the same type forwards the rest
+  if named.has("..") then return
+  missingClauses(bx, !ev, ref, named, b.range.start)
+
+// The names of the clauses that a block writes.
+fn clausesOf(ev: !Env, b: Block): List<Str> =
+  var named: List<Str> = []
+  for s in b.stmts
+    match s.kind
+      SClause(c) =>
+        if named.has(clauseName(c)) then twiceClause(!ev, c)
+        named .= push(clauseName(c))
+      _ => ()
+  named
+
+fn missingClauses(bx: BX, ev: !Env, ref: Int, named: List<Str>, at: Int) =
+  var miss: List<Str> = []
+  for k in bx.db.entries[ref].kids
+    let ke = bx.db.entries[k]
+    if ke.what != WMember and ke.what != WOp then continue
+    if ke.hasBody or named.has(ke.name) then continue
+    miss .= push("." + ke.name)
+  if miss.isEmpty then return
+  bmsg(!ev, at, "B14", "{q(bx.db.entries[ref].name)} has no clause for "
+    + miss.join(", ") + ": write one, or forward with `..inner`")
+
+/// The clauses of a given of an interface
+/// with operations (B13, B14).
+pub fn givenBody(bx: BX, ev: !Env, id: Int, clauses: List<Clause>,
+                 at: Int): List<CClause> =
+  let ge = bx.db.entries[id]
+  let h = headOf(ge)
+  let ref = h.iface
+  if ref < 0 then return []
+  let ie = bx.db.entries[ref]
+  if ie.what != WCodata and ie.what != WEffect then return []
+  var named: List<Str> = []
+  var out: List<CClause> = []
+  for c in clauses
+    let mark = scopeMark(ev)
+    let m = memberNamed(bx, ref, clauseName(c))
+    if m < 0 then
+      bmsg(!ev, c.name.range.start, "B13", "{q(ie.name)} has no operation "
+        + "{q(clauseName(c))}")
+      let ps = bindClauseParams(bx, !ev, c, [])
+      out .= push(CClause(c.range, -1, clauseName(c), ps, blockB(bx, !ev,
+        c.body, Found)))
+    else
+      if named.has(clauseName(c)) then twiceClause(!ev, c)
+      named .= push(clauseName(c))
+      let (ps, b, hidden, own) = memberClause(bx, !ev, c, ref, h.args, m,
+        YHole)
+      out .= push(CClause(c.range, m, clauseName(c), ps, b, hidden: hidden,
+        own: own))
+    leaveScope(!ev, mark)
+  missingClauses(bx, !ev, ref, named, at)
+  out + superClauses(bx, !ev, ie, namedArgs(bx, id, h.args), at)
+
+// The types of the head of a given, the first with
+// the name of the given, if it has one: what its
+// interface requires comes from a given of that name.
+fn namedArgs(bx: BX, id: Int, args: List<Ty>): List<Ty> =
+  if args.isEmpty then return args
+  for g in bx.db.gnames
+    if bx.db.entries[g.id].kids.has(id) then
+      return args with [0: YBy(args[0], g.id)]
+  args
+
+// The givens that the interface of a given
+// requires (`codata Ring<T> needs Mul<T, T => T>`),
+// each as a clause the compiler writes, named
+// `$super:Mul`, and those that they require in turn. A
+// generic function that has only
+// the `Ring` gets the `Mul` from it, and it is the
+// one the checker chose here. An interface of core
+// has none: its givens find each other. R14 has
+// the message for one that is missing.
+fn superClauses(bx: BX, ev: !Env, ie: Entry, args: List<Ty>, at: Int)
+    : List<CClause> =
+  if ie.module == 0 then return []
+  let r = Range(at, at)
+  var out: List<CClause> = []
+  // the nearest first; each interface once
+  var goals = ie.row.needs.map(n => subst(n, varNames(ie), args))
+  var seen: List<Int> = []
+  var i = 0
+  while i < goals.size
+    let goal = goals[i]
+    i += 1
+    let ref = match goal
+      YNamed(q, _, _, _) => q
+      _ => -1
+    if ref < 0 or seen.has(ref) then continue
+    seen .= push(ref)
+    let (ni, nargs, _) = goalArgs(goal)
+    if ni >= 0 then
+      let e = bx.db.entries[ni]
+      goals = goals + e.row.needs.map(n => subst(n, varNames(e), nargs))
+    let g = solveGoal(bx, !ev, goal, at, false, 0)
+    if not answeredAll(g) then continue
+    if g.goal is YNamed(req, _, _, _) then
+      let value = CExpr(r, g.goal, KForm("given", [], []), givens: [g])
+      out .= push(CClause(r, -1, "$super:" + bx.db.entries[req].name, [],
+        CBlock(r, [CStmt(r, SKExpr(value))], g.goal)))
+  out
+
+fn isCaptureValue(e: Expr): Bool =
+  match e.kind
+    ECall(callee, _, _, _) =>
+      match callee.kind
+        EName(n) => n.text == "capture"
+        _ => false
+    _ => false
+
+/// The clauses of `on`, or the `on` clauses
+/// of `handle`, on the frame of the subject:
+/// an exit is removed when a clause for it
+/// takes every value.
+pub fn xOnClauses(bx: BX, ev: !Env, xf: Int, clauses: List<OnClause>,
+                  exits: List<YExit>) =
+  var ons: List<XOn> = []
+  var full: List<Str> = []
+  for c in clauses
+    var vt: Ty = YHole
+    for x in exits
+      if x.name == c.name.text then
+        if x.ty is Some(v) then vt = v
+    var all = true
+    if c.pat is Some(p) then
+      all = xTakesAll(p) or (not isHoleTy(ev, vt)
+        and not canFail(bx, ev, p, vt))
+    ons .= push(XOn(c.name.text, c.name.range.start, all, xBinds(c.pat)))
+    if all and not full.has(c.name.text) then full .= push(c.name.text)
+  let f = xFrame(ev, xf)
+  xSet(!ev, xf, f with (ons: f.ons + ons, exits: f.exits + full))

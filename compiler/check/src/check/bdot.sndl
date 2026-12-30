@@ -1,0 +1,637 @@
+// compiler/check/src/check/bdot.sndl
+// `a.b` and `a.b(...)`: a name in an imported
+// module, a name on a type (a function on the type
+// name, a case, an operation, a built-in like
+// `empty`), a field, an observation of a codata
+// value, or a function whose first parameter takes
+// the receiver. Also `a[i]` and `a with ...`.
+
+import sndl/source { Range }
+import sndl/syntax { Arg, Expr, ExprKind, FieldSet, Ident, TypeArg }
+
+data DotParts = (
+  range: Range,
+  recv: Expr,
+  name: Ident,
+  targs: List<TypeArg>,
+  args: List<Arg>,
+  blocks: List<Expr>,
+  isCall: Bool,
+)
+
+fn dotParts(e: Expr): DotParts =
+  match e.kind
+    EDotCall(dotAt, recv, name, targs, targsAt, args, hasArgs, blocks) =>
+      DotParts(e.range, recv, name, targs.get orelse [], args, blocks, true)
+    EDot(dotAt, recv, name, targs, targsAt) =>
+      DotParts(e.range, recv, name, targs.get orelse [], [], [], false)
+    _ => DotParts(e.range, e, Ident("", e.range), [], [], [], false)
+
+/// `.Red` beside a value of a type with the case
+/// `Red`: the case, read against that type. None
+/// for everything else, as a dot function.
+pub fn dotCaseB(bx: BX, ev: !Env, e: Expr, side: Ty): Option<CExpr> =
+  let d = match e.kind
+    EDotFn(body) => dotParts(body)
+    EKeyPath(path) => dotParts(path)
+    // `.Blinking(2)`
+    ECall(callee, args, _, blocks) =>
+      let EKeyPath(path) = callee.kind orelse return None
+      dotParts(path) with (args: args, blocks: blocks, isCall: true)
+    _ => return None
+  if not (d.recv.kind is EDotSelf) or not isUpper(d.name.text) then
+    return None
+  let YNamed(ref, _, _, _) = expand(bx.db, stripMarks(headOfTy(ev, side)))
+    orelse return None
+  let te = bx.db.entries[ref]
+  if te.what != WData
+      or not te.kids.any(k => bx.db.entries[k].name == d.name.text) then
+    return None
+  let targs = writtenTargs(bx, !ev, d.targs)
+  namedFirst(!ev, d.args)
+  Some(typeDot(bx, !ev, d with (range: e.range), ref,
+    argsOf(d.args, d.blocks), targs, Checked(side)))
+
+fn scopeOfFile(bx: BX, fi: Int): FileScope =
+  bx.db.scopes.get(fi) orelse FileScope([:], [:], [:], [:], Set([]))
+
+// A path of plain names, as `billing.tax`, or "".
+fn pathText(e: Expr): Str =
+  match e.kind
+    EName(n) => n.text
+    EDot(_, recv, name, targs, _) =>
+      if targs is Some(_) then return ""
+      let p = pathText(recv)
+      if p == "" then "" else p + "." + name.text
+    _ => ""
+
+/// The type a path through a module names, as
+/// `log.Level`, or -1. The type must be one the
+/// module exports.
+pub fn pathType(bx: BX, ev: Env, p: Str): Int =
+  let words = p.split(".")
+  if words.size < 2 then return -1
+  let name = words[words.size - 1]
+  if not isUpper(name) then return -1
+  if findLocal(ev, words[0]) is Some(_) then return -1
+  let pre = words.take(words.size - 1).join(".")
+  let m = scopeOfFile(bx, ev.fi).prefixes.get(pre) orelse return -1
+  if m < 0 then return -1
+  for id in (bx.db.types.get(m) orelse [:]).get(name) orelse []
+    if bx.db.entries[id].isPub then return id
+  -1
+
+// The module that a path is the prefix of, or -1.
+// A local name in the place of its first part
+// hides it.
+fn pathPrefix(bx: BX, ev: Env, e: Expr): Int =
+  let p = pathText(e)
+  if p == "" then return -1
+  if findLocal(ev, p.split(".")[0]) is Some(_) then return -1
+  scopeOfFile(bx, ev.fi).prefixes.get(p) orelse -1
+
+/// A dot, with or without a call.
+pub fn dotCallB(bx: BX, ev: !Env, e: Expr, want: Want): CExpr =
+  let d = dotParts(e)
+  let targs = writtenTargs(bx, !ev, d.targs)
+  namedFirst(!ev, d.args)
+  let cargs = argsOf(d.args, d.blocks)
+  match d.recv.kind
+    EName(rn) =>
+      if findLocal(ev, rn.text) is None then
+        let sc = scopeOfFile(bx, ev.fi)
+        if sc.prefixes.has(rn.text) then
+          let m = sc.prefixes.get(rn.text) orelse -1
+          return moduleDot(bx, !ev, d, m, cargs, targs, want)
+        if isUpper(rn.text) then
+          let tref = typeNamed(bx, ev, rn.text)
+          if tref >= 0 and valueEntry(bx, ev, rn.text) < 0 then
+            return typeDot(bx, !ev, d, tref, cargs, targs, want)
+    ETypeApp(rn, rargs, _) =>
+      // `Ring<Int>.one()`: the types stand after the name
+      if isUpper(rn.text) and typeNamed(bx, ev, rn.text) >= 0
+          and valueEntry(bx, ev, rn.text) < 0 then
+        let ts = writtenTargs(bx, !ev, rargs).map(t => showTy(bx, ev, t))
+        let right = "{rn.text}.{d.name.text}"
+        bmsg(!ev, d.recv.range.start, "B28", if d.isCall
+          then "the types go after the name of what is called: write "
+          + q("{right}<{ts.join(", ")}>")
+          else "no types stand before the dot: write {q(right)}, and give "
+          + "the value its type")
+        let args = skipArgs(bx, !ev, cargs)
+        return holeNode(d.range)
+    EDot(_, _, _, _, _) =>
+      // `billing.tax.rate(c)`: the prefix is a path
+      let m = pathPrefix(bx, ev, d.recv)
+      if m >= 0 then return moduleDot(bx, !ev, d, m, cargs, targs, want)
+      let tref = pathType(bx, ev, pathText(d.recv))
+      if tref >= 0 then
+        return typeDot(bx, !ev, d, tref, cargs, targs, want)
+    _ => ()
+  var rc = holeNode(d.recv.range)
+  match d.recv.kind
+    EDotSelf =>
+      if not ev.dotSelf.isEmpty then
+        rc = node(d.recv.range, ev.dotSelf[ev.dotSelf.size - 1],
+          KLocal("."))
+    _ => rc = exprB(bx, !ev, d.recv, Found)
+  if isHoleTy(ev, rc.ty) then
+    // what a hole takes is not known
+    xUse(!ev, XUse(6, 0, d.range.start, -1))
+    let args = skipArgs(bx, !ev, cargs)
+    return node(d.range, YHole, KField(rc, d.name.text))
+  valueDot(bx, !ev, d, rc, cargs, targs, want)
+
+fn moduleDot(bx: BX, ev: !Env, d: DotParts, m: Int, cargs0: List<CArg>,
+             targs: List<Ty>, want: Want): CExpr =
+  let name = d.name.text
+  let at = d.name.range.start
+  if m < 0 or not bx.db.mods[m].found then
+    let args = skipArgs(bx, !ev, cargs0)
+    return holeNode(d.range)
+  if targs.isEmpty then
+    for id in (bx.db.names.get(m) orelse [:]).get(name) orelse []
+      let e = bx.db.entries[id]
+      if (e.what == WValue or e.what == WVar) and e.isPub then
+        useEntry(bx, !ev, d.range.start, id)
+        let t = valueTy(bx, id)
+        // `money.add5(1)`: the function it holds
+        if d.isCall then
+          return callValue(bx, !ev, CExpr(d.name.range, t, KEntry(name),
+            ref: id), cargs0, want, d.range)
+        return CExpr(d.range, fitW(bx, !ev, t, want, d.range.start),
+          KEntry(name), ref: id)
+  if isUpper(name) then
+    var cs: List<Int> = []
+    for id in (bx.casesOf.get(m) orelse [:]).get(name) orelse []
+      if bx.db.entries[id].isPub then cs .= push(id)
+    if not cs.isEmpty then
+      if d.isCall then
+        return caseCall(bx, !ev, d.range, cs[0], at, cargs0, targs, want)
+      return caseValue(bx, !ev, d.range, cs[0], want)
+  let (first, cargs) = firstOf(bx, !ev, cargs0,
+    fnsIn(bx, m, name, ev.mod) + opsIn(bx, m, name, ev.mod))
+  let id = findInModule(bx, !ev, m, name, first, at)
+  if id < 0 then
+    let args = skipArgs(bx, !ev, cargs)
+    return holeNode(d.range)
+  if not d.isCall and cargs.isEmpty and bx.db.entries[id].params.size > 0
+      then
+    return fnAsValue(bx, !ev, d.range, id, want)
+  let sig = sigOf(bx, id)
+  let inst = instSig(bx, !ev, sig, at)
+  let c = callSig(bx, !ev, sig, inst, cargs, targs, want, d.range, at)
+  c with (ty: fitW(bx, !ev, c.ty, want, d.range.start))
+
+fn typeDot(bx: BX, ev: !Env, d: DotParts, tref: Int,
+           cargs: List<CArg>, targs: List<Ty>, want: Want): CExpr =
+  let te = bx.db.entries[tref]
+  let name = d.name.text
+  let at = d.name.range.start
+  let full = "{te.name}.{name}"
+  for id in (bx.db.names.get(te.module) orelse [:]).get(full) orelse []
+    let e = bx.db.entries[id]
+    if e.what == WTypeFn and (e.isPub or e.module == ev.mod) then
+      let sig = sigOf(bx, id)
+      if not d.isCall and sig.params.any(p => not p.hasDefault) then
+        return fnAsValue(bx, !ev, d.range, id, want)
+      let inst = instSig(bx, !ev, sig, at)
+      let c = callSig(bx, !ev, sig, inst, cargs, targs, want, d.range, at)
+      return c with (ty: fitW(bx, !ev, c.ty, want, d.range.start))
+  for k in te.kids
+    let c = bx.db.entries[k]
+    if c.what == WCase and c.name == name then
+      if not (c.isPub or seesModule(bx, ev, c.module)) then
+        bmsg(!ev, at, "B22", "the type {q(te.name)} is opaque outside "
+          + "its module: its case {q(name)} is not seen here")
+        let args = skipArgs(bx, !ev, cargs)
+        return holeNode(d.range)
+      if d.isCall then
+        return caseCall(bx, !ev, d.range, k, at, cargs, targs, want)
+      return caseValue(bx, !ev, d.range, k, want)
+  if te.what == WEffect or te.what == WCodata then
+    for k in te.kids
+      let op = bx.db.entries[k]
+      if op.name == name then
+        let sig = sigOf(bx, k)
+        let inst = instSig(bx, !ev, sig, at)
+        let c = callSig(bx, !ev, sig, inst, cargs, targs, want, d.range,
+          at)
+        return c with (ty: fitW(bx, !ev, c.ty, want, d.range.start))
+  if name == "from" and te.what == WData and te.hasTarget then
+    var args: List<CExpr> = []
+    for a in cargs
+      args .= push(exprB(bx, !ev, a.e, Checked(te.target)))
+    // with no rest case, `from` takes the exit
+    // `none`
+    var xs: List<YExit> = []
+    if not te.kids.any(k => bx.db.entries[k].fields.size == 1) then
+      xs = [YExit("none", None)]
+      xUse(!ev, XUse(5, 0, at, -1, exits: xs))
+      ev.capExits .= push(xs[0])
+    let t = YNamed(tref, [], -1, emptyRow())
+    return CExpr(d.range, fitW(bx, !ev, t, want, d.range.start),
+      KCall(None, args, []), ref: tref, exits: YRow(xs, [], []))
+  if name == "empty" and te.module == 0 then
+    var args: List<Ty> = []
+    let vars = te.tvars.filter(v => not v.rest)
+    if targs.size == vars.size then args = targs
+    else
+      for v in vars
+        args .= push(newSlot(!ev, at, "{v.name} of {q(full)}"))
+    let t = YNamed(tref, args, -1, emptyRow())
+    let res = fitW(bx, !ev, t, want, d.range.start)
+    var gs: List<CGiven> = []
+    if (tref == bx.setRef or tref == bx.mapRef) and not args.isEmpty then
+      gs = keyOrdGoal(bx, !ev, args[0], d.range.start)
+    return CExpr(d.range, res, KEntry(full), ref: tref, givens: gs)
+  if te.module == 0 and not d.isCall then
+    let base = expand(bx.db, YNamed(tref, [], -1, emptyRow()))
+    let bn = numberName(bx, base)
+    let fl = name == "infinity" or name == "nan" or name == "pi"
+    let lim = name == "max" or name == "min"
+    let isF = bn == "F64" or bn == "F32"
+    if (isF and fl) or (numberKind(bx, base) == 1 and lim) then
+      return CExpr(d.range, fitW(bx, !ev, base, want, d.range.start),
+        KEntry(full), ref: tref)
+  bmsg(!ev, at, "B28", "the type {q(te.name)} has no name {q(name)}: "
+    + "no `fn {full}`, case or operation of that name is declared")
+  let args = skipArgs(bx, !ev, cargs)
+  holeNode(d.range)
+
+/// A field of a type: "ok" with its type,
+/// "some" when not every case has it,
+/// "opaque", or "".
+pub fn fieldOf(bx: BX, ev: Env, t: Ty, name: Str): (Str, Ty) =
+  match expand(bx.db, stripMarks(headOfTy(ev, t)))
+    YTuple(items) =>
+      let i = parseInt(name) orelse -1
+      if i >= 0 and i < items.size then return ("ok", items[i])
+      ("", YHole)
+    YNamed(ref, args, arrow, row) =>
+      let e = bx.db.entries[ref]
+      let names = varNames(e)
+      let backed = e.what == WRefine or e.what == WData
+      if name == "value" and e.name == "Captured" and e.module == 0
+          and not args.isEmpty then
+        return ("ok", args[0])
+      if name == "value" and e.hasTarget and backed then
+        return ("ok", e.target)
+      if e.what != WData or e.kids.isEmpty then return ("", YHole)
+      var found: Option<Ty> = None
+      var all = true
+      for k in e.kids
+        var has = false
+        for f in bx.db.entries[k].fields
+          if f.name == name then
+            has = true
+            if found is None then
+              found = Some(subst(fieldRow(f.ty, e, row), names, args))
+        if not has then all = false
+      if found is Some(ft) then
+        if e.mods.has("opaque") and not seesModule(bx, ev, e.module) then
+          return ("opaque", YHole)
+        if all then return ("ok", ft)
+        return ("some", YHole)
+      ("", YHole)
+    _ => ("", YHole)
+
+// The exits a `Captured` type names, or none.
+fn capturedRow(bx: BX, ev: Env, t: Ty): YRow =
+  match expand(bx.db, stripMarks(headOfTy(ev, zonk(ev, t))))
+    YNamed(ref, _, _, row) =>
+      let e = bx.db.entries[ref]
+      if e.name == "Captured" and e.module == 0 then
+        return YRow(row.exits, [], row.rests)
+      YRow([], [], [])
+    _ => YRow([], [], [])
+
+// An observation that names `self` in its parameters.
+fn takesSelf(m: Entry): Bool =
+  not m.params.isEmpty and m.params[0].name == "self"
+    and not m.params[0].hasType
+
+fn observationOf(bx: BX, ev: Env, t: Ty, name: Str): Int =
+  match expand(bx.db, stripMarks(headOfTy(ev, t)))
+    YNamed(ref, args, arrow, row) =>
+      let e = bx.db.entries[ref]
+      if e.what != WCodata and e.what != WEffect then return -1
+      for k in e.kids
+        let m = bx.db.entries[k]
+        // an operation of an interface is one of a value
+        // of it too, as `fmt.show(m)`
+        if m.name == name and not takesSelf(m) then return k
+      -1
+    _ => -1
+
+fn argsOfTy(bx: BX, t: Ty): List<Ty> =
+  match expand(bx.db, stripMarks(t))
+    YNamed(ref, args, arrow, row) => args
+    _ => []
+
+/// `recv.name(args)` for a receiver that is
+/// checked already.
+pub fn methodOn(bx: BX, ev: !Env, recv: Expr, rc: CExpr, name: Ident,
+                args: List<Arg>, want: Want): CExpr =
+  valueDot(bx, !ev, DotParts(recv.range, recv, name, [], args, [],
+    not args.isEmpty), rc, argsOf(args, []), [], want)
+
+fn valueDot(bx: BX, ev: !Env, d: DotParts, rc: CExpr, cargs: List<CArg>,
+            targs: List<Ty>, want: Want): CExpr =
+  let rt = rc.ty
+  let name = d.name.text
+  let at = d.name.range.start
+  let (kind, ft) = fieldOf(bx, ev, rt, name)
+  if kind == "ok" then
+    if name == "value" then xCapturedValue(bx, !ev, d.recv, rt, at)
+    var fc = node(d.range, ft, KField(rc, name))
+    // `.value` of a `Captured` takes its exits
+    // again: those its type names, for core
+    if name == "value" then
+      let row = capturedRow(bx, ev, rt)
+      fc = fc with (exits: row)
+      // an `on` clause and a `capture` around it
+      // learn the types of the values from them
+      noteExits(!ev, row)
+    if d.isCall then
+      // calling a field lends the root
+      uKeep(!ev, d.recv, 1)
+      xFieldRest(bx, !ev, d.recv, rt, name, at)
+      return callValue(bx, !ev, fc, cargs, want, d.range)
+    // a plain field is read, and the value stays
+    // owned; a part that is not plain moves it
+    if uKindOf(bx, ev, ft) == 0 then uKeep(!ev, d.recv, 1)
+    return fc with (ty: fitW(bx, !ev, ft, want, d.range.start))
+  if kind == "opaque" then
+    bmsg(!ev, at, "B22", "the type {q(showTy(bx, ev, rt))} is opaque "
+      + "outside its module: its field {q(name)} is not seen here")
+    let args = skipArgs(bx, !ev, cargs)
+    return node(d.range, YHole, KField(rc, name))
+  // an operation on a `resource E` is one of E, and
+  // `close` its own
+  let st = if name == "close" then rt else ownedOf(bx, ev, rt).get orelse rt
+  let ob = observationOf(bx, ev, st, name)
+  if ob >= 0 then
+    let sig = sigOf(bx, ob)
+    var inst = instWith(bx, !ev, sig, argsOfTy(bx, zonk(ev, st)), at)
+    // the value answers, and not the given of its type
+    if isIfaceOp(bx.db, bx.db.entries[ob]) then
+      inst = inst with (needs: inst.needs.drop(1))
+    // an operation called on a provider value needs
+    // no effect: the value answers it
+    ev.xr.onValue = true
+    let c = callSig(bx, !ev, sig, inst, cargs, targs, want, d.range, at)
+    ev.xr.onValue = false
+    // a dot call lends its receiver; `close`
+    // written by hand moves a resource into it
+    if name == "close" and uKindOf(bx, ev, rt) == 2 then
+      uWhat(!ev, d.recv, "into `close`")
+    else uKeep(!ev, d.recv, 1)
+    uCallRecv(!ev, d.recv, d.range)
+    let c2 = c with (ty: fitW(bx, !ev, c.ty, want, d.range.start))
+    return c2 with (kind: withRecv(c2.kind, rc))
+  let all = [CArg("", d.recv, false, Some(rc), d.recv.range.start,
+    false)] + cargs
+  let id = findFn(bx, !ev, name, Some(rt), at)
+  if id < 0 then
+    if kind == "some" then
+      ev.msgs = ev.msgs.take(ev.msgs.size - 1)
+      bmsg(!ev, at, "B12", "not every case of "
+        + "{q(showTy(bx, ev, rt))} has the field {q(name)}, so "
+        + "`x.{name}` cannot read it")
+    let args = skipArgs(bx, !ev, cargs)
+    return node(d.range, YHole, KField(rc, name))
+  let sig = sigOf(bx, id)
+  let inst = instSig(bx, !ev, sig, at)
+  let c = callSig(bx, !ev, sig, inst, all, targs, want, d.range, at)
+  c with (ty: fitW(bx, !ev, c.ty, want, d.range.start))
+
+// An observation: its receiver goes first.
+fn withRecv(k: CKind, rc: CExpr): CKind =
+  match k
+    KCall(callee, args, params) => KCall(callee, [rc] + args, [-2] + params)
+    other => other
+
+/// `a[i]`, and `a[lo..hi]` for a slice.
+pub fn indexB(bx: BX, ev: !Env, r: Range, recv: Expr, index: Expr,
+              want: Want): CExpr =
+  let cc = exprB(bx, !ev, recv, Found)
+  let ct = cc.ty
+  match index.kind
+    ERange(op, opAt, lo, hi, hiAt) =>
+      var parts: List<CExpr> = []
+      if lo is Some(l) then parts .= push(exprB(bx, !ev, l, Checked(bx.intTy)))
+      if hi is Some(h) then parts .= push(exprB(bx, !ev, h, Checked(bx.intTy)))
+      let t = sliceOf(bx, ev, ct)
+      let w = rangeWord(op, lo is Some(_), hi is Some(_))
+      let ix = node(index.range, YHole, KOp(w, parts))
+      return node(r, fitW(bx, !ev, t, want, r.start), KIndex(cc, ix))
+    _ => ()
+  let kc = exprB(bx, !ev, index, Found)
+  let kt = kc.ty
+  if isHoleTy(ev, ct) or isHoleTy(ev, kt) then
+    xUse(!ev, XUse(6, 0, r.start, -1))
+    return node(r, YHole, KIndex(cc, kc))
+  if numericOf(ev, kt) > 0 then
+    let _ = unifyB(bx, !ev, kt, keyTypeOf(bx, ev, ct))
+  let iface = bx.ifaces.get("Index") orelse -1
+  if iface < 0 then return node(r, YHole, KIndex(cc, kc))
+  let v = newSlot(!ev, r.start, "the value of `[]`")
+  let g = syntaxGoal(bx, !ev, YNamed(iface, [plainKey(bx, ev, ct), kt, v],
+    2, emptyRow()), r.start, true, 0)
+  if g.how == "?" then
+    return CExpr(r, YHole, KIndex(cc, kc), givens: [g])
+  xIndexUse(bx, !ev, iface, ct, kt, r.start)
+  CExpr(r, fitW(bx, !ev, v, want, r.start), KIndex(cc, kc), givens: [g])
+
+/// A map whose key has a name, as the goal of
+/// `m[k]` and `m with [k: v]` sees it: the key
+/// is a value, which carries no name, and the
+/// map orders by the `Ord` it keeps.
+fn plainKey(bx: BX, ev: Env, ct: Ty): Ty =
+  match expand(bx.db, stripMarks(zonk(ev, ct)))
+    YNamed(ref, args, arrow, row) =>
+      if ref != bx.mapRef or args.size != 2 then return ct
+      let k = zonkKeep(ev, args[0])
+      if byName(bx.db, stripMarks(k)) < 0 then return ct
+      YNamed(ref, [unBy(bx.db, stripMarks(k)), args[1]], arrow, row)
+    _ => ct
+
+/// The key type of a collection for a number
+/// literal index: the one number key of its
+/// `Index` givens, else `Int`.
+pub fn keyTypeOf(bx: BX, ev: Env, ct: Ty): Ty =
+  let iface = bx.ifaces.get("Index") orelse -1
+  let r = outerRef(bx.db, zonk(ev, ct))
+  var keys: List<Ty> = []
+  for g in bx.givens.get(iface) orelse []
+    let h = headOf(bx.db.entries[g])
+    if h.args.size >= 2 and outerRef(bx.db, h.args[0]) == r then
+      if numberKind(bx, h.args[1]) > 0 then keys .= push(h.args[1])
+  if keys.size == 1 then keys[0] else bx.intTy
+
+fn sliceOf(bx: BX, ev: Env, ct: Ty): Ty =
+  match expand(bx.db, stripMarks(headOfTy(ev, ct)))
+    YNamed(ref, args, arrow, row) =>
+      let e = bx.db.entries[ref]
+      if e.name == "Array" and e.module == 0 and not args.isEmpty then
+        YSlice(args[0])
+      else YNamed(ref, args, arrow, row)
+    YSlice(i) => YSlice(i)
+    _ => YHole
+
+/// `x with (f: v)`, `x with [k: v]`.
+pub fn updateB(bx: BX, ev: !Env, r: Range, recv: Expr, what: Expr,
+               want: Want): CExpr =
+  let w0: Want = if want is Checked(w) then Checked(w) else Found
+  let rc = exprB(bx, !ev, recv, w0)
+  uWhat(!ev, recv, "into the update")
+  let t = rc.ty
+  var parts: List<CExpr> = []
+  var names: List<Str> = []
+  match what.kind
+    EFieldSets(sets) =>
+      let (ns, ps) = fieldSetsB(bx, !ev, t, sets)
+      names = ns
+      parts = ps
+    EMap(items) => parts = storeItems(bx, !ev, t, items, what.range.start)
+    EList(items) => parts = storeItems(bx, !ev, t, items, what.range.start)
+    _ => parts .= push(exprB(bx, !ev, what, Found))
+  node(r, t, KUpdate(rc, names, parts))
+
+// The parts of a field list `(f: v, ..)` that
+// updates a value of type `t`. A nested field list
+// or a list with keys updates that part, at any
+// depth; anything else replaces it (Values and
+// updates). An updated part is a `KUpdate` of a
+// hole: the field it stands for.
+fn fieldSetsB(bx: BX, ev: !Env, t: Ty, sets: List<FieldSet>)
+    : (List<Str>, List<CExpr>) =
+  var names: List<Str> = []
+  var parts: List<CExpr> = []
+  for s in sets
+    names .= push(s.name.text)
+    let (kind, ft) = fieldOf(bx, ev, t, s.name.text)
+    let vr = s.value.range
+    if kind == "ok" then
+      match s.value.kind
+        EMap(items) =>
+          if not items.isEmpty then
+            let items2 = storeItems(bx, !ev, ft, items, vr.start)
+            parts .= push(node(vr, ft, KUpdate(holeNode(vr), [], items2)))
+            continue
+        EFieldSets(inner) =>
+          let (ns, ps) = fieldSetsB(bx, !ev, ft, inner)
+          parts .= push(node(vr, ft, KUpdate(holeNode(vr), ns, ps)))
+          continue
+        _ => ()
+      parts .= push(exprB(bx, !ev, s.value, Checked(ft)))
+      continue
+    parts .= push(exprB(bx, !ev, s.value, Found))
+    if not isHoleTy(ev, t) then
+      if kind == "opaque" then
+        bmsg(!ev, s.name.range.start, "B22", "the type "
+          + "{q(showTy(bx, ev, t))} is opaque outside its "
+          + "module: its field {q(s.name.text)} is not seen here")
+      else
+        bmsg(!ev, s.name.range.start, "B12", "the type "
+          + "{q(showTy(bx, ev, t))} has no field "
+          + "{q(s.name.text)} that every case has")
+  (names, parts)
+
+fn storeItems(bx: BX, ev: !Env, t: Ty, items: List<Expr>, at: Int)
+    : List<CExpr> =
+  let iface = bx.ifaces.get("IndexStore") orelse -1
+  var out: List<CExpr> = []
+  var keys: Set<Str> = Set([])
+  for x in items
+    match x.kind
+      EPair(key, value) =>
+        let said = literalKey(key)
+        if said != "" and keys.has(said) then
+          bmsg(!ev, key.range.start, "B55", "the key {said} stands twice in "
+            + "one update")
+        keys = keys.add(said)
+        let kc = exprB(bx, !ev, key, Found)
+        let kt = kc.ty
+        if isHoleTy(ev, t) or iface < 0 then
+          out .= push(node(x.range, YHole, KPair(kc, exprB(bx, !ev, value,
+            Found))))
+          continue
+        if numericOf(ev, kt) > 0 then
+          let _ = unifyB(bx, !ev, kt, keyTypeOf(bx, ev, t))
+        let v = newSlot(!ev, x.range.start, "the value of `with [k: v]`")
+        let tp = plainKey(bx, ev, t)
+        let g = syntaxGoal(bx, !ev, YNamed(iface, [tp, kt, v], 2,
+          emptyRow()), x.range.start, true, 0)
+        let vc = if g.how == "?" then exprB(bx, !ev, value, Found)
+          else atKeyB(bx, !ev, t, kt, v, value)
+        // a part merged into the value at the key: for
+        // core, the given of `Index` that reads it
+        var gs = [g]
+        let ix = bx.ifaces.get("Index") orelse -1
+        if g.how != "?" and ix >= 0 and holeUpdate(vc) then
+          gs .= push(syntaxGoal(bx, !ev, YNamed(ix, [tp, kt, v], 2,
+            emptyRow()), x.range.start, true, 0))
+        out .= push(CExpr(x.range, YHole, KPair(kc, vc), givens: gs))
+      _ => out .= push(exprB(bx, !ev, x, Found))
+  out
+
+// The value of `[k: v]` in an update: a field list
+// or a list with keys updates the value of type `v`
+// at the key, as fieldSetsB has it for a field;
+// anything else replaces it.
+fn atKeyB(bx: BX, ev: !Env, t: Ty, kt: Ty, v: Ty, value: Expr): CExpr =
+  let r = value.range
+  match value.kind
+    EFieldSets(sets) =>
+      let (ns, ps) = fieldSetsB(bx, !ev, v, sets)
+      node(r, v, KUpdate(holeNode(r), ns, ps))
+    EMap(items) =>
+      if items.isEmpty or not storesAt(bx, ev, t, kt, v) then
+        return exprB(bx, !ev, value, Checked(v))
+      let ps = storeItems(bx, !ev, v, items, r.start)
+      node(r, v, KUpdate(holeNode(r), [], ps))
+    _ => exprB(bx, !ev, value, Checked(v))
+
+// Whether a list with keys at a key of `t` updates
+// the value there, of type `v`: `v` is stored into
+// by a key, and reading `t` takes no exit.
+fn storesAt(bx: BX, ev: Env, t: Ty, kt: Ty, v: Ty): Bool =
+  let vr = outerRef(bx.db, zonk(ev, v))
+  if vr < 0 then return false
+  let has = (bx.givens.get(bx.ifaces.get("IndexStore") orelse -1) orelse [])
+    .any(g =>
+      let h = headOf(bx.db.entries[g])
+      not h.args.isEmpty and outerRef(bx.db, h.args[0]) == vr)
+  if not has then return false
+  let tr = outerRef(bx.db, zonk(ev, t))
+  let kr = outerRef(bx.db, zonk(ev, kt))
+  for g in bx.givens.get(bx.ifaces.get("Index") orelse -1) orelse []
+    match bx.db.entries[g].target
+      YNamed(ref, args, arrow, row) =>
+        if args.size >= 2 and outerRef(bx.db, args[0]) == tr
+            and (outerRef(bx.db, args[1]) == kr or tyVars(args[1]).size > 0)
+            then return row.exits.isEmpty
+      _ => ()
+  false
+
+// An update of the value it stands in for.
+fn holeUpdate(c: CExpr): Bool =
+  match c.kind
+    KUpdate(r, _, _) => r.kind is KHole
+    _ => false
+
+// A key written as a literal, as text; "" for any
+// other.
+fn literalKey(e: Expr): Str =
+  match e.kind
+    EInt(t) => litDigits(t)
+    EText(_, parts) =>
+      var out = ""
+      for p in parts
+        match p
+          Piece(_, _, value) => out = out + value
+          _ => return ""
+      "\"{out}\""
+    _ => ""
