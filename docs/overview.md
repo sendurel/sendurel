@@ -1,21 +1,21 @@
 # Sendurel: overview
 
-The language is named Sendurel.
+Sendurel is an experimental programming language with its compiler, standard library and tool. This page says what it gives a programmer, which four mechanisms it is built on, and what the design costs.
 
-## The state of the project
+## What you get
 
-Sendurel is an experiment. Every decision is open to change, and the syntax in every document may change with it.
+- **A signature that says everything.** A function returns, or leaves through a named, typed exit. There are no exceptions. A public function lists every exit and every effect it needs, so a caller sees how it can fail and what it touches. See Functions and exits.
+- **Dependencies without wiring.** Code asks for a clock, a file system or a logger without receiving it as a parameter, and a scope provides it. A test puts another provider in its place with one line, and mocks are built in. See Effects and providers.
+- **One mechanism where other languages have several.** Generators, async, dependency injection and search are all handlers, and a library can write a new one. See Handlers and generators.
+- **Safety without a garbage collector.** Ordinary data is immutable and shared freely. A resource is closed on every way out of its scope. What two tasks may not share is a compile error, and no lifetime annotation is written. See Resources, and Concurrency.
+- **Packages that do only what you allow.** A dependency may use an effect, such as files, only when the manifest of the program allows it. If an update starts to need another one, the build fails. See [Packages](toolchain/03-packages.md).
+- **One tool and nothing else to install.** The compiler writes native code and links it itself, for seven targets from any of them. The same program tests, formats and fetches packages. See [Tooling](toolchain/02-tooling.md).
 
-- The language is described in [the reference](README.md#2-the-language), and what surrounds it in [the toolchain pages](README.md#3-the-toolchain).
-- The compiler checks the static rules, runs compile-time code on its interpreter, and compiles itself as native code.
-- The standard library is Sendurel source under `std/`.
-- [The release notes](release-notes/0.1.md) say what the current version has and what it lacks.
-
-Nothing has been measured at scale beyond a few ports, which run several times slower than C or more. Where this document says what the design aims to do, it is an aim.
+Sendurel leaves out exceptions, null, inheritance, implicit conversions, runtime reflection and syntax macros. Non-goals, below, has the reasons.
 
 ## Summary
 
-This is the design of a multi-paradigm language built on four mechanisms: data and codata, multi-exit functions, effect handlers, and opt-in linearity. The syntax is illustrative.
+Sendurel is a multi-paradigm language built on four mechanisms: data and codata, functions with several exits, effects with providers and handlers, and values that are used once when you ask for it.
 
 The design started from Paul Downen's POPL 2027 paper [Above the Cut: Sequent Calculus as a High-Level Programming Language](https://pauldownen.com/publications/above-cut.pdf), which shows that a sequent-calculus core can sit under ordinary-looking source code.
 
@@ -44,14 +44,25 @@ The design started from Paul Downen's POPL 2027 paper [Above the Cut: Sequent Ca
 - A type parameter that stands for a type constructor, as in `F<_>`. Effects cover what monads need it for, and `Seq<C => T>` walks any collection. So there is no `Functor` or `Traversable`.
 - The CLR or JVM as the primary target. The compiler writes native code, and an interpreter runs compile-time code. Hosted runtimes lack the support that multi-exit calls and continuation capture need.
 
+## The state of the project
+
+Sendurel is an experiment. Every decision is open to change, and the syntax in every document may change with it.
+
+- The language is described in [the reference](README.md#2-the-language), and what surrounds it in [the toolchain pages](README.md#3-the-toolchain).
+- The compiler checks the static rules, runs compile-time code on its interpreter, and compiles itself as native code.
+- The standard library is Sendurel source under `std/`.
+- [The release notes](release-notes/0.1.md) say what the current version has and what it lacks.
+
+Nothing has been measured at scale beyond a few ports, which run several times slower than C or more. Where this document says what the design aims to do, it is an aim.
+
 ## The core
 
 Four mechanisms carry the whole language.
 
 1. **Data and codata.** The only two ways to define a type. Data is defined by its constructors, codata by the observations it answers.
-2. **Multi-exit functions.** A function has a primary return and any number of named, typed alternate exits. Exits are second-class continuations: they can be invoked or passed down the stack, never stored.
-3. **Effect handlers.** An operation asks the nearest enclosing provider. A provider may capture the caller's continuation as a delimited value, and resume it once or, as search does, several times.
-4. **Opt-in linearity.** Resources, captured continuations and mutable objects are unique. Ordinary data is immutable and freely shared.
+2. **Functions with several exits.** A function has a primary return and any number of named, typed alternate exits. Exits are second-class continuations: they can be invoked or passed down the stack, never stored.
+3. **Effects with providers and handlers.** An operation asks the nearest enclosing provider. A provider may capture the caller's continuation as a delimited value, and resume it once or, as search does, several times.
+4. **Values used once, when you ask for it.** Resources, captured continuations and mutable objects are unique. Ordinary data is immutable and freely shared.
 
 Every higher-level feature is one of these, distinguished by what the provider does with the caller's continuation.
 
@@ -116,6 +127,26 @@ with Clock = fixed(noon)
 assert isDue(morning)
 ```
 
+A public function writes what it needs, and a test provides it. `mock` comes from `std/test`.
+
+```
+pub fn remind(i: Invoice)
+    needs Clock, Mail =
+  if i.due < now() then
+    send(i.owner, "Invoice {i.id} is due")
+
+test "an overdue invoice sends one mail" {
+  let mail = mock<Mail>()
+  mail.on(.send(any, any)).returns(())
+  with Mail = mail.provider
+  with Clock = fixed(date("2027-02-01"))
+
+  remind(overdue)
+
+  assert mail.count(.send(any, any)) == 1
+}
+```
+
 A handler is a provider that sees the caller's continuation as `resume`. A clause that never calls it aborts the block. Calling it once gives generators and async, and calling it several times gives search.
 
 ```
@@ -127,7 +158,7 @@ fn toList<T>(body: {}): List<T> =
 
 See Effects and providers, Handlers and generators, and Search and logic.
 
-**Opt-in uniqueness.** Ordinary data is immutable and shared freely. A resource is linear: it is bound with `use` and closed on every way out of its scope. An object that captures a `var` is unique: it can be moved and lent, not copied. A borrow is second-class, so it is passed down and never stored, and no lifetime annotation is needed.
+**Values used once, when you ask for it.** Ordinary data is immutable and shared freely. A resource is linear: it is bound with `use` and closed on every way out of its scope. An object that captures a `var` is unique: it can be moved and lent, not copied. A borrow is second-class, so it is passed down and never stored, and no lifetime annotation is needed.
 
 ```
 fn copy(src: Path, dst: Path) | io: IoError =
@@ -141,6 +172,22 @@ fn counter(start: Int): Counter =
 ```
 
 See Resources, State and borrowing, and Memory model.
+
+**Tasks.** `par` runs its branches at the same time and waits for all of them. The first exit that a branch takes cancels the others, and it leaves `par` only after their cleanups have run. A task cannot outlive the block that started it. What two tasks may not share, such as a `var` or a unique value, is a compile error, so there is no data race to find later.
+
+```
+fn page(id: Id): Page | fail: Error =
+  par
+    u = fetchUser(id)
+    o = fetchOrders(id)
+  render(u, o)
+
+let r = race
+  fetch(mirrorA)
+  fetch(mirrorB)
+```
+
+See Concurrency, and Cancellation.
 
 **How they fit together.**
 
@@ -159,9 +206,9 @@ The principles below are collected from the documents. Each one is stated where 
 
 **Every way out of a function is in its signature.** A public signature lists every exit and every effect, and an exit it does not list is a compile error. Two ways out are left outside on purpose: a bug and a cancellation. Neither can be handled with `on`, so code cannot swallow them by accident.
 
-**Declared in public, inferred in private.** Effects and exits are inferred inside a module and declared at its public boundary. Private code stays short, and every public change is deliberate. The compiler diffs public signatures to tell a major release from a minor one.
+**Declared in public, inferred in private.** Effects and exits are inferred inside a module and declared at its public boundary. Private code stays short, and every public change is deliberate.
 
-**No hidden dependency.** A module's public signature includes its effects, so a dependency that starts needing `Net` shows up as a signature change. A given cannot read the clock or the database. Compile-time code has no effects. A module must be imported before it is used, so adding a dependency cannot change the meaning of a file nobody touched.
+**No hidden dependency.** A module's public signature includes its effects, so a dependency that starts needing `Net` shows up as a signature change. The manifest of a program names the effects each dependency may use, and one that uses another does not build. A given cannot read the clock or the database. Compile-time code has no effects. A module must be imported before it is used, so adding a dependency cannot change the meaning of a file nobody touched.
 
 **Value semantics by default.** Data is immutable. An update makes a new value, and the runtime performs it in place when the value has one owner. Values are never aliased, and objects have no identity to compare. Mutation and resources are the opt-in exceptions, and both require uniqueness.
 
@@ -211,7 +258,6 @@ The weak points and open risks, as the documents record them.
 
 **Not designed yet**
 
-- Continuations kept as a value in a running program are a draft: Saved continuations has the rules and what is open.
 - The marker in types that tells the compiler which frames hold cleanup, for the multi-shot rule.
 - The cost and caching of compile-time code, which runs on every build.
 - How far arithmetic on values in types goes.
@@ -228,7 +274,7 @@ The design draws on a calculus, a logic and a group of languages. [Background](b
 - **Linear logic.** Girard's logic treats assumptions as resources used exactly once. A one-shot continuation is a linear variable, and a `use` resource is a linear value whose only consumer is its cleanup.
 - **Object calculi.** Abadi and Cardelli's objects are codata plus self-reference.
 - **Compilers.** The papers on the sequent calculus as a compiler intermediate language, and on join points in GHC. Perceus, reference counting with in-place reuse.
-- **Languages.** Koka, Effekt and OCaml 5 for effect handlers. Flix and Verse for logic in a functional language. Rust for ownership, Swift for typed errors, Zig for error return traces and explicit allocators, and Midori for the line between errors and bugs. Duo is the nearest relative in foundations, and Wybe the nearest in goals. The table of languages in related work was written from memory, and only part of it has been checked against current releases.
+- **Languages.** Koka, Effekt and OCaml 5 for effect handlers. Flix and Verse for logic in a functional language. Rust for ownership, Swift for typed errors, Zig for error return traces and explicit allocators, and Midori for the line between errors and bugs. Duo is the nearest relative in foundations, and Wybe the nearest in goals.
 
 ## What it sets out to do better
 
@@ -242,6 +288,6 @@ For each main inspiration, what the design keeps and what it aims to improve. Th
 - **Flix and Verse.** Keep logic programming and failure as control flow inside a functional language. Aim to provide them as a search effect and a library, with no change to the core. The cost is speed against a dedicated engine.
 - **Rust.** Keep ownership, the affine variant of linear logic, and errors as values. Aim for deterministic cleanup and data-race freedom without lifetime annotations, by making borrows second-class. Keep an explicit, checked tail call: Rust reserves `become` for one, and the feature is still unstable there.
 - **Swift.** Keep typed errors that are checked after the call. Swift passes only the error side through, with an ordinary type parameter. This design aims to allow several named exits per function, and a rest variable that can cover exits, effects or both.
-- **Zig.** Keep error return traces and explicit allocation. Here the trace is built as an exit propagates, and an allocator is planned as a provider of an effect instead of an argument.
-- **Midori.** Keep the line between recoverable errors and bugs that tear down the task. A bug is caught only at a task boundary, with `supervise`.
+- **Zig.** Keep error return traces and explicit allocation. The design builds the trace as an exit propagates, and makes an allocator a provider of an effect instead of an argument. Neither is built: an exit has no trace yet.
+- **Midori.** Keep the line between recoverable errors and bugs. Midori tears down the whole process on a bug. Here a bug ends its task, and it is caught only at a task boundary, with `supervise`.
 - **Wybe.** Keep interface integrity, the rule that public procedures declare and private ones infer, implicit state without globals, and in-out arguments. Wybe decides in-place updates by analysis, and its own benchmarks show both fast and copying outcomes. This design aims to make reuse a rule decided by an exact reference count at run time.

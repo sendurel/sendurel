@@ -2,7 +2,22 @@
 
 Sendurel is an experimental programming language with its compiler, standard library and tool.
 
-It is built on four mechanisms: data and codata, functions with several named exits, effect handlers, and values that are used once when you ask for it. It has no exceptions: a failure is a named, typed exit that stands in the signature.
+**Status:** an experiment. Version 0.1 is for testers. Every version before 1.0 may break your code.
+
+## What you get
+
+- **A signature that says everything.** A failure is a named, typed exit, and there are no exceptions. A public function lists its exits and the effects it needs.
+- **Dependencies without wiring.** Code asks for a clock, a file system or a logger, and a scope provides it. A test puts another one in its place with one line.
+- **One mechanism where other languages have several.** Generators, async, dependency injection and search are handlers, written as library code.
+- **Safety without a garbage collector.** Data is immutable and shared. A resource is closed on every way out. What two tasks may not share is a compile error, and there are no lifetime annotations.
+- **Packages that do only what you allow.** A dependency uses files or the network only when your manifest says so. If an update starts to need more, the build fails.
+- **One tool and nothing else to install.** The compiler is written in Sendurel and builds itself. It writes native code and links it, for Linux and Windows on x64 and ARM64 and for macOS on ARM64, each from any of them.
+
+Sendurel leaves out exceptions, null, inheritance, implicit conversions and macros.
+
+## Two examples
+
+A function returns, or leaves through a named exit. The caller answers an exit with `on`, gives one value for all with `orelse`, or passes it on.
 
 ```
 fn parsePort(s: Str): Int
@@ -22,9 +37,41 @@ fn main() =
   print("listening on {port}")
 ```
 
-**Status:** an experiment. Version 0.1 is for testers. Every version before 1.0 may break your code. The compiler is written in Sendurel, builds itself, and writes programs for Linux and Windows on x64 and ARM64 and for macOS on ARM64, with no other compiler or linker installed.
+A function asks for what it needs, here the clock and a way to send mail. A test provides both.
 
-The goals are memory safety in almost all cases, performance comparable to Go or to JIT-compiled C#, and modern code security features in every built program. The last two are goals and not where the compiler is today: [the overview](docs/overview.md) says more.
+```
+import std/test { mock, any }
+import std/time { fixed, date }
+
+effect Mail =
+  .send(to: Str, text: Str)
+
+data Invoice =
+  (id: Int, owner: Str, due: Instant)
+
+pub fn remind(i: Invoice)
+    needs Clock, Mail =
+  if i.due < now() then
+    send(i.owner, "Invoice {i.id} is due")
+
+test "an overdue invoice sends one mail" {
+  let mail = mock<Mail>()
+  mail.on(.send(any, any)).returns(())
+  with Mail = mail.provider
+  with Clock = fixed(date("2027-02-01"))
+
+  remind(Invoice(7, "ann@example.com",
+                 date("2027-01-15")))
+
+  assert mail.count(.send(any, any)) == 1
+}
+```
+
+## How it is built
+
+Four mechanisms carry the language, and every other feature is built from them: data and codata, functions with several exits, effects with providers and handlers, and values that are used once when you ask for it. [The overview](docs/overview.md) explains each, and says [what the design costs](docs/overview.md#what-it-costs).
+
+The goals are memory safety in almost all cases, performance comparable to Go or to JIT-compiled C#, and modern code security features in every built program. The last two are goals and not where the compiler is today.
 
 ## Where to start
 
