@@ -76,6 +76,7 @@ build --target linux-x64-glibc
 expect "and that loses it" "$R" "$(titles $N)"
 "$SNDL" test > "$D/log" 2>&1
 expect "the tests run" 0 $?
+# shellcheck disable=SC2010  # the names are the tool's
 expect "a runner of tests has none" "" "$(ls out/test | grep notices)"
 build --target linux-x64-glibc -o "$D/trig" "$D/trig.sndl"
 expect "std/math" "$R,std/math 0.1.0" "$(titles "$D/trig.notices.txt")"

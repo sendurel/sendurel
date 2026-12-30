@@ -94,7 +94,7 @@ marks() { sed -n 's/^\(== .*\|tests: .*\|approved.*\|removed.*\|unused.*\)$/\1/p
   $D/log; echo "exit $code"; }
 run() { "$SNDL" "$@" > $D/log 2>&1; code=$?; }
 
-cd $D/help
+cd $D/help || exit 1
 run build
 expect "build makes nothing of a test package" 0 $code
 grep -q "nothing to build" $D/log; expect "and says so" 0 $?
@@ -111,7 +111,7 @@ exit 0" "$(marks)"
 expect "the text" "a
 b" "$(cat baselines/tests/a/lines-through-a-helper.txt)"
 
-cd $D/app
+cd $D/app || exit 1
 run test
 expect "nothing is approved" \
 "== src/app/main.sndl
@@ -119,7 +119,7 @@ expect "nothing is approved" \
 tests: 6 blocks, 2 passed, 3 failed, 0 not built, \
 1 skipped, 0 failed as expected
 exit 1" "$(marks)"
-expect "a run writes no baselines" 1 "$([ -e baselines ]; echo $?)"
+expect "a run writes no baselines" 1 "$([ -e baselines ] && echo 0 || echo 1)"
 expect "what it received" "a-helper.txt
 the-greeting-one.txt
 two-results.one.txt" "$(ls out/received/app/tests/a)"
@@ -200,7 +200,7 @@ test "cases" (n: Int) {
   assert n == 1
 }
 X
-cd $D/marks
+cd $D/marks || exit 1
 run test marks.sndl
 expect "the reason of a mark" \
 "skip       a page: it needs a printer
@@ -240,7 +240,7 @@ test "a module value" {
 }
 X
 alive() { sed -n '/^alive: /p' $D/log; echo "exit $code"; }
-cd $D/live
+cd $D/live || exit 1
 run test
 expect "nothing is alive, nothing is said" "exit 0" "$(alive)"
 cat > tests/b.sndl <<'X'
@@ -264,7 +264,7 @@ expect "what a cycle leaves" \
 "alive: 2 objects after the test \`parity\` in tests/b.sndl
 alive: 2 objects at the end of the run
 exit 0" "$(alive)"
-cd $D/app
+cd $D/app || exit 1
 
 # a program cannot depend on a package of tests
 sed -i 's/dev-dependencies/dependencies/' package.toml
@@ -387,7 +387,7 @@ fn shape(): Shape = .size => 2
 
 test "a default" { assert shape().text == "b2" }
 X
-cd $D/names
+cd $D/names || exit 1
 run test
 expect "two test files with the same names, and a case that fails" \
 "== tests/a.sndl
@@ -398,7 +398,7 @@ exit 1" "$(marks)"
 expect "where it failed" "  at tests/a.sndl:31:3" \
 "$(grep '^  at tests/a' $D/log | head -1 | sed 's/ in .*//')"
 
-cd $D/lib
+cd $D/lib || exit 1
 run test
 expect "a library with blocks in src/" \
 "== src/lib/lib.sndl
@@ -462,7 +462,7 @@ expect "one file sees the givens for the tests" \
   "$("$SNDL" test $D/one/tests/a.sndl 2>&1 | tail -1)"
 # a path that begins with a drive, as `C:/` on
 # Windows: here a folder of that name
-cd $D
+cd $D || exit 1
 for d in C D; do
   mkdir -p $d:/x
   cat > $d:/x/one.sndl <<'X'
@@ -516,14 +516,14 @@ test "the code of the copy" {
 X
 one="tests: 1 blocks, 1 passed, 0 failed, 0 not built, \
 0 skipped, 0 failed as expected"
-cd $D/copy/std/csv
+cd $D/copy/std/csv || exit 1
 expect "a copy of a std package, from its folder" "$one" \
   "$("$SNDL" test . 2>&1 | tail -1)"
 sed -i.old 's/ = 7/ = 8/' src/csv/here.sndl
 run test .
 expect "and a change of it is seen" 1 $code
 mv src/csv/here.sndl.old src/csv/here.sndl
-cd $D/copy
+cd $D/copy || exit 1
 expect "and as std/csv" "$one" \
   "$("$SNDL" test std/csv 2>&1 | tail -1)"
 expect "and one file of it" "$one" \
@@ -567,7 +567,7 @@ test "slow cases" (n: Int) {
 }
 X
 ran() { sed -n '/^\(pass\|fail\|tests:\) /p' $D/log; echo "exit $code"; }
-cd $D/pick
+cd $D/pick || exit 1
 run test --accept
 expect "every test runs when nothing is asked" 0 $code
 run test --tag slow

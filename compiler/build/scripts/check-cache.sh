@@ -66,6 +66,7 @@ step() {
   got=$(./out/bin/app)
   "$SNDL" build --no-cache $3 -o "$W/fresh" >/dev/null 2>&1
   # no object stays beside a program
+  # shellcheck disable=SC2010  # the names are the tool's
   if ls out/bin/*.o "$W"/fresh.* 2>/dev/null | grep -E '\.(o|meta)$'; then
     echo "$1: an object is left"; fails=$((fails + 1))
   fi

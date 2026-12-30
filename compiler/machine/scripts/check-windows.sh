@@ -89,11 +89,11 @@ cc=x86_64-w64-mingw32-gcc
 [ $T = windows-arm64 ] && cc=aarch64-w64-mingw32-gcc
 here=$(dirname "$0")
 mkdir -p $O
-split=0; run=0; suite=0; self=0; sbuild=0
+run=0; suite=0; self=0; sbuild=0
 groups=()
 for a in "$@"; do
   case $a in
-    --split) split=1; export SNDL_SPLIT=1 ;;
+    --split) export SNDL_SPLIT=1 ;;
     --run) run=1 ;;
     --suite) suite=1 ;;
     --self) self=1 ;;
@@ -244,7 +244,6 @@ runcase() {
       head -5 "$tmp/bout" "$tmp/berr" | sed 's/^/    /'
       return
     fi
-  # shellcheck disable=SC2086
   elif ! env $envs $M build --target $T -o "$exe" "$f" > "$tmp/bout" 2> "$tmp/berr"
   then
     no "$name: does not build"
@@ -382,7 +381,7 @@ then
     else no "$name: its output differs"; fi
   done
   # the machine tool for Windows
-  if [ "${shard%/*}" != 1 ] || [ ${#groups[@]} != 0 -a $((suite + sbuild)) = 0 ]; then :
+  if [ "${shard%/*}" != 1 ] || { [ ${#groups[@]} != 0 ] && [ $((suite + sbuild)) = 0 ]; }; then :
   elif total=$((total + 1)); rm -f $O/machine.exe.m*.o; $M build --target $T -o $O/machine.exe \
       compiler/machine/tools/main.sndl > "$tmp/bout" 2> "$tmp/berr"; then
     if [ $run = 0 ]; then checkpe $O/machine.exe machine

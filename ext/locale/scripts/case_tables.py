@@ -21,7 +21,6 @@ in order, so that a letter is found without reading
 them all.
 """
 import pathlib
-import re
 import sys
 
 root = pathlib.Path(sys.argv[1])

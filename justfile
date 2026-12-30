@@ -26,3 +26,14 @@ claude *args:
 [positional-arguments]
 generated *args:
     @python3 tools/generated/run.py "$@"
+
+# Run the quick checks: the linters of the workflow, the scripts and the pages, and the checks that need no build (arguments go to check.sh)
+[group('dev')]
+[positional-arguments]
+check *args:
+    @bash tools/lint/check.sh "$@"
+
+# Have git run the quick checks, with the sign-off, before each push
+[group('dev')]
+hook:
+    @bash tools/lint/hook.sh

@@ -26,6 +26,14 @@ The first line fetches an earlier build of the compiler, and the second builds t
 ## Checking a change
 
 ```
+bash tools/lint/check.sh
+```
+
+This takes about a minute and needs no build: the linters of the workflow, the scripts and the pages. CI runs it first, and nothing else when it fails. `just hook` has git run it before each push. [The quick checks](tools/lint/README.md) has the rules.
+
+The tests, with the tool built:
+
+```
 bash tools/ci/fmt.sh
 sh tests/check-suite.sh
 sh compiler/check/scripts/check-outcomes.sh

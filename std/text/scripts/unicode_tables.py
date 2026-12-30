@@ -19,7 +19,6 @@ icu4c/source/test/testdata:
 std/text/scripts/fetch-unicode.sh downloads them.
 """
 import os
-import re
 import sys
 
 SIZE = 0x110000

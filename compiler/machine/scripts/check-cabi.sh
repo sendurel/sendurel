@@ -71,6 +71,7 @@ check() {
     diff $X/probe.out "$D/out1" | sed 's/^/  /'; head -5 "$D/err"
   fi
 }
+# shellcheck disable=SC2048  # targets have no spaces
 for t in ${*:-linux-x64 linux-arm64 macos-arm64 windows-x64}; do
   case $t in
   linux-x64)

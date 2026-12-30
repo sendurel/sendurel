@@ -62,18 +62,18 @@ done
   "$CC" -o "$tmp/c2.exe" "$tmp/c2.obj" && ok ||
   no "relayout of an object"
 if [ $run -eq 1 ]; then
-  cd "$tmp"
+  cd "$tmp" || exit 1
   out=$(./hello.exe | tr -d '\r')
   [ "$out" = "hello from sndl.pe" ] && ok ||
     no "hello: $out"
-  out=$(./o.exe | tr -d '\r'); code=$?
+  out=$(./o.exe | tr -d '\r')
   [ "$out" = "hello from an sndl.pe object" ] && ok ||
     no "object: $out"
   ./o.exe > /dev/null
   [ $? -eq 7 ] && ok || no "object's exit code"
   ./c2.exe
   [ $? -eq 4 ] && ok || no "relayout of an object, run"
-  cd - > /dev/null
+  cd - > /dev/null || exit 1
 fi
 rm -rf "$tmp"
 echo "pe: $pass passed, $fail failed"
