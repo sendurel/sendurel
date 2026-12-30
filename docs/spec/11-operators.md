@@ -66,8 +66,8 @@ let u = doc["user"]   // may exit none
 The rest variable sits behind the value type, as it does in `Lazy<T ..R>`. A given writes its exits there.
 
 ```
-codata Index<C, K => V ..R> =
-  .index(c: C, k: K): V ..R
+codata Index<unique C, K => V ..R> =
+  .index(c: &C, k: K): V ..R
 
 given<K, V> Index<Map<K, V>, K => V> =
   ...
@@ -77,6 +77,7 @@ given Index<Json, Str => Json | none> =
 ```
 
 - The collection and the key find the given. The value type and the exits come out of it, so they stand after `=>`.
+- The operation is lent the collection, so `x[i]` leaves `x` owned, and a unique type may have a given. The given reads the collection and does not keep it.
 - One type may have a given for each key type. A JSON document is read by a `Str` and by an `Int`, and the key of `doc[k]` says which.
 - Generic code that indexes carries the variable, as `needs Index<C, K => V ..R>`.
 - An index of several parts is a tuple: `m[i, j]` is `m[(i, j)]`. So a type that is read by a row and a column has a given with the key `(Int, Int)`.
