@@ -206,6 +206,32 @@ for x in cs
     both(x, y)   // error: may be one
 ```
 
+**A call is given places.** A place is a variable with the fields and indexes after it: `s`, `s.order`, `s.rows[i].x`. Two places are apart when they are in two variables, or when their ways part at a field before any index. `s.order` and `s.act` are apart. `s.rows[i]` and `s.rows[j]` are not, since `i` may be `j`, and nor are two fields behind them. A place and a part of it are not apart.
+
+- What a call holds, lent or in-out, is used by nothing else of the same call: no other argument, no lambda or block given to it, and not the function that is called, when that is a local one.
+- Places that are apart do not meet. A lambda, a block or a local function of the call may read and change the fields that the call does not hold.
+- A use of the whole variable is a use of every place in it: `total(s)`, `s == t`, `match s`.
+
+```
+// the call changes `s.order`,
+// the lambda reads `s.act`
+upBy(!s.order, v,
+  (x, y) => s.act[x] > s.act[y])
+
+// a count beside a list that changes
+each(!s.items, x => s.seen += 1)
+
+// lent one object, uses another
+drain(&s.a, 3, x => x + s.b.next())
+
+upBy(!s.order, v,
+  (x, y) => s.order.size > x)
+// error: the same field
+
+each(!s.order, x => print(total(s)))
+// error: the whole record
+```
+
 **`&` on a plain value** is allowed. It only passes the value.
 
 **What lends without `&`.**
@@ -242,12 +268,35 @@ let xs = drain(&c, 3)  // lend
 let y  = c.next()      // still mine
 ```
 
-A borrow is second-class. It can be lent on to another call, and nothing more. It is not moved to another name or to a parameter that takes it over, stored, returned, or given as the value of an exit. A kept function, an object and a spawned block cannot capture it. That removes the need for lifetime annotations.
+A borrow is second-class. It can be lent on to another call and bound with `let`, and nothing more. It is not moved to another name or to a parameter that takes it over, stored, returned, or given as the value of an exit. A kept function, an object and a spawned block cannot capture it. That removes the need for lifetime annotations.
 
 ```
 fn grab(c: &Counter): Counter =
   c   // error: a borrow
       // is not returned
+```
+
+**A borrow may have a name.** `let c = &place` gives the place a second name. The place is a variable, or a field or an item of one.
+
+```
+let c = &s.child
+c.next()
+c.next()
+```
+
+- The name is a borrow like any other. It is lent on, and it is not moved, stored, returned or captured by a kept function.
+- The name holds its place until it is used for the last time. Till then the place gets no new value, does not move and is not passed in-out, by its own name or as a part of what holds it. Nor does a part of the place.
+- The places apart from it stay free: `s.n += 1`.
+- A call is not given the place and the name together, as it is not given one value twice.
+- After the last use the place is free again. A use far below can turn an earlier line into an error, so the message names both lines. The other arms of an `if` or a `match` are not on the way, nor is what follows a `return`. A use in a loop counts for the next round.
+- Only `let` names a borrow. A `var` does not.
+
+```
+let c = &s.child
+s.child = counter(0)
+// error: `c` is used below
+c.next()
+s.child = counter(0)   // fine: `c` is done
 ```
 
 A borrow fills no type variable either: `List<&Counter>` is an error. Nor is it the type of a result: `fn first(cs: &List<Counter>): &Counter` is an error. The one exception is `split` of core, whose two slices do not overlap. An alias does not hide a borrow: a name for `&Counter` or for a function type without `keep` counts as the type itself.
@@ -273,8 +322,7 @@ par
 - A slice is taken from an array. A list or `Bytes` does not pass where a slice is expected: `b.toArray` copies the bytes into an array, and `let a: Array<T> = [..xs]` the items of a list.
 - One slice is not lent twice in one call. `copyFrom` of core takes two slices that overlap.
 - A slice is a borrow like any other: no kept function, object or task captures it, and it fills no type variable, as in `[&buf[0..2]]`. The functions of core over a `Seq` do take one, such as `map` and `sum`.
-- It is the one borrow that is bound to a name. `let x = &c`, where `c` is not plain, is an error: write `&c` where the call is.
-- A slice with a name holds its array until the name is used for the last time. Till then the array gets no new value and is not passed in-out, by its own name or as a part of what holds it: the slice would view an array that the place no longer has. An item may still be stored, and the other fields stay free. After the last use the place is free again.
+- A slice with a name holds its array until the name is used for the last time, as every borrow with a name does. Till then the array gets no new value, does not move and is not passed in-out, by its own name or as a part of what holds it: the slice would view an array that the place no longer has. An item may still be stored, and the other fields stay free. After the last use the place is free again.
 
 ```
 var s = S(Array<Float>(3, fill: 0.5), 0)
@@ -287,7 +335,6 @@ print(act[0])
 s.act = other      // fine: `act` is done
 ```
 
-- A use far below can turn an earlier line into an error, so the message names both lines. The other arms of an `if` or a `match` are not on the way, nor is what follows a `return`. A use in a loop counts for the next round.
 
 **In-out arguments.** A parameter marked `!` is passed in and handed back. The call site repeats the mark, so a change to a variable is always visible where it happens.
 
@@ -325,11 +372,11 @@ let x = pop(!todo)
 - A compound assignment follows the same rule. In `p.pos += lex(!p)` the call runs first, and `+=` then reads `p.pos` as the call left it.
 - An index of the place runs after the right side, and once. In `xs[next(!i)] += read()`, `read` runs first, then `next` a single time.
 - Another argument of the same call may read the variable, as in `f(!x, g(x))`. All arguments are worked out before the call starts, so `g` gets the value from before the change.
-- The variable cannot be passed in-out twice in one call, lent to another parameter, or used by a lambda or a block of the same call. Nor can one field of it, or a list together with one of its items: `swap(!s.a, !s.a)` is a compile error.
+- A place cannot be passed in-out twice in one call, lent to another parameter, or used by a lambda or a block of the same call. Nor can a list together with one of its items: `swap(!s.a, !s.a)` is a compile error.
 - Two items of one collection may both be passed, as in `swap(!xs[i], !xs[j])`. The indexes are compared before the call. When they are equal and the item is not plain, the call is a `bug`: both parameters would own one item. A plain item may be passed twice: both parameters are then one place, and each sees what the other stores. An index that is no literal and no name of a `let` runs before the other arguments then.
 - The call compares numbers, text, a `Bool` and a `Char`. Two items that are not plain, under keys of another type, are a compile error in one call.
-- Two different fields of one record count as two values. A call may change one and be lent the other, as in `up(!s.order, &s.act[0..])`, also where a name stands for the slice: `let act = &s.act[0..]` and then `up(!s.order, act)`. Two items of one list, and two slices of one array, do not count so. A lambda of the call that uses `s` is still refused.
-- The function that is called may not use the variable by its own name, as a local function could: it would have two names for one variable. A number, a `Bool` or a `Char` may be used there.
+- Two different fields of one record are two places. A call may change one and be lent the other, as in `up(!s.order, &s.act[0..])`, also where a name stands for the slice: `let act = &s.act[0..]` and then `up(!s.order, act)`. A lambda of the call may use the other fields too. Two items of one list, and two slices of one array, do not count so.
+- The function that is called may not use the place by its own name, as a local function could: it would have two names for one variable. It may use the other fields. A number, a `Bool` or a `Char` may be used there.
 - A clause of a `handle` around the call may read the variable while it runs. It sees it as the last finished change left it.
 - A change that does not finish leaves the variable as it was. In `a .= push(100 / i)`, a bug in the division leaves `a` with the items it had. So does a clause that does not resume.
 

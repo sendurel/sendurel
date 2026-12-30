@@ -418,6 +418,8 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | --- | --- | --- |
 | T-275 | `assign_after_lend.sndl` | In `x.f = g(!x)` the right side runs first and both changes hold |
 | T-078 | `borrow.sndl` | A borrow with &, and a slice of a buffer |
+| T-1362 | `borrow_with_a_name.sndl` | `let c = &place` names a borrow, which holds its place until its last use |
+| T-1360 | `call_other_fields.sndl` | A lambda, a block or a local function of a call uses the fields that the call does not hold |
 | T-520 | `capture_resource.sndl` | A resource that an object of a resource type captures moves into the object: the function that made it no longer closes it, and the object's `close` does, once. The parts of a tuple bound with `use` are each a binding of their own |
 | T-074 | `cleanup_bug.sndl` | A bug inside one cleanup does not stop the others |
 | T-272 | `cleanup_effect.sndl` | An effect operation in cleanup: resumed once, and not resumed |
@@ -933,9 +935,10 @@ Each breaks one rule, which its text names.
 | T-424 | `become_with_use.sndl` | A `become` while a `use` is pending |
 | T-813 | `block_exit_no_rest.sndl` | A block that takes an exit, given to a parameter whose type names neither that exit nor a rest `..R`, called under a `handle` that keeps `resume` |
 | T-1153 | `borrow_as_exit.sndl` | A borrow leaves as the value of an exit |
+| T-1363 | `borrow_holds_place.sndl` | The place of a borrow with a name gets no new value, does not move and is not passed in-out while the name is still used |
 | T-1154 | `borrow_in_kept.sndl` | A kept function captures a borrow |
 | T-227 | `borrow_in_spawn.sndl` | A borrow captured by a spawned task |
-| T-869 | `borrow_with_a_name.sndl` | A borrow of an object is bound to a name |
+| T-869 | `borrow_with_a_name.sndl` | A borrow of an object is bound to a `var` |
 | T-1155 | `brace_first_statement.sndl` | A statement on the line of a brace whose block goes on below |
 | T-1338 | `break_in_kept_block.sndl` | A block that is kept may run when the loop is over, so no `break` leaves that |
 | T-1119 | `break_no_loop.sndl` | A `break` with no loop around it |
@@ -945,6 +948,7 @@ Each breaks one rule, which its text names.
 | T-1157 | `call_no_prelude/` | `*` from a module of another package with no prelude |
 | T-1158 | `call_not_imported/` | A function of another module is imported before a dot call |
 | T-1159 | `call_private/` | A private function is not found through the type from outside |
+| T-1361 | `call_same_place.sndl` | A lambda or a local function of a call does not use the place that the call holds, a part of it or what holds it |
 | T-944 | `capture_case_missing.sndl` | A `match` of a captured value has no arm for an exit |
 | T-1160 | `captured_case_built.sndl` | A case of a captured value is not built by hand |
 | T-1161 | `case_name_small.sndl` | A case whose name starts with a small letter |

@@ -142,7 +142,8 @@ pub fn uniqueOut(bx: BX, ev: !Env, name: Str): UOut =
   // a local with a borrowed function in it, as the one of
   // a list, is a borrow
   let ls = ev.ur.locals.map(l =>
-    if not l.borrowed and (holdsLentFn(l.ty) or isSlice(l.ty)) then l with (borrowed: true) else l)
+    if not l.borrowed and (holdsLentFn(l.ty) or isSlice(l.ty) or l.named)
+        then l with (borrowed: true) else l)
   if ls.isEmpty then return UOut([], [])
   let ws = parWrites(ev) + storedBorrows(bx, ev, ls)
   var kinds: List<Int> = []
@@ -455,8 +456,8 @@ fn useStep(cx: UCtx, w: !UWalk, i: Int, e0: UEv) =
   sharedBranch(cx, !w, u, e)
   if e.b == 2 and cx.kinds[u] > 0 then
     msg(cx, !w, e.at, "U02", "`&` lends {q(cx.locals[u].name)} to a call, and "
-      + "this one stands outside a call: a borrow is not bound to a name, "
-      + "stored or returned")
+      + "this one stands outside a call: a borrow is bound with `let`, and "
+      + "is not stored or returned")
   var mode = e.b
   if mode == 3 then
     mode = 1
@@ -498,6 +499,8 @@ fn useStep(cx: UCtx, w: !UWalk, i: Int, e0: UEv) =
       + "the function around it")
     return
   if inDefer then return
+  // U21: nor does a place move while a borrow holds it
+  heldChange(cx, !w, i, UEv(72, a: u, b: 2, at: e.at), e.at)
   w.st = w.st with [u: 2]
   w.mat = w.mat with [u: i]
   w.moves .= push(e.at)
@@ -629,17 +632,25 @@ fn heldChange(cx: UCtx, w: !UWalk, i: Int, x: UEv, at: Int) =
   if at == x.at and w.frames.any(f => f.k == 30 and f.lam == 0
       and f.name != "") then return
   for h in cx.holds
-    if h.root != x.a or i <= h.from or not changesPlace(x.steps, h.steps) then
-      continue
-    // U10 has the uses in the call that takes the place
-    let call = if x.b == 1 then callOfMark(cx, i, x.at) else (0, 0)
+    if h.root != x.a or i <= h.from then continue
+    // an item may be stored through a slice of its array.
+    // Any other borrow holds all of its place
+    if isSlice(cx.locals[h.by].ty) then
+      if not changesPlace(x.steps, h.steps) then continue
+    else if stepsPart(x.steps, h.steps) then continue
+    // U10 has the uses in the call that takes the place,
+    // where the place is not plain
+    let call = if x.b == 1 and cx.kinds[h.root] > 0
+      then callOfMark(cx, i, x.at) else (0, 0)
     let later = usedAfterEvent(cx.state, i, h.uses.filter(u =>
       cx.evs[u.0].at < call.0 or cx.evs[u.0].at >= call.1))
     if later < 0 then continue
     let root = cx.locals[h.root].name
     let by = cx.locals[h.by]
     let what = if isSlice(by.ty) then "a slice" else "a borrow"
-    let how = if x.b == 1 then "is passed in-out" else "gets a new value"
+    let how = if x.b == 1 then "is passed in-out"
+      else if x.b == 2 then "moves"
+      else "gets a new value"
     msg(cx, !w, at, "U21", "{q(wayText(root, x.steps))} {how} here, and "
       + "{q(by.name)}, {what} of {q(wayText(root, h.steps))}, is used after "
       + "(line {lineOf(cx, cx.evs[later].at)}): a borrow with a name holds "
@@ -690,7 +701,9 @@ fn callStep(cx: UCtx, w: !UWalk, e: UEv) =
   for (i, x) in e.lent.indexed
     sets .= push(lentRoots(cx.state, x))
   let own = if e.d == 4 then
-      reach(cx, e.c).filter(u => cx.kinds[u] > 0).map(u => URoot(u, 1))
+      match localFnAt(cx.fns, e.c)
+        Some(f) => fnRoots(cx.state, f).filter(r => cx.kinds[r.root] > 0)
+        None => []
     else if e.c >= 0 and cx.locals[e.c].how != 2 then
       rootsOf(cx.state, e.c).filter(r => r.how == 1)
     else []
@@ -742,13 +755,14 @@ fn inOutTwice(cx: UCtx, w: !UWalk, e: UEv): Bool =
     if x.out == 0 or x.root < 0 then continue
     let name = q(cx.locals[x.root].name)
     if not isWord(cx.bx.db, x.ty)
-        and (if e.d == 4 then fnUses(cx.state, e.c, x.root)
-          else valueUses(cx.state, e.c, x.root)) then
+        and (if e.d == 4 then fnUsesPlace(cx.state, e.c, x.root, x.steps)
+          else valueUsesPlace(cx.state, e.c, x.root, x.steps)) then
       let f = if e.d != 4 then cx.locals[e.c].name
         else match localFnAt(cx.fns, e.c)
           Some(i) => cx.fns[i].name
           None => e.what
-      msg(cx, !w, x.from, "U10", "{q(f)} uses {name} itself, so {name} "
+      let place = placeText(cx, x)
+      msg(cx, !w, x.from, "U10", "{q(f)} uses {place} itself, so {place} "
         + "may not be passed in-out to it")
       return true
     for (j, y) in e.lent.indexed
@@ -773,11 +787,11 @@ fn inOutTwice(cx: UCtx, w: !UWalk, e: UEv): Bool =
           + (if y.out > 0 then "and only once in one call"
             else "and may not be lent to it as well"))
         return true
-      if y.kind != 0 and usesLocal(cx.state, x.root, [], u =>
+      if y.kind != 0 and usesPlace(cx.state, x.root, x.steps, [], u =>
         cx.evs[u].at >= y.from and cx.evs[u].at < y.to) then
-        msg(cx, !w, y.from, "U10", "this function uses {name}, which is "
-          + "passed in-out to {q(e.what)} in the same call: it may not use "
-          + "it meanwhile")
+        msg(cx, !w, y.from, "U10", "this function uses {placeText(cx, x)}, "
+          + "which is passed in-out to {q(e.what)} in the same call: it may "
+          + "not use it meanwhile")
         return true
   false
 
