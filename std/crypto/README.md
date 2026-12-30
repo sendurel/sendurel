@@ -26,7 +26,8 @@ Functions are called with the prefix, as `crypto.sha256(data)`. Types, effects a
 | --- | --- |
 | `crypto` | Hashes, checksums, `Entropy` and `Secret`: this page |
 | [crypto.cipher](docs/cipher.md) | `seal` and `open`: AES-GCM and ChaCha20-Poly1305 |
-| [crypto.kdf](docs/kdf.md) | Keys from other secrets: HKDF and PBKDF2 |
+| [crypto.kdf](docs/kdf.md) | Keys from other secrets: HKDF, Argon2id and PBKDF2 |
+| [crypto.password](docs/password.md) | A password kept for a login |
 
 **No expert outside the project has reviewed the code of this package.** It gives the published results. The page of `crypto.cipher` says what was checked and what is not guaranteed.
 
