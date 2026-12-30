@@ -617,6 +617,7 @@ The page is that of the reference.
 | U18 | a branch of `par` or `race` that changes a `var` from outside, or shares a value that is not plain | [Concurrency][conc] |
 | U19 | `use` of a value that is no resource | [Resources][res] |
 | U20 | a second use of the value of an `@inplace` variable, which would copy it | [Memory model][mem] |
+| U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used | [State and borrowing][bor] |
 
 ### Warnings: W
 
@@ -1031,6 +1032,15 @@ may lend:
   lambda.
 - U10: two values lent in one call reach no common
   state, nor does the function called.
+- U21: a borrow with a name holds its place from its
+  `let` to its last use (`holdsOf`, ureach.sndl). A
+  change of the place, or of what holds it, is
+  refused when the body can come from it to a use
+  (`usedAfterEvent`): the other arms of its
+  alternatives are skipped, a `return` ends the
+  way, and the end of a loop around a use stands
+  for the next round. A change in a local function
+  runs where the function is used.
 - U04: a kept function or a clause of an object
   gives away nothing that it captured.
 
