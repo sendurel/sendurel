@@ -8,26 +8,28 @@ No existing language combines all of this. The closest are listed below with the
 - The paper's own section on future work lists what Coo leaves out: parametric polymorphism first, then delimited control, join points compiled to jumps, closures made before run time, and machine code. Checked on 14 December 2026.
 - [Coo](https://github.com/pdownen/coo) is on GitHub, an interpreter in Haskell. Its example `handling.coo` divides with two continuations, an error path and a main path. That is a named exit without the name and without a type.
 
-The entries below are from memory and were not checked against current releases. The rows of Lean 4, Rattle and Futhark are the exception: they were read from their sources, as were Lean's two papers. So are the notes from the literature survey at the end of this page.
+Each row of the table was read from the source that its name links to, or from the notes and papers below.
 
 **Languages**
 
 | Language | Idea shared with this design |
 | --- | --- |
-| Koka | Effect handlers as the organizing idea; reference counting with reuse |
-| Effekt | Second-class capabilities, so effect-generic code needs no annotations |
-| OCaml 5 | One-shot effect handlers in production |
-| Flix | Effect system with first-class Datalog |
-| Verse | Functional logic programming; failure as control flow |
-| Rust | Ownership; errors as values |
-| Swift | Typed errors signaled in a register and checked after the call |
-| Zig | Error return traces; allocators passed explicitly |
+| [Koka](https://koka-lang.github.io/koka/doc/book.html) | Effect types and handlers as the organizing idea; Perceus, reference counting with reuse and no garbage collector |
+| [Effekt](https://se.informatik.uni-tuebingen.de/publications/brachthaeuser20effekt.pdf) | Effects as capabilities and functions that are second-class, so effect-generic code needs no effect variables |
+| [OCaml 5](https://ocaml.org/manual/effects.html) | One-shot effect handlers: a continuation is resumed once, and a second resume is an error at run time |
+| [Flix](https://flix.dev/) | User-defined effects and handlers, with Datalog constraints as first-class values |
+| [Verse](https://verselang.github.io/book/08_failure) | Functional logic programming; a branch is taken when an expression succeeds, so failure drives control flow |
+| [Rust](https://doc.rust-lang.org/book/) | Ownership; recoverable errors as values of `Result` |
+| [Swift](https://github.com/apple/swift-evolution/blob/main/proposals/0413-typed-throws.md) | Typed errors, `throws(E)`; an error comes back in a register, and the caller checks it after the call |
+| [Zig](https://ziglang.org/learn/overview/) | Error return traces, made without unwinding the stack; a function that allocates takes an allocator as a parameter |
 | Lean 4 | Reference counting with reuse of memory; local mutation, early return and loops compiled to pure code |
-| Midori | Recoverable errors separated from bugs that tear down the task |
+| [Midori](https://joeduffyblog.com/2016/02/07/the-error-model/) | Recoverable errors, which stand in the signature, apart from bugs, which tear down the process |
 | Rattle | One default instance with named ones beside it; generic code compiled once; a compiler that works on demand |
 | Futhark | Unique arrays changed in place in a pure language; parallel sums over an associative operator |
 | Duo | A research language built directly on the sequent calculus: data and codata, producers and consumers, with algebraic subtyping for inference |
 | Wybe | Everything a unit reads or produces appears in its checked interface; state passed implicitly without globals; in-out arguments |
+
+The register of a Swift error is described in [Swift Error Handling Implementation](https://mikeash.com/pyblog/friday-qa-2017-08-25-swift-error-handling-implementation.html), written for Swift 4.
 
 ## Notes on kept functions and the rest variable
 
@@ -66,6 +68,7 @@ Checked on 10 December 2026. Rust reserves `become` for an explicit tail call, a
 
 **Papers and books**
 
+- Augustsson and others, [*The Verse Calculus: A Core Calculus for Deterministic Functional Logic Programming*](https://doi.org/10.1145/3607845) (ICFP 2023). The calculus under Verse.
 - Levy, *Call-by-Push-Value: Decomposing Call-by-Value and Call-by-Name*. The value and computation split behind polarity.
 - Wadler, *A Taste of Linear Logic*. Resources used exactly once.
 - Shivers and Fisher, *Multi-return Function Calls* (2004). Several return points per call.
