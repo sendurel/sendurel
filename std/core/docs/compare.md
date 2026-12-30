@@ -30,6 +30,8 @@ pub codata Ord<T> needs Eq<T> =
 let width = larger(80, title.charSize)
 ```
 
+For two numbers, `max(a, b)` and `min(a, b)` of [number](number.md) do the same.
+
 Core has two named givens for the order of a type the other way round:
 
 ```
@@ -39,6 +41,18 @@ given<T> Ord<T> as reversed needs Ord<T>
 
 - A type argument names them: a `Set<Int by reversed>` is walked from the largest to the smallest, and a `Heap<Int by reversed>` of `std/collections` gives the largest first.
 - A sort takes a direction instead: `xs.sort(Descending)`.
+
+`Reversed(x)` is a value with that order, for one part of a key:
+
+```
+pub data Reversed<T> = (value: T)
+given<T> Ord<Reversed<T>> needs Ord<T>
+```
+
+```
+// large scores first, then by name
+xs.sortBy(p => (Reversed(p.score), p.name))
+```
 
 ## Hash
 
