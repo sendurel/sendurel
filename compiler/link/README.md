@@ -124,6 +124,8 @@ pub data Job = (
   foreign: List<Foreign> = [],
   archives: List<Str> = [],
   symbols: Bool = true,
+  needs: List<Str> = [],
+  beside: Bool = false,
 )
 ```
 
@@ -135,6 +137,8 @@ pub data Job = (
 - `home` is the folder of the toolchain, where musl is looked for, or "".
 - `foreign` are the functions of C that the program declares, each with its shared library.
 - `archives` are the files of the static libraries, for Linux and the own linker only.
+- `needs` are shared libraries of the system that the static libraries call. A program for glibc names each, after those whose names it uses.
+- With `beside`, a program for glibc looks for its libraries in its own folder first: a run path of `$ORIGIN`.
 - Without `symbols`, a program for Linux or macOS holds no names of its own functions and data. One for Windows never does.
 
 `Kit` is what the toolchain carries for a link: the folder of musl and the names its `libc.a` defines. `noKit` is empty, for a link that needs none.
@@ -197,6 +201,8 @@ readArchive(b: Bytes)
     : List<Member> | bad: ArchiveError
 archiveIndex(b: Bytes)
     : List<Str> | bad: ArchiveError
+sharedNames(b: Bytes, t: Target)
+    : List<Str> | bad: LinkError
 importMember(dll: Str, name: Str,
     kind: ImportKind,
     arm: Bool = false): Member
@@ -229,6 +235,8 @@ machoOf(b: Bytes)
 - `muslKit` reads the folder that the variable `SNDL_MUSL` names, or `vendor/musl/<arch>` of the toolchain (`home`, or `SNDL_HOME`) or of the repository. It holds musl's `libc.a`, `crt1.o`, `rcrt1.o`, `crti.o` and `crtn.o` for that processor.
 - `carriedPath` finds a path of the repository from the working folder or a folder above it. `carriedMusl` is the path of musl.
 - `archiveIndex` reads only the index of an archive, of 4 or 8 bytes for an offset. An archive with no index, or a thin one, is an error.
+- `sharedNames` gives the names that a shared library of Linux defines for other files, from its `.dynsym`. A file that is no shared library for the target's processor is an error.
+- `glibcLibraries` are the shared libraries that are glibc's own, and `windowsLibraries` the DLLs that every Windows has. A program that names one of them needs nothing installed.
 - `link` with lld writes the inputs of the plan into the folder `<output>.link`, runs lld, and removes the folder when the link succeeds.
 - The program run is the one the variable `SNDL_LLD` names, given `-flavor gnu`, `link` or `darwin` first. With no such variable it is `ld.lld`, `lld-link` or `ld64.lld` on the path.
 - `archive` writes the `ar` format of GNU, with its index and its table of long names. `readArchive` also reads Microsoft's.
