@@ -432,6 +432,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-079 | `in_out.sndl` | Pop through an in-out argument and through a dot call |
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
 | T-1272 | `in_out_order.sndl` | The order of a change in-out, and two places of one variable |
+| T-1356 | `in_out_same_item.sndl` | Two in-out arguments that are one item of a collection: a bug at the call when the item is not plain |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
 | T-077 | `object_var.sndl` | A counter object that captures a var |
 | T-772 | `owned_provider.sndl` | A provider of the type `resource E` owns the resources its clauses capture. `with` takes it over and closes it after the lines it covers, on every way out: the end, an exit, a `return`, a bug and a cancel. A plain provider fits where one is expected |
@@ -1056,6 +1057,7 @@ Each breaks one rule, which its text names.
 | T-1186 | `in_out_into_rest.sndl` | A rest parameter takes no variable by `!` |
 | T-842 | `in_out_no_mark.sndl` | A call that leaves out the `!` of an in-out argument |
 | T-875 | `in_out_no_place.sndl` | An in-out argument that is no `var` |
+| T-1357 | `in_out_place_twice.sndl` | One field is not passed in-out twice in one call, nor a list with one of its items |
 | T-888 | `in_out_to_its_user.sndl` | A list is passed in-out to a local function that uses it by its name |
 | T-882 | `in_out_twice.sndl` | A variable is passed in-out twice in one call |
 | T-383 | `inline_and_noinline.sndl` | `@inline` and `@noinline` on one function |

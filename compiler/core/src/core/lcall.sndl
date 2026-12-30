@@ -16,6 +16,158 @@ import sndl/source
 /// after it, also when the call leaves by an exit.
 pub fn callL(lx: !LX, c: CExpr, callee: Option<CExpr>, args: List<CExpr>,
              places: List<Int>): Expr =
+  if twiceL(!lx, c, callee, args, places) is Some(e) then return e
+  itemCallL(!lx, c, callee, args, places)
+
+// One step of a place after its root: a field, or
+// an index.
+data PStep = (field: Str, index: Option<CExpr>)
+
+// The root of a place and the steps after it.
+fn placeSteps(c: CExpr): (Str, List<PStep>) =
+  match c.kind
+    KLocal(n) => (n, [])
+    KField(recv, name) =>
+      let (r, ss) = placeSteps(recv)
+      (r, ss + [PStep(name, None)])
+    KIndex(recv, index) =>
+      let (r, ss) = placeSteps(recv)
+      (r, ss + [PStep("", Some(index))])
+    _ => ("", [])
+
+// The place with the index of step `k` read from the
+// local `name`.
+fn withIndex(c: CExpr, depth: Int, k: Int, name: Str): CExpr =
+  match c.kind
+    KField(recv, f) =>
+      c with (kind: KField(withIndex(recv, depth - 1, k, name), f))
+    KIndex(recv, index) =>
+      if depth - 1 == k then
+        c with (kind: KIndex(recv, index with (kind: KLocal(name),
+          givens: [])))
+      else c with (kind: KIndex(withIndex(recv, depth - 1, k, name), index))
+    _ => c
+
+// Whether an index gives the same value wherever it is
+// read in the call: a literal, or a name that is no
+// `var`.
+fn steadyIndex(lx: LX, c: CExpr): Bool =
+  match c.kind
+    KLit(_) => true
+    KLocal(n) =>
+      match findBind(lx, n)
+        Some(b) => b.kind == LLet or b.kind == LParam
+        None => false
+    _ => false
+
+fn notPlain(lx: LX, t: Ty): Bool =
+  check.kindOfTy(lx.db, check.stripMarks(t), false) > 0
+
+// Two in-out arguments that are items of one
+// collection, as `f(!xs[i], !xs[j])`. With equal
+// indexes both parameters would get one item. For a
+// plain item the second store wins. One that is not
+// plain would have two owners, so equal indexes are a
+// bug there, found before the call. An index that is
+// no literal and no name of a `let` runs once, before
+// the other arguments.
+fn twiceL(lx: !LX, c: CExpr, callee: Option<CExpr>, args: List<CExpr>,
+          places: List<Int>): Option<Expr> =
+  var outs: List<(Int, CExpr)> = []
+  for (j, a) in args.indexed
+    match a.kind
+      KOp("!", [x]) => outs .= push((j, x))
+      _ => ()
+  if outs.size < 2 then return None
+  let at = c.range.start
+  // the pairs of indexes that must not all be equal,
+  // for each two places that may be one item
+  var groups: List<List<(Int, Int, Int, Int)>> = []
+  for (p, (ja, a)) in outs.indexed
+    for (jb, b) in outs.drop(p + 1)
+      if not notPlain(lx, a.ty) and not notPlain(lx, b.ty) then continue
+      let (ra, sa) = placeSteps(a)
+      let (rb, sb) = placeSteps(b)
+      if ra == "" or ra != rb then continue
+      var pairs: List<(Int, Int, Int, Int)> = []
+      var apart = false
+      var blind = false
+      for k in 0..sa.size.smaller(sb.size)
+        match (sa[k].index, sb[k].index)
+          (Some(x), Some(y)) =>
+            if not isPrimEq(lx, x.ty) or not isPrimEq(lx, y.ty) then
+              blind = true
+            else match (x.kind, y.kind)
+              (KLit(s), KLit(t)) =>
+                if s != t then apart = true else pairs .= push((ja, k, jb, k))
+              _ => pairs .= push((ja, k, jb, k))
+          (None, None) => if sa[k].field != sb[k].field then apart = true
+          _ => apart = true
+        if apart then break
+      // the checker refuses these (U10)
+      if not apart and blind then
+        return Some(unsupported(!lx, "two in-out items with keys that "
+          + "are not compared", at, c.ty))
+      if not apart and not pairs.isEmpty then groups .= push(pairs)
+  if groups.isEmpty then return None
+  let m = mark(lx)
+  var pre: List<Stmt> = []
+  var args2 = args
+  // an index that may change is read once
+  var temps: List<(Int, Int, Str)> = []
+  for g in groups
+    for (ja, ka, jb, kb) in g
+      for (j, k) in [(ja, ka), (jb, kb)]
+        if temps.any(t => t.0 == j and t.1 == k) then continue
+        let x = match args2[j].kind
+          KOp(_, [x]) => x
+          _ => args2[j]
+        let (_, ss) = placeSteps(x)
+        let ix = ss[k].index.get orelse continue
+        if steadyIndex(lx, ix) then continue
+        let v = exprL(!lx, ix)
+        let n = tempName(!lx)
+        let _ = bindLocal(!lx, n, LLet)
+        pre .= push(Stmt(at, SLet(Pat(at, ix.ty, PName(n)), v)))
+        temps .= push((j, k, n))
+        args2 = args2 with [j: args2[j] with (kind: KOp("!", [
+          withIndex(x, ss.size, k, n)]))]
+  var bug = -1
+  for id in (lx.db.names.get(0) orelse [:]).get("bug") orelse []
+    bug = id
+  let boolTy = coreTy(lx, "Bool")
+  for g in groups
+    var cond: Option<Expr> = None
+    var name = ""
+    for (ja, ka, jb, kb) in g
+      var sides: List<Expr> = []
+      for (j, k) in [(ja, ka), (jb, kb)]
+        let x = match args2[j].kind
+          KOp(_, [x]) => x
+          _ => args2[j]
+        let (r, ss) = placeSteps(x)
+        name = r
+        match ss[k].index
+          Some(ix) => sides .= push(exprL(!lx, ix))
+          None => ()
+      if sides.size != 2 then continue
+      let eq = Expr(at, boolTy, EPrim("eq", sides))
+      cond = match cond
+        Some(e) => Some(Expr(at, boolTy, ELogic("and", e, eq)))
+        None => Some(eq)
+    let test = cond.get orelse continue
+    let text = Expr(at, lx.strTy, EStr("one item of `{name}` is passed "
+      + "in-out twice in one call: the indexes are equal, and the item "
+      + "is not plain"))
+    let call = Expr(at, YUnit, ECall(FEntry(bug, "bug", []),
+      [Arg(RParam(0), text)], [], false))
+    pre .= push(Stmt(at, SExpr(Expr(at, YUnit, EIf(test, call, unitE(at))))))
+  let body = itemCallL(!lx, c, callee, args2, places)
+  leave(!lx, m)
+  Some(Expr(at, c.ty, EBlock(pre + [Stmt(at, SExpr(body))])))
+
+fn itemCallL(lx: !LX, c: CExpr, callee: Option<CExpr>, args: List<CExpr>,
+             places: List<Int>): Expr =
   for (j, a) in args.indexed
     match a.kind
       KOp("!", [x]) =>
@@ -48,7 +200,7 @@ fn packedArgL(lx: !LX, c: CExpr, callee: Option<CExpr>, args: List<CExpr>,
   let _ = bindLocal(!lx, vn, LSlot)
   let rv = Expr(at, a.ty, ELocal(localRead(lx, vn), false))
   let st = givenCall(!lx, a.givens[0], "store", [ra, ri, rv], recv.ty, at)
-  let body = callL(!lx, c, callee,
+  let body = itemCallL(!lx, c, callee,
     args with [j: a with (kind: KLocal(vn), givens: [])], places)
   leave(!lx, m)
   Expr(at, c.ty, EBlock([
@@ -89,7 +241,7 @@ fn storedArgL(lx: !LX, c: CExpr, callee: Option<CExpr>, args: List<CExpr>,
   let _ = bindLocal(!lx, vn, LSlot)
   let rv = Expr(at, a.ty, ELocal(localRead(lx, vn), false))
   let st = writePlace(!lx, at, held, rv)
-  let body = callL(!lx, c, callee,
+  let body = itemCallL(!lx, c, callee,
     args with [j: a with (kind: KLocal(vn), givens: [])], places)
   leave(!lx, m)
   Expr(at, c.ty, EBlock(pre + [
