@@ -1,0 +1,171 @@
+// cli/src/cli/fmt.sndl
+// `sndl fmt`: the files of a package, or files
+// by name, put in the one layout of
+// sndl/format. `--check` changes nothing and
+// fails when a file would change.
+
+import std/fs
+import std/fs { Fs, path }
+import std/os { Env }
+import sndl/build
+import sndl/check
+import sndl/format
+import sndl/format { Imported, Opened }
+import sndl/manifest
+import sndl/source
+
+// What became of a file.
+data Outcome =
+  | Kept
+  | Changed
+  | Failed
+
+// The types of the modules read so far, by the
+// folder of the module, each with the names
+// that come with it.
+alias Known = Map<Str, Map<Str, List<Str>>>
+
+fn fmtCommand(args: List<Str>): U8 needs Fs, Env, Console =
+  for a in args
+    if a.startsWith("-") and a != "--check" then
+      printError("fmt: there is no option {a}: the layout has none, and "
+        + "--check only looks")
+      return 2.toU8
+  let look = args.has("--check")
+  let given = args.filter(a => not a.startsWith("-"))
+    .map(a => build.slashed(a))
+  let targets = if given.isEmpty then ["."] else given
+  var files: List<Str> = []
+  var code = 0
+  for t in targets
+    if isFile(t) then files .= push(t)
+    else if exists(path(t)) then files = files + sourcesUnder(t)
+    else
+      printError("fmt: {t} is not there")
+      code = 1
+  let h = home()
+  var known: Known = [:]
+  for f in files
+    match fmtFile(f, h, look, !known)
+      Kept => ()
+      Changed =>
+        print(f)
+        if look then code = 1
+      Failed => code = 1
+  code.toU8
+
+// The source files under a folder, sorted.
+// Left out are folders with a dot in their
+// name, `out/`, and `data/`, whose files are
+// read as they are by `embed` and by tests.
+fn sourcesUnder(dir: Str): List<Str> needs Fs, Console =
+  let entries = list(path(dir))
+    on io(e) =>
+      printError("fmt: {dir} cannot be read")
+      return []
+  var out: List<Str> = []
+  for p in entries
+    let n = fs.name(p)
+    let full = if dir == "." then n
+      else if dir.endsWith("/") then dir + n
+      else dir + "/" + n
+    if isFile(full) then
+      if source.isSourceFile(n) then out .= push(full)
+    else if not n.contains(".") and n != "out" and n != "data" then
+      out = out + sourcesUnder(full)
+  out.sort
+
+fn fmtFile(file: Str, h: Str, look: Bool, known: !Known): Outcome
+    needs Fs, Console =
+  let text = fs.readText(path(file))
+    on bad(_) =>
+      printError("{file}: the file is not UTF-8 text")
+      return Failed
+    on io(_) =>
+      printError("{file}: the file cannot be read")
+      return Failed
+  let read = format.openFile(text)
+    on broken(ms) =>
+      let src = source.source(file, text)
+      for m in ms
+        printError(source.render(src, m))
+      return Failed
+  let drop = unusedImports(read, file, h, !known)
+  let out = format.laidOut(read, drop)
+    on changed =>
+      printError("{file}: left as it is: the layout would change what the "
+        + "file means, a fault of sndl fmt")
+      return Failed
+  if out == text then return Kept
+  if not look then
+    fs.writeText(path(file), out)
+      on io(_) =>
+        printError("{file}: the file cannot be written")
+        return Failed
+  Changed
+
+// The imports that are certain to be unused:
+// their name does not stand in the file. A type
+// brings its cases or operations, so its
+// module is read too; when that is not found,
+// or does not declare the type, the import
+// stays.
+fn unusedImports(read: Opened, file: Str, h: Str, known: !Known)
+    : List<Imported>
+    needs Fs =
+  let names = format.namesOf(read)
+  var out: List<Imported> = []
+  for i in format.unnamedImports(read, names)
+    let first = i.name.charAt(0) orelse 'a'
+    if first < 'A' or first > 'Z' then
+      out .= push(i)
+      continue
+    let dir = moduleFolder(i.path, file, h) orelse continue
+    if not known.has(dir) then
+      let types = typesIn(dir)
+      known = known with [dir: types]
+    let types = known.get(dir) orelse continue
+    let with_ = types.get(i.name) orelse continue
+    if not with_.any(n => names.has(n)) then out .= push(i)
+  out
+
+// The types of the module in a folder.
+fn typesIn(dir: Str): Map<Str, List<Str>> needs Fs =
+  var out: Map<Str, List<Str>> = [:]
+  let entries = list(path(dir)) orelse return out
+  for p in entries
+    let n = fs.name(p)
+    if not source.isSourceFile(n) then continue
+    let text = fs.readText(path(dir + "/" + n)) orelse continue
+    for (name, names) in format.typesOf(text)
+      out = out with [name: names]
+  out
+
+// The folder of the module an import names, as
+// a file sees it.
+fn moduleFolder(imp: Str, file: Str, h: Str): Str | none needs Fs =
+  let at = imp.indexOf("/") orelse
+    return packageAbove(file) + "/src/" + imp.replace(".", "/")
+  let rest = imp[at + 1..]
+  let name = imp[..at] + "/" + rest.split(".")[0]
+  let inside = "/src/" + rest.replace(".", "/")
+  if imp.startsWith("std/") then return h + "/" + name + inside
+  let dir = packageAbove(file)
+  let toml = fs.readText(path(dir + "/package.toml")) orelse exit none
+  let m = manifest.parse(toml) orelse exit none
+  if m.package.name == name then return dir + inside
+  let dep = m.dependencies.get(name) orelse exit none
+  let to = dep.path.get orelse exit none
+  dir + "/" + to + inside
+
+// The nearest folder at or above a file's with
+// a `package.toml`.
+fn packageAbove(file: Str): Str | none needs Fs =
+  let rooted = check.isRooted(file)
+  var dir = build.parentOf(file)
+  loop
+    if rooted and dir == "" then exit none
+    let here = if dir == "" then "." else dir
+    if exists(path(here + "/package.toml")) then return here
+    if dir == "" or dir == build.parentOf(dir) then exit none
+    dir = build.parentOf(dir)

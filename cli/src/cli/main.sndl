@@ -1,0 +1,969 @@
+// cli/src/cli/main.sndl
+// The `sndl` tool:
+//   sndl new <group/name>
+//   sndl init [group/name]
+//   sndl check [input]
+//   sndl build [input] [-o <program>]
+//   sndl run [input] [-- args...]
+//   sndl eval [input] [-- args...]
+//   sndl eval -e <expression>
+//   sndl test [input...] [--accept] [--tag t]
+//             [--name text] [--timeout seconds]
+//     [--values <n>] [--seed <n>]
+//   sndl fmt [--check] [input...]
+//   sndl add [group/name] --git <address>
+//     [--tag <tag> | --rev <commit>]
+//   sndl add [group/name] --path <folder>
+//   sndl add ext/<name>
+//   sndl clean [input]
+//   sndl config [key | set | unset | path]
+//   sndl version
+//   sndl help
+// A target is a package's folder (the
+// default is the working folder) or a file.
+// Output goes under `out/` beside it, or
+// under `$SNDL_OUT`: the program in `bin/`, a
+// runner of tests in `test/`. Objects of modules are kept in
+// the cache, whose folder and size the
+// settings give (config.sndl); `--no-cache`
+// makes each one again. `--offline` fetches no
+// dependency, and `--locked` stops when
+// `package.lock` would change. The standard library is found
+// under `$SNDL_HOME`, else two folders above
+// the program when `std/` is there, else
+// under the working folder.
+
+import std/fs
+import std/fs { FileKind, Fs, path }
+import std/os
+import std/os { Env, Process }
+import std/test.baselines { Setup }
+import std/toml
+import std/toml { Toml }
+import sndl/build
+import sndl/build { Failure, Finding, Options, Report, Sources, Target }
+import sndl/check
+import sndl/check { Stop, TestPick, TestRun }
+import sndl/eval
+import sndl/manifest
+import sndl/source
+import approve { endResults, startResults }
+import settings { Settings }
+
+fn usageText(): Str =
+  [
+    "usage: sndl <command> [arguments]",
+    "",
+    "  new <group/name>   a package in a new folder",
+    "  init [group/name]  a package in this folder",
+    "  check [input]      check, with no build",
+    "  build [input] [-o program]",
+    "  run [input] [-- args...]",
+    "  eval [input] [-- args...]",
+    "  eval -e <expression>",
+    "                     run with no build, on the interpreter",
+    "  test [--accept] [--tag <name>] [--name <text>]",
+    "       [--timeout <seconds>] [input...]",
+    "                     build and run test blocks",
+    "  fmt [--check] [input...]",
+    "                     put the source in the one layout",
+    "  add [group/name] --git <address> | --path <folder>",
+    "  add ext/<name>     an extended package of the toolchain",
+    "                     write a dependency into package.toml",
+    "  clean [input]      remove out/",
+    "  config             show and change settings",
+    "  version            the version, the commit and the system",
+    "  help               this text",
+    "",
+    "The input is a package's folder (default .) or a file.",
+    "--target <name> builds for another system: "
+    + build.targetNames.join(", ") + ".",
+    "--release and --debug name the mode. build takes release, "
+    + "run and test debug.",
+    "--copies, for run: at the end, the lines that copied most.",
+    "--no-cache makes every object again.",
+    "--offline fetches no package.",
+    "--locked stops when package.lock would change.",
+    "--verbose says what a build made and what it kept.",
+    "--times prints how long each part of a build took.",
+    "--values <n> and --seed <n> are for the values test makes.",
+  ].join("\n")
+
+fn usage(): U8 =
+  printError(usageText())
+  2.toU8
+
+// ---- where things are ----
+
+// The folder of the toolchain: the standard
+// library is under it.
+fn home(): Str needs Fs, Env =
+  let h = build.variable("HOME") orelse ""
+  if h != "" then return h
+  let d = build.parentOf(build.parentOf(ownFile()))
+  if d != "" and exists(path(d + "/std/core")) then return d
+  "."
+
+// The file of this program, links followed. It does
+// not depend on how the program was started: Windows
+// may pass a name of another system, as that of WSL.
+// "" when the system does not say.
+fn ownFile(): Str needs Env =
+  let p = programFile() on io(_) => return ""
+  "{p}"
+
+fn isFile(p: Str): Bool needs Fs =
+  let i = info(path(p)) on io(e) => return false
+  match i.kind
+    Directory => false
+    _ => true
+
+fn stdOf(h: Str): Str = if h == "." then "" else h + "/std"
+
+// Whether the standard library is where the toolchain
+// is. Without it each name of core would be told as
+// not known.
+fn libraryThere(): Bool needs Fs, Env, Console =
+  let h = home()
+  let dir = if h == "." then "std" else h + "/std"
+  if exists(path(dir + "/core")) then return true
+  printError("the standard library is not found: there is no `{dir}/core`. "
+    + "Set SNDL_HOME to the folder of the toolchain, the one with `std/`")
+  false
+
+// The extended packages that came with the toolchain:
+// `ext/` beside `std/`.
+fn extOf(h: Str): Str = if h == "." then "ext" else h + "/ext"
+
+// The runtime: under `runtime/` of an
+// installed toolchain, `compiler/runtime/` of
+// the repository.
+fn runtimeOf(h: Str): Str needs Fs =
+  let a = if h == "." then "runtime" else h + "/runtime"
+  if exists(path(a + "/package.toml")) then a
+  else if h == "." then "compiler/runtime"
+  else h + "/compiler/runtime"
+
+// The folder of what the toolchain carries
+// ready-built. The repository has none.
+fn readyOf(h: Str): Str = if h == "." then "ready-built"
+  else h + "/ready-built"
+
+// A hash of this program, a part of the key of
+// every object: another build of the compiler
+// makes its own objects. "" when its file is
+// not found; then nothing is cached.
+fn compilerId(): Str needs Fs, Env =
+  // on Linux this name gives the program also when a new
+  // version has taken the place of its file
+  let file = if build.host.os == "Linux" then "/proc/self/exe"
+    else ownFile()
+  if file == "" then return ""
+  let b = fs.readBytes(path(file)) on io(_) => return ""
+  build.hashBytes(b)
+
+// The folder of a target: the package's folder,
+// or the folder of a file.
+fn folderOf(target: Str): Str =
+  if source.isSourceFile(target) then
+    let d = build.parentOf(target)
+    if d == "" then "." else d
+  else target
+
+// The name of the program of a target: the last
+// part of the package's name, or the file's
+// name without `.sndl`.
+fn programOf(target: Str): Str needs Fs =
+  if source.isSourceFile(target) then
+    let n = fs.name(path(target))
+    return n[0..n.byteSize - 5]
+  let toml = target + "/package.toml"
+  let b = fs.readBytes(path(toml)) on io(e) => return "main"
+  let text = b.decode orelse return "main"
+  let m = manifest.parse(text) on bad(e) => return "main"
+  let parts = m.package.name.split("/")
+  parts[parts.size - 1]
+
+// The folder of the output: `$SNDL_OUT`, else
+// `out/` beside the target.
+fn outOf(target: Str): Str needs Env =
+  let o = build.variable("OUT") orelse ""
+  if o != "" then return o
+  let d = folderOf(target)
+  if d == "." then "out" else d + "/out"
+
+// ---- the commands ----
+
+// The mode of a build: release with `--release`,
+// debug with `--debug`, and with neither what
+// the command takes, `byDefault`. `build` takes
+// release, since it makes the file that is
+// given away; `run` and `test` take debug.
+fn releaseOf(args: List<Str>, byDefault: Bool): Bool | bad: U8
+    needs Console =
+  let r = args.has("--release")
+  let d = args.has("--debug")
+  if r and d then
+    printError("--release and --debug are two modes; name one")
+    exit bad(2.toU8)
+  if r then true else if d then false else byDefault
+
+fn options(input: Str, output: Str, testing: Bool, args: List<Str>,
+           st: Settings, release: Bool = false): Options | bad: U8
+    needs Fs, Process, Env, Console, Clock =
+  let h = home()
+  let t = targetOpt(args) on bad(c) => exit bad(c)
+  let id = compilerId()
+  let packages = packagesOf(input, args, st) on bad(c) => exit bad(c)
+  let cache = if args.has("--no-cache") or id == "" then "" else st.cacheDir
+  Options(input, output, build.targetFor(t, input), cache, id, runtimeOf(h),
+    stdOf(h), readyOf(h), testing,
+    (build.variable("NOT_BUILT") orelse "") == "run",
+    bound: st.bound, times: args.has("--times"), packages: packages,
+    git: if st.cacheDir == "" then "" else st.cacheDir + "/git",
+    release: release, ext: build.extPlace(input, extOf(h)),
+    copies: args.has("--copies"),
+    keepObjects: (build.variable("KEEP_OBJECTS") orelse "") != "")
+
+// The folders of the packages from git
+// repositories that `input` needs, by name.
+fn packagesOf(input: Str, args: List<Str>, st: Settings): Map<Str, Str>
+    | bad: U8 needs Fs, Process, Env, Console, Clock =
+  build.findPackages(input, Finding(sourcesOf(args, st),
+    locked: args.has("--locked"), ext: extOf(home())))
+    on bad(m) =>
+      printError(m)
+      exit bad(1.toU8)
+
+// Where the sources of git repositories are kept.
+// `--no-cache` is about objects, not about these.
+fn sourcesOf(args: List<Str>, st: Settings): Sources =
+  Sources(st.cacheDir, args.has("--offline"))
+
+// The target `--target <name>` names, else the
+// machine's own.
+fn targetOpt(args: List<Str>): Target | bad: U8 needs Console =
+  let i = args.indexOf("--target") orelse return build.host
+  if i + 1 >= args.size then
+    printError("--target needs a name: " + build.targetNames.join(", "))
+    exit bad(2.toU8)
+  build.targetNamed(args[i + 1])
+    on bad(m) =>
+      printError(m)
+      exit bad(2.toU8)
+
+fn report(r: Report, verbose: Bool) =
+  for w in r.warnings
+    printError(w)
+  for w in r.notBuilt
+    printError("not built, a bug where it runs: " + w)
+  if verbose then
+    if r.indexed then
+      printError("{r.modules} modules: 0 made, {r.kept} from the cache, "
+        + "linked as the last build")
+    else
+      printError("{r.modules} modules: {r.made} made, {r.kept} from the "
+        + "cache; forms: {r.lowered} lowered, {r.read} read")
+    if r.readyThere then
+      printError("{r.ready} of them ready-built; the runtime's forms "
+        + (if r.readyFront then "ready-built" else "not"))
+    if r.readyNot != "" then
+      printError("nothing ready-built is used: " + r.readyNot)
+
+fn failed(f: Failure): U8 =
+  for m in f.messages
+    printError(m)
+  printError("build: " + f.text)
+  1.toU8
+
+// The target and the words that are not
+// options, from the arguments of a command.
+// They are paths, each with `/`.
+fn plain(args: List<Str>): List<Str> =
+  var out: List<Str> = []
+  var i = 0
+  while i < args.size
+    let a = args[i]
+    if a == "--" then break
+    if ["-o", "--target", "--values", "--seed", "--as", "--tag", "--name",
+        "--timeout"].has(a) then
+      i += 2
+      continue
+    if not a.startsWith("--") then out .= push(build.slashed(a))
+    i += 1
+  out
+
+fn targetOf(args: List<Str>): Str =
+  let ps = plain(args)
+  if ps.isEmpty then "." else ps[0]
+
+// A path of a target under `std/` of the working
+// folder, when the toolchain's `std/` is another
+// one: with `./` in front, since the name alone
+// means the toolchain's.
+fn localStd(t: Str): Str needs Fs, Env =
+  if not t.startsWith("std/") then return t
+  let std = stdOf(home())
+  let cwd = build.slashed("{workDir()}")
+  let there = if check.isRooted(std) then std else cwd + "/" + std
+  if std == "" or check.normalPath(there) == check.normalPath(cwd + "/std")
+      then t
+  else "./" + t
+
+// The arguments with each such path, up to `--`.
+fn localArgs(args: List<Str>): List<Str> needs Fs, Env =
+  let n = args.indexOf("--") orelse args.size
+  args.take(n).map(a => localStd(build.slashed(a))) + args.drop(n)
+
+// The one target of a command that runs a program:
+// not a workspace.
+fn oneTarget(cmd: Str, target: Str): Str | bad: U8
+    needs Fs, Env, Console =
+  let ts = targetsOf(target) on bad(c) => exit bad(c)
+  if ts != [target] then
+    printError("{cmd}: {target} is a workspace; name one of its "
+      + "packages: " + ts.join(", "))
+    exit bad(2.toU8)
+  target
+
+// The targets of a command that takes more than one
+// package: a workspace, a folder with a
+// `workspace.toml` and no package, stands for its
+// members.
+fn targetsOf(target: Str): List<Str> | bad: U8 needs Fs, Env, Console =
+  if not exists(path(target)) then
+    printError("{target} is not there")
+    exit bad(1.toU8)
+  let toml = if target == "." then "package.toml"
+    else target + "/package.toml"
+  if source.isSourceFile(target) or exists(path(toml)) then return [target]
+  let ms = build.members(target)
+    on bad(m) =>
+      printError(m)
+      exit bad(1.toU8)
+  if ms.isEmpty then [target] else ms.map(m => localStd(m))
+
+fn checkCommand(args: List<Str>): U8
+    needs Fs, Process, Env, Console, Clock =
+  let st = loadSettings() on bad(c) => return c
+  let ts = targetsOf(targetOf(args)) on bad(c) => return c
+  var code = 0.toU8
+  for t in ts
+    if ts.size > 1 then printError("== {t}")
+    let c = checkTarget(t, args, st)
+    if c != 0.toU8 then code = c
+  code
+
+fn checkTarget(target: Str, args: List<Str>, st: Settings): U8
+    needs Fs, Process, Env, Console, Clock =
+  let t = targetOpt(args) on bad(c) => return c
+  let ps = packagesOf(target, args, st) on bad(c) => return c
+  var db = check.checkUnit(target, StopAll, os: t.os, std: stdOf(home()),
+    arch: t.arch, given: ps)
+  var errors = 0
+  var warnings = 0
+  for d in check.buildMessages(db)
+    print(check.renderDiag(db, d))
+    if d.message.rule.startsWith("W") then warnings += 1 else errors += 1
+  // the options hash this program, so only a unit
+  // with dependencies asks for them
+  if not check.dependencyModules(db).isEmpty then
+    let o = options(target, "", false, args, st) on bad(c) => return c
+    for l in build.dependencyLines(!db, o)
+      print(l)
+      errors += 1
+  printError("check: {errors} errors, {warnings} warnings")
+  if errors > 0 then 1.toU8 else 0.toU8
+
+// Builds a target into its program; gives its
+// path and that of its notices, or "". The mode
+// is release when `release` and the arguments
+// name none. A release program goes to
+// `out/bin/`, a debug one to `out/debug/`.
+fn buildTarget(target: Str, output: Str, args: List<Str>, st: Settings,
+               release: Bool)
+    : (Str, Str) | bad: U8 needs Fs, Process, Env, Console, Clock =
+  let rel = releaseOf(args, release) on bad(c) => exit bad(c)
+  let o = options(target, "", false, args, st, rel) on bad(c) => exit bad(c)
+  let out = if output != "" then output
+    else outOf(target) + (if rel then "/bin/" else "/debug/")
+    + programOf(target) + o.target.exe
+  let r = build.build(o with (output: out))
+    on bad(f) => exit bad(failed(f))
+  report(r, args.has("--verbose"))
+  (out, r.notices)
+
+fn buildCommand(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+  let st = loadSettings() on bad(c) => return c
+  var output = ""
+  for (i, a) in args.indexed
+    if a == "-o" and i + 1 < args.size then
+      output = build.slashed(args[i + 1])
+  let ts = targetsOf(targetOf(args)) on bad(c) => return c
+  if ts.size > 1 and output != "" then
+    printError("build: -o names one program, and {targetOf(args)} has "
+      + "{ts.size} packages")
+    return 2.toU8
+  var code = 0.toU8
+  for t in ts
+    if ts.size > 1 then printError("== {t}")
+    let c = buildMember(t, output, args, st, t != targetOf(args))
+    if c != 0.toU8 then code = c
+  code
+
+// A library makes no program: as a member of a
+// workspace it is checked.
+fn buildMember(target: Str, output: Str, args: List<Str>, st: Settings,
+               member: Bool): U8 needs Fs, Process, Env, Console, Clock =
+  if member and ["", "library"].has(check.packageKind(target)) then
+    return checkTarget(target, args, st)
+  buildOne(target, output, args, st)
+
+fn buildOne(target: Str, output: Str, args: List<Str>, st: Settings): U8
+    needs Fs, Process, Env, Console, Clock =
+  // a package of tests has no program and no
+  // library: it is checked
+  if check.isTestPackage(target) then
+    let c = checkTarget(target, args, st)
+    if c == 0.toU8 then
+      printError("build: a package of kind `test` has nothing to build; "
+        + "`sndl test` runs it")
+    return c
+  let (out, notices) = buildTarget(target, output, args, st, true)
+    on bad(c) => return c
+  printError("build: {out}")
+  if notices != "" then printError("build: {notices}")
+  0.toU8
+
+fn runCommand(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+  let at = args.indexOf("--") orelse args.size
+  let mine = args[0..at]
+  let rest = if at < args.size then args.drop(at + 1) else []
+  let t = targetOpt(mine) on bad(c) => return c
+  let via = runnerFor(t)
+  if foreign(t) and via.isEmpty then
+    printError("run: a program for {t.name} does not run here; "
+      + "use build, or name a program that runs it in SNDL_RUNNER")
+    return 2.toU8
+  if check.isTestPackage(targetOf(mine)) then
+    printError("run: a package of kind `test` has no program; "
+      + "`sndl test` runs it")
+    return 2.toU8
+  let target = oneTarget("run", targetOf(mine)) on bad(c) => return c
+  let st = loadSettings() on bad(c) => return c
+  let (out, _) = buildTarget(target, "", mine, st, false)
+    on bad(c) => return c
+  let code = runAttached((via + [out])[0], ..(via + [out]).drop(1), ..rest)
+    on io(e) =>
+      printError("run: {out} did not start")
+      return 1.toU8
+  (code & 255).toU8
+
+// Whether a target's programs are for another
+// system or processor than this machine's.
+fn foreign(t: Target): Bool =
+  t.os != build.host.os or t.arch != build.host.arch
+
+// The command that runs a program of another
+// target, such as `qemu-aarch64`: the words of
+// SNDL_RUNNER. Empty for the machine's own
+// target, and when the variable is not set.
+fn runnerFor(t: Target): List<Str> needs Env =
+  if not foreign(t) then return []
+  (build.variable("RUNNER") orelse "").split(" ").filter(w => w != "")
+
+// `eval`: a target's `main`, or an expression,
+// on the interpreter, with no build.
+fn evalCommand(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+  let at = args.indexOf("--") orelse args.size
+  let mine = args[0..at]
+  let rest = if at < args.size then args.drop(at + 1) else []
+  let st = loadSettings() on bad(c) => return c
+  if mine.has("-e") then
+    let i = mine.indexOf("-e") orelse 0
+    if mine.size != 2 or i != 0 or at < args.size then
+      printError("eval: -e takes one expression and nothing else")
+      return 2.toU8
+    return evalText(mine[1], st)
+  let target = oneTarget("eval", targetOf(mine)) on bad(c) => return c
+  if check.isTestPackage(target) then
+    printError("eval: a package of kind `test` has no program; "
+      + "`sndl test` runs it")
+    return 2.toU8
+  evalTarget(target, rest, st)
+
+// An expression is run as the `main` of a file
+// of its own, which prints its value.
+fn evalText(text: Str, st: Settings): U8
+    needs Fs, Process, Env, Console, Clock =
+  use dir = fs.tempDir("sndl-eval")
+    on io(e) =>
+      printError("eval: no temporary folder can be made")
+      return 1.toU8
+  let file = "{dir.path()}/expression.sndl"
+  let body = text.split("\n").join("\n    ")
+  fs.writeText(path(file), "fn main() =\n  print(\n    {body})\n")
+    on io(e) =>
+      printError("eval: {file} cannot be written")
+      return 1.toU8
+  evalTarget(file, [], st)
+
+fn evalTarget(target: Str, args: List<Str>, st: Settings): U8
+    needs Fs, Process, Env, Console, Clock =
+  let o = options(target, "", false, [], st) on bad(c) => return c
+  var db = eval.checkKnown(target, StopAll, false, os: o.target.os,
+    std: o.std, arch: o.target.arch, given: o.packages)
+  var errors = 0
+  for d in check.buildMessages(db)
+    if d.message.rule.startsWith("W") then continue
+    printError(check.renderDiag(db, d))
+    errors += 1
+  for l in build.dependencyLines(!db, o)
+    printError(l)
+    errors += 1
+  if errors > 0 then
+    printError("eval: the checker gives {errors} messages")
+    return 1.toU8
+  let (code, _) = eval.runProgram(!db, target, args, 0)
+  (code & 255).toU8
+
+// What the runner of a target is built from: a file
+// itself, else each file under the package's
+// `tests/`, else the package. The package comes
+// first when its `src/` holds test blocks too.
+fn testFiles(target: Str): List<Str> needs Fs =
+  if source.isSourceFile(target) then return [target]
+  let dir = if target == "." then "" else target + "/"
+  let tests = check.filesUnder(dir + "tests")
+  if tests.isEmpty then [target]
+  else if check.hasTestsUnder(dir + "src") then
+    [target] + tests
+  else tests
+
+// Whose laws a run tries, and how it generates
+// values: a package tries those of all its givens,
+// a file those of its own.
+fn testRunOf(target: Str, args: List<Str>): check.TestRun | bad: U8
+    needs Console =
+  let values = numberOpt(args, "--values", 100) on bad(c) => exit bad(c)
+  let seed = numberOpt(args, "--seed", 0) on bad(c) => exit bad(c)
+  let laws = if source.isSourceFile(target) then check.OwnLaws
+    else check.PackageLaws
+  let pick = pickOf(args) on bad(c) => exit bad(c)
+  TestRun(laws, values, seed, pick)
+
+// Which blocks a run takes: `--tag slow` those with
+// the tag, `--tag -slow` those without it, and
+// `--name text` those with the text in their name.
+fn pickOf(args: List<Str>): TestPick | bad: U8 needs Console =
+  var pick = TestPick()
+  for (i, a) in args.indexed
+    if a == "--" then break
+    if a != "--tag" and a != "--name" then continue
+    let v = if i + 1 < args.size then args[i + 1] else ""
+    if v == "" or v == "-" or v.startsWith("--") then
+      printError("{a} needs " + (if a == "--tag" then "the name of a tag"
+        else "a part of the name of a test"))
+      exit bad(2.toU8)
+    if a == "--name" then pick.name = v
+    else if v.startsWith("-") then pick.without .= push(v[1..])
+    else pick.tags .= push(v)
+  pick
+
+// The whole number an option gives, or the one
+// used when it is not there.
+fn numberOpt(args: List<Str>, name: Str, other: Int): Int | bad: U8
+    needs Console =
+  let i = args.indexOf(name) orelse return other
+  let n = if i + 1 < args.size then args[i + 1].parseInt orelse -1 else -1
+  if n < 0 then
+    printError("{name} needs a whole number, 0 or more")
+    exit bad(2.toU8)
+  n
+
+// Builds and runs the test blocks of one file
+// or package; gives the exit code and the
+// totals (`noTotals`).
+fn testOne(target: Str, files: List<Str>, args: List<Str>, st: Settings)
+    : (U8, List<Int>)
+    needs Fs, Process, Env, Console, Clock =
+  let name = programOf(target)
+  let rel = releaseOf(args, false) on bad(c) => return (c, noTotals)
+  let o = options(files[0], "", true, args, st, rel)
+    on bad(c) => return (c, noTotals)
+  let t = o.target
+  let laws = testRunOf(target, args) on bad(c) => return (c, noTotals)
+  let out = outOf(target) + "/test/" + name + o.target.exe
+  let r = build.build(o with (output: out, more: files.drop(1), run: laws))
+    on bad(f) => return (failed(f), noTotals)
+  report(r, args.has("--verbose"))
+  let base = check.baseOf(target)
+  let setup = Setup(if base == "." then "baselines" else base + "/baselines",
+    outOf(target) + "/received/" + name,
+    systemOf(t.name), args.has("--accept"))
+  startResults(setup, out)
+    on bad(m) =>
+      printError("test: " + m)
+      return (1.toU8, noTotals)
+  let limit = numberOpt(args, "--timeout", 0)
+    on bad(c) => return (c, noTotals)
+  let cmd = runnerFor(t) + [out]
+  // the runner keeps the limit itself
+  // (compiler/runtime, testlimit.sndl)
+  let o = run(cmd[0], ..cmd.drop(1), input: b"",
+    env: if limit > 0 then ["SNDL_TEST_TIMEOUT": "{limit}"]
+      else [:])
+    on io(e) =>
+      printError("test: {out} did not start")
+      return (1.toU8, noTotals)
+  let text = o.out.decode orelse o.out.decodeLossy
+  Console.write(text)
+  Console.writeError(o.err.decode orelse o.err.decodeLossy)
+  let code = (o.code & 255).toU8
+  if not text.split("\n").any(l => l.startsWith("tests: ")) then
+    // the runner did not come to its end
+    printError("test: the runner of {target} " + endOf(o.code)
+      + " before the last test")
+    return (if code == 0.toU8 then 1.toU8 else code, noTotals)
+  // the results of a block that was left out are not
+  // unused
+  let whole = not source.isSourceFile(target) and laws.pick == TestPick()
+  let kept = endResults(setup, text, whole)
+  let sums = totalsOf(text)
+  // a block that was not built did not run
+  (if kept and sums[3] == 0 then code else 1.toU8, sums)
+
+// How a runner ended, in words. A signal is
+// given as 128 and its number.
+fn endOf(code: Int): Str =
+  let signal = code - 128
+  if build.host.os == "Windows" or signal < 1 or signal > 64 then
+    return "ended with exit code {code}"
+  let name = match signal
+    4 => " (illegal instruction)"
+    6 => " (abort)"
+    7 => " (bus error)"
+    8 => " (arithmetic fault)"
+    9 => " (killed)"
+    11 => " (segmentation fault)"
+    _ => ""
+  "crashed with signal {signal}{name}"
+
+// The system and processor of a target's name:
+// `linux-x64` of `linux-x64-musl`.
+fn systemOf(name: Str): Str = name.split("-").take(2).join("-")
+
+// The totals of a run: blocks, passed, failed, not
+// built, skipped and failed as expected.
+let noTotals: List<Int> = [0, 0, 0, 0, 0, 0]
+
+// The numbers of the line of totals.
+fn totalsOf(text: Str): List<Int> =
+  var out = noTotals
+  for line in text.split("\n")
+    if not line.startsWith("tests: ") then continue
+    var ns: List<Int> = []
+    for w in line.split(" ")
+      let n = w.parseInt orelse -1
+      if n >= 0 then ns .= push(n)
+    if ns.size == noTotals.size then out = ns
+  out
+
+fn testCommand(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+  let t = targetOpt(args) on bad(c) => return c
+  if foreign(t) and runnerFor(t).isEmpty then
+    printError("test: a runner for {t.name} does not run here; "
+      + "name a program that runs it in SNDL_RUNNER")
+    return 2.toU8
+  let st = loadSettings() on bad(c) => return c
+  // a wrong option stops the run, not one target
+  let _ = releaseOf(args, false) on bad(c) => return c
+  let _ = testRunOf(".", args) on bad(c) => return c
+  let _ = numberOpt(args, "--timeout", 0) on bad(c) => return c
+  let asked = if plain(args).isEmpty then ["."] else plain(args)
+  var targets: List<Str> = []
+  for a in asked
+    targets = targets + (targetsOf(a) on bad(c) => return c)
+  var code = 0.toU8
+  var sums = noTotals
+  var files = 0
+  for t in targets
+    let fsOf = testFiles(t)
+    // with more than one file the runner heads
+    // each file's blocks itself
+    if fsOf.size == 1 and (not source.isSourceFile(t) or targets.size > 1) then
+      print("== {fsOf[0]}")
+    let (c, n) = testOne(t, fsOf, args, st)
+    if c != 0.toU8 then code = 1.toU8
+    sums = sums.zip(n).map(((a, b)) => a + b)
+    files += 1
+  if files > 1 then
+    print("all: {files} targets, {sums[0]} blocks, {sums[1]} passed, "
+      + "{sums[2]} failed, {sums[3]} not built, {sums[4]} skipped, "
+      + "{sums[5]} failed as expected")
+  // a mistake in a tag or a name must not look like
+  // a run that passed
+  if sums[0] == 0 and code == 0.toU8
+      and (args.has("--tag") or args.has("--name")) then
+    printError("test: no test block has what --tag and --name ask for")
+    return 1.toU8
+  code
+
+fn cleanCommand(args: List<Str>): U8 needs Fs, Env, Console =
+  let ts = targetsOf(targetOf(args)) on bad(c) => return c
+  var code = 0.toU8
+  for t in ts
+    let c = cleanOne(t)
+    if c != 0.toU8 then code = c
+  code
+
+// Removes `out/`. The folder `$SNDL_OUT` names may
+// hold files of others, so of that one only the
+// folders the tool makes go, and then the folder
+// itself when nothing is left in it.
+fn cleanOne(target: Str): U8 needs Fs, Env, Console =
+  let out = outOf(target)
+  if not exists(path(out)) then return 0.toU8
+  let named = (build.variable("OUT") orelse "") != ""
+  let gone = if named then
+      ["bin", "debug", "test", "received"].map(d => out + "/" + d)
+    else [out]
+  for d in gone
+    if not exists(path(d)) then continue
+    fs.removeAll(path(d))
+      on io(e) =>
+        printError("clean: {d} cannot be removed")
+        return 1.toU8
+  if named and (list(path(out)) orelse return 0.toU8).isEmpty then
+    fs.removeAll(path(out)) on io(e) => return 0.toU8
+  0.toU8
+
+// ---- new and init ----
+
+fn newCommand(args: List<Str>): U8 needs Fs, Env, Console =
+  let ps = plain(args)
+  if ps.isEmpty then return usage()
+  let st = loadSettings() on bad(c) => return c
+  // a bare name takes the group that is set
+  let name = if ps[0].contains("/") or st.group == "" then ps[0]
+    else st.group + "/" + ps[0]
+  if not manifest.isPackageName(name) then
+    printError("new: `{name}` is not a package's name: a group and a "
+      + "name joined by `/`, of a to z, 0 to 9 and -")
+    return 2.toU8
+  let dir = name.split("/")[1]
+  if exists(path(dir)) then
+    printError("new: {dir} is there already")
+    return 1.toU8
+  makeDir(path(dir)) on io(e) =>
+    printError("new: {dir} cannot be made")
+    return 1.toU8
+  writePackage(dir, name, st.license)
+
+fn initCommand(args: List<Str>): U8 needs Fs, Env, Console =
+  let st = loadSettings() on bad(c) => return c
+  let ps = plain(args)
+  let bare = if ps.isEmpty then fs.name(workDir()) else ps[0]
+  let group = if st.group == "" then "local" else st.group
+  let name = if bare.contains("/") then bare else group + "/" + bare
+  if not manifest.isPackageName(name) then
+    printError("init: `{name}` is not a package's name: a group and a "
+      + "name joined by `/`, of a to z, 0 to 9 and -")
+    return 2.toU8
+  if exists(path("package.toml")) then
+    printError("init: package.toml is there already")
+    return 1.toU8
+  writePackage(".", name, st.license)
+
+// The files of a new app: its manifest, its
+// `main`, a test and a README.
+fn writePackage(dir: Str, name: Str, license: Str): U8 needs Fs, Console =
+  let short = name.split("/")[1]
+  let pre = if dir == "." then "" else dir + "/"
+  let mod = short.replace("-", "_")
+  build.makeDirs(pre + "src/" + mod)
+  build.makeDirs(pre + "tests")
+  let licensed = if license == "" then ""
+    else "license = " + toml.inline(Text(license)) + "\n"
+  let files = [
+    ("package.toml", "[package]\nname    = \"{name}\"\n"
+      + "version = \"0.1.0\"\nkind    = \"app\"\n" + licensed),
+    ("README.md", "# {short}\n"),
+    ("src/{mod}/main.sndl", "// src/{mod}/main.sndl\n\n"
+      + "/// The greeting.\npub fn greeting(): Str = \"Hello\"\n\n"
+      + "fn main() =\n  print(greeting())\n"),
+    ("tests/{mod}.sndl", "// tests/{mod}.sndl\n\nimport {mod}\n\n"
+      + "test \"the greeting\" \{\n  assert {mod}.greeting() == \"Hello\"\n}\n"),
+    (".gitignore", "out/\n")]
+  for (f, text) in files
+    if exists(path(pre + f)) then continue
+    fs.writeText(path(pre + f), text)
+      on io(e) =>
+        printError("{pre}{f}: the file cannot be written")
+        return 1.toU8
+  let where = if dir == "." then "this folder" else dir
+  printError("new: {name} in {where}")
+  0.toU8
+
+// Makes what a toolchain carries ready-built, in
+// the folder of the toolchain, which must be the
+// working folder: `ready-built/<system>/`, for
+// this program, or for the one `--as` names,
+// built from the same source for another
+// machine. It carries the packages of `std/` it
+// is given, else all. The last step of making a
+// release.
+fn readyCommand(args: List<Str>): U8
+    needs Fs, Process, Env, Console, Clock =
+  let t = targetOpt(args) on bad(c) => return c
+  if not exists(path("std/core")) then
+    printError("ready-built: run it in the folder of a toolchain, with std/")
+    return 2.toU8
+  var id = compilerId()
+  if args.has("--as") then
+    let i = args.indexOf("--as") orelse 0
+    let f = if i + 1 < args.size then args[i + 1] else ""
+    let b = fs.readBytes(path(f)) on io(e) =>
+      printError("ready-built: --as needs the file of a program")
+      return 2.toU8
+    id = build.hashBytes(b)
+  if id == "" then
+    printError("ready-built: the file of this program is not found")
+    return 1.toU8
+  var inputs = plain(args)
+  let entries = if inputs.isEmpty then
+      list(path("std")) on io(e) => return 1.toU8
+    else []
+  for e in entries
+    let d = "std/" + fs.name(e)
+    // each of the others reaches core as a program
+    // does; as a target of its own core has other
+    // modules
+    if d != "std/core" and exists(path(d + "/package.toml")) then
+      inputs .= push(d)
+  let o = Options("", "", t, "", id, runtimeOf("."), "", "ready-built",
+    times: args.has("--times"))
+  let n = build.makeReady(o, inputs.sort) on bad(f) => return failed(f)
+  printError("ready-built: {n} objects for {t.name}")
+  0.toU8
+
+// The options of a command: those that stand alone,
+// and those that take the next word. `add` and
+// `config` read their own.
+fn optionsOf(cmd: Str): Option<(List<Str>, List<Str>)> =
+  let fetch = ["--offline", "--locked", "--no-cache", "--times"]
+  let mode = fetch + ["--release", "--debug", "--verbose"]
+  let none: List<Str> = []
+  match cmd
+    "check" => Some((fetch, ["--target"]))
+    "build" => Some((mode, ["--target", "-o"]))
+    "run" => Some((mode + ["--copies"], ["--target"]))
+    "eval" => Some((none, ["-e"]))
+    "test" => Some((mode + ["--accept"], ["--target", "--values", "--seed",
+      "--tag", "--name", "--timeout"]))
+    "fmt" => Some((["--check"], none))
+    "ready-built" => Some((["--times"], ["--target", "--as"]))
+    "new" => Some((none, none))
+    "init" => Some((none, none))
+    "clean" => Some((none, none))
+    _ => None
+
+// Whether every option of a command is one it has,
+// up to a `--`: an option that is not is said, with
+// those there are, since one left unread would be a
+// wish that silently does nothing.
+fn knownOptions(cmd: Str, args: List<Str>): Bool needs Console =
+  let known = optionsOf(cmd).get orelse return true
+  let (alone, valued) = known
+  var i = 0
+  while i < args.size
+    let a = args[i]
+    if a == "--" then return true
+    if valued.has(a) then
+      if a == "-o" and (i + 1 >= args.size or args[i + 1].startsWith("-"))
+          then
+        printError("{cmd}: -o needs the file of the program")
+        return false
+      i += 2
+      continue
+    if a.startsWith("-") and a != "-" and not alone.has(a) then
+      let all = (alone + valued.map(v => v + " <value>")).sort
+      printError("{cmd}: there is no option `{a}`"
+        + (if all.isEmpty then "; {cmd} takes none"
+          else "; {cmd} takes " + all.join(", ")))
+      return false
+    i += 1
+  true
+
+// Whether a command has no more words than it takes.
+// One that is left unread is said too.
+fn fewEnough(cmd: Str, args: List<Str>): Bool needs Console =
+  if not ["new", "init", "check", "build", "run", "eval", "clean"].has(cmd)
+      or args.has("-e") then
+    return true
+  let words = plain(args)
+  if words.size < 2 then return true
+  let what = if ["new", "init"].has(cmd) then "name" else "input"
+  printError("{cmd}: it takes one {what}, and `{words[1]}` is one more"
+    + (if cmd == "run" or cmd == "eval" then
+        "; the program's own arguments go after `--`"
+      else ""))
+  false
+
+// The version of the tool: that of cli/package.toml,
+// which dist/release/make-archive.sh compares.
+let toolVersion: Str = "0.1.0"
+
+// `sndl --version` and `sndl version`: the version,
+// the commit the toolchain was built from, and the
+// system this tool is for. The commit is not in the
+// program, which so stays the same bytes whatever
+// commit holds its source: an archive has it in the
+// file `COMMIT` of the toolchain's folder.
+fn versionCommand(): U8 needs Fs, Env, Console =
+  print("sndl " + toolVersion)
+  let b = fs.readBytes(path(home() + "/COMMIT")) on io(e) => b""
+  let c = (b.decode orelse "").trim
+  print("commit " + (if c == "" then "unknown: no file COMMIT is in the "
+    + "toolchain's folder, as in one built from source" else c))
+  print("target " + build.host.name)
+  0.toU8
+
+fn command(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+  if args.isEmpty then return usage()
+  let rest = args.drop(1)
+  if args[0] == "--version" or args[0] == "version" then
+    if not rest.isEmpty then
+      printError("version: it takes no argument")
+      return 2.toU8
+    return versionCommand()
+  let mine = rest.take(rest.indexOf("--") orelse rest.size)
+  if ["help", "--help", "-h"].has(args[0])
+      or args[0] != "eval" and (mine.has("--help") or mine.has("-h")) then
+    print(usageText())
+    return 0.toU8
+  if not knownOptions(args[0], rest) or not fewEnough(args[0], rest) then
+    return 2.toU8
+  let needsStd = ["check", "build", "run", "eval", "test", "ready-built"]
+  if needsStd.has(args[0]) and not libraryThere() then return 2.toU8
+  match args[0]
+    "new" => newCommand(rest)
+    "init" => initCommand(rest)
+    "check" => checkCommand(localArgs(rest))
+    "build" => buildCommand(localArgs(rest))
+    "run" => runCommand(rest)
+    "eval" => evalCommand(rest)
+    "test" => testCommand(localArgs(rest))
+    "fmt" => fmtCommand(rest)
+    "clean" => cleanCommand(rest)
+    "add" => addCommand(rest)
+    "config" => configCommand(rest)
+    "ready-built" => readyCommand(rest)
+    cmd =>
+      printError("there is no command `{cmd}`; `sndl help` lists them")
+      2.toU8
+
+fn main(args: List<Str>): U8 =
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  command(args)
