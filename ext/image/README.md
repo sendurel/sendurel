@@ -1,6 +1,6 @@
 # image
 
-Pictures as pixels, read from PNG, JPEG, WebP, GIF, BMP and ICO files and written as PNG. They are resized, turned, blurred and changed in color. Shapes, lines and gradients can be drawn on them: [Drawing shapes](docs/drawing.md) has the module `image.draw`.
+Pictures as pixels, read from PNG, JPEG, WebP, GIF, BMP and ICO files and written as PNG or JPEG. They are resized, turned, blurred and changed in color. Shapes, lines and gradients can be drawn on them: [Drawing shapes](docs/drawing.md) has the module `image.draw`.
 
 ```
 import ext/image { * }
@@ -167,7 +167,7 @@ pub fn decode(data: Bytes,
 | Module | Reads | Writes |
 | --- | --- | --- |
 | `image.png` | PNG | yes |
-| `image.jpeg` | JPEG | no |
+| `image.jpeg` | JPEG | yes |
 | `image.webp` | WebP and its frames | no |
 | `image.gif` | GIF and its frames | no |
 | `image.bmp` | BMP | no |
@@ -228,6 +228,8 @@ h.kind      // Rgb
 pub fn decode(data: Bytes,
     limit: Int = defaultLimit): Image
     | bad: ImageError
+pub fn encode(i: Image, quality: Int = 85,
+    fullColor: Bool = false): Bytes
 pub fn header(data: Bytes): Header
     | bad: ImageError
 ```
@@ -236,12 +238,18 @@ pub fn header(data: Bytes): Header
 - A picture is turned as the camera was held, when the file says how. `header` gives the sides as they are after that.
 - Four inks become red, green and blue in the plain way. A color profile is not used.
 - **`header`** gives the size and the kind without reading the pixels. It needs the file up to that place, which the notes of a camera can put 64 KiB or more after the start.
-- There is no `encode`. JPEG loses a little each time it is written.
+- **`encode`** writes a file in one pass. It loses some of the picture each time, so a file that will be changed again is better kept as PNG.
+- `quality` goes from 1 to 100. A higher one keeps more and makes a larger file. Another number is a `bug`.
+- The color is kept once for four pixels, which photos bear well. `fullColor = true` keeps it for each one, for sharp colored lines and text. A picture that is all gray is written in gray.
+- JPEG has no alpha. A pixel is written as it looks over white.
+- A side of more than 65,535 pixels is a `bug`.
 
 ```
 let h = jpeg.header(data)
 h.kind         // Color
 h.progressive  // true
+
+let small = jpeg.encode(i, quality = 70)
 ```
 
 ## WebP
