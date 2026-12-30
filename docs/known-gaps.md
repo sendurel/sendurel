@@ -93,7 +93,6 @@ What the compiler is known to get wrong or not to build, with the program that s
 | `mapValues` of a map | It searches for each key again: 75 ms for 200,000 keys, where a walk takes 2 ms | It builds the map with the same shape, or in place |
 | A kept continuation, held where a `@multishot` operation runs, that is out of sight: in a function value of the type `unique keep () -> Int`, in a value behind `&A` with `<unique A>`, or in a list with no name that a `for` walks | It is accepted, and a copy of the block has it too, so its `defer` runs twice | A compile error, as where it is held by a name |
 | The kept continuations in a list or a tuple with no name that a `match` takes with `_` for each, in a compiled program, and in a list given to `let _` on the interpreter | The first one is dropped first | The last one first, as Saved continuations says |
-| A function that calls itself, where a block jumps out with `break`, `continue` or `return`, a cleanup on the way has a `bug`, and a `supervise` in the same call catches it | The next jump that is meant for an outer call ends in this inner one, with no message. Compiled and interpreted alike | The jump ends in the call it names |
 | A clause that ends with its `resume`, in a handler where another clause may resume more than once or keeps `resume` | The clause keeps memory until its `handle` ends, about 180 bytes an operation. The result is right, and no object is left at the end. The way around is a handler of its own for each of the two effects | The memory is freed at each operation |
 
 ## No test
