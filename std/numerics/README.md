@@ -26,13 +26,20 @@ pub fn parseBig(s: Str, base: Int = 10)
     : BigInt
     | bad: ParseError
 pub fn hex(b: BigInt): Str
+pub fn bin(b: BigInt): Str
+pub fn oct(b: BigInt): Str
 pub fn toInt(b: BigInt): Int | overflow
 pub fn toFloat(b: BigInt): Float
 
 pub fn abs(b: BigInt): BigInt
 pub fn gcd(a: BigInt, b: BigInt): BigInt
+pub fn gcdExtended(a: BigInt, b: BigInt)
+    : (BigInt, BigInt, BigInt)
+pub fn invMod(a: BigInt, m: BigInt): BigInt
+    | none
 pub fn powMod(base: BigInt, exp: BigInt,
               m: BigInt): BigInt
+pub fn isProbablePrime(n: BigInt): Bool
 pub fn isqrt(n: BigInt): BigInt
 pub fn bitSize(b: BigInt): Int
 pub fn sign(b: BigInt): Int
@@ -59,7 +66,7 @@ pub fn BigInt.fromBytes(bytes: Bytes,
 - An `Int` does not mix with a `BigInt`: write `b + big(1)`.
 - It has `Eq`, `Ord`, `Hash`, `Show` and `Codec`. It shows as its decimal digits. `Codec` writes it as a number of any size, and reads one of at most 10,000 digits: a longer one takes the exit `bad`, since the time to read grows faster than the digits. `parseBig` has no limit.
 - `parseBig` reads what `parseInt` reads, of any length. With `base` it reads the digits of another base, from 2 to 36, the letters small or capital and with no prefix as `0x`. A base outside of that is a `bug`.
-- `hex` writes base 16, and so does `{b:x}` in a text. A negative number has a minus before the digits of its absolute value.
+- `hex`, `bin` and `oct` write the bases 16, 2 and 8, and so do `{b:x}`, `{b:b}` and `{b:o}` in a text. A negative number has a minus before the digits of its absolute value.
 - `toInt` takes `overflow` when the value does not fit. `toFloat` gives the nearest `Float`, or an infinity.
 - `<<` and `>>` take an `Int` count. `b << n` is `b * 2 ** n`, and `b >> n` is `b / 2 ** n`, rounded toward negative infinity, as on `Int`. A count below zero is a `bug`.
 - `&`, the bar, `^` and `~` read a negative number in two's complement, with as many ones before it as it needs, as `Int` does: `big(-1) & big(255)` is `big(255)`, and `~b` is `-b - 1`. No result overflows.
@@ -67,7 +74,10 @@ pub fn BigInt.fromBytes(bytes: Bytes,
 - `toBytes` gives the bytes of a number, the most significant first: as few as it needs, and at least one. A negative number is a `bug`. With `signed: true` the bytes are the two's complement, whose first bit is the sign, so any number has them.
 - `BigInt.fromBytes` reads both forms, also with more bytes at the start than are needed. No bytes are zero.
 - A whole number written out beside a `BigInt` is read as one: `n + 1`, `2 * n`, `n > 0`.
+- `gcdExtended(a, b)` is `(g, x, y)` with `a * x + b * y == g`, and `g` never negative. It gives the same `x` and `y` as `math.gcdExtended`: `x` is at most `b / g` in size, and `y` at most `a / g`.
+- `invMod(a, m)` is the inverse of `a` modulo `m`, from 0 below `m`. It leaves through `none` when `a` and `m` share a divisor. A `m` of zero or less is a `bug`.
 - `powMod(base, exp, m)` is `base ** exp % m`, without the large power. A `m` of zero or less and an `exp` below zero are each a `bug`. An odd `m` is faster than an even one. The time depends on the numbers, so it is not for a secret that others must not learn from the time.
+- `isProbablePrime(n)` is exact below 2 ** 64. Above that, false is sure, and true is the answer of the Baillie-PSW test: no composite number is known that passes it, and it is not proven that there is none. For an `Int`, `math.isPrime` is exact.
 - `isqrt(n)` is the largest integer whose square is at most `n`. A negative `n` is a `bug`.
 - `bitSize` is the number of bits of the absolute value. `bitSize(big(0))` is 0.
 - `sign` is -1, 0 or 1.
@@ -82,6 +92,10 @@ let f = factorial(big(30))
 f.toInt orelse -1          // -1
 (big(2) ** 64).bitSize   // 65
 numerics.isqrt(big(17))  // 4
+numerics.invMod(big(3), big(7)) orelse 0
+// 5
+numerics.isProbablePrime(big(2) ** 127 - 1)
+// true
 "{big(2) ** 70 - 1:x}"
 // 3fffffffffffffffff
 let k = numerics.parseBig("ff", base: 16)
