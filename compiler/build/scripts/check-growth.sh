@@ -1,0 +1,108 @@
+#!/bin/sh
+# compiler/build/scripts/check-growth.sh
+# The build itself grows in a straight line: a
+# program of twice the source takes about twice
+# the time to check and to build. The programs are
+# written here: `n` blocks of a record, an enum and
+# two functions, in one module, with the calls in
+# groups of 50 so that no function grows with `n`.
+# The time is the CPU time of the tool (user and
+# system) with an empty cache, the least of two,
+# less that of a program of one block, which is
+# the cost of core and std. A ratio above $BOUND
+# (default 3.4) fails: a straight line is near 2,
+# and a square near 4. SNDL names the tool
+# (default out/ci/sndl). Run from the root.
+T=$(realpath "${SNDL:-out/ci/sndl}")
+export SNDL_HOME=$(pwd) SNDL_CONFIG=
+BOUND=${BOUND:-3.4}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# program <n>: writes $tmp/p<n>.sndl
+program() {
+  python3 - "$1" > "$tmp/p$1.sndl" <<'PY'
+import sys
+n = int(sys.argv[1])
+o=['// Written by check-growth.sh\n']
+for i in range(n):
+    o.append(f'''
+data Item{i} = (size: Int, name: Str)
+
+data Shape{i} =
+  | Dot{i}
+  | Line{i}(long: Int)
+  | Box{i}(wide: Int, high: Int)
+
+fn area{i}(s: Shape{i}): Int =
+  match s
+    Dot{i} => 0
+    Line{i}(n) => n
+    Box{i}(w, h) => w * h
+
+fn total{i}(n: Int): Int =
+  var sum = 0
+  var items: List<Item{i}> = []
+  for k in 0..n
+    items .= push(Item{i}(k, "item {{k}}"))
+  for it in items
+    if it.size % 2 == 0 then
+      sum += area{i}(Line{i}(it.size))
+    else
+      sum += area{i}(Box{i}(it.size, 2)) + it.name.byteSize
+  sum
+''')
+for g in range(0,n,50):
+    o.append(f'\nfn group{g}(): Int =\n  var all = 0\n')
+    for i in range(g,min(g+50,n)): o.append(f'  all += total{i}(3)\n')
+    o.append('  all\n')
+o.append('\nfn main() =\n  var all = 0\n')
+for g in range(0,n,50): o.append(f'  all += group{g}()\n')
+o.append('  print(all)\n')
+sys.stdout.write(''.join(o))
+PY
+}
+
+# cpu <command...>: the least CPU time of two
+# runs, each with an empty cache; fails when the
+# command does
+cpu() {
+  python3 - "$tmp/cache" "$@" <<'PY'
+import os, resource, shutil, subprocess, sys
+cache, cmd = sys.argv[1], sys.argv[2:]
+env = dict(os.environ, SNDL_CACHE_DIR=cache)
+def used():
+    u = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return u.ru_utime + u.ru_stime
+times = []
+for _ in range(2):
+    shutil.rmtree(cache, ignore_errors=True)
+    before = used()
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit((r.stdout + r.stderr)[-2000:])
+    times.append(used() - before)
+print("%.3f" % min(times))
+PY
+}
+
+failed=0
+# grow <command> <n>: the sizes n and 2n
+grow() {
+  what=$1; n=$2
+  out=""
+  [ "$what" = build ] && out="-o $tmp/out"
+  for k in 1 "$n" $((n * 2)); do program "$k"; done
+  t0=$(cpu "$T" "$what" $out "$tmp/p1.sndl") || exit 1
+  t1=$(cpu "$T" "$what" $out "$tmp/p$n.sndl") || exit 1
+  t2=$(cpu "$T" "$what" $out "$tmp/p$((n * 2)).sndl") || exit 1
+  ratio=$(awk -v z="$t0" -v a="$t1" -v b="$t2" \
+    'BEGIN { a -= z; if (a < 0.05) a = 0.05; printf "%.1f", (b - z) / a }')
+  echo "$what: one block $t0 s, $n blocks $t1 s," \
+    "$((n * 2)) blocks $t2 s, ratio $ratio (bound $BOUND)"
+  awk -v r="$ratio" -v m="$BOUND" 'BEGIN { exit !(r > m) }' && failed=1
+}
+
+grow check 400
+grow build 200
+[ $failed -eq 0 ]
