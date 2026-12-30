@@ -59,7 +59,7 @@ pub data EntryKind =
 - `size` is the size of the bytes, unpacked.
 - `mode` is the permission bits, as `0o644`. It is 0 when the archive does not say.
 - A zip archive keeps a time with no zone, in steps of two seconds. It is read as UTC.
-- `method` is the number of the way a zip entry is packed, 0 for stored and 8 for deflate. `packedSize` is its size in the archive, and `crc` the CRC-32 of its unpacked bytes.
+- `method` is the number of the way a zip entry is packed, 0 for stored, 8 for deflate and 93 for Zstandard. `packedSize` is its size in the archive, and `crc` the CRC-32 of its unpacked bytes.
 - `owner` and `group` are the numbers a tar archive keeps, and `ownerName` and `groupName` their names, or `""`.
 
 What both say is an `Item`. Code for both formats takes it.
@@ -117,7 +117,13 @@ pub resource codata Archive =
 - `read` does the same for an archive in memory.
 - `ar.read(name)` gives the bytes of an entry, checked against its size and its CRC-32. Of two entries with one name it is the later one.
 - `methods` are the ways of packing the archive may use, each a `Method` of `std/compress`. Stored entries are always read. An entry packed another way takes `bad` with `Unsupported`.
+- An entry packed with Zstandard is read when the list has `zstd.method`, of `std/compress`. The writers do not pack with it.
 - An encrypted entry and an archive in several parts are `Unsupported`.
+
+```
+use ar = zip.open(lib,
+  [flate.method, zstd.method])
+```
 
 ```
 fn names(lib: Path): List<Str>
@@ -229,6 +235,8 @@ loop
   let e = r.next() on end => break
   info("{e.name}: {e.size} bytes")
 ```
+
+A `.tar.zst` is read the same way, with `zstd.reader` of `std/compress` in place of `gzip.reader`.
 
 Writing has the shape of a zip writer.
 
