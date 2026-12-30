@@ -1,0 +1,306 @@
+// compiler/passes/src/passes/slots.sndl
+// The pass `slots`: a slot of the frame that nothing
+// captures or lends becomes values. A read gives
+// the value of the last write on its way; where
+// ways meet, a block takes the value as one more
+// parameter, and every jump there gives it. A
+// loop or a `for` carries it from round to
+// round, and the end of a `for` gets the last.
+//
+//   n: I64 = slot k           $s3: I64 = add.i64 k, 1
+//   $s8: I64 = load n    =>   ...
+//   $s3: I64 = add.i64 $s8, 1
+//   store n, $s3
+//
+// A read stays a line that binds its value to
+// the atom the slot holds there, so its counts,
+// placed already, stay as they are: the pass
+// runs after `counts`, whose lines name the
+// slot as they name a value.
+//
+// A slot stays when:
+//
+// - its value has a count: `counts` placed the
+//   slot's own count, which a value on labels
+//   would need moved to each jump (left);
+// - it is a parameter, or a unit inside or
+//   around takes it;
+// - a place lends it or a path of it;
+// - a block that needs its value is reached by
+//   another line than a jump, a branch, a
+//   switch, a loop or a `for`: a call that gives
+//   its result there, an exit, a pad, a unit
+//   inside that jumps there;
+// - a value of another class goes into it
+//   (a pair boxed in a word).
+
+import sndl/form
+import sndl/form {
+  Arm, Atom, BParam, BindHow, FBlock, FClass, FLine, FModule, FTarget, FUnit,
+  LabelKind, Val,
+}
+
+/// The module with the slots that nothing
+/// captures or lends made values.
+pub fn slotsModule(m: FModule): FModule =
+  var units = m.units
+  var touched: List<Bool> = List.repeat(false, m.units.size)
+  for (n, u) in m.units.indexed
+    if u.blocks.isEmpty or u.slots.isEmpty then continue
+    let kinds = slotKinds(m, u)
+    var x = u
+    var did = false
+    var s = 0
+    while s < u.slots.size
+      if kinds[s] == SkLocal then
+        match promote(m, x, s)
+          Some(u2) =>
+            x = u2
+            did = true
+          None => ()
+      s += 1
+    if did then
+      units[n] = x
+      touched[n] = true
+  if not touched.any(t => t) then return m
+  tidyModule(m with (units: units), touched)
+
+// What the pass reads of a unit for one slot.
+data SX = (
+  // the block of each label, or -1
+  lb: List<Int>,
+  // the end of the `for` whose body a label
+  // is, or -1
+  forEnd: List<Int>,
+  // the block of the head of each body, by the
+  // body's block
+  bodyOf: List<Int>,
+)
+
+// The blocks a block goes on to: by its lines,
+// a next round of a `for` with its end too.
+fn succs(u: FUnit, x: SX, b: Int): List<Int> =
+  var out: List<Int> = []
+  for l in u.blocks[b].lines
+    if l is LJoin(_, _) then continue
+    for j in form.lineLabels(l)
+      if j < 0 or j >= x.lb.size then continue
+      if x.lb[j] >= 0 then out .= push(x.lb[j])
+      if x.forEnd[j] >= 0 and x.lb[x.forEnd[j]] >= 0 then
+        out .= push(x.lb[x.forEnd[j]])
+  out
+
+// How one line names the slot: 0 not, 1 reads,
+// 2 writes, -1 in a way the pass leaves.
+fn slotUse(m: FModule, l: FLine, s: Int): Int =
+  match l
+    LBind(_, _, v, _, _) =>
+      match v
+        VLoad(t) => if t == s then return 1
+        VTake(p) => if p.slot == s then return if p.path.isEmpty then 1 else -1
+        _ => ()
+    LSlot(t, _, _) => if t == s then return 2
+    LStore(t, _, _) => if t == s then return 2
+    LPut(p, _, _) => if p.slot == s then return if p.path.isEmpty then 2 else -1
+    _ => ()
+  if lineSlots(m, l).has(s) then -1 else 0
+
+fn promote(m: FModule, u: FUnit, s: Int): Option<FUnit> =
+  let sv = u.slots[s]
+  // a value with a count: the counts, run
+  // before, kept it in the slot (left)
+  if form.isCounted(sv.cls) then return None
+  let nb = u.blocks.size
+  var lb: List<Int> = List.repeat(-1, u.labels.size)
+  for (i, l) in u.labels.indexed
+    match l.kind
+      LkBlock(b) => lb[i] = b
+      _ => ()
+  var forEnd: List<Int> = List.repeat(-1, u.labels.size)
+  var bodyOf: List<Int> = List.repeat(-1, nb)
+  for (b, blk) in u.blocks.indexed
+    for l in blk.lines
+      match l
+        LFor(body, _, end, _, _, _) =>
+          if body >= 0 and body < forEnd.size then
+            forEnd[body] = end
+            if lb[body] >= 0 then bodyOf[lb[body]] = b
+        LLoop(body, _, _) =>
+          if body >= 0 and body < lb.size and lb[body] >= 0 then
+            bodyOf[lb[body]] = b
+        _ => ()
+  let x = SX(lb, forEnd, bodyOf)
+  // what each block does: reads first, writes
+  var gen: List<Bool> = List.repeat(false, nb)
+  var kill: List<Bool> = List.repeat(false, nb)
+  for (b, blk) in u.blocks.indexed
+    for l in blk.lines
+      let k = slotUse(m, l, s)
+      if k < 0 then return None
+      if k == 1 and not kill[b] then gen[b] = true
+      if k == 2 then
+        kill[b] = true
+        // a value of another class
+        let a = match l
+          LSlot(_, a0, _) => a0
+          LStore(_, a0, _) => a0
+          LPut(_, a0, _) => a0
+          _ => ALit(form.Lit("unit", "()"))
+        if not sameClass(u, a, sv.cls) then return None
+  // live into each block
+  var live: List<Bool> = gen
+  var changed = true
+  while changed
+    changed = false
+    var b = nb - 1
+    while b >= 0
+      if not live[b] and not kill[b] then
+        for t in succs(u, x, b)
+          if live[t] then
+            live[b] = true
+            changed = true
+            break
+      b -= 1
+  if live[0] then return None
+  // the blocks that take the value: those it is
+  // live into; a `for`'s body and end both, as
+  // the end gets what the body carries
+  var need = live
+  for (j, e) in forEnd.indexed
+    if e < 0 or lb[j] < 0 or lb[e] < 0 then continue
+    if need[lb[j]] or need[lb[e]] then
+      need[lb[j]] = true
+      need[lb[e]] = true
+  // every way into such a block must be one
+  // that can give it
+  for (b, blk) in u.blocks.indexed
+    for l in blk.lines
+      if not edgesOk(u, x, need, l) then return None
+  let pads = padLabels(m, u)
+  for (j, p) in pads.indexed
+    if p and lb[j] >= 0 and need[lb[j]] then return None
+  // the new parameters
+  var uu = u
+  var param: List<Int> = List.repeat(-1, nb)
+  for b in 0..nb
+    if need[b] then
+      param[b] = form.addVal(!uu, sv.name + "$p{uu.vals.size}", sv.ty, sv.cls)
+  // each block walked with the value it holds
+  var blocks: List<FBlock> = []
+  for (b, blk) in u.blocks.indexed
+    var cur: Option<Atom> = if param[b] >= 0 then Some(AVal(param[b])) else None
+    var lines: List<FLine> = []
+    for l in blk.lines
+      let k = slotUse(m, l, s)
+      if k == 2 then
+        cur = match l
+          LSlot(_, a, _) => Some(a)
+          LStore(_, a, _) => Some(a)
+          LPut(_, a, _) => Some(a)
+          _ => cur
+        continue
+      if k == 1 then
+        match l
+          LBind(how, v, _, xs, at) =>
+            match cur
+              Some(a) => lines .= push(LBind(how, v, VAtom(a), xs, at))
+              None => return None
+          _ => return None
+        continue
+      match withValue(u, x, need, l, cur)
+        Some(nl) => lines .= push(nl)
+        None => return None
+    var ps = blk.params
+    if param[b] >= 0 then ps .= push(BParam(form.BTemp, param[b]))
+    blocks .= push(FBlock(blk.label, ps, lines))
+  Some(uu with (blocks: blocks))
+
+fn sameClass(u: FUnit, a: Atom, c: form.FClass): Bool =
+  match a
+    AVal(v) => v >= 0 and v < u.vals.size and u.vals[v].cls == c
+    ALit(l) =>
+      match l.kind
+        "int" => form.isIntClass(c)
+        "float" => form.isFloatClass(c)
+        "bool" => c == form.boolClass()
+        "char" => c == form.CInt(4, false)
+        "unit" => c == form.CUnit
+        _ => false
+    _ => false
+
+// Whether a label goes to a block that takes
+// the value.
+fn needs(x: SX, need: List<Bool>, j: Int): Bool =
+  j >= 0 and j < x.lb.size and x.lb[j] >= 0 and need[x.lb[j]]
+
+// Whether every way of a line into a block that
+// takes the value is one that can give it.
+fn edgesOk(u: FUnit, x: SX, need: List<Bool>, l: FLine): Bool =
+  match l
+    LJump(_, _, _) => true
+    LBr(_, _, _, _, _) => true
+    LSwitch(_, _, _, _) => true
+    LLoop(_, _, _) => true
+    LJoin(_, _) => true
+    LFor(body, _, end, _, xs, _) =>
+      for j in form.exitsLabels(xs)
+        if needs(x, need, j) then return false
+      true
+    _ =>
+      for j in form.lineLabels(l)
+        if needs(x, need, j) then return false
+      true
+
+// A line with the value given to each way into
+// a block that takes it, or none when the value
+// is not known there.
+fn withValue(u: FUnit, x: SX, need: List<Bool>, l: FLine, cur: Option<Atom>)
+    : Option<FLine> =
+  match l
+    LJump(to, vals, at) =>
+      match given(u, x, need, to, vals, cur)
+        Some(vs) => Some(LJump(to, vs, at))
+        None => None
+    LBr(tag, a, yes, no, at) =>
+      let y = match given(u, x, need, yes.label, yes.vals, cur)
+        Some(vs) => FTarget(yes.label, vs)
+        None => return None
+      let n = match given(u, x, need, no.label, no.vals, cur)
+        Some(vs) => FTarget(no.label, vs)
+        None => return None
+      Some(LBr(tag, a, y, n, at))
+    LSwitch(tag, a, arms, at) =>
+      var out: List<Arm> = []
+      for arm in arms
+        match given(u, x, need, arm.to.label, arm.to.vals, cur)
+          Some(vs) => out .= push(Arm(arm.pat, FTarget(arm.to.label, vs)))
+          None => return None
+      Some(LSwitch(tag, a, out, at))
+    LLoop(body, inits, at) =>
+      if not needs(x, need, body) then return Some(l)
+      match cur
+        Some(c) => Some(LLoop(body, inits + [c], at))
+        None => None
+    LFor(body, src, end, inits, xs, at) =>
+      if not needs(x, need, body) then return Some(l)
+      match cur
+        Some(c) => Some(LFor(body, src, end, inits + [c], xs, at))
+        None => None
+    _ => Some(l)
+
+// The values a way to label `j` gives, with the
+// value of the slot after them when the block
+// takes it. A jump that gives a label of one
+// parameter no value gives it `()`: that is
+// written out before the slot's value.
+fn given(u: FUnit, x: SX, need: List<Bool>, j: Int, vals: List<Atom>,
+         cur: Option<Atom>): Option<List<Atom>> =
+  if not needs(x, need, j) then return Some(vals)
+  let c = match cur
+    Some(a) => a
+    None => return None
+  var want = u.blocks[x.lb[j]].params.size
+  if x.forEnd[j] >= 0 then want -= 1
+  if vals.isEmpty and want == 1 then return Some([form.unitLit(), c])
+  if vals.size != want then return None
+  Some(vals + [c])

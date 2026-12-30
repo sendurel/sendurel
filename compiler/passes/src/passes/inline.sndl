@@ -1,0 +1,573 @@
+// compiler/passes/src/passes/inline.sndl
+// The pass `inline`: the body of a small function
+// takes the place of its call, and a join that
+// one jump reaches takes the place of the jump.
+//
+// A function is inlined at a call when:
+//
+// - it is a function at the top of the same
+//   module, or of another module of the same
+//   package, with a body, no unit inside it, no
+//   in-out parameter and no rest of exits;
+// - it has at most `inlineLimit` lines, counts
+//   left out, or is marked `@inline`; it is not
+//   marked `@noinline`, and does not call
+//   itself;
+// - it has no `use`, `defer`, `supervise`,
+//   `with`, task scope or tail call, names
+//   no label of a bug, a cancel or a rest, and
+//   takes no field of a parameter;
+// - each argument has the class of its
+//   parameter, and its result the class of the
+//   value the call binds;
+// - the call has no pad of a bug or a cancel,
+//   and an entry for each exit of the function.
+//
+// Each parameter given a value is that value in
+// the body, and one given a literal is bound to
+// it; each exit of the function goes where the
+// call sent it, and its result goes to a new
+// block that holds the lines after the call.
+// The counts of both stay: the caller holds an
+// argument over the call as it held it for the
+// call, and the body's lines hold and release
+// it as they did the parameter. A literal with
+// a count is not inlined: bound, it would bring
+// a count of its own. The lines keep their
+// places, which are in the same file; the
+// lines of a function of another module take
+// the place of the call, and the entries they
+// name are added to the module.
+//
+// A join that one `jump` reaches, and nothing
+// else, takes the place of that jump: its
+// parameters are bound to the values. A joined
+// label is left where the unit changes its
+// context (`with`, `for`, a task scope, a pad):
+// the jump would not put the context back.
+
+import sndl/form
+import sndl/form {
+  APat, Atom, BParam, BindHow, Exits, FArg, FBlock, FClass, FLabel, FLine,
+  FModule, FType, FUnit, FVar, LabelKind, Pos, Renum, Sym, UnitKind,
+  Val,
+}
+
+/// The most lines, counts left out, of a
+/// function that is inlined.
+pub let inlineLimit: Int = 12
+
+/// A function that a module of the same
+/// package may inline: the path of its module,
+/// the entries of that module, which its lines
+/// name, and the unit.
+pub data Lender = (path: Str, syms: List<Sym>, unit: FUnit)
+
+/// The functions of a module that the other
+/// modules of its package may inline, by the
+/// key of their entry (`form.symKey`).
+pub fn lenders(m: FModule): Map<Str, Lender> =
+  var out: Map<Str, Lender> = [:]
+  for u in m.units
+    if u.sym >= 0 and u.sym < m.syms.size and inlinable(m, u) then
+      out = out with [form.symKey(m.syms[u.sym]): Lender(m.path, m.syms, u)]
+  out
+
+/// The module with small functions inlined at
+/// their calls and joins used once put where
+/// they are used.
+pub fn inlineModule(m: FModule): FModule = inlineModuleWith(m, [:])
+
+/// The same, with the functions of the other
+/// modules of the package (`lenders`).
+pub fn inlineModuleWith(m: FModule, lent: Map<Str, Lender>): FModule =
+  var units = m.units
+  var syms = m.syms
+  var touched: List<Bool> = List.repeat(false, m.units.size)
+  // which units may be inlined, by their entry
+  var small: Map<Int, Int> = [:]
+  for u in m.units
+    if inlinable(m, u) then small = small with [u.sym: u.n]
+  for (n, u) in m.units.indexed
+    if u.blocks.isEmpty then continue
+    var x = u
+    var did = false
+    match callsInlined(m, small, lent, !syms, x)
+      Some(u2) =>
+        x = u2
+        did = true
+      None => ()
+    match joinsInlined(m, x)
+      Some(u2) =>
+        x = u2
+        did = true
+      None => ()
+    if did then
+      units[n] = x
+      touched[n] = true
+  if not touched.any(t => t) then return m
+  tidyModule(m with (units: units, syms: syms), touched)
+
+fn isCount(l: FLine): Bool =
+  match l
+    LHold(_, _) => true
+    LRelease(_, _) => true
+    _ => false
+
+// Whether a unit may be inlined at a call.
+fn inlinable(m: FModule, k: FUnit): Bool =
+  if k.parent >= 0 or k.kind != UFn or k.sym < 0 or k.blocks.isEmpty then
+    return false
+  if k.rest or not k.captures.isEmpty or k.mods.has("@entry") then return false
+  if k.mods.has("@noinline") then return false
+  for p in k.params
+    if p.isSlot then return false
+  if not k.blocks[0].params.isEmpty then return false
+  for c in m.units
+    if c.parent == k.n then return false
+  var size = 0
+  for blk in k.blocks
+    for l in blk.lines
+      if not isCount(l) then size += 1
+      match l
+        LUse(_, _, _, _) => return false
+        LDefer(_, _) => return false
+        LSupervise(_, _) => return false
+        LWith(_, _, _) => return false
+        LTaskScope(_, _) => return false
+        LBecome(_, _, _) => return false
+        LFun(_, _, _) => return false
+        // the descriptor of the items of a `new`
+        // named by the number of a value, which
+        // moves (markNew in the machine)
+        LBind(_, _, VOp(w, t, _), _, _) =>
+          if w == "new" and t.contains("@v") then return false
+        // a parameter would be the caller's value,
+        // which may live on
+        LBind(_, _, VTakeField(AVal(r), _), _, _) =>
+          for p in k.params
+            if not p.isSlot and p.n == r then return false
+        _ => ()
+      for j in form.lineLabels(l)
+        if j == form.labelBug or j == form.labelCancel or j == form.labelRest then
+          return false
+        if j >= 0 and j < k.labels.size then
+          match k.labels[j].kind
+            LkCapture(_) => return false
+            _ => ()
+      for a in form.lineAtoms(l)
+        match a
+          ASym(s) =>
+            if s == k.sym then return false
+            // a function of std/ that the runtime
+            // supplies says only that it is not
+            // implemented
+            if s >= 0 and s < m.syms.size and m.syms[s].name == "notImplemented"
+                and m.syms[s].pkg == "std/core" then return false
+          AUnit(_) => return false
+          APlace(_) => return false
+          _ => ()
+  k.mods.has("@inline") or size <= inlineLimit
+
+// The parameter of `k` each argument goes to,
+// or none when one has none or a parameter
+// gets none.
+fn paramsOf(k: FUnit, args: List<FArg>): Option<List<Int>> =
+  var pos: List<Int> = []
+  for p in k.params
+    let nm = k.vals[p.n].name
+    if not nm.startsWith("$") then pos .= push(p.n)
+  var out: List<Int> = []
+  var i = 0
+  for a in args
+    if a.name != "" then
+      var found = -1
+      for p in k.params
+        if k.vals[p.n].name == a.name then found = p.n
+      if found < 0 then return None
+      out .= push(found)
+    else
+      if i >= pos.size then return None
+      out .= push(pos[i])
+      i += 1
+  for p in k.params
+    if not out.has(p.n) then return None
+  Some(out)
+
+// Whether an atom can stand for a value of a
+// class.
+fn atomOfClass(u: FUnit, a: Atom, c: form.FClass): Bool =
+  match a
+    AVal(x) => x >= 0 and x < u.vals.size and u.vals[x].cls == c
+    ALit(l) =>
+      match l.kind
+        "int" => form.isIntClass(c)
+        "float" => form.isFloatClass(c)
+        "bool" => c == form.boolClass()
+        "unit" => c == form.CUnit
+        _ => false
+    _ => false
+
+// How many values the jumps to `done` of a unit
+// give: the same at each, or -1.
+fn doneArity(k: FUnit): Int =
+  var n = -2
+  for blk in k.blocks
+    for l in blk.lines
+      match l
+        LJump(to, vals, _) =>
+          if to == form.labelDone then
+            if n == -2 then n = vals.size
+            else if n != vals.size then return -1
+        LCall(_, to, _, _) =>
+          if to == form.labelDone then
+            if n == -2 then n = 1
+            else if n != 1 then return -1
+        _ => ()
+      for j in form.lineLabels(l)
+        if j == form.labelDone and not (l is LJump(_, _, _))
+            and not (l is LCall(_, _, _, _)) then return -1
+  if n == -2 then 0 else n
+
+// ---- calls ----
+
+fn callsInlined(m: FModule, small: Map<Int, Int>, lent: Map<Str, Lender>,
+                syms: !List<Sym>, u0: FUnit): Option<FUnit> =
+  if small.isEmpty and lent.isEmpty then return None
+  var u = u0
+  var changed = false
+  // the names of the unit, for all its calls
+  var taken: Map<Str, Bool> = [:]
+  let nb = u0.blocks.size
+  var b = 0
+  while b < nb
+    // the calls of the block, the last first: the
+    // lines after a call move to a new block
+    var i = u.blocks[b].lines.size - 1
+    while i >= 0
+      let l = u.blocks[b].lines[i]
+      match l
+        LBind(how, r, x, xs, at) =>
+          match x
+            VCall(f, args) =>
+              match f
+                ASym(s) =>
+                  let kn = small.get(s) orelse -1
+                  if kn >= 0 and kn != u.n then
+                    match inlineAt(m, u, m.units[kn], b, i, how, r, args, xs,
+                        !taken)
+                      Some(u2) =>
+                        u = u2
+                        changed = true
+                      None => ()
+                  else if kn < 0 and s >= 0 and s < syms.size and not lent.isEmpty then
+                    let key = form.symKey(syms[s])
+                    if lent.has(key) then
+                      let ld = lent.get(key) orelse Lender("", [], u)
+                      if ld.path != m.path then
+                        var syms2 = syms
+                        let k = importUnit(!syms2, ld.syms, ld.unit, at)
+                        match inlineAt(m, u, k, b, i, how, r, args, xs, !taken)
+                          Some(u2) =>
+                            u = u2
+                            syms = syms2
+                            changed = true
+                          None => ()
+                _ => ()
+            _ => ()
+        _ => ()
+      i -= 1
+    b += 1
+  if changed then Some(u) else None
+
+fn inlineAt(m: FModule, u0: FUnit, k: FUnit, b: Int, i: Int, how: BindHow, r: Int,
+            args: List<FArg>, xs: Exits, taken: !Map<Str, Bool>)
+    : Option<FUnit> =
+  if xs.bug >= 0 or xs.cancel >= 0 or xs.star >= 0 or xs.rest >= 0 then
+    return None
+  if xs.entries.size != k.exits.size then return None
+  let blk = u0.blocks[b]
+  // the lines after the call: they must not end
+  // in the head of a loop, whose body is the
+  // next block
+  let tail = blk.lines.drop(i + 1)
+  if tail.isEmpty then return None
+  match tail[tail.size - 1]
+    LLoop(_, _, _) => return None
+    LFor(_, _, _, _, _, _) => return None
+    _ => ()
+  let ps = match paramsOf(k, args)
+    Some(x) => x
+    None => return None
+  // a descriptor of a type variable is found by
+  // its type: two of one name would be taken
+  // for each other
+  if k.vals.any(v => v.name.startsWith("$type"))
+      and u0.vals.any(v => v.name.startsWith("$type")) then return None
+  // each exit of the function gives the label
+  // of the call as many values as it takes
+  for kb in k.blocks
+    for l in kb.lines
+      match l
+        LJump(to, vals, _) =>
+          if to >= 0 and to < k.labels.size then
+            match k.labels[to].kind
+              LkExit(e) =>
+                match form.blockOf(u0, xs.entries[e].to)
+                  Some(tb) =>
+                    if u0.blocks[tb].params.size != vals.size then return None
+                  None => ()
+              _ => ()
+        _ =>
+          for j in form.lineLabels(l)
+            if j >= 0 and j < k.labels.size then
+              if k.labels[j].kind is LkExit(_) then return None
+  for (j, a) in args.indexed
+    if not atomOfClass(u0, a.a, k.vals[ps[j]].cls) then return None
+    // a literal with a count bound would come
+    // with a count of its own
+    match a.a
+      AVal(_) => ()
+      _ => if form.isCounted(k.vals[ps[j]].cls) then return None
+  let arity = doneArity(k)
+  if arity < 0 or arity > 1 then return None
+  let bound = how != form.BDrop and r >= 0
+  if bound and arity == 1 and u0.vals[r].cls != k.cls then return None
+  if not bound and arity == 1 and form.isCounted(k.cls) then return None
+  var u = u0
+  // a value of the caller given as a descriptor
+  // takes the parameter's type and name: the
+  // counts of the body find it by them
+  var descs: List<Int> = []
+  for (j, a) in args.indexed
+    let pv = k.vals[ps[j]]
+    match a.a
+      AVal(x) if pv.name.startsWith("$type") =>
+        if descs.has(x) then return None
+        descs .= push(x)
+        u.vals[x] = FVar("{pv.name}$d{x}", pv.ty, u.vals[x].cls)
+      _ => ()
+  u = u with (helds: u.helds + k.helds)
+  let at = form.lineAt(blk.lines[i])
+  // the block of the lines after the call
+  // names not yet taken: an earlier round's
+  // names stay after the numbers move. They
+  // are collected at the unit's first call
+  if taken.isEmpty then
+    for v in u.vals
+      taken = taken with [v.name: true]
+    for sl in u.slots
+      taken = taken with [sl.name: true]
+    for lb in u.labels
+      taken = taken with [lb.name: true]
+  let rl = form.addBlock(!u, freshName(!taken, "R", u.labels.size))
+  var rparams: List<BParam> = []
+  var rhead: List<FLine> = []
+  if arity == 1 then
+    if bound then rparams .= push(BParam(how, r))
+    else rparams .= push(BParam(form.BDrop, -1))
+  else if bound then
+    rhead .= push(LBind(how, r, VAtom(form.unitLit()), form.noExits(), at))
+  // new numbers for the function's values,
+  // slots and labels
+  // a parameter given a value is that value:
+  // the caller holds it over the call, as it
+  // held it for the call
+  var sub: List<Int> = List.repeat(-1, k.vals.size)
+  for (j, a) in args.indexed
+    match a.a
+      AVal(x) => sub[ps[j]] = x
+      _ => ()
+  var vm: List<Int> = []
+  for (vi, v) in k.vals.indexed
+    if sub[vi] >= 0 then
+      vm .= push(sub[vi])
+      continue
+    let vn = freshName(!taken, v.name + "$i", u.vals.size)
+    vm .= push(form.addVal(!u, vn, v.ty, v.cls))
+  var sm: List<Int> = []
+  for s in k.slots
+    let sn = freshName(!taken, s.name + "$i", u.slots.size)
+    sm .= push(form.addSlot(!u, sn, s.ty, s.cls))
+  var lm: List<Int> = []
+  var firstB = -1
+  for (j, lab) in k.labels.indexed
+    match lab.kind
+      LkDone => lm .= push(rl)
+      LkExit(e) => lm .= push(xs.entries[e].to)
+      LkBlock(_) =>
+        let nl = u.labels.size
+        let ln = freshName(!taken, "I", nl)
+        u.labels .= push(FLabel(ln, LkBlock(-1)))
+        lm .= push(nl)
+      _ => lm .= push(-1)
+  let rn = Renum(vm, sm, lm)
+  // the function's blocks, after the others
+  var kblocks: List<FBlock> = []
+  for kb in k.blocks
+    kblocks .= push(FBlock(lm[kb.label], kb.params.map(p => form.reParam(rn, p)),
+      kb.lines.map(l => form.reLine(rn, l))))
+  // the call: its parameters bound, then a
+  // jump to the function's entry
+  var head = blk.lines.take(i)
+  for (j, a) in args.indexed
+    if sub[ps[j]] >= 0 then continue
+    let pv = vm[ps[j]]
+    let ph = if u.vals[pv].name.startsWith("$") then form.BTemp else form.BLet
+    head .= push(LBind(ph, pv, VAtom(a.a), form.noExits(), at))
+  head .= push(LJump(kblocks[0].label, [], at))
+  var blocks = u.blocks
+  blocks[b] = FBlock(blk.label, blk.params, head)
+  // the block of the lines after the call
+  let rb = blocks.size - 1
+  blocks[rb] = FBlock(rl, rparams, rhead + tail)
+  var labels = u.labels
+  for kb in kblocks
+    labels[kb.label] = FLabel(labels[kb.label].name, LkBlock(blocks.size))
+    blocks .= push(kb)
+  Some(u with (blocks: blocks, labels: labels))
+
+// A name `base` and a number from `n` up that
+// no name of the unit has; it is taken then.
+fn freshName(taken: !Map<Str, Bool>, base: Str, n: Int): Str =
+  var k = n
+  while (taken.get(base + "{k}") orelse false)
+    k += 1
+  let nm = base + "{k}"
+  taken = taken with [nm: true]
+  nm
+
+// ---- joins used once ----
+
+fn joinsInlined(m: FModule, u: FUnit): Option<FUnit> =
+  // a change of context in the unit keeps the
+  // joined labels
+  var ctx = false
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LWith(_, _, _) => ctx = true
+        LTaskScope(_, _) => ctx = true
+        LFor(_, _, _, _, _, _) => ctx = true
+        LUse(_, _, _, _) => ctx = true
+        LDefer(_, _) => ctx = true
+        LSupervise(_, _) => ctx = true
+        _ => ()
+  let uses = labelUses(m, u)
+  let joined = joinedLabels(u)
+  let pads = padLabels(m, u)
+  let lb = labelBlocks(u)
+  var body: List<Bool> = List.repeat(false, u.labels.size)
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LLoop(x, _, _) => if x >= 0 and x < body.size then body[x] = true
+        LFor(x, _, _, _, _, _) => if x >= 0 and x < body.size then body[x] = true
+        _ => ()
+  var blocks = u.blocks
+  var gone: List<Bool> = List.repeat(false, u.blocks.size)
+  var changed = false
+  for (b, blk0) in u.blocks.indexed
+    if gone[b] then continue
+    var steps = 0
+    // a block may take in several, one after the
+    // other
+    while steps < 16
+      steps += 1
+      let blk = blocks[b]
+      if blk.lines.isEmpty then break
+      let last = blk.lines[blk.lines.size - 1]
+      let (to, vals, at) = match last
+        LJump(t, vs, a) => (t, vs, a)
+        _ => break
+      if to < 0 or to >= u.labels.size or uses[to] != 1 or pads[to] or body[to] then
+        break
+      let tb = lb[to]
+      if tb <= 0 or tb == b or gone[tb] then break
+      if joined[to] and ctx then break
+      let tblk = blocks[tb]
+      if tblk.params.size != vals.size or tblk.lines.isEmpty then break
+      match tblk.lines[tblk.lines.size - 1]
+        LLoop(_, _, _) => break
+        LFor(_, _, _, _, _, _) => break
+        _ => ()
+      var lines = blk.lines.take(blk.lines.size - 1)
+      for (j, p) in tblk.params.indexed
+        if p.how != form.BDrop and p.val >= 0 then
+          lines .= push(LBind(p.how, p.val, VAtom(vals[j]), form.noExits(), at))
+      lines = lines + tblk.lines
+      blocks[b] = FBlock(blk.label, blk.params, lines)
+      gone[tb] = true
+      changed = true
+  if not changed then return None
+  // the blocks taken in are reached by nothing
+  // now; tidy takes them out, with their joins
+  Some(u with (blocks: blocks))
+
+// ---- a function of another module ----
+
+// The entry of `s` among `syms`, added when it
+// is not there.
+fn symIn(syms: !List<Sym>, s: Sym): Int =
+  for (i, x) in syms.indexed
+    if x == s then return i
+  syms .= push(s)
+  syms.size - 1
+
+// The entries a type names.
+fn typeSyms(t: FType, out: !List<Int>) =
+  match t
+    TNamed(sy, args, _) =>
+      out .= push(sy)
+      for a in args
+        typeSyms(a, !out)
+    TTuple(xs) =>
+      for a in xs
+        typeSyms(a, !out)
+    TFn(ps, res, xs, _) =>
+      for a in ps
+        typeSyms(a, !out)
+      typeSyms(res, !out)
+      for e in xs
+        typeSyms(e.ty, !out)
+    TBorrow(x) => typeSyms(x, !out)
+    TInOut(x) => typeSyms(x, !out)
+    _ => ()
+
+// A unit of another module, whose entries are
+// `from`, with the entries it names among
+// `syms` and every line at `at`.
+fn importUnit(syms: !List<Sym>, from: List<Sym>, k: FUnit, at: Pos): FUnit =
+  var used: List<Int> = []
+  for v in k.vals
+    typeSyms(v.ty, !used)
+  for v in k.slots
+    typeSyms(v.ty, !used)
+  for h in k.helds
+    typeSyms(h.0, !used)
+  for blk in k.blocks
+    for l in blk.lines
+      for a in form.lineAtoms(l)
+        match a
+          ASym(sy) => used .= push(sy)
+          _ => ()
+      match l
+        LBind(_, _, VMake(sy, _), _, _) => used .= push(sy)
+        LWith(sy, _, _) => used .= push(sy)
+        LSwitch(_, _, arms, _) =>
+          for arm in arms
+            match arm.pat
+              PCase(sy, _) => used .= push(sy)
+              _ => ()
+        _ => ()
+  var sm: List<Int> = List.repeat(-1, from.size)
+  for sy in used
+    if sy >= 0 and sy < from.size and sm[sy] < 0 then sm[sy] = symIn(!syms, from[sy])
+  let rn = Renum([], [], [], sm, at)
+  k with (
+    vals: k.vals.map(v => FVar(v.name, form.reType(sm, v.ty), v.cls)),
+    slots: k.slots.map(v => FVar(v.name, form.reType(sm, v.ty), v.cls)),
+    blocks: k.blocks.map(blk => FBlock(blk.label, blk.params,
+      blk.lines.map(l => form.reLine(rn, l)))),
+    helds: k.helds.map(h => (form.reType(sm, h.0), h.1)),
+  )

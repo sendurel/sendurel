@@ -1,0 +1,514 @@
+// compiler/passes/src/passes/consts.sndl
+// The pass `consts` (pipeline.md, "Large
+// programs and large literals"): a list, a tuple
+// or a map whose parts are constants becomes one
+// line `const`, whose text holds the value. The
+// machine writes it into the object as data, and
+// no instruction runs for each entry. A map is
+// put in key order here, as the runtime keeps
+// it.
+//
+//   $s1: (I64, I64) = tuple 1, 2
+//   $s2: List<(I64, I64)> = list $s1
+//     =>
+//   $s2: List<(I64, I64)> = const "L1;T2;i1;i2;"
+//
+// The text is the one of a constant of
+// `compiler/eval` (`ctconst.sndl`): a whole
+// number is written as the word it is, wrapped
+// to 64 bits.
+//
+// A part is a literal of a number, a Bool, a
+// character or a text, or a value this pass
+// made a constant. A set or a map is one when
+// its keys are literals of whole numbers or
+// texts and its `Ord` is none or one of core
+// that orders them as the runtime does
+// (`ordName`). A case of a data type declared
+// in the same module with no type variables is
+// one, `C` and its key. A value of a type
+// variable stays as it is. Only a value held
+// as a pointer becomes a line `const`; a pair
+// is a part only.
+//
+// It runs before `counts`: a constant has no
+// count, and a table of thousands of rows is
+// one line for `counts` to place.
+
+import sndl/form
+import sndl/form {
+  Atom, FBlock, FClass, FDecl, FField, FLine, FModule, FType, FUnit, Lit, Val,
+}
+
+/// The module with its literals of constants
+/// made data.
+pub fn constsModule(m: FModule): FModule =
+  var units = m.units
+  var touched: List<Bool> = List.repeat(false, m.units.size)
+  for (n, u) in m.units.indexed
+    if u.blocks.isEmpty then continue
+    match constsUnit(m, u)
+      Some(u2) =>
+        units[n] = u2
+        touched[n] = true
+      None => ()
+  if not touched.any(t => t) then return m
+  tidyModule(m with (units: units), touched)
+
+fn constsUnit(m: FModule, u: FUnit): Option<FUnit> =
+  var text: List<Option<Str>> = List.repeat(None, u.vals.size)
+  // the value each line binds, for the items
+  // of a set
+  var defs: List<Val> = List.repeat(VAtom(AUnit(-1)), u.vals.size)
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LBind(_, v, x, xs, _) =>
+          if v >= 0 and v < defs.size and form.exitsEmpty(xs) then defs[v] = x
+        _ => ()
+  // a value used before its line in the order
+  // of the blocks: a few rounds
+  var round = 0
+  var again = true
+  var found = false
+  while again and round < 4
+    again = false
+    round += 1
+    for blk in u.blocks
+      for l in blk.lines
+        match l
+          LBind(_, v, x, xs, _) =>
+            if v < 0 or v >= text.size or text[v] is Some(_) then continue
+            if not form.exitsEmpty(xs) then continue
+            match valText(m, u, text, defs, v, x)
+              Some(t) =>
+                text[v] = Some(t)
+                again = true
+                found = true
+              None => ()
+          _ => ()
+  if not found then return None
+  // each list, tuple or map held as a pointer
+  // becomes a line `const`
+  var blocks = u.blocks
+  var changed = false
+  for (b, blk) in u.blocks.indexed
+    var lines = blk.lines
+    for (i, l) in blk.lines.indexed
+      match l
+        LBind(how, v, x, xs, at) =>
+          if v < 0 or v >= text.size or u.vals[v].cls != form.CPtr then continue
+          let made = match x
+            VOp(w, t0, _) =>
+              w == "list" or w == "tuple" or w == "map"
+                or w == "new" and isSetNew(t0)
+            VMake(_, margs) => not margs.isEmpty
+            _ => false
+          if not made then continue
+          match text[v]
+            Some(t) =>
+              lines[i] = LBind(how, v, VOp("const", t, []), xs, at)
+              changed = true
+            None => ()
+        _ => ()
+    blocks[b] = FBlock(blk.label, blk.params, lines)
+  if not changed then return None
+  // the lines of parts nothing reads now go
+  var u2 = u with (blocks: blocks)
+  var more = true
+  while more
+    more = false
+    let uses = valUses(m, u2)
+    var bs = u2.blocks
+    for (b, blk) in u2.blocks.indexed
+      var lines: List<FLine> = []
+      for l in blk.lines
+        var keep = true
+        match l
+          LBind(_, v, x, xs, _) =>
+            if v >= 0 and v < text.size and (text[v] is Some(_)) and uses[v] == 0
+                and form.exitsEmpty(xs) then
+              keep = false
+              more = true
+          _ => ()
+        if keep then lines .= push(l)
+      bs[b] = FBlock(blk.label, blk.params, lines)
+    u2 = u2 with (blocks: bs)
+  Some(u2)
+
+// The text of the value a line binds, when it
+// is a constant.
+fn valText(m: FModule, u: FUnit, text: List<Option<Str>>, defs: List<Val>,
+           v: Int, x: Val)
+    : Option<Str> =
+  let ty = u.vals[v].ty
+  match x
+    VAtom(a) =>
+      match a
+        ALit(l) => litText(m, l, u.vals[v].cls, ty)
+        _ => None
+    VMake(sy, args) => caseText(m, u, text, v, sy, args)
+    VOp(w, t, args) =>
+      if w == "new" and isSetNew(t) then return setText(m, u, defs, v, args)
+      if t != "" then return None
+      match w
+        "tuple" =>
+          let items = match ty
+            TTuple(xs) => xs
+            _ => return None
+          if items.size != args.size or items.size < 2 then return None
+          match u.vals[v].cls
+            CPtr => ()
+            CPair(_, _) => ()
+            _ => return None
+          var out = "T{args.size};"
+          for (i, a) in args.indexed
+            match partText(m, u, text, a, items[i])
+              Some(s) => out = out + s
+              None => return None
+          Some(out)
+        "list" =>
+          let its = match coreArgs(m, ty, "List")
+            Some(xs) => xs
+            None => return None
+          if its.size != 1 then return None
+          let it = its[0]
+          var out = "L{args.size};"
+          for a in args
+            match partText(m, u, text, a, it)
+              Some(s) => out = out + s
+              None => return None
+          Some(out)
+        "map" =>
+          // the pairs, then the `Ord`: none, or
+          // the `Ord<Str>` of core, whose order
+          // is the runtime's own
+          var ordText = "u"
+          var nargs = args.size
+          if args.size % 2 == 1 then
+            nargs -= 1
+            ordText = match ordName(m, args[nargs])
+              Some(o) => o
+              None => return None
+          let kv = match coreArgs(m, ty, "Map")
+            Some(xs) => xs
+            None => return None
+          if kv.size != 2 then return None
+          let kt = kv[0]
+          let vt = kv[1]
+          let kc = form.typeClass(m.syms, kt)
+          var keys: List<Key> = []
+          var i = 0
+          while i + 1 < nargs
+            let k = match args[i]
+              ALit(l) => keyOf(l, kc)
+              _ => None
+            let kx = match k
+              Some(key) => key
+              None => return None
+            let vtext = match partText(m, u, text, args[i + 1], vt)
+              Some(t2) => t2
+              None => return None
+            let ktext = match partText(m, u, text, args[i], kt)
+              Some(t2) => t2
+              None => return None
+            keys .= push(kx with (text: ktext + vtext))
+            i += 2
+          let sorted = lastOfEach(sortKeys(keys))
+          var out = "M{sorted.size};"
+          for e in sorted
+            out = out + e.text
+          Some(out + ordText)
+        _ => None
+    _ => None
+
+// The text of the `Ord` of a set or a map:
+/// The givens of core whose order is the runtime's
+/// own: a text by its bytes, a whole number with its
+/// sign. A set or a map keeps none for them.
+pub let plainOrds: List<Str> = ["Ord<Str>", "Ord<Bytes>", "Ord<Int>",
+  "Ord<I64>", "Ord<I32>", "Ord<I16>", "Ord<I8>", "Ord<U32>", "Ord<U16>",
+  "Ord<U8>", "Ord<ISize>", "Ord<Char>", "Ord<Bool>"]
+
+// `u` for none and for one of `plainOrds`, else no
+// text.
+fn ordName(m: FModule, a: Atom): Option<Str> =
+  match a
+    ALit(ol) => if ol.kind == "none" then Some("u") else None
+    ASym(os) =>
+      if os < 0 or os >= m.syms.size then return None
+      let e = m.syms[os]
+      if e.kind != form.SGiven or e.pkg != "std/core" then return None
+      if plainOrds.has(e.name) then Some("u") else None
+    _ => None
+
+// `new "Set"`, or `new "Set@d"` with the
+// descriptor of its items that the machine
+// writes before the passes.
+fn isSetNew(t: Str): Bool = t == "Set" or t.startsWith("Set@")
+
+// `new "Set" xs ord` of a list of literals: its
+// items in key order, once each, then its
+// `Ord`.
+fn setText(m: FModule, u: FUnit, defs: List<Val>, v: Int, args: List<Atom>)
+    : Option<Str> =
+  if args.isEmpty or args.size > 2 then return None
+  let ordText = if args.size == 2 then ordName(m, args[1]) else Some("u")
+  let ot = match ordText
+    Some(o) => o
+    None => return None
+  let its = match coreArgs(m, u.vals[v].ty, "Set")
+    Some(xs) => xs
+    None => return None
+  if its.size != 1 then return None
+  let it = its[0]
+  let kc = form.typeClass(m.syms, it)
+  let lx = match args[0]
+    AVal(x) => x
+    _ => return None
+  if lx < 0 or lx >= defs.size then return None
+  let lv = defs[lx]
+  var items: List<Atom> = []
+  match lv
+    VOp(w, t, xs) =>
+      if w != "list" or t != "" then return None
+      items = xs
+    _ => return None
+  var keys: List<Key> = []
+  for a in items
+    let k = match a
+      ALit(l) => keyOf(l, kc)
+      _ => None
+    let kx = match k
+      Some(key) => key
+      None => return None
+    let t = match partText(m, u, [], a, it)
+      Some(t2) => t2
+      None => return None
+    keys .= push(kx with (text: t))
+  let sorted = lastOfEach(sortKeys(keys))
+  var out = "S{sorted.size};"
+  for e in sorted
+    out = out + e.text
+  Some(out + ot)
+
+// A case of a data type of this module with no
+// type variables: `C`, its key, its fields.
+fn caseText(m: FModule, u: FUnit, text: List<Option<Str>>, v: Int, sy: Int,
+            args: List<Atom>): Option<Str> =
+  if sy < 0 or sy >= m.syms.size then return None
+  let cs = m.syms[sy]
+  if cs.kind != form.SCase then return None
+  match u.vals[v].cls
+    CPtr => ()
+    CPair(_, _) => ()
+    CWide(_) => ()
+    _ => return None
+  var decl: Option<FDecl> = None
+  for d in m.decls
+    if d.sym >= 0 and d.sym < m.syms.size and m.syms[d.sym].name == cs.on
+        and m.syms[d.sym].pkg == cs.pkg
+        and m.syms[d.sym].module == cs.module then decl = Some(d)
+  let d = match decl
+    Some(x) => x
+    None => return None
+  if not d.tvars.isEmpty or d.kind != form.DData then return None
+  var fields: List<FField> = []
+  var seen = false
+  for c in d.cases
+    if c.sym >= 0 and c.sym < m.syms.size and m.syms[c.sym].name == cs.name then
+      fields = c.fields
+      seen = true
+  if not seen or fields.size != args.size or args.size > 15 then return None
+  var out = "C{cs.pkg}:{cs.module}:{cs.on}.{cs.name};{args.size};"
+  for (i, a) in args.indexed
+    match partText(m, u, text, a, fields[i].ty)
+      Some(t) => out = out + t
+      None => return None
+  Some(out)
+
+// The arguments of a type of core by its name.
+fn coreArgs(m: FModule, ty: FType, name: Str): Option<List<FType>> =
+  match ty
+    TNamed(s, args, _) =>
+      if s < 0 or s >= m.syms.size then return None
+      let e = m.syms[s]
+      if e.pkg != "std/core" or e.name != name then return None
+      Some(args)
+    _ => None
+
+// The text of a part of the type `ty`.
+fn partText(m: FModule, u: FUnit, text: List<Option<Str>>, a: Atom, ty: FType)
+    : Option<Str> =
+  // a type of the program: the class of the
+  // value made of it, of the same type
+  var c = CUnit
+  match form.typeClass(m.syms, ty)
+    Some(x) => c = x
+    None =>
+      match a
+        AVal(x) =>
+          if x < 0 or x >= u.vals.size or u.vals[x].ty != ty then return None
+          c = u.vals[x].cls
+        _ => return None
+  match a
+    ALit(l) => litText(m, l, c, ty)
+    AVal(x) =>
+      if x < 0 or x >= text.size or u.vals[x].cls != c then return None
+      if u.vals[x].ty != ty then return None
+      text[x]
+    _ => None
+
+// The text of a literal of a class.
+fn litText(m: FModule, l: Lit, c: FClass, ty: FType): Option<Str> =
+  match l.kind
+    "int" =>
+      if not form.isIntClass(c) then return None
+      Some("i{intOf(l.text)};")
+    "float" =>
+      if c != CFloat(8) then return None
+      Some("f{floatOf(l.text).bits.wrapI64};")
+    "bool" =>
+      if c != form.boolClass() then return None
+      Some(if l.text == "true" then "t" else "F")
+    "char" =>
+      if c != CInt(4, false) then return None
+      Some("c{charOf(l.text).code.toInt};")
+    "str" =>
+      match coreArgs(m, ty, "Str")
+        Some(_) => Some("s{l.text.byteSize}:" + l.text)
+        None => None
+    _ => None
+
+// ---- keys of a map ----
+
+// A key: a whole number or a text, and the
+// text of its entry.
+data Key = (num: Int, str: Str, isStr: Bool, text: Str)
+
+fn keyOf(l: Lit, c: Option<FClass>): Option<Key> =
+  match l.kind
+    "int" =>
+      match c
+        Some(k) => if form.isIntClass(k) then Some(Key(intOf(l.text), "", false, ""))
+          else None
+        None => None
+    "str" => if c == Some(form.CPtr) then Some(Key(0, l.text, true, "")) else None
+    _ => None
+
+// Of a key written again only the last one stays:
+// the sort keeps equal keys in their order.
+fn lastOfEach(keys: List<Key>): List<Key> =
+  var out: List<Key> = []
+  for (i, k) in keys.indexed
+    if i + 1 < keys.size and sameKey(k, keys[i + 1]) then continue
+    out .= push(k)
+  out
+
+fn sameKey(a: Key, b: Key): Bool =
+  if a.isStr then a.str == b.str else a.num == b.num
+
+// a before b, as the runtime compares: a whole
+// number as a signed word, a text by its bytes,
+// then by its size.
+fn keyLess(a: Key, b: Key): Bool =
+  if not a.isStr then return a.num < b.num
+  let x = a.str.bytes
+  let y = b.str.bytes
+  let n = if x.size < y.size then x.size else y.size
+  var i = 0
+  while i < n
+    if x[i] != y[i] then return x[i] < y[i]
+    i += 1
+  x.size < y.size
+
+// A merge sort of the keys.
+fn sortKeys(xs: List<Key>): List<Key> =
+  if xs.size < 2 then return xs
+  let mid = xs.size / 2
+  let a = sortKeys(xs.take(mid))
+  let b = sortKeys(xs.drop(mid))
+  var out: List<Key> = []
+  var i = 0
+  var j = 0
+  while i < a.size or j < b.size
+    if j >= b.size or (i < a.size and not keyLess(b[j], a[i])) then
+      out .= push(a[i])
+      i += 1
+    else
+      out .= push(b[j])
+      j += 1
+  out
+
+// ---- literals ----
+
+// A whole number as written: a sign, `0x`,
+// `0b`, `0o`, `_`; past the largest Int it
+// wraps (the machine's `parseIntLit`).
+fn intOf(t: Str): Int =
+  var s = t.replace("_", "")
+  var neg = false
+  if s.startsWith("-") then
+    neg = true
+    s = s[1..]
+  else if s.startsWith("+") then s = s[1..]
+  var base = 10
+  if s.startsWith("0x") or s.startsWith("0X") then
+    base = 16
+    s = s[2..]
+  else if s.startsWith("0b") or s.startsWith("0B") then
+    base = 2
+    s = s[2..]
+  else if s.startsWith("0o") or s.startsWith("0O") then
+    base = 8
+    s = s[2..]
+  var n = 0
+  for b in s.bytes
+    let c = b.toInt
+    let d = if c >= 48 and c <= 57 then c - 48
+      else if c >= 97 and c <= 102 then c - 87
+      else if c >= 65 and c <= 70 then c - 55
+      else 99
+    if d >= base then break
+    n = n *% base +% d
+  if neg then 0 -% n else n
+
+fn floatOf(t: Str): Float =
+  let s = t.replace("_", "")
+  if s == "inf" then return 1.0 / 0.0
+  if s == "-inf" then return -1.0 / 0.0
+  if s == "nan" then return 0.0 / 0.0
+  parseFloat(s) orelse 0.0
+
+// A character as the literal holds it: itself,
+// or quoted with its escapes.
+fn charOf(t: Str): Char =
+  let cs = t.chars.toList
+  if cs.isEmpty then return ' '
+  if cs.size < 3 or cs[0] != '\'' then return cs[0]
+  let body = cs.drop(1).take(cs.size - 2)
+  if body.isEmpty then return ' '
+  if body[0] != '\\' or body.size < 2 then return body[0]
+  match body[1]
+    'n' => '\n'
+    't' => '\t'
+    'r' => '\r'
+    '0' => char(0.wrapU32) orelse ' '
+    'u' =>
+      var n = 0
+      for c in body.drop(2)
+        if c == '{' or c == '}' then continue
+        n = n * 16 + hexOf(c.code.toInt)
+      char(n.wrapU32) orelse ' '
+    'x' =>
+      var n = 0
+      for c in body.drop(2)
+        n = n * 16 + hexOf(c.code.toInt)
+      char(n.wrapU32) orelse ' '
+    c => c
+
+fn hexOf(c: Int): Int =
+  if c >= 48 and c <= 57 then c - 48
+  else if c >= 97 and c <= 102 then c - 87
+  else if c >= 65 and c <= 70 then c - 55
+  else 0

@@ -1,0 +1,173 @@
+// compiler/passes/src/passes/placeitem.sndl
+// `place` for an item read and then stored back.
+
+import sndl/form
+import sndl/form {
+  Atom, CapKind, FBlock, FLine, FModule, FUnit, LabelKind, PStep, Place,
+  Val,
+}
+
+// ---- an item read, then stored back ----
+
+/// The unit with each read of an item of a list
+/// in a slot, `p = open[i]`, made a take of the
+/// item when every way on reaches the take of
+/// `put open[i], x` (placePaths) before anything
+/// else names the slot: that take, which only
+/// dropped the old item, goes. The item keeps
+/// the count the list had for it, so
+/// `open[i] = p with (kids: p.kids.push(n))`
+/// in branches changes `p` in place.
+pub fn placeItems(m: FModule, u: FUnit, pol: Policy): FUnit =
+  let kinds = slotKinds(m, u)
+  var x = u
+  var changed = false
+  for b in 0..u.blocks.size
+    // lines go as reads are taken: the size is
+    // read anew
+    var i = 0
+    while i < x.blocks[b].lines.size
+      match x.blocks[b].lines[i]
+        LBind(how, r, v, xs, at) =>
+          if r >= 0 and form.exitsEmpty(xs) then
+            match v
+              VDot(gv, name, args) =>
+                if name == "index" and args.size == 2 then
+                  match itemRead(m, x, pol, kinds, b, i, gv, args[0].a, args[1].a)
+                    Some(x2) =>
+                      x = x2
+                      changed = true
+                    None => ()
+              _ => ()
+        _ => ()
+      i += 1
+  if changed then dropDead(m, x) else u
+
+// The item read at line `i` of block `b` made a
+// take (placeItems), or none.
+fn itemRead(m: FModule, u: FUnit, pol: Policy, kinds: List<SlotKind>, b: Int, i: Int,
+            gv: Atom, lst: Atom, k: Atom): Option<FUnit> =
+  let blk = u.blocks[b]
+  var def: Map<Int, Int> = [:]
+  for (j, l) in blk.lines.indexed
+    if j >= i then break
+    match l
+      LBind(_, v, _, _, _) => if v >= 0 then def = def with [v: j]
+      _ => ()
+  let w = PW(m, u, b, -1, def, kinds, pol)
+  if givenName(w, gv) != "Index<List<T>, Int => T>" then return None
+  // the list: a load of a slot, read only here
+  let ln = match lst
+    AVal(n) => n
+    _ => return None
+  let li = def.get(ln) orelse -1
+  if li < 0 then return None
+  let s = match blk.lines[li]
+    LBind(_, _, VLoad(sl), xs, _) => if form.exitsEmpty(xs) then sl else return None
+    _ => return None
+  if s < 0 or s >= kinds.size or not slotCounted(u, s) then return None
+  let uses = valUses(m, u)
+  if uses[ln] != 1 then return None
+  // no line between the load and the read names
+  // the slot or has a way out
+  var j = li + 1
+  while j < i
+    let l = blk.lines[j]
+    if lineSlots(m, l).has(s) then return None
+    match l
+      LBind(_, _, v, xs, _) =>
+        if not form.exitsEmpty(xs) then return None
+      _ => return None
+    j += 1
+  let t = IT(m, u, s, kinds[s], pol, k, uses)
+  var found: List<(Int, Int)> = []
+  var seen: Map<Int, Bool> = [:]
+  if not itemFrom(t, b, i + 1, blk.lines.drop(i + 1), !found, !seen) then return None
+  if found.isEmpty then return None
+  // a take that a way without the read reaches too
+  // drops the old item there: it stays
+  if not onlyPast(m, u, b, i, found) then return None
+  // the lines anew: the read a take; the load
+  // and the takes found go
+  var x = u
+  var blocks = x.blocks
+  for (fb, fi) in found
+    blocks[fb] = FBlock(blocks[fb].label, blocks[fb].params,
+      blocks[fb].lines.take(fi) + blocks[fb].lines.drop(fi + 1))
+  var lines = blocks[b].lines
+  match lines[i]
+    LBind(how, r, _, _, at) =>
+      lines[i] = LBind(how, r, VTake(Place(s, [PIndex(k)])), form.noExits(), at)
+    _ => return None
+  blocks[b] = FBlock(blocks[b].label, blocks[b].params,
+    lines.take(li) + lines.drop(li + 1))
+  Some(x with (blocks: blocks))
+
+// Whether each way to the lines of `found`
+// passes line `i` of block `b`.
+fn onlyPast(m: FModule, u: FUnit, b: Int, i: Int, found: List<(Int, Int)>): Bool =
+  var starts: List<Int> = [0]
+  for k in m.units
+    if k.parent != u.n then continue
+    for c in k.captures
+      if c.kind == form.CapLabel and c.outer >= 0 and c.outer < u.labels.size then
+        match u.labels[c.outer].kind
+          LkBlock(x) => starts .= push(x)
+          _ => ()
+  for (fb, fi) in found
+    if fb == b then
+      if fi < i then return false
+      continue
+    for x in starts
+      if x == b then continue
+      if x == fb or reachFrom(u, x, b)[fb] then return false
+  true
+
+// What the walk from an item read looks for.
+data IT = (m: FModule, u: FUnit, slot: Int, kind: SlotKind, pol: Policy, k: Atom,
+           uses: List<Int>)
+
+// Whether every way on from these lines (of
+// block `b` from line `from`) reaches a take of
+// the item that nothing reads, before anything
+// else names the slot; each such take in
+// `found`.
+fn itemFrom(t: IT, b: Int, from: Int, lines: List<FLine>, found: !List<(Int, Int)>,
+            seen: !Map<Int, Bool>): Bool =
+  for (j, l) in lines.indexed
+    if lineSlots(t.m, l).has(t.slot) then
+      match l
+        LBind(_, o, VTake(pl), xs, _) =>
+          if pl.slot != t.slot or pl.path != [PIndex(t.k)] then return false
+          if not form.exitsEmpty(xs) or o < 0 or t.uses[o] != 0 then return false
+          found .= push((b, from + j))
+          return true
+        _ => return false
+    match l
+      LBind(_, _, v, xs, _) =>
+        if not form.exitsEmpty(xs) then return false
+        if t.kind != SkLocal and stopsAt(t.m, lines, j) then return false
+      LJump(to, _, _) => return itemTo(t, to, !found, !seen)
+      LBr(_, _, yes, no, _) =>
+        return itemTo(t, yes.label, !found, !seen) and itemTo(t, no.label, !found, !seen)
+      LSwitch(_, _, arms, _) =>
+        for a in arms
+          if not itemTo(t, a.to.label, !found, !seen) then return false
+        return true
+      LSlot(_, _, _) => ()
+      LStore(_, _, _) => ()
+      LJoin(_, _) => ()
+      _ => return false
+  false
+
+fn itemTo(t: IT, label: Int, found: !List<(Int, Int)>, seen: !Map<Int, Bool>): Bool =
+  if label < 0 or label >= t.u.labels.size then return false
+  match t.u.labels[label].kind
+    LkBlock(b) =>
+      if seen.has(label) then return seen.get(label) orelse false
+      if seen.size > 64 then return false
+      seen = seen with [label: false]
+      let r = itemFrom(t, b, 0, t.u.blocks[b].lines, !found, !seen)
+      seen = seen with [label: r]
+      r
+    _ => false

@@ -1,0 +1,350 @@
+// compiler/passes/src/passes/early.sndl
+// The pass `early`: a slot that others see gives up its
+// old value sooner, once `inline` has shown what a
+// function of the program does.
+//
+// `counts` runs before `inline`. At `xs .= more(1)` it
+// sees a call, which may end in a bug, so the slot keeps
+// its value until the store and `more` gets the list with
+// a count more: a `push` in it copies. When `more` is put
+// in place and nothing in it can stop, the two lines that
+// give up the old value move above it:
+//
+//   $s1 = load xs             $s1 = load xs
+//   hold $s1                  hold $s1
+//   $s2 = push $s1, 1    =>   $c = take xs
+//   $c = take xs              release $c
+//   release $c                $s2 = push $s1, 1
+//   store xs, $s2             store xs, $s2
+//
+// They move over the lines `steady` allows, and from the
+// start of a block to the end of each block that jumps
+// there, so `if c then xs.push(1) else xs` is in place
+// too. Every other load of the slot must have a count of
+// its own, since a value read on the slot's count would
+// be gone. The same for the value of a field, `take h.xs`.
+//
+// A change of one item of a list, or of one byte of a
+// value of Bytes, can end in a bug, by its index alone. A `probe "item"` before it looks at the
+// index while the slot is full, and the lines move above
+// the change:
+//
+//   $s2 = store $s1, i, v     probe "item" $s1, i
+//   $c = take xs              $c = take xs
+//   release $c           =>   release $c
+//   store xs, $s2             $s2 = store $s1, i, v
+//                             store xs, $s2
+
+import sndl/form
+import sndl/form {
+  Atom, CapKind, FLine, FModule, FType, FUnit, PStep, Place, Val,
+}
+
+/// The module with the old values of its shared slots
+/// given up as soon as nothing can stop.
+pub fn earlyModule(m: FModule): FModule =
+  var units = m.units
+  var changed = false
+  for (n, u) in m.units.indexed
+    if u.blocks.isEmpty or u.slots.isEmpty then continue
+    if earlyUnit(m, u) is Some(x) then
+      units[n] = x
+      changed = true
+  if changed then m with (units: units) else m
+
+fn earlyUnit(m: FModule, u0: FUnit): Option<FUnit> =
+  var todo: List<(Int, Old)> = []
+  for (b, blk) in u0.blocks.indexed
+    for i in 0..blk.lines.size
+      if givenUp(blk.lines, i) is Some(p) then todo .= push((b, p))
+  if todo.isEmpty then return None
+  let kinds = slotKinds(m, u0)
+  var u = u0
+  var changed = false
+  for (b, old) in todo
+    let s = old.place.slot
+    if s >= kinds.size or kinds[s] == SkLocal then continue
+    if not ownLoads(m, u, s) then continue
+    if raise(m, u, b, old, 4) is Some(x) then
+      u = x
+      changed = true
+  if changed then Some(u) else None
+
+// An old value that is given up: the place it is taken
+// from, and the value, which names the two lines.
+data Old = (place: Place, val: Int)
+  derives Eq
+
+// The place whose old value lines `i` and `i + 1` give
+// up: a slot, or a field of the record in one.
+fn givenUp(lines: List<FLine>, i: Int): Option<Old> =
+  if i + 1 >= lines.size then return None
+  match lines[i]
+    LBind(_, v, VTake(p), _, _) =>
+      if p.slot < 0 or not p.path.all(x => x is PField(_)) then return None
+      match lines[i + 1]
+        LRelease(AVal(x), _) => if x == v then Some(Old(p, v)) else None
+        _ => None
+    _ => None
+
+// Whether each load of the slot takes a count of its own,
+// and nothing else names it but a store and the lines
+// that give up its value.
+fn ownLoads(m: FModule, u: FUnit, s: Int): Bool =
+  for blk in u.blocks
+    for (i, l) in blk.lines.indexed
+      match l
+        LBind(_, v, VLoad(t), _, _) =>
+          if t != s then continue
+          if i + 1 >= blk.lines.size then return false
+          let held = match blk.lines[i + 1]
+            LHold(AVal(x), _) => x == v
+            _ => false
+          if not held then return false
+        LStore(_, a, _) => if a is APlace(_) then return false
+        LFun(_, _, _) => ()
+        // a store through a field reads nothing
+        LPut(p, a, _) =>
+          if a is APlace(_) then return false
+          if p.slot == s and not p.path.all(x => x is PField(_)) then
+            return false
+        _ =>
+          if givenUp(blk.lines, i) is Some(p) then
+            if p.place.slot == s then continue
+          if lineSlots(m, l).has(s) and not ownUse(m, l, s) then
+            return false
+  true
+
+// Whether a line names the slot only to take a value
+// out of it, with its count, or as a variable that it
+// lends to a call, `f(!xs)`: the call reads the slot
+// itself, and what it gives has a count of its own.
+fn ownUse(m: FModule, l: FLine, s: Int): Bool =
+  let v = match l
+    LBind(_, _, v, _, _) => v
+    LCall(v, _, _, _) => v
+    _ => return false
+  let args = match v
+    VTake(_) => return true
+    VCall(ASym(_), args) => args
+    _ => return false
+  var lent = false
+  for a in args
+    match a.a
+      APlace(p) => if p.slot == s then lent = true
+      AUnit(_) => return false
+      _ => ()
+  lent
+
+// The unit with the two lines of `old` in block `b`
+// moved up as far as they go, through `deep` blocks.
+fn raise(m: FModule, u: FUnit, b: Int, old: Old, deep: Int): Option<FUnit> =
+  let lines = u.blocks[b].lines
+  let s = old.place.slot
+  var k = 0
+  while k < lines.size and givenUp(lines, k) != Some(old)
+    k += 1
+  if k >= lines.size then return None
+  var j = k
+  // the change of an item on the way, and its line
+  var item: Option<Item> = None
+  var at = -1
+  while j > 0
+    if not passed(m, lines, j - 1, s) then
+      if lineSlots(m, lines[j - 1]).has(s) then break
+      let x = itemOf(m, u, lines, j - 1)
+      if x is None or (item is Some(_) and x != item) then break
+      item = x
+      at = j - 1
+    j -= 1
+  if item is Some(x) then
+    return Some(probed(u, b, k, at, x))
+  if j == 0 and deep > 0 then
+    let from = jumpsTo(m, u, b)
+    if not from.isEmpty then
+      return Some(split(m, u, b, k, old, from, deep))
+  // a run of lines that reads nothing new gains nothing
+  if j == k then return None
+  let pair = [lines[k], lines[k + 1]]
+  var blocks = u.blocks
+  blocks[b] = u.blocks[b] with (lines:
+    lines.take(j) + pair + lines[j..k] + lines.drop(k + 2))
+  Some(u with (blocks: blocks))
+
+// An item of a list that a line changes: the list as a
+// value, or the slot that holds it and the field there.
+data Item = (list: Atom, slot: Int, field: Str, index: Atom,
+             ty: FType = TUnit)
+  derives Eq
+
+// The item that line `i` stores or takes, when an index
+// out of range is all that can end it.
+fn itemOf(m: FModule, u: FUnit, lines: List<FLine>, i: Int): Option<Item> =
+  let p = match lines[i]
+    LBind(_, _, v, xs, _) =>
+      if not form.exitsEmpty(xs) then return None
+      match v
+        VTake(p) => p
+        VDot(ASym(g), name, args) =>
+          // a byte of a value of Bytes
+          if name != "store" or args.size != 3
+              or not isCoreSym(m, g, "IndexStore<Bytes, Int => U8>") then
+            return None
+          if madeLate(m, args[0].a) or madeLate(m, args[2].a) then return None
+          return Some(Item(args[0].a, -1, "", args[1].a))
+        VDot(AVal(g), name, args) =>
+          if name != "store" or args.size != 3 then return None
+          if not listStore(m, lines, i, g) then return None
+          if madeLate(m, args[0].a) or madeLate(m, args[2].a) then return None
+          return Some(Item(args[0].a, -1, "", args[1].a))
+        _ => return None
+    LPut(p, a, _) => if madeLate(m, a) then return None else p
+    _ => return None
+  if p.slot < 0 or p.path.isEmpty then return None
+  let ty = u.slots[p.slot].ty
+  match p.path[p.path.size - 1]
+    PIndex(k) =>
+      if p.path.size == 1 and coreList(m, ty) then
+        return Some(Item(AVal(-1), p.slot, "", k))
+      if p.path.size != 2 then return None
+      match p.path[0]
+        PField(f) =>
+          match listField(m, ty, f)
+            Some(t) => Some(Item(AVal(-1), p.slot, f, k, t))
+            None => None
+        _ => None
+    _ => None
+
+// Whether value `g`, bound before line `i`, is the given
+// by which core stores an item of a list.
+fn listStore(m: FModule, lines: List<FLine>, i: Int, g: Int): Bool =
+  for l in lines[..i]
+    match l
+      LBind(_, v, VCall(ASym(s), _), _, _) =>
+        if v == g then
+          return isCoreSym(m, s, "IndexStore<List<T>, Int => T>")
+      _ => ()
+  false
+
+fn coreList(m: FModule, t: FType): Bool =
+  match t
+    TNamed(s, _, _) =>
+      s >= 0 and s < m.syms.size and m.syms[s].pkg == "std/core"
+        and m.syms[s].name == "List"
+    _ => false
+
+// The type of a field of a record that this module
+// declares, when it is a list.
+fn listField(m: FModule, t: FType, f: Str): Option<FType> =
+  match t
+    TNamed(s, _, _) =>
+      for d in m.decls
+        if d.sym == s and d.cases.size == 1 then
+          for x in d.cases[0].fields
+            if x.name == f and coreList(m, x.ty) then return Some(x.ty)
+      None
+    _ => None
+
+// The unit with a probe of the item before line `at` of
+// block `b`, and the two lines at `k` behind the probe.
+fn probed(u: FUnit, b: Int, k: Int, at: Int, item: Item): FUnit =
+  let lines = u.blocks[b].lines
+  let pos = form.lineAt(lines[at])
+  var x = u
+  var look: List<FLine> = []
+  var list = item.list
+  if item.slot >= 0 then
+    // read on the count of the slot, which stays
+    let v = u.slots[item.slot]
+    let n = form.addVal(!x, "$pi{x.vals.size}", v.ty, v.cls)
+    look .= push(LBind(form.BTemp, n, VLoad(item.slot), form.noExits(), pos))
+    list = AVal(n)
+    if item.field != "" then
+      let f = form.addVal(!x, "$pi{x.vals.size}", item.ty, form.CPtr)
+      look .= push(LBind(form.BTemp, f, VField(list, item.field),
+        form.noExits(), pos))
+      list = AVal(f)
+  look .= push(LBind(form.BDrop, -1, VOp("probe", "item", [list, item.index]),
+    form.noExits(), pos))
+  let pair = [lines[k], lines[k + 1]]
+  var blocks = x.blocks
+  blocks[b] = blocks[b] with (lines:
+    lines.take(at) + look + pair + lines[at..k] + lines.drop(k + 2))
+  x with (blocks: blocks)
+
+// Whether the two lines may move above line `i`.
+fn passed(m: FModule, lines: List<FLine>, i: Int, s: Int): Bool =
+  if lineSlots(m, lines[i]).has(s) then return false
+  match lines[i]
+    LBind(_, _, VTake(p), xs, _) =>
+      form.exitsEmpty(xs) and p.path.all(x => x is PField(_))
+    LBind(_, _, _, xs, _) => form.exitsEmpty(xs) and not stopsAt(m, lines, i)
+    // the value of a field goes out of another record
+    // and back
+    LPut(p, a, _) =>
+      p.path.all(x => x is PField(_)) and not madeLate(m, a)
+    LJoin(_, _) => true
+    LRelease(_, _) => true
+    LHold(a, _) =>
+      // the count that a load takes for itself
+      if madeLate(m, a) then return false
+      if i == 0 then return true
+      match lines[i - 1]
+        LBind(_, _, VLoad(t), _, _) => t != s
+        _ => true
+    _ => false
+
+// The blocks that jump to block `b`, when every way into
+// it is a jump that ends a block. Empty otherwise.
+fn jumpsTo(m: FModule, u: FUnit, b: Int): List<Int> =
+  if b == 0 then return []
+  let to = u.blocks[b].label
+  // a unit inside may jump there
+  for k in m.units
+    if k.parent == u.n then
+      if k.captures.any(c => c.kind == CapLabel and c.outer == to) then
+        return []
+  var out: List<Int> = []
+  for (n, blk) in u.blocks.indexed
+    for l in blk.lines
+      match l
+        LJoin(_, _) => ()
+        LJump(t, _, _) =>
+          if t != to then continue
+          if n == b then return []
+          out .= push(n)
+        _ => if form.lineLabels(l).has(to) then return []
+  out
+
+// The two lines taken out of block `b` and put before the
+// jump of each block that goes there, then moved up.
+fn split(m: FModule, u: FUnit, b: Int, k: Int, old: Old, from: List<Int>,
+         deep: Int): FUnit =
+  let blk = u.blocks[b]
+  let (take, drop) = (blk.lines[k], blk.lines[k + 1])
+  var x = u
+  var blocks = u.blocks
+  blocks[b] = blk with (lines: blk.lines.take(k) + blk.lines.drop(k + 2))
+  var vals = u.vals
+  var olds: List<Old> = []
+  for (n, p) in from.indexed
+    var its = old
+    var pair = [take, drop]
+    // each has a value of its own
+    if n > 0 then
+      match take
+        LBind(how, v, w, xs, at) =>
+          let nv = vals.size
+          vals .= push(vals[v] with (name: "{vals[v].name}$e{nv}"))
+          pair = [LBind(how, nv, w, xs, at),
+            LRelease(AVal(nv), form.lineAt(drop))]
+          its = old with (val: nv)
+        _ => ()
+    olds .= push(its)
+    let ls = blocks[p].lines
+    blocks[p] = blocks[p] with (lines:
+      ls.take(ls.size - 1) + pair + ls.drop(ls.size - 1))
+  x = u with (blocks: blocks, vals: vals)
+  for (n, p) in from.indexed
+    if raise(m, x, p, olds[n], deep - 1) is Some(y) then x = y
+  x

@@ -1,0 +1,304 @@
+// compiler/passes/src/passes/rule.sndl
+// The rule of the counts:
+// on every path, each value the frame holds is
+// released or handed on exactly once. The rule
+// runs the unit by its blocks with a count for
+// each value, and reports
+//
+// - a value released or kept with no count left
+//   (`count`: a free too early),
+// - a block reached with other counts than before
+//   (`join`),
+// - a value still held on the way out of the unit
+//   (`leak`).
+//
+// A way out by a bug, a cancel or a rest is not
+// followed. The counts of slots are not followed.
+
+import sndl/form
+import sndl/form {
+  APat, Atom, BindHow, FLine, FModule, FUnit, Finding, LabelKind, Pos, Val,
+}
+
+// The counts held now, by value.
+data Run = (m: FModule, u: FUnit, pol: Policy, who: Str,
+            forEnd: Map<Int, Int>, elemLent: Map<Int, Bool>)
+
+/// The findings of the rule in a unit after
+/// the pass `counts`. `names` are the short names
+/// of the module's entries, `form.symNames`.
+pub fn checkCounts(m: FModule, u: FUnit, pol: Policy, names: List<Str>)
+    : List<Finding> =
+  if u.blocks.isEmpty then return []
+  var out: List<Finding> = []
+  var forEnd: Map<Int, Int> = [:]
+  var elemLent: Map<Int, Bool> = [:]
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LFor(body, src, end, _, _, _) =>
+          forEnd = forEnd with [body: end]
+          elemLent = elemLent with [body: not pol.elemFresh(src)]
+        _ => ()
+  let r = Run(m, u, pol, form.unitName(names, u), forEnd, elemLent)
+  var st: Map<Int, Int> = [:]
+  let owned = ownedVals(u, pol)
+  for p in u.params
+    if not p.isSlot and p.n >= 0 and p.n < owned.size and owned[p.n] then
+      st = st with [p.n: 1]
+  // the state at the start of each block seen,
+  // and the blocks to run
+  var seen: Map<Int, Map<Int, Int>> = [:]
+  var work: List<(Int, Map<Int, Int>)> = [(0, st)]
+  var steps = 0
+  while not work.isEmpty and steps < 100000
+    steps += 1
+    let (b, s0) = work[work.size - 1]
+    work = work.take(work.size - 1)
+    if seen.has(b) then
+      let had = seen.get(b) orelse [:]
+      if not sameCounts(had, s0) then
+        out .= push(Finding("join", r.who, blockAt(u, b),
+          "block {u.labels[u.blocks[b].label].name} is reached with "
+          + "other counts: " + diffText(r, had, s0)))
+      continue
+    seen = seen with [b: s0]
+    runBlock(r, !out, !work, b, s0)
+  out
+
+fn blockAt(u: FUnit, b: Int): Pos =
+  let blk = u.blocks[b]
+  if blk.lines.isEmpty then form.noPos() else form.lineAt(blk.lines[0])
+
+fn sameCounts(a: Map<Int, Int>, b: Map<Int, Int>): Bool =
+  for (k, v) in a
+    if v != (b.get(k) orelse 0) then return false
+  for (k, v) in b
+    if v != (a.get(k) orelse 0) then return false
+  true
+
+fn diffText(r: Run, a: Map<Int, Int>, b: Map<Int, Int>): Str =
+  var out: List<Str> = []
+  for (k, v) in a
+    let w = b.get(k) orelse 0
+    if v != w then out .= push(valName(r.u, k) + " {v}/{w}")
+  for (k, v) in b
+    if not a.has(k) and v != 0 then out .= push(valName(r.u, k) + " 0/{v}")
+  out.join(", ")
+
+fn valName(u: FUnit, v: Int): Str =
+  if v >= 0 and v < u.vals.size then u.vals[v].name else "?{v}"
+
+fn countedR(r: Run, v: Int): Bool = valCounted(r.u, v, r.pol)
+
+fn take1(r: Run, out: !List<Finding>, st: !Map<Int, Int>, x: Int, at: Pos,
+         what: Str) =
+  if not countedR(r, x) then return
+  let n = st.get(x) orelse 0
+  if n <= 0 then
+    out .= push(Finding("count", r.who, at, "`{valName(r.u, x)}` is "
+      + what + " with no count"))
+  st = st with [x: n - 1]
+
+fn give1(r: Run, st: !Map<Int, Int>, x: Int) =
+  if not countedR(r, x) then return
+  st = st with [x: (st.get(x) orelse 0) + 1]
+
+// What a value keeps, as the pass reads it.
+fn keptVals(r: Run, v: Val): List<Int> =
+  let atoms = form.valAtoms(v)
+  let flags = match v
+    VAtom(_) => [true]
+    VCall(_, _) => r.pol.keeps(v)
+    VDot(_, _, _) => r.pol.keeps(v)
+    VMake(_, _) => r.pol.keeps(v)
+    VOp(_, _, _) => r.pol.keeps(v)
+    VUpdate(_, _, _) => r.pol.keeps(v)
+    _ => List.repeat(false, atoms.size)
+  var out: List<Int> = []
+  for (i, a) in atoms.indexed
+    let keep = if i < flags.size then flags[i] else true
+    if keep then
+      match a
+        AVal(x) => out .= push(x)
+        _ => ()
+  out
+
+fn unitCaps(r: Run, l: FLine): List<Int> = heldCaps(r.m, l)
+
+fn freshVal(r: Run, v: Val): Bool =
+  match v
+    VLoad(_) => false
+    VField(_, _) => false
+    VRead(_, _, _) => false
+    VCall(_, _) => r.pol.fresh(v)
+    VDot(_, _, _) => r.pol.fresh(v)
+    VMake(_, _) => r.pol.fresh(v)
+    VOp(_, _, _) => r.pol.fresh(v)
+    VUpdate(_, _, _) => r.pol.fresh(v)
+    _ => true
+
+fn runBlock(r: Run, out: !List<Finding>, work: !List<(Int, Map<Int, Int>)>,
+            b: Int, s0: Map<Int, Int>) =
+  let u = r.u
+  var st = s0
+  // a closure that holds a function made later
+  // in the block: its count is taken when that
+  // one is made
+  var later: Map<Int, Int> = [:]
+  for (li, l) in u.blocks[b].lines.indexed
+    let at = form.lineAt(l)
+    for x in unitCaps(r, l)
+      if not st.has(x) and funLater(u.blocks[b].lines, li, x) then
+        later = later with [x: (later.get(x) orelse 0) + 1]
+      else take1(r, !out, !st, x, at, "taken by a closure")
+    match l
+      LHold(a, _) =>
+        match a
+          AVal(x) => give1(r, !st, x)
+          _ => ()
+      LRelease(a, _) =>
+        match a
+          AVal(x) => take1(r, !out, !st, x, at, "released")
+          _ => ()
+      LBind(how, v, x, xs, _) =>
+        for k in keptVals(r, x)
+          take1(r, !out, !st, k, at, "kept")
+        for e in xs.entries
+          goTo(r, !out, !work, st, e.to, [], at, true)
+        if xs.star >= 0 then goTo(r, !out, !work, st, xs.star, [], at, true)
+        if xs.rest >= 0 then goTo(r, !out, !work, st, xs.rest, [], at, true)
+        if how != BDrop and v >= 0 and countedR(r, v) then
+          st = st with [v: if freshVal(r, x) then 1 else 0]
+      LSlot(_, a, _) => keepAtom(r, !out, !st, a, at)
+      LStore(_, a, _) => keepAtom(r, !out, !st, a, at)
+      LPut(_, a, _) => keepAtom(r, !out, !st, a, at)
+      LWith(_, a, _) => keepAtom(r, !out, !st, a, at)
+      LUse(n, a, _, _) =>
+        keepAtom(r, !out, !st, a, at)
+        give1(r, !st, n)
+      LFun(n, _, _) =>
+        give1(r, !st, n)
+        var j = 0
+        while j < (later.get(n) orelse 0)
+          take1(r, !out, !st, n, at, "taken by a closure")
+          j += 1
+      LJump(to, vals, _) =>
+        goTo(r, !out, !work, st, to, vals, at, false)
+        return
+      LLoop(body, inits, _) =>
+        goTo(r, !out, !work, st, body, inits, at, false)
+        return
+      LBr(_, _, yes, no, _) =>
+        goTo(r, !out, !work, st, yes.label, yes.vals, at, false)
+        goTo(r, !out, !work, st, no.label, no.vals, at, false)
+        return
+      LSwitch(_, _, arms, _) =>
+        for arm in arms
+          var s2 = st
+          match arm.pat
+            PCase(_, parts) =>
+              for q in parts
+                if q >= 0 and countedR(r, q) then s2 = s2 with [q: 0]
+            PBind(q) => if countedR(r, q) then s2 = s2 with [q: 0]
+            _ => ()
+          goTo(r, !out, !work, s2, arm.to.label, arm.to.vals, at, false)
+        return
+      LCall(v, done, xs, _) =>
+        for k in keptVals(r, v)
+          take1(r, !out, !st, k, at, "kept")
+        goTo(r, !out, !work, st, done, [], at, true)
+        for e in xs.entries
+          goTo(r, !out, !work, st, e.to, [], at, true)
+        if xs.star >= 0 then goTo(r, !out, !work, st, xs.star, [], at, true)
+        if xs.rest >= 0 then goTo(r, !out, !work, st, xs.rest, [], at, true)
+        return
+      LBecome(v, done, _) =>
+        for k in keptVals(r, v)
+          take1(r, !out, !st, k, at, "kept")
+        goTo(r, !out, !work, st, done, [], at, true)
+        return
+      LFor(body, _, end, inits, xs, _) =>
+        goTo(r, !out, !work, st, body, [], at, true)
+        goTo(r, !out, !work, st, end, inits, at, true)
+        for e in xs.entries
+          goTo(r, !out, !work, st, e.to, [], at, true)
+        if xs.star >= 0 then goTo(r, !out, !work, st, xs.star, [], at, true)
+        if xs.rest >= 0 then goTo(r, !out, !work, st, xs.rest, [], at, true)
+        return
+      LFail(_, _, _) => return
+      LNotBuilt(_, _) => return
+      _ => ()
+
+// Whether `x` is made by line `i` of the
+// lines (a function that holds itself) or a
+// `fun` line after it.
+fn funLater(ls: List<FLine>, i: Int, x: Int): Bool =
+  for (k, l) in ls.indexed
+    if k >= i then
+      match l
+        LFun(n, _, _) => if n == x then return true
+        _ => ()
+  false
+
+fn keepAtom(r: Run, out: !List<Finding>, st: !Map<Int, Int>, a: Atom, at: Pos) =
+  match a
+    AVal(x) => take1(r, !out, !st, x, at, "kept")
+    _ => ()
+
+// A way to a label with the values it passes;
+// `fresh`: the label's values come new (a
+// result, an exit, an element).
+fn goTo(r: Run, out: !List<Finding>, work: !List<(Int, Map<Int, Int>)>,
+        st0: Map<Int, Int>, label: Int, vals: List<Atom>, at: Pos,
+        fromFor: Bool) =
+  let u = r.u
+  if label < 0 or label >= u.labels.size then return
+  var st = st0
+  match u.labels[label].kind
+    LkBlock(b) =>
+      var ps = u.blocks[b].params
+      let round = not fromFor and r.forEnd.has(label)
+      if round then ps = ps.drop(1)
+      for (i, a) in vals.indexed
+        if i < ps.size and ps[i].how != BDrop then
+          match a
+            AVal(x) => take1(r, !out, !st, x, at, "passed")
+            _ => ()
+      if round then
+        // the next round: the body again, or the
+        // end
+        let end = r.forEnd.get(label) orelse -1
+        var s2 = st
+        let p0 = u.blocks[b].params
+        if not p0.isEmpty and p0[0].how != BDrop then
+          s2 = s2 with [p0[0].val: if r.elemLent.get(label) orelse true then 0
+            else 1]
+        for (i, p) in ps.indexed
+          if p.how != BDrop and p.val >= 0 and countedR(r, p.val) then
+            s2 = s2 with [p.val: 1]
+        work .= push((b, s2))
+        goTo(r, !out, !work, st, end, [], at, true)
+        return
+      for (i, p) in u.blocks[b].params.indexed
+        if p.how != BDrop and p.val >= 0 and countedR(r, p.val) then
+          let lent = i == 0 and fromFor and (r.elemLent.get(label) orelse false)
+            and r.forEnd.has(label)
+          st = st with [p.val: if lent then 0 else 1]
+      work .= push((b, st))
+    LkDone => leave(r, !out, st, vals, at)
+    LkExit(_) => leave(r, !out, st, vals, at)
+    LkRest => leave(r, !out, st, vals, at)
+    _ => ()
+
+fn leave(r: Run, out: !List<Finding>, st0: Map<Int, Int>, vals: List<Atom>,
+         at: Pos) =
+  var st = st0
+  for a in vals
+    match a
+      AVal(x) => take1(r, !out, !st, x, at, "passed")
+      _ => ()
+  for (x, n) in st
+    if n > 0 then
+      out .= push(Finding("leak", r.who, at, "`{valName(r.u, x)}` is still "
+        + "held ({n}) on the way out"))

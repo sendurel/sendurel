@@ -1,0 +1,506 @@
+// compiler/passes/src/passes/loops.sndl
+// The pass `loops`: a `for` over a range of whole
+// numbers that is written in the loop becomes a
+// plain loop. No range is made, and what the
+// walk of a range tests in each round (the
+// direction, a step past the end of the type) is
+// decided before the loop.
+//
+//   $s1: Range<I64> = range ".." a, b
+//   for c2 let i: I64 in $s1 -> [j1]
+//     =>
+//   $l5: _ [u8] = lt.i64 a, b
+//   br $l5, L7, j1(())
+// L7:
+//   loop c8(a)
+// c8(let i: I64):
+//   ...
+// c2:
+//   $l9: I64 = addw.i64 i, 1
+//   $l10: _ [u8] = lt.i64 $l9, b
+//   br $l10, c8($l9), j1(())
+//
+// The label of the body stays the label of the
+// next round, so a `continue` and a unit inside
+// that jumps there need no change.
+//
+// The forms taken: `a..b` and `a..=b`, each with
+// `.by(s)`, `.reverse`, `.reverse.by(s)` or
+// `.by(s).reverse`, over a type of whole
+// numbers. A `by` of a range that has a step
+// multiplies the two, and stays a range. A round never
+// adds past the end of the type:
+//
+// - a step of one up stops when the value is the
+//   last, before it adds;
+// - a larger step stops when less than a step is
+//   left to the end, by a difference that wraps
+//   and is read without a sign;
+// - a walk down does the same towards the first
+//   value.
+//
+// A step that is not a number above zero as
+// written is tested before the loop, with the
+// bugs of `by`.
+//
+// It runs before `counts`, so no count of the
+// range is placed. The loop is a `loop`, which
+// looks for Ctrl+C in each round.
+
+import sndl/form
+import sndl/form {
+  Atom, BParam, FBlock, FClass, FLabel, FLine, FModule, FTarget, FType,
+  FUnit, Pos, Val,
+}
+
+/// The module with each `for` over a range
+/// written in it made a plain loop.
+pub fn loopsModule(m: FModule): FModule =
+  let bySym = coreSyms(m, form.SFn, "by")
+  let revSym = coreSyms(m, form.SFn, "reverse")
+  var units = m.units
+  var touched: List<Bool> = List.repeat(false, m.units.size)
+  for (n, u) in m.units.indexed
+    if u.blocks.isEmpty or not hasFor(u) then continue
+    match loopsUnit(m, u, bySym, revSym)
+      Some(u2) =>
+        units[n] = u2
+        touched[n] = true
+      None => ()
+  if not touched.any(t => t) then return m
+  tidyModule(m with (units: units), touched)
+
+fn hasFor(u: FUnit): Bool =
+  for blk in u.blocks
+    if blk.lines.isEmpty then continue
+    if blk.lines[blk.lines.size - 1] is LFor(_, _, _, _, _, _) then
+      return true
+  false
+
+// A range walked by a `for`, as it is written.
+// `s1` is the step of a `by` before `reverse`,
+// `s2` of one after it. `gone` are the lines of
+// the block that made the range, and `tys` the
+// descriptors they named.
+data RangeWalk = (
+  lo: Atom,
+  hi: Atom,
+  incl: Bool,
+  cls: FClass,
+  ty: FType,
+  s1: Option<Atom>,
+  rev: Bool,
+  s2: Option<Atom>,
+  gone: List<Int>,
+  tys: List<Int>,
+)
+
+/// The class of a type of whole numbers of
+/// core, by its name.
+pub fn wholeClass(m: FModule, t: FType): Option<FClass> =
+  match t
+    TNamed(s, args, _) =>
+      if s < 0 or s >= m.syms.size or not args.isEmpty then return None
+      let e = m.syms[s]
+      if e.pkg != "std/core" or e.kind != form.SData then return None
+      match e.name
+        "I8" => Some(CInt(1, true))
+        "I16" => Some(CInt(2, true))
+        "I32" => Some(CInt(4, true))
+        "I64" => Some(CInt(8, true))
+        "ISize" => Some(CInt(8, true))
+        "U8" => Some(CInt(1, false))
+        "U16" => Some(CInt(2, false))
+        "U32" => Some(CInt(4, false))
+        "U64" => Some(CInt(8, false))
+        "USize" => Some(CInt(8, false))
+        _ => None
+    _ => None
+
+// The step of a `by` as a number written, when
+// it is one above zero.
+fn stepLit(a: Atom): Option<Int> =
+  match a
+    ALit(l) =>
+      if l.kind != "int" then return None
+      match plainInt(l.text)
+        Some(n) => if n >= 1 then Some(n) else None
+        None => None
+    _ => None
+
+// The range the `for` at the end of block `b`
+// walks, when the lines before it write one this
+// pass takes.
+fn rangeWalk(m: FModule, u: FUnit, b: Int, src: Atom, bySym: List<Int>,
+             revSym: List<Int>): Option<RangeWalk> =
+  let blk = u.blocks[b]
+  var cur = match src
+    AVal(v) => v
+    _ => return None
+  if cur < 0 or cur >= u.vals.size then return None
+  let ty = match u.vals[cur].ty
+    TNamed(s, args, _) =>
+      if s < 0 or s >= m.syms.size or args.size != 1 then return None
+      if m.syms[s].pkg != "std/core" or m.syms[s].name != "Range" then
+        return None
+      args[0]
+    _ => return None
+  let cls = match wholeClass(m, ty)
+    Some(c) => c
+    None => return None
+  let uses = valUses(m, u)
+  var gone: List<Int> = []
+  var tys: List<Int> = []
+  // the calls, the last one first: whether it is a
+  // `by`, and its step
+  var calls: List<(Bool, Atom)> = []
+  var i = blk.lines.size - 2
+  while i >= 0
+    match blk.lines[i]
+      LJoin(_, _) => ()
+      LBind(how, v, x, xs, _) =>
+        if v != cur then
+          // a descriptor for a call of the chain
+          match x
+            VOp(w, _, _) => if w != "type" then return None
+            _ => return None
+          i -= 1
+          continue
+        if how == form.BDrop or not form.exitsEmpty(xs) then return None
+        if uses[cur] != 1 then return None
+        gone .= push(i)
+        match x
+          VOp(w, op, args) =>
+            if w != "range" or args.size < 2 then return None
+            if op != ".." and op != "..=" then return None
+            if isNone(args[0]) or isNone(args[1]) then return None
+            return shapeOf(RangeWalk(args[0], args[1], op == "..=", cls, ty,
+              None, false, None, gone, tys), calls)
+          VCall(f, args) =>
+            let s = match f
+              ASym(n) => n
+              _ => return None
+            if args.isEmpty or args[0].name != "" then return None
+            let r = match args[0].a
+              AVal(n) => n
+              _ => return None
+            if r < 0 or r >= u.vals.size or u.vals[r].ty != u.vals[cur].ty then
+              return None
+            for a in args
+              if a.name == "" then continue
+              match a.a
+                AVal(t) => tys .= push(t)
+                _ => ()
+            if bySym.has(s) then
+              if args.size < 2 or args[1].name != "" then return None
+              calls .= push((true, args[1].a))
+            else if revSym.has(s) then calls .= push((false, form.unitLit()))
+            else return None
+            cur = r
+          _ => return None
+      _ => return None
+    i -= 1
+  None
+
+fn isZero(a: Atom): Bool =
+  match a
+    ALit(l) => l.kind == "int" and l.text == "0"
+    _ => false
+
+fn isNone(a: Atom): Bool =
+  match a
+    ALit(l) => l.kind == "none"
+    _ => false
+
+// The walk with its calls, the last one first:
+// a `by` and a `reverse`, or a `reverse` and a
+// `by`, each at most once.
+fn shapeOf(w: RangeWalk, calls: List<(Bool, Atom)>): Option<RangeWalk> =
+  var k = calls.size - 1
+  var s1: Option<Atom> = None
+  var s2: Option<Atom> = None
+  var rev = false
+  if k >= 0 and calls[k].0 then
+    s1 = Some(calls[k].1)
+    k -= 1
+  if k >= 0 and not calls[k].0 then
+    rev = true
+    k -= 1
+    if k >= 0 and calls[k].0 then
+      // a `by` of a range with a step multiplies
+      // the two: left to the runtime
+      if s1 is Some(_) then return None
+      s2 = Some(calls[k].1)
+      k -= 1
+  if k >= 0 then return None
+  Some(w with (s1: s1, rev: rev, s2: s2))
+
+fn loopsUnit(m: FModule, u0: FUnit, bySym: List<Int>, revSym: List<Int>)
+    : Option<FUnit> =
+  var u = u0
+  var changed = false
+  var b = 0
+  while b < u.blocks.size
+    let blk = u.blocks[b]
+    if not blk.lines.isEmpty then
+      match blk.lines[blk.lines.size - 1]
+        LFor(body, src, end, inits, xs, at) =>
+          if form.exitsEmpty(xs) then
+            match rangeWalk(m, u, b, src, bySym, revSym)
+              Some(w) =>
+                let made = match writtenOut(m, u, b, w, body, end, inits, at)
+                  Some(u2) => Some(u2)
+                  None => plainLoop(m, u, b, w, body, end, inits, at)
+                match made
+                  Some(u2) =>
+                    u = u2
+                    changed = true
+                  None => ()
+              None => ()
+        _ => ()
+    b += 1
+  if changed then Some(u) else None
+
+// A new value for the pass: `$l` and its number.
+fn loopVal(u: !FUnit, ty: FType, cls: FClass): Int =
+  form.addVal(!u, "$l{u.vals.size}", ty, cls)
+
+// A new label with no block yet: `name` and the
+// first number from its own up that no label of
+// the unit has.
+fn loopLabel(u: !FUnit, name: Str): Int =
+  var k = u.labels.size
+  while u.labels.any(l => l.name == "{name}{k}")
+    k += 1
+  u.labels .= push(FLabel("{name}{k}", form.LkBlock(-1)))
+  u.labels.size - 1
+
+// A line that binds a new value of a class to an
+// operation; it gives the value.
+fn bindNew(u: !FUnit, lines: !List<FLine>, ty: FType, cls: FClass, x: Val,
+           at: Pos): Atom =
+  let v = loopVal(!u, ty, cls)
+  lines .= push(LBind(form.BTemp, v, x, form.noExits(), at))
+  AVal(v)
+
+// A number read without a sign, at its size.
+fn unsignedOf(u: !FUnit, lines: !List<FLine>, cls: FClass, a: Atom, at: Pos)
+    : Atom =
+  match cls
+    CInt(w, sg) =>
+      if not sg then return a
+      if a is ALit(_) then return a
+      bindNew(!u, !lines, TUnknown, CInt(w, false), VConv(CInt(w, false), true,
+        a), at)
+    _ => a
+
+fn unsignedClass(cls: FClass): FClass =
+  match cls
+    CInt(w, _) => CInt(w, false)
+    _ => cls
+
+// The plain loop in place of the `for` at the
+// end of block `b`.
+fn plainLoop(m: FModule, u0: FUnit, b: Int, w: RangeWalk, body: Int,
+             end: Int, inits: List<Atom>, at: Pos): Option<FUnit> =
+  var u = u0
+  let bb = match form.blockOf(u, body)
+    Some(x) => x
+    None => return None
+  if bb != b + 1 then return None
+  let eb = match form.blockOf(u, end)
+    Some(x) => x
+    None => return None
+  let bodyBlk = u.blocks[bb]
+  if bodyBlk.params.size != inits.size + 1 then return None
+  // the end takes `()` and then the values carried
+  let endSize = u.blocks[eb].params.size
+  if endSize != inits.size + 1 and endSize != inits.size then return None
+  let withUnit = endSize == inits.size + 1
+  let cls = w.cls
+  let ucls = unsignedClass(cls)
+  let blk = u.blocks[b]
+  // the lines that stay: not the range, its calls
+  // and the `for`
+  var lines: List<FLine> = []
+  for (i, l) in blk.lines.indexed
+    if i == blk.lines.size - 1 or w.gone.has(i) then continue
+    lines .= push(l)
+  var added: List<FBlock> = []
+  var curLabel = blk.label
+  var curParams = blk.params
+  // the steps: the one the walk takes, and the
+  // one that finds the last value of a range
+  // walked back. One as written is no step.
+  let s1 = if w.s1 is Some(a) and stepLit(a) != Some(1) then w.s1 else None
+  let s2 = if w.s2 is Some(a) and stepLit(a) != Some(1) then w.s2 else None
+  let walkStep = if w.rev and w.s2 is Some(_) then s2 else s1
+  // a step not written as a number above zero is
+  // tested first, in the order of the calls
+  var failLabel = -1
+  var bigLabel = -1
+  for st in [w.s1, w.s2]
+    match st
+      Some(a) =>
+        if stepLit(a) is Some(_) then continue
+        let z = if cls == CInt(8, false) then
+            bindNew(!u, !lines, TUnknown, CInt(8, true), VConv(CInt(8, true),
+              true, a), at)
+          else a
+        let zc = if cls == CInt(8, false) then CInt(8, true) else cls
+        if cls == CInt(8, false) then
+          // a step from 2^63 up is not built: the
+          // runtime keeps a step in a signed word
+          let big = bindNew(!u, !lines, TUnknown, form.boolClass(), VCmp("lt",
+            zc, z, form.intLit(0)), at)
+          if bigLabel < 0 then bigLabel = loopLabel(!u, "L")
+          let fits = loopLabel(!u, "L")
+          lines .= push(LBr("", big, FTarget(bigLabel, []), FTarget(fits, []),
+            at))
+          added .= push(FBlock(curLabel, curParams, lines))
+          curLabel = fits
+          curParams = []
+          lines = []
+        let f = bindNew(!u, !lines, TUnknown, form.boolClass(), VCmp("le", zc,
+          z, form.intLit(0)), at)
+        if failLabel < 0 then failLabel = loopLabel(!u, "L")
+        let ok = loopLabel(!u, "L")
+        lines .= push(LBr("", f, FTarget(failLabel, []), FTarget(ok, []), at))
+        added .= push(FBlock(curLabel, curParams, lines))
+        curLabel = ok
+        curParams = []
+        lines = []
+      None => ()
+  // a range with no value goes to the end
+  let endOf = (carried: List<Atom>) =>
+    FTarget(end, if withUnit then [form.unitLit()] + carried else carried)
+  let g = bindNew(!u, !lines, TUnknown, form.boolClass(), VCmp(
+    if w.incl then "le" else "lt", cls, w.lo, w.hi), at)
+  let pre = loopLabel(!u, "L")
+  lines .= push(LBr("", g, FTarget(pre, []), endOf(inits), at))
+  added .= push(FBlock(curLabel, curParams, lines))
+  // before the loop: the first value, and a step
+  // read without a sign
+  lines = []
+  var first = w.lo
+  if w.rev then
+    let top = if w.incl then w.hi
+      else bindNew(!u, !lines, w.ty, cls, VArith("subw", cls, [w.hi,
+        form.intLit(1)]), at)
+    match s1
+      None => first = top
+      Some(s) =>
+        // the last value of the walk up: the first
+        // and as many whole steps as fit
+        let d = if isZero(w.lo) then top
+          else bindNew(!u, !lines, w.ty, cls, VArith("subw", cls, [top,
+            w.lo]), at)
+        let du = unsignedOf(!u, !lines, cls, d, at)
+        let su = unsignedOf(!u, !lines, cls, s, at)
+        let q = bindNew(!u, !lines, TUnknown, ucls, VArith("div", ucls, [du,
+          su]), at)
+        let mu = bindNew(!u, !lines, TUnknown, ucls, VArith("mulw", ucls, [q,
+          su]), at)
+        let mc = if cls == ucls then mu
+          else bindNew(!u, !lines, w.ty, cls, VConv(cls, true, mu), at)
+        first = bindNew(!u, !lines, w.ty, cls, VArith("addw", cls, [w.lo, mc]),
+          at)
+  let stepU = match walkStep
+    Some(s) => Some(unsignedOf(!u, !lines, cls, s, at))
+    None => None
+  let bodyLabel = loopLabel(!u, "c")
+  lines .= push(LLoop(bodyLabel, [first] + inits, at))
+  added .= push(FBlock(pre, [], lines))
+  // the body, under its new label; its element
+  // has a value
+  var bps = bodyBlk.params
+  var x = bps[0].val
+  if bps[0].how == form.BDrop or x < 0 then
+    x = loopVal(!u, w.ty, cls)
+    bps[0] = BParam(form.BTemp, x)
+  added .= push(FBlock(bodyLabel, bps, bodyBlk.lines))
+  // the next round, under the label of the body:
+  // it takes the values carried
+  var nps: List<BParam> = []
+  var carried: List<Atom> = []
+  for p in bodyBlk.params.drop(1)
+    if p.val < 0 or p.val >= u.vals.size then return None
+    let pv = u.vals[p.val]
+    let v = loopVal(!u, pv.ty, pv.cls)
+    nps .= push(BParam(form.BTemp, v))
+    carried .= push(AVal(v))
+  lines = []
+  let xa = AVal(x)
+  var more = xa
+  var next = xa
+  match walkStep
+    None =>
+      if w.rev then
+        next = bindNew(!u, !lines, w.ty, cls, VArith("subw", cls, [xa,
+          form.intLit(1)]), at)
+        more = bindNew(!u, !lines, TUnknown, form.boolClass(), VCmp("gt", cls,
+          xa, w.lo), at)
+      else
+        next = bindNew(!u, !lines, w.ty, cls, VArith("addw", cls, [xa,
+          form.intLit(1)]), at)
+        // `a..b` tests the next value, which is at
+        // most `b`; `a..=b` this one, which may be
+        // the last of its type
+        more = bindNew(!u, !lines, TUnknown, form.boolClass(), VCmp("lt", cls,
+          if w.incl then xa else next, w.hi), at)
+    Some(s) =>
+      let su = match stepU
+        Some(a) => a
+        None => s
+      // what is left to the end, read without a
+      // sign: the walk goes on when a step fits
+      let d = if w.rev and isZero(w.lo) then xa
+        else bindNew(!u, !lines, w.ty, cls, VArith("subw", cls,
+          if w.rev then [xa, w.lo] else [w.hi, xa]), at)
+      let du = unsignedOf(!u, !lines, cls, d, at)
+      next = bindNew(!u, !lines, w.ty, cls, VArith(
+        if w.rev then "subw" else "addw", cls, [xa, s]), at)
+      more = bindNew(!u, !lines, TUnknown, form.boolClass(), VCmp(
+        if w.rev or w.incl then "ge" else "gt", ucls, du, su), at)
+  lines .= push(LBr("", more, FTarget(bodyLabel, [next] + carried),
+    endOf(carried), at))
+  let roundBlk = FBlock(body, nps, lines)
+  // the blocks in their order: the body right
+  // after its `loop`, the next round and the bug
+  // of a step at the end
+  var blocks: List<FBlock> = u.blocks.take(b) + added + u.blocks.drop(b + 2)
+  blocks .= push(roundBlk)
+  if failLabel >= 0 then
+    blocks .= push(FBlock(failLabel, [], [LFail("by needs a step above zero",
+      None, at)]))
+  if bigLabel >= 0 then
+    blocks .= push(FBlock(bigLabel, [], [LFail("by needs a step below 2^63",
+      None, at)]))
+  var labels = u.labels
+  for (i, k) in blocks.indexed
+    labels[k.label] = FLabel(labels[k.label].name, form.LkBlock(i))
+  u = u with (blocks: blocks, labels: labels)
+  // the descriptors that only the calls named go
+  Some(dropTypes(m, u, w.tys))
+
+// The unit without the lines that bind the
+// descriptors of `tys` that nothing names now.
+fn dropTypes(m: FModule, u: FUnit, tys: List<Int>): FUnit =
+  if tys.isEmpty then return u
+  let uses = valUses(m, u)
+  var blocks = u.blocks
+  for (b, blk) in u.blocks.indexed
+    var lines: List<FLine> = []
+    var any = false
+    for l in blk.lines
+      var keep = true
+      match l
+        LBind(how, v, x, _, _) =>
+          if how != form.BDrop and tys.has(v) and uses[v] == 0 then
+            match x
+              VOp(w, _, _) => if w == "type" then keep = false
+              _ => ()
+        _ => ()
+      if keep then lines .= push(l) else any = true
+    if any then blocks[b] = FBlock(blk.label, blk.params, lines)
+  u with (blocks: blocks)

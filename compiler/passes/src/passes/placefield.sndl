@@ -1,0 +1,253 @@
+// compiler/passes/src/passes/placefield.sndl
+// `place` for a field that goes out of a record and
+// back into it by `with`.
+
+import sndl/form
+import sndl/form {
+  Atom, CapKind, FBlock, FClass, FLine, FModule, FUnit, LabelKind, Val,
+}
+
+// ---- fields ----
+
+/// The unit with each read of a field of a
+/// record that goes back into the record made
+/// a take of the field:
+///
+///   let p = take open[i]
+///   $f = takefield p.kids
+///   $g = @push($f, k)
+///   $q = update p.kids, $g
+///
+/// The record is a value the frame holds with a
+/// count of its own: made by the line that
+/// binds it (a take, a call, a value built, an
+/// update), or a parameter that is not lent.
+/// From there to an update of the same field,
+/// in one block, the record and the records
+/// made from it by updates of other fields are
+/// named only by reads of other fields and by
+/// those updates, and nowhere else in the unit.
+/// The take reads the latest of them, so a
+/// record of two words held in the frame gives
+/// its word up there.
+pub fn placeFields(m: FModule, u: FUnit, pol: Policy): FUnit =
+  var x = u
+  var changed = false
+  let owned = ownedVals(u, pol)
+  for b in 0..u.blocks.size
+    for i in 0..u.blocks[b].lines.size
+      match x.blocks[b].lines[i]
+        LBind(how, f, v, xs, at) =>
+          match v
+            VField(r, name) =>
+              if f >= 0 and form.exitsEmpty(xs) and x.vals[f].cls == form.CPtr then
+                match r
+                  AVal(rv) =>
+                    let cur = fieldTake(m, x, pol, owned, b, i, rv, name)
+                    if cur >= 0 then
+                      var blocks = x.blocks
+                      var lines = blocks[b].lines
+                      lines[i] = LBind(how, f, VTakeField(AVal(cur), name), xs, at)
+                      blocks[b] = FBlock(blocks[b].label, blocks[b].params, lines)
+                      x = x with (blocks: blocks)
+                      changed = true
+                  _ => ()
+            _ => ()
+        _ => ()
+  if changed then x else u
+
+// Whether a value is made by its line with a
+// count of its own.
+fn madeFresh(pol: Policy, v: Val): Bool =
+  match v
+    VAtom(_) => true
+    VTake(_) => true
+    VCall(_, _) => pol.fresh(v)
+    VDot(_, _, _) => pol.fresh(v)
+    VMake(_, _) => pol.fresh(v)
+    VOp(_, _, _) => pol.fresh(v)
+    VUpdate(_, _, _) => pol.fresh(v)
+    _ => false
+
+// The record the read of `name` of `r` at line
+// `i` of block `b` can take the field of, or
+// -1 (placeFields).
+fn fieldTake(m: FModule, u: FUnit, pol: Policy, owned: List<Bool>, b: Int, i: Int,
+             r: Int, name: Str): Int =
+  if r < 0 or r >= owned.size or not owned[r] then return -1
+  let lines = u.blocks[b].lines
+  // where the record is made
+  var start = -1
+  for (k, l) in lines.indexed
+    if k >= i then break
+    match l
+      LBind(_, v, x, xs, _) =>
+        if v == r then
+          if not form.exitsEmpty(xs) or not madeFresh(pol, x) then return -1
+          start = k + 1
+      _ => ()
+  var cross = -1
+  if start < 0 and defBlock(u, r) >= 0 then
+    // made in another block: no way comes back
+    // to this block but through the record's
+    // line, and the record is made fresh
+    let (db, di) = defLine(u, r)
+    // a way out of its block before the line
+    // would pass the block without the record
+    for l in u.blocks[db].lines.take(di)
+      match l
+        LJoin(_, _) => ()
+        _ => if not form.lineLabels(l).isEmpty then return -1
+    if reachesItself(u, b, db) then return -1
+    match u.blocks[db].lines[di]
+      LBind(_, _, x, xs, _) =>
+        if not form.exitsEmpty(xs) or not madeFresh(pol, x) then return -1
+      _ => return -1
+    cross = db
+    start = 0
+  if start < 0 then
+    var isParam = false
+    for p in u.params
+      if not p.isSlot and p.n == r then isParam = true
+    if not isParam then return -1
+    // a block 0 that a jump reaches again would
+    // read the field taken
+    let e = u.blocks[0].label
+    for blk in u.blocks
+      for l in blk.lines
+        if form.lineLabels(l).has(e) then return -1
+    // read in a later block: one that no way comes
+    // back to, as with a record made in another block
+    if b != 0 then
+      if reachesItself(u, b, 0) then return -1
+      cross = 0
+    start = 0
+  var members: List<Int> = [r]
+  var seen: Map<Int, Int> = [:]
+  var cur = r
+  var taken = -1
+  var k = start
+  while k < lines.size
+    let l = lines[k]
+    var named = 0
+    for a in form.lineAtoms(l)
+      match a
+        AVal(n) =>
+          if members.has(n) then
+            named += 1
+            seen = seen with [n: (seen.get(n) orelse 0) + 1]
+        _ => ()
+    if k == i then
+      taken = cur
+      k += 1
+      continue
+    if named == 0 then
+      if form.isJump(l) then return -1
+      k += 1
+      continue
+    if named > 1 then return -1
+    match l
+      LBind(_, y, v, _, _) =>
+        match v
+          VField(AVal(q), g) =>
+            if taken >= 0 and g == name then return -1
+          VTakeField(AVal(q), g) =>
+            if g == name then return -1
+          VUpdate(AVal(q), g, _) =>
+            if q != cur or y < 0 then return -1
+            if g == name then
+              if taken < 0 then return -1
+              // filled: nothing else names them
+              let uses = valUses(m, u)
+              for n in members
+                if cross >= 0 and n == r then
+                  if not rootUsesOk(m, u, b, cross, r, seen.get(r) orelse 0) then
+                    return -1
+                else if uses[n] != (seen.get(n) orelse 0) then return -1
+              return taken
+            members .= push(y)
+            cur = y
+          VAtom(AVal(q)) =>
+            if q != cur or y < 0 then return -1
+            members .= push(y)
+            cur = y
+          _ => return -1
+      _ => return -1
+    k += 1
+  -1
+
+// Whether the record `r`, made in block `db`,
+// is named in block `b` only by the lines of the
+// walk (`n` names), in no block that a way from
+// `b` reaches before `db` again, and in no unit
+// inside: its other lines run before the take.
+fn rootUsesOk(m: FModule, u: FUnit, b: Int, db: Int, r: Int, n: Int): Bool =
+  for k in m.units
+    if k.parent == u.n then
+      for c in k.captures
+        if c.kind == CapVal and c.outer == r then return false
+  let after = reachFrom(u, b, db)
+  for (x, blk) in u.blocks.indexed
+    if x != b and not after[x] then continue
+    var c = 0
+    for l in blk.lines
+      for a in form.lineAtoms(l)
+        match a
+          AVal(v) => if v == r then c += 1
+          _ => ()
+    if x == b and c != n then return false
+    if x != b and c > 0 then return false
+  true
+
+// The blocks a way from block `b` reaches
+// without passing block `bar`.
+fn reachFrom(u: FUnit, b: Int, bar: Int): List<Bool> =
+  var seen: List<Bool> = List.repeat(false, u.blocks.size)
+  var work: List<Int> = [b]
+  while not work.isEmpty
+    let x = work[work.size - 1]
+    work = work.take(work.size - 1)
+    for l in u.blocks[x].lines
+      for j in form.lineLabels(l)
+        if j >= 0 and j < u.labels.size then
+          match u.labels[j].kind
+            LkBlock(nb) =>
+              if nb >= 0 and nb < u.blocks.size and nb != bar and not seen[nb] then
+                seen[nb] = true
+                work .= push(nb)
+            _ => ()
+  seen
+
+// The block and the line that bind a value, or
+// (-1, -1).
+fn defLine(u: FUnit, v: Int): (Int, Int) =
+  for (b, blk) in u.blocks.indexed
+    for (i, l) in blk.lines.indexed
+      match l
+        LBind(_, x, _, _, _) => if x == v then return (b, i)
+        _ => ()
+  (-1, -1)
+
+fn defBlock(u: FUnit, v: Int): Int = defLine(u, v).0
+
+// Whether a way from block `b` comes back to it
+// without passing block `bar`.
+fn reachesItself(u: FUnit, b: Int, bar: Int): Bool =
+  var seen: List<Bool> = List.repeat(false, u.blocks.size)
+  var work: List<Int> = [b]
+  var first = true
+  while not work.isEmpty
+    let x = work[work.size - 1]
+    work = work.take(work.size - 1)
+    if not first and x == b then return true
+    if not first then
+      if seen[x] or x == bar then continue
+      seen[x] = true
+    first = false
+    for l in u.blocks[x].lines
+      for j in form.lineLabels(l)
+        if j >= 0 and j < u.labels.size then
+          match u.labels[j].kind
+            LkBlock(nb) => if nb >= 0 and nb < u.blocks.size then work .= push(nb)
+            _ => ()
+  false

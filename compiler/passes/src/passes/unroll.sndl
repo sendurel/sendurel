@@ -1,0 +1,333 @@
+// compiler/passes/src/passes/unroll.sndl
+// A loop with a small known count, written out round
+// by round.
+
+import sndl/form
+import sndl/form {
+  Atom, BParam, CapKind, FBlock, FClass, FLabel, FLine, FModule, FUnit,
+  Pos, Renum, Val,
+}
+
+// ---- a loop with a small known count ----
+//
+// A `for` over a range whose ends and steps are
+// written as numbers runs a known number of
+// rounds. When they are few and the body is
+// small, the body is written once for each round,
+// with the number of the round written where the
+// body reads it, and no test and no jump back is
+// left:
+//
+//   for c2 let i: I64 in $s1 -> [j1]   // 0..3
+//     =>
+//   jump U5()
+// U5:
+//   ...                 // with 0 for `i`
+//   jump U6()           // also a `continue`
+// U6:
+//   ...                 // with 1 for `i`
+// U8:
+//   ...                 // with 2 for `i`
+// c2:
+//   jump j1(())
+//
+// The last round keeps the numbers of the body,
+// and the label of the body is where it ends. A
+// body that holds a loop, a function, a handler
+// or a cleanup stays a loop: the rounds of a loop
+// inside would be written out again, and the rest
+// names labels that have one place.
+
+/// The most rounds of a loop that is written
+/// out.
+pub let unrollRounds: Int = 8
+
+/// The most lines that the rounds of a loop
+/// written out have together.
+pub let unrollLines: Int = 128
+
+fn litInt(a: Atom): Option<Int> =
+  match a
+    ALit(l) => if l.kind == "int" then plainInt(l.text) else None
+    _ => None
+
+fn stepOf(s: Option<Atom>): Option<Int> =
+  match s
+    None => Some(1)
+    Some(a) => stepLit(a)
+
+// The values of a walk whose ends and steps are
+// written as numbers, in its order.
+fn knownValues(w: RangeWalk): Option<List<Int>> =
+  let lo = match litInt(w.lo)
+    Some(n) => n
+    None => return None
+  let hi = match litInt(w.hi)
+    Some(n) => n
+    None => return None
+  let s1 = match stepOf(w.s1)
+    Some(n) => n
+    None => return None
+  let s2 = match stepOf(w.s2)
+    Some(n) => n
+    None => return None
+  var all: List<Int> = []
+  var x = lo
+  while (if w.incl then x <= hi else x < hi)
+    if all.size >= 1024 then return None
+    all .= push(x)
+    x += s1
+  var out: List<Int> = []
+  var i = 0
+  while i < all.size
+    out .= push(all[if w.rev then all.size - 1 - i else i])
+    i += s2
+  Some(out)
+
+// Whether a line may stand in a body that is
+// written out.
+fn copiedLine(l: FLine): Bool =
+  match l
+    LBind(_, _, _, _, _) => true
+    LSlot(_, _, _) => true
+    LStore(_, _, _) => true
+    LWrite(_, _, _, _, _) => true
+    LJump(_, _, _) => true
+    LCall(_, _, _, _) => true
+    LBr(_, _, _, _, _) => true
+    LSwitch(_, _, _, _) => true
+    LFail(_, _, _) => true
+    _ => false
+
+// The blocks of a loop's body: those that are
+// reached only through the block `bb`.
+fn bodyBlocks(m: FModule, u: FUnit, bb: Int): List<Bool> =
+  let all = reached(m, u)
+  let lb = labelBlocks(u)
+  var seen: List<Bool> = List.repeat(false, u.blocks.size)
+  var work: List<Int> = [0]
+  seen[0] = true
+  for k in m.units
+    if k.parent != u.n then continue
+    for c in k.captures
+      if c.kind == form.CapLabel and c.outer >= 0 and c.outer < lb.size then
+        let t = lb[c.outer]
+        if t >= 0 and t != bb and not seen[t] then
+          seen[t] = true
+          work .= push(t)
+  var i = 0
+  while i < work.size
+    let x = work[i]
+    i += 1
+    for l in u.blocks[x].lines
+      if l is LJoin(_, _) then continue
+      for j in form.lineLabels(l)
+        if j >= 0 and j < lb.size then
+          let t = lb[j]
+          if t >= 0 and t != bb and not seen[t] then
+            seen[t] = true
+            work .= push(t)
+  var out: List<Bool> = []
+  for (k, r) in all.indexed
+    out .= push(r and not seen[k])
+  out
+
+// The class's least and greatest number, for a
+// class of whole numbers below 64 bits; a wider
+// one takes any number a literal holds.
+fn fitsClass(cls: FClass, n: Int): Bool =
+  match cls
+    CInt(w, sg) =>
+      if w >= 8 then return sg or n >= 0
+      let top = 1 << (8 * w - (if sg then 1 else 0))
+      n < top and n >= (if sg then 0 - top else 0)
+    _ => false
+
+// The number an operation on two numbers as
+// written gives, when it stays in its class: then
+// the checked and the wrapping one agree.
+fn workedOut(op: Str, cls: FClass, args: List<Atom>): Option<Int> =
+  if args.size != 2 then return None
+  let a = match litInt(args[0])
+    Some(n) => n
+    None => return None
+  let b = match litInt(args[1])
+    Some(n) => n
+    None => return None
+  if not fitsClass(cls, a) or not fitsClass(cls, b) then return None
+  let small = a > -2147483648 and a < 2147483648
+    and b > -2147483648 and b < 2147483648
+  let n = match op
+    "add" => a + b
+    "addw" => a + b
+    "sub" => a - b
+    "subw" => a - b
+    "mul" => if small then a * b else return None
+    "mulw" => if small then a * b else return None
+    _ => return None
+  if fitsClass(cls, n) then Some(n) else None
+
+// The first line of a round that binds a value
+// to an operation on two numbers as written: its
+// block, its place, the value and the number.
+fn firstWorked(bs: List<FBlock>): Option<(Int, Int, Int, Int)> =
+  for (bi, k) in bs.indexed
+    for (li, l) in k.lines.indexed
+      match l
+        LBind(how, v, VArith(op, cls, args), xs, _) =>
+          if how == form.BDrop or v < 0 or not form.exitsEmpty(xs) then
+            continue
+          match workedOut(op, cls, args)
+            Some(n) => return Some((bi, li, v, n))
+            None => ()
+        _ => ()
+  None
+
+// A round with its arithmetic on numbers as
+// written worked out: `i + 1` of round 2 is 3
+// where the body reads it.
+fn worked(round: List<FBlock>): List<FBlock> =
+  var bs = round
+  while true
+    let (bi, li, v, n) = match firstWorked(bs)
+      Some(x) => x
+      None => break
+    let rn = Renum([], [], [], known: v, as: form.intLit(n))
+    var next: List<FBlock> = []
+    for (i, k) in bs.indexed
+      var ls: List<FLine> = []
+      for (j, l) in k.lines.indexed
+        if i == bi and j == li then continue
+        ls .= push(form.reLine(rn, l))
+      next .= push(FBlock(k.label, k.params, ls))
+    bs = next
+  bs
+
+// The unit with the `for` at the end of block `b`
+// written out round by round, when its count is
+// known and within the limits.
+fn writtenOut(m: FModule, u0: FUnit, b: Int, w: RangeWalk, body: Int,
+              end: Int, inits: List<Atom>, at: Pos): Option<FUnit> =
+  let rounds = match knownValues(w)
+    Some(xs) => xs
+    None => return None
+  let n = rounds.size
+  if n < 1 or n > unrollRounds then return None
+  var u = u0
+  let bb = match form.blockOf(u, body)
+    Some(x) => x
+    None => return None
+  if bb != b + 1 then return None
+  let eb = match form.blockOf(u, end)
+    Some(x) => x
+    None => return None
+  let bodyBlk = u.blocks[bb]
+  if bodyBlk.params.size != inits.size + 1 then return None
+  let endSize = u.blocks[eb].params.size
+  if endSize != inits.size + 1 and endSize != inits.size then return None
+  let withUnit = endSize == inits.size + 1
+  let inBody = bodyBlocks(m, u, bb)
+  if not inBody[bb] or inBody[b] or inBody[eb] then return None
+  // what the body binds, and its size
+  var size = 0
+  var dv: List<Int> = []
+  var ds: List<Int> = []
+  var dl: List<Int> = []
+  for (i, k) in u.blocks.indexed
+    if not inBody[i] then continue
+    dl .= push(k.label)
+    dv = dv + form.paramVals(k.params)
+    size += k.lines.size
+    for l in k.lines
+      if not copiedLine(l) then return None
+      // a function written in the body is made by
+      // one line
+      if form.lineAtoms(l).any(a => a is AUnit(_)) then return None
+      dv = dv + form.lineVals(l)
+      match l
+        LSlot(sl, _, _) => ds .= push(sl)
+        _ => ()
+  if n * size > unrollLines then return None
+  // a unit inside names what it captures by its
+  // number here, which a copy would not have
+  for k in m.units
+    if k.parent != u.n then continue
+    for c in k.captures
+      match c.kind
+        CapVal => if dv.has(c.outer) then return None
+        CapSlot => if ds.has(c.outer) then return None
+        CapLabel => if dl.has(c.outer) then return None
+  // the number of the round is written, not bound
+  let elem = bodyBlk.params[0]
+  dv = dv.filter(v => v != elem.val)
+  // the lines that stay: not the range, its calls
+  // and the `for`
+  let blk = u.blocks[b]
+  var lines: List<FLine> = []
+  for (i, l) in blk.lines.indexed
+    if i == blk.lines.size - 1 or w.gone.has(i) then continue
+    lines .= push(l)
+  var entries: List<Int> = []
+  for _ in 0..n
+    entries .= push(loopLabel(!u, "U"))
+  lines .= push(LJump(entries[0], inits, at))
+  var made: List<FBlock> = [FBlock(blk.label, blk.params, lines)]
+  for (r, x) in rounds.indexed
+    // new numbers for all rounds but the last
+    var vm: List<Int> = []
+    var sm: List<Int> = []
+    var lm: List<Int> = []
+    if r < n - 1 then
+      for i in 0..u0.vals.size
+        vm .= push(i)
+      for i in 0..u0.slots.size
+        sm .= push(i)
+      for i in 0..u0.labels.size
+        lm .= push(i)
+      for v in dv
+        let old = u.vals[v]
+        vm[v] = form.addVal(!u, "{old.name}$u{u.vals.size}", old.ty, old.cls)
+      for sl in ds
+        let old = u.slots[sl]
+        sm[sl] = form.addSlot(!u, "{old.name}$u{u.slots.size}", old.ty,
+          old.cls)
+      for j in dl
+        lm[j] = if j == body then entries[r + 1] else loopLabel(!u, "U")
+    // a body that reads the number of the round
+    // reads it as written
+    let named = elem.how != form.BDrop and elem.val >= 0
+    let rn = Renum(vm, sm, lm, known: if named then elem.val else -1,
+      as: form.intLit(x))
+    var round: List<FBlock> = []
+    for (i, k) in u0.blocks.indexed
+      if not inBody[i] then continue
+      var ls = k.lines.map(l => form.reLine(rn, l))
+      var ps = k.params.map(p => form.reParam(rn, p))
+      var label = k.label
+      if i == bb then
+        label = entries[r]
+        ps = ps.drop(1)
+      else if r < n - 1 then label = lm[k.label]
+      round .= push(FBlock(label, ps, ls))
+    made = made + worked(round)
+  // the end of the last round, under the label of
+  // the body: it takes the values carried
+  var nps: List<BParam> = []
+  var carried: List<Atom> = []
+  for p in bodyBlk.params.drop(1)
+    if p.val < 0 or p.val >= u.vals.size then return None
+    let pv = u.vals[p.val]
+    let v = loopVal(!u, pv.ty, pv.cls)
+    nps .= push(BParam(form.BTemp, v))
+    carried .= push(AVal(v))
+  made .= push(FBlock(body, nps, [LJump(end,
+    if withUnit then [form.unitLit()] + carried else carried, at)]))
+  var blocks: List<FBlock> = []
+  for (i, k) in u0.blocks.indexed
+    if i == b then blocks = blocks + made
+    else if not inBody[i] then blocks .= push(k)
+  var labels = u.labels
+  for (i, k) in blocks.indexed
+    labels[k.label] = FLabel(labels[k.label].name, form.LkBlock(i))
+  u = u with (blocks: blocks, labels: labels)
+  Some(dropTypes(m, u, w.tys))

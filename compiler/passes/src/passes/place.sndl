@@ -1,0 +1,332 @@
+// compiler/passes/src/passes/place.sndl
+// The first part of the change in place: a read of a
+// slot whose value goes back into the slot before
+// anything else reads it becomes a `take`. The
+// slot is empty meanwhile, so the value keeps the
+// one count the slot had, and an update can
+// change it in place.
+
+import sndl/form
+import sndl/form {
+  Atom, CapKind, FBlock, FLine, FModule, FUnit, LabelKind, Place, Val,
+}
+
+/// How a slot of a unit is held.
+///
+/// - `SkLocal`: the frame's own slot.
+/// - `SkParam`: an in-out parameter, the
+///   slot of the caller.
+/// - `SkCell`: a slot that a nested unit
+///   takes, or one taken from the unit
+///   around: code of the program may read it.
+pub data SlotKind = | SkLocal | SkParam | SkCell
+  derives Eq
+
+/// The kind of each slot of a unit.
+pub fn slotKinds(m: FModule, u: FUnit): List<SlotKind> =
+  var out: List<SlotKind> = List.repeat(SkLocal, u.slots.size)
+  for p in u.params
+    if p.isSlot and p.n >= 0 and p.n < out.size then out[p.n] = SkParam
+  for c in u.captures
+    if c.kind == CapSlot and c.inner >= 0 and c.inner < out.size then
+      out[c.inner] = SkCell
+  for k in m.units
+    if k.parent == u.n then
+      for c in k.captures
+        if c.kind == CapSlot and c.outer >= 0 and c.outer < out.size then
+          out[c.outer] = SkCell
+  out
+
+// The kind of each slot in each block. A slot that a
+// unit inside takes is the frame's own until the line
+// that makes that unit can have run: before it no other
+// code reaches the slot. `kinds` is `slotKinds(m, u)`.
+fn kindsByBlock(m: FModule, u: FUnit, kinds: List<SlotKind>)
+    : List<List<SlotKind>> =
+  var out: List<List<SlotKind>> = List.repeat(kinds, u.blocks.size)
+  if not kinds.has(SkCell) then return out
+  var outer: Set<Int> = Set([])
+  for c in u.captures
+    if c.kind == CapSlot then outer .= add(c.inner)
+  // a unit inside may jump to a label of this one from
+  // wherever it is called
+  var jumps: List<Int> = []
+  for k in m.units
+    if k.parent != u.n then continue
+    for c in k.captures
+      if c.kind == CapLabel then
+        match form.blockOf(u, c.outer)
+          Some(b) => jumps .= push(b)
+          None => ()
+  // the blocks that name each unit inside
+  var makers: Map<Int, List<Int>> = [:]
+  for (b, blk) in u.blocks.indexed
+    for l in blk.lines
+      for k in lineUnits(l)
+        let had = makers.get(k) orelse []
+        makers = makers with [k: had + [b]]
+  for (s, kind) in kinds.indexed
+    if kind != SkCell or outer.has(s) then continue
+    if u.params.any(p => p.isSlot and p.n == s) then continue
+    var from = jumps
+    var known = true
+    for k in m.units
+      if k.parent == u.n and slotsTaken(m, k.n).has(s) then
+        let bs = makers.get(k.n) orelse []
+        if bs.isEmpty then known = false
+        from = from + bs
+    if not known then continue
+    let seen = reachedFrom(u, from)
+    for b in 0..u.blocks.size
+      if not seen[b] then
+        let row = out[b]
+        out[b] = row with [s: SkLocal]
+  out
+
+// The units that a line names.
+fn lineUnits(l: FLine): List<Int> =
+  var out: List<Int> = []
+  match l
+    LFun(_, k, _) => out .= push(k)
+    _ => ()
+  for a in form.lineAtoms(l)
+    match a
+      AUnit(k) => if k >= 0 then out .= push(k)
+      _ => ()
+  out
+
+// The blocks given and each block that a way leads to
+// from one of them.
+fn reachedFrom(u: FUnit, from: List<Int>): List<Bool> =
+  var seen: List<Bool> = List.repeat(false, u.blocks.size)
+  var work = from
+  while not work.isEmpty
+    let b = work[work.size - 1]
+    work = work[..work.size - 1]
+    if seen[b] then continue
+    seen[b] = true
+    for l in u.blocks[b].lines
+      for to in form.lineLabels(l)
+        match form.blockOf(u, to)
+          Some(k) => if not seen[k] then work .= push(k)
+          None => ()
+  seen
+
+/// The slots a line names: a read, a store, a
+/// place, or a nested unit that takes it.
+pub fn lineSlots(m: FModule, l: FLine): List<Int> =
+  var out: List<Int> = []
+  match l
+    LBind(_, _, v, _, _) =>
+      match v
+        VLoad(s) => out .= push(s)
+        VTake(p) => out .= push(p.slot)
+        _ => ()
+    LSlot(s, _, _) => out .= push(s)
+    LStore(s, _, _) => out .= push(s)
+    LPut(p, _, _) => out .= push(p.slot)
+    LFun(_, k, _) => out = out + slotsTaken(m, k)
+    _ => ()
+  for a in form.lineAtoms(l)
+    match a
+      APlace(p) => out .= push(p.slot)
+      AUnit(k) => out = out + slotsTaken(m, k)
+      _ => ()
+  out
+
+fn slotsTaken(m: FModule, k: Int): List<Int> =
+  if k < 0 or k >= m.units.size then return []
+  var out: List<Int> = []
+  for c in m.units[k].captures
+    if c.kind == CapSlot then out .= push(c.outer)
+  out
+
+// What the walk from a read looks for.
+// `forEnd` maps the label of a `for` body to
+// the label of its end: a jump to the body is
+// the next round, which may end the loop.
+data TK = (m: FModule, u: FUnit, slot: Int, kind: SlotKind, pol: Policy,
+           forEnd: Map<Int, Int>)
+
+/// The unit with each read of a slot that can
+/// be a take made one.
+pub fn placeTakes(m: FModule, u: FUnit, pol: Policy): FUnit =
+  let byBlock = kindsByBlock(m, u, slotKinds(m, u))
+  var forEnd: Map<Int, Int> = [:]
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LFor(body, _, end, _, _, _) => forEnd = forEnd with [body: end]
+        _ => ()
+  var blocks: List<FBlock> = []
+  var changed = false
+  for (b, blk) in u.blocks.indexed
+    let kinds = byBlock[b]
+    var lines: List<FLine> = []
+    for (i, l) in blk.lines.indexed
+      var nl = l
+      match l
+        LBind(how, v, x, xs, at) =>
+          match x
+            VLoad(s) =>
+              // one that lives to the end of its
+              // scope is not emptied
+              if slotCounted(u, s) and not form.isKept(u.slots[s])
+                  and form.exitsEmpty(xs) then
+                let t = TK(m, u, s, kinds[s], pol, forEnd)
+                var seen: Map<Int, Bool> = [:]
+                if walkFrom(t, blk.lines.drop(i + 1), !seen)
+                    or lentWhole(m, u, blk.lines, i, v, s) then
+                  nl = LBind(how, v, VTake(Place(s, [])), xs, at)
+                  changed = true
+            VOp("twin", _, [APlace(p), q]) =>
+              if emptyInCall(m, u, p.slot) then
+                nl = LBind(how, v, VOp("twin", twinEmpties,
+                  [APlace(p), q]), xs, at)
+                changed = true
+            _ => ()
+        _ => ()
+      lines .= push(nl)
+    blocks .= push(FBlock(blk.label, blk.params, lines))
+  if not changed then return u
+  u with (blocks: blocks)
+
+// Whether the load at line `i` moves a variable into the
+// tuple of a call that is lent it as one word (form's
+// `linout`), whose cleanup puts it back:
+//
+//   $s7 = load g
+//   $s8 = tuple $s7, 0
+//   $b6 = slot $s8
+//   lam #2 () r(()) holds $b6, g      g = $b6.0
+//   defer bug P3, cancel P4
+//   drop f(place $b6.0.$box), .. P5
+//   cleanup $c9, ()
+//
+// From the `defer` on, every way out runs the cleanup.
+// So the variable may stand empty in between, when no
+// line names it and no other function takes it.
+fn lentWhole(m: FModule, u: FUnit, lines: List<FLine>, i: Int, v: Int,
+             s: Int): Bool =
+  if i + 3 >= lines.size then return false
+  let t = match lines[i + 1]
+    LBind(_, t, VOp(w, _, args), _, _) =>
+      if w != "tuple" or args.isEmpty or args[0] != AVal(v) then return false
+      t
+    _ => return false
+  match lines[i + 2]
+    LSlot(_, a, _) => if a != AVal(t) then return false
+    _ => return false
+  let (n, k) = match lines[i + 3]
+    LFun(n, k, _) => (n, k)
+    LBind(_, n, VAtom(AUnit(k)), _, _) => (n, k)
+    _ => return false
+  if not slotsTaken(m, k).has(s) or not emptyInCall(m, u, s) then return false
+  // nothing stops before the cleanup stands
+  var j = i + 4
+  while j < lines.size and lines[j] is LJoin(_, _)
+    j += 1
+  if j >= lines.size or not (lines[j] is LDefer(_, _)) then return false
+  if valUses(m, u)[v] != 1 then return false
+  // in this block to the cleanup, with no read
+  for l in lines.drop(j + 1)
+    if lineSlots(m, l).has(s) then return false
+    match l
+      LCleanup(c, _, _, _) => if c == AVal(n) then return true
+      _ => if form.isJump(l) then return false
+  false
+
+/// The mark of a line `twin` whose variable may stand
+/// empty during the call.
+pub let twinEmpties: Str = "empties"
+
+/// Whether slot `s` of a unit may stand empty while a call
+/// works on its value in a tuple: the slot is not taken
+/// from the unit around, and the units inside only store
+/// into it.
+fn emptyInCall(m: FModule, u: FUnit, s: Int): Bool =
+  if u.captures.any(c => c.kind == CapSlot and c.inner == s) then return false
+  for x in m.units
+    if x.parent == u.n and slotsTaken(m, x.n).has(s) and not onlyFills(m, x, s)
+        then return false
+  true
+
+// Whether a unit only stores into the slot that it takes
+// from the unit around as `s`.
+fn onlyFills(m: FModule, x: FUnit, s: Int): Bool =
+  for c in x.captures
+    if c.kind == CapSlot and c.outer == s then
+      for blk in x.blocks
+        for l in blk.lines
+          if lineSlots(m, l).has(c.inner) then
+            match l
+              LStore(z, _, _) => if z != c.inner then return false
+              _ => return false
+  true
+
+// Whether every way on from these lines puts a
+// value into the slot before anything names it.
+fn walkFrom(t: TK, lines: List<FLine>, seen: !Map<Int, Bool>): Bool =
+  for (i, l) in lines.indexed
+    if lineSlots(t.m, l).has(t.slot) then
+      match l
+        LStore(s, _, _) => return s == t.slot
+        _ => return false
+    match l
+      LBind(_, _, v, xs, _) =>
+        // a way out of the frame's own slot is fine
+        // where nothing names the slot after it
+        if not form.exitsEmpty(xs) and (t.kind != SkLocal
+            or seenFrom(t.m, t.u, form.exitsLabels(xs), t.slot)) then
+          return false
+        if t.kind != SkLocal and stopsAt(t.m, lines, i) then return false
+      LJump(to, _, _) => return walkTo(t, to, !seen)
+      LCall(v, done, xs, _) =>
+        if not form.exitsEmpty(xs) then return false
+        if t.kind != SkLocal and mayStop(t.m, v) then return false
+        return walkTo(t, done, !seen)
+      LBr(_, _, yes, no, _) =>
+        return walkTo(t, yes.label, !seen) and walkTo(t, no.label, !seen)
+      LSwitch(_, _, arms, _) =>
+        for a in arms
+          if not walkTo(t, a.to.label, !seen) then return false
+        return true
+      LLoop(body, _, _) => return walkTo(t, body, !seen)
+      LFor(body, _, end, _, xs, _) =>
+        if not form.exitsEmpty(xs) or t.kind != SkLocal then return false
+        return walkBlock(t, body, !seen) and walkTo(t, end, !seen)
+      LBecome(_, _, _) => return false
+      LFail(_, _, _) => return false
+      LNotBuilt(_, _) => return false
+      LUse(_, _, _, _) => return false
+      LDefer(_, _) => return false
+      _ =>
+        if form.isJump(l) then return false
+        match l
+          LSlot(_, _, _) => if t.kind == SkCell then return false
+          LJoin(_, _) => if t.kind == SkCell then return false
+          LFun(_, _, _) => if t.kind == SkCell then return false
+          _ => if t.kind != SkLocal then return false
+  false
+
+fn walkTo(t: TK, label: Int, seen: !Map<Int, Bool>): Bool =
+  // the next round of a `for`: its body again,
+  // or its end
+  if t.forEnd.has(label) then
+    let end = t.forEnd.get(label) orelse -1
+    return walkBlock(t, label, !seen) and walkTo(t, end, !seen)
+  walkBlock(t, label, !seen)
+
+fn walkBlock(t: TK, label: Int, seen: !Map<Int, Bool>): Bool =
+  if label < 0 or label >= t.u.labels.size then return false
+  match t.u.labels[label].kind
+    LkBlock(b) =>
+      if seen.has(label) then return seen.get(label) orelse false
+      if seen.size > 64 then return false
+      seen = seen with [label: false]
+      let r = walkFrom(t, t.u.blocks[b].lines, !seen)
+      seen = seen with [label: r]
+      r
+    LkDone => t.kind == SkLocal
+    LkExit(_) => t.kind == SkLocal
+    _ => false
