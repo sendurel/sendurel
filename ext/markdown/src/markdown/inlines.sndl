@@ -1,0 +1,535 @@
+// ext/markdown/src/markdown/inlines.sndl
+// The second pass: the text of a block becomes parts.
+//
+// The text is read once from left to right into
+// pieces. A run of `*`, `_` or `~` is a piece whose
+// meaning is found later, when a link or the text
+// ends. The pieces are in one row, and `build` makes
+// the tree from it.
+
+// What is around a part of the text.
+data Wrap =
+  | InEmphasis | InStrong | InStruck
+  | InLink(Target)
+  | InImage(Target)
+
+data Piece =
+  | Plain(Str)
+  | Whole(Inline)
+  // the run of marks with this number
+  | Marks(Int)
+  | Open(Wrap)
+  | Close
+
+// A run of marks. `left` of them are not used yet.
+// Those that close something come first, then those
+// that stay as text, then those that open something.
+data Run = (
+  mark: U8,
+  size: Int,
+  left: Int,
+  opens: Bool,
+  closes: Bool,
+  closed: Int,
+  opened: List<Wrap>)
+
+// An open bracket: its piece, where the text after it
+// starts, how many runs of marks were open, and
+// whether another one follows.
+data Bracket = (
+  piece: Int,
+  after: Int,
+  runs: Int,
+  image: Bool,
+  another: Bool)
+
+data Scan = (
+  text: Str,
+  bytes: Bytes,
+  github: Bool,
+  pieces: List<Piece>,
+  runs: List<Run>,
+  // the numbers of the runs that may still open or
+  // close something
+  live: List<Int>,
+  brackets: List<Bracket>,
+  // the first brackets that are inside no link, since
+  // a link holds no other link
+  dead: Int,
+  // where the last run of each number of backticks
+  // stands, once it is asked for
+  ticks: Option<Map<Int, Int>>,
+  // the kinds of tag whose end is not in the text
+  missing: List<U8>,
+  // up to where no address starts, for `plainHost`
+  noHost: Int)
+
+// how deep parts of a line can be in each other
+let mostDeep: Int = 100
+
+fn inlinesOf(r: !Reader, s: Str): List<Inline> =
+  if s == "" then return []
+  var sc = Scan(
+    text: s, bytes: s.bytes, github: r.github,
+    pieces: [], runs: [], live: [], brackets: [],
+    dead: 0, ticks: None, missing: [],
+    noHost: -1)
+  let bs = s.bytes
+  // where the text starts that is no piece yet
+  var from = 0
+  var i = 0
+  while i < bs.size
+    let b = bs[i]
+    if not isMark(b) and not (r.github
+        and startsAddress(&sc, i)) then
+      i += 1
+      continue
+    if b == feed then
+      from = lineEnd(!sc, from, i)
+      i = from
+      continue
+    let next = pieceAt(!r, !sc, from, i)
+    if next > i then from = next
+    // a mark that means nothing is text
+    i = next.larger(i + 1)
+  addPlainPiece(!sc, from, bs.size)
+  pairMarks(!sc, 0)
+  build(sc)
+
+fn isMark(b: U8): Bool =
+  match b
+    b'\n' | b'\\' | b'&' | b'<' | b'*' | b'_' | b'['
+      | b']' | b'!' | b'`' | b'~' => true
+    _ => false
+
+fn addPlainPiece(sc: !Scan, from: Int, end: Int) =
+  if from < end then
+    let part = sc.text[from..end]
+    sc.pieces .= push(Plain(part))
+
+fn addPiece(sc: !Scan, from: Int, at: Int, p: Piece) =
+  addPlainPiece(!sc, from, at)
+  sc.pieces .= push(p)
+
+// The end of a line inside a paragraph. Gives where the
+// next line starts.
+fn lineEnd(sc: !Scan, from: Int, at: Int): Int =
+  var end = at
+  while end > from and sc.bytes[end - 1] == space
+    end -= 1
+  let hard = at - end >= 2
+  addPiece(!sc, from, end,
+    Whole(if hard then LineBreak else SoftBreak))
+  skipBlanks(sc.bytes, at + 1)
+
+// Adds the piece that starts at a mark, and the text
+// before it. Gives where the piece ends, or `at` when
+// the mark is only text.
+fn pieceAt(r: !Reader, sc: !Scan, from: Int, at: Int)
+    : Int =
+  let bs = sc.bytes
+  match bs[at]
+    b'\\' =>
+      let next = byteAt(bs, at + 1)
+      if next == feed then
+        addPiece(!sc, from, at, Whole(LineBreak))
+        return skipBlanks(bs, at + 2)
+      if not isSign(next) then return at
+      let sign = sc.text[at + 1..at + 2]
+      addPiece(!sc, from, at, Plain(sign))
+      at + 2
+    b'&' =>
+      let (c, next) = entityAt(sc.text, at)
+        on none => return at
+      addPiece(!sc, from, at, Plain(c))
+      next
+    b'`' => codeAt(!sc, from, at)
+    b'<' => angleAt(!sc, from, at)
+    b'*' | b'_' => marksAt(!sc, from, at)
+    b'~' =>
+      if sc.github then marksAt(!sc, from, at) else at
+    b'!' =>
+      if byteAt(bs, at + 1) != b'[' then return at
+      openBracket(!sc, from, at, at + 2, true)
+    b'[' => openBracket(!sc, from, at, at + 1, false)
+    b']' => closeBracket(!r, !sc, from, at)
+    _ =>
+      let text = sc.text
+      let (to, end) = addressIn(text, at, !sc.noHost)
+        on none => return at
+      addPiece(!sc, from, at, Whole(to))
+      end
+
+fn codeAt(sc: !Scan, from: Int, at: Int): Int =
+  let bs = sc.bytes
+  let n = runOf(bs, at, b'`')
+  let last = lastTicks(!sc).get(n) orelse -1
+  var end = at + n
+  while end <= last
+    if bs[end] != b'`' then
+      end += 1
+      continue
+    let size = runOf(bs, end, b'`')
+    if size == n then
+      let code = codeSpan(sc.text[at + n..end])
+      addPiece(!sc, from, at, Whole(CodeSpan(code)))
+      return end + n
+    end += size
+  // the whole run is text
+  addPlainPiece(!sc, from, at + n)
+  at + n
+
+// Finds the last run of each size, in one walk for a
+// text.
+fn lastTicks(sc: !Scan): Map<Int, Int> =
+  if sc.ticks is Some(m) then return m
+  var m: Map<Int, Int> = [:]
+  var i = 0
+  while i < sc.bytes.size
+    if sc.bytes[i] == b'`' then
+      let n = runOf(sc.bytes, i, b'`')
+      m[n] = i
+      i += n
+    else i += 1
+  sc.ticks = Some(m)
+  m
+
+fn codeSpan(s: Str): Str =
+  let t = s.replace("\n", " ")
+  let bs = t.bytes
+  let n = bs.size
+  if n >= 2 and bs[0] == space and bs[n - 1] == space
+      and bs.any(b => b != space) then t[1..n - 1]
+  else t
+
+// ---- between angle brackets
+
+fn angleAt(sc: !Scan, from: Int, at: Int): Int =
+  let bs = sc.bytes
+  if toOption { linkInAngles(sc.text, at) }
+      is Some((x, end)) then
+    addPiece(!sc, from, at, Whole(x))
+    return end
+  let end = htmlEnd(!sc, at) on none => return at
+  let tag = sc.text[at..end]
+  addPiece(!sc, from, at, Whole(HtmlTag(tag)))
+  end
+
+fn linkInAngles(s: Str, at: Int): (Inline, Int) | none =
+  let bs = s.bytes
+  var i = at + 1
+  while isSchemeByte(byteAt(bs, i))
+    i += 1
+  let n = i - at - 1
+  if byteAt(bs, i) == b':' and n >= 2 and n <= 32
+      and isLetterByte(bs[at + 1]) then
+    while (i < bs.size and bs[i] > space and bs[i] != b'<'
+        and bs[i] != b'>')
+      i += 1
+    if byteAt(bs, i) != b'>' then exit none
+    let to = s[at + 1..i]
+    return (Link([Text(to)], to, ""), i + 1)
+  i = at + 1
+  while isMailByte(byteAt(bs, i))
+    i += 1
+  if i == at + 1 or byteAt(bs, i) != b'@' then exit none
+  i = hostEnd(bs, i + 1)
+  if byteAt(bs, i) != b'>' then exit none
+  let to = s[at + 1..i]
+  (Link([Text(to)], "mailto:" + to, ""), i + 1)
+
+fn isSchemeByte(b: U8): Bool =
+  isWordByte(b) or b == b'+' or b == b'.' or b == b'-'
+
+fn isMailByte(b: U8): Bool =
+  isWordByte(b) or b > space and b < 127
+    and b".!#$%&'*+/=?^_`\{|}~-".has(b)
+
+// The parts of a host, of 1 to 63 bytes each, with no
+// `-` at an end.
+fn hostEnd(bs: Bytes, at: Int): Int | none =
+  var i = at
+  loop
+    let from = i
+    while isWordByte(byteAt(bs, i)) or byteAt(bs, i) == b'-'
+      i += 1
+    if i == from or i - from > 63 or bs[from] == b'-'
+        or bs[i - 1] == b'-' then exit none
+    if byteAt(bs, i) != b'.' then return i
+    i += 1
+  exit none
+
+fn htmlEnd(sc: !Scan, at: Int): Int | none =
+  let bs = sc.bytes
+  let b = byteAt(bs, at + 1)
+  if b == b'?' then
+    return untilEnd(!sc, at + 2, b"?>", b)
+  if b != b'!' then return tagEnd(bs, at)
+  if hasAt(bs, at, b"<!--") then
+    if byteAt(bs, at + 4) == b'>' then return at + 5
+    if hasAt(bs, at + 4, b"->") then return at + 6
+    return untilEnd(!sc, at + 4, b"-->", b'-')
+  if hasAt(bs, at, b"<![CDATA[") then
+    return untilEnd(!sc, at + 9, b"]]>", b'[')
+  if not isLetterByte(byteAt(bs, at + 2)) then exit none
+  untilEnd(!sc, at + 2, b">", b'!')
+
+// Where `part` ends. When it isn't there, no later tag
+// of the kind looks for it again.
+fn untilEnd(sc: !Scan, at: Int, part: Bytes, kind: U8)
+    : Int | none =
+  if sc.missing.has(kind) then exit none
+  let i = findFrom(sc.bytes, part, at)
+  if i < 0 then
+    sc.missing .= push(kind)
+    exit none
+  i + part.size
+
+// ---- links and images
+
+fn openBracket(sc: !Scan, from: Int, at: Int, end: Int,
+               image: Bool): Int =
+  let n = sc.brackets.size
+  if n > 0 then sc.brackets[n - 1].another = true
+  addPlainPiece(!sc, from, at)
+  let b = Bracket(sc.pieces.size, end, sc.live.size,
+    image, false)
+  sc.brackets .= push(b)
+  let sign = sc.text[at..end]
+  sc.pieces .= push(Plain(sign))
+  end
+
+fn closeBracket(r: !Reader, sc: !Scan, from: Int,
+                at: Int): Int =
+  let b = sc.brackets.popLast() on empty => return at
+  let n = sc.brackets.size
+  let dead = not b.image and n < sc.dead
+  sc.dead = sc.dead.smaller(n)
+  if dead then return at
+  let (to, end) = targetAfter(!r, &sc, b, at)
+    on none => return noteAt(!r, !sc, b, at)
+  addPlainPiece(!sc, from, at)
+  pairMarks(!sc, b.runs)
+  if b.image then sc.pieces[b.piece] = Open(InImage(to))
+  else
+    sc.pieces[b.piece] = Open(InLink(to))
+    sc.dead = n
+  sc.pieces .= push(Close)
+  end
+
+// The footnote that `[^label]` names, when there is one
+// for the bracket that `at` closes.
+fn noteAt(r: !Reader, sc: !Scan, b: Bracket, at: Int): Int =
+  if b.another or byteAt(sc.bytes, b.after) != b'^' then
+    return at
+  let said = sc.text[b.after + 1..at]
+  if said == "" or said.bytes.any(isSpace) then return at
+  let key = labelKey(said)
+  let note = r.notes.get(key) on none => return at
+  if not r.found.has(key) then
+    r.found .= add(key)
+    r.wanted .= push(note)
+  // what was read of the label is no text
+  let _ = takeFrom(!sc.pieces, b.piece)
+  let _ = takeFrom(!sc.live, b.runs)
+  if b.image then sc.pieces .= push(Plain("!"))
+  sc.pieces .= push(Whole(NoteRef(note.label)))
+  // it is a link, so no link can be around it
+  sc.dead = sc.brackets.size
+  at + 1
+
+// What stands after the closing bracket at `at`: an
+// address, or a label, or nothing, and then the text
+// itself is the label.
+fn targetAfter(r: !Reader, sc: &Scan, b: Bracket, at: Int)
+    : (Target, Int) | none =
+  let bs = sc.bytes
+  if byteAt(bs, at + 1) == b'(' then
+    if toOption { targetInLine(sc.text, at + 2) }
+        is Some(found) then return found
+  var end = at + 1
+  var label = ""
+  if toOption { labelEnd(bs, at + 1) } is Some(e) then
+    label = sc.text[at + 2..e - 1]
+    end = e
+  if label == "" then
+    // a bracket inside, or a text too long for a label
+    if b.another or at - b.after > 1000 then exit none
+    label = sc.text[b.after..at]
+  let to = r.refs.get(labelKey(label))
+  r.left -= to.to.byteSize + to.title.byteSize
+  if r.left < 0 then exit none
+  (to, end)
+
+// The address and title of `[a](to "title")`, from
+// after the parenthesis on.
+fn targetInLine(s: Str, at: Int): (Target, Int) | none =
+  let bs = s.bytes
+  let (to, end) = addressAt(s, skipSpaces(bs, at))
+  let gap = skipSpaces(bs, end)
+  if byteAt(bs, gap) == b')' then
+    return (Target(to, ""), gap + 1)
+  if gap == end then exit none
+  let (title, after) = titleAt(s, gap)
+  let close = skipSpaces(bs, after)
+  if byteAt(bs, close) != b')' then exit none
+  (Target(to, title), close + 1)
+
+// ---- emphasis
+
+fn marksAt(sc: !Scan, from: Int, at: Int): Int =
+  let mark = sc.bytes[at]
+  let n = runOf(sc.bytes, at, mark)
+  let end = at + n
+  let before = sideBefore(sc.text, at)
+  let after = sideAfter(sc.text, end)
+  let left = after != White
+    and (after == Other or before != Other)
+  let right = before != White
+    and (before == Other or after != Other)
+  var opens = left
+  var closes = right
+  if mark == b'_' then
+    opens = left and (not right or before == Sign)
+    closes = right and (not left or after == Sign)
+  if mark == b'~' and n > 2 or not opens and not closes
+      then
+    addPlainPiece(!sc, from, end)
+    return end
+  addPiece(!sc, from, at, Marks(sc.runs.size))
+  sc.live .= push(sc.runs.size)
+  sc.runs .= push(Run(mark, n, n, opens, closes, 0, []))
+  end
+
+// Finds the pairs among the open runs from `base` on,
+// and closes them all to later ones.
+fn pairMarks(sc: !Scan, base: Int) =
+  let live = takeFrom(!sc.live, base)
+  // the runs that can open something, and for each kind
+  // of closing run the number of the last run that is
+  // known not to fit
+  var open: List<Int> = []
+  var limits = List.repeat(-1, 18)
+  for k in live
+    if sc.runs[k].closes then
+      while sc.runs[k].left > 0
+        let kind = kindOf(sc.runs[k])
+        var i = open.size - 1
+        while (i >= 0 and open[i] > limits[kind]
+            and not fits(sc.runs[open[i]], sc.runs[k]))
+          i -= 1
+        if i < 0 or open[i] <= limits[kind] then
+          limits[kind] = open.last orelse -1
+          break
+        let _ = takeFrom(!open, i + 1)
+        join(!sc, open[i], k)
+        if sc.runs[open[i]].left == 0 then
+          dropLast(!open)
+    if sc.runs[k].opens and sc.runs[k].left > 0 then
+      open .= push(k)
+
+// Runs that find the same partners as each other.
+fn kindOf(r: Run): Int =
+  if r.mark == b'~' then return 11 + r.size
+  let sort = if r.mark == b'*' then 0 else 6
+  sort + (if r.opens then 3 else 0) + r.size % 3
+
+fn fits(o: Run, c: Run): Bool =
+  if o.mark != c.mark then return false
+  if c.mark == b'~' then return o.size == c.size
+  not (o.closes or c.opens) or c.size % 3 == 0
+    or (o.size + c.size) % 3 != 0
+
+fn join(sc: !Scan, o: Int, c: Int) =
+  let (n, wrap) =
+    if sc.runs[c].mark == b'~' then
+      (sc.runs[c].size, InStruck)
+    else if sc.runs[o].left >= 2 and sc.runs[c].left >= 2
+        then (2, InStrong)
+    else (1, InEmphasis)
+  sc.runs[o].left -= n
+  sc.runs[o].opened .= push(wrap)
+  sc.runs[c].left -= n
+  sc.runs[c].closed += 1
+
+// ---- the tree
+
+// A part that is still open: what is around it, where
+// its own parts start in `done`, and whether it is too
+// deep, so that its marks stay as text.
+data Part = (wrap: Wrap, from: Int, flat: Bool)
+
+data Tree = (
+  github: Bool,
+  done: List<Inline>,
+  // text that is not in `done` yet
+  text: List<Str>,
+  parts: List<Part>,
+  deep: Int,
+  // how many of the open parts are links
+  links: Int)
+
+fn build(sc: Scan): List<Inline> =
+  var t = Tree(sc.github, [], [], [], 0, 0)
+  for p in sc.pieces
+    match p
+      Plain(s) => t.text .= push(s)
+      Whole(x) =>
+        endText(!t)
+        t.done .= push(x)
+      Open(w) => openPart(!t, w)
+      Close => closePart(!t)
+      Marks(k) =>
+        let run = sc.runs[k]
+        for _ in 0..run.closed
+          closePart(!t)
+        if run.left > 0 then
+          let sign = if run.mark == b'*' then "*"
+            else if run.mark == b'_' then "_" else "~"
+          t.text .= push(sign.repeat(run.left))
+        for w in run.opened.reverse
+          openPart(!t, w)
+  endText(!t)
+  t.done
+
+fn openPart(t: !Tree, w: Wrap) =
+  let flat = t.deep >= mostDeep
+  if flat then t.text .= push(marksOf(w))
+  else
+    endText(!t)
+    t.deep += 1
+  if w is InLink(_) then t.links += 1
+  t.parts .= push(Part(w, t.done.size, flat))
+
+fn marksOf(w: Wrap): Str =
+  match w
+    InEmphasis => "*"
+    InStrong => "**"
+    InStruck => "~~"
+    _ => ""
+
+fn closePart(t: !Tree) =
+  let p = t.parts.popLast() on empty =>
+    bug("a part that was not opened")
+  if p.flat then
+    t.text .= push(marksOf(p.wrap))
+  else
+    endText(!t)
+    t.deep -= 1
+    let of = takeFrom(!t.done, p.from)
+    let made = match p.wrap
+      InEmphasis => Emphasis(of)
+      InStrong => Strong(of)
+      InStruck => Struck(of)
+      InLink(to) => Link(of, to.to, to.title)
+      InImage(to) => Image(of, to.to, to.title)
+    t.done .= push(made)
+  if p.wrap is InLink(_) then t.links -= 1
+
+// Puts the text that was gathered into the tree.
+fn endText(t: !Tree) =
+  if t.text.isEmpty then return
+  let s = t.text.join("")
+  t.text = []
+  if t.github and t.links == 0 then addLinked(!t.done, s)
+  else t.done .= push(Text(s))

@@ -1,0 +1,570 @@
+// ext/markdown/src/markdown/blocks.sndl
+// The first pass: lines become blocks, whose text is
+// read later, when every link target is known.
+
+// A block with its text not yet read.
+data Node =
+  | ParaNode(Str)
+  | HeadNode(Int, Str)
+  | QuoteNode(List<Node>)
+  | ListNode(mark: U8, start: Int, tight: Bool,
+             items: List<Node>)
+  | ItemNode(List<Node>)
+  | CodeNode(info: Str, text: Str)
+  | HtmlNode(Str)
+  | RuleNode
+  | TableNode(List<Align>, List<List<Str>>)
+
+// Where a link goes that names a label.
+data Target = (to: Str, title: Str)
+
+// A footnote with its blocks not yet read.
+data NoteText = (label: Str, of: List<Node>)
+
+data Kind = | InQuote | InList | InItem | InNote
+  derives Eq
+
+// A quote, list or item that is still open. `from` is
+// where its own blocks start in `done`. A list has the
+// sign of its items, the first number and whether an
+// empty line was between two of its parts. An item and
+// a footnote have how far in their text stands.
+data Frame =
+  (kind: Kind, from: Int, mark: U8 = 0, start: Int = 0,
+   loose: Bool = false, inside: Int = 0,
+   label: Str = "")
+
+// The block that takes lines now.
+data Leaf =
+  | NoLeaf
+  | InPara
+  | InIndented
+  | InFence(mark: U8, size: Int, side: Int, info: Str)
+  | InHtml(kind: Int)
+  | InTable(List<Align>)
+  derives Eq
+
+data State = (
+  text: Str,
+  bytes: Bytes,
+  github: Bool,
+  // the place in the line, and its column
+  at: Int,
+  column: Int,
+  // how much of a tab at `at` is still to pass
+  part: Bool,
+  // the end of the line
+  end: Int,
+  // the next byte that is no blank, and how many
+  // columns further it is
+  next: Int,
+  indent: Int,
+  frames: List<Frame>,
+  leaf: Leaf,
+  // the lines of the leaf
+  lines: List<Str>,
+  // closed blocks, those of outer frames first
+  done: List<Node>,
+  // whether an empty line came just before
+  apart: Bool,
+  refs: Map<Str, Target>,
+  notes: Map<Str, NoteText>,
+  // how many empty cells tables were filled with
+  filled: Int)
+
+// a list in a list takes two frames
+let mostFrames: Int = 200
+let mostFilled: Int = 200_000
+
+fn blocksOf(s: Str, github: Bool)
+    : (List<Node>, Map<Str, Target>, Map<Str, NoteText>) =
+  let bs = s.bytes
+  var st = State(
+    text: s, bytes: bs, github: github,
+    at: 0, column: 0, part: false, end: 0,
+    next: 0, indent: 0,
+    frames: [], leaf: NoLeaf, lines: [], done: [],
+    apart: false, refs: [:], notes: [:], filled: 0)
+  var i = 0
+  while i < bs.size
+    var end = i
+    while end < bs.size and bs[end] != feed and bs[end] != 13
+      end += 1
+    st.at = i
+    st.column = 0
+    st.part = false
+    st.end = end
+    takeLine(!st)
+    i = if byteAt(bs, end) == 13
+      and byteAt(bs, end + 1) == feed
+      then end + 2 else end + 1
+  closeTo(!st, 0)
+  (st.done, st.refs, st.notes)
+
+// ---- the place in a line
+
+// Finds the next byte that is no blank.
+fn look(s: !State) =
+  var i = s.at
+  var column = s.column
+  while i < s.end and isBlank(s.bytes[i])
+    column += if s.bytes[i] == tab then 4 - column % 4
+      else 1
+    i += 1
+  s.next = i
+  s.indent = column - s.column
+
+fn here(s: &State): U8 =
+  if s.at < s.end then s.bytes[s.at] else 0
+
+fn nextByte(s: &State): U8 =
+  if s.next < s.end then s.bytes[s.next] else 0
+
+// Passes `n` columns of blanks. A tab can be passed in
+// part.
+fn passColumns(s: !State, n: Int) =
+  var left = n
+  while left > 0 and s.at < s.end
+    if s.bytes[s.at] == tab then
+      let wide = 4 - s.column % 4
+      s.part = wide > left
+      let step = wide.smaller(left)
+      s.column += step
+      left -= step
+      if not s.part then s.at += 1
+    else
+      s.part = false
+      s.at += 1
+      s.column += 1
+      left -= 1
+
+fn toNext(s: !State) =
+  s.at = s.next
+  s.column += s.indent
+  s.part = false
+  s.indent = 0
+
+// The rest of the line. What is left of a tab counts as
+// spaces.
+fn restOf(s: &State): Str =
+  if s.part then
+    " ".repeat(4 - s.column % 4) + s.text[s.at + 1..s.end]
+  else s.text[s.at..s.end]
+
+// ---- one line
+
+fn takeLine(s: !State) =
+  // which of the open quotes and items go on
+  var depth = 0
+  // passing columns leaves the next byte where it is
+  look(!s)
+  while depth < s.frames.size
+    let f = s.frames[depth]
+    if f.kind == InQuote then
+      if s.indent > 3 or nextByte(&s) != b'>' then break
+      passQuoteMark(!s)
+      look(!s)
+    else if f.kind != InList then
+      if s.next >= s.end then
+        // an item that starts with an empty line has no
+        // second one
+        if f.kind == InItem
+            and depth == s.frames.size - 1 and s.leaf == NoLeaf
+            and s.done.size == f.from then break
+        toNext(!s)
+      else if s.indent >= f.inside then
+        passColumns(!s, f.inside)
+        s.indent -= f.inside
+      else break
+    depth += 1
+  let all = depth == s.frames.size
+  if all and goesOn(!s) then
+    // empty lines at the end of indented code are no
+    // part of it, and can stand between two blocks
+    s.apart = s.leaf == InIndented and s.next >= s.end
+    return
+  look(!s)
+  if s.next >= s.end then
+    emptyLine(!s, depth, all)
+    return
+  startBlocks(!s, depth, all)
+  s.apart = false
+
+fn passQuoteMark(s: !State) =
+  toNext(!s)
+  s.at += 1
+  s.column += 1
+  if isBlank(here(&s)) then passColumns(!s, 1)
+
+// Gives the line to a block of code or HTML that is
+// open. False when there is none, or it ends before
+// this line.
+fn goesOn(s: !State): Bool =
+  match s.leaf
+    InFence(mark, size, side, _) =>
+      if s.indent <= 3 and nextByte(&s) == mark then
+        let n = runOf(s.bytes, s.next, mark)
+        if n >= size
+            and skipBlanks(s.bytes, s.next + n) >= s.end then
+          endLeaf(!s)
+          return true
+      passColumns(!s, s.indent.smaller(side))
+      let line = restOf(&s)
+      s.lines .= push(line)
+      true
+    InIndented =>
+      if s.indent < 4 and s.next < s.end then
+        endLeaf(!s)
+        return false
+      passColumns(!s, s.indent.smaller(4))
+      let line = restOf(&s)
+      s.lines .= push(line)
+      true
+    InHtml(kind) =>
+      if s.next >= s.end and kind >= 6 then
+        endLeaf(!s)
+        return false
+      addHtml(!s, kind)
+      true
+    _ => false
+
+fn emptyLine(s: !State, depth: Int, all: Bool) =
+  closeTo(!s, depth)
+  // an empty line of a quote is inside it
+  let inQuote = not s.frames.isEmpty and all
+    and s.frames[s.frames.size - 1].kind == InQuote
+  s.apart = not inQuote
+
+fn addHtml(s: !State, kind: Int) =
+  let line = restOf(&s)
+  s.lines .= push(line)
+  if htmlEnds(line, kind) then endLeaf(!s)
+
+// Reads the marks that open blocks, and then the text.
+fn startBlocks(s: !State, from: Int, all: Bool) =
+  var depth = from
+  // whether the text would go on a paragraph, though a
+  // mark of its quote or item is missing
+  var late = not all and s.leaf == InPara
+  var inPara = all and s.leaf == InPara
+  loop
+    look(!s)
+    if s.next >= s.end then
+      // a quote or item that starts with nothing
+      return
+    let b = nextByte(&s)
+    if s.indent >= 4 then
+      if inPara or late then break
+      place(!s, depth)
+      passColumns(!s, 4)
+      s.leaf = InIndented
+      let line = restOf(&s)
+      s.lines .= push(line)
+      return
+    if b == b'>' and s.frames.size < mostFrames then
+      place(!s, depth)
+      passQuoteMark(!s)
+      s.frames .= push(Frame(InQuote, s.done.size))
+    else if b == b'[' then
+      if not noteStarts(!s, depth) then break
+    else
+      if isWordByte(b) and not isDigitByte(b) or b >= 128
+          then break
+      if oneLiner(!s, depth, b, inPara, late) then return
+      if not itemStarts(!s, depth, b, inPara) then break
+    depth = s.frames.size
+    late = false
+    inPara = false
+  if late or inPara and s.leaf == InPara then
+    addText(!s)
+    return
+  if s.leaf is InTable(columns) and depth == s.frames.size
+      then
+    let line = s.text[s.next..s.end]
+    s.lines .= push(line)
+    s.filled += (columns.size - cellsOf(line).size).larger(0)
+    if s.filled > mostFilled then endLeaf(!s)
+    return
+  place(!s, depth)
+  s.leaf = InPara
+  addText(!s)
+
+fn addText(s: !State) =
+  let line = s.text[s.next..s.end]
+  s.lines .= push(line)
+
+// The blocks that start with a mark and hold no others.
+// True when the line is used up.
+fn oneLiner(s: !State, depth: Int, b: U8, inPara: Bool,
+            late: Bool): Bool =
+  let bs = s.bytes
+  if b == b'#' then
+    let n = runOf(bs, s.next, b)
+    let after = s.next + n
+    if n > 6 or after < s.end and not isBlank(bs[after])
+        then return false
+    place(!s, depth)
+    let head = headingText(s.text[after..s.end])
+    s.done .= push(HeadNode(n, head))
+    return true
+  if b == b'`' or b == b'~' then
+    let n = runOf(bs, s.next, b)
+    let info = s.text[s.next + n..s.end].trimBlanks
+    if n < 3 or b == b'`' and info.contains("`") then
+      return false
+    place(!s, depth)
+    s.leaf = InFence(b, n, s.indent, unescaped(info))
+    return true
+  if b == b'<' then
+    let kind = htmlStart(s.text, s.next, s.end)
+    if kind == 0 or kind == 7 and (inPara or late) then
+      return false
+    place(!s, depth)
+    s.leaf = InHtml(kind)
+    addHtml(!s, kind)
+    return true
+  if inPara and (b == b'=' or b == b'-') then
+    let n = runOf(bs, s.next, b)
+    if skipBlanks(bs, s.next + n) >= s.end then
+      // targets of links are no heading
+      let text = withoutTargets(!s)
+      if text != "" then
+        s.lines = []
+        s.leaf = NoLeaf
+        let head = HeadNode(if b == b'=' then 1 else 2, text)
+        s.done .= push(head)
+        return true
+      s.lines = []
+  if inPara and s.github and tableStarts(!s) then
+    return true
+  if isRule(bs, s.next, s.end) then
+    place(!s, depth)
+    s.done .= push(RuleNode)
+    return true
+  false
+
+fn isRule(bs: Bytes, at: Int, end: Int): Bool =
+  let b = bs[at]
+  if b != b'*' and b != b'-' and b != b'_' then
+    return false
+  var n = 0
+  for i in at..end
+    if bs[i] == b then n += 1
+    else if not isBlank(bs[i]) then return false
+  n >= 3
+
+// The text of a heading, without the marks that may
+// close it.
+fn headingText(s: Str): Str =
+  let t = s.trimBlanks
+  let bs = t.bytes
+  var i = bs.size
+  while i > 0 and bs[i - 1] == b'#'
+    i -= 1
+  if i == 0 then ""
+  else if i < bs.size and isBlank(bs[i - 1]) then
+    t[..i].trimBlanks
+  else t
+
+fn trimBlanks(s: Str): Str =
+  let bs = s.bytes
+  let from = skipBlanks(bs, 0)
+  var end = bs.size
+  while end > from and isBlank(bs[end - 1])
+    end -= 1
+  s[from..end]
+
+// Opens an item, and a list for it when none of its
+// kind is open. False when the line starts no item.
+fn itemStarts(s: !State, depth: Int, b: U8, inPara: Bool)
+    : Bool =
+  let bs = s.bytes
+  var i = s.next
+  var start = 0
+  var mark = b
+  if b == b'-' or b == b'+' or b == b'*' then i += 1
+  else if isDigitByte(b) then
+    while i < s.end and isDigitByte(bs[i]) and i - s.next < 9
+      start = start * 10 + (bs[i] - b'0').toInt
+      i += 1
+    if i >= s.end or bs[i] != b'.' and bs[i] != b')' then
+      return false
+    mark = bs[i]
+    i += 1
+  else return false
+  if i < s.end and not isBlank(bs[i]) then return false
+  let empty = skipBlanks(bs, i) >= s.end
+  // inside a paragraph only a clear start counts
+  if inPara and (empty or isDigitByte(b) and start != 1)
+      then return false
+  if s.frames.size + 2 > mostFrames then return false
+  let side = s.indent
+  let wide = i - s.next
+  toNext(!s)
+  s.at += wide
+  s.column += wide
+  look(!s)
+  let gap = if empty or s.indent > 4 then 1 else s.indent
+  // the list of the item before may go on
+  closeTo(!s, depth)
+  let last = s.frames.size - 1
+  if last >= 0 and s.frames[last].kind == InList
+      and s.frames[last].mark == mark then
+    if s.apart then s.frames[last].loose = true
+  else
+    place(!s, depth)
+    s.frames .= push(Frame(InList, s.done.size,
+      mark: mark, start: start))
+  s.apart = false
+  s.frames .= push(Frame(InItem, s.done.size,
+    inside: side + wide + gap))
+  passColumns(!s, gap)
+  true
+
+// Opens a footnote, `[^label]: text`. False when the
+// line starts none.
+fn noteStarts(s: !State, depth: Int): Bool =
+  let bs = s.bytes
+  if not s.github or byteAt(bs, s.next + 1) != b'^'
+      or s.frames.size >= mostFrames then return false
+  let from = s.next + 2
+  var i = from
+  while i < s.end and bs[i] != b']'
+    if isBlank(bs[i]) then return false
+    i += 1
+  if i == from or i + 1 >= s.end or bs[i + 1] != b':' then
+    return false
+  let label = s.text[from..i]
+  toNext(!s)
+  s.column += i + 2 - s.at
+  s.at = i + 2
+  place(!s, depth)
+  s.frames .= push(Frame(InNote, s.done.size,
+    inside: 4, label: label))
+  look(!s)
+  toNext(!s)
+  true
+
+// ---- closing
+
+// Closes what is open below `depth`, for a new block
+// there. A list has only items, so it is closed too.
+fn place(s: !State, depth: Int) =
+  closeTo(!s, depth)
+  let last = s.frames.size - 1
+  if last >= 0 and s.frames[last].kind == InList then
+    closeTo(!s, last)
+  let n = s.frames.size
+  if s.apart and n > 0 and s.frames[n - 1].kind == InItem
+      and s.done.size > s.frames[n - 1].from then
+    s.frames[n - 2].loose = true
+  s.apart = false
+
+fn closeTo(s: !State, depth: Int) =
+  endLeaf(!s)
+  while s.frames.size > depth
+    let f = s.frames[s.frames.size - 1]
+    dropLast(!s.frames)
+    let of = takeFrom(!s.done, f.from)
+    if f.kind == InNote then
+      // a footnote stands apart from the blocks around it
+      let key = labelKey(f.label)
+      if not s.notes.has(key) then
+        s.notes[key] = NoteText(f.label, of)
+      continue
+    let node = match f.kind
+      InQuote => QuoteNode(of)
+      InList => ListNode(f.mark, f.start, not f.loose, of)
+      _ => ItemNode(of)
+    s.done .= push(node)
+
+// Takes the items from a place on out of a list.
+fn takeFrom<T>(xs: !List<T>, from: Int): List<T> =
+  // one by one: a slice would share the list, and the
+  // list would then be copied when it changes
+  var of: List<T> = []
+  while xs.size > from
+    of .= push(xs.popLast() orelse break)
+  of.reverse
+
+fn dropLast<T>(xs: !List<T>) =
+  let _ = xs.popLast() orelse return
+
+fn endLeaf(s: !State) =
+  let leaf = s.leaf
+  if leaf == NoLeaf then return
+  s.leaf = NoLeaf
+  match leaf
+    NoLeaf => ()
+    InPara =>
+      let text = withoutTargets(!s)
+      if text != "" then s.done .= push(ParaNode(text))
+    InIndented =>
+      while (s.lines.size > 0
+          and s.lines[s.lines.size - 1].trimBlanks == "")
+        dropLast(!s.lines)
+      s.done .= push(CodeNode("", codeText(s.lines)))
+    InFence(_, _, _, info) =>
+      s.done .= push(CodeNode(info, codeText(s.lines)))
+    InHtml(_) =>
+      while (s.lines.size > 0
+          and s.lines[s.lines.size - 1].trimBlanks == "")
+        dropLast(!s.lines)
+      s.done .= push(HtmlNode(s.lines.join("\n")))
+    InTable(columns) =>
+      let n = columns.size
+      let rows = s.lines.map(l => rowOf(l, n)).toList
+      s.done .= push(TableNode(columns, rows))
+  s.lines = []
+
+fn codeText(lines: List<Str>): Str =
+  if lines.isEmpty then ""
+  else lines.join("\n") + "\n"
+
+// ---- targets of links
+
+// The text of the open paragraph, after the targets at
+// its start are taken out and kept.
+fn withoutTargets(s: !State): Str =
+  let text = s.lines.join("\n")
+  var at = 0
+  while byteAt(text.bytes, at) == b'['
+    at = targetAt(!s, text, at) orelse break
+  text[at..].trimEnds
+
+fn trimEnds(s: Str): Str =
+  let bs = s.bytes
+  var from = 0
+  var end = bs.size
+  while from < end and isSpace(bs[from])
+    from += 1
+  while end > from and isSpace(bs[end - 1])
+    end -= 1
+  s[from..end]
+
+// Keeps the target `[label]: address "title"` at a
+// place, and gives where the next line starts.
+fn targetAt(s: !State, text: Str, at: Int): Int | none =
+  let bs = text.bytes
+  let after = labelEnd(bs, at)
+  if byteAt(bs, after) != b':' then exit none
+  let key = labelKey(text[at + 1..after - 1])
+  if key == "" then exit none
+  let from = skipGap(bs, after + 1)
+  let (to, end) = addressAt(text, from)
+  if end == from then exit none
+  let gap = skipGap(bs, end)
+  var title = ""
+  var stop = -1
+  if gap > end then
+    if toOption { titleAt(text, gap) } is Some((t, i)) then
+      let e = skipBlanks(bs, i)
+      if e >= bs.size or bs[e] == feed then
+        title = t
+        stop = e
+  if stop < 0 then
+    stop = skipBlanks(bs, end)
+    if stop < bs.size and bs[stop] != feed then exit none
+  if not s.refs.has(key) then
+    s.refs[key] = Target(to, title)
+  (stop + 1).smaller(bs.size)
