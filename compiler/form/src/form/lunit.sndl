@@ -1,0 +1,363 @@
+// compiler/form/src/form/lunit.sndl
+// The forms of core that make a nested unit:
+// lambdas, local functions, objects, handlers with
+// their clauses, generators under `for`, and the
+// providers of `with`. A nested unit stands after
+// the line that makes it; it captures what it reads
+// of the units around it.
+
+import sndl/check
+import sndl/check { Db, Ty, What, YRow }
+import sndl/core
+import sndl/core {
+  Expr, ExprKind, OpClause, Param, Pat, Stmt, StmtKind,
+}
+
+// ---- parameters ----
+
+/// The exits of a row as the exits of a
+/// unit, sorted by name, and whether it has
+/// a rest.
+pub fn lwUnitExits(lw: !LW, r: YRow): (List<FExit>, Bool) =
+  var names: List<Str> = []
+  for x in r.exits
+    if x.name != ".." and not names.has(x.name) then names .= push(x.name)
+  var out: List<FExit> = []
+  for n in names.sort
+    var t: Ty = YUnit
+    for x in r.exits
+      if x.name == n then
+        match x.ty
+          Some(xt) => t = xt
+          None => ()
+    out .= push(FExit(n, lwType(!lw, t), lwClass(lw.db, t)))
+  let rest = not r.exitRests.isEmpty
+    or r.rests.filter(v => not r.needRests.has(v)).size > 0
+  (out, rest)
+
+/// The parameters of the current unit, bound
+/// by their names; one with a pattern has a
+/// hidden name, and its pattern is tested
+/// after them all.
+pub fn lwParams(lw: !LW, ps: List<Param>): List<(Int, Pat)> =
+  var later: List<(Int, Pat)> = []
+  for p in ps
+    match p.pat
+      Some(pat) =>
+        let n = addParam(!lw.u, lwTemp(!lw, "$p"), lwType(!lw, p.ty),
+          lwClass(lw.db, p.ty))
+        lwBind(!lw, p.name, LwBind(false, n))
+        later .= push((n, pat))
+      None =>
+        if core.isSlotKind(p.kind) then
+          let n = addSlotParam(!lw.u, p.name, lwType(!lw, p.ty),
+            lwClass(lw.db, p.ty))
+          lwBind(!lw, p.name, LwBind(true, n))
+        else if p.name.startsWith("$type") then
+          // a descriptor: its type is the type
+          // variable it describes, its class a
+          // pointer
+          let n = addParam(!lw.u, p.name, lwType(!lw, p.ty), CPtr)
+          lwBind(!lw, p.name, LwBind(false, n))
+        else
+          let n = addParam(!lw.u, p.name, lwType(!lw, p.ty),
+            lwClass(lw.db, p.ty))
+          lwBind(!lw, p.name, LwBind(false, n))
+          // a given the checker left open is
+          // found by its text among these
+          if p.name.startsWith("$g") then
+            lwBind(!lw, "$need " + check.tyKey(lw.db, p.ty),
+              LwBind(false, n))
+  later
+
+/// Tests the patterns of parameters: a value
+/// that does not fit is a bug.
+pub fn lwTestParams(lw: !LW, later: List<(Int, Pat)>, at0: Int) =
+  let at = lwPos(lw, at0)
+  for (n, pat) in later
+    let bad = lwDropLabel(!lw, "F")
+    lwEmit(!lw, LJoin(bad, at))
+    lwTestPat(!lw, AVal(n), pat, bad)
+    let go = lwLabel(!lw, "L")
+    lwEnd(!lw, LJump(go, [], at))
+    lwStart(!lw, bad)
+    lwEnd(!lw, LFail("no case of the parameter fits \{}", Some(AVal(n)), at))
+    lwStart(!lw, go)
+
+/// Ends the body of a unit: its value goes
+/// to `done`.
+pub fn lwDone(lw: !LW, v: Atom, at0: Int) =
+  if not lw.open then return
+  let vals: List<Atom> =
+    if lw.u.cls == CUnit or v == unitLit() then [] else [v]
+  lwEnd(!lw, LJump(labelDone, vals, lwPos(lw, at0)))
+
+// The result and the row of a function type.
+fn lwFnParts(t: Ty): (Ty, YRow) =
+  match t
+    YFn(_, r, row, _, _) => (r, row)
+    YBlock(r, row, _, _) => (r, row)
+    _ => (YHole, check.emptyRow())
+
+// ---- lambdas ----
+
+/// A lambda: a unit, and a value of it.
+pub fn lwLambda(lw: !LW, e: Expr, ps: List<Param>, body: Expr,
+                braces: Bool): Atom =
+  let at = lwPos(lw, e.at)
+  let (rt, row) = lwFnParts(check.expand(lw.db, e.ty))
+  let (xs, rest) = lwUnitExits(!lw, row)
+  let un = reserveUnit(!lw.m)
+  let v = lwVal(!lw, lwTemp(!lw, "$s"), e.ty)
+  lwEmit(!lw, LBind(BTemp, v, VAtom(AUnit(un)), noExits(), at))
+  lwBegin(!lw, un, ULam, -1, "", lwTemp(!lw, "r"), lwType(!lw, rt),
+    lwClass(lw.db, rt), xs, rest, e.at)
+  let later = lwParams(!lw, ps)
+  if not braces then lw.rets .= push(LwRet(lw.uid, labelDone,
+    lw.regions.size))
+  lwTestParams(!lw, later, e.at)
+  let r = lwExpr(!lw, body)
+  lwDone(!lw, r, body.at)
+  if not braces then lw.rets = lw.rets.take(lw.rets.size - 1)
+  lwFinish(!lw)
+  AVal(v)
+
+// ---- local functions ----
+
+/// Consecutive local functions: each name is
+/// bound first, so that they see each other;
+/// then each `fun` line and its unit.
+pub fn lwFunGroup(lw: !LW, ss: List<Stmt>) =
+  var units: List<Int> = []
+  var vals: List<Int> = []
+  for s in ss
+    match s.kind
+      SFunc(name, ps, result, _) =>
+        let pts = ps.map(p => lwType(!lw, p.ty))
+        let ft = TFn(pts, lwType(!lw, result), [], false)
+        let v = lwValF(!lw, name, ft, CPtr)
+        lwBind(!lw, name, LwBind(false, v))
+        units .= push(reserveUnit(!lw.m))
+        vals .= push(v)
+      _ => ()
+  var i = 0
+  for s in ss
+    match s.kind
+      SFunc(name, ps, result, body) =>
+        let at = lwPos(lw, s.at)
+        lwEmit(!lw, LFun(vals[i], units[i], at))
+        lwBegin(!lw, units[i], UFn, -1, name, "done", lwType(!lw, result),
+          lwClass(lw.db, result), [], false, s.at)
+        let later = lwParams(!lw, ps)
+        lw.rets .= push(LwRet(lw.uid, labelDone, lw.regions.size))
+        lwTestParams(!lw, later, s.at)
+        let r = lwExpr(!lw, body)
+        lwDone(!lw, r, body.at)
+        lw.rets = lw.rets.take(lw.rets.size - 1)
+        lwFinish(!lw)
+        i += 1
+      _ => ()
+
+// ---- objects ----
+
+/// An object: a unit of its clauses, each a
+/// unit of its own.
+pub fn lwObject(lw: !LW, e: Expr, cs: List<OpClause>,
+                ds: List<core.Delegate>): Atom =
+  let at = lwPos(lw, e.at)
+  // a `resource E` answers the operations of E, and
+  // `close`, which core writes
+  let st = check.ownedInner(lw.db, check.expand(lw.db,
+    check.stripMarks(e.ty))).get orelse e.ty
+  let r = lwTyRef(lw.db, st)
+  if not ds.isEmpty and r < 0 then
+    return lwNb(!lw, "`delegate` in an object", e.at)
+  // the inner objects, worked out first
+  var inner: List<Str> = []
+  for d in ds
+    let a = lwExpr(!lw, d.value)
+    let n = match a
+      AVal(k) => k
+      _ => lwBindAtom(!lw, a, d.value.ty, d.value.at)
+    let name = lwTemp(!lw, "$inner")
+    lwBind(!lw, name, LwBind(false, n))
+    inner .= push(name)
+  let sym = if r >= 0 then lwSym(!lw, r) else -1
+  let un = reserveUnit(!lw.m)
+  let v = lwVal(!lw, lwTemp(!lw, "$s"), e.ty)
+  lwEmit(!lw, LBind(BTemp, v, VAtom(AUnit(un)), noExits(), at))
+  lwBegin(!lw, un, UObj, sym, "", "done", lwType(!lw, e.ty),
+    lwClass(lw.db, e.ty), [], false, e.at)
+  for c in cs
+    lwClause(!lw, c)
+  // `..inner`: a clause for each member not
+  // written, which calls the inner object's
+  var named = cs.map(c => c.name)
+  for (i, d) in ds.indexed
+    lwDelegate(!lw, r, st, inner[i], d, !named)
+  lwFinish(!lw)
+  if keepsState(lw, un, e.ty, cs, ds) then
+    lw.m.units[un].mods .= push("@state")
+  // a resource it captures moves into it, and its
+  // `close` closes it
+  if lwHolds(lw.db, e.ty) then
+    for c in lw.m.units[un].captures
+      if c.kind == CapVal then lwMoved(!lw, AVal(c.outer), e.at)
+  AVal(v)
+
+// Whether the object of unit `un` is a provider
+// that keeps state (State and borrowing, A provider
+// may keep state): an object of an effect type that
+// holds a `var`, or a value that is not plain. Its
+// unit is marked `@state`, and its calls take turns
+// when threads share it.
+fn keepsState(lw: LW, un: Int, t: Ty, cs: List<OpClause>,
+              ds: List<core.Delegate>): Bool =
+  if not check.isEffectTy(lw.db, check.expand(lw.db, t)) then return false
+  let u = lw.m.units[un]
+  if u.captures.any(c => c.kind == CapSlot) then return true
+  if ds.any(d => notPlain(lw.db, d.value.ty)) then return true
+  let names = u.captures.filter(c => c.kind == CapVal and c.inner >= 0
+    and c.inner < u.vals.size).map(c => u.vals[c.inner].name)
+  cs.any(c => usesNotPlain(lw.db, c.body, names))
+
+// Whether a type is unique or a resource. A borrow
+// is not the object's own.
+fn notPlain(db: Db, t: Ty): Bool =
+  match t
+    YBorrow(_) => false
+    YInOut(_)  => false
+    x          => check.kindOfTy(db, x, false) > 0
+
+// Whether an expression names one of `names` whose
+// type is not plain.
+fn usesNotPlain(db: Db, e: Expr, names: List<Str>): Bool =
+  match e.kind
+    ELocal(l, _) =>
+      if names.any(n => n == l.name or n == "$keep" + l.name)
+          and notPlain(db, e.ty) then return true
+    _ => ()
+  core.exprKids(e).any(x => usesNotPlain(db, x, names))
+
+// The last parameter of a clause of an object:
+// `self`, the object itself.
+fn lwSelfParam(lw: !LW, t: FType) =
+  let n = addParam(!lw.u, "self", t, CPtr)
+  lwBind(!lw, "self", LwBind(false, n))
+
+// The clauses of a delegate: for each member of
+// the type `r` that `named` does not have and the
+// type of the inner object does, a clause that calls the member of the inner
+// object with the same arguments, and with the
+// clause's own `self` when it asks for that.
+fn lwDelegate(lw: !LW, r: Int, ot: Ty, recvName: Str, d: core.Delegate,
+              named: !List<Str>) =
+  let rt0 = d.value.ty
+  let withSelf = d.withSelf
+  let at0 = d.value.at
+  let at = lwPos(lw, at0)
+  let te = lw.db.entries[r]
+  let names = te.tvars.filter(v => not v.rest).map(v => v.name)
+  let targs = match check.expand(lw.db, ot)
+    YNamed(_, a, _, _) => a
+    _ => []
+  // the inner object may be of another type: its own
+  // exits are those of the call
+  let from = lwTyRef(lw.db, check.ownedInner(lw.db, check.expand(lw.db,
+    check.stripMarks(rt0))).get orelse rt0)
+  for k in te.kids
+    let m = lw.db.entries[k]
+    if (m.what != WMember and m.what != WOp) or named.has(m.name) then
+      continue
+    let asked = if from == r or from < 0 then k
+      else memberOf(lw.db, from, m.name)
+    if asked < 0 then continue
+    named .= push(m.name)
+    let res0 = if m.hasResult then m.result else YUnit
+    let res = if names.size == targs.size then
+        check.subst(res0, names, targs)
+      else res0
+    let un = reserveUnit(!lw.m)
+    lwBegin(!lw, un, UClause, -1, m.name, lwTemp(!lw, "k"), lwType(!lw, res),
+      lwClass(lw.db, res), [], false, at0)
+    var args: List<FArg> = []
+    for (i, p) in m.params.indexed
+      let pt0 = if names.size == targs.size
+        then check.subst(p.ty, names, targs)
+        else p.ty
+      // a rest parameter is a list in a clause
+      let pt = if p.rest then core.listOfTyIn(lw.db, pt0) else pt0
+      let n = addParam(!lw.u, "$d{i}", lwType(!lw, pt), lwClass(lw.db, pt))
+      lwBind(!lw, "$d{i}", LwBind(false, n))
+      args .= push(FArg("", AVal(n)))
+    // the hidden arguments of a member with type
+    // variables of its own go on as they came
+    for h in core.hiddenOfMember(lw.db, k)
+      let ht = if h.own then YVar(h.tvar, false) else YHole
+      let n = addParam(!lw.u, h.name, lwType(!lw, ht), CPtr)
+      args .= push(FArg(h.name, AVal(n)))
+    lwSelfParam(!lw, lwType(!lw, ot))
+    if d.guard is Some(g) then
+      let _ = lwExpr(!lw, g)
+    var recv = lwLocal(!lw, recvName, rt0, at0)
+    if withSelf then
+      let me = lwLocal(!lw, "self", ot, at0)
+      recv = lwWithSelf(!lw, recv, me, rt0, at0)
+    let (xts, rest) = lwRowExits(!lw, lw.db.entries[asked].row)
+    let xs = lwCallExits(!lw, xts.map(x => x.name), rest)
+    var v = unitLit()
+    if lwIsUnit(lw.db, res) then
+      lwEmit(!lw, LBind(BDrop, -1, VDot(recv, m.name, args), xs, at))
+    else v = lwBindX(!lw, VDot(recv, m.name, args), xs, res, at0)
+    lwDone(!lw, v, at0)
+    lwFinish(!lw)
+
+// The member `name` of the type `r`, or -1.
+fn memberOf(db: Db, r: Int, name: Str): Int =
+  for k in db.entries[r].kids
+    let e = db.entries[k]
+    if (e.what == WMember or e.what == WOp) and e.name == name then return k
+  -1
+
+/// A clause of an object or a given: a unit
+/// inside the one being built.
+pub fn lwClause(lw: !LW, c: OpClause) =
+  let un = reserveUnit(!lw.m)
+  let sym = if c.op >= 0 then lwSym(!lw, c.op) else -1
+  let inObj = lw.u.kind == UObj
+  let selfTy = lw.u.result
+  lwBegin(!lw, un, UClause, sym, c.name, lwTemp(!lw, "k"),
+    lwType(!lw, c.body.ty), lwClass(lw.db, c.body.ty), [], false, c.body.at)
+  let later = lwParams(!lw, c.params)
+  if inObj then lwSelfParam(!lw, selfTy)
+  lw.rets .= push(LwRet(lw.uid, labelDone, lw.regions.size))
+  lwTestParams(!lw, later, c.body.at)
+  let r = lwExpr(!lw, c.body)
+  lwDone(!lw, r, c.body.at)
+  lw.rets = lw.rets.take(lw.rets.size - 1)
+  lwFinish(!lw)
+
+// ---- providers ----
+
+/// `with E = p` over what follows it: a
+/// provider for the rest of the block, taken
+/// off at the join after it.
+pub fn lwProvide(lw: !LW, e: Expr, eff: Ty, p: Expr, body: Expr): Atom =
+  let at = lwPos(lw, e.at)
+  let (j, v) = lwJoinLabel(!lw, "j", e.ty)
+  lwEmit(!lw, LJoin(j, at))
+  var a = lwExpr(!lw, p)
+  if not (a is AVal(_)) then
+    a = AVal(lwBindAtom(!lw, a, p.ty, p.at))
+  let r = lwTyRef(lw.db, eff)
+  lwEmit(!lw, LWith(if r >= 0 then lwSym(!lw, r) else -1, a, at))
+  let x = lwExpr(!lw, body)
+  lwGoto(!lw, j, x, e.ty, at)
+  lwStart(!lw, j)
+  v
+
+/// Binds an atom to a new temporary.
+pub fn lwBindAtom(lw: !LW, a: Atom, t: Ty, at: Int): Int =
+  let n = lwTmpVal(!lw, t)
+  lwEmit(!lw, LBind(BTemp, n, VAtom(a), noExits(), lwPos(lw, at)))
+  n

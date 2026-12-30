@@ -1,0 +1,161 @@
+// compiler/form/src/form/linout.sndl
+// An in-out argument whose words are not laid out as
+// the function wants them. A record of two fields and
+// a pair stand in a variable as two words, and a record
+// of three or four numbers as three or four; a function
+// with `x: !X` for a type variable `X`, and every
+// value of a function type, takes the address of one
+// word, which holds them in an object. An item of a
+// list and a field of an object are such a word
+// already, and the last step of the place says so.
+// Else the value goes into a tuple for the call:
+//   f(!u)
+// runs as
+//   var t = (u, 0)
+//   defer u = t.0
+//   f(!t.0)
+// so that a change is kept however the call ends. The
+// call may wait in an operation, or in a `yield`, and
+// other code may read or write `u` then. So the call
+// has a line `twin place u, place t.0` before it, when
+// another function has `u` too (lwTwins).
+
+import sndl/check
+import sndl/check { Db, Ty }
+import sndl/core
+import sndl/core { Arg, Callee, Expr, ExprKind, Pat, PatKind, Stmt, StmtKind }
+
+/// The last step of a place that is lent as the one
+/// word that holds its value.
+pub let boxStep: Str = "$box"
+
+/// The last step of a place of one word, an object of
+/// two, that is lent as the address of the two.
+pub let openStep: Str = "$open"
+
+fn classWords(c: FClass): Int =
+  match c
+    CUnit => 0
+    CPair(_, _) => 2
+    CWide(ps) => ps.size
+    _ => 1
+
+/// The words of the place that the k-th parameter of
+/// a callee takes the address of, or -1 when it is not
+/// in-out.
+pub fn lwInOutWords(lw: LW, callee: Callee, id: Int, k: Int): Int =
+  match callee
+    FValue(f) =>
+      match f.ty
+        YFn(ps, _, _, _, _) =>
+          if k >= 0 and k < ps.size and ps[k] is YInOut(_) then return 1
+          return -1
+        _ => return -1
+    _ => ()
+  if id < 0 or id >= lw.db.entries.size then return -1
+  let e = lw.db.entries[id]
+  if k < 0 or k >= e.params.size then return -1
+  // C takes the address that Sequent core made
+  if isForeign(lw.db, e) then return -1
+  if e.params[k].ty is YInOut(t) then classWords(lwClass(lw.db, t)) else -1
+
+/// The step after the path of a place of type `t`
+/// that is lent as `want` words, or "".
+pub fn lwLentStep(db: Db, t: Ty, want: Int): Str =
+  let have = classWords(lwClass(db, t))
+  if want == 1 and have != 1 then return boxStep
+  if want == 2 and have == 1 then return openStep
+  ""
+
+fn lwInt(db: Db): Ty =
+  YNamed(lwCoreType(db, "I64"), [], -1, check.emptyRow())
+
+/// The type of the tuple a value of type `t` goes in.
+pub fn lwBoxTy(db: Db, t: Ty): Ty = YTuple([t, lwInt(db)])
+
+// The slot that holds the words of `e` themselves: a
+// variable, or the one field of a record in one.
+fn wordsSlot(lw: LW, e: Expr): Bool =
+  match e.kind
+    ELocal(l, _) => l.kind == core.LSlot
+    EField(r, _) =>
+      lwClass(lw.db, r.ty) == lwClass(lw.db, e.ty) and wordsSlot(lw, r)
+    _ => false
+
+// `e = v`, for a place that `wordsSlot` knows.
+fn storeWords(lw: LW, e: Expr, v: Expr): Stmt =
+  match e.kind
+    ELocal(l, _) => Stmt(e.at, SAssign(l.name, v))
+    EField(r, name) =>
+      if name == "value" and lwIsRefined(lw.db, r.ty) then
+        return storeWords(lw, r, v)
+      storeWords(lw, r, Expr(e.at, r.ty, EUpdate(r, [(name, v)])))
+    _ => Stmt(e.at, SExpr(v))
+
+/// The call with each argument that goes in a tuple
+/// put there, or none when no argument does.
+pub fn lwTupled(lw: !LW, e: Expr, callee: Callee, id: Int, args: List<Arg>,
+                xs: List<Str>, rest: Bool): Option<Expr> =
+  var pre: List<Stmt> = []
+  var out: List<Arg> = []
+  for a in args
+    let k = match a.role
+      RParam(n) => n
+      RRecv => if callee is FValue(_) then -1 else 0
+      _ => -1
+    let want = lwInOutWords(lw, callee, id, k)
+    let v = a.value
+    if want != 1 or lwLentStep(lw.db, v.ty, want) == ""
+        or not wordsSlot(lw, v) then
+      out .= push(a)
+      continue
+    let name = lwTemp(!lw, "$b")
+    let ty = lwBoxTy(lw.db, v.ty)
+    let t = Expr(v.at, ty, ELocal(core.Local(name, core.LSlot, false), false))
+    let part = Expr(v.at, v.ty, EField(t, "0"))
+    let zero = Expr(v.at, lwInt(lw.db), ELit("int", "0"))
+    pre .= push(Stmt(v.at, SVar(name, ty, Expr(v.at, ty, ETuple([v, zero])))))
+    // read before the place is, whose value the store
+    // of a field of it may take
+    let was = lwTemp(!lw, backName)
+    pre .= push(Stmt(v.at, SDefer(Expr(v.at, YUnit, EBlock([
+      Stmt(v.at, SLet(Pat(v.at, v.ty, PName(was)), part)),
+      storeWords(lw, v, Expr(v.at, v.ty,
+        ELocal(core.Local(was, core.LLet, false), false))),
+      Stmt(v.at, SExpr(Expr(v.at, YUnit, EUnit)))])))))
+    lw.twinOf = lw.twinOf with [name: v]
+    out .= push(a with (value: part))
+  if pre.isEmpty then return None
+  let call = Expr(e.at, e.ty, ECall(callee, out, xs, rest))
+  Some(Expr(e.at, e.ty, EBlock(pre + [Stmt(e.at, SExpr(call))])))
+
+/// The line `twin` of an argument that is in a tuple.
+pub fn lwTwin(lw: !LW, a: Atom, at: Int) =
+  let (s, path) = match a
+    APlace(p) => (p.slot, p.path)
+    _ => return
+  if path.isEmpty or path[path.size - 1] != PField(boxStep) then return
+  let v = lw.twinOf.get(lw.u.slots[s].name) orelse return
+  let p = twinPlace(!lw, v) orelse return
+  lw.twins = lw.twins.add(lw.u.n)
+  lwEmit(!lw, LBind(BDrop, -1, VOp("twin", "",
+    [APlace(p), a]), noExits(), lwPos(lw, at)))
+
+/// Whether a unit is the cleanup of `lwTupled`, which
+/// gives the variable its value back.
+pub fn givesBack(u: FUnit): Bool =
+  u.kind == ULam and u.vals.any(v => v.name.startsWith(backName))
+
+let backName = "$back"
+
+// The place of a variable that `wordsSlot` knows.
+fn twinPlace(lw: !LW, e: Expr): Place | none =
+  match e.kind
+    EField(r, name) =>
+      let p = twinPlace(!lw, r)
+      p with (path: p.path.push(PField(name)))
+    ELocal(l, _) =>
+      let b = lwLookup(!lw, l.name).get
+      if not b.slot then exit none
+      Place(b.n, [])
+    _ => exit none

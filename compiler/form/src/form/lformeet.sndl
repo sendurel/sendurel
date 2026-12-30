@@ -1,0 +1,204 @@
+// compiler/form/src/form/lformeet.sndl
+// A `for` over a generator that has a part of a
+// variable in-out which the body of the `for` uses:
+//   for x in walk(!v.a)
+//     v = O(x, "new")
+// The generator waits with an address into the object
+// of `v`, and the body gives `v` another one, or that
+// one to another holder. Its place is the variable
+// itself, so such a loop is a handler, whose clause is
+// the body: native code notes the objects on the way to
+// the address and puts them back when the generator
+// goes on, as for a `handle` marked `lent` (lwMeets).
+// Any other loop runs the generator with no notes.
+
+import sndl/core
+import sndl/core { Expr, ExprKind, Pat }
+
+// The variables that a unit may use or lend, each by
+// the unit that makes it and its slot there; whether it
+// calls a function that is a parameter (`params`), or
+// one that is not known here (`other`).
+data Reach = (
+  slots: List<(Int, Int)> = [],
+  params: Bool = false,
+  other: Bool = false,
+  seen: List<Int> = [],
+)
+
+// The unit of number `n`, also one that is being built;
+// None for one that is not begun.
+fn lwUnitAt(lw: LW, n: Int): Option<FUnit> =
+  if n < 0 then return None
+  if lw.u.n == n then return Some(lw.u)
+  for b in lw.saved
+    if b.u.n == n then return Some(b.u)
+  if n < lw.m.units.size and lw.m.units[n].parent != -2 then
+    return Some(lw.m.units[n])
+  None
+
+/// The unit that makes slot `n` of the unit `un`, and
+/// the slot there: the captures are gone up.
+pub fn lwHome(lw: LW, un: Int, n: Int): (Int, Int) =
+  let Some(u) = lwUnitAt(lw, un) orelse return (un, n)
+  for c in u.captures
+    if c.kind == CapSlot and c.inner == n then
+      return lwHome(lw, u.parent, c.outer)
+  (un, n)
+
+// What the finished unit `un` lends in-out of the
+// variables outside of it (`lends`), or may use of
+// them, with the functions it calls.
+fn reachUnit(lw: LW, un: Int, lends: Bool, r: !Reach) =
+  if r.seen.has(un) then return
+  r.seen .= push(un)
+  let u = lw.m.units[un]
+  if u.parent == -2 then
+    // it is being built: a function that calls itself
+    r.other = true
+    return
+  // the unit and those inside it: each has a higher
+  // number than the one around it
+  var inside = Set([un])
+  for k in un..lw.m.units.size
+    let x = lw.m.units[k]
+    if k != un then
+      if not inside.has(x.parent) then continue
+      inside = inside.add(k)
+    if lends then
+      for b in x.blocks
+        for l in b.lines
+          for a in lineAtoms(l)
+            if a is APlace(Place(s, _)) then
+              if not isNumberClass(x.slots[s].cls) then
+                addHome(!r, lwHome(lw, k, s), inside)
+  for c in u.captures
+    if c.kind == CapSlot and not lends
+        and not isNumberClass(u.slots[c.inner].cls) then
+      addHome(!r, lwHome(lw, un, c.inner), inside)
+    if c.kind == CapVal then
+      let v = u.vals[c.inner]
+      if v.ty is TFn(_, _, _, _) or v.name.startsWith("resume") then
+        reachVal(lw, u.parent, c.outer, lends, !r)
+
+fn addHome(r: !Reach, h: (Int, Int), inside: Set<Int>) =
+  if not inside.has(h.0) and not r.slots.has(h) then r.slots .= push(h)
+
+// The same of the function that value `v` of the unit
+// `un` is.
+fn reachVal(lw: LW, un: Int, v: Int, lends: Bool, r: !Reach) =
+  let Some(u) = lwUnitAt(lw, un) orelse
+    r.other = true
+    return
+  if u.params.any(p => not p.isSlot and p.n == v) then
+    if u.vals[v].name.startsWith("resume") then r.other = true
+    else r.params = true
+    return
+  for c in u.captures
+    if c.kind == CapVal and c.inner == v then
+      return reachVal(lw, u.parent, c.outer, lends, !r)
+  var lines = if un == lw.u.n then lw.lines else []
+  for b in lw.saved
+    if b.u.n == un then lines = b.lines
+  for b in u.blocks
+    lines = lines + b.lines
+  for l in lines
+    match l
+      LFun(x, k, _) =>
+        if x == v then return reachUnit(lw, k, lends, !r)
+      LBind(_, x, VAtom(AUnit(k)), _, _) =>
+        if x == v then return reachUnit(lw, k, lends, !r)
+      LBind(_, x, VAtom(AVal(w)), _, _) =>
+        if x == v then return reachVal(lw, un, w, lends, !r)
+      _ => ()
+  r.other = true
+
+/// Whether the body of a `for` may use a variable of
+/// which the generator, the unit `un`, has a part
+/// in-out. A function that is a parameter uses none
+/// that this function can name (U10), but two
+/// parameters may use the same.
+pub fn lwForMeets(lw: !LW, un: Int, body: Expr, at: Int): Bool =
+  var us = Uses()
+  lwUsesOf(!lw, body, !us)
+  let here = lw.u.n
+  var b = Reach(other: lwResumes(body, false) > 0)
+  for v in us.names
+    reachVal(lw, here, v, false, !b)
+  for s in us.slots
+    addHome(!b, lwHome(lw, here, s), Set([]))
+  if b.slots.isEmpty and us.all.isEmpty and not b.params and not b.other then
+    return false
+  var g = Reach()
+  reachUnit(lw, un, true, !g)
+  let meets = g.other and (b.other or b.params or not b.slots.isEmpty)
+    or b.other and (g.params or not g.slots.isEmpty)
+    or g.params and b.params or g.slots.any(s => b.slots.has(s))
+  if meets and becomes(body) then
+    // it leaves the generator before its call, which
+    // the end of a clause does not
+    lwNotBuilt(!lw, "a `become` in a `for` whose body uses a variable that "
+      + "its generator has in-out", at)
+    return false
+  meets
+
+// Whether an expression has a `become` of its own
+// function.
+fn becomes(e: Expr): Bool =
+  match e.kind
+    EBecome(_) => true
+    ELambda(_, _, _) => false
+    _ => core.exprKids(e).any(becomes)
+
+/// Such a `for`: a handler of `yield` around the
+/// generator `g`, the unit `gn`, with the mode `for`.
+/// The body is the clause, a unit of its own. At its
+/// end the generator goes on; a way out of the body
+/// leaves the generator, whose cleanups run.
+pub fn lwForUnit(lw: !LW, p: Pat, g: Atom, gn: Int, body: Expr, at: Pos)
+    : Atom =
+  let jEnd = lwDropLabel(!lw, "j")
+  lwEmit(!lw, LJoin(jEnd, at))
+  let un = reserveUnit(!lw.m)
+  let c = lwValF(!lw, lwTemp(!lw, "$s"), TFn([], TUnit, [], false), CPtr)
+  lwEmit(!lw, LBind(BTemp, c, VAtom(AUnit(un)), noExits(), at))
+  let outer = lw.uid
+  let regions = lw.regions.size
+  lwBegin(!lw, un, ULam, -1, "", lwTemp(!lw, "r"), TUnit, CUnit, [], false,
+    body.at)
+  // the first parameter of a clause is its `resume`,
+  // which this one does not use
+  let _ = addParam(!lw.u, lwTemp(!lw, "$k"), TUnknown, CPtr)
+  let x = addParam(!lw.u, lwTemp(!lw, "$x"), lwType(!lw, p.ty),
+    lwClass(lw.db, p.ty))
+  lwForPat(!lw, p, x, at)
+  let cEnd = lwDropLabel(!lw, "c")
+  lwEmit(!lw, LJoin(cEnd, at))
+  lw.loops .= push(LwLoop(outer, jEnd, cEnd, regions, lw.uid,
+    lw.regions.size))
+  let _ = lwExpr(!lw, body)
+  if lw.open then lwEnd(!lw, LJump(cEnd, [], at))
+  lwStart(!lw, cEnd)
+  lwDone(!lw, unitLit(), body.at)
+  lwFinish(!lw)
+  var names: List<Str> = []
+  var rest = false
+  for n in [gn, un]
+    let u = lw.m.units[n]
+    if u.rest then rest = true
+    for e in u.exits
+      // a `break` or a `return` goes with the rest
+      if e.name.startsWith("$") then rest = true
+      else if not names.has(e.name) then names .= push(e.name)
+  let xs = lwCallExits(!lw, names, rest)
+  lw.loops = lw.loops.take(lw.loops.size - 1)
+  lwEmit(!lw, LBind(BDrop, -1, VOp("handle", "for " + yieldKey(lw),
+    [g, AVal(c)]), xs, at))
+  lwStart(!lw, jEnd)
+  unitLit()
+
+// The key of core's `yield`.
+fn yieldKey(lw: LW): Str =
+  for k in lw.db.entries[lwCoreType(lw.db, "Yield")].kids
+    if lw.db.entries[k].name == "yield" then return symKey(lw.keys[k])
+  "yield"

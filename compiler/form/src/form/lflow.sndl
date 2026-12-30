@@ -1,0 +1,732 @@
+// compiler/form/src/form/lflow.sndl
+// Conditions, `if`, patterns, `match`, loops and
+// `for` of core to the form. A pattern is tested
+// one constructor at a time: a switch whose last
+// arm goes to the label of what comes after (page
+// 08, choice 6). A construct with branches binds a
+// join label first and goes on there.
+
+import sndl/check
+import sndl/check { Ty, What }
+import sndl/core
+import sndl/core { Expr, ExprKind, Pat, PatView }
+
+// ---- conditions ----
+
+/// Lowers a condition to jumps: to `yes`
+/// when it holds, to `no` when not. A
+/// pattern of `is` binds its names on the
+/// way to `yes`.
+pub fn lwCond(lw: !LW, c: Expr, yes: Int, no: Int) =
+  match c.kind
+    EIs(v, p) =>
+      let a = lwExpr(!lw, v)
+      lwTestPat(!lw, a, p, no)
+      lwEnd(!lw, LJump(yes, [], lwPos(lw, c.at)))
+    ELogic(op, a, b) =>
+      let mid = lwLabel(!lw, "L")
+      if op == "and" then lwCond(!lw, a, mid, no)
+      else lwCond(!lw, a, yes, mid)
+      lwStart(!lw, mid)
+      lwCond(!lw, b, yes, no)
+    ENot(v) => lwCond(!lw, v, no, yes)
+    _ =>
+      let a = lwExpr(!lw, c)
+      lwEnd(!lw, LBr("", a, FTarget(yes, []), FTarget(no, []),
+        lwPos(lw, c.at)))
+
+/// A condition as a value: `true` or `false`
+/// given to a join.
+pub fn lwBoolOf(lw: !LW, e: Expr): Atom =
+  let (j, v) = lwJoinLabel(!lw, "j", e.ty)
+  let ly = lwLabel(!lw, "L")
+  let ln = lwLabel(!lw, "L")
+  let at = lwPos(lw, e.at)
+  lwEmit(!lw, LJoin(j, at))
+  lwCond(!lw, e, ly, ln)
+  lwStart(!lw, ly)
+  lwEnd(!lw, LJump(j, [boolLit(true)], at))
+  lwStart(!lw, ln)
+  lwEnd(!lw, LJump(j, [boolLit(false)], at))
+  lwStart(!lw, j)
+  v
+
+/// `if c then a else b`.
+pub fn lwIf(lw: !LW, e: Expr, c: Expr, y: Expr, n: Expr): Atom =
+  let (j, v) = lwJoinLabel(!lw, "j", e.ty)
+  let l1 = lwLabel(!lw, "L")
+  let l2 = lwLabel(!lw, "L")
+  let at = lwPos(lw, e.at)
+  lwEmit(!lw, LJoin(j, at))
+  lwCond(!lw, c, l1, l2)
+  lwStart(!lw, l1)
+  let v1 = lwExpr(!lw, y)
+  lwGoto(!lw, j, v1, e.ty, at)
+  lwStart(!lw, l2)
+  let v2 = lwExpr(!lw, n)
+  lwGoto(!lw, j, v2, e.ty, at)
+  lwStart(!lw, j)
+  v
+
+/// Jumps to a join with a value, when the
+/// block is open; a join of `()` takes none.
+pub fn lwGoto(lw: !LW, j: Int, v: Atom, t: Ty, at: Pos) =
+  if not lw.open then return
+  if lwIsUnit(lw.db, t) then lwEnd(!lw, LJump(j, [], at))
+  else if v == unitLit() then
+    // a branch with no value where one is
+    // expected, as a clause that assigns: its
+    // value is never read
+    let n = lwTmpVal(!lw, t)
+    lwEmit(!lw, LBind(BTemp, n, VOp("coerce", "", [v]), noExits(), at))
+    lwEnd(!lw, LJump(j, [AVal(n)], at))
+  else lwEnd(!lw, LJump(j, [v], at))
+
+// ---- patterns ----
+
+// A new value bound to a name of core. Each
+// alternative of a pattern binds the same names,
+// and a name of a unit names one value: inside
+// one the value is a temporary.
+fn lwBindName(lw: !LW, name: Str, t: Ty): Int =
+  let n = lwNameVal(!lw, name, t)
+  lwBind(!lw, name, LwBind(false, n))
+  n
+
+fn lwNameVal(lw: !LW, name: Str, t: Ty): Int =
+  let v = if lw.alts > 0 then lwTemp(!lw, "$p") else name
+  lwVal(!lw, v, t)
+
+// The symbol of a case of `Captured` by its name,
+// for a pattern on a captured value: `Done`, or an
+// exit's name with a capital.
+fn lwCapturedSym(lw: !LW, name: Str): Int =
+  let md = lw.db.mods[0]
+  addSym(!lw.m, Sym(SCase, md.pkg, md.name, name, "Captured"))
+
+/// Tests an atom against a pattern: on a
+/// mismatch a jump to `fail`; on a match the
+/// lines go on, with the names bound.
+pub fn lwTestPat(lw: !LW, a: Atom, p: Pat, fail: Int) =
+  lwTestAt(!lw, a, p, fail, "")
+
+// `path` is the place of the value in the match whose
+// arms share their calls (lshare.sndl), "" for none.
+fn lwTestAt(lw: !LW, a: Atom, p: Pat, fail: Int, path: Str) =
+  let at = lwPos(lw, p.at)
+  let pv = core.patView(p)
+  let tag = pv.tag
+  if tag == "wild" then return
+  if tag == "name" then
+    let n = lwBindName(!lw, pv.name, p.ty)
+    lwEmit(!lw, LBind(BLet, n, VAtom(a), noExits(), at))
+    return
+  if tag == "as" then
+    let n = lwBindName(!lw, pv.name, p.ty)
+    lwEmit(!lw, LBind(BLet, n, VAtom(a), noExits(), at))
+    lwTestAt(!lw, AVal(n), pv.kids[0], fail, path)
+    return
+  if tag == "lit" or tag == "str" then
+    let lit = if tag == "str" then Lit("str", pv.text)
+      else lwNumber(lw, pv.kind, pv.text, p.ty)
+    let ok = lwLabel(!lw, "L")
+    lwEnd(!lw, LSwitch("", a, [Arm(PLit(lit), FTarget(ok, [])),
+      Arm(PWild, FTarget(fail, []))], at))
+    lwStart(!lw, ok)
+    return
+  if tag == "case" then
+    lwCaseTest(!lw, a, p, pv, fail, path)
+    return
+  if tag == "view" or tag == "call" then
+    let key = lwCallKey(lw.db, pv, path)
+    let shared = key != ""
+      and (lw.shared.vals.has(key) or lw.shared.slots.has(key))
+    if shared then
+      lwResultTest(!lw, lwSharedCall(!lw, a, p, pv, key), p, pv, fail, key)
+    else if tag == "call" then lwCallTest(!lw, a, p, pv, fail, key)
+    else lwTestAt(!lw, lwViewCall(!lw, a, p, pv), pv.kids[0], fail, key)
+    return
+  if tag == "test" then
+    match (pv.given, pv.other)
+      (Some(ge), Some(oe)) =>
+        let g = lwExpr(!lw, ge)
+        let o = lwExpr(!lw, oe)
+        let args = if pv.swapped then [FArg("", o), FArg("", a)]
+          else [FArg("", a), FArg("", o)]
+        let x = lwBindV(!lw, VDot(g, pv.name, args), lwBoolTy(lw), p.at)
+        let ok = FTarget(lwLabel(!lw, "L"), [])
+        let no = FTarget(fail, [])
+        lwEnd(!lw, LBr("", x, if pv.want then ok else no,
+          if pv.want then no else ok, at))
+        lwStart(!lw, ok.label)
+      _ => lwNotBuilt(!lw, "a literal with no given", p.at)
+    return
+  if tag == "tuple" then
+    for (i, it) in pv.kids.indexed
+      let x = lwBindV(!lw, VField(a, "{i}"), it.ty, p.at)
+      lwTestAt(!lw, x, it, fail, lwBelow(path, ".{i}"))
+    return
+  if tag == "record" then
+    for it in pv.kids
+      let iv = core.patView(it)
+      if iv.tag == "field" then
+        let sub = iv.kids[0]
+        let x = lwBindV(!lw, lwFieldVal(!lw, a, p.ty, iv.name), sub.ty, it.at)
+        lwTestAt(!lw, x, sub, fail, lwBelow(path, "." + iv.name))
+      else lwTestAt(!lw, a, it, fail, path)
+    return
+  if tag == "field" then
+    let sub = pv.kids[0]
+    let x = lwBindV(!lw, VField(a, pv.name), sub.ty, p.at)
+    lwTestAt(!lw, x, sub, fail, lwBelow(path, "." + pv.name))
+    return
+  if tag == "range" then
+    lwRangeTest(!lw, a, p, pv, fail)
+    return
+  if tag == "list" then
+    lwListTest(!lw, a, p, pv, fail)
+    return
+  if tag == "cons" then
+    let intT = lwIntTy(lw)
+    let n = lwBindV(!lw, VOp("len", "", [a]), intT, p.at)
+    let c = lwBindV(!lw, VCmp("ge", intClass(), n, intLit(1)), lwBoolTy(lw),
+      p.at)
+    let ok = lwLabel(!lw, "L")
+    lwEnd(!lw, LBr("", c, FTarget(ok, []), FTarget(fail, []), at))
+    lwStart(!lw, ok)
+    let hp = pv.kids[0]
+    let h = lwBindV(!lw, VOp("index", "", [a, intLit(0)]), hp.ty, p.at)
+    lwTestPat(!lw, h, hp, fail)
+    let tl = lwBindV(!lw, VOp("slice", "", [a, intLit(1), n]), p.ty, p.at)
+    lwTestPat(!lw, tl, pv.kids[1], fail)
+    return
+  if tag == "alt" then
+    // the names all alternatives bind are the
+    // params of the label they go on at
+    let s = lwLabel(!lw, "L")
+    let names = lwPatNames(pv.kids[0])
+    var joined: List<Int> = []
+    for (name, ty) in names
+      let n = lwNameVal(!lw, name, ty)
+      lwParam(!lw, s, BLet, n)
+      joined .= push(n)
+    lw.alts += 1
+    for (i, alt) in pv.kids.indexed
+      if i + 1 < pv.kids.size then
+        let f = lwDropLabel(!lw, "F")
+        lwEmit(!lw, LJoin(f, at))
+        lwTestAt(!lw, a, alt, f, path)
+        lwEnd(!lw, LJump(s, lwBoundOf(lw, names), at))
+        lwStart(!lw, f)
+      else
+        lwTestAt(!lw, a, alt, fail, path)
+        lwEnd(!lw, LJump(s, lwBoundOf(lw, names), at))
+    lw.alts -= 1
+    lwStart(!lw, s)
+    for (i, (name, _)) in names.indexed
+      lwBind(!lw, name, LwBind(false, joined[i]))
+    return
+  lwNotBuilt(!lw, "core: " + pv.text, p.at)
+
+/// Whether a pattern takes every value, as the
+/// checker's `canFail` reads it.
+pub fn lwTakesAll(lw: LW, p: Pat): Bool =
+  let pv = core.patView(p)
+  let tag = pv.tag
+  if tag == "wild" or tag == "name" then return true
+  if tag == "case" then
+    // a data type of one case, which no later
+    // version of it adds to
+    if pv.entry < 0 then return false
+    let up = lw.db.entries[pv.entry].parent
+    if up < 0 then return false
+    let e = lw.db.entries[up]
+    if e.what != WData or e.kids.size != 1 or e.mods.has("open") then
+      return false
+  else if not ["as", "tuple", "record", "field"].has(tag) then return false
+  pv.kids.all(k => lwTakesAll(lw, k))
+
+// The names a pattern binds, with their types.
+fn lwPatNames(p: Pat): List<(Str, Ty)> =
+  let pv = core.patView(p)
+  if pv.tag == "name" then return [(pv.name, p.ty)]
+  // the alternatives of one bind the same names
+  if pv.tag == "alt" then return lwPatNames(pv.kids[0])
+  var out: List<(Str, Ty)> = []
+  if pv.tag == "as" then out .= push((pv.name, p.ty))
+  for k in pv.kids
+    out = out + lwPatNames(k)
+  match pv.rest
+    Some(r) => out = out + lwPatNames(r)
+    None => ()
+  out
+
+// The values of the names an alternative bound.
+fn lwBoundOf(lw: LW, names: List<(Str, Ty)>): List<Atom> =
+  var out: List<Atom> = []
+  for (name, _) in names
+    let b = lw.env.get(name) orelse LwBind(false, -1)
+    out .= push(if b.n < 0 then unitLit() else AVal(b.n))
+  out
+
+/// `Int` of the checker.
+pub fn lwIntTy(lw: LW): Ty = lwCoreNamed(lw, "Int")
+
+/// `Bool` of the checker.
+pub fn lwBoolTy(lw: LW): Ty = lwCoreNamed(lw, "Bool")
+
+/// A type of std/core with no arguments, as
+/// the checker has it.
+pub fn lwCoreNamed(lw: LW, name: Str): Ty =
+  let id = lwCoreType(lw.db, name)
+  if id < 0 then YHole else check.YNamed(id, [], -1, check.emptyRow())
+
+// `C(p, q)`: a switch on the case, then the parts
+// that are not names.
+fn lwCaseTest(lw: !LW, a: Atom, p: Pat, pv: PatView, fail: Int,
+              path: Str) =
+  let at = lwPos(lw, p.at)
+  let s = if pv.entry >= 0 then lwSym(!lw, pv.entry)
+    else lwCapturedSym(!lw, pv.name)
+  var parts: List<Int> = []
+  var later: List<(Atom, Pat, Str)> = []
+  for (i, sub) in pv.kids.indexed
+    let sv = core.patView(sub)
+    if sv.tag == "wild" then parts .= push(-1)
+    else if sv.tag == "name" then parts .= push(lwBindName(!lw, sv.name,
+      sub.ty))
+    else
+      let n = lwVal(!lw, lwTemp(!lw, "$p"), sub.ty)
+      parts .= push(n)
+      later .= push((AVal(n), sub, lwBelow(path, lwCaseStep(pv, i))))
+  let ok = lwLabel(!lw, "L")
+  lwEnd(!lw, LSwitch("", a, [Arm(PCase(s, parts), FTarget(ok, [])),
+    Arm(PWild, FTarget(fail, []))], at))
+  lwStart(!lw, ok)
+  for (x, sub, at2) in later
+    lwTestAt(!lw, x, sub, fail, at2)
+
+// A view: what the `view` of its given gives.
+fn lwViewCall(lw: !LW, a: Atom, p: Pat, pv: PatView): Atom =
+  match pv.given
+    Some(ge) =>
+      let g = lwExpr(!lw, ge)
+      lwBindV(!lw, VDot(g, "view", [FArg("", a)]), pv.kids[0].ty, p.at)
+    None =>
+      lwNotBuilt(!lw, "a view with no given", p.at)
+      unitLit()
+
+// The call of a function in a record pattern, with
+// the matched value bound to the name it reads. Each
+// exit of the call goes to `f`.
+fn lwPatCall(lw: !LW, a: Atom, p: Pat, pv: PatView, f: Int): Atom =
+  let n = lwBindName(!lw, pv.name, p.ty)
+  lwEmit(!lw, LBind(BTemp, n, VAtom(a), noExits(), lwPos(lw, p.at)))
+  let call = pv.given.get orelse return unitLit()
+  lw.frames .= push(LwFrame(lw.uid, true, [], [], f, lw.regions.size))
+  let x = lwExpr(!lw, call)
+  lw.frames = lw.frames.take(lw.frames.size - 1)
+  x
+
+// A function in a record pattern: its call, then the
+// pattern of what it gives. Each exit of the call goes
+// to `fail`.
+fn lwCallTest(lw: !LW, a: Atom, p: Pat, pv: PatView, fail: Int, key: Str) =
+  let at = lwPos(lw, p.at)
+  let f = lwDropLabel(!lw, "F")
+  lwEmit(!lw, LJoin(f, at))
+  let x = lwPatCall(!lw, a, p, pv, f)
+  lwTestAt(!lw, x, pv.kids[0], f, key)
+  let go = lwLabel(!lw, "L")
+  lwEnd(!lw, LJump(go, [], at))
+  lwStart(!lw, f)
+  lwEnd(!lw, LJump(fail, [], at))
+  lwStart(!lw, go)
+
+// The type of what is kept of a shared call: what it
+// gives, or an `Option` of it when it can exit.
+fn lwKeptTy(lw: LW, pv: PatView): Ty =
+  let t = pv.kids[0].ty
+  if pv.tag == "call" and lwCallExits(pv) then lwOptionTy(lw, t) else t
+
+fn lwOptionTy(lw: LW, t: Ty): Ty =
+  let id = lwCoreType(lw.db, "Option")
+  if id < 0 then YHole else check.YNamed(id, [t], -1, check.emptyRow())
+
+fn lwSome(lw: !LW, x: Atom, t: Ty, at: Int): Atom =
+  let s = lwOptionCase(!lw, "Some")
+  lwBindV(!lw, VMake(s, [x]), lwOptionTy(lw, t), at)
+
+fn lwNone(lw: !LW, t: Ty, at: Int): Atom =
+  let s = lwOptionCase(!lw, "None")
+  lwBindV(!lw, VMake(s, []), lwOptionTy(lw, t), at)
+
+// A shared call is made: what is kept of it.
+fn lwKeptCall(lw: !LW, a: Atom, p: Pat, pv: PatView): Atom =
+  if pv.tag == "view" then return lwViewCall(!lw, a, p, pv)
+  if not lwCallExits(pv) then return lwPatCall(!lw, a, p, pv, -1)
+  let at = lwPos(lw, p.at)
+  let t = pv.kids[0].ty
+  let ot = lwOptionTy(lw, t)
+  let (j, v) = lwJoinLabel(!lw, "j", ot)
+  lwEmit(!lw, LJoin(j, at))
+  let f = lwDropLabel(!lw, "F")
+  lwEmit(!lw, LJoin(f, at))
+  let x = lwPatCall(!lw, a, p, pv, f)
+  let some = lwSome(!lw, x, t, p.at)
+  lwGoto(!lw, j, some, ot, at)
+  lwStart(!lw, f)
+  let none = lwNone(!lw, t, p.at)
+  lwGoto(!lw, j, none, ot, at)
+  lwStart(!lw, j)
+  v
+
+// What is kept of a shared call, made here when no arm
+// before has made it.
+fn lwSharedCall(lw: !LW, a: Atom, p: Pat, pv: PatView, key: Str): Atom =
+  if lw.shared.vals.has(key) then return lw.shared.vals[key]
+  let s = lw.shared.slots.get(key) orelse return unitLit()
+  let at = lwPos(lw, p.at)
+  let t = lwKeptTy(lw, pv)
+  let (j, v) = lwJoinLabel(!lw, "j", t)
+  lwEmit(!lw, LJoin(j, at))
+  let cur = lwBindV(!lw, VLoad(s), lwOptionTy(lw, t), p.at)
+  let had = lwVal(!lw, lwTemp(!lw, "$p"), t)
+  let first = lwLabel(!lw, "L")
+  let again = lwLabel(!lw, "L")
+  lwEnd(!lw, LSwitch("", cur,
+    [Arm(PCase(lwOptionCase(!lw, "Some"), [had]), FTarget(again, [])),
+      Arm(PWild, FTarget(first, []))], at))
+  lwStart(!lw, again)
+  lwGoto(!lw, j, AVal(had), t, at)
+  lwStart(!lw, first)
+  let x = lwKeptCall(!lw, a, p, pv)
+  let some = lwSome(!lw, x, t, p.at)
+  lwEmit(!lw, LStore(s, some, at))
+  lwGoto(!lw, j, x, t, at)
+  lwStart(!lw, j)
+  v
+
+// The pattern of a shared call, on what is kept of it.
+fn lwResultTest(lw: !LW, x: Atom, p: Pat, pv: PatView, fail: Int,
+                key: Str) =
+  let sub = pv.kids[0]
+  if pv.tag != "call" or not lwCallExits(pv) then
+    return lwTestAt(!lw, x, sub, fail, key)
+  let at = lwPos(lw, p.at)
+  let n = lwVal(!lw, lwTemp(!lw, "$p"), sub.ty)
+  let ok = lwLabel(!lw, "L")
+  lwEnd(!lw, LSwitch("", x,
+    [Arm(PCase(lwOptionCase(!lw, "Some"), [n]), FTarget(ok, [])),
+      Arm(PWild, FTarget(fail, []))], at))
+  lwStart(!lw, ok)
+  lwTestAt(!lw, AVal(n), sub, fail, key)
+
+// Makes the calls `keys` of a pattern, which nothing
+// that fails stands before, and notes their values.
+fn lwFront(lw: !LW, a: Atom, p: Pat, path: Str, keys: List<Str>) =
+  let pv = core.patView(p)
+  let tag = pv.tag
+  if tag == "view" or tag == "call" then
+    let key = lwCallKey(lw.db, pv, path)
+    if key == "" then return
+    if keys.has(key) and not lw.shared.vals.has(key) then
+      let x = lwKeptCall(!lw, a, p, pv)
+      lw.shared.vals = lw.shared.vals with [key: x]
+    let x = lw.shared.vals.get(key) orelse return
+    if tag == "call" and lwCallExits(pv) then return
+    return lwFront(!lw, x, pv.kids[0], key, keys)
+  let under = keys.any(k => k.startsWith(path))
+  if not under or not ["as", "record", "field", "tuple"].has(tag) then return
+  for (i, (k, at)) in lwPartsAt(lw.db, p, path).indexed
+    let x = if tag == "field" then
+        lwBindV(!lw, lwFieldVal(!lw, a, p.ty, pv.name), k.ty, p.at)
+      else if tag == "tuple" then
+        lwBindV(!lw, VField(a, "{i}"), k.ty, p.at)
+      else a
+    lwFront(!lw, x, k, at, keys)
+
+fn lwRangeTest(lw: !LW, a: Atom, p: Pat, pv: PatView, fail: Int) =
+  let at = lwPos(lw, p.at)
+  let c = lwClass(lw.db, p.ty)
+  let lo = lwPatLit(pv.kids[0])
+  let hi = lwPatLit(pv.kids[1])
+  let c1 = lwBindV(!lw, VCmp("ge", c, a, lo), lwBoolTy(lw), p.at)
+  let ok1 = lwLabel(!lw, "L")
+  lwEnd(!lw, LBr("", c1, FTarget(ok1, []), FTarget(fail, []), at))
+  lwStart(!lw, ok1)
+  let w = if pv.kind == "..=" then "le" else "lt"
+  let c2 = lwBindV(!lw, VCmp(w, c, a, hi), lwBoolTy(lw), p.at)
+  let ok2 = lwLabel(!lw, "L")
+  lwEnd(!lw, LBr("", c2, FTarget(ok2, []), FTarget(fail, []), at))
+  lwStart(!lw, ok2)
+
+// The literal of a pattern that is one.
+fn lwPatLit(p: Pat): Atom =
+  let pv = core.patView(p)
+  if pv.tag == "lit" then return ALit(Lit(pv.kind, pv.text))
+  if pv.tag == "str" then return ALit(Lit("str", pv.text))
+  ALit(Lit("none", "none"))
+
+fn lwListTest(lw: !LW, a: Atom, p: Pat, pv: PatView, fail: Int) =
+  let at = lwPos(lw, p.at)
+  let items = pv.kids
+  let intT = lwIntTy(lw)
+  let n = lwBindV(!lw, VOp("len", "", [a]), intT, p.at)
+  let hasRest = pv.rest is Some(_)
+  let w = if hasRest then "ge" else "eq"
+  let c = lwBindV(!lw, VCmp(w, intClass(), n, intLit(items.size)),
+    lwBoolTy(lw), p.at)
+  let ok = lwLabel(!lw, "L")
+  lwEnd(!lw, LBr("", c, FTarget(ok, []), FTarget(fail, []), at))
+  lwStart(!lw, ok)
+  // the items after the rest count from the end
+  let before = items.size - pv.after
+  for (i, it) in items.indexed
+    let k = if i < before then intLit(i)
+      else lwBindV(!lw, VArith("sub", intClass(), [n, intLit(items.size - i)]),
+        intT, p.at)
+    let x = lwBindV(!lw, VOp("index", "", [a, k]), it.ty, p.at)
+    lwTestPat(!lw, x, it, fail)
+  match pv.rest
+    Some(r) =>
+      if core.patView(r).tag != "wild" then
+        let end = if pv.after == 0 then n
+          else lwBindV(!lw, VArith("sub", intClass(), [n, intLit(pv.after)]),
+            intT, p.at)
+        let tl = lwBindV(!lw, VOp("slice", "", [a, intLit(before), end]),
+          p.ty, p.at)
+        lwTestPat(!lw, tl, r, fail)
+    None => ()
+
+// Whether an arm can go in a switch with others:
+// a case whose parts are names or `_`, a name, `_`,
+// or a literal, with no guard.
+fn lwSimpleArm(p: Pat): Bool =
+  let pv = core.patView(p)
+  if pv.tag == "wild" or pv.tag == "name" or pv.tag == "lit"
+      or pv.tag == "str" then return true
+  if pv.tag != "case" or pv.entry < 0 then return false
+  for k in pv.kids
+    let t = core.patView(k).tag
+    if t != "wild" and t != "name" then return false
+  true
+
+/// `match s` and its arms.
+pub fn lwMatch(lw: !LW, e: Expr): Atom =
+  match e.kind
+    EMatch(s, arms) =>
+      let a = lwExpr(!lw, s)
+      return lwArms(!lw, e, a, arms)
+    _ => return unitLit()
+
+fn lwArms(lw: !LW, e: Expr, a: Atom, arms: List<core.Arm>): Atom =
+  let at = lwPos(lw, e.at)
+  let (j, v) = lwJoinLabel(!lw, "j", e.ty)
+  lwEmit(!lw, LJoin(j, at))
+  // what the calls in the patterns give, once each
+  lw.nmatch += 1
+  let path = "m{lw.nmatch}"
+  let (front, kept) = lwSharedKeys(lw.db, arms.map(m => m.pat), path)
+  let calls: List<(PatView, Str)> = if kept.isEmpty then []
+    else arms.flatMap(m => lwCallsAt(lw.db, m.pat, path))
+  for (m, k) in calls
+    if kept.has(k) and not lw.shared.slots.has(k) then
+      let t = lwKeptTy(lw, m)
+      let none = lwNone(!lw, t, e.at)
+      let ot = lwOptionTy(lw, t)
+      let n = addSlot(!lw.u, lwTemp(!lw, "$p"), lwType(!lw, ot),
+        lwClass(lw.db, ot))
+      lwEmit(!lw, LSlot(n, none, at))
+      lw.shared.slots = lw.shared.slots with [k: n]
+  var i = 0
+  var covered = false
+  while i < arms.size and not covered
+    if arms[i].guard is None and lwSimpleArm(arms[i].pat) then
+      var sarms: List<Arm> = []
+      var bodies: List<(Int, Int)> = []
+      var all = false
+      var g = i
+      while (g < arms.size and not all and arms[g].guard is None
+          and lwSimpleArm(arms[g].pat))
+        let p = arms[g].pat
+        let pv = core.patView(p)
+        let l = lwLabel(!lw, "L")
+        if pv.tag == "case" then
+          let sy = lwSym(!lw, pv.entry)
+          var parts: List<Int> = []
+          for k in pv.kids
+            let kv = core.patView(k)
+            if kv.tag == "name" then parts .= push(lwBindName(!lw, kv.name,
+              k.ty))
+            else parts .= push(-1)
+          sarms .= push(Arm(PCase(sy, parts), FTarget(l, [])))
+        else if pv.tag == "name" then
+          sarms .= push(Arm(PBind(lwBindName(!lw, pv.name, p.ty)),
+            FTarget(l, [])))
+          all = true
+        else if pv.tag == "wild" then
+          sarms .= push(Arm(PWild, FTarget(l, [])))
+          all = true
+        else
+          sarms .= push(Arm(PLit(lwPatLitOf(lw, pv, p.ty)), FTarget(l, [])))
+        bodies .= push((l, g))
+        g += 1
+      var f = -1
+      if not all then
+        f = lwDropLabel(!lw, "F")
+        lwEmit(!lw, LJoin(f, at))
+        sarms .= push(Arm(PWild, FTarget(f, [])))
+      lwEnd(!lw, LSwitch("", a, sarms, at))
+      for (l, k) in bodies
+        lwStart(!lw, l)
+        let r = lwExpr(!lw, arms[k].body)
+        lwGoto(!lw, j, r, e.ty, lwPos(lw, arms[k].body.at))
+      if all then covered = true
+      else lwStart(!lw, f)
+      i = g
+      continue
+    // an arm that can fail after its case fits
+    let arm = arms[i]
+    if not front[i].isEmpty then lwFront(!lw, a, arm.pat, path, front[i])
+    let f = lwDropLabel(!lw, "F")
+    lwEmit(!lw, LJoin(f, at))
+    lwTestAt(!lw, a, arm.pat, f, path)
+    match arm.guard
+      Some(gd) =>
+        let lg = lwLabel(!lw, "L")
+        let ga = lwExpr(!lw, gd)
+        lwEnd(!lw, LBr("guard", ga, FTarget(lg, []), FTarget(f, []),
+          lwPos(lw, gd.at)))
+        lwStart(!lw, lg)
+      None => ()
+    let r = lwExpr(!lw, arm.body)
+    lwGoto(!lw, j, r, e.ty, lwPos(lw, arm.body.at))
+    lwStart(!lw, f)
+    i += 1
+  if not covered and lw.open then
+    lwEnd(!lw, LFail("no case of the match fits \{}", Some(a), at))
+  lwStart(!lw, j)
+  v
+
+fn lwPatLitOf(lw: LW, pv: PatView, t: Ty): Lit =
+  if pv.tag == "str" then Lit("str", pv.text)
+  else lwNumber(lw, pv.kind, pv.text, t)
+
+// ---- loops ----
+
+/// `loop` (no condition) and `while c`.
+pub fn lwWhile(lw: !LW, cond: Option<Expr>, body: Expr, at0: Int): Atom =
+  let at = lwPos(lw, at0)
+  let jEnd = lwDropLabel(!lw, "j")
+  lwEmit(!lw, LJoin(jEnd, at))
+  let c = lwLabel(!lw, "c")
+  lwEnd(!lw, LLoop(c, [], at))
+  lwStart(!lw, c)
+  match cond
+    Some(x) =>
+      let l = lwLabel(!lw, "L")
+      lwCond(!lw, x, l, jEnd)
+      lwStart(!lw, l)
+    None => ()
+  lw.loops .= push(LwLoop(lw.uid, jEnd, c, lw.regions.size, lw.uid,
+    lw.regions.size))
+  let _ = lwExpr(!lw, body)
+  lw.loops = lw.loops.take(lw.loops.size - 1)
+  if lw.open then lwEnd(!lw, LJump(c, [], at))
+  lwStart(!lw, jEnd)
+  unitLit()
+
+/// Whether a type is a collection that `for`
+/// walks itself: a list, a map, a set, a
+/// range, a text, bytes, an array.
+pub fn lwWalksItself(lw: LW, t: Ty): Bool =
+  if lwIsArrayTy(lw.db, t) then return true
+  let r = lwTyRef(lw.db, t)
+  if r < 0 then return false
+  let e = lw.db.entries[r]
+  e.module == 0 and ["List", "Map", "Set", "Range", "Str",
+    "Bytes"].has(e.name)
+
+/// `for p in s`: over a collection the
+/// machine walks, or over a generator.
+pub fn lwFor(lw: !LW, e: Expr, p: Pat, s: Expr, walk: Option<Expr>,
+             body: Expr): Atom =
+  match walk
+    None => return lwForGen(!lw, e, p, s, None, body)
+    Some(w) =>
+      if not lwWalksItself(lw, s.ty) then
+        return lwForGen(!lw, e, p, s, Some(w), body)
+  let src = lwExpr(!lw, s)
+  let at = lwPos(lw, e.at)
+  let jEnd = lwDropLabel(!lw, "j")
+  lwEmit(!lw, LJoin(jEnd, at))
+  let c = lwLabel(!lw, "c")
+  lwEnd(!lw, LFor(c, src, jEnd, [], noExits(), at))
+  lwForBody(!lw, c, p, jEnd, body, at)
+  lwStart(!lw, jEnd)
+  unitLit()
+
+/// Tests the pattern of a `for` on the element `n`.
+pub fn lwForPat(lw: !LW, p: Pat, n: Int, at: Pos) =
+  let tag = core.patView(p).tag
+  if tag == "name" or tag == "wild" then
+    return lwTestPat(!lw, AVal(n), p, -1)
+  let bad = lwDropLabel(!lw, "F")
+  lwEmit(!lw, LJoin(bad, at))
+  lwTestPat(!lw, AVal(n), p, bad)
+  let go = lwLabel(!lw, "L")
+  lwEnd(!lw, LJump(go, [], at))
+  lwStart(!lw, bad)
+  lwEnd(!lw, LFail("no case of the pattern of `for` fits \{}",
+    Some(AVal(n)), at))
+  lwStart(!lw, go)
+
+/// The body of a `for`: the element, its
+/// pattern, the body, and the next round.
+pub fn lwForBody(lw: !LW, c: Int, p: Pat, jEnd: Int, body: Expr, at: Pos) =
+  let pv = core.patView(p)
+  if pv.tag == "name" then
+    let n = lwBindName(!lw, pv.name, p.ty)
+    lwParam(!lw, c, BLet, n)
+    lwStart(!lw, c)
+  else if pv.tag == "wild" then
+    // an element with a count has a name, so that
+    // the count is given back, and so has a pair,
+    // which a generator gives in a box
+    let ec = lwClass(lw.db, p.ty)
+    if isCounted(ec) or ec is CPair(_, _) then
+      let n = lwVal(!lw, lwTemp(!lw, "$x"), p.ty)
+      lwParam(!lw, c, BTemp, n)
+    else lwParam(!lw, c, BDrop, -1)
+    lwStart(!lw, c)
+  else
+    let n = lwVal(!lw, lwTemp(!lw, "$x"), p.ty)
+    lwParam(!lw, c, BTemp, n)
+    lwStart(!lw, c)
+    lwForPat(!lw, p, n, at)
+  lw.loops .= push(LwLoop(lw.uid, jEnd, c, lw.regions.size, lw.uid,
+    lw.regions.size))
+  let _ = lwExpr(!lw, body)
+  lw.loops = lw.loops.take(lw.loops.size - 1)
+  if lw.open then lwEnd(!lw, LJump(c, [], at))
+
+/// `break` and `continue`: the cleanups of
+/// the regions left, then the jump.
+pub fn lwBreak(lw: !LW, isBreak: Bool, at: Int) =
+  if lw.loops.isEmpty then
+    lwNotBuilt(!lw, "`break` or `continue` out of a lambda", at)
+    return
+  let lp = lw.loops[lw.loops.size - 1]
+  let uid = if isBreak then lp.uid else lp.cuid
+  let regions = if isBreak then lp.regions else lp.cregions
+  if uid != lw.uid then
+    // a block in braces: it leaves the loop around
+    let target = if isBreak then lp.brk else lp.cont
+    let name = lwJumpName(lw, if isBreak then "$break" else "$continue",
+      uid, target)
+    lwOuterExit(!lw, LwOuter(uid, name, target, regions, false), unitLit(),
+      at)
+    return
+  lwCleanupsTo(!lw, regions, unitLit())
+  lwEnd(!lw, LJump(if isBreak then lp.brk else lp.cont, [], lwPos(lw, at)))
