@@ -419,7 +419,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-275 | `assign_after_lend.sndl` | In `x.f = g(!x)` the right side runs first and both changes hold |
 | T-078 | `borrow.sndl` | A borrow with &, and a slice of a buffer |
 | T-1362 | `borrow_with_a_name.sndl` | `let c = &place` names a borrow, which holds its place until its last use |
-| T-1360 | `call_other_fields.sndl` | A lambda, a block or a local function of a call uses the fields that the call does not hold |
+| T-1430 | `call_other_fields.sndl` | A lambda, a block or a local function of a call uses the fields that the call does not hold |
 | T-520 | `capture_resource.sndl` | A resource that an object of a resource type captures moves into the object: the function that made it no longer closes it, and the object's `close` does, once. The parts of a tuple bound with `use` are each a binding of their own |
 | T-074 | `cleanup_bug.sndl` | A bug inside one cleanup does not stop the others |
 | T-272 | `cleanup_effect.sndl` | An effect operation in cleanup: resumed once, and not resumed |
@@ -434,7 +434,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-079 | `in_out.sndl` | Pop through an in-out argument and through a dot call |
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
 | T-1272 | `in_out_order.sndl` | The order of a change in-out, and two places of one variable |
-| T-1356 | `in_out_same_item.sndl` | Two in-out arguments that are one item of a collection: a bug at the call when the item is not plain |
+| T-1426 | `in_out_same_item.sndl` | Two in-out arguments that are one item of a collection: a bug at the call when the item is not plain |
 | T-1364 | `index_lends.sndl` | `Index` lends its collection, so a unique type takes `s[i]` |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
 | T-077 | `object_var.sndl` | A counter object that captures a var |
@@ -445,7 +445,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1274 | `provider_state.sndl` | A provider that keeps state: a block that may only exit, and turns |
 | T-075 | `return_resource.sndl` | A function hands an open resource to its caller |
 | T-082 | `shared_weak.sndl` | A Shared cell, same on two handles, and a Weak reference that goes empty |
-| T-1359 | `slice_holds_array.sndl` | A slice with a name holds its array until its last use: what stays free meanwhile, and after it |
+| T-1429 | `slice_holds_array.sndl` | A slice with a name holds its array until its last use: what stays free meanwhile, and after it |
 | T-1013 | `two_fields.sndl` | One call changes a field and reads another field of the record |
 | T-1275 | `unique_flow.sndl` | What lends a unique value and what moves it |
 | T-1412 | `use_in_a_branch.sndl` | A `use` in one branch that is closed by hand: the way that does not open the resource releases nothing |
@@ -455,6 +455,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-076 | `var_assign.sndl` | Var, += and .= |
 | T-816 | `weak_in_loop.sndl` | What is read after a loop is held while the loop runs, so a Weak read in its body still finds it |
 | T-622 | `weak_reach.sndl` | What keeps the target of a Weak reference alive: a closure, a field, a map, a caller, a task |
+| T-1366 | `yield_unique.sndl` | A generator gives a unique value away with `yield` |
 
 ### `samples`
 
@@ -949,7 +950,7 @@ Each breaks one rule, which its text names.
 | T-1157 | `call_no_prelude/` | `*` from a module of another package with no prelude |
 | T-1158 | `call_not_imported/` | A function of another module is imported before a dot call |
 | T-1159 | `call_private/` | A private function is not found through the type from outside |
-| T-1361 | `call_same_place.sndl` | A lambda or a local function of a call does not use the place that the call holds, a part of it or what holds it |
+| T-1431 | `call_same_place.sndl` | A lambda or a local function of a call does not use the place that the call holds, a part of it or what holds it |
 | T-944 | `capture_case_missing.sndl` | A `match` of a captured value has no arm for an exit |
 | T-1160 | `captured_case_built.sndl` | A case of a captured value is not built by hand |
 | T-1161 | `case_name_small.sndl` | A case whose name starts with a small letter |
@@ -1063,7 +1064,7 @@ Each breaks one rule, which its text names.
 | T-1186 | `in_out_into_rest.sndl` | A rest parameter takes no variable by `!` |
 | T-842 | `in_out_no_mark.sndl` | A call that leaves out the `!` of an in-out argument |
 | T-875 | `in_out_no_place.sndl` | An in-out argument that is no `var` |
-| T-1357 | `in_out_place_twice.sndl` | One field is not passed in-out twice in one call, nor a list with one of its items |
+| T-1427 | `in_out_place_twice.sndl` | One field is not passed in-out twice in one call, nor a list with one of its items |
 | T-888 | `in_out_to_its_user.sndl` | A list is passed in-out to a local function that uses it by its name |
 | T-882 | `in_out_twice.sndl` | A variable is passed in-out twice in one call |
 | T-1365 | `index_keeps_collection.sndl` | The operation of `Index` is lent its collection, and cannot keep it |
@@ -1260,7 +1261,7 @@ Each breaks one rule, which its text names.
 | T-462 | `shape_no_block.sndl` | `shape<T>` outside a `derive` and a `comptime` block |
 | T-1212 | `shared_no_eq.sndl` | `Shared` has no `Eq` |
 | T-619 | `shared_update_waits.sndl` | The function given to `update` of a `Shared` waits |
-| T-1358 | `slice_array_replaced.sndl` | The array of a slice with a name gets no new value, and is not passed in-out, while the slice is still used |
+| T-1428 | `slice_array_replaced.sndl` | The array of a slice with a name gets no new value, and is not passed in-out, while the slice is still used |
 | T-841 | `slice_for_array.sndl` | A slice where an `Array` or `Bytes` is made or taken |
 | T-840 | `slice_for_list.sndl` | A slice where a `List` is expected |
 | T-872 | `slice_in_list.sndl` | A slice is stored in a list |
