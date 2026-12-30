@@ -30,7 +30,7 @@ Core is one package of several modules. Each has a page.
 | [seq](docs/seq.md) | `Seq`, `Each`, `Yield`, the functions that walk |
 | [compare](docs/compare.md) | `Eq`, `Ord`, `Hash`, `Show`, `Monoid` |
 | [keypath](docs/keypath.md) | `KeyPath` |
-| [control](docs/control.md) | `timeout`, `shield`, `lazy`, `assert` |
+| [control](docs/control.md) | `timeout`, `shield`, `lazy`, `assert`, `swap`, `exchange` |
 | [handler](docs/handler.md) | `Call`, `Op`, `Answer`, `Effect`, `answering`: one handler over a whole effect |
 | [time](docs/time.md) | `Instant`, `Duration`, `Clock` |
 | [task](docs/task.md) | `spawn`, `Shared`, `Weak`, `greenThreads`, `threadPool`, `deterministic`, `clock` |
