@@ -1,0 +1,1024 @@
+// compiler/runtime/src/runtime/lock.sndl
+// The locks that threads take: of a `Shared` cell,
+// of a provider that keeps state, and of a value
+// that is made once.
+//
+// A lock is a word: 0, or the thread that holds it
+// (its words of small blocks). It stands at + 24 of
+// what it guards. A compare and store takes it. The
+// wait for another thread is `sndl_pause` at first,
+// then a short sleep that grows to a millisecond.
+//
+// What a thread holds is a list of records, the last
+// first, at word 2024 of the thread's words. Each
+// names the frame that took it. When a bug or the
+// walk of an exit passes that frame, the record is
+// taken off and what it holds is given back
+// (rtHeldLeave, from walk.sndl).
+//
+// A task that waits holds no lock: `switchOut` of
+// sched.sndl gives the locks back and takes them
+// again after the wait, in the order they were
+// taken. So a wait never holds up another thread,
+// and the state may change during it, as it may on
+// one thread.
+//
+// On a program with one thread nothing here runs,
+// but the once of a module value, a default provider
+// and a `lazy`.
+
+extern "C"
+  fn sndl_cross_globals()
+
+// Words of a thread: the records, the lock it waits
+// for or 0, and how many waits it began.
+fn heldAt(): Int = sndl_heap_words() + 2024
+fn waitsAt(): Int = 2016
+fn waitNoAt(): Int = 2008
+
+// ---- a lock
+
+fn owner(c: Int): Int = sndl_atomic_load(c + 24)
+
+/// Whether this thread holds the lock of `c`.
+pub fn rtLockMine(c: Int): Bool = owner(c) == sndl_heap_words()
+
+/// Takes the lock of `c`, which this thread does not
+/// hold.
+pub fn rtLockTake(c: Int) =
+  let me = sndl_heap_words()
+  if sndl_atomic_cas(c + 24, 0, me) == 0 then return
+  sndl_store(me + waitNoAt(), sndl_load(me + waitNoAt()) + 1)
+  sndl_atomic_store(me + waitsAt(), c)
+  var n = 0
+  var seen = 0
+  while owner(c) != 0 or sndl_atomic_cas(c + 24, 0, me) != 0
+    if owner(c) == 1 then
+      sndl_atomic_store(me + waitsAt(), 0)
+      cellBroken()
+    n += 1
+    if n < 200 then sndl_pause()
+    else
+      let us = if n < 210 then 20 else if n < 230 then 100 else 1000
+      rtSleepUntil(rtMonotonic() + us * 1000)
+      let ring = if n % 8 == 0 then ringOf(c, me) else seen
+      if n % 8 == 0 and ring != 0 and ring == seen then
+        sndl_atomic_store(me + waitsAt(), 0)
+        let _ = rtBug(sndl_strword("a deadlock: threads wait for each other's locks"))
+      seen = ring
+  sndl_atomic_store(me + waitsAt(), 0)
+
+/// Gives the lock of `c` back.
+pub fn rtLockGive(c: Int) = sndl_atomic_store(c + 24, 0)
+
+// Whether the thread that holds `c` waits for one
+// that waits, and so on, for this thread: a number
+// for the ring, else 0. The number has the waits of
+// each thread, so that the same number twice says
+// that nobody in the ring went on between. Only the
+// thread with the highest address says so, so that
+// one bug ends the ring.
+fn ringOf(c: Int, me: Int): Int =
+  var at = owner(c)
+  var sum = sndl_load(me + waitNoAt()) + 1
+  var n = 0
+  while at != 0 and n < 1000
+    if at == me then return sum
+    if at > me or at == 1 then return 0
+    let w = sndl_atomic_load(at + waitsAt())
+    if w == 0 then return 0
+    sum = sum *% 1000003 +% at +% sndl_load(at + waitNoAt())
+    at = owner(w)
+    n += 1
+  0
+
+// ---- what a thread holds
+//
+// A record: 0 the next, 8 its kind, 16 what, 24 the
+// frame, 32 the task that waits meanwhile or 0, 40
+// the item of an array or the object of a path, 48
+// the size of that object.
+
+// a lock that a wait gives back
+fn hLock(): Int = 1
+// a cell or an item of an array that threads share,
+// whose address is lent: what is stored there is
+// marked at the end
+fn hLent(): Int = 2
+// a `lazy` whose block runs
+fn hLazy(): Int = 3
+// the lock of a value that is made once: kept in a
+// wait
+fn hOnce(): Int = 4
+// the lock of a `Shared` in an `update`: a bug that
+// passes it breaks the cell, and a wait keeps it
+fn hCell(): Int = 5
+// an object that an address given in-out points
+// into, until the call ends ("a path", below)
+fn hPath(): Int = 6
+// the same for the frame that opened the object,
+// until that frame ends
+fn hOpen(): Int = 7
+// as hPath, for the entry of a map that is a tree
+fn hEntry(): Int = 8
+// a variable whose value a call works on in an object
+// (a twin, below)
+fn hTwin(): Int = 9
+
+fn heldAdd(kind: Int, c: Int, fp: Int, i: Int, n: Int = 0) =
+  let r = sndl_alloc(56)
+  // no object of the program: the count of a module
+  // value's objects starts after this
+  notCounted(1)
+  let at = heldAt()
+  sndl_store(r, sndl_load(at))
+  sndl_store(r + 8, kind)
+  sndl_store(r + 16, c)
+  sndl_store(r + 24, fp)
+  sndl_store(r + 32, 0)
+  sndl_store(r + 40, i)
+  sndl_store(r + 48, n)
+  sndl_store(at, r)
+
+fn heldFree(r: Int) =
+  notCounted(-1)
+  sndl_free(r)
+
+// What a record holds is given back.
+fn heldEnd(r: Int) =
+  let kind = sndl_load(r + 8)
+  let c = sndl_load(r + 16)
+  if kind == hLent() then lentMark(c, sndl_load(r + 40))
+  else if kind == hTwin() then ()
+  else if isPath(r) then pathEnd(c, sndl_load(r + 40), sndl_load(r + 48))
+  else if kind == hLazy() then
+    sndl_atomic_store(c + 32, 0)
+    rtLazyWake(c)
+  else if kind == hCell() then sndl_atomic_store(c + 24, 1)
+  else if kind == hOnce() or sndl_load(r + 32) == 0 then rtLockGive(c)
+  heldFree(r)
+
+fn lentMark(c: Int, i: Int) =
+  if i < 0 then rtMarkIn(c) else rtCross(sndl_load(c + 24 + 8 * i))
+
+/// A call of the frame `fp` ended: what it noted for
+/// the call is given back. Those records stand
+/// together, and a list may be as long as the stack
+/// is deep, so the look ends after them.
+pub fn rtHeldLeave(fp: Int) = heldOff(fp, false, false)
+
+/// The frame `fp` ends: the objects it opened.
+pub fn rtHeldOpened(fp: Int) = heldOff(fp, true, false)
+
+/// A bug or an exit passes the frame `fp`, or lands
+/// in it (`lands`): then it goes on with what it
+/// opened.
+pub fn rtHeldPass(fp: Int, lands: Bool) = heldOff(fp, not lands, true)
+
+fn heldOff(fp: Int, opened: Bool, all: Bool) =
+  var at = heldAt()
+  var some = false
+  loop
+    let r = sndl_load(at)
+    if r == 0 then return
+    if sndl_load(r + 24) == fp and (opened or sndl_load(r + 8) != hOpen()) then
+      sndl_store(at, sndl_load(r))
+      heldEnd(r)
+      some = true
+    else
+      if some and not all then return
+      at = r
+
+// The record of `c`, taken off without its end.
+fn heldTake(c: Int) =
+  var at = heldAt()
+  loop
+    let r = sndl_load(at)
+    if r == 0 then return
+    if sndl_load(r + 16) == c then
+      sndl_store(at, sndl_load(r))
+      heldFree(r)
+      return
+    at = r
+
+/// Whether the thread holds anything.
+pub fn rtHeldAny(): Bool = sndl_load(heldAt()) != 0
+
+/// The running task `t` begins to wait: its locks
+/// are given back.
+pub fn rtHeldRest(t: Int) =
+  var r = sndl_load(heldAt())
+  while r != 0
+    if sndl_load(r + 32) == 0 then
+      let kind = sndl_load(r + 8)
+      let c = sndl_load(r + 16)
+      if kind == hLent() then lentMark(c, sndl_load(r + 40))
+      if kind == hLazy() then sndl_atomic_store(c + 32, sndl_heap_words() + 1)
+      if kind == hLock() then rtLockGive(c)
+      sndl_store(r + 32, t)
+    r = sndl_load(r)
+
+/// The task `t` goes on: it takes its locks again,
+/// the first one first.
+pub fn rtHeldAgain(t: Int) = again(sndl_load(heldAt()), t)
+
+fn again(r: Int, t: Int) =
+  if r == 0 then return
+  again(sndl_load(r), t)
+  if sndl_load(r + 32) != t then return
+  let kind = sndl_load(r + 8)
+  let c = sndl_load(r + 16)
+  if kind == hLock() then rtLockTake(c)
+  if kind == hLazy() then sndl_atomic_store(c + 32, sndl_heap_words())
+  sndl_store(r + 32, 0)
+
+// ---- the locks of a kept continuation
+//
+// A clause of a provider may wait in a kept
+// continuation, whose frames then hold its lock, and
+// a call in it may have the address of a shared
+// variable. A snapshot of the continuation notes
+// both (rtHeldIn). While it waits there, the locks
+// are given back, as in a wait, and each thread that
+// goes on with a copy takes them for itself
+// (rtHeldBack).
+//
+// The block of a `lazy` runs once, so its record
+// stays on the list, and goes along when the
+// continuation crosses to another thread
+// (rtHeldCross).
+
+fn isCopied(r: Int): Bool =
+  let kind = sndl_load(r + 8)
+  kind == hLock() or kind == hLent()
+
+/// How many locks and lent addresses the frames from
+/// `lo` to before `hi` have. With `es` they are noted
+/// there, three words each, the last one taken
+/// first. With `off` the block waits from now on:
+/// they are given back.
+pub fn rtHeldIn(lo: Int, hi: Int, es: Int, off: Bool): Int =
+  var n = 0
+  var at = heldAt()
+  loop
+    let r = sndl_load(at)
+    if r == 0 then return n
+    let fp = sndl_load(r + 24)
+    if fp < lo or fp >= hi or not isCopied(r) then
+      at = r
+      continue
+    if es != 0 then
+      let kind = sndl_load(r + 8)
+      // a lock has no item: its word is -2
+      sndl_store(es + 24 * n, sndl_load(r + 16))
+      sndl_store(es + 24 * n + 8, fp)
+      sndl_store(es + 24 * n + 16, if kind == hLock() then -2 else sndl_load(r + 40))
+    n += 1
+    if es != 0 and off then
+      sndl_store(at, sndl_load(r))
+      heldEnd(r)
+    else at = r
+
+/// A thread goes on with the block: it takes the `n`
+/// that rtHeldIn noted at `es`.
+pub fn rtHeldBack(es: Int, n: Int) =
+  var i = n - 1
+  while i >= 0
+    let e = es + 24 * i
+    let c = sndl_load(e)
+    if sndl_load(e + 16) == -2 then rtStateEnter(c, sndl_load(e + 8))
+    else heldAdd(hLent(), c, sndl_load(e + 8), sndl_load(e + 16))
+    i -= 1
+
+/// Takes the other records of the frames from `lo` to
+/// before `hi` off this thread's list and puts them
+/// before `list`, the first one taken first. What
+/// they hold is given back until rtHeldArrive.
+pub fn rtHeldCross(lo: Int, hi: Int, list: Int): Int =
+  var to = list
+  var at = heldAt()
+  loop
+    let r = sndl_load(at)
+    if r == 0 then return to
+    let fp = sndl_load(r + 24)
+    if fp < lo or fp >= hi or isPath(r) or isCopied(r) then
+      at = r
+      continue
+    let kind = sndl_load(r + 8)
+    let c = sndl_load(r + 16)
+    if kind == hOnce() or kind == hCell() then
+      let _ = rtBug(sndl_strword("not built: a continuation crossed to another thread inside the `update` of a `Shared`"))
+    // the task that kept it may wait: then it is
+    // given back already
+    if sndl_load(r + 32) == 0 then
+      sndl_atomic_store(c + 32, sndl_heap_words() + 1)
+    sndl_store(at, sndl_load(r))
+    sndl_store(r, to)
+    to = r
+
+/// The thread that goes on with a continuation takes
+/// what came with it. The records are made again:
+/// the memory is of the thread that made them.
+pub fn rtHeldArrive(list: Int) =
+  var r = list
+  while r != 0
+    let nx = sndl_load(r)
+    let kind = sndl_load(r + 8)
+    let c = sndl_load(r + 16)
+    sndl_atomic_store(c + 32, sndl_heap_words())
+    heldAdd(kind, c, sndl_load(r + 24), sndl_load(r + 40))
+    notCounted(-1)
+    rtFarFree(r)
+    r = nx
+
+/// The frames from `lo` to before `hi` are dropped
+/// and no walk passes them: the `lazy` they make is
+/// given back.
+pub fn rtHeldDrop(lo: Int, hi: Int) =
+  var at = heldAt()
+  loop
+    let r = sndl_load(at)
+    if r == 0 then return
+    let fp = sndl_load(r + 24)
+    if fp >= lo and fp < hi and not isPath(r) and not isCopied(r) then
+      sndl_store(at, sndl_load(r))
+      heldEnd(r)
+    else at = r
+
+// ---- a path
+//
+// An in-out argument is an address. That of a field
+// or an item points into an object, which the place
+// alone holds (rtCopyOwn), so the function that has
+// the address writes there without a look at the
+// count. A snapshot of a continuation puts the
+// stack back at the same addresses, so each copy of
+// the block has the same address into the same
+// object.
+//
+// So while a `handle` runs whose clauses may resume
+// more than once, a call that lends such an address
+// notes each object on the way to it: the address
+// `h` of the word that holds the object, the object
+// `o`, and its size. A snapshot keeps the words of
+// `o` as those of a variable that closures share, and
+// puts them back into it (cont.sndl). While the
+// address is lent nothing else can read `o`. When the
+// call ends the place gets a new object with the
+// words, if a snapshot still has `o`: `o` is left
+// empty, for the next one that is put back.
+//
+// The size is the number of words of a record. Of `k`
+// items of a list it is -1 - 2 * k, and of a map 1
+// less. A map that is a tree (map.sndl) is a record
+// of 4 words, and each node on the way to the entry
+// a list.
+
+fn isPath(r: Int): Bool = sndl_load(r + 8) >= hPath()
+
+fn pathAdd(kind: Int, h: Int, fp: Int, n: Int) =
+  // two places of one call may go through one object
+  var r = sndl_load(heldAt())
+  while r != 0 and sndl_load(r + 24) == fp and isPath(r)
+    if sndl_load(r + 16) == h and sndl_load(r + 8) != hTwin() then return
+    r = sndl_load(r)
+  heldAdd(kind, h, fp, sndl_load(h), n)
+
+/// The word at `h` holds a record of `n` words, on
+/// the way to an address that the frame `fp` lends.
+/// It is made the place's own.
+pub fn rtPathRec(h: Int, n: Int, fp: Int) = pathRec(hPath(), h, n, fp)
+
+/// The same, where the frame `fp` was given `h` and
+/// works on the words of the record.
+pub fn rtPathOpen(h: Int, n: Int, fp: Int) = pathRec(hOpen(), h, n, fp)
+
+fn pathRec(kind: Int, h: Int, n: Int, fp: Int) =
+  sndl_store(h, rtCopyOwn(sndl_load(h), n))
+  pathAdd(kind, h, fp, n)
+
+/// The same for a list at `h`.
+pub fn rtPathList(h: Int, fp: Int) = pathItems(h, fp, 0)
+
+/// The same for a map.
+pub fn rtPathMap(h: Int, fp: Int) =
+  if isTree(sndl_load(h)) then pathRec(hPath(), h, 4, fp)
+  else pathItems(h, fp, 1)
+
+fn pathItems(h: Int, fp: Int, map: Int) =
+  let o = sndl_load(h)
+  let n = -1 - 2 * sndl_load(o + 8) - map
+  if sndl_count(o) != 1 then
+    sndl_store(h, pathCopy(o, n))
+    sndl_dec_c(o)
+  pathAdd(hPath(), h, fp, n)
+
+/// The same for the entry of the map at `h` whose
+/// value is at `a`; gives `a`.
+pub fn rtPathEntry(h: Int, a: Int, fp: Int): Int =
+  let m = sndl_load(h)
+  let e = a - 16
+  let i = lowerBound(m, sndl_load(e + 8), rtMask(e) % 2, true)
+  if not isTree(m) then
+    pathAdd(hPath(), m + 24 + 8 * i, fp, 2)
+    return a
+  var p = m + 24
+  var s = topShift(m)
+  while s >= 0
+    pathItems(p, fp, 0)
+    p = sndl_load(p) + 24 + 8 * ((i >> s) & 127)
+    s -= 7
+  pathAdd(hEntry(), p, fp, 2)
+  a
+
+// Where the words of an object of size `n` start,
+// and how many there are.
+fn pathFrom(n: Int): Int = if n < 0 then 24 else 8
+
+fn pathWords(n: Int): Int = if n < 0 then (-1 - n) / 2 else n
+
+fn pathCopy(o: Int, n: Int): Int =
+  if n >= 0 then return rtCopy(o, n)
+  let k = pathWords(n)
+  let q = rtListNew(k)
+  let m = rtMask(o)
+  sndl_store(q, sndl_load(q) + m % 2 * 65536)
+  let _ = memcpy(q + 24, o + 24, 8 * k)
+  if m & 1 == 1 then shareItems(q, q + 24, k)
+  // the `Ord` of a map, where a list has its room
+  if (-1 - n) % 2 == 1 then keepOrd(q, ordOf(o))
+  q
+
+// Drops what `o` holds; the `Ord` of a map stays.
+fn pathEmpty(o: Int, n: Int) =
+  let h = sndl_load(o)
+  let from = o + pathFrom(n)
+  var i = 0
+  while i < pathWords(n)
+    let x = heldBy(o, h, i + 1)
+    if x != 0 then
+      sndl_store(from + 8 * i, 0)
+      sndl_dec_c(x)
+    i += 1
+
+// The words of `s` put into `o`.
+fn pathPut(o: Int, s: Int, n: Int) =
+  pathEmpty(o, n)
+  let k = pathWords(n)
+  let _ = memcpy(o + pathFrom(n), s + pathFrom(n), 8 * k)
+  let h = sndl_load(o)
+  var i = 0
+  while i < k
+    sndl_inc_c(heldBy(o, h, i + 1))
+    i += 1
+
+// The address into `o`, which the word at `h` holds,
+// is lent no more.
+fn pathEnd(h: Int, o: Int, n: Int) =
+  if sndl_load(h) != o or sndl_count(o) == 1 then return
+  let q = pathCopy(o, n)
+  pathEmpty(o, n)
+  sndl_store(h, q)
+  sndl_dec_c(o)
+
+// Whether the word at `h` lies in `o`.
+fn pathIn(h: Int, o: Int, n: Int): Bool =
+  let from = o + pathFrom(n)
+  h >= from and h < from + 8 * pathWords(n)
+
+/// The paths of a snapshot (cont.sndl), 7 words each,
+/// the last one noted first: the kind, the address
+/// `h`, the object `o`, its size, the frame, what is
+/// kept of `o` (pathKeep), and how its place is held: 1
+/// by the block, 2 outside of it, 0 not known. How many
+/// of this thread are of a frame in one of the `n`
+/// ranges at `rs`, each its first address and its end;
+/// written at `at` when that is not 0, and with `off`
+/// taken off the list.
+pub fn rtPathsIn(rs: Int, n: Int, at: Int, off: Bool): Int =
+  var link = heldAt()
+  var k = 0
+  loop
+    let r = sndl_load(link)
+    if r == 0 then return k
+    if not isPath(r) or not inRanges(rs, n, sndl_load(r + 24)) then
+      link = r
+      continue
+    if at != 0 then
+      let e = at + 56 * k
+      sndl_store(e, sndl_load(r + 8))
+      sndl_store(e + 8, sndl_load(r + 16))
+      sndl_store(e + 16, sndl_load(r + 40))
+      sndl_store(e + 24, sndl_load(r + 48))
+      sndl_store(e + 32, sndl_load(r + 24))
+      sndl_store(e + 40, 0)
+      sndl_store(e + 48, 0)
+    k += 1
+    if off then
+      sndl_store(link, sndl_load(r))
+      heldFree(r)
+    else link = r
+
+fn inRanges(rs: Int, n: Int, x: Int): Bool =
+  var i = 0
+  while i < n
+    if x >= sndl_load(rs + 16 * i) and x < sndl_load(rs + 16 * i + 8) then
+      return true
+    i += 1
+  false
+
+// The object of a path that a snapshot has gets a count.
+// Of one that the block holds a copy is kept, and of a
+// map outside of it the keys: of a tree only that of
+// the entry. When the block waits
+// (`off`), the place outside gets a new object with the
+// words: those on the way to it come later.
+fn pathKeep(e: Int, off: Bool) =
+  let how = sndl_load(e + 48)
+  if how == 0 then return
+  let h = sndl_load(e + 8)
+  let o = sndl_load(e + 16)
+  let n = sndl_load(e + 24)
+  sndl_inc_c(o)
+  if how == 1 then return sndl_store(e + 40, pathCopy(o, n))
+  if pathIsMap(n) then sndl_store(e + 40, mapKeys(o))
+  if sndl_load(e) == hEntry() then sndl_store(e + 40, keyOf(o))
+  if off then pathEnd(h, o, n)
+
+fn pathIsMap(n: Int): Bool = n < 0 and (-1 - n) % 2 == 1
+
+// The keys of a map, as a list.
+fn mapKeys(m: Int): Int =
+  let n = sndl_load(m + 8)
+  let q = rtListNew(n)
+  let f = rtMask(sndl_load(m + 24)) % 2
+  sndl_store(q, sndl_load(q) + 65536 * f)
+  var i = 0
+  while i < n
+    let k = sndl_load(sndl_load(m + 24 + 8 * i) + 8)
+    if f == 1 then sndl_inc_c(k)
+    sndl_store(q + 24 + 8 * i, k)
+    i += 1
+  q
+
+// The key of the entry `e` of a map, as a list.
+fn keyOf(e: Int): Int =
+  let q = rtListNew(1)
+  let f = rtMask(e) % 2
+  let k = sndl_load(e + 8)
+  sndl_store(q, sndl_load(q) + 65536 * f)
+  if f == 1 then sndl_inc_c(k)
+  sndl_store(q + 24, k)
+  q
+
+// Whether the map `m` has the keys of the list `q`.
+fn hasKeys(m: Int, q: Int): Bool =
+  if isTree(m) then return false
+  let n = sndl_load(q + 8)
+  if sndl_load(m + 8) != n then return false
+  var i = 0
+  while i < n
+    let k = sndl_load(sndl_load(m + 24 + 8 * i) + 8)
+    if not sameKey(ordOf(m), k, sndl_load(q + 24 + 8 * i), rtMask(q) % 2) then
+      return false
+    i += 1
+  true
+
+// Whether two keys are one by the `Ord` of the map.
+fn sameKey(ord: Int, a: Int, b: Int, obj: Int): Bool =
+  a == b or not keyLess(ord, a, b, obj) and not keyLess(ord, b, a, obj)
+
+// The `Ord` of the tree whose entry path `j` is.
+fn treeOrd(es: Int, n: Int, j: Int): Int =
+  let i = (pathOuter(es, n, j) - es) / 56
+  let x = pathNow(es, n, i)
+  if isTree(x) then ordOf(x) else treeOrd(es, n, i)
+
+// The path of the `n` at `es` that path `j` goes on
+// from: its place is a word of that object. Or 0.
+fn pathOuter(es: Int, n: Int, j: Int): Int =
+  let h = sndl_load(es + 56 * j + 8)
+  var i = j + 1
+  while i < n
+    let e = es + 56 * i
+    if sndl_load(e) != hTwin() and pathIn(h, sndl_load(e + 16), sndl_load(e + 24)) then return e
+    i += 1
+  0
+
+// The object that is now at the place of path `j`, which
+// is outside of the block.
+fn pathNow(es: Int, n: Int, j: Int): Int =
+  let h = sndl_load(es + 56 * j + 8)
+  let c = pathOuter(es, n, j)
+  if c == 0 then return sndl_load(h)
+  sndl_load(pathNow(es, n, (c - es) / 56) + h - sndl_load(c + 16))
+
+// Whether path `j` can be put back.
+fn pathStands(es: Int, n: Int, j: Int): Bool =
+  let e = es + 56 * j
+  if sndl_load(e) == hTwin() then return true
+  let how = sndl_load(e + 48)
+  if how != 2 then return how == 1
+  let k = sndl_load(e + 24)
+  let o = sndl_load(e + 16)
+  let entry = sndl_load(e) == hEntry()
+  if k >= 0 and not entry and not isTree(o) then return true
+  let x = pathNow(es, n, j)
+  if entry then
+    let q = sndl_load(e + 40)
+    return sameKey(treeOrd(es, n, j), sndl_load(x + 8), sndl_load(q + 24),
+      rtMask(q) % 2)
+  // the same way down: the nodes on it are looked at
+  // one by one
+  if isTree(o) then
+    return isTree(x) and sndl_load(x + 32) == sndl_load(o + 32)
+  if pathIsMap(k) then return hasKeys(x, sndl_load(e + 40))
+  sndl_load(x + 8) == pathWords(k)
+
+// Puts path `j` back: the object at its address, with
+// the words that the snapshot kept, or with those that
+// its place outside of the block has now. Those before
+// it were put back.
+fn pathBack(es: Int, n: Int, j: Int) =
+  let e = es + 56 * j
+  let h = sndl_load(e + 8)
+  let o = sndl_load(e + 16)
+  let k = sndl_load(e + 24)
+  let how = sndl_load(e + 48)
+  if sndl_load(e) == hTwin() then
+    return heldAdd(hTwin(), h, sndl_load(e + 32), o, k)
+  if how == 1 then pathPut(o, sndl_load(e + 40), k)
+  else
+    // only the cleanups of a block that is dropped run
+    // on without the check (pathsStand): what is in an
+    // object that is not put back is not either
+    let c = pathOuter(es, n, j)
+    if c != 0 and sndl_load(sndl_load(c + 8)) != sndl_load(c + 16) then return
+    if how == 0 or not pathStands(es, n, j) then return
+    let x = sndl_load(h)
+    if x != o then
+      pathPut(o, x, k)
+      sndl_inc_c(o)
+      sndl_store(h, o)
+      sndl_dec_c(x)
+  heldAdd(sndl_load(e), h, sndl_load(e + 32), o, k)
+
+// ---- a twin
+//
+// A record of two to four words stands in a variable
+// as its words, and a function value and generic code
+// work on it as an object (form's linout.sndl): the call
+// gets the address of a word that holds the object, and
+// the words go back at its end. While a `handle` runs
+// whose clauses may use the variable, such a call is
+// noted: 16 the address of the variable, 40 that of the
+// word, 48 the number of words. When the block waits
+// the variable gets the words of the object, and when
+// it goes on the object gets those of the variable.
+
+/// The words at `v` are those of the object that the
+/// word at `at` holds, for a call of the frame `fp`.
+pub fn rtTwin(v: Int, at: Int, n: Int, fp: Int) =
+  heldAdd(hTwin(), v, fp, at, n)
+
+/// Gives the variable of the twin `r` its words, when
+/// its block begins to wait: those noted last first.
+pub fn rtTwinOut(r: Int) =
+  if sndl_load(r + 8) != hTwin() then return
+  let v = sndl_load(r + 16)
+  let o = sndl_load(sndl_load(r + 40))
+  if o == 0 then return
+  let h = sndl_load(o)
+  var i = 0
+  while i < sndl_load(r + 48)
+    let x = sndl_load(o + 8 + 8 * i)
+    let y = sndl_load(v + 8 * i)
+    if x != y then
+      if heldBy(o, h, i + 1) != 0 then
+        sndl_inc_c(x)
+        if rtThreads() then rtCross(x)
+      sndl_store(v + 8 * i, x)
+      if twinHolds(h, i) then sndl_dec_c(y)
+    i += 1
+
+// Whether word `i` of a record with the header `h`
+// holds an object.
+fn twinHolds(h: Int, i: Int): Bool = (h >> (16 + i)) & 1 == 1
+
+// Whether an address into the object `o` is noted
+// among the `n` paths at `es`: that object itself has
+// to get the words.
+fn twinOpen(es: Int, n: Int, o: Int): Bool =
+  var i = 0
+  while i < n
+    let e = es + 56 * i
+    if sndl_load(e) != hTwin() and sndl_load(e + 16) == o then return true
+    i += 1
+  false
+
+/// The object of each twin among the `n` paths at `es`,
+/// which were put back, gets the words of its variable:
+/// the first one noted first.
+pub fn rtTwinsIn(es: Int, n: Int) =
+  var j = n - 1
+  while j >= 0
+    let e = es + 56 * j
+    if sndl_load(e) == hTwin() then
+      let at = sndl_load(e + 16)
+      twinIn(sndl_load(e + 8), at, sndl_load(e + 24), twinOpen(es, n, sndl_load(at)))
+    j -= 1
+
+// The object of the word at `at` gets the words at `v`.
+fn twinIn(v: Int, at: Int, n: Int, open: Bool) =
+  var o = sndl_load(at)
+  if o == 0 then return
+  var i = 0
+  var same = true
+  while i < n
+    if sndl_load(o + 8 + 8 * i) != sndl_load(v + 8 * i) then same = false
+    i += 1
+  if same then return
+  if not open then
+    // another holder keeps what it has
+    o = rtCopyOwn(o, n)
+    sndl_store(at, o)
+  let h = sndl_load(o)
+  i = 0
+  while i < n
+    let x = sndl_load(v + 8 * i)
+    let y = sndl_load(o + 8 + 8 * i)
+    if twinHolds(h, i) then sndl_inc_c(x)
+    sndl_store(o + 8 + 8 * i, x)
+    if twinHolds(h, i) then sndl_dec_c(y)
+    i += 1
+
+// ---- what is stored where threads share it
+//
+// Every object that a marked one holds is marked
+// (rtCross). So what is stored into a marked cell of
+// a `var`, a marked array or a marked `lazy` is
+// marked at the store.
+
+/// Marks what the cell `c` of a `var` holds.
+pub fn rtMarkIn(c: Int) =
+  let m = (sndl_load(c) >> 16) & 3
+  if m & 1 == 1 then rtCross(sndl_load(c + 8))
+  if m & 2 == 2 then rtCross(sndl_load(c + 16))
+
+/// The address of a marked cell of a `var` is lent
+/// to a call in the frame `fp`: what the cell holds
+/// after is marked.
+pub fn rtLent(c: Int, fp: Int) = heldAdd(hLent(), c, fp, -1)
+
+/// The same of the item at the address `at` of the
+/// array `a0`, or of a slice.
+pub fn rtLentItem(a0: Int, at: Int, fp: Int) =
+  let a = if rtKind(a0) == 10 then sndl_load(a0 + 8) else a0
+  if rtMask(a) & 1 == 1 then heldAdd(hLent(), a, fp, (at - a - 24) / 8)
+
+// ---- a provider that keeps state
+//
+// An object of an effect type that holds a `var` or
+// a unique value has one word more, its last, for a
+// lock: 0 until threads share the object, or until
+// it has a copy (rtWithSelf). Its table says so
+// (`stateMark` of machine/types.sndl). Each clause
+// is called through a step that reads the word
+// (`LK:` of machine/build.sndl).
+
+/// The words of an object by its table, 0 when it is
+/// not known, and whether it keeps state.
+pub fn rtTableWords(table: Int): Int = (sndl_load(table) >> 32) & 65535
+
+fn keepsState(table: Int): Bool = (sndl_load(table) >> 48) & 1 == 1
+
+/// A new object that keeps state. Once the program
+/// has threads it has its lock from the start: a
+/// clause that waits while its object crosses must
+/// hold the lock already.
+pub fn rtStateNew(p: Int) =
+  if rtThreads() then rtStateLock(p)
+
+/// Gives the object `p` its lock, when it keeps
+/// state and has none.
+pub fn rtStateLock(p: Int) =
+  let table = sndl_load(p + 8)
+  if table < 4096 or not keepsState(table) then return
+  let at = p + 8 * rtTableWords(table)
+  if sndl_load(at) != 0 then return
+  let c = rtAlloc(3, header(kCell(), 0))
+  sndl_store(c + 8, 0)
+  sndl_store(c + 16, 0)
+  sndl_store(c + 24, 0)
+  sndl_store(at, c)
+
+/// A clause of a provider begins, whose lock is `c`,
+/// with the step's frame `fp`. A clause that calls
+/// another of its own provider goes on under the
+/// lock it has.
+pub fn rtStateEnter(c: Int, fp: Int) =
+  if rtLockMine(c) then return
+  rtLockTake(c)
+  heldAdd(hLock(), c, fp, 0)
+
+// ---- a `Shared` that threads share
+//
+// A cell whose count is below zero is locked by
+// each access (reference 24). `value` and `read`
+// hold the lock while they take the value with a
+// count of its own; `update` holds it while its
+// function runs, which may not suspend.
+//
+// When a bug or the walk of an exit passes the frame
+// that took a lock, the lock becomes 1: the cell is
+// broken, as one of a single thread is. A second use
+// of a cell by the thread that updates it is a bug,
+// and so is any use of a broken one.
+//
+// The code of `value`, `read` and `update` calls
+// these only for a cell with a count below zero
+// (machine/calls.sndl).
+
+fn cellBroken() =
+  let _ = rtBug(sndl_strword("a `Shared` used inside its own `update`, or after a bug in one"))
+
+fn cellLock(c: Int) =
+  if rtLockMine(c) then cellBroken()
+  rtLockTake(c)
+
+/// The value of a cell that threads share, with a
+/// count of its own.
+pub fn rtCellValue(c: Int): Int =
+  cellLock(c)
+  let v = sndl_load(c + 8)
+  if (sndl_load(c) >> 16) & 1 == 1 then sndl_inc_c(v)
+  rtLockGive(c)
+  v
+
+/// Takes the lock of a cell for an update whose
+/// function is called from the frame `fp`. The
+/// value has a count of its own, for the function:
+/// the cell keeps its own for an exit. A marked
+/// value is copied by a change in any case.
+pub fn rtCellEnter(c: Int, fp: Int): Int =
+  cellLock(c)
+  heldAdd(hCell(), c, fp, 0)
+  let v = sndl_load(c + 8)
+  if (sndl_load(c) >> 16) & 1 == 1 then sndl_inc_c(v)
+  v
+
+/// The end of an update: the new value `v` is
+/// stored, marked as shared, and the one before
+/// dropped, unless the function left by an exit
+/// (`x` not 0). The lock is given back. The update
+/// may have begun before the cell was shared, which
+/// left 1 in its word 3; and one that comes back a
+/// second time from a continuation has no lock.
+pub fn rtCellDone(c: Int, v: Int, x: Int) =
+  let by = owner(c)
+  if by == sndl_heap_words() then heldTake(c)
+  else if by != 1 then cellLock(c)
+  var old = 0
+  if x == 0 then
+    if (sndl_load(c) >> 16) & 1 == 1 then
+      rtCross(v)
+      old = sndl_load(c + 8)
+    sndl_store(c + 8, v)
+  rtLockGive(c)
+  if old != 0 then sndl_dec_c(old)
+
+// ---- values made once
+//
+// A module value and a default provider have a state
+// word, 0 until it is made and then 1, and a lock at
+// + 24. The code reads the state first, and comes
+// here only while it is 0.
+
+// The word that says that the program has started a
+// thread: from then on what is made once is marked.
+fn threadsAt(): Int = sndl_heap_main() + 1992
+
+/// Whether the program has started a thread.
+pub fn rtThreads(): Bool = sndl_load(threadsAt()) != 0
+
+/// Called before a thread starts. At the first one,
+/// all that was made once so far is marked.
+pub fn rtThreadsBegin() =
+  if rtThreads() then return
+  sndl_store(threadsAt(), 1)
+  sndl_cross_globals()
+  rtDefaultsCross()
+  rtLazyCross()
+
+/// The value of state `st` is needed by the frame
+/// `fp`: 1 when that frame has to make it, 0 when
+/// it was made meanwhile.
+pub fn rtOnceEnter(st: Int, fp: Int): Int =
+  if rtLockMine(st) then
+    let _ = rtBug(sndl_strword("a value that needs itself while it is made"))
+  rtLockTake(st)
+  if sndl_load(st) != 0 then
+    rtLockGive(st)
+    return 0
+  heldAdd(hOnce(), st, fp, 0)
+  1
+
+/// The value is made, its words at + 8 and + 16;
+/// `m` has a bit for each that is an object.
+pub fn rtOnceDone(st: Int, m: Int) =
+  if rtThreads() then
+    if m & 1 == 1 then rtCross(sndl_load(st + 8))
+    if m & 2 == 2 then rtCross(sndl_load(st + 16))
+  sndl_atomic_store(st, 1)
+  heldTake(st)
+  rtLockGive(st)
+
+// ---- `lazy`
+//
+// `lazy { }` is an object of [block][value][done]
+// [maker]. The maker is 0, or the thread whose task
+// runs the block, + 1 while that task waits. `get`
+// reads `done` first, and comes here only while it
+// is 0.
+//
+// A task that needs the value while another task of
+// its thread makes it waits for that task. While a
+// task of another thread makes it, the thread sleeps
+// for short times; or the task sleeps, when the
+// maker waits, since the maker may need a task of
+// this thread. When the block leaves by an exit, a
+// bug or a cancel, nothing is kept, and the next
+// task that asks runs the block itself.
+
+/// The value of `l` is needed by the frame `fp`: 1
+/// when it has to run the block, 0 when the value
+/// was made meanwhile.
+pub fn rtLazyEnter(l: Int, fp: Int): Int =
+  let me = sndl_heap_words()
+  var n = 0
+  loop
+    let was = sndl_atomic_cas(l + 32, 0, me)
+    if was == 0 then
+      if sndl_atomic_load(l + 24) != 0 then
+        sndl_atomic_store(l + 32, 0)
+        return 0
+      heldAdd(hLazy(), l, fp, 0)
+      return 1
+    if was == me then
+      let _ = rtBug(sndl_strword("a lazy value that needs itself"))
+    if was == me + 1 then rtLazyWait(l)
+    else if was & 1 == 1 then rtTaskSleep(200000)
+    else
+      n += 1
+      if n < 200 then sndl_pause()
+      else rtSleepUntil(rtMonotonic() + (if n < 300 then 20000 else 500000))
+    if sndl_atomic_load(l + 24) != 0 then return 0
+
+/// The block of `l` gave `v`, or left by an exit
+/// (`x` not 0).
+pub fn rtLazyDone(l: Int, v: Int, x: Int) =
+  if x == 0 then
+    let c = sndl_atomic_load32(l + 4)
+    let object = (sndl_load(l) >> 17) & 1 == 1
+    // one in the data of the program has no count
+    // and is reached by every thread
+    if object and (c >= 2147483648 or c == 0 and rtThreads()) then rtCross(v)
+    if object and c == 0 then lazyNote(l)
+    sndl_store(l + 16, v)
+    sndl_atomic_store(l + 24, 1)
+  heldTake(l)
+  sndl_atomic_store(l + 32, 0)
+  rtLazyWake(l)
+
+// The `lazy` values in the data of the program that
+// were made, whose values nobody else drops: a list
+// of two words each, at the word after `threadsAt`.
+fn lazyNote(l: Int) =
+  let r = sndl_alloc(16)
+  notCounted(1)
+  let at = threadsAt() + 8
+  sndl_store(r + 8, l)
+  loop
+    let first = sndl_atomic_load(at)
+    sndl_store(r, first)
+    if sndl_atomic_cas(at, first, r) == first then return
+
+// Marks what they hold, before the first thread.
+fn rtLazyCross() =
+  var r = sndl_load(threadsAt() + 8)
+  while r != 0
+    rtCross(sndl_load(sndl_load(r + 8) + 16))
+    r = sndl_load(r)
+
+/// Drops what they hold, for the report of live
+/// objects at the end (rtLiveAtEnd).
+pub fn rtLazyEnd() =
+  var r = sndl_load(threadsAt() + 8)
+  sndl_store(threadsAt() + 8, 0)
+  while r != 0
+    let next = sndl_load(r)
+    let l = sndl_load(r + 8)
+    sndl_store(l + 24, 0)
+    sndl_dec_c(sndl_load(l + 16))
+    heldFree(r)
+    r = next

@@ -1,0 +1,424 @@
+// compiler/runtime/src/runtime/thread.sndl
+// A thread that the runtime starts. It has a
+// block of its own, with the layout of the main
+// thread's (`sndl_rt_words` of the machine level):
+// the words of its stack, its chain of handlers,
+// its lists of free blocks and its count of live
+// objects. The code reads them through the
+// register of the thread, which the entry
+// (`sndl_thread_entry`, machine/rt.sndl) sets to the
+// block.
+//
+// The words of a block that belong to the process
+// in the main thread's are free in another's: 0
+// what the thread runs, 8 its argument, 16 the
+// bytes of its stack, or 0 where the system says
+// them, 168 the handle of the system.
+//
+// A thread that ends gives its count of live
+// objects to the process (rtLiveLeft). Its free
+// blocks stay unused: a thread is meant to live as
+// long as the program.
+
+extern "C"
+  fn sndl_thread_bytes(): Int
+
+/// Starts a thread that runs body `body` with
+/// `arg`: its block, or 0 when the system gives
+/// none.
+pub fn rtThreadStart(body: Int, arg: Int): Int =
+  rtHeapMade()
+  rtThreadsBegin()
+  rtTablesMade()
+  rtThreadsOn()
+  let b = zeroed(sndl_thread_bytes())
+  sndl_store(b, body)
+  sndl_store(b + 8, arg)
+  if not hostThreadStart(b) then
+    sndl_free(b)
+    return 0
+  b
+
+/// Waits for the end of the thread of block `b`,
+/// and gives the block back.
+pub fn rtThreadJoin(b: Int) =
+  hostThreadJoin(b)
+  sndl_free(b)
+
+/// What a new thread runs first, on its own
+/// stack at `sp`, with its register set.
+pub fn rtThreadRun(sp: Int) =
+  let b = sndl_stack_words() - 72
+  let given = sndl_load(b + 16)
+  rtForeignThread()
+  rtThreadStack(sp, if given != 0 then given - 131072 else rtStackRoom(sp))
+  rtHeapMade()
+  hostThreadMask()
+  let body = sndl_load(b)
+  if body == 1 then probeBody(sndl_load(b + 8))
+  if body == 2 then shareBody(sndl_load(b + 8))
+  if body == 3 then cellBody(sndl_load(b + 8))
+  if body == 6 then stateBody(sndl_load(b + 8))
+  if body == 4 then callBody(sndl_load(b + 8))
+  if body == 5 then rtPoolWorker(sndl_load(b + 8))
+  if body == 7 then rtOwnWorker(sndl_load(b + 8))
+  // a closure of the runtime (testlimit.sndl)
+  if body == 8 then sndl_call_into(sndl_load(b + 8) + 24, sndl_load(b + 8), 0)
+  rtLiveLeft(sndl_live_count())
+
+// ---- the probe of threads
+//
+// The native case `threads.pkg` calls it: `k`
+// threads beside the main one. The main thread
+// makes `m` blocks for each. A thread frees them,
+// which puts blocks of another thread on its
+// lists; makes and frees `n` blocks of several
+// sizes, each written and read back; adds 1 to a
+// word of all threads for each; and leaves 2 * m
+// blocks, which the main thread frees. The value
+// is the word, k * n, less 1,000,000 for each
+// block that did not read back.
+//
+// The record: 0 n, 8 the word, 16 m, 24 the
+// blocks, m * 2 words for each thread, 32 the
+// number of the next thread, 40 the blocks that
+// read wrong.
+//
+// With no thread the probe marks the object `n` as
+// shared, so that a program can look at a cell
+// with a lock.
+
+pub fn rtThreadProbe(k: Int, n: Int): Int =
+  if k == 0 then
+    rtCross(n)
+    return 0
+  if k < 0 then return shareProbe(0 - k, n)
+  if n < 0 then return cellProbe(k, 0 - n)
+  let m = 64
+  let rec = sndl_alloc(48)
+  let blocks = sndl_alloc(k * m * 16)
+  let ts = sndl_alloc(k * 8)
+  sndl_store(rec, n)
+  sndl_store(rec + 8, 0)
+  sndl_store(rec + 16, m)
+  sndl_store(rec + 24, blocks)
+  sndl_store(rec + 32, 0)
+  sndl_store(rec + 40, 0)
+  var i = 0
+  while i < k * m
+    sndl_store(blocks + i / m * m * 16 + i % m * 8,
+      sndl_alloc(24 + i % 5 * 40))
+    i += 1
+  i = 0
+  while i < k
+    sndl_store(ts + 8 * i, rtThreadStart(1, rec))
+    i += 1
+  i = 0
+  var started = 0
+  while i < k
+    if sndl_load(ts + 8 * i) != 0 then
+      rtThreadJoin(sndl_load(ts + 8 * i))
+      started += 1
+    i += 1
+  // a thread that did not start left its blocks
+  i = 0
+  while i < k * m * 2
+    let p = sndl_load(blocks + 8 * i)
+    let mine = i % (m * 2) < m and i / (m * 2) >= started
+    let theirs = i / (m * 2) < started
+    if mine or theirs then sndl_free(p)
+    i += 1
+  let got = sndl_load(rec + 8) - 1000000 * sndl_load(rec + 40)
+  sndl_free(ts)
+  sndl_free(blocks)
+  sndl_free(rec)
+  if started == k then got else -1
+
+fn probeBody(rec: Int) =
+  let n = sndl_load(rec)
+  let m = sndl_load(rec + 16)
+  let me = sndl_atomic_add(rec + 32, 1)
+  let mine = sndl_load(rec + 24) + me * m * 16
+  var i = 0
+  while i < m
+    sndl_free(sndl_load(mine + 8 * i))
+    i += 1
+  i = 0
+  while i < n
+    let size = 16 + (i + me) % 7 * 56
+    let p = sndl_alloc(size)
+    sndl_store(p, i ^ me)
+    sndl_store(p + size - 8, i)
+    if i % 16 == 0 then sndl_pause()
+    if sndl_load(p) != i ^ me or sndl_load(p + size - 8) != i then
+      let _ = sndl_atomic_add(rec + 40, 1)
+    sndl_free(p)
+    let _ = sndl_atomic_add(rec + 8, 1)
+    i += 1
+  i = 0
+  while i < m * 2
+    sndl_store(mine + 8 * i, sndl_alloc(32 + i % 3 * 48))
+    i += 1
+
+// ---- the probe of shared counts
+//
+// With a number of threads below zero the probe
+// is of counts: the main thread makes a tree of
+// 127 objects with a text at each leaf, marks it
+// as shared (rtCross), and gives each of `k`
+// threads a count of the root. A thread walks
+// down the tree `n` times and takes and drops a
+// count of each object on its way, then drops its
+// count of the root. The main thread drops its
+// own while they run, so the thread that happens
+// to be last frees the tree. The value is the
+// number of walks, k * n.
+//
+// The record: 0 n, 8 the walks done, 16 the root,
+// 24 the number of the next thread.
+
+fn shareTree(depth: Int): Int =
+  if depth == 0 then return rtStrNew(8)
+  let p = rtAlloc(2, header(kData(), 0) + 3 * 65536)
+  sndl_store(p + 8, shareTree(depth - 1))
+  sndl_store(p + 16, shareTree(depth - 1))
+  p
+
+fn shareProbe(k: Int, n: Int): Int =
+  let rec = sndl_alloc(32)
+  let ts = sndl_alloc(k * 8)
+  let root = shareTree(6)
+  rtCross(root)
+  sndl_store(rec, n)
+  sndl_store(rec + 8, 0)
+  sndl_store(rec + 16, root)
+  sndl_store(rec + 24, 0)
+  var i = 0
+  while i < k
+    sndl_inc_c(root)
+    let t = rtThreadStart(2, rec)
+    if t == 0 then sndl_dec_c(root)
+    sndl_store(ts + 8 * i, t)
+    i += 1
+  sndl_dec_c(root)
+  i = 0
+  while i < k
+    if sndl_load(ts + 8 * i) != 0 then rtThreadJoin(sndl_load(ts + 8 * i))
+    i += 1
+  let got = sndl_load(rec + 8)
+  sndl_free(ts)
+  sndl_free(rec)
+  got
+
+fn shareBody(rec: Int) =
+  let n = sndl_load(rec)
+  let root = sndl_load(rec + 16)
+  let me = sndl_atomic_add(rec + 24, 1)
+  var i = 0
+  while i < n
+    var x = root
+    var path = i * 7 + me
+    var d = 0
+    while d < 6
+      sndl_inc_c(x)
+      let next = sndl_load(x + 8 + 8 * (path & 1))
+      sndl_inc_c(next)
+      sndl_dec_c(x)
+      sndl_dec_c(next)
+      x = next
+      path = path / 2
+      d += 1
+    let _ = sndl_atomic_add(rec + 8, 1)
+    i += 1
+  sndl_dec_c(root)
+
+// ---- the probe of `Shared` cells
+//
+// With a number of rounds below zero the probe is
+// of cells that threads share: one holds a number,
+// one a text. Each of `k` threads updates both `n`
+// times, the number by 1 and the text by a new
+// one, and reads both between. The value is the
+// number at the end, k * n, less 1,000,000 for
+// each text that read back wrong.
+//
+// The record: 0 n, 8 the cell of the number, 16
+// the cell of the text, 24 the texts read wrong.
+
+fn cellProbe(k: Int, n: Int): Int =
+  let rec = sndl_alloc(32)
+  let ts = sndl_alloc(k * 8)
+  // descriptors: word 2 says whether a value is an
+  // object
+  let plain = zeroed(24)
+  let object = zeroed(24)
+  sndl_store(object + 16, 1)
+  let num = rtSharedNew(0, plain)
+  let first = rtStrNew(8)
+  sndl_store(first + 16, 7)
+  let text = rtSharedNew(first, object)
+  sndl_dec_c(first)
+  rtCross(num)
+  rtCross(text)
+  sndl_store(rec, n)
+  sndl_store(rec + 8, num)
+  sndl_store(rec + 16, text)
+  sndl_store(rec + 24, 0)
+  var i = 0
+  while i < k
+    sndl_inc_c(num)
+    sndl_inc_c(text)
+    let t = rtThreadStart(3, rec)
+    if t == 0 then
+      sndl_dec_c(num)
+      sndl_dec_c(text)
+    sndl_store(ts + 8 * i, t)
+    i += 1
+  i = 0
+  while i < k
+    if sndl_load(ts + 8 * i) != 0 then rtThreadJoin(sndl_load(ts + 8 * i))
+    i += 1
+  let got = rtCellValue(num) - 1000000 * sndl_load(rec + 24)
+  sndl_dec_c(num)
+  sndl_dec_c(text)
+  sndl_free(plain)
+  sndl_free(object)
+  sndl_free(ts)
+  sndl_free(rec)
+  got
+
+fn cellBody(rec: Int) =
+  let n = sndl_load(rec)
+  let num = sndl_load(rec + 8)
+  let text = sndl_load(rec + 16)
+  var i = 0
+  while i < n
+    let v = rtCellEnter(num, rec)
+    rtCellDone(num, v + 1, 0)
+    let old = rtCellEnter(text, rec)
+    let new = rtStrNew(8)
+    sndl_store(new + 16, sndl_load(old + 16) + 1)
+    sndl_dec_c(old)
+    rtCellDone(text, new, 0)
+    let seen = rtCellValue(text)
+    if sndl_load(seen + 8) != 8 or sndl_load(seen + 16) < 7 then
+      let _ = sndl_atomic_add(rec + 24, 1)
+    sndl_dec_c(seen)
+    if rtCellValue(num) < 1 then
+      let _ = sndl_atomic_add(rec + 24, 1)
+    i += 1
+  sndl_dec_c(num)
+  sndl_dec_c(text)
+
+// ---- the probe of what threads share
+//
+// Each of `k` threads calls the function `f` `n` times,
+// with its number plus 256 for each time before, under
+// the providers of the caller. All of them are marked
+// first, as a task that starts on another thread will
+// mark them. The value is the number of calls that
+// ended in a bug. `kn` is k + 256 * n.
+//
+// The record: 0 the function, 8 the chain of the
+// providers, 16 the number of the next thread, 24 n,
+// 32 the bugs.
+
+/// The probe of what threads share, as told
+/// above. `f` is lent.
+pub fn rtThreadState(kn: Int, f: Int): Int =
+  let k = kn % 256
+  var chain = copyProviders(sndl_load(sndl_handlers()), false)
+  var h = chain
+  while h != 0
+    rtCross(sndl_load(h + 8))
+    h = sndl_load(h)
+  rtCross(f)
+  let rec = zeroed(40)
+  let ts = zeroed(k * 8)
+  sndl_store(rec, f)
+  sndl_store(rec + 8, chain)
+  sndl_store(rec + 24, kn / 256)
+  var i = 0
+  while i < k
+    sndl_store(ts + 8 * i, rtThreadStart(6, rec))
+    i += 1
+  i = 0
+  while i < k
+    if sndl_load(ts + 8 * i) != 0 then rtThreadJoin(sndl_load(ts + 8 * i))
+    i += 1
+  let bugs = sndl_load(rec + 32)
+  sndl_free(ts)
+  sndl_free(rec)
+  while chain != 0
+    let next = sndl_load(chain)
+    sndl_dec_c(sndl_load(chain + 8))
+    sndl_free(chain)
+    chain = next
+  bugs
+
+fn stateBody(rec: Int) =
+  let me = sndl_atomic_add(rec + 16, 1)
+  let out = zeroed(24)
+  sndl_store(sndl_handlers(), sndl_load(rec + 8))
+  var i = 0
+  while i < sndl_load(rec + 24)
+    sndl_try_catch(out, sndl_load(rec), me + 256 * i)
+    if sndl_load(out + 16) == -1 then
+      sndl_dec_c(rtMakeBug(sndl_load(out), sndl_load(out + 8)))
+      let _ = sndl_atomic_add(rec + 32, 1)
+    i += 1
+  sndl_free(out)
+  rtSchedLeave()
+
+// ---- threads that call a function
+//
+// The native case `threads_tasks` calls it: `k`
+// threads each call the function `f`, at once,
+// as the root task of a scheduler of their own.
+// The value is the number of threads whose call
+// ended by a bug, or -1 when a thread did not
+// start. The function is marked with all it
+// holds before the first thread starts.
+//
+// The record: 0 the function, 8 the calls that
+// ended by a bug.
+
+/// The threads that call `f`, as told above.
+/// `f` is lent.
+pub fn rtThreadCall(k: Int, f: Int): Int =
+  rtCross(f)
+  let rec = sndl_alloc(16)
+  let ts = sndl_alloc(k * 8)
+  sndl_store(rec, f)
+  sndl_store(rec + 8, 0)
+  var failed = false
+  var i = 0
+  while i < k
+    let t = rtThreadStart(4, rec)
+    if t == 0 then failed = true
+    sndl_store(ts + 8 * i, t)
+    i += 1
+  i = 0
+  while i < k
+    if sndl_load(ts + 8 * i) != 0 then rtThreadJoin(sndl_load(ts + 8 * i))
+    i += 1
+  let bugs = sndl_load(rec + 8)
+  sndl_free(ts)
+  sndl_free(rec)
+  if failed then -1 else bugs
+
+fn callBody(rec: Int) =
+  let out = sndl_alloc(24)
+  sndl_store(out, 0)
+  sndl_store(out + 8, 0)
+  sndl_store(out + 16, 0)
+  sndl_try_catch(out, sndl_load(rec), 0)
+  let v = sndl_load(out)
+  let second = sndl_load(out + 8)
+  let x = sndl_load(out + 16)
+  if x == -1 then
+    dropBug(v, second)
+    let _ = sndl_atomic_add(rec + 8, 1)
+  else dropExit(v, second, x)
+  sndl_free(out)
+  rtSchedLeave()

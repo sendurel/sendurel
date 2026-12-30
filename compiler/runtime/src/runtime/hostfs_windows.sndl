@@ -1,0 +1,2607 @@
+// compiler/runtime/src/runtime/hostfs_windows.sndl
+// The twin of hostfs.sndl for Windows: the host's
+// file system and processes over kernel32. Paths
+// go to Windows as UTF-16 (win.sndl); a file is a
+// handle. A process is one CreateProcessW with
+// three pipes, and its two outputs are read as
+// PeekNamedPipe finds bytes in them, since Windows
+// has no poll of pipes.
+
+@file:when(build.target.os == Windows)
+
+/// `Fs` of std/fs, on words.
+pub effect RtFs =
+  .open(path: Int): Int | io: Int
+  .create(path: Int): Int | io: Int
+  .createNew(path: Int): Int | io: Int
+  .append(path: Int): Int | io: Int
+  .exists(path: Int): Bool
+  .info(path: Int): Int | io: Int
+  .list(dir: Int): Int | io: Int
+  .makeDir(dir: Int) | io: Int
+  .remove(path: Int) | io: Int
+  .rename(from: Int, to: Int) | io: Int
+  .workDir(): Int
+  .tempRoot(): Int
+  .createTemp(prefix: Int, suffix: Int): Int | io: Int
+  .makeTempDir(prefix: Int): Int | io: Int
+  .resolve(path: Int): Int | io: Int
+  .mode(path: Int): Int | io: Int
+  .setMode(path: Int, m: Int) | io: Int
+  .owner(path: Int): Int | io: Int
+  .setOwner(path: Int, user: Int, group: Int) | io: Int
+  .makeLink(target: Int, at: Int) | io: Int
+  .makeHardLink(file: Int, at: Int) | io: Int
+  .readLink(path: Int): Int | io: Int
+  .linkInfo(path: Int): Int | io: Int
+
+/// `File` of std/fs, on words.
+pub effect RtFile =
+  .reader(): Int
+  .writer(): Int
+  .readAt(offset: Int, max: Int): Int | io: Int
+  .size(): Int | io: Int
+  .close()
+
+/// `Reader` of std/io, on words.
+pub effect RtReader =
+  .read(max: Int): Int | end | io: Int
+
+/// `Writer` of std/io, on words.
+pub effect RtWriter =
+  .write(data: Int) | io: Int
+  .writeFrom(data: Int) | io: Int
+  .flush() | io: Int
+
+/// `Process` of std/os, on words.
+pub effect RtProcess =
+  .run(program: Int, args: Int, input: Int, dir: Int, set: Int,
+       limits: Int, priority: Int): Int | io: Int
+  .runAttached(program: Int, args: Int, dir: Int, set: Int,
+               limits: Int, priority: Int): Int | io: Int
+  .start(program: Int, args: Int, dir: Int, set: Int,
+         input: Int, output: Int, errors: Int,
+         limits: Int, priority: Int): Int | io: Int
+  .signals(which: Int): Int
+  .quit(code: Int)
+
+// ---- errors
+
+// The error of the last call of Windows that
+// failed. Read it at once: a later call may change
+// it.
+fn lastError(): Int = w32u(getLastError())
+
+// The `IoError` of an error of Windows: file or
+// path not found, access denied, the file exists or
+// the directory is not empty,
+// a bad handle; any other is `Other` with the
+// system's message.
+fn ioErrorOf(e: Int): Int =
+  if e == batchError() then
+    return rtInvalid("a batch file does not take `\"`, `%` or a line end")
+  if e == 2 or e == 3 then return 0
+  if e == 5 then return 1
+  if e == 80 or e == 183 or e == 145 then return 2
+  if e == 6 then return 3
+  let p = rtAlloc(2, header(kData(), 4) + 131072)
+  sndl_store(p + 8, e)
+  sndl_store(p + 16, messageOf(e))
+  p
+
+// The system's message of an error, with no line
+// end and no full stop.
+fn messageOf(e: Int): Int =
+  let buf = rtStrNew(1024)
+  // FORMAT_MESSAGE_FROM_SYSTEM, IGNORE_INSERTS
+  var k = w32(formatMessageW(4608, 0, e, 0, buf + 16, 512, 0))
+  while k > 0 and isTrail(sndl_load8(buf + 16 + 2 * (k - 1)))
+    k -= 1
+  let s = if k <= 0 then rtShowInt(e) else rtFromWide(buf + 16, k)
+  sndl_dec_c(buf)
+  s
+
+// The system's text of an error.
+fn errorText(e: Int): Int = messageOf(e)
+
+fn isTrail(c: Int): Bool = c == 13 or c == 10 or c == 46 or c == 32
+
+// ---- the file system
+
+// CreateFileW of a path: the handle, or -1 and the
+// error. Reading, writing and deleting by others
+// are shared.
+fn openHandle(path: Int, access: Int, disp: Int): (Int, Int) =
+  let w = rtWideOf(path)
+  // FILE_ATTRIBUTE_NORMAL
+  let h = createFileW(w + 16, access, 7, 0, disp, 128, 0)
+  let e = if h == -1 then lastError() else 0
+  sndl_dec_c(w)
+  sndl_dec_c(path)
+  (h, e)
+
+// CreateFileW of a path as UTF-16 that must not be
+// there yet: the handle, or -1 and the error. For a
+// directory Windows answers 5, as where the program
+// has no right, or 3 when the path ends with a
+// separator: it is ERROR_FILE_EXISTS here, as for a
+// file.
+fn newHandle(w: Int, access: Int): (Int, Int) =
+  // CREATE_NEW, FILE_ATTRIBUTE_NORMAL
+  let h = createFileW(w + 16, access, 7, 0, 1, 128, 0)
+  if h != -1 then return (h, 0)
+  let e = lastError()
+  if (e == 5 or e == 3) and w32(getFileAttributesW(w + 16)) != -1 then
+    return (-1, 80)
+  (-1, e)
+
+// The attributes of a path, or -1.
+fn attrsOf(path: Int): Int =
+  let w = rtWideOf(path)
+  let a = w32(getFileAttributesW(w + 16))
+  sndl_dec_c(w)
+  a
+
+fn isDirAttr(a: Int): Bool = a != -1 and (w32u(a) / 16) % 2 == 1
+
+// The attributes of what a path leads to, a link
+// followed, with that path as UTF-16, which the
+// caller frees; or -1, 0 and the error. Uses up the path. The attributes have
+// 32 bits, from 0 up.
+fn targetAttrs(path: Int): (Int, Int, Int) =
+  var w = rtWideOf(path)
+  var a = w32(getFileAttributesW(w + 16))
+  var e = if a == -1 then lastError() else 0
+  // FILE_ATTRIBUTE_REPARSE_POINT
+  if a != -1 and (w32u(a) / 1024) % 2 == 1 then
+    let (whole, fe) = finalOf(path)
+    if whole == 0 then
+      a = -1
+      e = fe
+    else
+      sndl_dec_c(w)
+      w = rtWideOf(whole)
+      sndl_dec_c(whole)
+      a = w32(getFileAttributesW(w + 16))
+      e = if a == -1 then lastError() else 0
+  sndl_dec_c(path)
+  if a == -1 then
+    sndl_dec_c(w)
+    return (-1, 0, e)
+  (w32u(a), w, 0)
+
+// Sets or clears the read-only attribute of a path
+// in UTF-16 whose attributes are `a`: 0, or the
+// error.
+fn setReadOnly(w: Int, a: Int, on: Bool): Int =
+  if (a % 2 == 1) == on then return 0
+  var n = if on then a + 1 else a - 1
+  // no attribute at all is FILE_ATTRIBUTE_NORMAL
+  if n == 0 then n = 128
+  if w32(setFileAttributesW(w + 16, n)) == 0 then lastError() else 0
+
+pub fn rtHostFs(): RtFs =
+  .open(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    // GENERIC_READ, OPEN_EXISTING
+    let (h, e) = openHandle(path, 2147483648, 3)
+    if h == -1 then exit io(ioErrorOf(e))
+    rtFileOf(h, true)
+  .create(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    // GENERIC_WRITE, CREATE_ALWAYS
+    let (h, e) = openHandle(path, 1073741824, 2)
+    if h == -1 then exit io(ioErrorOf(e))
+    rtFileOf(h, false)
+  .createNew(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    let w = rtWideOf(path)
+    sndl_dec_c(path)
+    // GENERIC_WRITE
+    let (h, e) = newHandle(w, 1073741824)
+    sndl_dec_c(w)
+    if h == -1 then exit io(ioErrorOf(e))
+    rtFileOf(h, false)
+  .append(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    // FILE_APPEND_DATA, OPEN_ALWAYS
+    let (h, e) = openHandle(path, 4, 4)
+    if h == -1 then exit io(ioErrorOf(e))
+    rtFileOf(h, false)
+  // a link is followed: one that leads to nothing
+  // does not exist
+  .exists(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      return false
+    let (a, w, _) = targetAttrs(path)
+    if a != -1 then sndl_dec_c(w)
+    a != -1
+  // a link is followed, as `stat` does: `linkInfo`
+  // describes the path itself
+  .info(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    let (ta, w, te) = targetAttrs(path)
+    if ta == -1 then exit io(ioErrorOf(te))
+    // WIN32_FILE_ATTRIBUTE_DATA: attributes (4),
+    // three times (8 each), the size high and low
+    let b = rtStrNew(40)
+    let ok = w32(getFileAttributesExW(w + 16, 0, b + 16))
+    let e = if ok == 0 then lastError() else 0
+    sndl_dec_c(w)
+    if ok == 0 then
+      sndl_dec_c(b)
+      exit io(ioErrorOf(e))
+    let a = w32u(sndl_load(b + 16))
+    // Regular, Directory, Link, Special: a reparse
+    // point is a link
+    let k = if (a / 1024) % 2 == 1 then 2
+      else if (a / 16) % 2 == 1 then 1 else 0
+    let size = w32u(sndl_load(b + 16 + 28)) * 4294967296
+      + w32u(sndl_load(b + 16 + 32))
+    let ft = sndl_load(b + 16 + 20)
+    // word 2, `modified`, is an object: an Instant
+    // of seconds and nanoseconds since 1970, boxed
+    let t = ft - 116444736000000000
+    let fi = rtAlloc(3, header(kData(), 0) + 4 * 65536)
+    sndl_store(fi + 8, k)
+    sndl_store(fi + 16, size)
+    sndl_store(fi + 24, rtBox2(t / 10000000,
+      t % 10000000 * 100))
+    sndl_dec_c(b)
+    fi
+  .list(dir) =>
+    if rtHoldsByte(dir, 0) then
+      sndl_dec_c(dir)
+      exit io(rtZeroInPath())
+    let (xs, e) = listOf(dir)
+    sndl_dec_c(dir)
+    if xs == 0 then exit io(ioErrorOf(e))
+    xs
+  .makeDir(dir) =>
+    if rtHoldsByte(dir, 0) then
+      sndl_dec_c(dir)
+      exit io(rtZeroInPath())
+    let r = makeDirs(dir)
+    sndl_dec_c(dir)
+    // -1 stands for `NotFound`, whose word is 0
+    if r == -1 then exit io(0)
+    if r != 0 then exit io(r)
+  .remove(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    let w = rtWideOf(path)
+    let a = w32(getFileAttributesW(w + 16))
+    // Windows removes nothing that is read-only; on
+    // Linux the mode of a file does not keep it
+    let ro = a != -1 and w32u(a) % 2 == 1
+    if ro then
+      let _ = setReadOnly(w, w32u(a), false)
+    let ok = if a == -1 then 0
+      else if isDirAttr(a) then w32(removeDirectoryW(w + 16))
+      else w32(deleteFileW(w + 16))
+    let e = if ok == 0 then lastError() else 0
+    // still there: it is read-only again
+    if ro and ok == 0 then
+      let _ = setFileAttributesW(w + 16, w32u(a))
+    sndl_dec_c(w)
+    sndl_dec_c(path)
+    if ok == 0 then exit io(ioErrorOf(e))
+  .rename(from, to) =>
+    if rtHoldsByte(from, 0) or rtHoldsByte(to, 0) then
+      sndl_dec_c(from)
+      sndl_dec_c(to)
+      exit io(rtZeroInPath())
+    let a = rtWideOf(from)
+    let b = rtWideOf(to)
+    // MOVEFILE_REPLACE_EXISTING
+    let ok = w32(moveFileExW(a + 16, b + 16, 1))
+    let e = if ok == 0 then lastError() else 0
+    sndl_dec_c(a)
+    sndl_dec_c(b)
+    sndl_dec_c(from)
+    sndl_dec_c(to)
+    if ok == 0 then exit io(ioErrorOf(e))
+  // written with `/`, as `path` and `tempRoot` do
+  .workDir() => hostWorkDir(true)
+  .tempRoot() => tempRootText()
+  .createTemp(prefix, suffix) =>
+    if not isNamePart(prefix) or not isNamePart(suffix) then
+      sndl_dec_c(prefix)
+      sndl_dec_c(suffix)
+      exit io(rtInvalid(notNamePart()))
+    // a name with a random part, made only when
+    // nothing has it; tried again while one has
+    var tries = 0
+    loop
+      let t = tempName(prefix, suffix)
+      let w = rtWideOf(t)
+      // GENERIC_READ and GENERIC_WRITE
+      let (h, e) = newHandle(w, 3221225472)
+      sndl_dec_c(w)
+      if h != -1 then
+        sndl_dec_c(prefix)
+        sndl_dec_c(suffix)
+        return pathAndFile(t, fileWord(h))
+      sndl_dec_c(t)
+      tries += 1
+      if e != 80 or tries >= 16 then
+        sndl_dec_c(prefix)
+        sndl_dec_c(suffix)
+        exit io(ioErrorOf(e))
+  .makeTempDir(prefix) =>
+    if not isNamePart(prefix) then
+      sndl_dec_c(prefix)
+      exit io(rtInvalid(notNamePart()))
+    var tries = 0
+    loop
+      let t = tempName(prefix, rtLit(""))
+      let w = rtWideOf(t)
+      let ok = w32(createDirectoryW(w + 16, 0))
+      let e = if ok == 0 then lastError() else 0
+      sndl_dec_c(w)
+      if ok != 0 then
+        sndl_dec_c(prefix)
+        return t
+      sndl_dec_c(t)
+      tries += 1
+      if e != 183 or tries >= 16 then
+        sndl_dec_c(prefix)
+        exit io(ioErrorOf(e))
+  .resolve(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    let (whole, e) = finalOf(path)
+    if whole != 0 then
+      sndl_dec_c(path)
+      return whole
+    if e != 2 and e != 3 then
+      sndl_dec_c(path)
+      exit io(ioErrorOf(e))
+    // not there. A link that points at nothing is
+    // refused: nothing says where it leads.
+    if attrsOf(path) != -1 then
+      sndl_dec_c(path)
+      exit io(1)
+    // a last part that is missing: its directory
+    // is resolved, and the part added
+    let n = sndl_load(path + 8)
+    var at = n - 1
+    while (at >= 0 and sndl_load8(path + 16 + at) != 47
+        and sndl_load8(path + 16 + at) != 92)
+      at -= 1
+    let dir = if at < 0 then rtLit(".")
+      else if at == 0 then rtLit("/")
+      else if at == 2 and sndl_load8(path + 17) == 58 then
+        rtStrSlice(path, 0, 3)
+      else rtStrSlice(path, 0, at)
+    let (up, e2) = finalOf(dir)
+    sndl_dec_c(dir)
+    if up == 0 then
+      sndl_dec_c(path)
+      exit io(ioErrorOf(e2))
+    let k = sndl_load(up + 8)
+    let lead = if k > 0 and sndl_load8(up + 16 + k - 1) == 47 then k - 1 else k
+    let r = rtStrNew(lead + 1 + n - at - 1)
+    let _ = memcpy(r + 16, up + 16, lead)
+    sndl_store8(r + 16 + lead, 47)
+    let _ = memcpy(r + 16 + lead + 1, path + 16 + at + 1, n - at - 1)
+    sndl_dec_c(up)
+    sndl_dec_c(path)
+    r
+  // one `Access` for the owner, the group and the
+  // others: `read` always, `write` without the
+  // read-only attribute, `run` for a directory
+  .mode(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    let (a, w, e) = targetAttrs(path)
+    if a == -1 then exit io(ioErrorOf(e))
+    sndl_dec_c(w)
+    let m = rtAlloc(3, header(kData(), 0) + 7 * 65536)
+    var i = 1
+    while i <= 3
+      let x = rtAlloc(3, header(kData(), 0))
+      sndl_store(x + 8, 1)
+      sndl_store(x + 16, if a % 2 == 1 then 0 else 1)
+      sndl_store(x + 24, if isDirAttr(a) then 1 else 0)
+      sndl_store(m + 8 * i, x)
+      i += 1
+    m
+  // only `owner.write` is read: it clears the
+  // read-only attribute, or its absence sets it
+  .setMode(path, m) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      sndl_dec_c(m)
+      exit io(rtZeroInPath())
+    let write = sndl_load(sndl_load(m + 8) + 16) != 0
+    sndl_dec_c(m)
+    let (a, w, e) = targetAttrs(path)
+    if a == -1 then exit io(ioErrorOf(e))
+    let e = setReadOnly(w, a, not write)
+    sndl_dec_c(w)
+    if e != 0 then exit io(ioErrorOf(e))
+  // the identifiers of the user and the group, as
+  // `S-1-5-32-544`
+  .owner(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    // READ_CONTROL
+    let (h, e) = securityHandle(path, 131072)
+    sndl_dec_c(path)
+    if h == -1 then exit io(ioErrorOf(e))
+    let b = rtStrNew(1024)
+    let cell = rtStrNew(8)
+    // 1 the user, 2 the group
+    let st = ntQuerySecurityObject(h, 3, b + 16, 1024, cell + 16)
+    let _ = closeHandle(h)
+    sndl_dec_c(cell)
+    if w32(st) != 0 then
+      sndl_dec_c(b)
+      exit io(ioErrorOf(w32u(rtlNtStatusToDosError(st))))
+    // the places of the two in the descriptor
+    let user = sidText(b + 16, w32u(sndl_load(b + 20)))
+    let group = sidText(b + 16, w32u(sndl_load(b + 24)))
+    sndl_dec_c(b)
+    pathAndFile(user, group)
+  // an empty text leaves the user or the group as it is
+  .setOwner(path, user, group) =>
+    let zero = rtHoldsByte(path, 0)
+    let d = descriptorOf(user, group)
+    sndl_dec_c(user)
+    sndl_dec_c(group)
+    if zero or d == 0 then
+      sndl_dec_c(path)
+      if d != 0 then sndl_dec_c(d)
+      if zero then exit io(rtZeroInPath())
+      exit io(rtInvalid("a user or a group is written as `S-1-5-32-544` here"))
+    var e = setSecurity(path, d)
+    if e == 5 or e == 1307 or e == 1314 then
+      // giving a path to another user takes a right that
+      // an administrator holds, and that is off until it
+      // is asked for: SeRestorePrivilege is 18
+      let was = rtStrNew(8)
+      if w32(rtlAdjustPrivilege(18, 1, 0, was + 16)) == 0 then
+        e = setSecurity(path, d)
+        let _ = rtlAdjustPrivilege(18, sndl_load8(was + 16), 0, was + 16)
+      sndl_dec_c(was)
+    sndl_dec_c(path)
+    sndl_dec_c(d)
+    if e == 1307 or e == 1314 then e = 5
+    if e != 0 then exit io(ioErrorOf(e))
+  .makeLink(target, at) =>
+    if rtHoldsByte(target, 0) or rtHoldsByte(at, 0) then
+      sndl_dec_c(target)
+      sndl_dec_c(at)
+      exit io(rtZeroInPath())
+    let e = makeLinkOf(target, at)
+    sndl_dec_c(target)
+    sndl_dec_c(at)
+    if e != 0 then exit io(ioErrorOf(e))
+  // a second name of a file. Where a link leads is
+  // looked up first: Windows would link the link
+  .makeHardLink(file, at) =>
+    if rtHoldsByte(file, 0) or rtHoldsByte(at, 0) then
+      sndl_dec_c(file)
+      sndl_dec_c(at)
+      exit io(rtZeroInPath())
+    let (whole, e) = finalOf(file)
+    sndl_dec_c(file)
+    if whole == 0 then
+      sndl_dec_c(at)
+      exit io(ioErrorOf(e))
+    let wf = rtWideOf(whole)
+    let wa = rtWideOf(at)
+    sndl_dec_c(whole)
+    sndl_dec_c(at)
+    let ok = w32(createHardLinkW(wa + 16, wf + 16, 0))
+    let e2 = if ok == 0 then lastError() else 0
+    sndl_dec_c(wf)
+    sndl_dec_c(wa)
+    if ok == 0 then exit io(ioErrorOf(e2))
+  .readLink(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    let (s, e) = linkTargetOf(path)
+    sndl_dec_c(path)
+    if s == 0 then exit io(ioErrorOf(e))
+    s
+  // the attributes of the path itself
+  .linkInfo(path) =>
+    if rtHoldsByte(path, 0) then
+      sndl_dec_c(path)
+      exit io(rtZeroInPath())
+    let w = rtWideOf(path)
+    // WIN32_FILE_ATTRIBUTE_DATA: attributes (4),
+    // three times (8 each), the size high and low
+    let b = rtStrNew(40)
+    let ok = w32(getFileAttributesExW(w + 16, 0, b + 16))
+    let e = if ok == 0 then lastError() else 0
+    sndl_dec_c(w)
+    sndl_dec_c(path)
+    if ok == 0 then
+      sndl_dec_c(b)
+      exit io(ioErrorOf(e))
+    let a = w32u(sndl_load(b + 16))
+    // Regular, Directory, Link, Special: a reparse
+    // point is a link
+    let k = if (a / 1024) % 2 == 1 then 2
+      else if (a / 16) % 2 == 1 then 1 else 0
+    let size = w32u(sndl_load(b + 16 + 28)) * 4294967296
+      + w32u(sndl_load(b + 16 + 32))
+    let ft = sndl_load(b + 16 + 20)
+    // word 2, `modified`, is an object: an Instant
+    // of seconds and nanoseconds since 1970, boxed
+    let t = ft - 116444736000000000
+    let fi = rtAlloc(3, header(kData(), 0) + 4 * 65536)
+    sndl_store(fi + 8, k)
+    sndl_store(fi + 16, size)
+    sndl_store(fi + 24, rtBox2(t / 10000000,
+      t % 10000000 * 100))
+    sndl_dec_c(b)
+    fi
+
+// A handle of what a path leads to, a file or a
+// directory, for its owner alone; or -1 and the
+// error. `path` is read. Flag 0x2000000 is
+// FILE_FLAG_BACKUP_SEMANTICS, for a directory.
+fn securityHandle(path: Int, access: Int): (Int, Int) =
+  let w = rtWideOf(path)
+  let h = createFileW(w + 16, access, 7, 0, 3, 33554432, 0)
+  let e = if h == -1 then lastError() else 0
+  sndl_dec_c(w)
+  (h, e)
+
+// Gives the path the user and the group of a
+// descriptor: 0 or the error.
+fn setSecurity(path: Int, d: Int): Int =
+  // WRITE_OWNER
+  let (h, e) = securityHandle(path, 524288)
+  if h == -1 then return e
+  let what = (if sndl_load(d + 20) % 4294967296 != 0 then 1 else 0)
+    + (if sndl_load(d + 24) % 4294967296 != 0 then 2 else 0)
+  let st = if what == 0 then 0
+    else ntSetSecurityObject(h, what, d + 16)
+  let _ = closeHandle(h)
+  if w32(st) == 0 then 0 else w32u(rtlNtStatusToDosError(st))
+
+// The text of the identifier at `at` of a descriptor:
+// a version, the count of its last numbers, an
+// authority of 6 bytes, the highest first, and the
+// numbers of 4 bytes. "" for place 0.
+fn sidText(d: Int, at: Int): Int =
+  if at == 0 then return rtLit("")
+  let p = d + at
+  var auth = 0
+  var i = 2
+  while i < 8
+    auth = auth * 256 + sndl_load8(p + i)
+    i += 1
+  var s = rtConcatFree(rtLit("S-1-"), rtShowInt(auth))
+  let n = sndl_load8(p + 1)
+  i = 0
+  while i < n
+    s = rtConcatFree(s, rtConcatFree(rtLit("-"),
+      rtShowInt(w32u(sndl_load(p + 8 + 4 * i)))))
+    i += 1
+  s
+
+// A descriptor whose parts are in one block, with a
+// user and a group by their identifiers, "" for one
+// that is not there; or 0 when a text is none. The
+// texts are read.
+fn descriptorOf(user: Int, group: Int): Int =
+  // the head, 20 bytes, and 68 for each identifier
+  let d = rtStrNew(160)
+  var i = 0
+  while i < 20
+    sndl_store(d + 16 + 8 * i, 0)
+    i += 1
+  // version 1, and SE_SELF_RELATIVE, the highest of 16
+  // bits
+  sndl_store8(d + 16, 1)
+  sndl_store8(d + 19, 128)
+  let n = sidInto(d + 36, user)
+  let m = if n < 0 then -1 else sidInto(d + 36 + n, group)
+  if m < 0 then
+    sndl_dec_c(d)
+    return 0
+  if n > 0 then sndl_store8(d + 20, 20)
+  if m > 0 then sndl_store8(d + 24, 20 + n)
+  d
+
+// Writes the identifier of a text at `p`: how many
+// bytes, 0 for "", or -1 when it is none.
+fn sidInto(p: Int, s: Int): Int =
+  let n = sndl_load(s + 8)
+  if n == 0 then return 0
+  if n < 7 or sndl_load8(s + 16) != 83 or sndl_load8(s + 17) != 45
+      or sndl_load8(s + 18) != 49 or sndl_load8(s + 19) != 45 then
+    return -1
+  sndl_store8(p, 1)
+  // the first number is the authority
+  var k = -1
+  var i = 4
+  while i <= n
+    var v = 0
+    var digits = 0
+    while i < n and sndl_load8(s + 16 + i) != 45
+      let c = sndl_load8(s + 16 + i)
+      if c < 48 or c > 57 or digits == 10 then return -1
+      v = v * 10 + c - 48
+      digits += 1
+      i += 1
+    if digits == 0 or v > 4294967295 or k == 15 then return -1
+    let to = if k < 0 then p + 4 else p + 8 + 4 * k
+    var j = 0
+    while j < 4
+      // the authority has its highest byte first
+      sndl_store8(if k < 0 then to + 3 - j else to + j, v % 256)
+      v = v / 256
+      j += 1
+    k += 1
+    i += 1
+  if k < 1 then return -1
+  sndl_store8(p + 1, k)
+  8 + 4 * k
+
+// Makes a symbolic link at `at`; gives 0 or the
+// error. Both texts are read. Windows wants to
+// know whether the target is a directory, so it
+// is looked at: from the directory of the link
+// when it is relative. A target that is not there
+// makes a link to a file. The target is written
+// with `\`. Flag 2 lets a user in developer mode
+// make a link; a Windows that does not know the
+// flag (error 87) is asked again without it.
+// Error 1314, the right is not held, is given as
+// 5, access denied.
+fn makeLinkOf(target: Int, at: Int): Int =
+  let nt = sndl_load(target + 8)
+  let na = sndl_load(at + 8)
+  let t = rtStrNew(nt)
+  var i = 0
+  while i < nt
+    let c = sndl_load8(target + 16 + i)
+    sndl_store8(t + 16 + i, if c == 47 then 92 else c)
+    i += 1
+  let c0 = if nt >= 1 then sndl_load8(target + 16) else 0
+  let c1 = if nt >= 2 then sndl_load8(target + 17) else 0
+  let whole = c0 == 47 or c0 == 92 or c1 == 58
+  var cut = na
+  while (cut > 0
+      and sndl_load8(at + 16 + cut - 1) != 47
+      and sndl_load8(at + 16 + cut - 1) != 92)
+    cut -= 1
+  let lead = if whole then 0 else cut
+  let full = rtStrNew(lead + nt)
+  let _ = memcpy(full + 16, at + 16, lead)
+  let _ = memcpy(full + 16 + lead, target + 16, nt)
+  let flags = if isDirAttr(attrsOf(full)) then 1 else 0
+  sndl_dec_c(full)
+  let wt = rtWideOf(t)
+  let wa = rtWideOf(at)
+  sndl_dec_c(t)
+  var ok = w32u(createSymbolicLinkW(wa + 16, wt + 16, flags + 2)) % 256
+  var e = if ok == 0 then lastError() else 0
+  if ok == 0 and e == 87 then
+    ok = w32u(createSymbolicLinkW(wa + 16, wt + 16, flags)) % 256
+    e = if ok == 0 then lastError() else 0
+  sndl_dec_c(wt)
+  sndl_dec_c(wa)
+  if e == 1314 then 5 else e
+
+// The target of a link, written with `/`; or 0
+// and the error. `path` is read. The handle opens
+// the link itself (FILE_FLAG_OPEN_REPARSE_POINT),
+// and FSCTL_GET_REPARSE_POINT gives its data: a
+// tag, then for a symbolic link (0xA000000C) and
+// for a junction (0xA0000003) the places of two
+// names in a buffer of UTF-16, which starts four
+// bytes later for a symbolic link. The name to
+// show is taken; where it is empty, the other one
+// without its `\??\`. A path that is no link is
+// error 4390.
+fn linkTargetOf(path: Int): (Int, Int) =
+  let w = rtWideOf(path)
+  let h = createFileW(w + 16, 0, 7, 0, 3, 35651584, 0)
+  let e = if h == -1 then lastError() else 0
+  sndl_dec_c(w)
+  if h == -1 then return (0, e)
+  let b = rtStrNew(16384)
+  let got = rtStrNew(8)
+  let ok = w32(deviceIoControl(h, 589992, 0, 0, b + 16, 16384,
+    got + 16, 0))
+  let e2 = if ok == 0 then lastError() else 0
+  let _ = closeHandle(h)
+  sndl_dec_c(got)
+  if ok == 0 then
+    sndl_dec_c(b)
+    return (0, e2)
+  let tag = w32u(sndl_load(b + 16))
+  let base = if tag == 2684354572 then 20
+    else if tag == 2684354563 then 16 else 0
+  if base == 0 then
+    sndl_dec_c(b)
+    return (0, 4390)
+  var off = sndl_load8(b + 16 + 12) + 256 * sndl_load8(b + 16 + 13)
+  var len = sndl_load8(b + 16 + 14) + 256 * sndl_load8(b + 16 + 15)
+  if len == 0 then
+    off = sndl_load8(b + 16 + 8) + 256 * sndl_load8(b + 16 + 9)
+    len = sndl_load8(b + 16 + 10) + 256 * sndl_load8(b + 16 + 11)
+    let q = b + 16 + base + off
+    if len >= 8 and sndl_load8(q) == 92 and sndl_load8(q + 2) == 63
+        and sndl_load8(q + 4) == 63 and sndl_load8(q + 6) == 92 then
+      off += 8
+      len -= 8
+  let p = b + 16 + base + off
+  var i = 0
+  while i < len / 2
+    if sndl_load8(p + 2 * i) == 92
+        and sndl_load8(p + 2 * i + 1) == 0 then
+      sndl_store8(p + 2 * i, 47)
+    i += 1
+  let s = rtFromWide(p, len / 2)
+  sndl_dec_c(b)
+  (s, 0)
+
+// The path with every link followed, absolute,
+// written with `/`: the final path of a handle on
+// it; or 0 and the error. `path` is read. The
+// handle asks for no access, and
+// FILE_FLAG_BACKUP_SEMANTICS lets it be a
+// directory. The prefix `\\?\` is taken off, and
+// `\\?\UNC\` becomes `//`.
+fn finalOf(path: Int): (Int, Int) =
+  let w = rtWideOf(path)
+  let h = createFileW(w + 16, 0, 7, 0, 3, 33554432, 0)
+  let e = if h == -1 then lastError() else 0
+  sndl_dec_c(w)
+  if h == -1 then return (0, e)
+  let b = rtStrNew(2 * 32768 + 2)
+  let k = w32(getFinalPathNameByHandleW(h, b + 16, 32768, 0))
+  let e2 = if k <= 0 or k >= 32768 then lastError() else 0
+  let _ = closeHandle(h)
+  if k <= 0 or k >= 32768 then
+    sndl_dec_c(b)
+    return (0, if e2 == 0 then 5 else e2)
+  var from = 0
+  if k >= 4 and unitAt(b, 0) == 92 and unitAt(b, 1) == 92
+      and unitAt(b, 2) == 63 and unitAt(b, 3) == 92 then
+    from = 4
+    if k >= 8 and unitAt(b, 4) == 85 and unitAt(b, 5) == 78
+        and unitAt(b, 6) == 67 and unitAt(b, 7) == 92 then
+      from = 6
+      sndl_store8(b + 16 + 12, 92)
+  var i = from
+  while i < k
+    if unitAt(b, i) == 92 then sndl_store8(b + 16 + 2 * i, 47)
+    i += 1
+  let s = rtFromWide(b + 16 + 2 * from, k - from)
+  sndl_dec_c(b)
+  (s, 0)
+
+// Unit i of the UTF-16 in an object of bytes.
+fn unitAt(b: Int, i: Int): Int =
+  sndl_load8(b + 16 + 2 * i) + 256 * sndl_load8(b + 17 + 2 * i)
+
+// Makes the directory and those above it. As
+// std/fs says, one that is there already is no
+// failure, and a file in its place is `Exists`.
+// Gives 0, or the `IoError`, with -1 for
+// `NotFound`, whose word is 0. A part that ends
+// with `:`, a drive, is not made.
+fn makeDirs(dir: Int): Int =
+  let n = sndl_load(dir + 8)
+  let b = rtStrNew(n)
+  let _ = memcpy(b + 16, dir + 16, n)
+  // the longest part that is there is not made:
+  // a server and a share of a path `//server/share`
+  // cannot be, and a directory above may refuse
+  var from = 0
+  var j = n
+  while j >= 1 and from == 0
+    let cj = if j < n then sndl_load8(b + 16 + j) else 0
+    if j == n or cj == 47 or cj == 92 then
+      let part = rtStrSlice(dir, 0, j)
+      let there = attrsOf(part)
+      if there != -1 then from = j
+      sndl_dec_c(part)
+      if there != -1 and not isDirAttr(there) then
+        // a file, at the path or above it
+        sndl_dec_c(b)
+        return 2
+    j -= 1
+  var i = 1
+  while i <= n
+    let c = if i < n then sndl_load8(b + 16 + i) else 0
+    if i > from and (i == n or c == 47 or c == 92) then
+      if sndl_load8(b + 16 + i - 1) != 58 then
+        sndl_store8(b + 16 + i, 0)
+        let w = rtWide(b + 16, i)
+        let ok = w32(createDirectoryW(w + 16, 0))
+        let e = if ok == 0 then lastError() else 0
+        sndl_dec_c(w)
+        if ok == 0 and e != 183 then
+          let r = ioErrorOf(e)
+          sndl_dec_c(b)
+          return if r == 0 then -1 else r
+        if i < n then sndl_store8(b + 16 + i, c)
+    i += 1
+  sndl_dec_c(b)
+  // what is at the path must be a directory
+  let a = attrsOf(dir)
+  if a != -1 and not isDirAttr(a) then 2 else 0
+
+// Whether a text may be a part of the name of a
+// temporary entry: with a separator in it, the
+// entry would lie in another directory.
+fn isNamePart(s: Int): Bool =
+  not (rtHoldsByte(s, 0) or rtHoldsByte(s, 47)
+    or rtHoldsByte(s, 92) or rtHoldsByte(s, 58))
+
+fn notNamePart(): Str =
+  "the name of a temporary entry with a separator"
+
+// The directory of temporary files, by
+// GetTempPathW, written with `/` and with no
+// separator at its end.
+fn tempRootText(): Int =
+  let b = rtStrNew(2 * 262 + 2)
+  var k = w32(getTempPathW(261, b + 16))
+  if k > 1 and sndl_load8(b + 16 + 2 * (k - 1)) == 92 then k -= 1
+  // written with `/`, as `resolve` writes a path
+  var i = 0
+  while i < k
+    if unitAt(b, i) == 92 then sndl_store8(b + 16 + 2 * i, 47)
+    i += 1
+  let s = if k <= 0 then rtLit(".") else rtFromWide(b + 16, k)
+  sndl_dec_c(b)
+  s
+
+// A name for a temporary entry: the root, the
+// prefix, 16 random hex digits, the suffix. The
+// prefix and the suffix are read.
+fn tempName(prefix: Int, suffix: Int): Int =
+  let root = tempRootText()
+  let a = sndl_load(root + 8)
+  let b = sndl_load(prefix + 8)
+  let c = sndl_load(suffix + 8)
+  let t = rtStrNew(a + 1 + b + 16 + c)
+  let _ = memcpy(t + 16, root + 16, a)
+  sndl_store8(t + 16 + a, 47)
+  let _ = memcpy(t + 16 + a + 1, prefix + 16, b)
+  let r = rtStrNew(8)
+  sndl_store(r + 16, rtRandomWord())
+  var i = 0
+  while i < 8
+    let v = sndl_load8(r + 16 + i)
+    sndl_store8(t + 16 + a + 1 + b + 2 * i, hexDigit(v / 16))
+    sndl_store8(t + 16 + a + 1 + b + 2 * i + 1, hexDigit(v % 16))
+    i += 1
+  let _ = memcpy(t + 16 + a + 1 + b + 16, suffix + 16, c)
+  sndl_dec_c(r)
+  sndl_dec_c(root)
+  t
+
+fn hexDigit(v: Int): Int = if v < 10 then 48 + v else 87 + v
+
+// The entries of a directory but `.` and `..`, as
+// paths under it, sorted by name, and 0; or 0 and
+// the error.
+fn listOf(dir: Int): (Int, Int) =
+  let n = sndl_load(dir + 8)
+  let last = if n > 0 then sndl_load8(dir + 16 + n - 1) else 0
+  let sep = last == 47 or last == 92
+  let pat = rtStrNew(n + 2)
+  let _ = memcpy(pat + 16, dir + 16, n)
+  var m = n
+  if not sep then
+    sndl_store8(pat + 16 + m, 47)
+    m += 1
+  sndl_store8(pat + 16 + m, 42)
+  let wp = rtWide(pat + 16, m + 1)
+  sndl_dec_c(pat)
+  // WIN32_FIND_DATAW: the name at 44, 260 units
+  let data = rtStrNew(600)
+  let h = findFirstFileW(wp + 16, data + 16)
+  let e = if h == -1 then lastError() else 0
+  sndl_dec_c(wp)
+  if h == -1 then
+    sndl_dec_c(data)
+    return (0, e)
+  var xs = rtListNew(0)
+  sndl_store(xs, sndl_load(xs) + 65536)
+  loop
+    let np = data + 16 + 44
+    let name = rtFromWide(np, rtWideLen(np))
+    let len = sndl_load(name + 8)
+    if not isDot(name + 16, len) then
+      let k = if sep then n else n + 1
+      let s = rtStrNew(k + len)
+      let _ = memcpy(s + 16, dir + 16, n)
+      if not sep then sndl_store8(s + 16 + n, 47)
+      let _ = memcpy(s + 16 + k, name + 16, len)
+      xs = rtListPushWord(xs, s)
+    sndl_dec_c(name)
+    if w32(findNextFileW(h, data + 16)) == 0 then break
+  let _ = findClose(h)
+  sndl_dec_c(data)
+  rtSortTexts(xs)
+  (xs, 0)
+
+fn isDot(p: Int, n: Int): Bool =
+  (n == 1 and sndl_load8(p) == 46)
+    or (n == 2 and sndl_load8(p) == 46 and sndl_load8(p + 1) == 46)
+
+// ---- files
+
+// The `(Path, File)` of `createTemp`. A method
+// gives a value of two words in a box; this one
+// says that both words are objects, which the
+// caller takes over.
+fn pathAndFile(p: Int, f: Int): Int =
+  let b = rtAlloc(2, header(kBox(), 0) + 3 * 65536)
+  sndl_store(b + 8, p)
+  sndl_store(b + 16, f)
+  b
+
+// The file of a handle as a word, which the
+// caller owns.
+fn fileWord(h: Int): Int = rtFileOf(h, true)
+
+/// The reader and the writer of a file may outlive
+/// it. The system gives the number of a closed file
+/// to the next one that is opened, so they share
+/// with the file whether it is open, and take
+/// `Closed` after its `close`.
+///
+/// `reads` says whether the handle may read. A read
+/// at an offset moves the position of the handle it
+/// uses, also with an OVERLAPPED. So `readAt` has a
+/// handle of its own, opened at its first use: the
+/// reader and the writer go on where they were.
+pub fn rtFileOf(h: Int, reads: Bool): RtFile =
+  let isOpen = Shared(true)
+  let second = Shared(0)
+  .reader() => fileReader(h, isOpen)
+  .writer() => fileWriter(h, isOpen)
+  .readAt(offset, max) =>
+    if offset < 0 or max < 0 then
+      let _ = rtBugOf(rtLit("readAt needs an offset and a count from zero up, "
+      ), rtConcatFree(rtShowInt(offset), rtConcatFree(rtLit(" and "),
+        rtShowInt(max))))
+    let b = rtStrNew(max)
+    // OVERLAPPED: two words, the offset, an event
+    let ov = rtStrNew(32)
+    sndl_store(ov + 16, 0)
+    sndl_store(ov + 24, 0)
+    sndl_store(ov + 32, offset)
+    sndl_store(ov + 40, 0)
+    let cell = rtStrNew(8)
+    sndl_store(cell + 16, 0)
+    let own = if reads then secondOf(h, second) else h
+    // a file whose path was removed is not opened
+    // again: its position is put back
+    let at = if own == h then positionOf(h) else -1
+    let ok = w32(readFile(own, b + 16, max, cell + 16, ov + 16))
+    let e = if ok == 0 then lastError() else 0
+    if at >= 0 then
+      let _ = setFilePointerEx(h, at, 0, 0)
+    let r = w32u(sndl_load(cell + 16))
+    sndl_dec_c(ov)
+    sndl_dec_c(cell)
+    // ERROR_HANDLE_EOF: nothing at the offset
+    if ok == 0 and e != 38 then
+      sndl_dec_c(b)
+      exit io(ioErrorOf(e))
+    let out = rtBytesSlice(b, 0, if ok == 0 then 0 else r)
+    sndl_dec_c(b)
+    out
+  .size() =>
+    let b = rtStrNew(8)
+    let ok = w32(getFileSizeEx(h, b + 16))
+    let e = if ok == 0 then lastError() else 0
+    if ok == 0 then
+      sndl_dec_c(b)
+      exit io(ioErrorOf(e))
+    let n = sndl_load(b + 16)
+    sndl_dec_c(b)
+    n
+  .close() =>
+    if isOpen.value then
+      isOpen.update(_ => false)
+      if second.value > 0 then
+        let _ = closeHandle(second.value)
+      let _ = closeHandle(h)
+
+// The second handle of a file, for reading at an
+// offset; the first one where Windows gives none.
+// Two threads may both open it: one of them stays.
+fn secondOf(h: Int, second: Shared<Int>): Int =
+  if second.value == 0 then
+    // GENERIC_READ, shared with every other use
+    let n = reOpenFile(h, 2147483648, 7, 0)
+    second.update(x => if x == 0 then n else x)
+    if n != -1 and second.value != n then
+      let _ = closeHandle(n)
+  if second.value == -1 then h else second.value
+
+// Where the next read or write of a handle goes, or
+// -1 for one that has no position.
+fn positionOf(h: Int): Int =
+  let cell = rtStrNew(8)
+  // FILE_CURRENT
+  let ok = w32(setFilePointerEx(h, 0, cell + 16, 1))
+  let at = if ok == 0 then -1 else sndl_load(cell + 16)
+  sndl_dec_c(cell)
+  at
+
+// Whether other tasks may run while this one
+// waits for the system.
+fn withTasks(): Bool = not rtAlone() and asyncHere() == 0
+
+// The wait of the scheduler (sched.sndl) for the
+// handles that tasks wait for: events and
+// programs, at `fds` with a 1 above each, as the
+// descriptors of `poll` are. It ends when one is
+// set, when an interrupt comes or after `ms`
+// milliseconds, with no limit for -1. The one
+// that is set gets a mark, at each of its places;
+// 1 then, else 0. Windows refuses to wait for one
+// handle twice, so it is given once.
+// Windows waits for 64 at most: more are asked
+// in turns.
+fn hostPoll(fds: Int, n: Int, ms: Int): Int =
+  let k = if n > 63 then 63 else n
+  let hs = rtStrNew(8 * (k + 1))
+  var m = 0
+  var i = 0
+  while i < k
+    let h = sndl_load(fds + 8 * i) % 4294967296
+    var j = 0
+    while j < m and sndl_load(hs + 16 + 8 * j) != h
+      j += 1
+    if j == m then
+      sndl_store(hs + 16 + 8 * m, h)
+      m += 1
+    i += 1
+  sndl_store(hs + 16 + 8 * m, sndl_load(sndl_interrupt() + 24))
+  var lim = if ms < 0 then 4294967295 else ms
+  if n > 63 and lim > 10 then lim = 10
+  let r = w32u(waitForMultipleObjects(m + 1, hs + 16, 0, lim))
+  let came = if r < m then sndl_load(hs + 16 + 8 * r) else 0
+  sndl_dec_c(hs)
+  if r >= m then return 0
+  i = 0
+  while i < n
+    let x = sndl_load(fds + 8 * i)
+    if x % 4294967296 == came then
+      sndl_store(fds + 8 * i, x + 281474976710656)
+    i += 1
+  1
+
+// The running task waits until the handle is set,
+// and the other tasks go on. A cancel does not end
+// the wait.
+fn waitHandle(h: Int, what: Int) =
+  if not withTasks() then
+    // INFINITE
+    let _ = waitForSingleObject(h, 4294967295)
+    return
+  while w32u(waitForSingleObject(h, 0)) != 0
+    rtWaitFdStay(h, 1, what)
+
+fn fileReader(h: Int, isOpen: Shared<Bool>): RtReader =
+  .read(max) =>
+    if not isOpen.value then exit io(3)
+    let inner = rtFdReader(h)
+    inner.read(max)
+
+fn fileWriter(h: Int, isOpen: Shared<Bool>): RtWriter =
+  .write(data) =>
+    if not isOpen.value then
+      sndl_dec_c(data)
+      exit io(3)
+    let inner = rtFdWriter(h)
+    inner.write(data)
+  .writeFrom(data) =>
+    let same = fileWriter(h, isOpen)
+    same.write(rtArrBytes(data))
+  .flush() =>
+    if not isOpen.value then exit io(3)
+
+pub fn rtFdReader(h: Int): RtReader =
+  .read(max) =>
+    // what waits is written before the console is read
+    if rtIsStdin(h) then rtOutFlush()
+    if max <= 0 then
+      let _ = rtBugOf(rtLit("read needs a count above zero, not "),
+        rtShowInt(max))
+    loop
+      let b = rtStrNew(max)
+      let r = readSome(h, b + 16, max, false) on io(e) =>
+        sndl_dec_c(b)
+        exit io(e)
+      if r < 0 then
+        // a cancel ended the wait: it lands here
+        sndl_dec_c(b)
+        rtPoint()
+        continue
+      if r == 0 then
+        sndl_dec_c(b)
+        exit end
+      let out = rtBytesSlice(b, 0, r)
+      sndl_dec_c(b)
+      return out
+
+// Reads what there is, at most `max` bytes, or
+// characters of UTF-16 from a console: the count,
+// 0 at the end. An interrupt ends a read that
+// waits, and the cancel lands here.
+//
+// With other tasks about, a thread of its own does
+// the read (`sndl_read_entry` of the machine level)
+// and sets an event, which this task waits for as
+// for a channel. A cancel of the task ends the
+// read; the count is then -1, and the caller gives
+// its buffers back before the cancel lands.
+fn readSome(h: Int, p: Int, max: Int, console: Bool): Int | io: Int =
+  loop
+    rtHostPoint()
+    if withTasks() then
+      let blk = zeroed(64)
+      sndl_store(blk, h)
+      sndl_store(blk + 8, p)
+      sndl_store(blk + 16, max)
+      sndl_store(blk + 24, if console then 1 else 0)
+      // an event that stays set, not set yet
+      let ev = createEventW(0, 1, 0, 0)
+      sndl_store(blk + 56, ev)
+      let th = if ev == 0 then 0
+        else createThread(0, 0, sndl_read_entry(), blk, 0, 0)
+      if th != 0 then
+        var ended = false
+        var turn = 0
+        while w32u(waitForSingleObject(ev, 0)) != 0
+          if rtMustLeave() then
+            // the read may not have begun: asked
+            // again until it has ended
+            ended = true
+            let _ = cancelSynchronousIo(th)
+            // it ends at once as a rule, and this
+            // task waits here, so that the cancel
+            // lands in its turn; a read that does
+            // not end lets the other tasks go on
+            if turn < 20 then
+              let _ = waitForSingleObject(ev, 1)
+              turn += 1
+            else
+              timerIn(rtWaitOn(nodeTimer(), 0, 0), 1000000)
+              rtWaitStay(rtLit("input"))
+          else rtWaitFdStay(ev, 1, rtLit("input"))
+        let ok = w32(sndl_load(blk + 40))
+        let r = w32u(sndl_load(blk + 32))
+        let e = if ok == 0 or r == 0 then w32u(sndl_load(blk + 48)) else 0
+        let _ = closeHandle(th)
+        let _ = closeHandle(ev)
+        sndl_free(blk)
+        if r > 0 and ok != 0 then return r
+        if ended and e == 995 then return -1
+        if endedRead(e) then continue
+        if ok != 0 or e == 109 then return 0
+        exit io(ioErrorOf(e))
+      if ev != 0 then
+        let _ = closeHandle(ev)
+      sndl_free(blk)
+    let cell = rtStrNew(8)
+    sndl_store(cell + 16, 0)
+    sndl_store(sndl_interrupt() + 16, 1)
+    let ok = if console then w32(readConsoleW(h, p, max, cell + 16, 0))
+      else w32(readFile(h, p, max, cell + 16, 0))
+    let r = w32u(sndl_load(cell + 16))
+    let e = if ok == 0 or r == 0 then lastError() else 0
+    sndl_store(sndl_interrupt() + 16, 0)
+    sndl_dec_c(cell)
+    if r > 0 and ok != 0 then return r
+    if endedRead(e) then continue
+    // ERROR_BROKEN_PIPE: the writer has closed it
+    if ok != 0 or e == 109 then return 0
+    exit io(ioErrorOf(e))
+
+// Reads the standard input: the count of bytes, 0
+// at its end. A console gives UTF-16, and Ctrl+Z
+// at the start of a line ends its input.
+fn rtInRead(p: Int, max: Int): Int | io: Int =
+  loop
+    let r = inRead(p, max) on io(e) => exit io(e)
+    if r >= 0 then return r
+    // a cancel ended the wait: it lands here
+    rtPoint()
+
+fn inRead(p: Int, max: Int): Int | io: Int =
+  let h = getStdHandle(-10)
+  if not isConsole(h) then
+    let r = readSome(h, p, max, false) on io(e) => exit io(e)
+    return r
+  // a character of UTF-16 is 3 bytes at most
+  let k = if max < 3 then 1 else max / 3
+  let w = rtStrNew(2 * k)
+  let n = (if withTasks() and givesKeys(h) then readKeys(h, w + 16, k)
+    else if withTasks() or lineKept() then readLineOf(h, w + 16, k)
+    else readSome(h, w + 16, k, true)) on io(e) =>
+    sndl_dec_c(w)
+    exit io(e)
+  let ends = n == 0 or (sndl_load8(w + 16) == 26 and sndl_load8(w + 17) == 0)
+  let r = if n < 0 then -1
+    else if ends then 0
+    else w32(wideCharToMultiByte(65001, 0, w + 16, n, p, max, 0, 0))
+  sndl_dec_c(w)
+  // a character that has no room in 1 or 2 bytes is
+  // a `?`, since a count of 0 is the end
+  if r == 0 and max < 3 and not ends then
+    sndl_store8(p, 63)
+    return 1
+  r
+
+// Whether a console gives each key at once: its
+// ENABLE_LINE_INPUT is off.
+fn givesKeys(h: Int): Bool = consoleMode(h) / 2 % 2 == 0
+
+// The mode of a console's input, or 2, a line at a
+// time, when it has none.
+fn consoleMode(h: Int): Int =
+  let cell = rtStrNew(8)
+  let ok = w32(getConsoleMode(h, cell + 16))
+  let mode = w32u(sndl_load(cell + 16))
+  sndl_dec_c(cell)
+  if ok != 0 then mode else 2
+
+// ---- a line of the console
+//
+// A read of the console may not be canceled: the
+// console keeps it, gives it the next line, and that
+// line is lost. So the read of a line is one of the
+// process, on a thread of its own as in readSome. A
+// task that is canceled leaves it, and the next
+// read of the console waits for the same one, so a
+// line half typed goes on too.
+//
+// Its block stays, in the state of the main thread:
+// 0 to 56 as `sndl_read_entry` has them, 64 whether a
+// read is under way, and then the characters that
+// were read and not yet given: 72 the address, 80
+// the count, 88 the mode of the console when the
+// read began. The lock is that of startsIn.
+
+fn lineUnits(): Int = 16384
+
+fn lineBlock(h: Int): Int =
+  let at = rtSharedState() + sLine()
+  if sndl_load(at) != 0 then return sndl_load(at)
+  let live = sndl_live_count()
+  let b = zeroed(96)
+  sndl_store(b, h)
+  sndl_store(b + 8, zeroed(2 * lineUnits()))
+  sndl_store(b + 16, lineUnits())
+  sndl_store(b + 24, 1)
+  sndl_store(b + 56, createEventW(0, 1, 0, 0))
+  sndl_store(at, b)
+  rtNotOfBlock(rtBlockStart(), live)
+  b
+
+// Whether a read of a line is under way, or some of
+// one is left.
+fn lineKept(): Bool =
+  if mainState() == 0 then return false
+  let lock = startsIn()
+  let b = sndl_load(mainState() + sLine())
+  let r = b != 0 and (sndl_load(b + 64) != 0 or sndl_load(b + 80) != 0)
+  startsOut(lock)
+  r
+
+fn readLineOf(h: Int, p: Int, max: Int): Int | io: Int =
+  // a read that shows what is typed does not go on for
+  // one that hides it
+  endLine(h, consoleMode(h))
+  loop
+    rtHostPoint()
+    let lock = startsIn()
+    let b = lineBlock(h)
+    let ev = sndl_load(b + 56)
+    var fault = -1
+    var ok = 1
+    if sndl_load(b + 64) != 0 and w32u(waitForSingleObject(ev, 0)) == 0 then
+      sndl_store(b + 64, 0)
+      ok = w32(sndl_load(b + 40))
+      let r = w32u(sndl_load(b + 32))
+      if ok != 0 and r > 0 then
+        sndl_store(b + 72, sndl_load(b + 8))
+        sndl_store(b + 80, r)
+      else if ok == 0 or w32u(sndl_load(b + 48)) == 995 then
+        fault = w32u(sndl_load(b + 48))
+      else fault = 0
+    let left = sndl_load(b + 80)
+    if left > 0 then
+      let n = if left < max then left else max
+      let from = sndl_load(b + 72)
+      let _ = memcpy(p, from, 2 * n)
+      sndl_store(b + 72, from + 2 * n)
+      sndl_store(b + 80, left - n)
+      startsOut(lock)
+      return n
+    if fault >= 0 then
+      startsOut(lock)
+      if endedRead(fault) then continue
+      if ok != 0 or fault == 109 then return 0
+      exit io(ioErrorOf(fault))
+    if withTasks() and rtMustLeave() then
+      startsOut(lock)
+      return -1
+    if sndl_load(b + 64) == 0 then
+      let _ = resetEvent(ev)
+      sndl_store(b + 32, 0)
+      sndl_store(b + 88, consoleMode(h))
+      let th = createThread(0, 0, sndl_read_entry(), b, 0, 0)
+      if th == 0 then
+        let e = lastError()
+        startsOut(lock)
+        exit io(ioErrorOf(e))
+      sndl_store(b + 64, 1)
+      let _ = closeHandle(th)
+    startsOut(lock)
+    if withTasks() then rtWaitFdStay(ev, 1, rtLit("input"))
+    else
+      // an interrupt ends the wait too
+      let one = rtStrNew(8)
+      sndl_store(one + 16, ev + 4294967296)
+      let _ = hostPoll(one + 16, 1, -1)
+      sndl_dec_c(one)
+
+// Ends a read of a line that a canceled task left,
+// before keys are read: it would take them. An Enter
+// ends it, and what was typed of the line is
+// dropped. One that began with the mode `same` goes
+// on, and so does one that has its line.
+fn endLine(h: Int, same: Int) =
+  if mainState() == 0 then return
+  let lock = startsIn()
+  let b = sndl_load(mainState() + sLine())
+  if b != 0 and sndl_load(b + 64) != 0 and sndl_load(b + 88) != same then
+    let ev = sndl_load(b + 56)
+    if w32u(waitForSingleObject(ev, 0)) != 0 then
+      // two records, down and up: KEY_EVENT, once,
+      // VK_RETURN and its character
+      let rs = rtStrNew(40)
+      let cell = rtStrNew(8)
+      var i = 0
+      while i < 5
+        sndl_store(rs + 16 + 8 * i, 0)
+        i += 1
+      i = 0
+      while i < 2
+        let at = rs + 16 + 20 * i
+        sndl_store8(at, 1)
+        sndl_store8(at + 4, 1 - i)
+        sndl_store8(at + 8, 1)
+        sndl_store8(at + 10, 13)
+        sndl_store8(at + 12, 28)
+        sndl_store8(at + 14, 13)
+        i += 1
+      let _ = writeConsoleInputW(h, rs + 16, 2, cell + 16)
+      sndl_dec_c(cell)
+      sndl_dec_c(rs)
+      if w32u(waitForSingleObject(ev, 1000)) == 0 then
+        sndl_store(b + 64, 0)
+  startsOut(lock)
+
+// Reads the keys of such a console while other
+// tasks go on: the count of characters of UTF-16,
+// or -1 when a cancel ended the wait.
+//
+// A console gives no key any more to
+// `ReadConsoleW` once `CancelSynchronousIo` has
+// ended one that waited. So nothing here is
+// canceled: the task waits for the handle, which
+// is set while there are events, and only then
+// takes them.
+fn readKeys(h: Int, p: Int, max: Int): Int | io: Int =
+  endLine(h, -1)
+  loop
+    rtHostPoint()
+    loop
+      let r = w32u(waitForSingleObject(h, 0))
+      if r == 0 then break
+      // WAIT_FAILED
+      if r == 4294967295 then exit io(ioErrorOf(lastError()))
+      if rtMustLeave() then return -1
+      rtWaitFdStay(h, 1, rtLit("input"))
+    var n = takeKeys(h, p, max, 256) on io(e) => exit io(e)
+    // the second half of a character of two follows
+    // at once
+    var turn = 0
+    while n > 0 and n < max and turn < 10 and isFirstHalf(p + 2 * (n - 1))
+      turn += 1
+      if w32u(waitForSingleObject(h, 10)) == 0 then
+        let more = takeKeys(h, p + 2 * n, max - n, 1) on io(e) => exit io(e)
+        n += more
+    if n > 0 then return n
+
+fn isFirstHalf(at: Int): Bool = sndl_load8(at + 1) / 4 == 54
+
+// Takes at most `most` of the events that a console
+// has, and writes the characters of its keys: the
+// count, 0 when no event was one. It asks for no
+// more than there are, since `ReadConsoleInputW`
+// waits for the first, and a lock keeps another
+// thread from taking them in between. An
+// INPUT_RECORD is 20 bytes: its kind at 0, and for
+// a key whether it went down at 4, how often at 8,
+// its number at 10, the character at 14 and the
+// keys held at 16.
+fn takeKeys(h: Int, p: Int, max: Int, most: Int): Int | io: Int =
+  var k = if max < most then max else most
+  let b = rtStrNew(20 * k)
+  let cell = rtStrNew(8)
+  sndl_store(cell + 16, 0)
+  let lock = startsIn()
+  var ok = w32(getNumberOfConsoleInputEvents(h, cell + 16))
+  let there = w32u(sndl_load(cell + 16))
+  if there < k then k = there
+  sndl_store(cell + 16, 0)
+  if ok != 0 and k > 0 then
+    ok = w32(readConsoleInputW(h, b + 16, k, cell + 16))
+  let e = if ok == 0 then lastError() else 0
+  startsOut(lock)
+  let got = w32u(sndl_load(cell + 16))
+  sndl_dec_c(cell)
+  if ok == 0 then
+    sndl_dec_c(b)
+    exit io(ioErrorOf(e))
+  var n = 0
+  var i = 0
+  while i < got
+    let at = b + 16 + 20 * i
+    // KEY_EVENT
+    if half(at) == 1 then
+      let down = half(at + 4) != 0
+      let key = half(at + 10)
+      let c = half(at + 14)
+      let ctrl = sndl_load8(at + 16) / 4 % 4 != 0
+      // VK_MENU: a character written by its number
+      // comes when Alt goes up
+      let some = if c != 0 then down or key == 18
+        // Ctrl with the space bar or 2 is the byte 0
+        else down and ctrl and (key == 32 or key == 50)
+      var times = if not some then 0
+        else if down and half(at + 8) > 1 then half(at + 8)
+        else 1
+      while times > 0 and n < max
+        sndl_store8(p + 2 * n, c % 256)
+        sndl_store8(p + 2 * n + 1, c / 256)
+        n += 1
+        times -= 1
+    i += 1
+  sndl_dec_c(b)
+  n
+
+// The number of 16 bits at an address.
+fn half(at: Int): Int = sndl_load8(at) + 256 * sndl_load8(at + 1)
+
+fn isConsole(h: Int): Bool =
+  let cell = rtStrNew(8)
+  let ok = w32(getConsoleMode(h, cell + 16))
+  sndl_dec_c(cell)
+  ok != 0
+
+// The handle of a stream: 0 the input, 1 the
+// output, 2 the errors.
+fn streamHandle(s: Int): Int = getStdHandle(-10 - s)
+
+fn rtIsTerminal(s: Int): Bool = isConsole(streamHandle(s))
+
+// The writer of the output (1) or of the errors
+// (2). A console takes text (rtWinWrite).
+fn rtStreamWriter(s: Int): Int =
+  let h = streamHandle(s)
+  if s == 2 and isConsole(h) then return errorConsole()
+  rtFdWriter(h)
+
+fn errorConsole(): Int = rtErrorConsole()
+
+pub fn rtErrorConsole(): RtWriter =
+  .write(data) =>
+    rtHostPoint()
+    rtWrite(2, data)
+    sndl_dec_c(data)
+  .writeFrom(data) =>
+    let same = rtErrorConsole()
+    same.write(rtArrBytes(data))
+  .flush() => ()
+
+pub fn rtFdWriter(h: Int): RtWriter =
+  .write(data) =>
+    rtHostPoint()
+    let n = sndl_load(data + 8)
+    // the console's output is kept with what `print` wrote
+    if rtIsStdout(h) then
+      rtOutWrite(data + 16, n)
+      sndl_dec_c(data)
+      let e = rtOutLost()
+      if e != 0 then exit io(ioErrorOf(e))
+      return
+    let cell = rtStrNew(8)
+    var at = 0
+    while at < n
+      sndl_store(cell + 16, 0)
+      let ok = w32(writeFile(h, data + 16 + at, n - at, cell + 16, 0))
+      if ok == 0 then
+        let e = lastError()
+        sndl_dec_c(cell)
+        sndl_dec_c(data)
+        exit io(ioErrorOf(e))
+      at += w32u(sndl_load(cell + 16))
+    sndl_dec_c(cell)
+    sndl_dec_c(data)
+  .writeFrom(data) =>
+    let same = rtFdWriter(h)
+    same.write(rtArrBytes(data))
+  .flush() =>
+    if rtIsStdout(h) then
+      rtOutFlush()
+      let e = rtOutLost()
+      if e != 0 then exit io(ioErrorOf(e))
+
+// ---- processes
+
+/// `hostProcess` of std/os. `dir` is the directory to
+/// start in, "." for this program's, and `set` a map
+/// of the variables to set on top of this program's.
+pub fn rtHostProcess(): RtProcess =
+  .run(program, args, input, dir, set, limits, priority) =>
+    let vars = rtVarsWith(set)
+    let bound = rtBoundsOf(limits, priority)
+    if vars == 0 or bound == 0 or rtZeroInArgs(program, args) or rtZeroInArgs(dir, vars) then
+      sndl_dec_c(program)
+      sndl_dec_c(args)
+      sndl_dec_c(input)
+      sndl_dec_c(dir)
+      if bound != 0 then sndl_free(bound)
+      if vars == 0 then exit io(rtInvalid("a variable needs a name with no `=` in it"))
+      sndl_dec_c(vars)
+      if bound == 0 then exit io(rtInvalid("a limit is below zero"))
+      exit io(rtZeroInArg())
+    rtHostPoint()
+    let (out, e) = runProcess(program, args, input, dir, vars, bound)
+    sndl_free(bound)
+    sndl_dec_c(program)
+    sndl_dec_c(args)
+    sndl_dec_c(dir)
+    sndl_dec_c(vars)
+    sndl_dec_c(input)
+    if out == 0 then exit io(ioErrorOf(e))
+    out
+  .runAttached(program, args, dir, set, limits, priority) =>
+    let vars = rtVarsWith(set)
+    let bound = rtBoundsOf(limits, priority)
+    if vars == 0 or bound == 0 or rtZeroInArgs(program, args) or rtZeroInArgs(dir, vars) then
+      sndl_dec_c(program)
+      sndl_dec_c(args)
+      sndl_dec_c(dir)
+      if bound != 0 then sndl_free(bound)
+      if vars == 0 then exit io(rtInvalid("a variable needs a name with no `=` in it"))
+      sndl_dec_c(vars)
+      if bound == 0 then exit io(rtInvalid("a limit is below zero"))
+      exit io(rtZeroInArg())
+    rtHostPoint()
+    let (code, e) = runAttached(program, args, dir, vars, bound)
+    sndl_free(bound)
+    sndl_dec_c(program)
+    sndl_dec_c(args)
+    sndl_dec_c(dir)
+    sndl_dec_c(vars)
+    if code < 0 then exit io(ioErrorOf(e))
+    code
+  .start(program, args, dir, set, input, output, errors, limits, priority) =>
+    if input == sameAsOutput() or output == sameAsOutput() then
+      sndl_dec_c(program)
+      sndl_dec_c(args)
+      sndl_dec_c(dir)
+      sndl_dec_c(set)
+      sndl_dec_c(limits)
+      onlyErrors(if input == sameAsOutput() then rtLit("input")
+        else rtLit("output"))
+    let vars = rtVarsWith(set)
+    let bound = rtBoundsOf(limits, priority)
+    if vars == 0 or bound == 0 or rtZeroInArgs(program, args) or rtZeroInArgs(dir, vars) then
+      sndl_dec_c(program)
+      sndl_dec_c(args)
+      sndl_dec_c(dir)
+      if bound != 0 then sndl_free(bound)
+      if vars == 0 then exit io(rtInvalid("a variable needs a name with no `=` in it"))
+      sndl_dec_c(vars)
+      if bound == 0 then exit io(rtInvalid("a limit is below zero"))
+      exit io(rtZeroInArg())
+    rtHostPoint()
+    let (c, e) = startChild(program, args, dir, vars, input, output, errors,
+      bound)
+    sndl_free(bound)
+    sndl_dec_c(program)
+    sndl_dec_c(args)
+    sndl_dec_c(dir)
+    sndl_dec_c(vars)
+    if c == 0 then exit io(e)
+    childWord(c)
+  .signals(which) =>
+    signalsWord(which)
+  .quit(code) => rtQuit(code)
+
+// Runs a program found on the PATH with its
+// arguments on this program's own streams, and
+// waits for it: its exit code, or -1 and the
+// error when it could not start.
+fn runAttached(program: Int, args: Int, dir: Int, vars: Int,
+               bound: Int): (Int, Int) =
+  rtOutFlush()
+  let (app, wcmd, why) = commandOf(program, args, dir)
+  if wcmd == 0 then return (-1, why)
+  // STARTUPINFOW, 104 bytes, with only its size:
+  // the program has this one's console
+  let si = rtStrNew(104)
+  var i = 0
+  while i < 13
+    sndl_store(si + 16 + 8 * i, 0)
+    i += 1
+  sndl_store(si + 16, 104)
+  let pi = rtStrNew(24)
+  sndl_store(pi + 16, 0)
+  sndl_store(pi + 24, 0)
+  sndl_store(pi + 32, 0)
+  let lock = startsIn()
+  let e = startWide(app, wcmd, dir, vars, si, pi, bound)
+  startsOut(lock)
+  sndl_dec_c(app)
+  sndl_dec_c(wcmd)
+  sndl_dec_c(si)
+  if e != 0 then
+    sndl_dec_c(pi)
+    return (-1, e)
+  let proc = sndl_load(pi + 16)
+  let _ = closeHandle(sndl_load(pi + 24))
+  sndl_dec_c(pi)
+  waitHandle(proc, rtLit("a program"))
+  let cell = rtStrNew(8)
+  sndl_store(cell + 16, 0)
+  let _ = getExitCodeProcess(proc, cell + 16)
+  let code = w32u(sndl_load(cell + 16))
+  sndl_dec_c(cell)
+  let _ = closeHandle(proc)
+  (code, 0)
+
+// Runs a program found on the PATH with its
+// arguments, gives it the input and reads what it
+// writes on its two outputs: an `Output`, or 0 and
+// the error when it could not start.
+fn runProcess(program: Int, args: Int, input: Int, dir: Int, vars: Int,
+              bound: Int): (Int, Int) =
+  let (app, wcmd, why) = commandOf(program, args, dir)
+  if wcmd == 0 then return (0, why)
+  // SECURITY_ATTRIBUTES: its size, no descriptor,
+  // handles inherited
+  let sa = rtStrNew(24)
+  sndl_store(sa + 16, 24)
+  sndl_store(sa + 24, 0)
+  sndl_store(sa + 32, 1)
+  let lock = startsIn()
+  let pin = pipeOf(sa)
+  let pout = pipeOf(sa)
+  let perr = pipeOf(sa)
+  sndl_dec_c(sa)
+  let inR = pin.0
+  let inW = pin.1
+  let outR = pout.0
+  let outW = pout.1
+  let errR = perr.0
+  let errW = perr.1
+  // the parent's ends are not inherited
+  let _ = setHandleInformation(inW, 1, 0)
+  let _ = setHandleInformation(outR, 1, 0)
+  let _ = setHandleInformation(errR, 1, 0)
+  // STARTUPINFOW, 104 bytes: its size, the flag
+  // STARTF_USESTDHANDLES at 60, the three handles
+  // at 80, 88 and 96
+  let si = rtStrNew(104)
+  var i = 0
+  while i < 13
+    sndl_store(si + 16 + 8 * i, 0)
+    i += 1
+  sndl_store(si + 16, 104)
+  sndl_store(si + 16 + 56, 256 * 4294967296)
+  sndl_store(si + 16 + 80, inR)
+  sndl_store(si + 16 + 88, outW)
+  sndl_store(si + 16 + 96, errW)
+  // PROCESS_INFORMATION: the process, its thread,
+  // two ids
+  let pi = rtStrNew(24)
+  sndl_store(pi + 16, 0)
+  sndl_store(pi + 24, 0)
+  sndl_store(pi + 32, 0)
+  let e = startWide(app, wcmd, dir, vars, si, pi, bound)
+  sndl_dec_c(app)
+  sndl_dec_c(wcmd)
+  sndl_dec_c(si)
+  let _ = closeHandle(inR)
+  let _ = closeHandle(outW)
+  let _ = closeHandle(errW)
+  startsOut(lock)
+  if e != 0 then
+    sndl_dec_c(pi)
+    let _ = closeHandle(inW)
+    let _ = closeHandle(outR)
+    let _ = closeHandle(errR)
+    return (0, e)
+  let proc = sndl_load(pi + 16)
+  let _ = closeHandle(sndl_load(pi + 24))
+  sndl_dec_c(pi)
+  let (o, er) = exchange(inW, outR, errR, proc, input)
+  let cell = rtStrNew(8)
+  waitHandle(proc, rtLit("a program"))
+  sndl_store(cell + 16, 0)
+  let _ = getExitCodeProcess(proc, cell + 16)
+  let code = w32u(sndl_load(cell + 16))
+  sndl_dec_c(cell)
+  let _ = closeHandle(proc)
+  let p = rtAlloc(3, header(kData(), 0) + 65536 * 6)
+  sndl_store(p + 8, code)
+  sndl_store(p + 16, o)
+  sndl_store(p + 24, er)
+  (p, 0)
+
+// One thread at a time starts a program: a new
+// program gets every handle that may be inherited,
+// so also the ends that another thread has made for
+// its own, and would keep those pipes open. An
+// SRWLOCK, which is a word that starts as 0; it is
+// free before the task waits for anything.
+fn startsIn(): Int =
+  let lock = rtSharedState() + sStarts()
+  acquireSRWLockExclusive(lock)
+  lock
+
+fn startsOut(lock: Int) = releaseSRWLockExclusive(lock)
+
+// A pipe whose ends may be inherited: (read,
+// write).
+fn pipeOf(sa: Int): (Int, Int) =
+  let b = rtStrNew(16)
+  sndl_store(b + 16, 0)
+  sndl_store(b + 24, 0)
+  let _ = createPipe(b + 16, b + 24, sa + 16, 65536)
+  let r = sndl_load(b + 16)
+  let w = sndl_load(b + 24)
+  sndl_dec_c(b)
+  (r, w)
+
+// Writes the input to one pipe, reads two to their
+// ends and closes them: the bytes read. Neither
+// program waits for the other with a full pipe.
+// PeekNamedPipe says what the two hold, and the
+// input's end does not wait (PIPE_NOWAIT); when
+// nothing moves, the process is waited for a
+// millisecond. A program that stops reading its
+// input is no fault: the rest is left.
+fn exchange(w: Int, a: Int, b: Int, proc: Int, input: Int): (Int, Int) =
+  let isz = sndl_load(input + 8)
+  var at = 0
+  var oa = rtStrNew(0)
+  var ob = rtStrNew(0)
+  var openW = true
+  var openA = true
+  var openB = true
+  let buf = rtStrNew(65536)
+  let cell = rtStrNew(8)
+  sndl_store(cell + 16, 1)
+  let _ = setNamedPipeHandleState(w, cell + 16, 0, 0)
+  loop
+    if openW and at >= isz then
+      openW = false
+      let _ = closeHandle(w)
+    if not openW and not openA and not openB then break
+    var got = false
+    if openW then
+      let k = writeReady(w, input + 16 + at, isz - at, cell)
+      if k < 0 then at = isz
+      else at += k
+      if k != 0 then got = true
+    if openA then
+      let k = readReady(a, buf, cell)
+      if k < 0 then openA = false
+      else if k > 0 then
+        oa = addBytes(oa, buf, k)
+        got = true
+    if openB then
+      let k = readReady(b, buf, cell)
+      if k < 0 then openB = false
+      else if k > 0 then
+        ob = addBytes(ob, buf, k)
+        got = true
+    if not got and (openW or openA or openB) then
+      if withTasks() then
+        // the other tasks run for that millisecond
+        timerIn(rtWaitOn(nodeTimer(), 0, 0), 1000000)
+        rtWaitStay(rtLit("a program"))
+      else
+        let _ = waitForSingleObject(proc, 1)
+  let _ = closeHandle(a)
+  let _ = closeHandle(b)
+  sndl_dec_c(buf)
+  sndl_dec_c(cell)
+  (oa, ob)
+
+// Writes some of n bytes into a pipe that does not
+// wait: how many it took, 0 when it is full, -1
+// when nobody reads it any more.
+fn writeReady(h: Int, p: Int, n: Int, cell: Int): Int =
+  let some = if n < 4096 then n else 4096
+  sndl_store(cell + 16, 0)
+  if w32(writeFile(h, p, some, cell + 16, 0)) == 0 then return -1
+  w32u(sndl_load(cell + 16))
+
+// What a pipe holds now, read into buf: the number
+// of bytes, 0 for none yet, -1 at its end.
+fn readReady(h: Int, buf: Int, cell: Int): Int =
+  sndl_store(cell + 16, 0)
+  if w32(peekNamedPipe(h, 0, 0, 0, cell + 16, 0)) == 0 then return -1
+  let avail = w32u(sndl_load(cell + 16))
+  if avail == 0 then return 0
+  let want = if avail < 65536 then avail else 65536
+  sndl_store(cell + 16, 0)
+  if w32(readFile(h, buf + 16, want, cell + 16, 0)) == 0 then return -1
+  w32u(sndl_load(cell + 16))
+
+// ---- a program beside this one (child.sndl)
+
+// Whether the child has ended; its code is kept.
+fn hasEnded(c: Int): Bool =
+  if sndl_load(c + cCode()) != -1 then return true
+  let proc = sndl_load(c + cHandle())
+  if w32u(waitForSingleObject(proc, 0)) != 0 then return false
+  let cell = rtStrNew(8)
+  sndl_store(cell + 16, 0)
+  let _ = getExitCodeProcess(proc, cell + 16)
+  sndl_store(c + cCode(), w32u(sndl_load(cell + 16)))
+  sndl_dec_c(cell)
+  true
+
+// Ends the child. Windows has no signal that asks
+// another program to end, so both kinds end it at
+// once, with the code that Linux gives.
+fn endChild(c: Int, sig: Int) =
+  if not hasEnded(c) then
+    let _ = terminateProcess(sndl_load(c + cHandle()), 128 + sig)
+
+// Waits for the end of the child, or for 20 ms when
+// no other task runs, so that an interrupt lands.
+// With `lands` a cancel leaves from here.
+fn childPause(c: Int, ns: Int, lands: Bool): Int =
+  let proc = sndl_load(c + cHandle())
+  if not withTasks() then
+    let _ = waitForSingleObject(proc, 20)
+  else if lands then rtWaitFd(proc, 1, rtLit("a program"))
+  else rtWaitFdStay(proc, 1, rtLit("a program"))
+  ns
+
+fn closeEnd(h: Int) =
+  let _ = closeHandle(h)
+
+fn freeChild(c: Int) =
+  let _ = closeHandle(sndl_load(c + cHandle()))
+  sndl_free(c)
+
+// The writer of a pipe to a child, whose end does
+// not wait (PIPE_NOWAIT): when the pipe is full the
+// other tasks run for a millisecond. A child that
+// reads no more is `io`.
+fn childWriter(h: Int, isOpen: Shared<Bool>): RtWriter =
+  .write(data) =>
+    let n = sndl_load(data + 8)
+    let cell = rtStrNew(8)
+    var at = 0
+    loop
+      rtHostPoint()
+      if not isOpen.value then
+        sndl_dec_c(cell)
+        sndl_dec_c(data)
+        exit io(3)
+      if at >= n then break
+      let k = writeReady(h, data + 16 + at, n - at, cell)
+      if k < 0 then
+        let e = lastError()
+        sndl_dec_c(cell)
+        sndl_dec_c(data)
+        exit io(ioErrorOf(e))
+      at += k
+      if k == 0 then
+        if withTasks() then rtTaskSleep(1000000)
+        else rtSleepUntil(rtMonotonic() + 1000000)
+    sndl_dec_c(cell)
+    sndl_dec_c(data)
+  .writeFrom(data) =>
+    let same = childWriter(h, isOpen)
+    same.write(rtArrBytes(data))
+  .flush() =>
+    if not isOpen.value then exit io(3)
+
+// Starts a program whose streams are pipes (0),
+// this program's (1) or nothing (2): the block of a
+// child, or 0 and the error.
+fn startChild(program: Int, args: Int, dir: Int, vars: Int,
+              input: Int, output: Int, errors: Int, bound: Int): (Int, Int) =
+  // what `print` wrote comes before what the child
+  // writes on the same stream
+  rtOutFlush()
+  let (app, wcmd, why) = commandOf(program, args, dir)
+  if wcmd == 0 then return (0, ioErrorOf(why))
+  // SECURITY_ATTRIBUTES, STARTUPINFOW and
+  // PROCESS_INFORMATION as in runProcess
+  let sa = rtStrNew(24)
+  sndl_store(sa + 16, 24)
+  sndl_store(sa + 24, 0)
+  sndl_store(sa + 32, 1)
+  let lock = startsIn()
+  let (in0, inW) = childEnds(input, 0, sa)
+  let (out1, outR) = childEnds(output, 1, sa)
+  let same = errors == sameAsOutput()
+  let (err2, errR) = if same then (out1, -1) else childEnds(errors, 2, sa)
+  sndl_dec_c(sa)
+  let si = zeroed(104)
+  sndl_store(si, 104)
+  sndl_store(si + 56, 256 * 4294967296)
+  sndl_store(si + 80, in0)
+  sndl_store(si + 88, out1)
+  sndl_store(si + 96, err2)
+  let pi = rtStrNew(24)
+  sndl_store(pi + 16, 0)
+  sndl_store(pi + 24, 0)
+  sndl_store(pi + 32, 0)
+  let e = startWide(app, wcmd, dir, vars, si - 16, pi, bound)
+  sndl_dec_c(app)
+  sndl_dec_c(wcmd)
+  sndl_free(si)
+  let _ = closeHandle(in0)
+  let _ = closeHandle(out1)
+  if not same then
+    let _ = closeHandle(err2)
+  startsOut(lock)
+  if e != 0 then
+    sndl_dec_c(pi)
+    if inW != -1 then closeEnd(inW)
+    if outR != -1 then closeEnd(outR)
+    if errR != -1 then closeEnd(errR)
+    return (0, ioErrorOf(e))
+  let _ = closeHandle(sndl_load(pi + 24))
+  let c = zeroed(48)
+  sndl_store(c + cHandle(), sndl_load(pi + 16))
+  sndl_store(c + cPid(), w32u(sndl_load(pi + 32)))
+  sndl_store(c + cCode(), -1)
+  sndl_store(c + cIn(), inW)
+  sndl_store(c + cOut(), outR)
+  sndl_store(c + cErr(), errR)
+  sndl_dec_c(pi)
+  if inW != -1 then
+    let cell = rtStrNew(8)
+    sndl_store(cell + 16, 1)
+    let _ = setNamedPipeHandleState(inW, cell + 16, 0, 0)
+    sndl_dec_c(cell)
+  (c, 0)
+
+// The end of stream `s` for the child, which it
+// inherits, and the one for this program or -1.
+fn childEnds(how: Int, s: Int, sa: Int): (Int, Int) =
+  if how == 1 then
+    // a copy that may be inherited:
+    // DUPLICATE_SAME_ACCESS
+    let cell = rtStrNew(8)
+    sndl_store(cell + 16, 0)
+    let me = getCurrentProcess()
+    let _ = duplicateHandle(me, streamHandle(s), me, cell + 16, 0, 1, 2)
+    let h = sndl_load(cell + 16)
+    sndl_dec_c(cell)
+    return (h, -1)
+  if how == 2 then
+    let name = rtLit("NUL")
+    let w = rtWideOf(name)
+    sndl_dec_c(name)
+    // read and write, shared, one that is there
+    let h = createFileW(w + 16, 3221225472, 3, sa + 16, 3, 0, 0)
+    sndl_dec_c(w)
+    return (h, -1)
+  let (r, w) = pipeOf(sa)
+  let mine = if s == 0 then w else r
+  let _ = setHandleInformation(mine, 1, 0)
+  (if s == 0 then r else w, mine)
+
+// The bytes of `s` and the first k of `buf`; `s`
+// is used up, and grows in place.
+fn addBytes(s: Int, buf: Int, k: Int): Int =
+  let all = sndl_load(buf + 8)
+  sndl_store(buf + 8, k)
+  let r = rtConcatOwn(s, buf)
+  sndl_store(buf + 8, all)
+  r
+
+// What CreateProcessW gets for a program and its
+// arguments, both as UTF-16: the file of the
+// program and the command line; or 0, 0 and the
+// error.
+//
+// Windows itself would look for a name in the
+// working directory before the PATH, so a folder
+// from outside could bring a `git.exe` along. The
+// name is looked up here instead, and the working
+// directory is no place for it.
+//
+// A batch file is read by cmd.exe, which has its
+// own rules for quotes. It is started with each
+// argument quoted for it, and one that no quotes
+// make safe is refused.
+fn commandOf(given: Int, args: Int, dir: Int): (Int, Int, Int) =
+  let program = programFrom(given, dir)
+  let (file, e) = programAt(program)
+  if file == 0 then
+    sndl_dec_c(program)
+    return (0, 0, e)
+  if not isBatch(file) then
+    // cmd.exe reads its own name too, and takes a `/`
+    // in it for an option
+    let first = if isPathText(program) then backslashed(program)
+      else joined(program, rtLit(""))
+    let cmd = commandLine(first, args)
+    sndl_dec_c(first)
+    sndl_dec_c(program)
+    let app = rtWideOf(file)
+    let line = rtWideOf(cmd)
+    sndl_dec_c(file)
+    sndl_dec_c(cmd)
+    return (app, line, 0)
+  sndl_dec_c(program)
+  var fine = isBatchSafe(file)
+  let n = sndl_load(args + 8)
+  var i = 0
+  while i < n
+    if not isBatchSafe(sndl_load(args + 24 + 8 * i)) then fine = false
+    i += 1
+  if not fine then
+    sndl_dec_c(file)
+    return (0, 0, batchError())
+  let sys = systemDir()
+  let shell = joined(sys, rtLit("\\cmd.exe"))
+  sndl_dec_c(sys)
+  // no AutoRun of the registry, and `!` is plain
+  var line = joined(rtLit("cmd.exe /e:ON /v:OFF /d /c \""), rtLit(""))
+  line = batchQuoted(line, file)
+  i = 0
+  while i < n
+    line = addText(line, rtLit(" "))
+    line = batchQuoted(line, sndl_load(args + 24 + 8 * i))
+    i += 1
+  line = addText(line, rtLit("\""))
+  let app = rtWideOf(shell)
+  let wide = rtWideOf(line)
+  sndl_dec_c(file)
+  sndl_dec_c(shell)
+  sndl_dec_c(line)
+  (app, wide, 0)
+
+// The working directory.
+fn hostWorkDir(slash: Bool): Int =
+  var need = w32(getCurrentDirectoryW(0, 0))
+  if need < 1 then need = 1
+  let b = rtStrNew(2 * need + 2)
+  let k = w32(getCurrentDirectoryW(need, b + 16))
+  var i = 0
+  while slash and i < k
+    if unitAt(b, i) == 92 then
+      sndl_store8(b + 16 + 2 * i, 47)
+    i += 1
+  let s = if k <= 0 then rtLit(".") else rtFromWide(b + 16, k)
+  sndl_dec_c(b)
+  s
+
+// Whether a directory to start in is another than
+// this program's.
+fn isElsewhere(dir: Int): Bool =
+  sndl_load(dir + 8) != 1 or sndl_load8(dir + 16) != 46
+
+// The program, a new count. A path that is not
+// absolute starts from this program's directory, also
+// when the new program starts in another.
+fn programFrom(program: Int, dir: Int): Int =
+  let c = sndl_load8(program + 16)
+  if (isPathText(program) and isElsewhere(dir) and c != 47 and c != 92
+      and not rtHoldsByte(program, 58)) then
+    let here = hostWorkDir(false)
+    return addText(addText(here, rtLit("\\")), program)
+  sndl_inc_c(program)
+  program
+
+// The directory to start in, as UTF-16; 0 for this
+// program's.
+fn wideDir(dir: Int): Int =
+  if not isElsewhere(dir) then return 0
+  let d = backslashed(dir)
+  let w = rtWideOf(d)
+  sndl_dec_c(d)
+  w
+
+// The environment of a program: each `name=value`
+// with its 0, then one more 0, as UTF-16; 0 for this
+// program's.
+fn wideVars(vars: Int): Int =
+  let n = sndl_load(vars + 8)
+  if n == 0 then return 0
+  var size = 0
+  var i = 0
+  while i < n
+    // a byte of UTF-8 is one unit of UTF-16 at most
+    size += sndl_load(sndl_load(vars + 24 + 8 * i) + 8) + 1
+    i += 1
+  let out = rtStrNew(2 * size + 2)
+  var at = out + 16
+  i = 0
+  while i < n
+    let w = rtWideOf(sndl_load(vars + 24 + 8 * i))
+    let k = 2 * (rtWideLen(w + 16) + 1)
+    let _ = memcpy(at, w + 16, k)
+    at += k
+    sndl_dec_c(w)
+    i += 1
+  sndl_store8(at, 0)
+  sndl_store8(at + 1, 0)
+  out
+
+// Starts a program with this program's handles that
+// may be inherited: 0 when it did, or the error.
+// `bound` has its limits (rtBoundsOf).
+fn startWide(app: Int, line: Int, dir: Int, vars: Int, si: Int, pi: Int,
+             bound: Int): Int =
+  let d = wideDir(dir)
+  let v = wideVars(vars)
+  let held = sndl_load(bound + bMemory()) > 0 or sndl_load(bound + bCpu()) > 0
+  // CREATE_UNICODE_ENVIRONMENT, CREATE_SUSPENDED
+  let flags = (if v != 0 then 1024 else 0) + (if held then 4 else 0)
+    + classOf(sndl_load(bound + bPriority()))
+  // With too little memory a program ends before its
+  // first line, and Windows would wait for a person to
+  // close a message about it. The program takes the
+  // error mode of this one: no message for a failure,
+  // SEM_FAILCRITICALERRORS and
+  // SEM_NOGPFAULTERRORBOX. The lock of startsIn keeps
+  // other starts out.
+  let before = if held then setErrorMode(3) else 0
+  if held then
+    let _ = setErrorMode(before | 3)
+  let ok = w32(createProcessW(app + 16, line + 16, 0, 0, 1, flags,
+    if v != 0 then v + 16 else 0, if d != 0 then d + 16 else 0,
+    si + 16, pi + 16))
+  let why = if ok == 0 then lastError() else 0
+  if held then
+    let _ = setErrorMode(before)
+  let e = if ok == 0 then why
+    else if held then heldIn(bound, sndl_load(pi + 16), sndl_load(pi + 24))
+    else 0
+  if d != 0 then sndl_dec_c(d)
+  if v != 0 then sndl_dec_c(v)
+  e
+
+// The priority class of a program: idle, below and
+// above normal. With none it has that of this
+// program when that is lower than normal.
+fn classOf(n: Int): Int =
+  if n == 0 then 64
+  else if n == 1 then 16384
+  else if n == 3 then 32768
+  else 0
+
+// Puts a program that has not begun in a job with
+// its limits and lets it go: 0, or the error after
+// it was ended. The job lives as long as a program is
+// in it. The limits are for each program in it.
+fn heldIn(bound: Int, proc: Int, thread: Int): Int =
+  let job = createJobObjectW(0, 0)
+  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION: the time in
+  // units of 100 ns, the flags at 16, the memory at
+  // 112
+  let b = zeroed(144)
+  let ns = sndl_load(bound + bCpu())
+  let memory = sndl_load(bound + bMemory())
+  sndl_store(b, (ns + 99) / 100)
+  sndl_store(b + 16, (if ns > 0 then 2 else 0) + (if memory > 0 then 256 else 0))
+  sndl_store(b + 112, memory)
+  let ok = w32(setInformationJobObject(job, 9, b, 144)) != 0
+    and w32(assignProcessToJobObject(job, proc)) != 0
+    and w32u(resumeThread(thread)) != 4294967295
+  let e = if ok then 0 else lastError()
+  sndl_free(b)
+  if job != 0 then
+    let _ = closeHandle(job)
+  if ok then return 0
+  let _ = terminateProcess(proc, 1)
+  let _ = closeHandle(thread)
+  let _ = closeHandle(proc)
+  e
+
+extern "C"
+  @symbol("SetErrorMode")
+  fn setErrorMode(mode: Int): Int
+  @symbol("CreateJobObjectW")
+  fn createJobObjectW(sa: Int, name: Int): Int
+  @symbol("SetInformationJobObject")
+  fn setInformationJobObject(job: Int, kind: Int, b: Int, n: Int): Int
+  @symbol("AssignProcessToJobObject")
+  fn assignProcessToJobObject(job: Int, proc: Int): Int
+  @symbol("ResumeThread")
+  fn resumeThread(thread: Int): Int
+
+// Stands for `Invalid` among the errors of
+// Windows, which are above zero.
+fn batchError(): Int = -2
+
+// The file of a program: a path as it is, with
+// `.exe` when its last part has no `.` and such a
+// file is there, and a name
+// by SearchPathW in the directory of the system and
+// those of the PATH; or 0 and the error. The
+// directory of this program is not looked in: a
+// downloaded program lies beside what anyone put
+// there.
+fn programAt(program: Int): (Int, Int) =
+  if isPathText(program) then
+    let file = backslashed(program)
+    if lastPartHas(file, 46) then return (file, 0)
+    let whole = joined(file, rtLit(".exe"))
+    if attrsOf(whole) != -1 then
+      sndl_dec_c(file)
+      return (whole, 0)
+    sndl_dec_c(whole)
+    return (file, 0)
+  let sys = systemDir()
+  let t = rtGetenv(rtLit("PATH") + 16)
+  var dirs = joined(sys, rtLit(";"))
+  sndl_dec_c(sys)
+  if t != 0 then
+    let k = strlen(t)
+    let p = rtStrNew(k)
+    let _ = memcpy(p + 16, t, k)
+    free(t)
+    dirs = addText(dirs, p)
+    sndl_dec_c(p)
+  let wdirs = rtWideOf(dirs)
+  let wname = rtWideOf(program)
+  let wexe = rtWideOf(rtLit(".exe"))
+  let b = rtStrNew(2 * 32768 + 2)
+  let k = w32(searchPathW(wdirs + 16, wname + 16, wexe + 16, 32768,
+    b + 16, 0))
+  let e = if k <= 0 or k >= 32768 then lastError() else 0
+  let file = if k <= 0 or k >= 32768 then 0 else rtFromWide(b + 16, k)
+  sndl_dec_c(dirs)
+  sndl_dec_c(wdirs)
+  sndl_dec_c(wname)
+  sndl_dec_c(wexe)
+  sndl_dec_c(b)
+  (file, if file == 0 and e == 0 then 2 else e)
+
+fn isPathText(s: Int): Bool =
+  rtHoldsByte(s, 47) or rtHoldsByte(s, 92) or rtHoldsByte(s, 58)
+
+// A copy of a text with `\` for each `/`.
+fn backslashed(s: Int): Int =
+  let r = joined(s, rtLit(""))
+  let n = sndl_load(r + 8)
+  var i = 0
+  while i < n
+    if sndl_load8(r + 16 + i) == 47 then sndl_store8(r + 16 + i, 92)
+    i += 1
+  r
+
+fn lastPartHas(s: Int, c: Int): Bool =
+  var i = sndl_load(s + 8) - 1
+  while i >= 0 and sndl_load8(s + 16 + i) != 92
+    if sndl_load8(s + 16 + i) == c then return true
+    i -= 1
+  false
+
+// The directory of the system.
+fn systemDir(): Int =
+  let b = rtStrNew(2 * 1024 + 2)
+  let k = w32(getSystemDirectoryW(b + 16, 1024))
+  let s = rtFromWide(b + 16, if k >= 1024 then 0 else k)
+  sndl_dec_c(b)
+  s
+
+// Two texts as one new one; both are read.
+fn joined(a: Int, b: Int): Int =
+  let n = sndl_load(a + 8)
+  let k = sndl_load(b + 8)
+  let r = rtStrNew(n + k)
+  let _ = memcpy(r + 16, a + 16, n)
+  let _ = memcpy(r + 16 + n, b + 16, k)
+  r
+
+// The same; `a` is used up.
+fn addText(a: Int, b: Int): Int =
+  let r = joined(a, b)
+  sndl_dec_c(a)
+  r
+
+// Whether a file is a batch file: its name ends in
+// `.bat` or `.cmd`. Windows drops the dots and
+// spaces after it.
+fn isBatch(file: Int): Bool =
+  var n = sndl_load(file + 8)
+  while (n > 0 and (sndl_load8(file + 16 + n - 1) == 46
+      or sndl_load8(file + 16 + n - 1) == 32))
+    n -= 1
+  if n < 4 then return false
+  let p = file + 16 + n - 4
+  if sndl_load8(p) != 46 then return false
+  let a = smallLetter(sndl_load8(p + 1))
+  let b = smallLetter(sndl_load8(p + 2))
+  let c = smallLetter(sndl_load8(p + 3))
+  (a == 98 and b == 97 and c == 116) or (a == 99 and b == 109 and c == 100)
+
+fn smallLetter(c: Int): Int = if c >= 65 and c <= 90 then c + 32 else c
+
+// Whether quotes make a text plain for cmd.exe:
+// it has no quote, no `%` and no line end.
+fn isBatchSafe(s: Int): Bool =
+  not (rtHoldsByte(s, 34) or rtHoldsByte(s, 37)
+    or rtHoldsByte(s, 10) or rtHoldsByte(s, 13))
+
+// `line` and a text in quotes after it. The
+// backslashes at the end of the text are doubled,
+// for a program the batch file passes it to.
+// `line` is used up.
+fn batchQuoted(line: Int, s: Int): Int =
+  var out = addText(addText(line, rtLit("\"")), s)
+  var i = sndl_load(s + 8) - 1
+  while i >= 0 and sndl_load8(s + 16 + i) == 92
+    out = addText(out, rtLit("\\"))
+    i -= 1
+  addText(out, rtLit("\""))
+
+// The command line of a program and its
+// arguments, each quoted by the rules the C
+// runtime of Windows reads them with (win.sndl,
+// rtWinArgs).
+fn commandLine(program: Int, args: Int): Int =
+  let n = sndl_load(args + 8)
+  var size = 2 * sndl_load(program + 8) + 3
+  var i = 0
+  while i < n
+    size += 2 * sndl_load(sndl_load(args + 24 + 8 * i) + 8) + 3
+    i += 1
+  let out = rtStrNew(size)
+  var k = quoteInto(out, 0, program)
+  i = 0
+  while i < n
+    sndl_store8(out + 16 + k, 32)
+    k = quoteInto(out, k + 1, sndl_load(args + 24 + 8 * i))
+    i += 1
+  sndl_store(out + 8, k)
+  sndl_store8(out + 16 + k, 0)
+  out
+
+// Writes the text s at k of out, quoted when it is
+// empty or holds a space, a tab or a quote; gives
+// the end.
+fn quoteInto(out: Int, at: Int, s: Int): Int =
+  let n = sndl_load(s + 8)
+  let p = s + 16
+  var plain = n > 0
+  var i = 0
+  while i < n
+    let c = sndl_load8(p + i)
+    if c == 32 or c == 9 or c == 10 or c == 11 or c == 34 then plain = false
+    i += 1
+  var k = at
+  if plain then
+    let _ = memcpy(out + 16 + k, p, n)
+    return k + n
+  sndl_store8(out + 16 + k, 34)
+  k += 1
+  i = 0
+  while i <= n
+    var m = 0
+    while i < n and sndl_load8(p + i) == 92
+      m += 1
+      i += 1
+    // backslashes before a quote or the end are
+    // doubled; before a quote, one more escapes it
+    let twice = i == n or sndl_load8(p + i) == 34
+    var j = 0
+    let times = if twice then 2 * m else m
+    while j < times
+      sndl_store8(out + 16 + k, 92)
+      k += 1
+      j += 1
+    if i == n then break
+    let c = sndl_load8(p + i)
+    if c == 34 then
+      sndl_store8(out + 16 + k, 92)
+      k += 1
+    sndl_store8(out + 16 + k, c)
+    k += 1
+    i += 1
+  sndl_store8(out + 16 + k, 34)
+  k + 1
+
+extern "C"
+  @symbol("GetLastError")
+  fn getLastError(): Int
+  @symbol("FormatMessageW")
+  fn formatMessageW(flags: Int, src: Int, id: Int, lang: Int, buf: Int,
+                    k: Int, args: Int): Int
+  @symbol("CreateFileW")
+  fn createFileW(p: Int, access: Int, share: Int, sa: Int, disp: Int,
+                 attrs: Int, tmpl: Int): Int
+  @symbol("ReadFile")
+  fn readFile(h: Int, p: Int, n: Int, done: Int, ov: Int): Int
+  @symbol("GetNumberOfConsoleInputEvents")
+  fn getNumberOfConsoleInputEvents(h: Int, n: Int): Int
+  @symbol("WriteConsoleInputW")
+  fn writeConsoleInputW(h: Int, records: Int, n: Int, done: Int): Int
+  @symbol("ReadConsoleInputW")
+  fn readConsoleInputW(h: Int, records: Int, n: Int, done: Int): Int
+  @symbol("ReOpenFile")
+  fn reOpenFile(h: Int, access: Int, share: Int, flags: Int): Int
+  @symbol("SetFilePointerEx")
+  fn setFilePointerEx(h: Int, to: Int, now: Int, from: Int): Int
+  @symbol("ReadConsoleW")
+  fn readConsoleW(h: Int, p: Int, n: Int, done: Int, r: Int): Int
+  @symbol("CloseHandle")
+  fn closeHandle(h: Int): Int
+  @symbol("CreateThread")
+  fn createThread(sa: Int, stack: Int, f: Int, arg: Int, flags: Int,
+                  id: Int): Int
+  @symbol("CancelSynchronousIo")
+  fn cancelSynchronousIo(thread: Int): Int
+  fn sndl_read_entry(): Int
+  @symbol("GetFinalPathNameByHandleW")
+  fn getFinalPathNameByHandleW(h: Int, buf: Int, k: Int, flags: Int): Int
+  @symbol("GetFileAttributesW")
+  fn getFileAttributesW(p: Int): Int
+  @symbol("SetFileAttributesW")
+  fn setFileAttributesW(p: Int, attrs: Int): Int
+  @symbol("GetFileAttributesExW")
+  fn getFileAttributesExW(p: Int, level: Int, data: Int): Int
+  @symbol("GetFileSizeEx")
+  fn getFileSizeEx(h: Int, size: Int): Int
+  @symbol("FindFirstFileW")
+  fn findFirstFileW(p: Int, data: Int): Int
+  @symbol("FindNextFileW")
+  fn findNextFileW(h: Int, data: Int): Int
+  @symbol("FindClose")
+  fn findClose(h: Int): Int
+  @symbol("CreateDirectoryW")
+  fn createDirectoryW(p: Int, sa: Int): Int
+  @symbol("CreateSymbolicLinkW")
+  fn createSymbolicLinkW(at: Int, target: Int, flags: Int): Int
+  @symbol("NtQuerySecurityObject")
+  fn ntQuerySecurityObject(h: Int, what: Int, to: Int, room: Int,
+                           need: Int): Int
+  @symbol("NtSetSecurityObject")
+  fn ntSetSecurityObject(h: Int, what: Int, d: Int): Int
+  @symbol("RtlNtStatusToDosError")
+  fn rtlNtStatusToDosError(st: Int): Int
+  @symbol("RtlAdjustPrivilege")
+  fn rtlAdjustPrivilege(what: Int, on: Int, thread: Int, was: Int): Int
+  @symbol("CreateHardLinkW")
+  fn createHardLinkW(at: Int, file: Int, sa: Int): Int
+  @symbol("DeviceIoControl")
+  fn deviceIoControl(h: Int, code: Int, inp: Int, inSize: Int,
+                     out: Int, outSize: Int, got: Int, ov: Int): Int
+  @symbol("DeleteFileW")
+  fn deleteFileW(p: Int): Int
+  @symbol("RemoveDirectoryW")
+  fn removeDirectoryW(p: Int): Int
+  @symbol("MoveFileExW")
+  fn moveFileExW(a: Int, b: Int, flags: Int): Int
+  @symbol("GetCurrentDirectoryW")
+  fn getCurrentDirectoryW(k: Int, buf: Int): Int
+  @symbol("GetTempPathW")
+  fn getTempPathW(k: Int, buf: Int): Int
+  @symbol("CreatePipe")
+  fn createPipe(r: Int, w: Int, sa: Int, size: Int): Int
+  @symbol("SetHandleInformation")
+  fn setHandleInformation(h: Int, mask: Int, flags: Int): Int
+  @symbol("AcquireSRWLockExclusive")
+  fn acquireSRWLockExclusive(lock: Int)
+  @symbol("ReleaseSRWLockExclusive")
+  fn releaseSRWLockExclusive(lock: Int)
+  @symbol("SearchPathW")
+  fn searchPathW(dirs: Int, name: Int, ext: Int, k: Int, buf: Int,
+                 part: Int): Int
+  @symbol("GetSystemDirectoryW")
+  fn getSystemDirectoryW(buf: Int, k: Int): Int
+  @symbol("CreateProcessW")
+  fn createProcessW(app: Int, cmd: Int, psa: Int, tsa: Int, inherit: Int,
+                    flags: Int, env: Int, dir: Int, si: Int, pi: Int): Int
+  @symbol("WaitForSingleObject")
+  fn waitForSingleObject(h: Int, ms: Int): Int
+  @symbol("TerminateProcess")
+  fn terminateProcess(h: Int, code: Int): Int
+  @symbol("DuplicateHandle")
+  fn duplicateHandle(p: Int, h: Int, q: Int, to: Int, access: Int,
+                     inherit: Int, opts: Int): Int
+  @symbol("GetExitCodeProcess")
+  fn getExitCodeProcess(h: Int, code: Int): Int
+  @symbol("SetNamedPipeHandleState")
+  fn setNamedPipeHandleState(h: Int, mode: Int, k: Int, t: Int): Int
+  @symbol("PeekNamedPipe")
+  fn peekNamedPipe(h: Int, buf: Int, n: Int, read: Int, avail: Int,
+                   left: Int): Int
+
+// ---- what wakes a thread that sleeps
+//
+// An event that resets itself: one more handle of
+// the thread's wait.
+
+extern "C"
+  @symbol("SetEvent")
+  fn setEvent(h: Int): Int
+  @symbol("SwitchToThread")
+  fn switchToThread(): Int
+
+/// Makes it, into the two words at `w`.
+pub fn hostWakeNew(w: Int) =
+  let h = createEventW(0, 0, 0, 0)
+  if h == 0 then
+    let _ = rtBug(rtLit("threads: no event to wake a thread"))
+  sndl_store(w, h)
+  sndl_store(w + 8, h)
+
+/// The entry of the wait for it.
+pub fn hostWakeFd(r: Int): Int = r
+
+/// Wakes the thread that waits: `w` is the word
+/// of the write end that `hostWakeNew` made.
+pub fn hostWake(w: Int) =
+  let _ = setEvent(w)
+
+/// Takes the wake-up, once the wait has seen it:
+/// `r` is the word of the read end.
+pub fn hostWakeTaken(r: Int) = ()
+
+/// Closes both ends: `w` is the address of the two
+/// words, which are set to 0.
+pub fn hostWakeEnd(w: Int) =
+  let _ = closeHandle(sndl_load(w))
+  sndl_store(w, 0)
+  sndl_store(w + 8, 0)
+
+/// A turn of a loop that waits for a lock, `turn`
+/// counted from 0: the hint of the processor, and
+/// at each 64th turn the thread gives its
+/// processor away, so the holder of the lock runs
+/// when there are more threads than cores.
+pub fn rtSpin(turn: Int) =
+  sndl_pause()
+  if turn % 64 == 63 then
+    let _ = switchToThread()

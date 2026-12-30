@@ -1,0 +1,980 @@
+// compiler/runtime/src/runtime/map.sndl
+// Sets and maps (NATIVE.md, "Sets and maps"): a
+// list in ascending order with no repeats. A set
+// holds its items; a map holds a box per entry,
+// its key in word 1 and its value in word 2. The
+// order is the `Ord` of the key (F 71): the given
+// the set or map keeps in word 2 of the list, in
+// place of a capacity, with bit 1 of the mask set
+// when it is an object. 0 there orders the keys by
+// their structure (rtCmp): numbers, text by bytes.
+// The functions read their arguments and give a
+// set or a map of their own.
+//
+// One of more than 64 items is a tree: an object
+// of kind kTree with four words, the size (where a
+// list has it), the `Ord`, the top node, and the
+// height, twice, plus 1 when a set's items are
+// objects. A node is a plain list with a count of
+// its own: a leaf holds items as the list above
+// does, any other node holds nodes. All leaves are
+// at one depth, no node is empty, and none has more
+// than 64 items. A search reads the first key of
+// a node in its first leaf, so no key is kept
+// twice.
+//
+// The place of an item is one number. In a list it
+// is the index. In a tree it has 7 bits for the
+// index in each node on the way down, the leaf's
+// the lowest, so places are in the order of keys.
+//
+// An update changes the nodes on the way to its
+// leaf: in place those with a count of 1 under a
+// root with a count of 1, and copies of the others.
+// So a shared map copies one node for each level.
+
+extern "C"
+  fn sndl_less(ord: Int, a: Int, b: Int): Int
+
+// The `Ord` a set or a map keeps, or 0.
+fn ordOf(xs: Int): Int = sndl_load(xs + 16)
+
+// Word 2 of a new set or map: its `Ord`, with a
+// count of its own.
+fn keepOrd(r: Int, ord: Int) =
+  sndl_store(r + 16, ord)
+  if ord >= 4096 then
+    sndl_inc_c(ord)
+    sndl_store(r, sndl_load(r) + 131072)
+
+// a < b by the `Ord` (a call through a table only
+// lends its arguments), or by rtCmp.
+fn keyLess(ord: Int, a: Int, b: Int, obj: Int): Bool =
+  if ord == 0 then return rtCmp(a, b, obj) < 0
+  sndl_less(ord, a, b) % 2 == 1
+
+// -1, 0 or 1. A word of no object is a number; an
+// object is compared by its kind.
+pub fn rtCmp(a: Int, b: Int, obj: Int): Int =
+  if obj == 0 then
+    return if a < b then -1 else if a > b then 1 else 0
+  rtCmpObj(a, b)
+
+pub fn rtCmpObj(a: Int, b: Int): Int =
+  if a == b then return 0
+  // a case with no fields is a small number
+  let sa = a >= 0 and a < 4096
+  let sb = b >= 0 and b < 4096
+  if sa or sb then
+    let ca = if sa then a else sndl_load(a) % 4096
+    let cb = if sb then b else sndl_load(b) % 4096
+    return if ca < cb then -1 else if ca > cb then 1 else 0
+  let k = rtKind(a)
+  if k == kStr() then return rtStrCmp(a, b)
+  if k == kList() then
+    let obj = rtMask(a) % 2
+    let na = sndl_load(a + 8)
+    let nb = sndl_load(b + 8)
+    var i = 0
+    while i < na and i < nb
+      let c = rtCmp(sndl_load(a + 24 + 8 * i), sndl_load(b + 24 + 8 * i), obj)
+      if c != 0 then return c
+      i += 1
+    return if na < nb then -1 else if na > nb then 1 else 0
+  if k == kBox() then
+    let m = rtMask(a)
+    let c = rtCmp(sndl_load(a + 8), sndl_load(b + 8), m % 2)
+    if c != 0 then return c
+    return rtCmp(sndl_load(a + 16), sndl_load(b + 16), (m / 2) % 2)
+  if k == kTuple() then
+    // a tuple of more than two: its words, in
+    // the case of its header
+    let n = sndl_load(a) % 4096
+    let m = rtMask(a)
+    var j = 0
+    while j < n
+      let c = rtCmp(sndl_load(a + 8 + 8 * j), sndl_load(b + 8 + 8 * j),
+        (m >> j) % 2)
+      if c != 0 then return c
+      j += 1
+    return 0
+  if k == kRange() then
+    // the ends, `..` before `..=`, the step
+    // unsigned ends compare with their top bit
+    // turned
+    let flip = if sndl_load(a + 24) / 2 == 0 then 0
+      else -9223372036854775807 - 1
+    var j = 1
+    while j <= 4
+      let f = if j <= 2 then flip else 0
+      let c = rtCmp(sndl_load(a + 8 * j) ^ f, sndl_load(b + 8 * j) ^ f, 0)
+      if c != 0 then return c
+      j += 1
+    return 0
+  let ca = sndl_load(a) % 4096
+  let cb = sndl_load(b) % 4096
+  if ca != cb then return if ca < cb then -1 else 1
+  rtDie("not built: a key of data with no `Ord` at hand")
+
+fn flagOf(d: Int): Int = sndl_load(d + 16)
+
+fn keyAt(xs: Int, i: Int, boxed: Bool): Int =
+  let x = sndl_load(xs + 24 + 8 * i)
+  if boxed then sndl_load(x + 8) else x
+
+// ---- the tree of a large set or map ----
+
+fn kTree(): Int = 11
+
+@inline
+fn isTree(xs: Int): Bool = (sndl_load(xs) >> 12) & 15 == 11
+
+// The most items of a node, and of a set or a map
+// that is a list.
+@inline
+fn nodeMax(): Int = 64
+
+// The size at which a tree is a list again: far
+// from the most, so that adding and removing one
+// item in turn does not change the form each time.
+fn listAgain(): Int = 32
+
+// The shift of the top node's index in a place.
+@inline
+fn topShift(xs: Int): Int = sndl_load(xs + 32) / 2 * 7
+
+@inline
+fn item(node: Int, i: Int): Int = sndl_load(node + 24 + 8 * i)
+
+// Whether the items of a set are objects.
+fn itemObj(xs: Int): Int =
+  if isTree(xs) then sndl_load(xs + 32) & 1 else rtMask(xs) & 1
+
+/// The first item of a set or a map that is not
+/// empty: of a map, its box.
+pub fn rtFirstItem(xs: Int): Int =
+  if not isTree(xs) then return item(xs, 0)
+  item(rtTreeLeaf(xs, 0), 0)
+
+/// Whether the keys of a map are objects; 0 for an
+/// empty one, which does not know.
+pub fn rtKeyObj(m: Int): Int =
+  if sndl_load(m + 8) == 0 then 0 else rtMask(rtFirstItem(m)) % 2
+
+/// Whether a set, a map or a list is a tree.
+pub fn rtIsTree(xs: Int): Bool = isTree(xs)
+
+/// The leaf of a place: a list is its own.
+pub fn rtLeafOf(xs: Int, at: Int): Int =
+  if isTree(xs) then rtTreeLeaf(xs, at) else xs
+
+/// The place of the next leaf, or -1.
+pub fn rtLeafAfter(xs: Int, at: Int): Int =
+  if isTree(xs) then rtTreeNext(xs, at) else -1
+
+/// The leaf of a place in a tree.
+pub fn rtTreeLeaf(xs: Int, at: Int): Int =
+  var node = sndl_load(xs + 24)
+  var s = topShift(xs)
+  while s > 0
+    node = item(node, (at >> s) & 127)
+    s -= 7
+  node
+
+/// The place of the first item of the leaf after
+/// the one of a place, or -1.
+pub fn rtTreeNext(xs: Int, at: Int): Int =
+  let top = topShift(xs)
+  var s = 7
+  while s <= top
+    // the node of the way at this level
+    var node = sndl_load(xs + 24)
+    var t = top
+    while t > s
+      node = item(node, (at >> t) & 127)
+      t -= 7
+    let next = (at >> s) + 1
+    if next & 127 < sndl_load(node + 8) then return next << s
+    s += 7
+  -1
+
+// The index of the last node in `node`, at height
+// h + 1, whose first key is not after k, or 0.
+fn childFor(node: Int, h: Int, ord: Int, k: Int, obj: Int, boxed: Bool): Int =
+  var lo = 0
+  var hi = sndl_load(node + 8) - 1
+  let first = node +% 24
+  // how the keys are compared: as numbers, as texts
+  // or by the `Ord`
+  let how = if ord != 0 then 2
+    else if obj == 0 then 0
+    else if k >= 4096 and rtKind(k) == kStr() then 1
+    else 2
+  while lo < hi
+    let mid = (lo +% hi +% 1) >> 1
+    var leaf = sndl_load(first +% (mid << 3))
+    var d = h
+    while d > 0
+      leaf = sndl_load(leaf +% 24)
+      d -= 1
+    let x = sndl_load(leaf +% 24)
+    let y = if boxed then sndl_load(x +% 8) else x
+    let after = if how == 0 then k < y
+      else if how == 1 then rtStrCmp(k, y) < 0
+      else keyLess(ord, k, y, obj)
+    if after then hi = mid -% 1 else lo = mid
+  lo
+
+// The first place of a tree whose key is not below
+// k: in the last leaf whose first key is not after
+// k, so it may be past the items of that leaf.
+fn treeBound(xs: Int, k: Int, obj: Int, boxed: Bool): Int =
+  let ord = ordOf(xs)
+  var node = sndl_load(xs + 24)
+  var h = sndl_load(xs + 32) / 2
+  var at = 0
+  while h > 0
+    h -= 1
+    let i = childFor(node, h, ord, k, obj, boxed)
+    at = (at + i) << 7
+    node = item(node, i)
+  at + boundIn(node, ord, k, obj, boxed)
+
+// The leaf of that place.
+fn leafFor(xs: Int, k: Int, obj: Int, boxed: Bool): Int =
+  let ord = ordOf(xs)
+  var node = sndl_load(xs + 24)
+  var h = sndl_load(xs + 32) / 2
+  while h > 0
+    h -= 1
+    node = item(node, childFor(node, h, ord, k, obj, boxed))
+  node
+
+// A node of n items, not filled in, with room for
+// c.
+fn nodeNew(n: Int, c: Int, obj: Int): Int =
+  let r = rtAlloc(2 + c, header(kList(), 0) + obj * 65536)
+  sndl_store(r + 8, n)
+  sndl_store(r + 16, c)
+  r
+
+// The node at the address p, which holds a count of
+// it, made the place's own: a copy when others hold
+// it.
+fn ownNode(p: Int): Int =
+  let node = sndl_load(p)
+  if sndl_count(node) == 1 then return node
+  let n = sndl_load(node + 8)
+  let obj = rtMask(node) & 1
+  // room for one more, and an odd number of words
+  // after the header
+  let r = nodeNew(n, (n + 1) | 1, obj)
+  let _ = memcpy(r + 24, node + 24, 8 * n)
+  rtCopied(8 * n)
+  if obj == 1 then
+    var i = 0
+    while i < n
+      sndl_inc_c(item(r, i))
+      i += 1
+  sndl_dec_c(node)
+  sndl_store(p, r)
+  r
+
+// The address of the word of an item, on nodes of
+// the tree's own; the root is the caller's own.
+fn ownWordAt(xs: Int, at: Int): Int =
+  var p = xs + 24
+  var node = ownNode(p)
+  var s = topShift(xs)
+  while s > 0
+    p = node + 24 + 8 * ((at >> s) & 127)
+    node = ownNode(p)
+    s -= 7
+  node + 24 + 8 * (at & 127)
+
+// Nodes that hold the n words from an address, in
+// order: a node of those nodes. The words' counts
+// move.
+fn cutNodes(from: Int, n: Int, obj: Int): Int =
+  let k = (n + 47) / 48
+  let out = nodeNew(k, k | 1, 1)
+  var i = 0
+  while i < k
+    let a = i * n / k
+    let m = (i + 1) * n / k - a
+    let node = nodeNew(m, m | 1, obj)
+    let _ = memcpy(node + 24, from + 8 * a, 8 * m)
+    sndl_store(out + 24 + 8 * i, node)
+    i += 1
+  out
+
+// A list that the caller alone holds, as a tree
+// when it is too large for a list.
+fn treeWhenLarge(xs: Int): Int =
+  let n = sndl_load(xs + 8)
+  if n <= nodeMax() then return xs
+  let obj = rtMask(xs) & 1
+  var node = cutNodes(xs + 24, n, obj)
+  var h = 1
+  while sndl_load(node + 8) > nodeMax()
+    let up = cutNodes(node + 24, sndl_load(node + 8), 1)
+    sndl_free(node)
+    node = up
+    h += 1
+  // the count of the `Ord` moves with it
+  let r = rtAlloc(4, header(kTree(), 0) + 65536 * ((rtMask(xs) & 2) + 4))
+  sndl_store(r + 8, n)
+  sndl_store(r + 16, ordOf(xs))
+  sndl_store(r + 24, node)
+  sndl_store(r + 32, 2 * h + obj)
+  sndl_free(xs)
+  r
+
+// The words of the items of a tree in a new plain
+// list, with no counts.
+fn flatItems(xs: Int): Int =
+  let r = nodeNew(sndl_load(xs + 8), sndl_load(xs + 8), 0)
+  var to = r + 24
+  var at = 0
+  while at >= 0
+    let leaf = rtTreeLeaf(xs, at)
+    let n = sndl_load(leaf + 8)
+    let _ = memcpy(to, leaf + 24, 8 * n)
+    to += 8 * n
+    at = rtTreeNext(xs, at)
+  r
+
+/// The items of a set or a map as a list: a tree
+/// as a new one, else the same object.
+pub fn rtItemsList(xs: Int): Int =
+  if not isTree(xs) then return rtShare(xs)
+  let r = flatItems(xs)
+  if rtMask(rtTreeLeaf(xs, 0)) & 1 == 1 then
+    sndl_store(r, sndl_load(r) + 65536)
+    var i = 0
+    while i < sndl_load(r + 8)
+      sndl_inc_c(item(r, i))
+      i += 1
+  r
+
+/// The words of the items of a map in a row, with
+/// no counts, for a closer (machine/closers.sndl):
+/// the map itself when it is a list.
+pub fn rtItemsLent(xs: Int): Int =
+  if xs < 4096 or not isTree(xs) then xs else flatItems(xs)
+
+// An item put into a tree whose root the caller
+// alone holds. On the way down a full node is cut
+// in two before the walk goes on in one of them,
+// so there is room for its half in the node above.
+fn treeInsert(xs: Int, at0: Int, x: Int): Int =
+  var at = at0
+  var p = xs + 24
+  var s = topShift(xs)
+  if sndl_load(sndl_load(p) + 8) >= nodeMax() then
+    let up = nodeNew(1, 3, 1)
+    sndl_store(up + 24, sndl_load(p))
+    sndl_store(p, up)
+    sndl_store(xs + 32, sndl_load(xs + 32) + 2)
+    s += 7
+  var node = ownNode(p)
+  // whether the way is the last one: keys that come
+  // in ascending order then leave full nodes
+  var edge = true
+  while s > 0
+    var i = (at >> s) & 127
+    s -= 7
+    edge = edge and i == sndl_load(node + 8) - 1
+    let n = sndl_load(item(node, i) + 8)
+    if n >= nodeMax() then
+      let c = ownNode(node + 24 + 8 * i)
+      let j = (at >> s) & 127
+      let last = if s == 0 then n else n - 1
+      let cut = if edge and j == last then j else n / 2
+      let right = nodeNew(n - cut, (n - cut + 8) | 1, rtMask(c) & 1)
+      let _ = memcpy(right + 24, c + 24 + 8 * cut, 8 * (n - cut))
+      sndl_store(c + 8, cut)
+      node = insertAt(node, i + 1, right)
+      sndl_store(p, node)
+      if j >= cut then
+        i += 1
+        at -= cut << s
+    p = node + 24 + 8 * i
+    node = ownNode(p)
+  sndl_store(p, insertAt(node, at & 127, x))
+  sndl_store(xs + 8, sndl_load(xs + 8) + 1)
+  xs
+
+// Two nodes next to each other, i and i + 1 of
+// `node`, which is the tree's own: one node when
+// they fit, else two with half of their items each.
+fn evenOut(node: Int, i: Int) =
+  let a = ownNode(node + 24 + 8 * i)
+  let b = ownNode(node + 32 + 8 * i)
+  let na = sndl_load(a + 8)
+  let nb = sndl_load(b + 8)
+  let both = nodeNew(na + nb, na + nb, 0)
+  let _ = memcpy(both + 24, a + 24, 8 * na)
+  let _ = memcpy(both + 24 + 8 * na, b + 24, 8 * nb)
+  let made = cutNodes(both + 24, na + nb, rtMask(a) & 1)
+  sndl_store(node + 24 + 8 * i, item(made, 0))
+  if sndl_load(made + 8) == 2 then
+    sndl_store(node + 32 + 8 * i, item(made, 1))
+  else
+    let _ = takeOut(node, i + 1)
+  sndl_free(a)
+  sndl_free(b)
+  sndl_free(both)
+  sndl_free(made)
+
+// The word at `at` of a list taken out in place;
+// its count is the caller's now.
+fn takeOut(xs: Int, at: Int): Int =
+  let n = sndl_load(xs + 8)
+  let x = item(xs, at)
+  let _ = memmove(xs + 24 + 8 * at, xs + 24 + 8 * (at + 1), 8 * (n - at - 1))
+  sndl_store(xs + 8, n - 1)
+  x
+
+// An item taken out of a tree whose root the caller
+// alone holds. On the way down a node with few
+// items first gets more from the one beside it, so
+// none is left empty.
+fn treeRemove(xs: Int, at0: Int): Int =
+  var at = at0
+  var p = xs + 24
+  var s = topShift(xs)
+  var node = ownNode(p)
+  while s > 0
+    var i = (at >> s) & 127
+    s -= 7
+    if sndl_load(item(node, i) + 8) <= 16 and sndl_load(node + 8) > 1 then
+      if i == sndl_load(node + 8) - 1 then
+        // counted from the start of the one before
+        i -= 1
+        at += sndl_load(item(node, i) + 8) << s
+      evenOut(node, i)
+      let na = sndl_load(item(node, i) + 8)
+      if (at >> s) & 127 >= na then
+        i += 1
+        at -= na << s
+    p = node + 24 + 8 * i
+    node = ownNode(p)
+  let x = takeOut(node, at & 127)
+  let n = sndl_load(xs + 8) - 1
+  sndl_store(xs + 8, n)
+  let obj = rtMask(node) & 1
+  // a top node of one node goes
+  var top = sndl_load(xs + 24)
+  while sndl_load(xs + 32) >= 2 and sndl_load(top + 8) == 1
+    sndl_store(xs + 24, item(top, 0))
+    sndl_free(top)
+    top = sndl_load(xs + 24)
+    sndl_store(xs + 32, sndl_load(xs + 32) - 2)
+  var r = xs
+  if n <= listAgain() then
+    r = rtItemsList(xs)
+    keepOrd(r, ordOf(xs))
+    sndl_dec_c(xs)
+  if obj == 1 then sndl_dec_c(x)
+  r
+
+// An item put in the place of another in a tree
+// whose root the caller alone holds.
+fn treeStore(xs: Int, at: Int, x: Int): Int =
+  let w = ownWordAt(xs, at)
+  let old = sndl_load(w)
+  sndl_store(w, x)
+  if rtMask(rtTreeLeaf(xs, at)) & 1 == 1 then sndl_dec_c(old)
+  xs
+
+// One more item in a set or a map that the caller
+// alone holds.
+fn putIn(xs: Int, at: Int, x: Int): Int =
+  if isTree(xs) then return treeInsert(xs, at, x)
+  let r = insertAt(xs, at, x)
+  if sndl_load(r + 8) > nodeMax() then treeWhenLarge(r) else r
+
+// The first place whose key is not below k.
+fn lowerBound(xs: Int, k: Int, obj: Int, boxed: Bool): Int =
+  if isTree(xs) then treeBound(xs, k, obj, boxed)
+  else boundIn(xs, ordOf(xs), k, obj, boxed)
+
+// The same in one list or leaf.
+fn boundIn(xs: Int, ord: Int, k: Int, obj: Int, boxed: Bool): Int =
+  var lo = 0
+  var hi = sndl_load(xs + 8)
+  if ord == 0 then
+    // numbers and texts, compared here
+    let first = xs +% 24
+    if obj == 0 then
+      while lo < hi
+        let mid = (lo +% hi) >> 1
+        let x = sndl_load(first +% (mid << 3))
+        let y = if boxed then sndl_load(x +% 8) else x
+        if y < k then lo = mid +% 1
+        else hi = mid
+      return lo
+    if k >= 4096 and rtKind(k) == kStr() then
+      while lo < hi
+        let mid = (lo +% hi) >> 1
+        let x = sndl_load(first +% (mid << 3))
+        let y = if boxed then sndl_load(x +% 8) else x
+        if rtStrCmp(y, k) < 0 then lo = mid +% 1
+        else hi = mid
+      return lo
+  while lo < hi
+    let mid = (lo + hi) / 2
+    if keyLess(ord, keyAt(xs, mid, boxed), k, obj) then lo = mid + 1
+    else hi = mid
+  lo
+
+// The address of the word of the item with key k, or
+// 0: a search and its last compare in one.
+fn seek(xs: Int, k: Int, obj: Int, boxed: Bool): Int =
+  var leaf = xs
+  if isTree(xs) then leaf = leafFor(xs, k, obj, boxed)
+  let ord = ordOf(xs)
+  let at = boundIn(leaf, ord, k, obj, boxed)
+  if at >= sndl_load(leaf + 8) then return 0
+  let w = leaf + 24 + 8 * at
+  let x = sndl_load(w)
+  let y = if boxed then sndl_load(x + 8) else x
+  if y == k and ord == 0 then return w
+  if ord == 0 and obj == 0 or keyLess(ord, k, y, obj) then 0 else w
+
+// The key at `at`, not below k, is k: k is not
+// below it either.
+fn found(xs: Int, at: Int, k: Int, obj: Int, boxed: Bool): Bool =
+  let tree = isTree(xs)
+  let leaf = if tree then rtTreeLeaf(xs, at) else xs
+  let j = if tree then at & 127 else at
+  if j >= sndl_load(leaf + 8) then return false
+  let y = keyAt(leaf, j, boxed)
+  let ord = ordOf(xs)
+  if ord == 0 and (y == k or obj == 0) then return y == k
+  not keyLess(ord, k, y, obj)
+
+// A copy of a sorted list with item `at` replaced
+// by x (drop 0), taken out (drop 1, x unused) or x
+// put before it (drop 2). Each item kept gets a
+// count; x is the copy's own. The copy keeps the
+// same `Ord`. Of a tree only the nodes on the way
+// to the item are copied.
+fn spliced(xs: Int, at: Int, x: Int, how: Int): Int =
+  if isTree(xs) then
+    let t = rtCopy(xs, 4)
+    return if how == 0 then treeStore(t, at, x)
+      else if how == 1 then treeRemove(t, at)
+      else treeInsert(t, at, x)
+  let n = sndl_load(xs + 8)
+  let m = if how == 1 then n - 1 else if how == 2 then n + 1 else n
+  let r = rtListNew(m)
+  let objs = rtMask(xs) % 2 == 1
+  if objs then sndl_store(r, sndl_load(r) + 65536)
+  keepOrd(r, ordOf(xs))
+  var i = 0
+  var j = 0
+  while i < n
+    if i == at and how == 2 then
+      sndl_store(r + 24 + 8 * j, x)
+      j += 1
+    if i == at and how != 2 then
+      if how == 0 then
+        sndl_store(r + 24 + 8 * j, x)
+        j += 1
+    else
+      let y = sndl_load(xs + 24 + 8 * i)
+      if objs then sndl_inc_c(y)
+      sndl_store(r + 24 + 8 * j, y)
+      j += 1
+    i += 1
+  if at == n and how == 2 then sndl_store(r + 24 + 8 * j, x)
+  treeWhenLarge(r)
+
+// ---- sets ----
+
+pub fn rtSetEmpty(d: Int, ord: Int): Int =
+  let r = rtListNew(0)
+  sndl_store(r, sndl_load(r) + flagOf(d) * 65536)
+  keepOrd(r, ord)
+  r
+
+// `Set(xs)`: its items in order, once each.
+pub fn rtSetOf(xs: Int, d: Int, ord: Int): Int =
+  var s = rtSetEmpty(d, ord)
+  let n = sndl_load(xs + 8)
+  var i = 0
+  while i < n
+    s = rtSetAddKeep(s, sndl_load(xs + 24 + 8 * i), d)
+    i += 1
+  s
+
+// `s.add(x)` that owns s and reads x: a set with a
+// count of 1 takes x in place.
+pub fn rtSetAddKeep(s: Int, x: Int, d: Int): Int =
+  let obj = flagOf(d)
+  let p = placeOf(s, x, obj, false)
+  if p % 2 == 1 then return s
+  let at = p / 2
+  if obj == 1 then sndl_inc_c(x)
+  if sndl_count(s) == 1 then return withMark(putIn(s, at, x), obj)
+  let r = withMark(spliced(s, at, x, 2), obj)
+  sndl_dec_c(s)
+  r
+
+// A set just given an item, with the mark that its
+// items are objects: an empty one may lack it, as a
+// `Set([])` that is fixed data does.
+fn withMark(s: Int, obj: Int): Int =
+  if obj == 1 and sndl_load(s + 8) == 1 then sndl_store(s, sndl_load(s) | 65536)
+  s
+
+// `s.remove(x)` that owns s and reads x.
+pub fn rtSetRemoveKeep(s: Int, x: Int, d: Int): Int =
+  let p = placeOf(s, x, flagOf(d), false)
+  if p % 2 == 0 then return s
+  removeAt(s, p / 2)
+
+// The compares of a key put into a set or a map,
+// or taken out, before the change takes it out of a
+// variable (`probe`): an `Ord` of the program can
+// end in a bug. One of core cannot.
+pub fn rtSetProbe(s: Int, x: Int) = probeKey(s, x, false)
+
+pub fn rtMapProbe(m: Int, k: Int) = probeKey(m, k, true)
+
+fn probeKey(xs: Int, k: Int, boxed: Bool) =
+  if ordOf(xs) == 0 or sndl_load(xs + 8) == 0 then return
+  let obj = if boxed then rtKeyObj(xs) else itemObj(xs)
+  let at = lowerBound(xs, k, obj, boxed)
+  let has = found(xs, at, k, obj, boxed)
+  let w = sndl_stack_words()
+  sndl_store(w + 488, xs)
+  sndl_store(w + 496, k)
+  sndl_store(w + 504, if has then 2 * at + 1 else 2 * at)
+
+// The place of k in xs, twice, and one more when it
+// is there: what the probe just before this change
+// found, else by a search. The words of the probe
+// serve one change.
+fn placeOf(xs: Int, k: Int, obj: Int, boxed: Bool): Int =
+  let w = sndl_stack_words()
+  if sndl_load(w + 488) == xs then
+    sndl_store(w + 488, 0)
+    if sndl_load(w + 496) == k then return sndl_load(w + 504)
+  let at = lowerBound(xs, k, obj, boxed)
+  if found(xs, at, k, obj, boxed) then 2 * at + 1 else 2 * at
+
+pub fn rtSetAdd(s: Int, x: Int, d: Int): Int =
+  let obj = flagOf(d)
+  let at = lowerBound(s, x, obj, false)
+  if found(s, at, x, obj, false) then return rtShare(s)
+  if obj == 1 then sndl_inc_c(x)
+  withMark(spliced(s, at, x, 2), obj)
+
+pub fn rtSetRemove(s: Int, x: Int, d: Int): Int =
+  let obj = flagOf(d)
+  let at = lowerBound(s, x, obj, false)
+  if not found(s, at, x, obj, false) then return rtShare(s)
+  spliced(s, at, 0, 1)
+
+pub fn rtSetHas(s: Int, x: Int, d: Int): Bool =
+  seek(s, x, flagOf(d), false) != 0
+
+// `s.has(x)`, the member of `Seq`: found by the
+// `Ord` of the set, not by the `Eq` that comes
+// after these words. An empty set has no mark for
+// its items, and needs none.
+pub fn rtSetHasItem(s: Int, x: Int): Bool =
+  seek(s, x, itemObj(s), false) != 0
+
+// ---- maps ----
+
+pub fn rtMapEmpty(ord: Int): Int =
+  let r = rtListNew(0)
+  // its items are boxes
+  sndl_store(r, sndl_load(r) + 65536)
+  keepOrd(r, ord)
+  r
+
+fn entryBox(k: Int, v: Int, fk: Int, fv: Int, share: Bool): Int =
+  if share and fk == 1 then sndl_inc_c(k)
+  if share and fv == 1 then sndl_inc_c(v)
+  let b = rtBox2(k, v)
+  sndl_store(b, sndl_load(b) + fk * 65536 + fv * 131072)
+  b
+
+// The new entry b for the place of one whose key is
+// equal: it keeps the key that was there first, as
+// a set keeps its item.
+fn withFirstKey(m: Int, at: Int, b: Int, fk: Int): Int =
+  let j = if isTree(m) then at & 127 else at
+  let first = keyAt(rtLeafOf(m, at), j, true)
+  if fk == 1 then
+    sndl_inc_c(first)
+    sndl_dec_c(sndl_load(b + 8))
+  sndl_store(b + 8, first)
+  b
+
+// `m with [k: v]`, by the flags of the key and the
+// value.
+pub fn rtMapPut(m: Int, k: Int, v: Int, fk: Int, fv: Int): Int =
+  putShared(m, k, v, fk, fv, true)
+
+// `share`: the key and the value get a count of the
+// map's; else the caller's counts go to it.
+fn putShared(m: Int, k: Int, v: Int, fk: Int, fv: Int, share: Bool): Int =
+  let at = lowerBound(m, k, fk, true)
+  let b = entryBox(k, v, fk, fv, share)
+  if found(m, at, k, fk, true) then
+    spliced(m, at, withFirstKey(m, at, b, fk), 0)
+  else spliced(m, at, b, 2)
+
+// `m with [k: v]` that owns m: a map with a count
+// of 1 is changed in place, else copied and
+// dropped. The line has counted k and v.
+pub fn rtMapWithOwn(m: Int, k: Int, v: Int, dk: Int, dv: Int): Int =
+  let fk = flagOf(dk)
+  let p = placeOf(m, k, fk, true)
+  if sndl_count(m) != 1 then
+    let r = rtMapWith(m, k, v, dk, dv)
+    sndl_dec_c(m)
+    return r
+  let fv = flagOf(dv)
+  let at = p / 2
+  let b = entryBox(k, v, fk, fv, false)
+  if p % 2 == 1 then
+    let _ = withFirstKey(m, at, b, fk)
+    if isTree(m) then return treeStore(m, at, b)
+    sndl_dec_c(sndl_load(m + 24 + 8 * at))
+    sndl_store(m + 24 + 8 * at, b)
+    return m
+  putIn(m, at, b)
+
+// A map of texts, which it takes over, with the
+// variable `name=value` of n bytes at p. The first
+// of two variables of one name stays, as `env`
+// gives it.
+pub fn rtWithVar(m: Int, p: Int, n: Int): Int =
+  var i = 0
+  while i < n and sndl_load8(p + i) != 61
+    i += 1
+  if i == 0 or i == n then return m
+  let k = rtStrNew(i)
+  let _ = memcpy(k + 16, p, i)
+  let at = lowerBound(m, k, 1, true)
+  if found(m, at, k, 1, true) then
+    sndl_dec_c(k)
+    return m
+  let v = rtStrNew(n - i - 1)
+  let _ = memcpy(v + 16, p + i + 1, n - i - 1)
+  putIn(m, at, entryBox(k, v, 1, 1, false))
+
+pub fn rtMapWith(m: Int, k: Int, v: Int, dk: Int, dv: Int): Int =
+  // the line of `with` has counted k and v for it
+  putShared(m, k, v, flagOf(dk), flagOf(dv), false)
+
+// The value of a key, with a count of its own.
+pub fn rtMapGet(m: Int, k: Int, dk: Int, dv: Int): Int | none =
+  let fk = flagOf(dk)
+  let w = seek(m, k, fk, true)
+  if w == 0 then exit none
+  let v = sndl_load(sndl_load(w) + 16)
+  if flagOf(dv) == 1 then sndl_inc_c(v)
+  v
+
+pub fn rtMapIndex(m: Int, k: Int, dk: Int, dv: Int): Int =
+  let fk = flagOf(dk)
+  let w = seek(m, k, fk, true)
+  if w == 0 then return rtDie("the key is not in the map")
+  let v = sndl_load(sndl_load(w) + 16)
+  if flagOf(dv) == 1 then sndl_inc_c(v)
+  v
+
+pub fn rtMapHas(m: Int, k: Int, dk: Int, dv: Int): Bool =
+  seek(m, k, flagOf(dk), true) != 0
+
+pub fn rtMapRemove(m: Int, k: Int, dk: Int, dv: Int): Int =
+  let fk = flagOf(dk)
+  let at = lowerBound(m, k, fk, true)
+  if not found(m, at, k, fk, true) then return rtShare(m)
+  spliced(m, at, 0, 1)
+
+// `m.remove(k)` that owns m and reads k.
+pub fn rtMapRemoveKeep(m: Int, k: Int, dk: Int, dv: Int): Int =
+  let p = placeOf(m, k, flagOf(dk), true)
+  if p % 2 == 0 then return m
+  removeAt(m, p / 2)
+
+// A set or a map without its item `at`: in place
+// when its count is 1, else a copy, and xs dropped.
+fn removeAt(xs: Int, at: Int): Int =
+  if isTree(xs) then return treeRemove(rtCopyOwn(xs, 4), at)
+  if sndl_count(xs) != 1 then
+    let r = spliced(xs, at, 0, 1)
+    sndl_dec_c(xs)
+    return r
+  let x = takeOut(xs, at)
+  if rtMask(xs) % 2 == 1 then sndl_dec_c(x)
+  xs
+
+// ---- in place, on a slot that alone holds it
+
+// Whether the slot alone holds an object: a
+// count of 1 (the machine level marks one that
+// another holder takes).
+fn ownedBySlot(p: Int): Bool = p >= 4096 and sndl_load(p) / 4294967296 == 1
+
+// One more item at `at` of a set or a map in
+// place. Word 2 keeps the Ord, not the room:
+// the room is what its block can hold, and it
+// grows by half when that is full.
+fn insertAt(xs: Int, at: Int, x: Int): Int =
+  let n = sndl_load(xs + 8)
+  let need = 8 * (3 + n + 1)
+  var r = xs
+  if rtUsable(xs) < need then
+    r = rtResize(xs, need + need / 2)
+    if r == 0 then return rtDie("out of memory")
+  let _ = memmove(r + 24 + 8 * (at + 1), r + 24 + 8 * at, 8 * (n - at))
+  sndl_store(r + 24 + 8 * at, x)
+  sndl_store(r + 8, n + 1)
+  r
+
+// `s .= add(x)` on a slot.
+pub fn rtSetAddOwn(s: Int, x: Int, d: Int): Int =
+  if not ownedBySlot(s) then return rtSetAdd(s, x, d)
+  let obj = flagOf(d)
+  let at = lowerBound(s, x, obj, false)
+  if found(s, at, x, obj, false) then return s
+  withMark(putIn(s, at, x), obj)
+
+// `m = m with [k: v]` on a slot.
+pub fn rtMapStoreOwn(m: Int, k: Int, v: Int): Int =
+  if not ownedBySlot(m) then return rtMapStore(m, k, v)
+  let fk = rtKeyObj(m)
+  let at = lowerBound(m, k, fk, true)
+  let b = entryBox(k, v, fk, 0, false)
+  if found(m, at, k, fk, true) then
+    let w = if isTree(m) then ownWordAt(m, at) else m + 24 + 8 * at
+    sndl_store(w, withFirstKey(m, at, b, fk))
+    return m
+  putIn(m, at, b)
+
+// The address of the value at a key, for a place
+// such as `!m[k]`: `at` is the address of the map.
+// The map and the entry are made the place's own
+// first (rtListPlace).
+pub fn rtMapPlace(at: Int, k: Int): Int =
+  var m = sndl_load(at)
+  let fk = rtKeyObj(m)
+  let i = lowerBound(m, k, fk, true)
+  if not found(m, i, k, fk, true) then
+    return rtDie("the key is not in the map")
+  if isTree(m) then
+    if not ownedBySlot(m) then
+      m = rtCopyOwn(m, 4)
+      sndl_store(at, m)
+    let w = ownWordAt(m, i)
+    let own = rtCopyOwn(sndl_load(w), 2)
+    sndl_store(w, own)
+    return own + 16
+  if not ownedBySlot(m) then
+    let b = sndl_load(m + 24 + 8 * i)
+    sndl_inc_c(b)
+    let r = spliced(m, i, b, 0)
+    sndl_store(at, r)
+    sndl_dec_c(m)
+    m = r
+  let e = rtCopyOwn(sndl_load(m + 24 + 8 * i), 2)
+  sndl_store(m + 24 + 8 * i, e)
+  e + 16
+
+// The record of `r.f .= push(x)` on a slot:
+// itself when the slot alone holds it, else a
+// copy.
+pub fn rtCopyUnlessOwned(p: Int, n: Int): Int =
+  if ownedBySlot(p) then p else rtCopy(p, n)
+
+// `m with [k: v]` through the table of a given,
+// which lends its words: a key or a value that is
+// an object gets a count for rtMapWith.
+pub fn rtMapWithLent(m: Int, k: Int, v: Int, dk: Int, dv: Int): Int =
+  if dk != 0 and flagOf(dk) != 0 then sndl_inc_c(k)
+  if dv != 0 and flagOf(dv) != 0 then sndl_inc_c(v)
+  rtMapWith(m, k, v, dk, dv)
+
+// ---- reads by the order of the keys: a list with
+// the item found, or with none, so that a pair and
+// a key alone are given back the same way
+
+// A list of one item of xs, or of none.
+fn oneOf(leaf: Int, j: Int): Int =
+  if j < 0 or j >= sndl_load(leaf + 8) then return rtListNew(0)
+  let r = nodeNew(1, 1, rtMask(leaf) & 1)
+  let x = item(leaf, j)
+  if rtMask(leaf) & 1 == 1 then sndl_inc_c(x)
+  sndl_store(r + 24, x)
+  r
+
+/// `keyPlace(m, k)` of core: the first place whose
+/// key is not below k, twice, and one more when its
+/// key is k.
+pub fn bKeyPlace(m: Int, k: Int): Int = placeIn(m, k, rtKeyObj(m), true)
+
+/// `itemPlace(s, x)` of core: the same of a set.
+pub fn bItemPlace(s: Int, x: Int): Int = placeIn(s, x, itemObj(s), false)
+
+fn placeIn(xs: Int, k: Int, obj: Int, boxed: Bool): Int =
+  if sndl_load(xs + 8) == 0 then return 0
+  let at = lowerBound(xs, k, obj, boxed)
+  if found(xs, at, k, obj, boxed) then 2 * at + 1 else 2 * at
+
+/// `entryNear(m, at, how)` of core: the entry before
+/// a place (how 0), the first one at the place or
+/// after it (how 1), or the last of all (how 2).
+pub fn bEntryNear(m: Int, at: Int, how: Int): Int = nearTo(m, at, how)
+
+/// `itemNear(s, at, how)` of core.
+pub fn bItemNear(s: Int, at: Int, how: Int): Int = nearTo(s, at, how)
+
+fn nearTo(xs: Int, at: Int, how: Int): Int =
+  if how == 2 then return lastOf(xs)
+  if not isTree(xs) then return oneOf(xs, if how == 0 then at - 1 else at)
+  let leaf = rtTreeLeaf(xs, at)
+  let j = at & 127
+  // a search ends at the start of a leaf only when
+  // the key is there or before every key
+  if how == 0 then return oneOf(leaf, j - 1)
+  if j < sndl_load(leaf + 8) then return oneOf(leaf, j)
+  let next = rtTreeNext(xs, at)
+  if next < 0 then return rtListNew(0)
+  oneOf(rtTreeLeaf(xs, next), 0)
+
+// The item with the largest key.
+fn lastOf(xs: Int): Int =
+  if not isTree(xs) then return oneOf(xs, sndl_load(xs + 8) - 1)
+  var node = sndl_load(xs + 24)
+  var h = sndl_load(xs + 32) / 2
+  while h > 0
+    node = item(node, sndl_load(node + 8) - 1)
+    h -= 1
+  oneOf(node, sndl_load(node + 8) - 1)
+
+/// `entriesIn(m, a, b)` of core: the entries from
+/// place a to before place b, as a list.
+pub fn bEntriesIn(m: Int, a: Int, b: Int): Int =
+  var r = rtListNew(0)
+  let tree = isTree(m)
+  var at = a
+  while at >= 0 and at < b
+    let leaf = rtLeafOf(m, at)
+    let j = if tree then at & 127 else at
+    if j < sndl_load(leaf + 8) then
+      let x = item(leaf, j)
+      sndl_inc_c(x)
+      r = rtListPush(r, x, 1)
+      at += 1
+    else at = rtLeafAfter(m, at)
+  r

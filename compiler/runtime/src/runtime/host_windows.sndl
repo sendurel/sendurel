@@ -1,0 +1,768 @@
+// compiler/runtime/src/runtime/host_windows.sndl
+// The twin of host.sndl for Windows: a random
+// source over BCryptGenRandom, the clocks over
+// GetSystemTimePreciseAsFileTime and the
+// performance counter, the environment and the
+// exit code; Ctrl+C and signals; the pages of the
+// heap and of the stacks, with their shadow
+// stacks; the console's output, the threads, the
+// processors and the facts of the machine.
+
+@file:when(build.target.os == Windows)
+
+/// `Random` of std/random, on words.
+pub effect RtRandom =
+  .next(): Int
+  .state(): Int | none
+
+/// `systemRandom()` of std/random: every draw
+/// from the system's generator, and no state
+pub fn rtSystemRandom(): RtRandom =
+  .next() => rtRandomWord()
+  .state() => exit none
+
+pub fn rtRandomWord(): Int =
+  let b = rtStrNew(8)
+  if sndl_win_random(b + 16, 8) == 0 then
+    let _ = rtDie("the system gives no random bytes")
+  let x = sndl_load(b + 16)
+  sndl_dec_c(b)
+  x
+
+/// `clockNanos(c)` of std/time, in nanoseconds.
+/// 0: the time of day, from the file time (100 ns
+/// since 1601); 1: the performance counter
+pub fn rtClockNanos(id: Int): Int =
+  let b = rtStrNew(8)
+  var ns = 0
+  if id == 0 then
+    getSystemTimePreciseAsFileTime(b + 16)
+    ns = (sndl_load(b + 16) - 116444736000000000) * 100
+  else
+    let _ = queryPerformanceCounter(b + 16)
+    let c = sndl_load(b + 16)
+    let _ = queryPerformanceFrequency(b + 16)
+    let f = sndl_load(b + 16)
+    if f > 0 then
+      ns = c / f * 1000000000 + (c % f) * 1000000000 / f
+  sndl_dec_c(b)
+  ns
+
+/// The clock of the timers (timer.sndl): it only
+/// goes forward, in nanoseconds.
+pub fn rtMonotonic(): Int = rtClockNanos(1)
+
+/// The process sleeps until a time of that clock.
+/// A timer of high resolution (Windows 10 1803 and
+/// later) wakes within about a millisecond; where
+/// there is none, `Sleep` does, which wakes at a
+/// tick of the system, up to 16 ms late.
+pub fn rtSleepUntil(at: Int) =
+  let left = at - rtMonotonic()
+  if left <= 0 then return
+  // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, and
+  // TIMER_ALL_ACCESS
+  let h = createWaitableTimerExW(0, 0, 2, 2031619)
+  if h == 0 then
+    sleepPart(left)
+    return
+  let b = rtStrNew(8)
+  // in units of 100 ns; below 0, from now on
+  sndl_store(b + 16, 0 - (left + 99) / 100)
+  // the result is 32 bits, and 0 is a failure
+  let ok = setWaitableTimer(h, b + 16, 0, 0, 0, 0) % 4294967296
+  sndl_dec_c(b)
+  if ok == 0 then sleepPart(left)
+  else
+    // the timer or the event of an interrupt, with
+    // no limit (INFINITE)
+    let both = rtStrNew(16)
+    sndl_store(both + 16, h)
+    sndl_store(both + 24, sndl_load(sndl_interrupt() + 24))
+    let _ = waitForMultipleObjects(2, both + 16, 0, 4294967295)
+    sndl_dec_c(both)
+  let _ = closeHandle(h)
+
+// A wait in milliseconds, rounded up, at most a
+// day: the loop of the timers looks at the clock
+// again and sleeps on.
+fn sleepPart(ns: Int) =
+  let ms = ns / 1000000 + 1
+  let _ = waitForSingleObject(sndl_load(sndl_interrupt() + 24),
+    if ms > 86400000 then 86400000 else ms)
+
+// ---- Ctrl+C and the end of the console
+// (interrupt.sndl)
+
+// The handler of the console, the event it sets,
+// and the main thread, whose reads it ends
+// (THREAD_TERMINATE is the right that needs). A
+// program that was started to ignore Ctrl+C is
+// not told of it.
+fn hostInterruptInit() =
+  let w = sndl_interrupt()
+  sndl_store(w + 24, createEventW(0, 1, 0, 0))
+  sndl_store(w + 32, openThread(1, 0, getCurrentThreadId() % 4294967296))
+  let _ = setConsoleCtrlHandler(sndl_console_entry(), 1)
+
+fn hostInterruptSeen() =
+  let _ = resetEvent(sndl_load(sndl_interrupt() + 24))
+
+// Whether an interrupt ended the last read, whose
+// error is `e`: ERROR_OPERATION_ABORTED. A read of
+// the console may end before the handler has
+// taken its note: it is waited for, a second at
+// most.
+fn endedRead(e: Int): Bool =
+  if e != 995 then return false
+  let w = sndl_interrupt()
+  if sndl_load(w) == 0 then
+    let _ = waitForSingleObject(sndl_load(w + 24), 1000)
+  sndl_load(w) != 0
+
+// ---- signals that a list has (signals.sndl)
+
+// The kinds of event of a console: a key, that the
+// console is closed (2), and that the user logs off
+// or the system stops (5 and 6). -1 for the signals
+// that never come here.
+fn eventOf(i: Int): Int =
+  if i == 0 then 0
+  else if i == 1 then 5
+  else if i == 2 then 2
+  else if i == 3 then 1
+  else -1
+
+fn isTaken(i: Int): Bool =
+  let n = eventOf(i)
+  n >= 0 and sndl_load(signalSlot(n)) != 0
+
+fn signalPipe(s: Int) =
+  let _ = createPipe(s + sRead(), s + sWrite(), 0, 4096)
+
+fn signalsOn(s: Int) = signalsTo(s, sndl_load(s + sWrite()))
+
+fn signalsOff(s: Int) = signalsTo(s, 0)
+
+fn signalsTo(s: Int, to: Int) =
+  let mask = sndl_load(s + sMask())
+  var i = 0
+  while i < 4
+    if mask & (1 << i) != 0 then
+      sndl_atomic_store(signalSlot(eventOf(i)), to)
+      if i == 1 then sndl_atomic_store(signalSlot(6), to)
+    i += 1
+
+// Waits for the next signal: a point.
+fn nextSignal(s: Int): Int =
+  loop
+    let b = rtStrNew(1)
+    let r = readSome(sndl_load(s + sRead()), b + 16, 1, false) on io(e) =>
+      sndl_dec_c(b)
+      return rtBugOf(rtLit("the signals cannot be read"), rtLit(""))
+    let n = if r == 1 then sndl_load8(b + 16) else -1
+    sndl_dec_c(b)
+    // a cancel ended the wait: it lands here
+    if r < 0 then rtPoint()
+    if n == 6 then return 1
+    var i = 0
+    while i < 4
+      if eventOf(i) == n then return i
+      i += 1
+
+extern "C"
+  fn sndl_console_entry(): Int
+  @symbol("SetConsoleCtrlHandler")
+  fn setConsoleCtrlHandler(f: Int, add: Int): Int
+  @symbol("CreateEventW")
+  fn createEventW(attrs: Int, manual: Int, set: Int, name: Int): Int
+  @symbol("ResetEvent")
+  fn resetEvent(h: Int): Int
+  @symbol("OpenThread")
+  fn openThread(rights: Int, inherit: Int, id: Int): Int
+  @symbol("GetCurrentThreadId")
+  fn getCurrentThreadId(): Int
+  @symbol("WaitForMultipleObjects")
+  fn waitForMultipleObjects(n: Int, hs: Int, all: Int, ms: Int): Int
+
+extern "C"
+  @symbol("CreateWaitableTimerExW")
+  fn createWaitableTimerExW(attrs: Int, name: Int, flags: Int, access: Int): Int
+  @symbol("SetWaitableTimer")
+  fn setWaitableTimer(h: Int, due: Int, period: Int, f: Int, arg: Int, resume: Int): Int
+  // BCryptGenRandom of the system's own bcrypt.dll
+  // (win64.sndl of sndl.machine)
+  fn sndl_win_random(buf: Int, n: Int): Int
+  @symbol("GetSystemTimePreciseAsFileTime")
+  fn getSystemTimePreciseAsFileTime(ft: Int)
+  @symbol("QueryPerformanceCounter")
+  fn queryPerformanceCounter(c: Int): Int
+  @symbol("QueryPerformanceFrequency")
+  fn queryPerformanceFrequency(f: Int): Int
+
+extern "C"
+  fn _msize(p: Int): Int
+
+/// The bytes a block of malloc can hold.
+pub fn rtMallocSize(p: Int): Int = _msize(p)
+
+/// `size` bytes of addresses that nothing may
+/// touch yet, for the blocks of small objects
+/// (heap.sndl): their address, or -1.
+pub fn rtHeapReserve(size: Int): Int =
+  // MEM_RESERVE, PAGE_NOACCESS
+  let at = virtualAlloc(0, size, 8192, 1)
+  if at == 0 then -1 else at
+
+/// Bytes of them made ready to read and write.
+pub fn rtHeapReady(at: Int, size: Int): Bool =
+  // MEM_COMMIT, PAGE_READWRITE
+  virtualAlloc(at, size, 4096, 4) != 0
+
+/// The largest exit code: Windows keeps 32
+/// bits.
+pub fn rtExitCodeMax(): Int = 4294967295
+
+// ---- the console's output
+//
+// As on Linux (host.sndl): stdout is kept in the
+// block of 64 KB that sndl_obuf holds, the length at
+// 0, the mode at 8 (0 not yet chosen, 1 by line, 2
+// by block), then the bytes. On a console it is
+// written at each line break, into a pipe or a file
+// when it is full. It is also written before the
+// input is read and when the program ends (sndl_winmain
+// and an `atexit` handler of the entry). stderr is
+// never kept. An error is kept at 65552, as there.
+extern "C"
+  fn sndl_obuf_addr(): Int
+
+fn obufCap(): Int = 65536
+
+// 1 when stdout is a console
+fn outIsConsole(): Int =
+  let cell = rtStrNew(8)
+  sndl_store(cell + 16, 0)
+  let r = getConsoleMode(getStdHandle(-11), cell + 16) % 4294967296
+  sndl_dec_c(cell)
+  if r != 0 then 1 else 0
+
+pub fn rtOutWrite(p: Int, n: Int) =
+  if n <= 0 then return
+  rtOutIn()
+  outWrite(p, n)
+  rtOutOut()
+
+fn outWrite(p: Int, n: Int) =
+  let b = sndl_obuf_addr()
+  if sndl_load(b + 8) == 0 then
+    sndl_store(b + 8, if outIsConsole() != 0 then 1 else 2)
+  let len = sndl_load(b)
+  if len + n > obufCap() then
+    outFlush()
+    // a block of 64 KB or more goes out whole
+    if n >= obufCap() then
+      outAll(p, n)
+      return
+  let at = sndl_load(b)
+  let _ = memcpy(b + 16 + at, p, n)
+  sndl_store(b, at + n)
+  if sndl_load(b + 8) != 1 then return
+  // by line: up to the last line feed
+  var i = at + n - 1
+  while i >= 0
+    if sndl_load8(b + 16 + i) == 10 then
+      outAll(b + 16, i + 1)
+      let rest = at + n - (i + 1)
+      let _ = memmove(b + 16, b + 16 + i + 1, rest)
+      sndl_store(b, rest)
+      return
+    i -= 1
+
+/// Writes what waits.
+pub fn rtOutFlush() =
+  rtOutIn()
+  outFlush()
+  rtOutOut()
+
+fn outFlush() =
+  let b = sndl_obuf_addr()
+  let len = sndl_load(b)
+  if len == 0 then return
+  sndl_store(b, 0)
+  outAll(b + 16, len)
+
+// Writes n bytes at p to the output, and keeps an
+// error. A program that was started with no output
+// has none to lose.
+fn outAll(p: Int, n: Int) =
+  let h = getStdHandle(-11)
+  if h == 0 or h == -1 then return
+  var at = 0
+  while at < n
+    let k = rtWinWrite(1, p + at, n - at)
+    if k <= 0 then
+      // 29 is ERROR_WRITE_FAULT
+      let e = lastError()
+      return outFailed(if k == 0 or e == 0 then 29 else e)
+    at += k
+
+/// The error that a write of the output met and that
+/// nobody was told of, or 0. It is told once.
+pub fn rtOutLost(): Int =
+  rtOutIn()
+  let b = sndl_obuf_addr()
+  let e = sndl_load(b + 65552)
+  sndl_store(b + 65552, 0)
+  rtOutOut()
+  e
+
+// Keeps an error of the output, the first one.
+fn outFailed(e: Int) =
+  let b = sndl_obuf_addr()
+  if sndl_load(b + 65552) == 0 then sndl_store(b + 65552, e)
+
+/// Whether the handle is the one of stdin.
+pub fn rtIsStdin(h: Int): Bool = h == getStdHandle(-10)
+
+/// Whether the handle is the one of stdout.
+pub fn rtIsStdout(h: Int): Bool = h == getStdHandle(-11)
+
+/// `Env` of std/os, on words.
+pub effect RtEnv =
+  .args(): Int
+  .programName(): Int
+  .env(name: Int): Int | none
+  .vars(): Int
+
+/// `hostEnv()` of std/os: the arguments the entry
+/// point was given (rtWinArgv), and the
+/// environment of the process, read as UTF-16
+pub fn rtHostEnv(): RtEnv =
+  .args() => rtArgs(sndl_argc(), sndl_argv())
+  .programName() =>
+    if sndl_argc() < 1 then return rtLit("")
+    let c = sndl_load(sndl_argv())
+    let len = strlen(c)
+    let s = rtStrNew(len)
+    let _ = memcpy(s + 16, c, len)
+    s
+  .env(name) =>
+    let v = rtGetenv(name + 16)
+    sndl_dec_c(name)
+    if v == 0 then exit none
+    let len = strlen(v)
+    let s = rtStrNew(len)
+    let _ = memcpy(s + 16, v, len)
+    free(v)
+    s
+  .vars() => rtHostVars()
+
+/// The variables of the process, a map of texts.
+pub fn rtHostVars(): Int =
+  // each `name=value` with its 0, then one more
+  // 0; a name that starts with `=` keeps the
+  // directory of a drive, and is left out
+  var m = rtMapEmpty(0)
+  let all = getEnvironmentStringsW()
+  var p = all
+  loop
+    let k = rtWideLen(p)
+    if k == 0 then break
+    let s = rtFromWide(p, k)
+    m = rtWithVar(m, s + 16, sndl_load(s + 8))
+    sndl_dec_c(s)
+    p += 2 * (k + 1)
+  let _ = freeEnvironmentStringsW(all)
+  m
+
+extern "C"
+  @symbol("GetEnvironmentStringsW")
+  fn getEnvironmentStringsW(): Int
+  @symbol("FreeEnvironmentStringsW")
+  fn freeEnvironmentStringsW(p: Int): Int
+  fn sndl_argc(): Int
+  fn sndl_argv(): Int
+
+// ---- the pages of the stack's segments
+// (core.sndl)
+//
+// Windows' functions probe the stack against
+// the bounds in the thread's block, which the
+// machine level moves to each segment it
+// switches to (W8-2): the base at gs:[8], the
+// limit at gs:[16], the reserve at gs:[0x1478].
+// A segment's record keeps the three: its top
+// (40), its low end (48) and its base (32).
+
+// The size of a page of the system.
+fn hostPage(): Int = 4096
+
+/// The bytes below a segment's limit: more than
+/// on Linux, since a function of Windows may
+/// take some kilobytes of stack.
+pub fn rtStackMargin(): Int = 65536
+
+/// The least size of a new segment: twice the
+/// margin, so half of it is left for frames,
+/// and 5,000 generators fit under the cap.
+pub fn rtSegmentMin(): Int = 131072
+
+/// The room of the process's stack below `sp`,
+/// by the bounds of the thread's stack: less
+/// 256 KB, at most 8 MB.
+pub fn rtStackRoom(sp: Int): Int =
+  let b = rtStrNew(16)
+  getCurrentThreadStackLimits(b + 16, b + 24)
+  let low = sndl_load(b + 16)
+  sndl_dec_c(b)
+  var room = sp - low - 262144
+  if room > 8388608 then room = 8388608
+  if room < 65536 then room = 65536
+  room
+
+/// The record of the process's stack takes the
+/// bounds the thread's block gives it, and the
+/// block's address is kept at word 120 of the
+/// stack's words, where the switches of stacks
+/// read it.
+pub fn rtStackInitOs(seg: Int) =
+  let teb = sndl_teb()
+  sndl_store(sndl_stack_words() + 120, teb)
+  sndl_store(seg + 40, sndl_load(teb + 8))
+  sndl_store(seg + 48, sndl_load(teb + 16))
+  sndl_store(seg + 32, sndl_load(teb + 5240))
+  sndl_store(sndl_stack_words() + 128, 0)
+  if sndl_ssp() != 0 then
+    sndl_store(sndl_stack_words() + 136, convertThreadToFiber(0))
+    // that of the thread: its token is written
+    // when it is left
+    sndl_store(seg + 56, malloc(40))
+
+// ---- the key of a thread's block (foreign.sndl)
+
+// A key of the process, written at `at`.
+fn hostKeyNew(at: Int): Int =
+  sndl_store(at, tlsAlloc())
+  0
+
+// What this thread has under a key.
+fn hostKeySet(key: Int, v: Int): Int = tlsSetValue(key, v)
+
+extern "C"
+  @symbol("TlsAlloc")
+  fn tlsAlloc(): Int
+  @symbol("TlsSetValue")
+  fn tlsSetValue(key: Int, v: Int): Int
+
+// ---- the shadow stacks of the segments
+//
+// Windows gives a program a shadow stack only
+// with a thread or a fiber. So a fiber is made
+// for each, and entered once: it says where its
+// shadow stack is and goes back
+// (`sndl_fiber_entry` of win64.sndl), which leaves
+// a token on it. From then on the switches of
+// the machine level use it, and never the
+// fiber. One given back waits for another
+// segment and is not freed, since Windows stops
+// a program that deletes a fiber whose shadow
+// stack has moved. Its record: 0 the next one
+// not in use, 8 the token on its top, which a
+// switch to it takes, 16 the shadow stack
+// with nothing on it, 24 the thread's fiber, 32
+// its bytes.
+
+extern "C"
+  fn sndl_ssp(): Int
+  fn sndl_fiber_start(): Int
+  @symbol("ConvertThreadToFiber")
+  fn convertThreadToFiber(p: Int): Int
+  @symbol("CreateFiberEx")
+  fn createFiberEx(commit: Int, reserve: Int, flags: Int, start: Int,
+                   p: Int): Int
+  @symbol("SwitchToFiber")
+  fn switchToFiber(f: Int)
+
+/// A shadow stack for a segment of `size` bytes:
+/// half of them, since a call puts a return
+/// address on the stack and the most have a word
+/// more. False when Windows gives none.
+pub fn rtShadowNew(seg: Int, size: Int): Bool =
+  sndl_store(seg + 56, 0)
+  if sndl_ssp() == 0 then return true
+  let need = size / 2
+  var rec = shadowKept(need)
+  if rec == 0 then
+    shadowsFar()
+    rec = shadowKept(need)
+  if rec == 0 then rec = shadowMade(need)
+  if rec == 0 then return false
+  sndl_store(seg + 56, rec)
+  true
+
+// One of this thread's that is large enough, off
+// its list, or 0.
+fn shadowKept(need: Int): Int =
+  var before = sndl_stack_words() + 128
+  var rec = sndl_load(before)
+  while rec != 0 and sndl_load(rec + 32) < need
+    before = rec
+    rec = sndl_load(rec)
+  if rec != 0 then sndl_store(before, sndl_load(rec))
+  rec
+
+// Those given back to all threads, put before this
+// thread's.
+fn shadowsFar() =
+  let all = rtStacksShared()
+  if all == 0 then return
+  let first = rtFarTake(all + 24)
+  if first == 0 then return
+  var last = first
+  while sndl_load(last) != 0
+    last = sndl_load(last)
+  let w = sndl_stack_words()
+  sndl_store(last, sndl_load(w + 128))
+  sndl_store(w + 128, first)
+
+pub fn rtShadowFree(seg: Int) =
+  let rec = sndl_load(seg + 56)
+  if rec == 0 then return
+  // the thread that made it may be another, which
+  // needs one for its next task
+  let all = rtStacksShared()
+  if all != 0 then return rtFarPush(all + 24, rec)
+  let w = sndl_stack_words()
+  sndl_store(rec, sndl_load(w + 128))
+  sndl_store(w + 128, rec)
+
+// A new shadow stack of `size` bytes: its
+// record, or 0.
+fn shadowMade(size: Int): Int =
+  let w = sndl_stack_words()
+  let home = sndl_load(w + 136)
+  if home == 0 then return 0
+  let rec = malloc(40)
+  if rec == 0 then return 0
+  sndl_store(rec + 24, home)
+  sndl_store(rec + 32, size)
+  let f = createFiberEx(4096, size, 0, sndl_fiber_start(), rec)
+  if f == 0 then
+    free(rec)
+    return 0
+  switchToFiber(f)
+  // the switch back wrote the bounds of the
+  // thread's first stack into its block
+  let teb = sndl_load(w + 120)
+  let cur = sndl_load(w + 8)
+  sndl_store(teb + 8, sndl_load(cur + 40))
+  sndl_store(teb + 16, sndl_load(cur + 48))
+  sndl_store(teb + 5240, sndl_load(cur + 32))
+  // the token: the address after it, plus 1,
+  // below the return addresses of the calls
+  // that went back
+  var at = sndl_load(rec + 16) - 8
+  var i = 0
+  while i < 64 and sndl_load(at) != at + 9
+    at -= 8
+    i += 1
+  if i == 64 then return 0
+  sndl_store(rec + 8, at)
+  sndl_store(rec + 16, at + 8)
+  rec
+
+/// `size` bytes of pages, read and write, the
+/// lowest `guard` bytes a guard: their address, or
+/// -1. Below them `rtPagesBelow` bytes are kept
+/// for the stack to grow into. A function of a DLL
+/// that needs more stack than the margin touches
+/// the guard page, and Windows moves it down, as
+/// it does for a stack of its own: the bounds in
+/// the thread's block are those of the segment.
+pub fn rtPagesNew(size: Int, guard: Int): Int =
+  let below = rtPagesBelow()
+  // MEM_RESERVE, PAGE_READWRITE: what a page of
+  // the stack becomes when Windows takes it in use
+  let low = virtualAlloc(0, below + size, 8192, 4)
+  if low == 0 then return -1
+  let base = low + below
+  // MEM_COMMIT, PAGE_READWRITE; PAGE_GUARD with
+  // it for the lowest
+  if virtualAlloc(base + guard, size - guard, 4096, 4) == 0
+      or virtualAlloc(base, guard, 4096, 260) == 0 then
+    let _ = virtualFree(low, 0, 32768)
+    return -1
+  base
+
+/// What a segment may grow by, less the least size
+/// of one: 1 MB with it, as a thread has.
+pub fn rtPagesBelow(): Int = 917504
+
+/// `base` is the lowest address, with what is
+/// below the pages.
+pub fn rtPagesFree(base: Int, size: Int) =
+  // MEM_RELEASE, the whole of it
+  let _ = virtualFree(base, 0, 32768)
+
+// ---- the threads of the runtime (thread.sndl)
+
+extern "C"
+  fn sndl_thread_entry(): Int
+
+/// Starts the thread of block `b` at the entry of
+/// the machine level. The handle goes to word 168
+/// of the block. Word 16 stays 0: the thread
+/// reads the bounds of its stack itself.
+pub fn hostThreadStart(b: Int): Bool =
+  let h = createThread(0, 1048576, sndl_thread_entry(), b, 0, 0)
+  sndl_store(b + 168, h)
+  h != 0
+
+/// Waits for the thread of block `b` to end.
+pub fn hostThreadJoin(b: Int) =
+  let h = sndl_load(b + 168)
+  let _ = waitForSingleObject(h, 4294967295)
+  let _ = closeHandle(h)
+
+/// Ctrl+C comes on a thread of its own on
+/// Windows: nothing to block.
+pub fn hostThreadMask() = ()
+
+// ---- the processors a program may use
+
+extern "C"
+  @symbol("GetCurrentProcess")
+  fn getCurrentProcess(): Int
+  @symbol("GetProcessAffinityMask")
+  fn getProcessAffinityMask(h: Int, mine: Int, all: Int): Int
+  @symbol("GetActiveProcessorCount")
+  fn getActiveProcessorCount(group: Int): Int
+
+fn bitsOf(x: Int): Int =
+  var n = 0
+  var i = 0
+  while i < 64
+    n += (x >> i) & 1
+    i += 1
+  n
+
+/// The processors the program may use, for
+/// `threadPool()`, or 0 when the system does not
+/// say. A restriction on the process counts
+/// (`start /affinity`, or a job that sets one):
+/// the mask of the process has fewer bits than
+/// that of the system. With no restriction it is
+/// every processor that runs, of all groups
+/// (ALL_PROCESSOR_GROUPS), since the masks say
+/// only one group of at most 64. The limit of
+/// processor time of a job is not read.
+pub fn hostProcessors(): Int =
+  let w = malloc(16)
+  sndl_store(w, 0)
+  sndl_store(w + 8, 0)
+  let ok = w32(getProcessAffinityMask(getCurrentProcess(), w, w + 8)) != 0
+  let mine = bitsOf(sndl_load(w))
+  let all = bitsOf(sndl_load(w + 8))
+  free(w)
+  if ok and mine > 0 and mine < all then return mine
+  let n = w32(getActiveProcessorCount(65535))
+  if n > 0 then n else mine
+
+// ---- the facts of the machine (facts.sndl)
+
+extern "C"
+  @symbol("GlobalMemoryStatusEx")
+  fn globalMemoryStatusEx(b: Int): Int
+  @symbol("GetDynamicTimeZoneInformation")
+  fn getDynamicTimeZoneInformation(b: Int): Int
+  @symbol("GetComputerNameExW")
+  fn getComputerNameExW(kind: Int, b: Int, n: Int): Int
+  @symbol("QueryInformationJobObject")
+  fn queryInformationJobObject(job: Int, kind: Int, b: Int, n: Int, got: Int)
+      : Int
+
+// Every processor that runs, of all groups.
+fn hostCpus(): Int =
+  let n = w32(getActiveProcessorCount(65535))
+  if n > 0 then n else hostProcessors()
+
+// The memory that Windows can use: a
+// MEMORYSTATUSEX has its own size, 64, in the first
+// 4 bytes and the count at 8.
+fn hostMemory(): Int =
+  let b = malloc(64)
+  sndl_store(b, 64)
+  let n = if w32(globalMemoryStatusEx(b)) != 0 then sndl_load(b + 8) else 0
+  free(b)
+  n
+
+// What the job of the process sets, the innermost
+// where jobs are nested, or -1. A Windows container
+// is held by a job.
+fn hostLimit(what: Int): Int =
+  let b = malloc(144)
+  var i = 0
+  while i < 144
+    sndl_store(b + i, 0)
+    i += 8
+  let n = if what == 2 then jobCpu(b) else jobLimit(b, what)
+  free(b)
+  n
+
+// Processor time in millionths of a processor. A
+// JOBOBJECT_CPU_RATE_CONTROL_INFORMATION (15): the
+// flags, then the rate in parts of 10,000 of all
+// processors. ENABLE is 1 and HARD_CAP 4; with
+// MIN_MAX_RATE, 16, the upper 2 bytes are the most.
+fn jobCpu(b: Int): Int =
+  if w32(queryInformationJobObject(0, 15, b, 8, 0)) == 0 then return -1
+  let flags = sndl_load(b) & 4294967295
+  let rate = (sndl_load(b) >> 32) & 4294967295
+  if flags & 1 == 0 then return -1
+  let most = if flags & 16 != 0 then rate >> 16
+    else if flags & 4 != 0 then rate else 0
+  if most <= 0 or most >= 10000 then -1 else most * hostCpus() * 100
+
+// Memory or processes. A
+// JOBOBJECT_EXTENDED_LIMIT_INFORMATION (9): the flags
+// at 16, the processes at 40, the memory of a process
+// at 112 and that of the job at 120.
+fn jobLimit(b: Int, what: Int): Int =
+  if w32(queryInformationJobObject(0, 9, b, 144, 0)) == 0 then return -1
+  let flags = sndl_load(b + 16) & 4294967295
+  if what == 4 then
+    return if flags & 8 != 0 then sndl_load(b + 40) & 4294967295 else -1
+  let one = if flags & 256 != 0 then sndl_load(b + 112) else -1
+  let all = if flags & 512 != 0 then sndl_load(b + 120) else -1
+  if one < 0 or (all >= 0 and all < one) then all else one
+
+// ComputerNamePhysicalDnsHostname, 5
+fn hostNodeName(): Int =
+  let b = malloc(1040)
+  sndl_store(b, 512)
+  let ok = w32(getComputerNameExW(5, b + 8, b)) != 0
+  let s = if ok then rtFromWide(b + 8, rtWideLen(b + 8)) else rtLit("")
+  free(b)
+  s
+
+// The key of the time zone, in English on every
+// Windows: at 172 of the 432 bytes of a
+// DYNAMIC_TIME_ZONE_INFORMATION. The other names there
+// are in the language of the user.
+fn hostZone(): Int =
+  let b = malloc(432)
+  sndl_store(b + 168, 0)
+  let ok = w32(getDynamicTimeZoneInformation(b)) != -1
+  let s = if ok then rtFromWide(b + 172, rtWideLen(b + 172)) else rtLit("")
+  free(b)
+  s
+
+// std/os asks `GetUserNameW` itself: it is in
+// advapi32.dll, and the runtime imports only
+// kernel32.dll and ucrtbase.dll.
+fn hostUser(): Int = rtLit("")
+
+fn hostHome(): Int = rtLit("")
+
+fn hostGroups(): Int = rtLit("")
