@@ -439,7 +439,7 @@ The page is that of the reference.
 | R14 | a given of an interface that requires another, with no given of that one | [Givens][giv] |
 | R15 | a function with the name of a field, an observation or an operation that its first parameter's type has | [Modules][mod] |
 | R16 | a `var` of a module, or a `pub` value that writes no type | [Modules][mod] |
-| R17 | an annotation that is not declared or not imported, that stands in the wrong place, or that has wrong arguments | [Compile time][ct] |
+| R17 | an annotation that is not declared or not imported, that stands in the wrong place, that has wrong arguments, or that has none and stands twice on one declaration | [Compile time][ct] |
 | R18 | `@multishot` on anything but an operation of an effect | [Saved continuations][saved] |
 | R19 | an operation that leaves out the type of a parameter or of its result | [Data and codata][data] |
 | R20 | a `main` whose result is not `U8`, `U32` or nothing | [Packages][pkg] |
@@ -472,7 +472,7 @@ The page is that of the reference.
 | R48 | a rest parameter that is in-out | [Calling functions][call] |
 | R49 | an effect with two default providers in one program | [Effects][eff] |
 | R50 | `@omit` on a field that is no `Option` | [Data formats][fmt] |
-| R51 | two imports of a file that bring one name for two types, two values, or two functions whose first parameters fit one type. One for any type, `<T>(x: T)`, may stand beside one for a particular type | [Modules and imports][mod] |
+| R51 | two imports of a file that bring one name for two types, two values, or two functions whose first parameters have one outer type. One for any type, `<T>(x: T)`, may stand beside one for a particular type | [Modules and imports][mod] |
 | R52 | a statement outside a declaration, in a file of a package or beside a `fn main` | [Modules and imports][mod] |
 | R53 | a `//:` line below the first line of code, or a `//:` or `#!` line in a file of a package | [Modules and imports][mod] |
 
@@ -495,7 +495,7 @@ The page is that of the reference.
 | B02 | a name that is not known; also `package` and `shape` outside a `comptime` block | [Compile time][ct] |
 | B03 | a call for which no function is found | [Modules][mod] |
 | B04 | a type that nothing fixes |  |
-| B05 | a goal with no given | [Givens][giv] |
+| B05 | a goal with no given, or one whose givens need one another without end | [Givens][giv] |
 | B06 | a goal on a type variable that the function's `needs` does not list | [Givens][giv] |
 | B07 | a `match` that leaves a case out | [Blocks][blk] |
 | B08 | a pattern that can fail in a `let` with no `orelse`, in a `for`, in a `select` or in the place of a parameter | [Patterns][pat] |
