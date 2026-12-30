@@ -1,6 +1,6 @@
 # Diagnostics
 
-This page is the design of traces for exits. Of it, `note` is accepted, its text is never shown, and the compiler warns about it. The rest is not built. What works is the trace of a bug, in Bugs and assertions, and the messages of the compiler, each with a code such as `[B01]`.
+This page is the design of traces for exits. Of it, `note` is accepted, its text is never shown, and the compiler warns about it. The rest is not built. What works is the trace of a bug, in Bugs and assertions, and the messages of the compiler, each with a code such as `[B01]`. [Confusing messages, explained](../messages.md) takes the hard ones by their code.
 
 Exits are cheap jumps with no stack unwinding, so the trace is built as an exit propagates. Each hop appends one code address to a small buffer, the technique Zig uses for error return traces.
 

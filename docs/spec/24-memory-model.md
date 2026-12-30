@@ -49,6 +49,8 @@ m = m with [k: m[k] + [x]]
 - In the second, the old map is whole until the new one is made. `m[k] = m[k] + [x]` and `m[k] .= push(x)` change the list in place. For a key that may be missing, `m .= update(k, [], xs => xs + [x])` does.
 - An in-out variable keeps its value while a function of the program works out the new one, so `h.xs .= f(i)` with `h: !H` copies when `f` is more than a small function. [State and borrowing](22-state-and-borrowing.md) has the rule and the form without a copy.
 
+[Fast code with much state](../fast-state.md) shows these forms in a program with large tables.
+
 **One family of collections.** `List`, `Map` and `Set` have value semantics, and there is no second, mutable family beside them. A collection that is not shared grows and changes in place.
 
 **Two forms of operation.** An operation that only produces the changed collection returns it: `add`, `remove`, `reverse`, `sortBy`, `filter`. An operation that also hands something back takes the collection in-out: `pop`, or taking the smallest item of a priority queue. No operation exists in both forms, so no name is needed twice.
