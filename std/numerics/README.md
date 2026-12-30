@@ -57,7 +57,7 @@ pub fn BigInt.fromBytes(bytes: Bytes,
 - `/` and `%` round toward negative infinity, as on `Int`. A division by zero is a `bug`.
 - `modulo(a, b)` is `a % b`. The result has the sign of the divisor.
 - An `Int` does not mix with a `BigInt`: write `b + big(1)`.
-- It has `Eq`, `Ord`, `Hash`, `Show` and `Codec`. It shows as its decimal digits. `Codec` writes it as a number of any size, and reads one of at most 10,000 digits: a longer one takes the exit `bad`, since the time to read grows with the square of the digits. `parseBig` has no limit.
+- It has `Eq`, `Ord`, `Hash`, `Show` and `Codec`. It shows as its decimal digits. `Codec` writes it as a number of any size, and reads one of at most 10,000 digits: a longer one takes the exit `bad`, since the time to read grows faster than the digits. `parseBig` has no limit.
 - `parseBig` reads what `parseInt` reads, of any length. With `base` it reads the digits of another base, from 2 to 36, the letters small or capital and with no prefix as `0x`. A base outside of that is a `bug`.
 - `hex` writes base 16, and so does `{b:x}` in a text. A negative number has a minus before the digits of its absolute value.
 - `toInt` takes `overflow` when the value does not fit. `toFloat` gives the nearest `Float`, or an infinity.
@@ -67,12 +67,13 @@ pub fn BigInt.fromBytes(bytes: Bytes,
 - `toBytes` gives the bytes of a number, the most significant first: as few as it needs, and at least one. A negative number is a `bug`. With `signed: true` the bytes are the two's complement, whose first bit is the sign, so any number has them.
 - `BigInt.fromBytes` reads both forms, also with more bytes at the start than are needed. No bytes are zero.
 - A whole number written out beside a `BigInt` is read as one: `n + 1`, `2 * n`, `n > 0`.
+- `powMod(base, exp, m)` is `base ** exp % m`, without the large power. A `m` of zero or less and an `exp` below zero are each a `bug`. An odd `m` is faster than an even one. The time depends on the numbers, so it is not for a secret that others must not learn from the time.
 - `isqrt(n)` is the largest integer whose square is at most `n`. A negative `n` is a `bug`.
 - `bitSize` is the number of bits of the absolute value. `bitSize(big(0))` is 0.
 - `sign` is -1, 0 or 1.
 - `bit(b, at)` is one bit of the absolute value, the lowest at 0. `lowZeroBits` counts the zero bits below the lowest set bit, and is 0 for zero.
 - `divRem(a, b)` is `(a / b, a % b)` from one division.
-- `a * b` takes time by the size of `a` times the size of `b`. So does a division, by the sizes of the quotient and the divisor. Reading and showing take time by the square of the digits: a million digits take seconds. Check the length of a text that others send before you read it.
+- `a * b` takes time by the size of `a` times the size of `b`, up to about 900 digits. From there on it works by halves (Karatsuba's multiplication), and twice the digits take three times as long. A division, reading and showing follow the product, and take a few times as long. `gcd` takes time by the square of the digits. Reading or showing a million digits takes a second or two. Check the length of a text that others send before you read it.
 - `b << n` makes a number of `n` more bits. A count from outside the program needs a limit, or the memory runs out, which is a `bug`.
 
 ```
