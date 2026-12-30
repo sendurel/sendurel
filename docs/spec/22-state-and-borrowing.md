@@ -311,7 +311,9 @@ let x = pop(!todo)
 - A compound assignment follows the same rule. In `p.pos += lex(!p)` the call runs first, and `+=` then reads `p.pos` as the call left it.
 - An index of the place runs after the right side, and once. In `xs[next(!i)] += read()`, `read` runs first, then `next` a single time.
 - Another argument of the same call may read the variable, as in `f(!x, g(x))`. All arguments are worked out before the call starts, so `g` gets the value from before the change.
-- The variable cannot be passed in-out twice in one call, lent to another parameter, or used by a lambda or a block of the same call. Two places inside one variable may both be passed, as in `swap(!xs[0], !xs[2])`.
+- The variable cannot be passed in-out twice in one call, lent to another parameter, or used by a lambda or a block of the same call. Nor can one field of it, or a list together with one of its items: `swap(!s.a, !s.a)` is a compile error.
+- Two items of one collection may both be passed, as in `swap(!xs[i], !xs[j])`. The indexes are compared before the call. When they are equal and the item is not plain, the call is a `bug`: both parameters would own one item. A plain item may be passed twice: both parameters are then one place, and each sees what the other stores. An index that is no literal and no name of a `let` runs before the other arguments then.
+- The call compares numbers, text, a `Bool` and a `Char`. Two items that are not plain, under keys of another type, are a compile error in one call.
 - Two different fields of one record count as two values. A call may change one and be lent the other, as in `up(!s.order, &s.act[0..])`, also where a name stands for the slice: `let act = &s.act[0..]` and then `up(!s.order, act)`. Two items of one list, and two slices of one array, do not count so. A lambda of the call that uses `s` is still refused.
 - The function that is called may not use the variable by its own name, as a local function could: it would have two names for one variable. A number, a `Bool` or a `Char` may be used there.
 - A clause of a `handle` around the call may read the variable while it runs. It sees it as the last finished change left it.
