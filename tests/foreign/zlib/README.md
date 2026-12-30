@@ -35,7 +35,7 @@ It binds `ext/zlib`, a package of kind `native` that names the zlib of the syste
 
 - It takes zlib 1.2.9 or later.
 - zlib must be installed where the program runs, so the package builds on the system: `link = "system"` under `[build]`. A program that uses the binding writes the same line.
-- On Linux it needs a program for glibc, since one for musl loads no shared library.
+- On Linux the tests run with a target of glibc. With a musl target the program loads the machine's musl, and needs a zlib built for musl there.
 
 ```
 sndl test --target linux-x64-glibc

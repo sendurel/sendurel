@@ -126,6 +126,7 @@ pub data Job = (
   symbols: Bool = true,
   needs: List<Str> = [],
   beside: Bool = false,
+  loads: Bool = false,
 )
 ```
 
@@ -138,7 +139,8 @@ pub data Job = (
 - `foreign` are the functions of C that the program declares, each with its shared library.
 - `archives` are the files of the static libraries, for Linux and the own linker only.
 - `needs` are shared libraries of the system that the static libraries call. A program for glibc names each, after those whose names it uses.
-- With `beside`, a program for glibc looks for its libraries in its own folder first: a run path of `$ORIGIN`.
+- With `beside`, a program that loads libraries looks for them in its own folder first: a run path of `$ORIGIN`.
+- With `loads`, a program for musl has no C library inside. It names musl's loader and asks for the C library's names from `libc.so`, with no versions, as a program of Alpine does. Its start is the one of a program for glibc.
 - Without `symbols`, a program for Linux or macOS holds no names of its own functions and data. One for Windows never does.
 
 `Kit` is what the toolchain carries for a link: the folder of musl and the names its `libc.a` defines. `noKit` is empty, for a link that needs none.

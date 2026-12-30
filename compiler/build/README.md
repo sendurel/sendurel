@@ -150,10 +150,10 @@ pub fn archiveHash(data: Bytes): Str
 - A function with no `lib` is one of the target's C library.
 - A DLL that every Windows has, as `user32`, needs no package. `windowsLibraries` of [`sndl/link`](../link/README.md) lists them.
 - The way of a library on the target, `manifest.wayFor`, says what it is: static or shared, of the package or of the system.
-- A shared library of the system (`provider = "system"`) is named by the key `system`. The build does not read its file. A program for musl cannot load one, so it needs a target with glibc.
+- A shared library of the system (`provider = "system"`) is named by the key `system`. The build does not read its file. A self-contained program for musl cannot load one.
 - A static library is a file of its package, `native/<target>/lib<name>.a`, and goes into the program. Only a program for Linux links one. The static libraries of the packages it depends on come with it, and a program for glibc names the libraries of `needs`.
-- A shared library of the package, `native/<target>/lib<name>.so`, is read for the names it gives, so a declared function that it lacks is an error. `putBeside` copies the file into the folder of the program after the link, and the program looks there first. It is for Linux with glibc.
-- A build is self-contained unless the manifest of the program says `link = "system"`, which `targetFor` reads into `Target.system`. A self-contained build names only the libraries of the system that every machine of the target has: `partOfSystem`. A build on the system takes any, and the system's copy of a carried library where its package names one.
+- A shared library of the package, `native/<target>/lib<name>.so`, is read for the names it gives, so a declared function that it lacks is an error. `putBeside` copies the file into the folder of the program after the link, and the program looks there first. It is for a Linux program that loads libraries.
+- A build is self-contained unless the manifest of the program says `link = "system"`, which `targetFor` reads into `Target.system`. A self-contained build names only the libraries of the system that every machine of the target has: `partOfSystem`. A build on the system takes any, and the system's copy of a carried library where its package names one. For a musl target it makes a program that loads the machine's musl: `loadsMusl`.
 - The index of a build keeps the carried files and the needed libraries, so a build that only links puts the files beside the program again.
 - One name of C is one function in a program, so two libraries with one name are an error. So is a name that the runtime calls, when it comes from another library or from an `export "C"`.
 

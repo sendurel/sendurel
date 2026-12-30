@@ -94,8 +94,7 @@ names macos-arm64 /usr/lib/libz.1.dylib
 
 # ---- what is refused ----
 
-refuses "a build on the system with musl" linux-x64-musl $T/app \
-  "loads its libraries from the machine's musl, which is not built"
+names linux-x64-musl /lib/ld-musl-x86_64.so.1
 copied $D/r
 sed -i '/^\[build\]/,+1d' $D/r/app/package.toml
 refuses "a self-contained program" linux-x64-musl $D/r/app \

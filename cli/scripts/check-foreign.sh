@@ -123,8 +123,6 @@ for p in app zlib; do
   sed -i 's/^\[dependencies\]/[build]\nlink = "system"\n\n&/' \
     $D/$p/package.toml
 done
-refuses "a build on the system with musl" linux-x64-musl $D/app \
-  "loads its libraries from the machine's musl, which is not built"
 "$SNDL" build --target $glibc -o $D/a $D/app >$D/log 2>&1 || cat $D/log
 expect "a library of the system" "3421780262" "$($D/a 2>&1)"
 # the index of the last build has the libraries
@@ -144,6 +142,10 @@ has windows-x64 $D/app zlib1.dll
 has windows-arm64 $D/app zlib1.dll
 has macos-arm64 $D/app /usr/lib/libz.1.dylib
 has windows-x64 $D/win.sndl lstrlenA
+# with musl such a program loads the machine's musl
+has linux-x64-musl $D/app /lib/ld-musl-x86_64.so.1
+has linux-x64-musl $D/app libz.so.1
+has linux-arm64-musl $D/app /lib/ld-musl-aarch64.so.1
 "$SNDL" test --target $glibc $D/zlib >$D/log 2>&1
 expect "a test with a library of the system" "1" \
   "$(grep -c "1 passed, 0 failed" $D/log)"
@@ -255,7 +257,7 @@ refuses "no shared library for the target" $glibc $D/tapp \
 refuses "a carried shared library with musl" linux-x64-musl $D/tapp \
   "is one static file that loads no library"
 refuses "a carried shared library on Windows" windows-x64 $D/tapp \
-  "puts beside a program only for Linux with glibc"
+  "puts beside a program only for Linux, and the target is"
 library static bundled
 if ! command -v gcc >/dev/null || [ "$(uname -m)" != x86_64 ]; then
   echo "left out: the static library, which takes gcc on x86-64"
@@ -437,6 +439,32 @@ refuses "a function that the shared library lacks" $glibc $D/tapp \
 cp $D/n.o $N/$glibc/libt.so
 refuses "a file that is no shared library" $glibc $D/tapp \
   "libt.so: the file is no shared library"
+
+# ---- a program that loads the machine's musl ----
+
+musl=linux-x64-musl
+sed -i 's/^\[dependencies\]/[build.linux]\nlink = "system"\n\n&/' \
+  $D/tapp/package.toml
+library static bundled '[native.linux-x64-musl]' 'link = "shared"' \
+  'provider = "bundled"'
+if ! command -v musl-gcc >/dev/null || [ ! -e /lib/ld-musl-x86_64.so.1 ]; then
+  echo "left out: a program over the machine's musl, which takes musl-gcc"
+else
+  echo 'long t_none(void) { return 7; }' > $D/n.c
+  mkdir -p $N/$musl
+  musl-gcc -O2 -fPIC -shared -o $N/$musl/libt.so $D/n.c
+  "$SNDL" build --target $musl -o $D/mbin/t $D/tapp >$D/log 2>&1 ||
+    cat $D/log
+  expect "a carried shared library over the machine's musl" "7" \
+    "$(cd $D/far && ../mbin/t 2>&1)"
+  if grep -qaF /lib/ld-musl-x86_64.so.1 $D/mbin/t &&
+      [ -f $D/mbin/libt.so ]; then
+    echo "pass  it loads musl, and the library is beside it"
+  else bad=1; echo "FAIL  it loads musl, and the library is beside it"; fi
+  if grep -q "^musl" $D/mbin/t.notices.txt; then
+    bad=1; echo "FAIL  no notice of musl, which is not in the program"
+  else echo "pass  no notice of musl, which is not in the program"; fi
+fi
 fi
 [ $bad = 0 ] && echo "all passed"
 rm -r $D

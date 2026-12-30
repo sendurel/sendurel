@@ -99,15 +99,15 @@ pub fn open(path: Path): Db
 | The library | Links on |
 | --- | --- |
 | Static, in the package | Linux, with musl and with glibc |
-| Shared, in the package | Linux with glibc |
-| Shared, of the system | Linux with glibc, Windows, macOS |
+| Shared, in the package | Linux, when the program loads libraries |
+| Shared, of the system | Linux, when the program loads libraries, Windows, macOS |
 
 - **With no `lib`,** a function is one of the C library of the target: musl or glibc, `ucrtbase.dll`, `libSystem`.
 - **The system DLLs of Windows need no package.** `extern "C" lib "kernel32"` is enough, and so for `user32`, `ws2_32`, `advapi32` and the others of the system.
 - **A package says its way for each target.** A library can be static on Linux and the system's own on macOS. [The manifest](04-manifest.md), "[native]", has the keys.
 - **A library that a package carries is read at the build,** a static one and a shared one. A declared function that is not in it is an error at the declaration.
 - **A shared library of the system is not read at the build.** The program names the file, and the system's loader finds it at the start. A name that the library does not have shows then, with the loader's message.
-- **A program for musl loads no shared library.** It is one static file. The build stops and says to build for glibc, or to use a static library.
+- **A self-contained program for musl loads no shared library.** It is one static file. The build stops and says to build for glibc, to use a static library, or to build on the system. A program for glibc loads libraries, and so does one for musl that is built on the system.
 
 **A carried shared library goes beside the program.** The build copies the file into the folder of the program, and the program looks for it there first.
 
@@ -222,7 +222,9 @@ An `app` is built in one of two ways, on every platform.
 link = "self-contained"  # or "system"
 ```
 
-`link = "system"` chooses which libraries a build may take; "Native libraries" above has the table. It does not change the C library of a Linux program: a program over glibc is built with `--target linux-x64-glibc` or `--target linux-arm64-glibc`. With a musl target the line is refused, since a program that loads the machine's musl is not built yet.
+`link = "system"` chooses which libraries a build may take; "Native libraries" above has the table. It does not change the C library of a Linux program: a program over glibc is built with `--target linux-x64-glibc` or `--target linux-arm64-glibc`.
+
+With a musl target, a build on the system makes a program with no C library inside. It loads the machine's musl, as the programs of Alpine do, and other shared libraries with it. It runs where musl is installed: its loader is `/lib/ld-musl-x86_64.so.1`, or `/lib/ld-musl-aarch64.so.1`.
 
 - **Self-contained is the default.** The result needs nothing installed: one file, or a program with the shared libraries that its packages carry beside it.
 - **On the system** is for a program with a GUI, a driver, or a library that exists only as a shared file.

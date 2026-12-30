@@ -459,7 +459,7 @@ ext/zlib/
 - The folder is `native/<target>/`, by the full name, such as `linux-x64-musl`. With no such file, `native/linux-x64/` serves both C libraries of that processor.
 - A `file` replaces the usual name. It may name folders below the target's, and no others.
 - The license and notice files of the package go into the notices file of a program that links a carried library.
-- A carried library links on Linux only: a static one with musl and with glibc, a shared one with glibc. On Windows and macOS the build says so.
+- A carried library links on Linux only. A static one links into every program. A shared one goes beside a program that loads libraries: one for glibc, or one for musl that is built on the system. On Windows and macOS the build says so.
 
 **A library of the system** has no files in the package. `system` is the name the system's loader looks for, and on macOS a full path. A target whose way is the system's and that has no `system` is an error of the build. A program owes no notice for the library.
 
@@ -472,7 +472,7 @@ A section may have `system` beside a carried file. A build on the system, with `
 needs = ["libm.so.6", "libdl.so.2"]
 ```
 
-- A program for glibc names them. With musl the C library is inside the program, and the list is not read.
+- A program for glibc names them. With musl the list is not read: the C library is inside the program, or is the one file of the machine's musl.
 - A self-contained build takes only the files of glibc itself there. Another one needs `link = "system"`.
 
 Builds and targets, "Native libraries", has the rest.
