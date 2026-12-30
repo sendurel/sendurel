@@ -1,0 +1,278 @@
+// ext/image/src/image/dib/dib.sndl
+//! The pixels of Windows, as a BMP file and an
+//! icon have them: a header, a table of colors,
+//! and rows from the lowest up.
+
+import image { Image, ImageError }
+import image.rows { addRow, put }
+
+/// What the header says.
+pub data Dib = (
+  width: Int,
+  height: Int,
+  // the first row is the highest
+  down: Bool,
+  // the bits of a pixel
+  depth: Int,
+  // how the pixels are packed: 0 for not at all, 1
+  // and 2 in runs, 3 for bits at places of their own
+  packed: Int,
+  // the bits of red, green, blue and alpha in a
+  // pixel of 16 or 32
+  masks: List<Int>,
+  // the table of colors: where it is, how many it
+  // has, and the bytes of each
+  table: Int,
+  colors: Int,
+  step: Int,
+  // where all of that ends
+  end: Int,
+)
+
+fn number16(data: Bytes, at: Int): Int =
+  data[at].toInt | (data[at + 1].toInt << 8)
+
+fn number(data: Bytes, at: Int): Int =
+  number16(data, at)
+    | (number16(data, at + 2) << 16)
+
+// with its sign
+fn signed(data: Bytes, at: Int): Int =
+  let v = number(data, at)
+  if v >= 1 << 31 then v - (1 << 32) else v
+
+/// Reads the header that begins at a place.
+///
+/// @param(data) The file.
+/// @param(from) Where the header begins.
+/// @param(icon) Whether it is one of an icon, whose
+///   height counts the mask too.
+/// @returns What it says.
+/// @exit(bad) It is broken or not one that is read.
+pub fn dib(data: Bytes, from: Int, icon: Bool): Dib
+    | bad: ImageError =
+  if data.size - from < 4 then exit bad(Truncated)
+  let size = number(data, from)
+  if size != 12 and size != 16
+      and not (40 <= size <= 124) then
+    exit bad(Corrupt(
+      "a BMP header of a wrong size"))
+  if size > data.size - from then
+    exit bad(Truncated)
+  let old = size == 12
+  let width = if old then number16(data, from + 4)
+    else signed(data, from + 4)
+  let tall = if old then number16(data, from + 6)
+    else signed(data, from + 8)
+  let down = tall < 0
+  let rows = if down then -tall else tall
+  let height = if icon then rows / 2 else rows
+  if width <= 0 or height == 0 then
+    exit bad(Corrupt(
+      "a BMP file with a side of nothing"))
+  let depth = number16(data,
+    from + (if old then 10 else 14))
+  let packed = if size < 40 then 0
+    else number(data, from + 16)
+  let right = match packed
+    0 => [1, 2, 4, 8, 16, 24, 32].has(depth)
+    1 => depth == 8 and not down
+    2 => depth == 4 and not down
+    3 | 6 => depth == 16 or depth == 32
+    _ => false
+  if not right then exit bad(Unsupported(
+    "a BMP file with pixels of a kind that is not read"))
+  var end = from + size
+  var masks = if depth == 16
+    then [0x7C00, 0x3E0, 0x1F, 0]
+    else [0xFF0000, 0xFF00, 0xFF, 0]
+  if packed == 3 or packed == 6 then
+    // a short header has them after it
+    let n = if packed == 6 or size >= 56 then 4
+      else 3
+    if size == 40 then end += n * 4
+    // the masks may go on past an odd short header
+    if larger(end, from + 40 + n * 4) > data.size then
+      exit bad(Truncated)
+    for i in 0..n
+      masks[i] = number(data, from + 40 + i * 4)
+    for m in masks
+      // the bits of a mask stand side by side
+      let one = m >> lowest(m)
+      if one & (one + 1) != 0 then
+        exit bad(Corrupt(
+          "a BMP file with a mask that has gaps"))
+  let used = if size < 40 then 0
+    else number(data, from + 32)
+  let most = if depth <= 8 then 1 << depth else 0
+  // of a table that is larger than needed the first
+  // colors count
+  let colors = if depth <= 8 and used == 0
+    then most else used
+  let step = if old then 3 else 4
+  let table = end
+  end += colors * step
+  if end > data.size then
+    exit bad(Truncated)
+  Dib(width, height, down, depth,
+    if packed == 6 then 3 else packed, masks,
+    table, colors, step, end)
+
+// how many bits below the lowest one that is set
+fn lowest(mask: Int): Int =
+  var n = 0
+  while n < 32 and (mask >> n) & 1 == 0
+    n += 1
+  n
+
+/// The pixels, from a place on.
+///
+/// @param(data) The file.
+/// @param(d) What the header says.
+/// @param(from) Where the pixels begin.
+/// @param(icon) Whether a mask of clear pixels
+///   comes after them.
+/// @returns The picture.
+/// @exit(bad) The pixels are broken or too few.
+pub fn pixels(data: Bytes, d: Dib, from: Int,
+              icon: Bool): Image
+    | bad: ImageError =
+  if from > data.size then exit bad(Truncated)
+  if d.packed == 1 or d.packed == 2 then
+    return Image.rgba(d.width, d.height,
+      runs(data, d, from))
+  // rows are filled up to 4 bytes
+  let row = (d.width * d.depth + 31) / 32 * 4
+  // the bytes after the last pixel may be missing
+  let spare = if icon then 0
+    else row - (d.width * d.depth + 7) / 8
+  if row * d.height - spare > data.size - from then
+    exit bad(Truncated)
+  // an alpha of 0 in all pixels means that the
+  // writer did not know of it
+  let masks = if icon and d.depth == 32
+    and d.packed == 0
+    then d.masks with [3: 0xFF000000]
+    else d.masks
+  let some = masks[3] != 0
+    and hasAlpha(data, d, masks[3], from, row)
+  // the mask of an icon counts only without alpha,
+  // and some programs then leave it out
+  let mask = from + row * d.height
+  let maskRow = (d.width + 31) / 32 * 4
+  if icon and not some
+      and maskRow * d.height > data.size - mask then
+    exit bad(Truncated)
+  let shifts = masks.map(m => lowest(m)).toList
+  var line = Array<U8>(d.width * 4)
+  var out = b""
+  for y in 0..d.height
+    let k = if d.down then y else d.height - 1 - y
+    let at = from + k * row
+    for x in 0..d.width
+      let p = x * 4
+      if d.depth <= 8 then
+        let bit = x * d.depth
+        let v = (data[at + (bit >> 3)].toInt
+          >> (8 - d.depth - (bit & 7)))
+          & ((1 << d.depth) - 1)
+        color(data, d, v, &line, p)
+      else if d.depth == 24 then
+        let i = at + x * 3
+        put(&line, p, data[i + 2], data[i + 1],
+          data[i], 255)
+      else
+        let v = if d.depth == 16
+          then number16(data, at + x * 2)
+          else number(data, at + x * 4)
+        for i in 0..3
+          line[p + i] =
+            eight(v, masks[i], shifts[i])
+        line[p + 3] = if some
+          then eight(v, masks[3], shifts[3])
+          else 255
+      if icon and not some then
+        let i = mask + k * maskRow + (x >> 3)
+        if (data[i].toInt >> (7 - (x & 7))) & 1 == 1
+            then line[p + 3] = 0
+    addRow(!out, &line)
+  Image.rgba(d.width, d.height, out)
+
+fn hasAlpha(data: Bytes, d: Dib, mask: Int,
+            from: Int, row: Int): Bool =
+  for y in 0..d.height
+    let at = from + y * row
+    for x in 0..d.width
+      let v = if d.depth == 16
+        then number16(data, at + x * 2)
+        else number(data, at + x * 4)
+      if v & mask != 0 then return true
+  false
+
+// the bits of a mask as 0 to 255
+fn eight(v: Int, mask: Int, shift: Int): U8 =
+  if mask == 0 then return 0
+  let most = mask >> shift
+  let b = (v & mask) >> shift
+  ((b * 255 + most / 2) / most).toU8
+
+fn color(data: Bytes, d: Dib, v: Int,
+         line: &[U8], to: Int)
+    | bad: ImageError =
+  if v >= d.colors then exit bad(Corrupt(
+    "a BMP pixel whose color is not in the table"))
+  let at = d.table + v * d.step
+  put(line, to, data[at + 2], data[at + 1],
+    data[at], 255)
+
+// Pixels in runs of one color. A pixel that no run
+// reaches is clear.
+fn runs(data: Bytes, d: Dib, from: Int): Bytes
+    | bad: ImageError =
+  var all = Array<U8>(d.width * d.height * 4)
+  var at = from
+  var x = 0
+  // from the lowest row up
+  var y = 0
+  // what goes beside the picture is left out
+  fn pixel(v: Int) | bad: ImageError =
+    if x < d.width and y < d.height then
+      color(data, d, v, &all,
+        ((d.height - 1 - y) * d.width + x) * 4)
+    x += 1
+  while y < d.height
+    if data.size - at < 2 then exit bad(Truncated)
+    let n = data[at].toInt
+    let v = data[at + 1].toInt
+    at += 2
+    if n > 0 then
+      for i in 0..n
+        pixel(if d.packed == 1 then v
+          else if i & 1 == 0 then v >> 4
+          else v & 15)
+    else if v == 0 then
+      x = 0
+      y += 1
+    else if v == 1 then break
+    else if v == 2 then
+      if data.size - at < 2 then
+        exit bad(Truncated)
+      x += data[at].toInt
+      y += data[at + 1].toInt
+      at += 2
+    else
+      // v pixels as they are, filled up to 2 bytes
+      let size = if d.packed == 1 then v
+        else (v + 1) / 2
+      if size > data.size - at then
+        exit bad(Truncated)
+      for i in 0..v
+        pixel(if d.packed == 1
+          then data[at + i].toInt
+          else if i & 1 == 0
+              then data[at + i / 2].toInt >> 4
+          else data[at + i / 2].toInt & 15)
+      at += size + (size & 1)
+  var out = b""
+  addRow(!out, &all)
+  out

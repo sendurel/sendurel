@@ -1,0 +1,328 @@
+// ext/image/src/image/webp/lossless.sndl
+// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-FileCopyrightText: 2010 Google Inc.
+//
+// The pixels of a WebP file without loss (RFC 9649,
+// chapter 3): what is left of them after a guess is
+// packed as in a zip file. A pixel is one number,
+// alpha, red, green and blue from high to low.
+
+import image { ImageError }
+
+// the codes for one part of the picture: green with
+// lengths and kept colors, red, blue, alpha and
+// distances
+data Codes = (green: Code, red: Code, blue: Code,
+              alpha: Code, far: Code)
+
+// a / 2 ** bits, rounded up
+fn parts(a: Int, bits: Int): Int =
+  (a + (1 << bits) - 1) >> bits
+
+// Reads a picture of a known size.
+fn lossless(data: Bytes, from: Int, end: Int,
+            width: Int, height: Int): Array<U32>
+    | bad: ImageError =
+  var b = Bits(from, end, 0, 0)
+  // what was done to the pixels, in that order, and
+  // how wide the picture was then
+  var steps: List<(Int, Int, Int)> = []
+  var guesses = Array<U32>(0)
+  var shifts = Array<U32>(0)
+  var table = Array<U32>(0)
+  var colors = 0
+  var wide = width
+  while take(data, !b, 1) == 1
+    let kind = take(data, !b, 2)
+    if steps.any(s => s.0 == kind) then
+      exit bad(Corrupt(
+        "a WebP file with a step twice"))
+    if kind == 0 or kind == 1 then
+      let bits = 2 + take(data, !b, 3)
+      let new = packed(data, !b, parts(wide, bits),
+        parts(height, bits), false)
+      if kind == 0 then guesses = new
+      else shifts = new
+      steps .= push((kind, bits, wide))
+    else if kind == 2 then
+      steps .= push((kind, 0, wide))
+    else
+      colors = take(data, !b, 8) + 1
+      let bits = if colors > 16 then 0
+        else if colors > 4 then 1
+        else if colors > 2 then 2
+        else 3
+      table = packed(data, !b, colors, 1, false)
+      // each color is kept as what is added to the
+      // one before it
+      for i in 1..colors
+        table[i] = added(table[i].toInt,
+          table[i - 1].toInt).toU32
+      steps .= push((kind, bits, wide))
+      wide = parts(wide, bits)
+  var out = packed(data, !b, wide, height, true)
+  for (kind, bits, w) in steps.reverse
+    match kind
+      0 => guessed(&out, w, height, &guesses, bits)
+      1 => shifted(&out, w, height, &shifts, bits)
+      2 =>
+        for i in 0..out.size
+          let v = out[i].toInt
+          let g = (v >> 8) & 255
+          out[i] = added(v, (g << 16) | g).toU32
+      _ =>
+        out = colored(&out, w, height, &table,
+          colors, bits)
+  out
+
+// two pixels added, each part by itself
+@inline
+fn added(a: Int, b: Int): Int =
+  (((a & 0xFF00FF00) + (b & 0xFF00FF00))
+    & 0xFF00FF00)
+    | (((a & 0xFF00FF) + (b & 0xFF00FF)) & 0xFF00FF)
+
+// Where the distances of 1 to 120 lead: rows up
+// times 16, and 8 less the columns to the left.
+let near: List<Int> = [
+  0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29,
+  0x16, 0x1a, 0x26, 0x2a, 0x38, 0x05, 0x37, 0x39,
+  0x15, 0x1b, 0x36, 0x3a, 0x25, 0x2b, 0x48, 0x04,
+  0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b, 0x46, 0x4a,
+  0x24, 0x2c, 0x58, 0x45, 0x4b, 0x34, 0x3c, 0x03,
+  0x57, 0x59, 0x13, 0x1d, 0x56, 0x5a, 0x23, 0x2d,
+  0x44, 0x4c, 0x55, 0x5b, 0x33, 0x3d, 0x68, 0x02,
+  0x67, 0x69, 0x12, 0x1e, 0x66, 0x6a, 0x22, 0x2e,
+  0x54, 0x5c, 0x43, 0x4d, 0x65, 0x6b, 0x32, 0x3e,
+  0x78, 0x01, 0x77, 0x79, 0x53, 0x5d, 0x11, 0x1f,
+  0x64, 0x6c, 0x42, 0x4e, 0x76, 0x7a, 0x21, 0x2f,
+  0x75, 0x7b, 0x31, 0x3f, 0x63, 0x6d, 0x52, 0x5e,
+  0x00, 0x74, 0x7c, 0x41, 0x4f, 0x10, 0x20, 0x62,
+  0x6e, 0x30, 0x73, 0x7d, 0x51, 0x5f, 0x40, 0x72,
+  0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70]
+
+// a length or a distance, from its symbol and the
+// bits after it
+fn longer(data: Bytes, b: !Bits, s: Int): Int
+    | bad: ImageError =
+  if s < 4 then return s + 1
+  let n = (s - 2) >> 1
+  ((2 + (s & 1)) << n) + take(data, !b, n) + 1
+
+// Unpacks so many pixels. Only the picture itself,
+// the `main` one, may have codes for its parts.
+fn packed(data: Bytes, b: !Bits, width: Int,
+          height: Int, main: Bool): Array<U32>
+    | bad: ImageError =
+  let size = width * height
+  // colors that were seen are kept, at a place that
+  // follows from the color
+  var keepBits = 0
+  if take(data, !b, 1) == 1 then
+    keepBits = take(data, !b, 4)
+    if not (1 <= keepBits <= 11) then
+      exit bad(Corrupt(
+        "a WebP file with a wrong number"))
+  let keep = if keepBits > 0 then 1 << keepBits
+    else 0
+  var kept = Array<U32>(keep)
+  var tile = 0
+  var across = 0
+  var map = Array<U32>(0)
+  var count = 1
+  if main and take(data, !b, 1) == 1 then
+    tile = 2 + take(data, !b, 3)
+    across = parts(width, tile)
+    map = packed(data, !b, across,
+      parts(height, tile), false)
+    for i in 0..map.size
+      let k = (map[i].toInt >> 8) & 0xFFFF
+      map[i] = k.toU32
+      count = larger(count, k + 1)
+  // codes that no part has are read and left out
+  var used = Array<Bool>(count)
+  if tile == 0 then used[0] = true
+  for i in 0..map.size
+    used[map[i].toInt] = true
+  let none = Codes(noCode, noCode, noCode, noCode,
+    noCode)
+  var codes: List<Codes> = []
+  for i in 0..count
+    let new = Codes(readCode(data, !b, 280 + keep),
+      readCode(data, !b, 256),
+      readCode(data, !b, 256),
+      readCode(data, !b, 256),
+      readCode(data, !b, 40))
+    codes .= push(if used[i] then new else none)
+  var out = Array<U32>(size)
+  var c = codes[if tile == 0 then 0
+    else map[0].toInt]
+  var at = 0
+  var x = 0
+  var y = 0
+  while at < size
+    if tile > 0 and x & ((1 << tile) - 1) == 0 then
+      c = codes[map[(y >> tile) * across
+        + (x >> tile)].toInt]
+    let s = symbol(data, !b, c.green)
+    var n = 1
+    if s < 256 then
+      let r = symbol(data, !b, c.red)
+      let u = symbol(data, !b, c.blue)
+      let a = symbol(data, !b, c.alpha)
+      out[at] = ((a << 24) | (r << 16) | (s << 8)
+        | u).toU32
+    else if s >= 280 then
+      out[at] = kept[s - 280]
+    else
+      // pixels that were there before
+      n = longer(data, !b, s - 256)
+      let far = longer(data, !b,
+        symbol(data, !b, c.far))
+      let back = if far > 120 then far - 120
+        else
+          let p = near[far - 1]
+          larger(1, (p >> 4) * width + 8 - (p & 15))
+      if back > at or n > size - at then
+        exit bad(Corrupt(
+          "a WebP file with too many pixels"))
+      for i in at..at + n
+        out[i] = out[i - back]
+    if keep > 0 then
+      for i in at..at + n
+        let v = out[i]
+        let k = ((v.toInt * 0x1E35A7BD)
+          & 0xFFFFFFFF) >> (32 - keepBits)
+        kept[k] = v
+    at += n
+    x += n
+    if x >= width then
+      y += x / width
+      x = x % width
+      if tile > 0 and at < size then
+        c = codes[map[(y >> tile) * across
+          + (x >> tile)].toInt]
+    else if n > 1 and tile > 0 and at < size then
+      c = codes[map[(y >> tile) * across
+        + (x >> tile)].toInt]
+  out
+
+// the mean of two pixels, each part cut down
+@inline
+fn mean(a: Int, b: Int): Int =
+  (((a ^ b) & 0xFEFEFEFE) >> 1) + (a & b)
+
+fn clip(v: Int): Int =
+  if v < 0 then 0 else if v > 255 then 255 else v
+
+fn far(a: Int, b: Int): Int =
+  if a > b then a - b else b - a
+
+// Adds to each pixel the guess from those around
+// it. Each square of the picture has its own way to
+// guess.
+fn guessed(out: &[U32], width: Int, height: Int,
+           ways: &[U32], bits: Int) =
+  let across = parts(width, bits)
+  for y in 0..height
+    for x in 0..width
+      let at = y * width + x
+      let guess = if at == 0 then 0xFF000000
+        else if y == 0 then out[at - 1].toInt
+        else if x == 0 then out[at - width].toInt
+        else
+          let way = (ways[(y >> bits) * across
+            + (x >> bits)].toInt >> 8) & 15
+          let left = out[at - 1].toInt
+          let up = out[at - width].toInt
+          let corner = out[at - width - 1].toInt
+          // for the last column this is the first
+          // pixel of the same row
+          let next = out[at - width + 1].toInt
+          match way
+            1 => left
+            2 => up
+            3 => next
+            4 => corner
+            5 => mean(mean(left, next), up)
+            6 => mean(left, corner)
+            7 => mean(left, up)
+            8 => mean(corner, up)
+            9 => mean(up, next)
+            10 => mean(mean(left, corner),
+              mean(up, next))
+            11 => nearer(left, up, corner)
+            12 => each(left, up, corner)
+            13 => half(mean(left, up), corner)
+            _ => 0xFF000000
+      out[at] = added(out[at].toInt, guess).toU32
+
+// left or up, whichever is nearer to
+// left + up - corner
+fn nearer(left: Int, up: Int, corner: Int): Int =
+  var d = 0
+  for i in 0..4
+    let c = (corner >> (8 * i)) & 255
+    d += far((left >> (8 * i)) & 255, c)
+      - far((up >> (8 * i)) & 255, c)
+  if d <= 0 then up else left
+
+fn each(a: Int, b: Int, c: Int): Int =
+  var out = 0
+  for i in 0..4
+    let s = 8 * i
+    out = out | (clip(((a >> s) & 255)
+      + ((b >> s) & 255) - ((c >> s) & 255)) << s)
+  out
+
+fn half(a: Int, c: Int): Int =
+  var out = 0
+  for i in 0..4
+    let s = 8 * i
+    let v = (a >> s) & 255
+    out = out
+      | (clip(v + (v - ((c >> s) & 255)).divTrunc(2)) << s)
+  out
+
+// a byte with its sign
+@inline
+fn signed(v: Int): Int = ((v & 255) ^ 128) - 128
+
+// Red and blue are kept as what is left when a part
+// of green, and of red, is taken away.
+fn shifted(out: &[U32], width: Int, height: Int,
+           ways: &[U32], bits: Int) =
+  let across = parts(width, bits)
+  for y in 0..height
+    for x in 0..width
+      let m = ways[(y >> bits) * across
+        + (x >> bits)].toInt
+      let at = y * width + x
+      let v = out[at].toInt
+      let g = signed(v >> 8)
+      let r = ((v >> 16)
+        + ((signed(m) * g) >> 5)) & 255
+      let b = (v + ((signed(m >> 8) * g) >> 5)
+        + ((signed(m >> 16) * signed(r)) >> 5)) & 255
+      out[at] = ((v & 0xFF00FF00) | (r << 16) | b)
+        .toU32
+
+// From numbers to the colors of a table. Up to 8
+// numbers are in one pixel.
+fn colored(from: &[U32], width: Int, height: Int,
+           table: &[U32], colors: Int, bits: Int)
+    : Array<U32> =
+  var out = Array<U32>(width * height)
+  let across = parts(width, bits)
+  let each = 8 >> bits
+  let most = (1 << each) - 1
+  for y in 0..height
+    for x in 0..width
+      let v = from[y * across + (x >> bits)].toInt
+        >> 8
+      let k = (v >> ((x & ((1 << bits) - 1)) * each))
+        & most
+      // a number that is not in the table is clear
+      if k < colors then
+        out[y * width + x] = table[k]
+  out

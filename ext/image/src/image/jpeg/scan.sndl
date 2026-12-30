@@ -1,0 +1,386 @@
+// ext/image/src/image/jpeg/scan.sndl
+// The packed numbers of a JPEG file. A block of 8
+// by 8 samples is kept as 64 numbers, most of
+// them 0, in the order from coarse to fine. A
+// scan has the numbers of one part or of several.
+
+import image { ImageError }
+
+// The place of each number in its block. The last
+// 16 catch a run that goes past the end.
+let places: List<Int> = [
+  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18,
+  11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+  20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57,
+  50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
+  59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47,
+  55, 62, 63]
+
+// One Huffman code. For the next 9 bits `quick`
+// has the length of the code times 256 and its
+// symbol, or 0 when the code is longer. For each
+// length, `last` is the last code of it, or -1,
+// and `offset` leads from a code to its symbol.
+data Code =
+  (quick: List<Int>, last: List<Int>,
+   offset: List<Int>, symbols: Bytes)
+
+let noCode: Code = Code([], [], [], b"")
+
+// Reads the codes of one segment into `codes`,
+// four for the first number of a block and then
+// four for the others.
+fn readCodes(data: Bytes, codes: !List<Code>)
+    | bad: ImageError =
+  var at = 0
+  while at < data.size
+    if data.size - at < 17 then
+      exit bad(Corrupt("a JPEG code of a wrong size"))
+    let which = data[at].toInt
+    if which & 0xEC != 0 then exit bad(Corrupt(
+      "a JPEG code with a wrong number"))
+    let counts = data[at + 1..at + 17]
+    let n = counts.map(c => c.toInt).sum
+    at += 17
+    if n > 256 or n > data.size - at then
+      exit bad(Corrupt("a JPEG code of a wrong size"))
+    codes[(which >> 4) * 4 + (which & 3)] =
+      codeOf(counts, data[at..at + n])
+    at += n
+
+fn codeOf(counts: Bytes, symbols: Bytes): Code
+    | bad: ImageError =
+  var quick = List.repeat(0, 512)
+  var last = [-1]
+  var offset = [0]
+  var code = 0
+  var k = 0
+  for len in 1..17
+    let n = counts[len - 1].toInt
+    if code + n > 1 << len then exit bad(Corrupt(
+      "a JPEG code that claims too much"))
+    offset .= push(k - code)
+    last .= push(if n == 0 then -1
+      else code + n - 1)
+    for i in 0..n
+      if len <= 9 then
+        let first = (code + i) << (9 - len)
+        for q in first..first + (1 << (9 - len))
+          quick[q] = (len << 8)
+            | symbols[k + i].toInt
+    k += n
+    code = (code + n) << 1
+  Code(quick, last, offset, symbols)
+
+// What the header of a scan says: the parts it
+// has, each with its two codes, which numbers of
+// a block, and which of their bits.
+data Scan =
+  (parts: List<(Int, Int, Int)>,
+   first: Int, last: Int, high: Int, low: Int)
+
+fn scanOf(data: Bytes, f: Frame): Scan
+    | bad: ImageError =
+  if data.size < 1 then exit bad(Corrupt(
+    "a JPEG scan of a wrong size"))
+  let n = data[0].toInt
+  if not (1 <= n <= 4) or data.size != 4 + 2 * n
+      then exit bad(Corrupt(
+        "a JPEG scan of a wrong size"))
+  var parts: List<(Int, Int, Int)> = []
+  var blocks = 0
+  for i in 0..n
+    let id = data[1 + 2 * i].toInt
+    let c = data[2 + 2 * i].toInt
+    let k = f.parts.map(p => p.id).indexOf(id)
+      orelse exit bad(Corrupt(
+        "a JPEG scan of a part that does not exist"))
+    if c & 0xCC != 0
+        or parts.map(p => p.0).has(k) then
+      exit bad(Corrupt(
+        "a JPEG scan with a wrong number"))
+    parts .= push((k, c >> 4, 4 + (c & 15)))
+    blocks += f.parts[k].across * f.parts[k].down
+  // the standard's limit
+  if n > 1 and blocks > 10 then
+    exit bad(Corrupt("a JPEG scan with too many blocks"))
+  if not f.progressive then
+    return Scan(parts, 0, 63, 0, 0)
+  let at = 1 + 2 * n
+  let first = data[at].toInt
+  let last = data[at + 1].toInt
+  let high = data[at + 2].toInt >> 4
+  let low = data[at + 2].toInt & 15
+  let right = if first == 0 then last == 0
+    else first <= last <= 63 and n == 1
+  if not right or low > 13
+      or (high != 0 and high != low + 1) then
+    exit bad(Corrupt(
+      "a JPEG scan with a wrong number"))
+  Scan(parts, first, last, high, low)
+
+// Where the numbers of a scan go. A picture in one
+// pass has each block turned into samples at once,
+// and one in several keeps the numbers of all
+// blocks until the last pass is read. Then `some`
+// says of each block whether it has numbers after
+// the first one: a scan of a few bytes can go over
+// many that have none.
+
+// Reads a scan that begins at `from`, and gives
+// where the next mark is.
+fn readScan(data: Bytes, from: Int, f: Frame,
+            s: Scan, codes: List<Code>,
+            every: Int, steps: List<List<Int>>,
+            samples: &[U8], numbers: &[I16],
+            some: &[Bool]): Int
+    | bad: ImageError =
+  var at = from
+  // the bits that were read and not used, the
+  // first one highest
+  var bits = 0
+  var nbits = 0
+
+  fn fill() =
+    bits = bits & ((1 << nbits) - 1)
+    while nbits <= 48 and at < data.size
+      let b = data[at].toInt
+      if b == 0xFF then
+        // a 0 after it says that it is no mark
+        if at + 1 >= data.size
+            or data[at + 1] != 0 then return
+        at += 1
+      at += 1
+      bits = (bits << 8) | b
+      nbits += 8
+
+  // the bits have ended, at a mark or for good
+  fn short(): Never | bad: ImageError =
+    if at + 1 >= data.size then
+      exit bad(Truncated)
+    exit bad(Corrupt(
+      "a JPEG file with too few pixels"))
+
+  fn take(n: Int): Int | bad: ImageError =
+    if nbits < n then
+      fill()
+      if nbits < n then short()
+    nbits -= n
+    (bits >> nbits) & ((1 << n) - 1)
+
+  // a number of n bits, where the lower half
+  // stands for those below 0
+  fn signed(n: Int): Int | bad: ImageError =
+    if n == 0 then return 0
+    let v = take(n)
+    if v >= 1 << (n - 1) then v
+    else v - (1 << n) + 1
+
+  fn symbol(c: Code): Int | bad: ImageError =
+    if nbits < 16 then fill()
+    let next = if nbits >= 9
+      then (bits >> (nbits - 9)) & 511
+      else (bits << (9 - nbits)) & 511
+    let q = c.quick[next]
+    if q != 0 then
+      let len = q >> 8
+      if len > nbits then short()
+      nbits -= len
+      return q & 255
+    // no code of up to 9 bits begins so
+    for len in 10..17
+      if len > nbits then short()
+      let code = (bits >> (nbits - len))
+        & ((1 << len) - 1)
+      if code <= c.last[len] then
+        nbits -= len
+        return c.symbols[
+          c.offset[len] + code].toInt
+    exit bad(Corrupt(
+      "a JPEG code that is not in its table"))
+
+  // the first number of the last block of each part
+  var before = Array<Int>(f.parts.size)
+  // blocks to come with no numbers in this scan
+  var empty = 0
+  var block = Array<Int>(64)
+
+  // one block of a picture in one pass
+  fn whole(k: Int, first: Code, others: Code,
+           q: List<Int>): Bool
+      | bad: ImageError =
+    for i in 0..64
+      block[i] = 0
+    let n = symbol(first)
+    if n > 15 then exit bad(Corrupt(
+      "a JPEG number that is too large"))
+    before[k] = before[k] + signed(n)
+    block[0] = before[k].wrapI16.toInt * q[0]
+    var i = 1
+    var flat = true
+    while i < 64
+      let v = symbol(others)
+      let n = v & 15
+      if n == 0 then
+        if v != 0xF0 then break
+        i += 16
+        continue
+      i += v >> 4
+      if i > 63 then exit bad(Corrupt(
+        "a JPEG block with too many numbers"))
+      block[places[i]] =
+        signed(n).wrapI16.toInt * q[i]
+      flat = false
+      i += 1
+    flat
+
+  // the first number of a block, in several passes
+  fn firstNumber(k: Int, code: Code, to: Int)
+      | bad: ImageError =
+    if s.high != 0 then
+      if take(1) == 1 then
+        numbers[to] = numbers[to]
+          | (1 << s.low).toI16
+      return
+    let n = symbol(code)
+    if n > 15 then exit bad(Corrupt(
+      "a JPEG number that is too large"))
+    before[k] = before[k] + signed(n)
+    numbers[to] = (before[k] << s.low).wrapI16
+
+  // the other numbers, seen for the first time
+  fn others(code: Code, to: Int)
+      | bad: ImageError =
+    if empty > 0 then
+      empty -= 1
+      return
+    var i = s.first
+    while i <= s.last
+      let v = symbol(code)
+      let run = v >> 4
+      let n = v & 15
+      if n == 0 then
+        if run < 15 then
+          empty = (1 << run) - 1 + take(run)
+          return
+        i += 16
+        continue
+      i += run
+      if i > s.last then exit bad(Corrupt(
+        "a JPEG block with too many numbers"))
+      numbers[to + places[i]] =
+        (signed(n) << s.low).wrapI16
+      some[to >> 6] = true
+      i += 1
+
+  // the next bit of a number that is not 0
+  fn finer(at: Int, v: Int) | bad: ImageError =
+    let bit = 1 << s.low
+    if take(1) == 1 and v & bit == 0 then
+      numbers[at] = (if v > 0 then v + bit
+        else v - bit).wrapI16
+
+  // one more bit of the other numbers
+  fn refine(code: Code, to: Int)
+      | bad: ImageError =
+    if empty > 0 and not some[to >> 6] then
+      empty -= 1
+      return
+    var i = s.first
+    if empty == 0 then
+      while i <= s.last
+        let v = symbol(code)
+        var run = v >> 4
+        let n = v & 15
+        var new = 0
+        if n == 0 then
+          if run < 15 then
+            empty = (1 << run) + take(run)
+            break
+        else if n == 1 then
+          new = if take(1) == 1 then 1 << s.low
+            else -(1 << s.low)
+        else exit bad(Corrupt(
+          "a JPEG number that is too large"))
+        // past `run` numbers that are 0
+        while i <= s.last
+          let p = to + places[i]
+          let old = numbers[p].toInt
+          if old != 0 then finer(p, old)
+          else if run == 0 then break
+          else run -= 1
+          i += 1
+        if new != 0 and i <= s.last then
+          numbers[to + places[i]] = new.toI16
+          some[to >> 6] = true
+        i += 1
+    if empty > 0 then
+      while i <= s.last
+        let p = to + places[i]
+        let old = numbers[p].toInt
+        if old != 0 then finer(p, old)
+        i += 1
+      empty -= 1
+
+  // the block at a column and row of a part
+  fn one(k: Int, a: Code, b: Code, x: Int, y: Int)
+      | bad: ImageError =
+    let p = f.parts[k]
+    if not f.progressive then
+      let flat = whole(k, a, b, steps[p.steps])
+      toSamples(&block, flat, samples,
+        p.from + (y * p.wide * 8 + x) * 8,
+        p.wide * 8)
+      return
+    let to = p.from + (y * p.wide + x) * 64
+    if s.first == 0 then firstNumber(k, a, to)
+    else if s.high == 0 then others(b, to)
+    else refine(b, to)
+
+  let alone = s.parts.size == 1
+  let p0 = f.parts[s.parts[0].0]
+  // a scan of one part has only the blocks that
+  // the picture needs
+  let across = if alone then up(p0.width, 8)
+    else p0.wide / p0.across
+  let down = if alone then up(p0.height, 8)
+    else p0.high / p0.down
+  var left = every
+  for y in 0..down
+    for x in 0..across
+      if every > 0 and left == 0 then
+        // a mark that begins afresh, so that damage
+        // before it does no harm after it
+        at = nextMark(data, at)
+        if not (0xD0 <= data[at + 1] <= 0xD7) then
+          exit bad(Corrupt(
+            "a JPEG file with too few pixels"))
+        at += 2
+        nbits = 0
+        empty = 0
+        left = every
+        for k in 0..f.parts.size
+          before[k] = 0
+      left -= 1
+      if alone then
+        let (k, a, b) = s.parts[0]
+        one(k, codes[a], codes[b], x, y)
+      else
+        for (k, a, b) in s.parts
+          let p = f.parts[k]
+          for v in 0..p.down
+            for u in 0..p.across
+              one(k, codes[a], codes[b],
+                x * p.across + u, y * p.down + v)
+  nextMark(data, at)
+
+// The place of the next mark. What stands before
+// it is passed over.
+fn nextMark(data: Bytes, from: Int): Int
+    | bad: ImageError =
+  var at = from
+  while at + 1 < data.size
+    if data[at] == 0xFF and data[at + 1] != 0
+        and data[at + 1] != 0xFF then return at
+    at += 1
+  exit bad(Truncated)

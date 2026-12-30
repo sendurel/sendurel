@@ -1,0 +1,378 @@
+// ext/image/src/image/png/read.sndl
+// Reading a PNG file. The chunks are looked
+// through first, and only then the pixels are
+// unpacked, row by row. So the memory taken
+// follows what the file holds, and not what its
+// header claims.
+
+import std/compress { CompressError, Unpacker }
+import std/compress.zlib as zlib
+import std/crypto { crc32 }
+import std/io { Reader }
+import image { Image, ImageError, defaultLimit }
+import image.rows { addRow, put }
+
+// What the chunks say, but for the header.
+data Chunks =
+  // where the pieces of the pixels are
+  (pieces: List<(Int, Int)>,
+   // the colors of the table, 4 bytes each
+   table: Bytes,
+   // the parts of the color that is clear
+   clear: List<Int>)
+
+fn chunks(data: Bytes, h: Header): Chunks
+    | bad: ImageError =
+  var pieces: List<(Int, Int)> = []
+  var table = b""
+  var clear: List<Int> = []
+  // the pieces of the pixels follow one another
+  var over = false
+  var at = 33
+  loop
+    if data.size - at < 12 then
+      exit bad(Truncated)
+    let size = number(data, at)
+    if size > most then exit bad(Corrupt(
+      "a PNG chunk of a wrong size"))
+    if size > data.size - at - 12 then
+      exit bad(Truncated)
+    let name = data[at + 4..at + 8]
+    let from = at + 8
+    let end = from + size
+    at = end + 4
+    if number(data, end)
+        != crc32(data[from - 4..end]).toInt then
+      exit bad(Corrupt(
+        "a PNG chunk whose check is wrong"))
+    if name == b"IDAT" then
+      if over then exit bad(Corrupt(
+        "a PNG file whose pixels are not in one place"))
+      if size > 0 then
+        pieces .= push((from, end))
+      continue
+    over = over or not pieces.isEmpty
+    if name == b"IEND" then break
+    else if name == b"PLTE" then
+      if not table.isEmpty
+          or not pieces.isEmpty
+          or h.kind == Gray
+          or h.kind == GrayAlpha then
+        exit bad(Corrupt(
+          "a PNG table of colors in a wrong place"))
+      if size == 0 or size % 3 != 0
+          or size > 768 then
+        exit bad(Corrupt(
+          "a PNG table of colors of a wrong size"))
+      for i in 0..size / 3
+        let k = from + i * 3
+        table = table + data[k..k + 3] + b"\xFF"
+    else if name == b"tRNS" then
+      // one after the pixels comes too late
+      if not pieces.isEmpty then continue
+      match h.kind
+        Indexed =>
+          if size > table.size / 4 then
+            exit bad(Corrupt(
+              "a PNG file with more clear colors than colors"))
+          for i in 0..size
+            table[i * 4 + 3] = data[from + i]
+        Gray | Rgb =>
+          if size != h.kind.parts * 2 then
+            exit bad(Corrupt(
+              "a PNG clear color of a wrong size"))
+          clear = (0..h.kind.parts).map(i =>
+            number16(data, from + i * 2)).toList
+        // these have an alpha already
+        GrayAlpha | Rgba => ()
+    // one with a small first letter may be passed
+    // over
+    else if name[0] & 32 == 0 then
+      exit bad(Corrupt(
+        "a PNG chunk that is needed and not known"))
+  if h.kind == Indexed and table.isEmpty then
+    exit bad(Corrupt(
+      "a PNG file with no table of colors"))
+  Chunks(pieces, table, clear)
+
+// The pieces of the pixels as one stream.
+fn joined(data: Bytes, pieces: List<(Int, Int)>)
+    : Reader =
+  var i = 0
+  var at = if pieces.isEmpty then 0
+    else pieces[0].0
+  .read(max) =>
+    if i == pieces.size then exit end
+    let (_, end) = pieces[i]
+    let next = smaller(end, at + max)
+    let out = data[at..next]
+    at = next
+    if at == end then
+      i += 1
+      if i < pieces.size then at = pieces[i].0
+    out
+
+// The seven coarse pictures of an interlaced
+// file: the first column and row of each, and
+// the steps from one to the next.
+let passes: List<(Int, Int, Int, Int)> = [
+  (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8),
+  (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2),
+  (0, 1, 1, 2)]
+
+fn rowBytes(h: Header, width: Int): Int =
+  (width * h.depth * h.kind.parts + 7) / 8
+
+/// Reads a PNG file. Each kind of pixel is
+/// read, and gives 8 bits for each part: of 16
+/// bits the nearest 8 are taken. The colors
+/// are given as they are in the file. Of a
+/// moving picture this is the still one.
+///
+/// @param(data) The file.
+/// @param(limit) The most pixels it may have.
+/// @returns The picture.
+/// @exit(bad) The data is not PNG, is broken,
+///   or has more pixels than `limit`.
+pub fn decode(data: Bytes,
+              limit: Int = defaultLimit): Image
+    | bad: ImageError =
+  let h = header(data)
+  // each side is below 2 ** 31
+  if h.width * h.height > limit then
+    exit bad(TooLarge(limit))
+  let c = chunks(data, h)
+  let parts = if not h.interlaced
+    then [(h.width, h.height)]
+    else passes.map(((x, y, dx, dy)) =>
+      ((h.width - x + dx - 1) / dx,
+        (h.height - y + dy - 1) / dy))
+    .filter(((w, n)) => w > 0 and n > 0)
+    .toList
+  let size = parts.map(((w, n)) =>
+    n * (1 + rowBytes(h, w))).sum
+  // packed data gets at most 1032 times as
+  // large, so a small file that claims much is
+  // found out here
+  let packed = c.pieces.map(((from, end)) =>
+    end - from).sum
+  if size > packed * 1032 then
+    exit bad(Truncated)
+  // the unpacker counts whole pieces of 32 KiB,
+  // so it gets some room over
+  let src = zlib.reader(joined(data, c.pieces),
+    limit: size + 100_000)
+  var held = b""
+  var pictures: List<Bytes> = []
+  for (w, n) in parts
+    pictures .= push(
+      picture(&src, !held, h, c, w, n))
+  // the check at the end. Pixels too many are
+  // passed over, as other readers do
+  loop
+    let _ = src.read(65536)
+      on end => break
+      on io(_) => exit bad(Truncated)
+      on bad(TooLarge(_)) => break
+      on bad(e) => exit bad(unpacked(e))
+  if h.interlaced then
+    Image.rgba(h.width, h.height,
+      woven(h, pictures))
+  else
+    Image.rgba(h.width, h.height, pictures[0])
+
+fn unpacked(e: CompressError): ImageError =
+  match e
+    Corrupt(message) =>
+      ImageError.Corrupt(message)
+    Truncated => ImageError.Truncated
+    TooLarge(_) => ImageError.Corrupt(
+      "a PNG file with too many pixels")
+    Checksum => ImageError.Corrupt(
+      "PNG pixels whose check is wrong")
+
+// Unpacks one picture of so many columns and
+// rows, and gives its pixels as RGBA. `held` is
+// what was unpacked and not used.
+fn picture(src: &Unpacker, held: !Bytes,
+           h: Header, c: Chunks, width: Int,
+           height: Int): Bytes
+    | bad: ImageError =
+  let n = rowBytes(h, width)
+  // the bytes from a pixel to the next one
+  let step = larger(1,
+    h.depth * h.kind.parts / 8)
+  // two rows, this one and the one above it,
+  // which change places
+  var rows = Array<U8>(2 * n)
+  var now = 0
+  var above = n
+  var out = b""
+  var line = Array<U8>(width * 4)
+  var at = 0
+  for _ in 0..height
+    if held.size - at <= n then
+      held = held[at..]
+      at = 0
+      while held.size <= n
+        let more = src.read(65536)
+          on end => exit bad(Truncated)
+          on io(_) => exit bad(Truncated)
+          on bad(e) => exit bad(unpacked(e))
+        held = held + more
+    let filter = held[at].toInt
+    at += 1
+    unfilter(filter, &rows, now, above, n, step,
+      held, at)
+    at += n
+    color(&rows, now, width, h, c, &line)
+    addRow(!out, &line)
+    let was = now
+    now = above
+    above = was
+  held = held[at..]
+  out
+
+// One row: each byte is kept as what is left
+// when a guess from its neighbors is taken away.
+fn unfilter(filter: Int, rows: &[U8], now: Int,
+            above: Int, n: Int, step: Int,
+            data: Bytes, at: Int)
+    | bad: ImageError =
+  match filter
+    0 =>
+      for i in 0..n
+        rows[now + i] = data[at + i]
+    1 =>
+      for i in 0..n
+        let left = if i < step then 0.toU8
+          else rows[now + i - step]
+        rows[now + i] = data[at + i] +% left
+    2 =>
+      for i in 0..n
+        rows[now + i] =
+          data[at + i] +% rows[above + i]
+    3 =>
+      for i in 0..n
+        let left = if i < step then 0
+          else rows[now + i - step].toInt
+        let up = rows[above + i].toInt
+        rows[now + i] = data[at + i]
+          +% ((left + up) >> 1).toU8
+    4 =>
+      for i in 0..n
+        let up = rows[above + i].toInt
+        let guess = if i < step then up
+          else paeth(
+            rows[now + i - step].toInt, up,
+            rows[above + i - step].toInt)
+        rows[now + i] =
+          data[at + i] +% guess.toU8
+    _ => exit bad(Corrupt(
+      "a PNG row with a filter that does not exist"))
+
+// Of left, above and the corner between them,
+// the one nearest to left + above - corner.
+fn paeth(a: Int, b: Int, c: Int): Int =
+  let p = b - c
+  let q = a - c
+  let toA = if p < 0 then -p else p
+  let toB = if q < 0 then -q else q
+  let s = p + q
+  let toC = if s < 0 then -s else s
+  if toA <= toB and toA <= toC then a
+  else if toB <= toC then b
+  else c
+
+// One row of pixels as RGBA.
+fn color(rows: &[U8], now: Int, width: Int,
+         h: Header, c: Chunks, out: &[U8])
+    | bad: ImageError =
+  let most = (1 << h.depth) - 1
+  // one part of a pixel with all its bits
+  fn part(i: Int): Int =
+    if h.depth == 8 then rows[now + i].toInt
+    else if h.depth == 16 then
+      (rows[now + 2 * i].toInt << 8)
+        | rows[now + 2 * i + 1].toInt
+    else
+      let bit = i * h.depth
+      (rows[now + (bit >> 3)].toInt
+        >> (8 - h.depth - (bit & 7))) & most
+  // the nearest of 0 to 255
+  fn eight(v: Int): U8 =
+    if h.depth == 8 then v.toU8
+    else ((v * 255 + most / 2) / most).toU8
+  match h.kind
+    Indexed =>
+      let colors = c.table.size / 4
+      for x in 0..width
+        let k = part(x)
+        if k >= colors then exit bad(Corrupt(
+          "a PNG pixel whose color is not in the table"))
+        let at = k * 4
+        put(out, x * 4, c.table[at],
+          c.table[at + 1], c.table[at + 2],
+          c.table[at + 3])
+    Gray =>
+      let clear = if c.clear.isEmpty then -1
+        else c.clear[0] & most
+      for x in 0..width
+        let v = part(x)
+        let g = eight(v)
+        put(out, x * 4, g, g, g,
+          if v == clear then 0 else 255)
+    GrayAlpha =>
+      for x in 0..width
+        let g = eight(part(2 * x))
+        put(out, x * 4, g, g, g,
+          eight(part(2 * x + 1)))
+    Rgb =>
+      let some = not c.clear.isEmpty
+      for x in 0..width
+        let r = part(3 * x)
+        let g = part(3 * x + 1)
+        let b = part(3 * x + 2)
+        let clear = some
+          and r == c.clear[0] & most
+          and g == c.clear[1] & most
+          and b == c.clear[2] & most
+        put(out, x * 4, eight(r), eight(g),
+          eight(b), if clear then 0 else 255)
+    Rgba =>
+      for x in 0..width * 4
+        out[x] = eight(part(x))
+
+// The whole picture from its coarse ones.
+fn woven(h: Header, pictures: List<Bytes>)
+    : Bytes =
+  // the passes with no pixels have no picture
+  var from: List<Int> = []
+  var made = 0
+  for (x, y, _, _) in passes
+    from .= push(made)
+    if x < h.width and y < h.height then
+      made += 1
+  var out = b""
+  var line = Array<U8>(h.width * 4)
+  for y in 0..h.height
+    for x in 0..h.width
+      let p = passOf(x, y)
+      let (x0, y0, dx, dy) = passes[p]
+      let wide = (h.width - x0 + dx - 1) / dx
+      let at = ((y - y0) / dy * wide
+        + (x - x0) / dx) * 4
+      let data = pictures[from[p]]
+      put(&line, x * 4, data[at], data[at + 1],
+        data[at + 2], data[at + 3])
+    addRow(!out, &line)
+  out
+
+fn passOf(x: Int, y: Int): Int =
+  if y & 1 == 1 then 6
+  else if x & 1 == 1 then 5
+  else if y & 2 == 2 then 4
+  else if x & 2 == 2 then 3
+  else if y & 4 == 4 then 2
+  else if x & 4 == 4 then 1
+  else 0
