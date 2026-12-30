@@ -737,6 +737,11 @@ compiler/machine/scripts/check-memory.sh
   objects than `tests/live-objects.txt` says
   fails the check; `--keep-live` writes that
   file again.
+  One run of the tool takes `BATCH` files (8),
+  since a process gets slower with each file: the
+  memory it frees scatters. `JOBS` runs go side by
+  side, by default as many as the processors but
+  one and the free memory allow.
 - `fixed-point.sh` builds the tool with
   itself twice; the two builds must be the
   same bytes.
