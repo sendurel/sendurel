@@ -65,6 +65,7 @@ pub fn stripSuffix(s: Str, p: Str): Str
 ```
 
 - `indexOf` gives the byte offset of the first match. With `from` it looks from that byte offset on, and the result still counts from the start of `s`. A `from` past the end or inside a character is a `bug`.
+- The time of `indexOf`, `contains`, `split` and `replace` grows with the size of the text, and not with that size times the size of the part.
 - `lastIndexOf` gives the byte offset of the last match.
 - `stripPrefix` gives the rest after `p`, and takes `none` when the text does not start with `p`.
 - An empty `part` is found at offset 0, or at `from`, and by `lastIndexOf` at the end.

@@ -59,6 +59,7 @@ All are in `src/runtime/`.
 | `procs_linux.sndl` | processors and machine facts on Linux |
 | `sched.sndl` | the scheduler and the threads' pool |
 | `scope.sndl` | handlers of a block given to an operation |
+| `search.sndl` | the search for a byte and for a text |
 | `seq.sndl` | `Seq`, `Eq`, `Ord`, `Show`, hashes |
 | `signals.sndl` | signals read from a list |
 | `text.sndl` | text and how values are shown |
