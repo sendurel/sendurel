@@ -11,6 +11,8 @@
 #   passes   the passes over the test programs
 #   run      the interpreter, growth, memory
 #   tool     the command line and the encoders
+#   docs     the examples of the pages alone, which
+#            `front` has too
 # With no part it runs all. The encoders need
 # llvm-mc. Exits with 1 when a check fails, after
 # all have run. Run from the root.
@@ -64,6 +66,11 @@ if in_part front; then
   # groups through the core
   run core sh compiler/core/scripts/check-core.sh --group cases
   run form-text sh compiler/form/scripts/check-text.sh
+fi
+
+if [ $part = docs ]; then
+  tool syntax out/p1/syntax
+  run syntax-docs sh compiler/syntax/scripts/check-docs.sh
 fi
 
 if in_part form; then
