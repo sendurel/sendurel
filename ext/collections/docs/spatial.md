@@ -47,7 +47,7 @@ pub data Near<T> = (
 - `D` is the number of coordinates, and part of the type. A point is a `List<Float>`.
 - A point of another size is a `bug`, and so is a coordinate that is a NaN.
 - Two points may lie at one place.
-- Distances are compared as squares. Points more than about 1e150 apart are all as far as each other.
+- Distances are compared as squares. Where the squares are past the largest `Float`, a search is done again with all lengths shorter.
 - Points are not removed. A `Quadtree` can do that.
 - A `Seq` given walks the points in the order they were added.
 
