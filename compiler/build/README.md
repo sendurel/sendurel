@@ -47,6 +47,7 @@ pub data Options = (
   release: Bool = false,
   ext: Str = "",
   keepObjects: Bool = false,
+  specialize: Bool = true,
 )
 ```
 
@@ -60,6 +61,7 @@ pub data Options = (
 - `testing` builds a runner of the test blocks of the input's files instead of `main`. A block the checker refuses is refused alone.
 - `notBuiltRun` makes what the program reaches and is not built a bug where it runs, instead of a reason to stop.
 - `keepObjects` leaves those objects beside the output, to look at them.
+- `specialize` makes a copy of a function marked `@specialize` for each set of types it is called with. Without it each call takes the function itself.
 - `bound` is the size of the cache in bytes past which it is pruned; 0 is none. `sizeOf` reads a size as `"2 GB"`.
 - `times` prints how long each part of the build took.
 - `run` says which laws a runner of tests tries, and how it generates values.
@@ -177,7 +179,7 @@ The cache also keeps the form of each module of the checker, in the binary form 
 <cache>/forms/<k0k1>/<key>
 ```
 
-The key of a module's forms is a hash of the compiler, the system, the manifests of the unit, and the answers of the interpreter to the known calls of its derives, and the text of every file of the module and of each module it reads: those it imports, again and again, those of its own package, and core. So a change to a file lowers again its module and the modules that read it, and no other. An entry also lists the modules its lowering reached, so the order of the modules is the one a full lowering gives. A name the lowering made unique by its number in the whole table, as `#<n>`, holds only while that module's first entry has the same number; the entry says so, and is not read otherwise. A module that calls `embed` is not kept. An entry is a few lines of text, then each form after a line `file <bytes>`. A form that is damaged, or of another version of the format, is not read, and its module is lowered again. `formBytes` and `formOf` are the only functions that know the format. The tool of `compiler/form` prints an entry as text, with `main print <entry>`.
+The key of a module's forms is a hash of the compiler, the system, the manifests of the unit, and the answers of the interpreter to the known calls of its derives, and the text of every file of the module and of each module it reads: those it imports, again and again, those of its own package, and core. So a change to a file lowers again its module and the modules that read it, and no other. An entry also lists the modules its lowering reached, so the order of the modules is the one a full lowering gives. A name the lowering made unique by its number in the whole table, as `#<n>`, holds only while that module's first entry has the same number; the entry says so, and is not read otherwise. A module that calls `embed` is not kept. An entry is a few lines of text, then each form after a line `file <bytes>`. The form of a copy of a function marked `@specialize` that the module calls follows a line `copy <bytes>`: each module that calls a copy keeps it, and the program takes one. A form that is damaged, or of another version of the format, is not read, and its module is lowered again. `formBytes` and `formOf` are the only functions that know the format. The tool of `compiler/form` prints an entry as text, with `main print <entry>`.
 
 ## The dependencies
 

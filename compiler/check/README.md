@@ -128,6 +128,7 @@ The first letter of a file says its subject.
 | `cvals` | values in types (V) |
 | `b*`, `localdef` | bodies (B): `bodies` runs the pass, `benv` has its state, `bexpr`, `bstmt`, `bcall`, `bdot`, `blambda`, `bflow` and `bpat` a form each, `bgoals` finds givens, `blookup` functions, `bcover` missing cases, and the others one rule or form each |
 | `ctree`, `cwalk` | the checked tree, and a walk over it |
+| `special` | the copies of the functions marked `@specialize`: a checked body written again for a set of types |
 | `d*` | code added at compile time (D): `dgen` adds it, `dshape`, `dexpand` and `dblock` work it out, `dask` asks the interpreter, `dneeds` finds its needs |
 | `notetype` | the record type of an annotation |
 | `cases`, `fixtures`, `examples`, `laws` | what a run of tests adds |

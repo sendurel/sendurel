@@ -556,6 +556,12 @@ fn f(): Bool =
 - An operator on two values of a number type, `Bool`, `Char` or `Str`, whose given is built in, is a primitive.
 - A comparison through a given uses the operation of `Ord` for it, `less`, `greater`, `atMost` or `atLeast`, so no operand is swapped. `!=` is `not` of `eq`.
 
+**A copy for a set of types.** For a function marked `@specialize`, the checked body is written again for each set of types a call names, before core is made: each type variable is replaced, each given is found again for the types, and a call of a marked function inside goes to its copy. Core lowers the copy as a function with no type variable, in a file of its own beside the file of the function. So its operators on number types are primitives, and its calls through a given are direct.
+
+- A module that calls a copy lowers it. Two modules that call the same copy lower the same file, and the program keeps one.
+- A copy is made only when every given in the body has an answer for the types. Otherwise the call goes to the function itself.
+- The interpreter and the tools of the compiler's libraries make no copies.
+
 **A type is a descriptor.** A function takes a hidden descriptor, `$type0`, `$type1`, for each type variable, after its givens. A call passes `%type(T)`. A case takes none. A descriptor of a type with parts holds the descriptors of its parts; inside a generic function, a type variable is the hidden parameter that holds it.
 
 **A move is marked.** A read that moves a unique value is `ELocal` with `moved` true.

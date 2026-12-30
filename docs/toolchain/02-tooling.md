@@ -162,6 +162,7 @@ These are for work on the toolchain itself:
 | Variable | Does |
 | --- | --- |
 | `SNDL_KEEP_OBJECTS` | Keeps the object files beside the program |
+| `SNDL_SPECIALIZE` | With `off`, makes no copy for a function marked `@specialize`, so each call takes the function itself |
 | `SNDL_NOT_BUILT` | With `run`, builds a program that reaches something native code does not have, which is then a bug where it runs |
 | `SNDL_LINKER` | With `lld`, links with an lld of the machine |
 | `SNDL_LLD` | Names that lld |

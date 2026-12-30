@@ -882,6 +882,10 @@ pub fn byteSize(s: Str): Int
 fn rotl(x: U32, n: U32): U32 =
   x << n | x >> (32 - n)
 
+@specialize      // a copy for each set of types
+fn larger<T>(a: T, b: T): T needs Ord<T> =
+  if a < b then b else a
+
 @total           // must end, or an error
 fn size<T>(t: Tree<T>): Int = ...
 

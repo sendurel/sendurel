@@ -192,6 +192,32 @@ fn rotl(x: U32, n: U32): U32 =
 - A function cannot carry both. That is a compile error.
 - There is no hint. With neither written, the compiler decides.
 
+**`@specialize` promises a copy.** A generic function has one body that serves every type: it takes its givens as hidden arguments and reaches each item through its type. With `@specialize`, a call whose types are known at compile time goes to a copy of the function written for those types.
+
+```
+@specialize
+fn dot<T>(a: List<T>, b: List<T>): T
+    needs Add<T, T => T>, Mul<T, T => T>,
+      IntLiteral<T> =
+  var s: T = 0
+  for i in 0..a.size
+    s = s + a[i] * b[i]
+  s
+
+dot([1.5, 2.0], [2.0, 4.0])  // dot<Float>
+dot([1, 2], [3, 4])          // dot<Int>
+```
+
+- There is one copy for each set of types, however many calls name it and whichever package they are in. A call from another package has a copy too.
+- In a copy a given is the given of the type, so `+` on two floats is the addition of the machine, as in a function written for `Float`.
+- It never changes what a program means. A program gives the same result with every `@specialize` removed.
+- The function itself stays. A call takes it where a type is not known: inside another generic function without the mark, and where a type variable of the caller is in the type.
+- A marked function that calls a marked function calls its copy.
+- A call also takes the function itself when a `const` parameter is among its type parameters, when a given of the call is one the caller was passed, and when a type is nested more than 8 types deep.
+- The mark is for a function with a body, at the top of a file or on a type name. On a function with no type parameter it does nothing.
+- Each copy is code in the program. The mark belongs on a small function that runs often, over numbers or the items of a list.
+- The interpreter runs the function itself.
+
 ## The limit of steps
 
 Compile-time code runs under a limit of steps. Passing it is a compile error, so a loop that never ends does not hang the build.

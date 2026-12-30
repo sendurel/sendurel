@@ -1,0 +1,652 @@
+// compiler/check/src/check/special.sndl
+// Copies of generic functions for their types. A
+// function marked `@specialize` gets a copy for
+// each set of types it is called with, when every
+// type is known at the call. The copy is the
+// checked body with the types put in for the type
+// variables, and each given answered as it is for
+// those types: the given the call passed for a
+// need, or the one the checker finds for what a
+// need brings. The lowering then reads the copy as
+// a function written for the types, with no hidden
+// parameter.
+//
+// A copy is an entry at the end of the table, after
+// every entry a declaration made. The checker never
+// reads one: it works on the table without them
+// (`plainDb`). A copy is asked for by the bodies of
+// a module (`specialized`), and by the body of
+// another copy, so a call in a copy reaches a copy
+// too. The function itself stays, for a call whose
+// types are not known.
+
+/// A copy: its entry, its checked body, the
+/// types put in for the type variables of the
+/// function, and the copies its body calls.
+pub data SpecBody = (entry: Int, body: CBody, tys: List<Ty>,
+                     uses: List<Int>)
+
+// What is kept while a body is read.
+data SpecSt = (
+  // the checker's context over the table without
+  // the copies, made when the first given is asked
+  bx: Option<BX> = None,
+  // the type variables of the function copied, and
+  // the types put in; none for a body of a module
+  names: List<Str> = [],
+  tys: List<Ty> = [],
+  // each need of the function copied, effects too,
+  // and what the call gave for each that is no
+  // effect
+  needs: List<Ty> = [],
+  given: List<CGiven> = [],
+  // the file of the body
+  fi: Int = -1,
+  // the copies the body calls
+  asks: List<Int> = [],
+  // a given of the body has no answer for the
+  // types: no copy is made
+  failed: Bool = false,
+  // the body is only tried: no copy is asked
+  probe: Bool = false,
+)
+
+/// The table without the copies: what the
+/// checker reads.
+pub fn plainDb(db: Db): Db =
+  if db.specFrom < 0 then db
+  else db with (entries: db.entries.take(db.specFrom))
+
+/// The functions marked `@specialize` that can
+/// have a copy: one with a body and a type
+/// variable, and no `const` parameter.
+pub fn markedFns(db: !Db): Set<Int> =
+  if db.specMarked is Some(s) then return s
+  var out: Set<Int> = Set([])
+  for (id, e) in db.entries.indexed
+    if e.what != WFn and e.what != WTypeFn then continue
+    if not e.annots.has("specialize") or not e.hasBody or e.builtin then
+      continue
+    if e.specOf >= 0 or e.annots.has("builtin") then continue
+    var plain = 0
+    var other = false
+    for v in e.tvars
+      if v.rest then continue
+      if v.isConst then other = true
+      plain += 1
+    if plain > 0 and not other then out .= add(id)
+  db.specMarked = Some(out)
+  out
+
+/// The bodies of a module with each call of a
+/// marked function, at types that are known,
+/// made a call of its copy; and the copies the
+/// module uses, with those they call, in the
+/// order they were asked. The entries of new
+/// copies are added to the table.
+pub fn specialized(db: !Db, outs: List<CFileOut>)
+    : (List<CFileOut>, List<SpecBody>) =
+  if not db.specialize then return (outs, [])
+  let marked = markedFns(!db)
+  if marked.isEmpty then return (outs, [])
+  var st = SpecSt()
+  var files: List<CFileOut> = []
+  for fo in outs
+    var bodies: List<CBody> = []
+    for b in fo.bodies
+      if not namesMarked(marked, b) then
+        bodies .= push(b)
+        continue
+      st.fi = fo.file
+      bodies .= push(spBody(!db, !st, b))
+    files .= push(CFileOut(fo.file, bodies))
+  var ids = st.asks
+  var i = 0
+  while i < ids.size
+    let id = ids[i]
+    i += 1
+    let c = db.specBodies.get(id) orelse continue
+    for k in c.uses
+      if not ids.has(k) then ids .= push(k)
+  var copies: List<SpecBody> = []
+  for id in ids
+    copies .= push(db.specBodies.get(id) orelse continue)
+  (files, copies)
+
+// ---- whether a body names a marked function ----
+
+fn namesMarked(marked: Set<Int>, b: CBody): Bool =
+  for p in b.params
+    if p.dflt is Some(d) then
+      if exprNames(marked, d) then return true
+  blockNames(marked, b.block)
+
+fn blockNames(marked: Set<Int>, b: CBlock): Bool =
+  for s in b.stmts
+    if partsName(marked, stmtParts(s)) then return true
+  false
+
+fn exprNames(marked: Set<Int>, x: CExpr): Bool =
+  if x.ref >= 0 and marked.has(x.ref) then return true
+  partsName(marked, exprParts(x))
+
+fn partsName(marked: Set<Int>, p: CParts): Bool =
+  for x in p.exprs
+    if exprNames(marked, x) then return true
+  for b in p.blocks
+    if blockNames(marked, b) then return true
+  false
+
+// ---- a copy ----
+
+// Whether a type names no type variable, no rest
+// and nothing that is not known.
+fn closedTy(t: Ty): Bool =
+  match t
+    YVar(_, _) => false
+    YHole => false
+    YNamed(_, args, _, row) => args.all(closedTy) and closedRow(row)
+    YTuple(items) => items.all(closedTy)
+    YFn(ps, r, row, _, _) => ps.all(closedTy) and closedTy(r) and closedRow(row)
+    YBlock(r, row, _, _) => closedTy(r) and closedRow(row)
+    YBorrow(i) => closedTy(i)
+    YSlice(i) => closedTy(i)
+    YInOut(i) => closedTy(i)
+    YBy(i, _) => closedTy(i)
+    YCon(_, _, args) => args.all(closedTy)
+    YOp(_, args) => args.all(closedTy)
+    _ => true
+
+// A type in the name of a copy. Two types never
+// give one text: a type has its module before it.
+// A type of core has none, as `List<Int>`; then a
+// type of a file with no package that has the name
+// of one of core starts with a dot.
+fn copyText(db: Db, t: Ty): Str =
+  match t
+    YNamed(ref, args, arrow, row) =>
+      let e = db.entries[ref]
+      let plain = e.module == 0 or db.mods[e.module].display == ""
+      if not plain or not rowEmpty(row) or (arrow > 0 and arrow < args.size)
+          or ownedInner(db, t) is Some(_) then
+        return tyText(db, t, true)
+      // as a program writes the two
+      var name = e.name
+      if e.module == 0 and name == "I64" then name = "Int"
+      if e.module == 0 and name == "F64" then name = "Float"
+      if e.module != 0 and db.entries.any(c => c.module == 0
+          and (c.name == e.name or e.name == "Int" or e.name == "Float")) then
+        name = "." + name
+      if args.isEmpty then return name
+      "{name}<{args.map(a => copyText(db, a)).join(", ")}>"
+    YTuple(items) => "(" + items.map(x => copyText(db, x)).join(", ") + ")"
+    _ => tyText(db, t, true)
+
+// The deepest type that has a copy: a type
+// inside a type counts one level.
+let maxDepth = 8
+
+// How deep the types inside a type go.
+fn tyDepth(t: Ty): Int =
+  var kids: List<Ty> = []
+  match t
+    YNamed(_, args, _, _) => kids = args
+    YTuple(items) => kids = items
+    YFn(ps, r, _, _, _) => kids = ps.push(r)
+    YBlock(r, _, _, _) => kids = [r]
+    YBorrow(i) => return tyDepth(i)
+    YSlice(i) => kids = [i]
+    YInOut(i) => return tyDepth(i)
+    YBy(i, _) => return tyDepth(i)
+    YCon(_, _, args) => kids = args
+    YOp(_, args) => kids = args
+    _ => ()
+  var d = 0
+  for k in kids
+    let x = tyDepth(k)
+    if x > d then d = x
+  d + 1
+
+fn closedRow(r: YRow): Bool =
+  if not r.rests.isEmpty or not r.exitRests.isEmpty
+      or not r.needRests.isEmpty then return false
+  for x in r.exits
+    if x.ty is Some(t) then
+      if not closedTy(t) then return false
+  r.needs.all(closedTy)
+
+// A type with each alias in it replaced, so that
+// two spellings of one type ask for one copy. A
+// name after `by` stays: it chooses the givens.
+fn plainTy(db: Db, t: Ty): Ty =
+  match t
+    YBy(i, n) => YBy(plainTy(db, i), n)
+    YNamed(ref, _, _, _) =>
+      // `expand` takes a name after `by` off: such
+      // an alias stays
+      let x = if db.entries[ref].what == WAlias and not hasBy(t) then
+          expand(db, t)
+        else t
+      match x
+        YNamed(r2, args, arrow, row) =>
+          YNamed(r2, args.map(a => plainTy(db, a)), arrow, row)
+        YTuple(items) => YTuple(items.map(a => plainTy(db, a)))
+        other => other
+    YTuple(items) => YTuple(items.map(a => plainTy(db, a)))
+    YBorrow(i) => YBorrow(plainTy(db, i))
+    YSlice(i) => YSlice(plainTy(db, i))
+    YInOut(i) => YInOut(plainTy(db, i))
+    _ => t
+
+// Whether a need is an effect, also by an alias.
+fn effectNeed(db: Db, t: Ty): Bool = isEffectTy(db, expand(db, t))
+
+fn isEffectGiven(db: Db, g: CGiven): Bool =
+  g.how == "effect" or effectNeed(db, g.goal)
+
+// Whether a goal is answered by a given of the
+// program or one the compiler builds, and so is
+// each need of that given.
+fn knownGiven(db: Db, g: CGiven): Bool =
+  if isEffectGiven(db, g) then return true
+  if g.given < 0 and g.how != "built in" then return false
+  g.subs.all(s => knownGiven(db, s))
+
+// The text a need and a goal are compared by: the
+// interface and its types, with no exits.
+fn needKey(db: Db, t: Ty): Str =
+  match t
+    YNamed(ref, args, arrow, _) =>
+      tyText(db, YNamed(ref, args, arrow, emptyRow()), false)
+    _ => tyText(db, t, false)
+
+// The checked body of a function, from the bodies
+// of its module.
+fn bodyOfEntry(db: !Db, id: Int): Option<CBody> =
+  let e = db.entries[id]
+  for fo in moduleBodies(!db, e.module)
+    if fo.file != e.file then continue
+    for b in fo.bodies
+      if b.entry == id then return Some(b)
+  None
+
+// The copy of a marked function for the types of
+// a call, made when it is first asked; -1 when
+// the function is not marked, a type or a given
+// of the call is not known, or a given of the
+// body has no answer for the types.
+fn copyFor(db: !Db, st: !SpecSt, ref: Int, tys: List<Ty>,
+           givens: List<CGiven>): Int =
+  if ref < 0 or not markedFns(!db).has(ref) then return -1
+  let e = db.entries[ref]
+  var names: List<Str> = []
+  for v in e.tvars
+    if not v.rest then names .= push(v.name)
+  if names.size != tys.size then return -1
+  var key = "{ref}"
+  var long = ""
+  for t in tys
+    if not closedTy(t) then return -1
+    let x = plainTy(db, t)
+    // a function that calls itself with a larger
+    // type each time would have no last copy
+    if tyDepth(x) > maxDepth then return -1
+    key = key + "|" + tyText(db, x, true, true)
+    long = long + (if long == "" then "" else ", ") + copyText(db, x)
+  if db.specs.has(key) then
+    let id = db.specs.get(key) orelse -1
+    if id >= 0 and not st.asks.has(id) then st.asks .= push(id)
+    return id
+  var gs: List<CGiven> = []
+  for g in givens
+    if isEffectGiven(db, g) then continue
+    // another call may know it: nothing is kept
+    if not knownGiven(db, g) then return -1
+    gs .= push(g)
+  let body = match bodyOfEntry(!db, ref)
+    Some(b) => b
+    None =>
+      db.specs = db.specs with [key: -1]
+      return -1
+  // the bodies of the module are checked now, so
+  // what the checker worked out for it is known
+  let all = e.row.needs + (db.worked.get(ref) orelse [])
+  var effects: List<Ty> = []
+  var plain = 0
+  for n in all
+    if effectNeed(db, n) then effects .= push(subst(n, names, tys))
+    else plain += 1
+  if plain != gs.size then
+    db.specs = db.specs with [key: -1]
+    return -1
+  // tried first: each given of the body must have an
+  // answer for the types
+  var p = SpecSt(st.bx, names, tys, all, gs, e.file, probe: true)
+  let _ = spBody(!db, !p, body)
+  st.bx = p.bx
+  if p.failed then
+    db.specs = db.specs with [key: -1]
+    return -1
+  let id = db.entries.size
+  if db.specFrom < 0 then db.specFrom = id
+  // each type with its module: the name must not
+  // depend on which other copies a build has made
+  let text = long
+  var ps: List<PInfo> = []
+  for q in e.params
+    ps .= push(q with (ty: subst(q.ty, names, tys)))
+  let row = substRow(e.row, names, tys) with (needs: effects)
+  db.entries .= push(e with (name: e.name + "<" + text + ">",
+    tvars: e.tvars.filter(v => v.rest), params: ps,
+    result: subst(e.result, names, tys), row: row,
+    annots: e.annots.filter(a => a != "specialize"),
+    specOf: ref, specText: "<" + text + ">"))
+  db.specs = db.specs with [key: id]
+  if db.exitsOf.has(ref) then
+    var ys: List<YExit> = []
+    for x in db.exitsOf.get(ref) orelse []
+      let t: Option<Ty> = if x.ty is Some(xt) then Some(subst(xt, names, tys))
+        else None
+      ys .= push(YExit(x.name, t))
+    db.exitsOf = db.exitsOf with [id: ys]
+  if db.xexits.has(ref) then
+    db.xexits = db.xexits with [id: db.xexits.get(ref) orelse []]
+  if db.xneeds.has(ref) then
+    db.xneeds = db.xneeds with [id: db.xneeds.get(ref) orelse []]
+  var s2 = SpecSt(p.bx, names, tys, all, gs, e.file)
+  let made = spBody(!db, !s2, body)
+  st.bx = s2.bx
+  db.specBodies = db.specBodies with [id: SpecBody(id,
+    made with (entry: id), tys, s2.asks)]
+  if not st.asks.has(id) then st.asks .= push(id)
+  id
+
+// ---- the givens of a copy ----
+
+fn spTy(st: SpecSt, t: Ty): Ty =
+  if st.names.isEmpty then t else subst(t, st.names, st.tys)
+
+fn spTys(st: SpecSt, ts: List<Ty>): List<Ty> =
+  if st.names.isEmpty then return ts
+  var out: List<Ty> = []
+  for t in ts
+    out .= push(subst(t, st.names, st.tys))
+  out
+
+fn spRow(st: SpecSt, r: YRow): YRow =
+  if st.names.isEmpty then r else substRow(r, st.names, st.tys)
+
+// The given the checker finds for a goal whose
+// types are all known: what a need of the function
+// brings, as `Eq<Int>` for `needs Ord<T>`.
+fn spSolve(db: !Db, st: !SpecSt, goal: Ty): CGiven =
+  let bx = match st.bx
+    Some(b) => b
+    None =>
+      var plain = plainDb(db)
+      let b = makeBX(!plain)
+      st.bx = Some(b)
+      b
+  let fi = if st.fi < 0 then 0 else st.fi
+  var ev = newEnv(fi, bx.db.files[fi].module, [:], [:])
+  let r = solveGoal(bx, !ev, goal, 0, false, 0)
+  if not knownGiven(db, r) then st.failed = true
+  r
+
+// A given of the body, for the types of the copy.
+fn spGiven(db: !Db, st: !SpecSt, g: CGiven): CGiven =
+  if st.names.isEmpty then return g
+  let goal = spTy(st, g.goal)
+  if g.given >= 0 or g.how == "built in" then
+    var subs: List<CGiven> = []
+    for s in g.subs
+      subs .= push(spGiven(!db, !st, s))
+    return g with (goal: goal, subs: subs, tys: spTys(st, g.tys))
+  if g.how.startsWith("needs #") then
+    let k = parseInt(g.how[7..]) orelse -1
+    if k < 0 or k >= st.needs.size then
+      st.failed = true
+      return g
+    if needKey(db, st.needs[k]) != needKey(db, g.goal) then
+      return spSolve(!db, !st, goal)
+    var j = 0
+    for i in 0..k
+      if not effectNeed(db, st.needs[i]) then j += 1
+    if j >= st.given.size then
+      st.failed = true
+      return g
+    return st.given[j]
+  if g.how == "worked out" then
+    let want = needKey(db, g.goal)
+    var j = 0
+    for n in st.needs
+      if effectNeed(db, n) then continue
+      if needKey(db, n) == want and j < st.given.size then return st.given[j]
+      j += 1
+    st.failed = true
+    return g
+  // a need of a clause around, an effect, or a goal
+  // with no answer
+  g with (goal: goal)
+
+fn spGivens(db: !Db, st: !SpecSt, gs: List<CGiven>): List<CGiven> =
+  if st.names.isEmpty then return gs
+  var out: List<CGiven> = []
+  for g in gs
+    out .= push(spGiven(!db, !st, g))
+  out
+
+// ---- the checked tree, with the types put in ----
+
+fn spBody(db: !Db, st: !SpecSt, b: CBody): CBody =
+  var ps: List<CParam> = []
+  for p in b.params
+    ps .= push(spParam(!db, !st, p))
+  b with (params: ps, block: spBlock(!db, !st, b.block))
+
+fn spBlock(db: !Db, st: !SpecSt, b: CBlock): CBlock =
+  var ss: List<CStmt> = []
+  for s in b.stmts
+    ss .= push(spStmt(!db, !st, s))
+  CBlock(b.range, ss, spTy(st, b.ty))
+
+fn spBlocks(db: !Db, st: !SpecSt, bs: List<CBlock>): List<CBlock> =
+  var out: List<CBlock> = []
+  for b in bs
+    out .= push(spBlock(!db, !st, b))
+  out
+
+fn spOptB(db: !Db, st: !SpecSt, b: Option<CBlock>): Option<CBlock> =
+  if b is Some(x) then Some(spBlock(!db, !st, x)) else None
+
+fn spOpt(db: !Db, st: !SpecSt, c: Option<CExpr>): Option<CExpr> =
+  if c is Some(x) then Some(spExpr(!db, !st, x)) else None
+
+fn spOptP(db: !Db, st: !SpecSt, p: Option<CPat>): Option<CPat> =
+  if p is Some(x) then Some(spPat(!db, !st, x)) else None
+
+fn spAll(db: !Db, st: !SpecSt, xs: List<CExpr>): List<CExpr> =
+  var out: List<CExpr> = []
+  for x in xs
+    out .= push(spExpr(!db, !st, x))
+  out
+
+fn spParam(db: !Db, st: !SpecSt, p: CParam): CParam =
+  p with (ty: spTy(st, p.ty), pat: spOptP(!db, !st, p.pat),
+    dflt: spOpt(!db, !st, p.dflt), goals: spTys(st, p.goals))
+
+fn spParams(db: !Db, st: !SpecSt, ps: List<CParam>): List<CParam> =
+  var out: List<CParam> = []
+  for p in ps
+    out .= push(spParam(!db, !st, p))
+  out
+
+fn spClause(db: !Db, st: !SpecSt, c: CClause): CClause =
+  // a type variable of the clause's own with the
+  // name of one of the function's hides it
+  for n in c.own
+    if st.names.has(n) then st.failed = true
+  var hidden: List<(Str, Ty)> = []
+  for (n, t) in c.hidden
+    hidden .= push((n, spTy(st, t)))
+  c with (params: spParams(!db, !st, c.params),
+    body: spBlock(!db, !st, c.body), hidden: hidden)
+
+fn spClauses(db: !Db, st: !SpecSt, cs: List<CClause>): List<CClause> =
+  var out: List<CClause> = []
+  for c in cs
+    out .= push(spClause(!db, !st, c))
+  out
+
+fn spOn(db: !Db, st: !SpecSt, c: COn): COn =
+  c with (pat: spOptP(!db, !st, c.pat), body: spBlock(!db, !st, c.body))
+
+fn spOns(db: !Db, st: !SpecSt, cs: List<COn>): List<COn> =
+  var out: List<COn> = []
+  for c in cs
+    out .= push(spOn(!db, !st, c))
+  out
+
+fn spStmt(db: !Db, st: !SpecSt, s: CStmt): CStmt =
+  let k = match s.kind
+    SKExpr(v) => SKExpr(spExpr(!db, !st, v))
+    SKLet(p, v) =>
+      let p2 = spPat(!db, !st, p)
+      SKLet(p2, spExpr(!db, !st, v))
+    SKVar(n, t, v) => SKVar(n, spTy(st, t), spExpr(!db, !st, v))
+    SKAssign(op, t, v) =>
+      let t2 = spExpr(!db, !st, t)
+      SKAssign(op, t2, spExpr(!db, !st, v))
+    SKFn(n, ps, b) =>
+      let ps2 = spParams(!db, !st, ps)
+      SKFn(n, ps2, spBlock(!db, !st, b))
+    SKForm(w, parts, bs) =>
+      let parts2 = spAll(!db, !st, parts)
+      SKForm(w, parts2, spBlocks(!db, !st, bs))
+    SKUse(p, v) =>
+      let p2 = spPat(!db, !st, p)
+      SKUse(p2, spExpr(!db, !st, v))
+    SKWith(t, p, b) =>
+      let p2 = spExpr(!db, !st, p)
+      SKWith(spTy(st, t), p2, spOptB(!db, !st, b))
+    SKClause(c) => SKClause(spClause(!db, !st, c))
+    SKOn(c) => SKOn(spOn(!db, !st, c))
+    SKHole => SKHole
+  CStmt(s.range, k)
+
+fn spExpr(db: !Db, st: !SpecSt, c: CExpr): CExpr =
+  let k = match c.kind
+    KText(ps, xs, ss, gs) =>
+      let xs2 = spAll(!db, !st, xs)
+      KText(ps, xs2, ss, spGivens(!db, !st, gs))
+    KTuple(xs) => KTuple(spAll(!db, !st, xs))
+    KList(xs) => KList(spAll(!db, !st, xs))
+    KMap(xs) => KMap(spAll(!db, !st, xs))
+    KPair(a, b) =>
+      let a2 = spExpr(!db, !st, a)
+      KPair(a2, spExpr(!db, !st, b))
+    KCall(callee, args, ps) =>
+      let f2 = spOpt(!db, !st, callee)
+      KCall(f2, spAll(!db, !st, args), ps)
+    KField(r, n) => KField(spExpr(!db, !st, r), n)
+    KIndex(r, i) =>
+      let r2 = spExpr(!db, !st, r)
+      KIndex(r2, spExpr(!db, !st, i))
+    KOp(op, xs) => KOp(op, spAll(!db, !st, xs))
+    KLambda(ps, b, br) =>
+      let ps2 = spParams(!db, !st, ps)
+      KLambda(ps2, spBlock(!db, !st, b), br)
+    KIf(cnd, t, e) =>
+      let c2 = spExpr(!db, !st, cnd)
+      let t2 = spBlock(!db, !st, t)
+      KIf(c2, t2, spOpt(!db, !st, e))
+    KMatch(s, arms) =>
+      let s2 = spExpr(!db, !st, s)
+      var as2: List<CArm> = []
+      for a in arms
+        let p2 = spPat(!db, !st, a.pat)
+        let g2 = spOpt(!db, !st, a.guard)
+        as2 .= push(CArm(a.range, p2, g2, spBlock(!db, !st, a.body)))
+      KMatch(s2, as2)
+    KFor(p, it, b) =>
+      let p2 = spPat(!db, !st, p)
+      let it2 = spExpr(!db, !st, it)
+      KFor(p2, it2, spBlock(!db, !st, b))
+    KWhile(cnd, b) =>
+      let c2 = spExpr(!db, !st, cnd)
+      KWhile(c2, spBlock(!db, !st, b))
+    KLoop(b) => KLoop(spBlock(!db, !st, b))
+    KJump(w, v) => KJump(w, spOpt(!db, !st, v))
+    KBlock(b) => KBlock(spBlock(!db, !st, b))
+    KIs(s, p) =>
+      let s2 = spExpr(!db, !st, s)
+      KIs(s2, spPat(!db, !st, p))
+    KForm(w, parts, bs) =>
+      let parts2 = spAll(!db, !st, parts)
+      KForm(w, parts2, spBlocks(!db, !st, bs))
+    KOrElse(s, f) =>
+      let s2 = spExpr(!db, !st, s)
+      KOrElse(s2, spExpr(!db, !st, f))
+    KSelect(arms) =>
+      var as3: List<CSelectArm> = []
+      for a in arms
+        let op2 = spExpr(!db, !st, a.op)
+        let f2 = spOpt(!db, !st, a.fallback)
+        let g2 = spOpt(!db, !st, a.guard)
+        let p2 = spOptP(!db, !st, a.pat)
+        as3 .= push(CSelectArm(a.range, a.word, op2, f2, g2, p2,
+          spBlock(!db, !st, a.body)))
+      KSelect(as3)
+    KOn(s, cs) =>
+      let s2 = spExpr(!db, !st, s)
+      KOn(s2, spOns(!db, !st, cs))
+    KHandle(s, ops, d, ons) =>
+      let s2 = spExpr(!db, !st, s)
+      let ops2 = spClauses(!db, !st, ops)
+      let d2: Option<COn> = if d is Some(x) then Some(spOn(!db, !st, x))
+        else None
+      KHandle(s2, ops2, d2, spOns(!db, !st, ons))
+    KUpdate(r, ns, vs) =>
+      let r2 = spExpr(!db, !st, r)
+      KUpdate(r2, ns, spAll(!db, !st, vs))
+    other => other
+  var ds = c.defaults
+  if not st.names.isEmpty and not ds.isEmpty then
+    ds = []
+    for d in c.defaults
+      ds .= push(d with (givens: spGivens(!db, !st, d.givens)))
+  var out = c with (ty: spTy(st, c.ty), kind: k, tys: spTys(st, c.tys),
+    givens: spGivens(!db, !st, c.givens), defaults: ds,
+    exits: spRow(st, c.exits))
+  if st.probe or out.ref < 0 then return out
+  // a call of a marked function, or one as a value
+  let named = match k
+    KCall(callee, _, _) => callee is None
+    KEntry(_) => true
+    _ => false
+  if not named then return out
+  let id = copyFor(!db, !st, out.ref, out.tys, out.givens)
+  if id < 0 then return out
+  var gs: List<CGiven> = []
+  for g in out.givens
+    if isEffectGiven(db, g) then gs .= push(g)
+  out with (ref: id, tys: [], givens: gs)
+
+fn spPats(db: !Db, st: !SpecSt, ps: List<CPat>): List<CPat> =
+  var out: List<CPat> = []
+  for p in ps
+    out .= push(spPat(!db, !st, p))
+  out
+
+fn spPat(db: !Db, st: !SpecSt, p: CPat): CPat =
+  let k = match p.kind
+    PKCase(xs) => PKCase(spPats(!db, !st, xs))
+    PKTuple(xs) => PKTuple(spPats(!db, !st, xs))
+    PKList(xs) => PKList(spPats(!db, !st, xs))
+    PKField(n, x) => PKField(n, spPat(!db, !st, x))
+    PKCall(c, x) =>
+      let c2 = spExpr(!db, !st, c)
+      PKCall(c2, spPat(!db, !st, x))
+    PKOther(w, xs) => PKOther(w, spPats(!db, !st, xs))
+    other => other
+  p with (ty: spTy(st, p.ty), kind: k, givens: spGivens(!db, !st, p.givens))

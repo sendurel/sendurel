@@ -277,6 +277,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1260 | `pack_with_rest.sndl` | A pack beside a rest keeps the exits and needs |
 | T-037 | `propagation.sndl` | An exit that passes through two callers untouched |
 | T-044 | `railway.sndl` | Four steps with exits, handled once at the end |
+| T-1418 | `specialize.sndl` | A function marked `@specialize` gives what the function without the mark gives: over numbers and a type of the program, with a list changed in place, a call of itself, a function value, a default, an exit, a call from generic code and the function as a value |
 | T-903 | `supervise_statement.sndl` | `supervise` as a statement, with a restart and with a last value |
 | T-266 | `supervise_value.sndl` | `supervise` as a value, the `Bug` it hands over, `restart`, and cleanup before the clause |
 | T-1261 | `supervise_ways_out.sndl` | The clause of `supervise` leaves by a `return` or an exit, and what a failed attempt wrote stays |
@@ -597,6 +598,12 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 | Id | File | What it shows |
 | --- | --- | --- |
 | T-056 | `import_wins/` | An imported function for a type is chosen over one in the module of the type |
+
+### `functions`
+
+| Id | File | What it shows |
+| --- | --- | --- |
+| T-1419 | `specialize_library/` | A function marked `@specialize` of a library, called from two modules of a program |
 
 ### `modules`
 
