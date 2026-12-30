@@ -1,0 +1,250 @@
+// ext/collections/src/collections/caches/shared/shared.sndl
+// An LRU cache that several tasks use at once.
+//
+// One `Shared` cell holds the cache and the
+// values that are being computed. A block of
+// the caller never runs inside a change of the
+// cell, since it may wait.
+
+import std/collections { LruCache }
+import std/sync { Latch, latch, set, wait }
+
+/// An LRU cache that several tasks may use, on
+/// one thread or on many. It is a handle: every
+/// copy of it is the same cache, so a change
+/// through one is seen through the others.
+///
+/// @param(K) The type of the keys.
+/// @param(V) The type of the values.
+pub opaque data SharedLru<K, V> = SharedLru(
+  cell: Shared<State<K, V>>)
+
+data State<K, V> = (
+  cache: LruCache<K, V>,
+  flights: List<Flight<K, V>>)
+
+// a value that a task is computing: `out` gets
+// it, and `done` is set when the task ends
+data Flight<K, V> = (
+  key: K,
+  done: Latch,
+  out: Shared<Option<V>>)
+
+// what a task that wants a value does next
+data Next<K, V> =
+  | Have(v: V)
+  | Wait(f: Flight<K, V>)
+  | Compute(f: Flight<K, V>)
+
+/// An empty cache for several tasks. A capacity
+/// below 1 is a `bug`.
+///
+/// @param(K) The type of the keys.
+/// @param(V) The type of the values.
+/// @param(capacity) The most entries it holds.
+/// @returns The handle of the cache.
+pub fn SharedLru.empty<K, V>(capacity: Int)
+    : SharedLru<K, V> =
+  SharedLru(Shared(State(
+    LruCache.empty<K, V>(capacity), [])))
+
+// Each change below is written in its call of
+// `update`. A function given to a helper that
+// calls it there would get a copy of the cache.
+
+// the cache after a lookup, and what it found
+fn looked<K, V>(c: LruCache<K, V>, k: K)
+    : (LruCache<K, V>, Option<V>) =
+  var now = c
+  let v = now.get(k)
+    on none => return (now, None)
+  (now, Some(v))
+
+/// The value of a key. The entry is the newest
+/// after it.
+///
+/// @param(K) The type of the keys.
+/// @param(V) The type of the values.
+/// @param(c) The cache.
+/// @param(k) The key.
+/// @returns The value.
+/// @exit(none) The key is not in the cache.
+/// @needs(Hash) Hashes the key.
+/// @needs(Eq) Compares the keys.
+pub fn get<K, V>(c: SharedLru<K, V>, k: K): V
+    | none needs Hash<K>, Eq<K> =
+  c.lookup(k).get
+
+// one lookup, as one change of the cell
+fn lookup<K, V>(c: SharedLru<K, V>, k: K)
+    : Option<V> =
+  var out: Option<V> = None
+  c.cell.update { s =>
+    let State(cache, flights) = s
+    let (now, v) = looked(cache, k)
+    out = v
+    State(now, flights)
+  }
+  out
+
+/// Stores a value under a key. When the cache
+/// is full and the key is new, the oldest entry
+/// is dropped.
+///
+/// @param(K) The type of the keys.
+/// @param(V) The type of the values.
+/// @param(c) The cache.
+/// @param(k) The key.
+/// @param(v) The value.
+/// @needs(Hash) Hashes the key.
+/// @needs(Eq) Compares the keys.
+pub fn put<K, V>(c: SharedLru<K, V>, k: K, v: V)
+    needs Hash<K>, Eq<K> =
+  c.cell.update { s =>
+    let State(cache, flights) = s
+    State(cache.put(k, v), flights)
+  }
+
+/// Drops a key. A key that is not there changes
+/// nothing.
+///
+/// @param(K) The type of the keys.
+/// @param(V) The type of the values.
+/// @param(c) The cache.
+/// @param(k) The key.
+/// @needs(Hash) Hashes the key.
+/// @needs(Eq) Compares the keys.
+pub fn remove<K, V>(c: SharedLru<K, V>, k: K)
+    needs Hash<K>, Eq<K> =
+  c.cell.update { s =>
+    let State(cache, flights) = s
+    State(cache.remove(k), flights)
+  }
+
+/// The cache as a plain value, as it is now. It
+/// does not change with the shared one.
+///
+/// @param(K) The type of the keys.
+/// @param(V) The type of the values.
+/// @param(c) The cache.
+/// @returns The cache as a value.
+pub fn snapshot<K, V>(c: SharedLru<K, V>)
+    : LruCache<K, V> =
+  c.cell.read(s => s.cache)
+
+/// The value of a key, or the value of a block,
+/// which is stored then. Tasks that ask for one
+/// key at the same time may each run their
+/// block, and the first value to be stored is
+/// the one that all of them get.
+///
+/// @param(K) The type of the keys.
+/// @param(V) The type of the values.
+/// @param(R) A rest, for the exits and needs
+/// of the block.
+/// @param(c) The cache.
+/// @param(k) The key.
+/// @param(body) Computes the value. It may wait.
+/// @returns The value of the key.
+/// @needs(Hash) Hashes the key.
+/// @needs(Eq) Compares the keys.
+pub fn getOrCompute<K, V, ..R>(
+    c: SharedLru<K, V>, k: K,
+    body: {V ..R}): V ..R
+    needs Hash<K>, Eq<K> =
+  let found = c.lookup(k)
+  if found is Some(v) then return v
+  let mine = body()
+  var first = mine
+  c.cell.update { s =>
+    let State(cache, flights) = s
+    let (now, other) = looked(cache, k)
+    match other
+      Some(v) =>
+        first = v
+        State(now, flights)
+      None => State(now.put(k, mine), flights)
+  }
+  first
+
+/// The value of a key, or the value of a block,
+/// which is stored then. Tasks that ask for one
+/// key at the same time wait for the first, and
+/// get its value. When its block ends with an
+/// exit, a bug or a cancel, one of those that
+/// wait runs its own block. A block that asks
+/// for its own key waits for itself.
+///
+/// @param(K) The type of the keys.
+/// @param(V) The type of the values.
+/// @param(R) A rest, for the exits and needs
+/// of the block.
+/// @param(c) The cache.
+/// @param(k) The key.
+/// @param(body) Computes the value. It may wait.
+/// @returns The value of the key.
+/// @needs(Hash) Hashes the key.
+/// @needs(Eq) Compares the keys.
+/// @needs(Async) Waits for another task.
+pub fn getOrComputeOnce<K, V, ..R>(
+    c: SharedLru<K, V>, k: K,
+    body: {V ..R}): V ..R
+    needs Hash<K>, Eq<K>, Async =
+  loop
+    let found = c.lookup(k)
+    if found is Some(v) then return v
+    match next(c, k)
+      Have(v) => return v
+      Wait(f) =>
+        f.done.wait()
+        // the value itself, for the cache may
+        // have dropped the entry by now
+        if f.out.value is Some(v) then return v
+      Compute(f) =>
+        // runs also after an exit, a bug and a
+        // cancel, so nobody waits for ever
+        defer {
+          c.landed(f)
+          f.done.set()
+        }
+        let v = body()
+        f.out.update(_ => Some(v))
+        c.put(k, v)
+        return v
+
+// looks for the key, then for a task that is at
+// it, and else enters this task as the one: all
+// in one change of the cell
+fn next<K, V>(c: SharedLru<K, V>, k: K)
+    : Next<K, V> =
+  let mine: Flight<K, V> =
+    Flight(k, latch(), Shared(None))
+  var out: Next<K, V> = Compute(mine)
+  c.cell.update { s =>
+    let State(cache, flights) = s
+    let other = flightOf(flights, k)
+    let there = toOption { cache.peek(k) }
+    if there is Some(v) then
+      out = Have(v)
+      State(cache, flights)
+    else if other is Some(f) then
+      out = Wait(f)
+      State(cache, flights)
+    else State(cache, flights.push(mine))
+  }
+  out
+
+fn flightOf<K, V>(fs: List<Flight<K, V>>, k: K)
+    : Option<Flight<K, V>> =
+  for f in fs
+    if f.key == k then return Some(f)
+  None
+
+// the state without a flight
+fn landed<K, V>(c: SharedLru<K, V>,
+                f: Flight<K, V>) =
+  c.cell.update { s =>
+    let State(cache, flights) = s
+    State(cache,
+      flights.filter(o => o.key != f.key))
+  }
