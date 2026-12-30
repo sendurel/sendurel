@@ -11,6 +11,8 @@ Every page says what is true of this version. The syntax may still change before
 | [Overview](overview.md) | What the language is, its goals, and the four mechanisms it is built on |
 | [Getting started](getting-started.md) | Install, a first program, a test, a second package |
 | [Guide](guide.md) | Packages from git, the extended packages, a release build, threads, files, C libraries, every command |
+| [Confusing messages, explained](messages.md) | The messages of the checker that are hard to follow, each with a program that gets it and the repair |
+| [Fast code with much state](fast-state.md) | Which form of a program with large tables and many counters is fast, and how to find a slow line |
 | [Release notes of 0.1](release-notes/0.1.md) | The main features of the first version, and what it does not have yet |
 
 ## 2. The language
