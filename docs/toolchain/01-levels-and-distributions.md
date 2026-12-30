@@ -62,7 +62,7 @@ The runtime has no public interface. Programs use it through core.
 | Package | Contents |
 | --- | --- |
 | `archive` | Zip and tar, safe unpacking, an archive as a provider of `Fs` |
-| `compress` | Deflate, zlib and gzip, at once and as streams |
+| `compress` | Deflate, zlib and gzip, and reading Zstandard, at once and as streams |
 | `configuration` | Settings joined from files, the environment and arguments |
 | `csv` | Rows of text fields |
 | `fs` | Files, directories, links and paths |

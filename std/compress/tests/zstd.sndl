@@ -1,0 +1,279 @@
+// std/compress/tests/zstd.sndl
+// Data made by the tool zstd 1.5.5, and frames
+// written by hand for what it never makes.
+// scripts/make-data.sh makes the files.
+
+import std/compress
+import std/compress { CompressError, Level, Unpacker }
+import std/compress.zstd as zstd
+import std/io
+import std/io { IoError }
+
+let wordsFile: Bytes = embed("data/words.zst")
+let blocksFile: Bytes = embed("data/blocks.zst")
+let farFile: Bytes = embed("data/far.zst")
+let storedFile: Bytes = embed("data/stored.zst")
+
+let hello = b"hello hello hello hello\n"
+
+// printf 'hello hello hello hello\n' | zstd --check
+let packed = b"\x28\xB5\x2F\xFD\x04\x58\x6D\x00\x00\x38\x68\x65\x6C\x6C\x6F"
+  + b"\x20\x0A\x01\x00\x99\x4B\x11\xA8\x7C\x2E\xA8"
+
+// printf '' | zstd --check
+let nothing = b"\x28\xB5\x2F\xFD\x24\x00\x01\x00\x00\x99\xE9\xD8\x51"
+
+let names = [
+  "the", "of", "and", "to", "in", "is", "that",
+  "for", "it", "as", "was", "with", "be", "by",
+  "on", "not", "he", "his", "but", "at", "are",
+  "this", "have", "from", "or", "had", "an",
+  "they", "which", "one"]
+
+// the texts of scripts/make-data.sh
+fn words(n: Int): Bytes =
+  var out: List<Str> = []
+  var x = 12345
+  for _ in 0..n
+    x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+    let i = (x >> 16) & (x >> 21) & 31
+    out = out + [names[if i < 30 then i else 0]]
+  out.join(" ").bytes
+
+fn far(): Bytes =
+  let part = words(600)
+  var out = b""
+  for i in 0..4
+    out = out + part + Bytes.repeat(0, 140000 + i)
+  out + part
+
+// a frame with a window of 2 MiB and no size,
+// from blocks
+let mark = b"\x28\xB5\x2F\xFD"
+fn frame(..blocks: Bytes): Bytes =
+  var out = mark + b"\x00\x58"
+  for b in blocks
+    out = out + b
+  out
+
+fn block(kind: Int, data: Bytes, size: Int = -1,
+         last: Bool = false): Bytes =
+  let n = if size < 0 then data.size else size
+  let head = (n << 3) | (kind << 1) | (if last then 1 else 0)
+  Bytes((0..3).map(i => ((head >> (8 * i)) & 255).toU8)) + data
+
+fn reason(data: Bytes): Str =
+  let r = capture { zstd.unpack(data, limit: 1 << 20) }
+  match r
+    Done(b) => "{b.size} bytes"
+    Bad(e) => compress.text(e)
+
+test "the tool's own output unpacks" {
+  assert zstd.unpack(packed) == hello
+  assert zstd.unpack(nothing) == b""
+  assert zstd.unpack(wordsFile) == words(6000)
+}
+
+test "blocks that use the tables of the block before" {
+  assert zstd.unpack(blocksFile) == words(6000)
+}
+
+test "matches from further back than a block" {
+  assert zstd.unpack(farFile) == far()
+}
+
+test "bytes that were stored" {
+  let whole = wordsFile[0..300]
+  assert zstd.unpack(storedFile) == whole.drop(93)
+}
+
+test "frames that follow one another are joined" {
+  let skipped = b"\x5A\x2A\x4D\x18\x03\x00\x00\x00xyz"
+  let all = skipped + packed + skipped + nothing + packed
+  assert zstd.unpack(all) == hello + hello
+  assert zstd.unpack(skipped) == b""
+}
+
+test "each kind of block, and tables of one symbol" {
+  let data = frame(
+    block(1, b"x", size: 5),
+    // five stored literals, then one sequence:
+    // two literals, and seven bytes from two back
+    block(2, b"\x28abcde\x01\x54\x02\x02\x04\x05"),
+    // four literals of one byte, and the same
+    // tables again: seven bytes from three back
+    block(2, b"\x21y\x01\xFC\x06"),
+    block(0, b"end", last: true))
+  assert zstd.unpack(data) == b"xxxxxababababacdeyyeyyeyyeyyend"
+}
+
+test "a block with no sequences, in both spellings" {
+  let one = block(2, b"\x18abc\x00")
+  let two = block(2, b"\x18abc\x80\x00", last: true)
+  assert zstd.unpack(frame(one, two)) == b"abcabc"
+}
+
+test "a reader gives at most what it is asked for" {
+  let u = zstd.reader(io.reader(blocksFile))
+  let want = words(6000)
+
+  let first = u.read(7)
+  let second = u.read(100)
+  let rest = compress.readAll(&u)
+
+  assert first == want[0..7]
+  assert second.size == 100
+  assert first + second + rest == want
+}
+
+test "a limit stops data that unpacks to too much" {
+  // 128 KiB for each four bytes
+  var bomb = mark + b"\x00\x58"
+  for _ in 0..100
+    bomb = bomb + block(1, b"a", size: 131072)
+  assert capture { zstd.unpack(bomb, limit: 1_000_000) }
+    is Bad(TooLarge(1_000_000))
+  assert capture { zstd.unpack(packed, limit: 23) }
+    is Bad(TooLarge(23))
+  assert zstd.unpack(packed, limit: 24) == hello
+  // the limit is for all frames
+  assert capture { zstd.unpack(packed + packed, limit: 40) }
+    is Bad(TooLarge(40))
+}
+
+test "a size above the limit is refused before a block" {
+  let u = zstd.reader(io.reader(
+    mark + b"\xA0\x00\x00\x00\x40"), limit: 1000)
+  assert capture { u.read(1) } is Bad(TooLarge(1000))
+}
+
+test "data cut short is truncated, at every length" {
+  for n in 0..packed.size
+    assert capture { zstd.unpack(packed[0..n]) } is Bad(Truncated)
+  for n in (0..wordsFile.size).by(97)
+    assert capture { zstd.unpack(wordsFile[0..n]) }
+      is Bad(Truncated)
+}
+
+test "a wrong check at the end is found" {
+  var z = packed
+  z[z.size - 1] = (z[z.size - 1].toInt ^ 1).toU8
+  assert capture { zstd.unpack(z) } is Bad(Checksum)
+}
+
+test "a changed byte never gives other bytes" {
+  // the check finds what the format does not
+  for i in 4..packed.size
+    for bit in 0..8
+      var z = packed
+      z[i] = (z[i].toInt ^ (1 << bit)).toU8
+      let r = capture { zstd.unpack(z, limit: 1 << 20) }
+      assert r is Bad(_) or r is Done(hello)
+  // the window's size, before byte 6, may change
+  for i in (6..wordsFile.size).by(61)
+    var z = wordsFile
+    z[i] = (z[i].toInt ^ 16).toU8
+    assert capture { zstd.unpack(z, limit: 1 << 20) } is Bad(_)
+}
+
+test "what a header may not say" {
+  assert reason(b"plain text") == "not Zstandard data"
+  assert reason(packed + b"tail")
+    == "bytes after the last Zstandard frame"
+  assert reason(mark + b"\x08\x58")
+    == "a Zstandard flag that does not exist"
+  assert reason(mark + b"\x01\x58\x07")
+    == "Zstandard data that needs a dictionary"
+  // an id of 0 is no dictionary
+  assert reason(mark + b"\x01\x58\x00"
+    + block(0, b"a", last: true)) == "1 bytes"
+  assert reason(mark + b"\xE0" + Bytes.repeat(0xFF, 8))
+    == "a size that is no size"
+}
+
+test "a window above 128 MiB is refused" {
+  let one = block(0, b"a", last: true)
+  assert zstd.unpack(mark + b"\x00\x88" + one) == b"a"
+  assert reason(mark + b"\x00\x89" + one)
+    == "a window of more than 128 MiB"
+  assert reason(mark + b"\x00\xFF" + one)
+    == "a window of more than 128 MiB"
+}
+
+test "what a block may not say" {
+  let last = b"\x54\x02\x02\x04"
+  fn one(data: Bytes): Str =
+    reason(frame(block(2, data, last: true)))
+  assert reason(frame(block(3, b"a")))
+    == "a block of a kind that does not exist"
+  assert reason(frame(block(1, b"a", size: 131073)))
+    == "a block that is too large"
+  // seven bytes from two back, after one byte
+  assert reason(frame(block(2,
+    b"\x28abcde\x01\x54\x01\x02\x04\x05", last: true)))
+    == "a distance before the start of the data"
+  assert one(b"\x28abcde\x01" + last + b"\x00")
+    == "packed bits with no end mark"
+  assert one(b"\x28abcde\x01" + last + b"\x0B")
+    == "sequences with bits left over"
+  assert one(b"\x28abcde\x01" + last + b"\x02")
+    == "sequences that are cut short"
+  assert one(b"\x08a\x01" + last + b"\x05")
+    == "sequences with more literals than there are"
+  assert one(b"\x08a\x01\xFC\x01")
+    == "a table that repeats none"
+  assert one(b"\x13\x00\x00\x00")
+    == "literals with no Huffman code before them"
+  assert one(b"\x28abcde\x01\x57")
+    == "a table of a kind that does not exist"
+  assert one(b"\x28abcde\x00\x00")
+    == "bytes after a block with no sequences"
+  // two bytes of literals from the third repeat
+  // offset less one, which is zero
+  assert one(b"\x28abcde\x01\x54\x00\x01\x04\x03")
+    == "a distance of zero"
+}
+
+test "a size that is not the size of the data" {
+  let three = block(0, b"abc", last: true)
+  assert zstd.unpack(mark + b"\x20\x03" + three) == b"abc"
+  assert reason(mark + b"\x20\x04" + three)
+    == "a frame smaller than its size"
+  // the size is the window, and so the most of a
+  // block
+  assert reason(mark + b"\x20\x02" + three)
+    == "a block that is too large"
+  assert reason(mark + b"\x20\x04" + block(0, b"abc") + three)
+    == "a frame larger than its size"
+}
+
+fn take(u: &Unpacker): Str =
+  let r = capture { u.read(10) }
+  match r
+    Done(b) => "{b.size}"
+    End => "end"
+    Io(_) => "io"
+    Bad(e) => compress.text(e)
+
+test "after an error no read gives bytes or the end" {
+  let u = zstd.reader(io.reader(frame(
+    block(0, b"good"), block(3, b""))))
+  let bad = "a block of a kind that does not exist"
+  assert take(&u) == "4"
+  assert take(&u) == bad
+  assert take(&u) == bad
+}
+
+test "the method unpacks, and does not pack" {
+  assert zstd.method.id == 93
+  let u = zstd.method.unpack(io.reader(packed), 24)
+  assert compress.readAll(&u) == hello
+
+  let r = capture {
+    io.collect { w =>
+      let p = zstd.method.pack(w, Level(6))
+      p.write(b"data")
+    }
+  }
+  assert r is Io(IoError.Invalid(_))
+}

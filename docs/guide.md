@@ -164,7 +164,7 @@ fn main() =
     on io(e) => print("it failed: {e}")
 ```
 
-[compress](../std/compress/README.md) has gzip, zlib and deflate, also piece by piece. [archive](../std/archive/README.md) has zip and tar.
+[compress](../std/compress/README.md) has gzip, zlib and deflate, also piece by piece, and reads Zstandard. [archive](../std/archive/README.md) has zip and tar.
 
 ## A C library
 
