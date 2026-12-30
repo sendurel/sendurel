@@ -64,6 +64,18 @@ A local function sees the values bound above its line. A call that could reach a
 
 A call of a local function may name its arguments and leave out those with a default, as a call of any function. A default sees the values the function sees.
 
+A local function may have type variables. Each use gives them their types, as a use of a function of a module does.
+
+```
+fn labels(): List<Str> =
+  fn tag<T>(x: T): Str needs Show<T> =
+    "<{x}>"
+  [1, 2].map(tag) + [tag("end")]
+```
+
+- It writes the givens that it needs for them, as `needs Show<T>` here. They are not worked out from its body. Its effects and exits are, as for every local function.
+- A type variable with the name of one of the function around it is another variable, and hides that one.
+
 **A value is never dropped silently.** A call that gives a value other than unit cannot stand alone as a statement. This catches `xs.push(x)` written where `xs .= push(x)` was meant. Any other value is not dropped either: a comparison alone on a line is a compile error, and so is a value on the last line of a block that gives none, as a loop body. A value that really is not wanted is dropped on purpose:
 
 ```

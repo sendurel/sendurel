@@ -152,7 +152,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 
 | Id | File | What it shows |
 | --- | --- | --- |
-| T-1358 | `alias_in_with.sndl` | An alias of an effect names it in `with` |
+| T-1423 | `alias_in_with.sndl` | An alias of an effect names it in `with` |
 | T-1248 | `answering_calls.sndl` | A provider made by `answering` forwards exits and blocks, takes exits, and its calls compare, hash and show |
 | T-970 | `block_scope.sndl` | A block given to an operation runs with the handlers of its writer, and a function an object keeps with those of the place where the object is made |
 | T-356 | `bug_in_operation.sndl` | A bug raised inside an operation of a provider is caught by `expectBug` around the call |
@@ -240,7 +240,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-660 | `constructor_value.sndl` | A constructor is a function: it is passed, kept and called as one |
 | T-600 | `copied_generic.sndl` | A small generic function that a function of plain types calls, with numbers of 4096 and more, texts and lists: what a loop, a variable and a list of the generic function hold is counted by its type, wherever its code ends up |
 | T-883 | `default_fields_in_place.sndl` | A record whose fields have defaults is pushed into a field of a field |
-| T-1360 | `exit_of_a_given_function.sndl` | A function that a call gives keeps its exits in a record, in a list and as the result of a lambda |
+| T-1425 | `exit_of_a_given_function.sndl` | A function that a call gives keeps its exits in a record, in a list and as the result of a lambda |
 | T-996 | `exit_of_named_lambda.sndl` | An exit of a lambda whose type names it is the callee's, also in a block |
 | T-302 | `exit_rules.sndl` | On and orelse at a call, clause by clause |
 | T-1257 | `exit_sharing.sndl` | One exit name from two calls: one clause for both, and a clause of its own inside |
@@ -253,6 +253,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-981 | `exits_of_lent_rests.sndl` | An exit that fills a rest `..R` leaves through lambdas, local functions, lazy values and defaults |
 | T-1131 | `function_by_name.sndl` | A `let` that names a function with one fixed type |
 | T-1258 | `function_types.sndl` | One pair or two arguments, a kept function where a borrowed one is wanted, the exit after parentheses, a rest as a list |
+| T-1361 | `generic_local_functions.sndl` | A local function with type variables, the givens it needs and what it yields or leaves by |
 | T-351 | `generic_reader.sndl` | A generic function that takes a function with an exit, given a function of another package whose result is a record |
 | T-977 | `held_exits.sndl` | A record that holds a function carries what the function can leave by, wherever the record goes |
 | T-033 | `implicit_result.sndl` | The last expression as the result, and an early return |
@@ -532,7 +533,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-005 | `codata_stream.sndl` | An endless stream as codata, with the first ten items taken |
 | T-001 | `data_cases.sndl` | A sum type with three cases, built and matched |
 | T-002 | `data_generic.sndl` | A generic tree, built and folded |
-| T-1359 | `deep_givens.sndl` | A given for a type of many levels |
+| T-1424 | `deep_givens.sndl` | A given for a type of many levels |
 | T-629 | `default_gives_back.sndl` | The default of a member that gives back, stores or boxes a value of the type variable, for a given, a given with needs and an object |
 | T-008 | `default_impl.sndl` | A default implementation, used once and replaced once |
 | T-007 | `delegation.sndl` | An object that forwards all but one operation with ..inner |
