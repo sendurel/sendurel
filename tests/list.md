@@ -435,6 +435,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
 | T-1272 | `in_out_order.sndl` | The order of a change in-out, and two places of one variable |
 | T-1356 | `in_out_same_item.sndl` | Two in-out arguments that are one item of a collection: a bug at the call when the item is not plain |
+| T-1364 | `index_lends.sndl` | `Index` lends its collection, so a unique type takes `s[i]` |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
 | T-077 | `object_var.sndl` | A counter object that captures a var |
 | T-772 | `owned_provider.sndl` | A provider of the type `resource E` owns the resources its clauses capture. `with` takes it over and closes it after the lines it covers, on every way out: the end, an exit, a `return`, a bug and a cancel. A plain provider fits where one is expected |
@@ -1065,6 +1066,7 @@ Each breaks one rule, which its text names.
 | T-1357 | `in_out_place_twice.sndl` | One field is not passed in-out twice in one call, nor a list with one of its items |
 | T-888 | `in_out_to_its_user.sndl` | A list is passed in-out to a local function that uses it by its name |
 | T-882 | `in_out_twice.sndl` | A variable is passed in-out twice in one call |
+| T-1365 | `index_keeps_collection.sndl` | The operation of `Index` is lent its collection, and cannot keep it |
 | T-383 | `inline_and_noinline.sndl` | `@inline` and `@noinline` on one function |
 | T-384 | `inline_calls_itself.sndl` | An `@inline` function that calls itself |
 | T-507 | `inline_in_out.sndl` | An `@inline` function with an in-out parameter |
