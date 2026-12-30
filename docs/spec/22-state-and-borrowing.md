@@ -246,6 +246,7 @@ each(!s.order, x => print(total(s)))
 
 - Reading a plain field copies the field. The value stays owned.
 - Moving a part that is not plain moves the whole binding, and the other parts are dropped.
+- Core's `swap(!a, !b)` and `exchange(!a, new)` change a part and leave the whole where it is. `exchange` gives the value the place had.
 - A pattern that binds the parts takes them all at once: `let Route(path, h) = r`.
 - An element leaves a collection by an operation that removes it, as `pop` does.
 - A collection lends one element to a block with `read`, the name `Shared` uses. The block gets the element as a borrow, as the block of `Shared.read` gets the contents, and the element stays where it is. A missing index or key is the exit `none`.
