@@ -1,0 +1,629 @@
+// ext/svg/src/svg/draw.sndl
+// Drawing the elements.
+
+import std/math { hypot }
+import std/xml
+import std/xml { Node, Xml }
+import ext/image { Image, Pixel }
+import ext/image { height, pixels as bytesOf, width }
+import ext/image.draw {
+  before, both, height, image as shown, moved, place,
+  still, width,
+}
+import ext/image.draw { *, Step }
+
+// Where an element is drawn.
+data Env = (
+  style: Style,
+  // from the units of the element to the canvas
+  t: Transform,
+  // what 100% stands for
+  view: (Float, Float),
+  // the size that a `use` gives to what it uses
+  via: (Option<Float>, Option<Float>),
+  // the element is drawn for a `use`, or it is the
+  // root
+  used: Bool,
+  top: Bool,
+  // the names that are being used, since a circle of
+  // them would not end
+  active: List<Str>,
+  // where the sides of a part of the drawing are
+  cut: Option<Mask>,
+  // the shape of a `clipPath` is drawn, and nothing
+  // else counts
+  clipping: Bool,
+)
+
+fn sides(c: &Canvas): (Int, Int) =
+  (c.width, c.height)
+
+fn drawAt(c: !Canvas, d: Drawing, t: Transform,
+          wide: Float, high: Float, limits: Limits,
+          w: Int, h: Int) | tooLarge =
+  if not (wide > 0.0 and high > 0.0) then return
+  // with no `viewBox` the units are pixels of the
+  // size that the drawing asks for
+  let (size, scale) = if boxOf(d.top) is Some(_)
+    then ((wide, high), still)
+    else ((d.wide, d.high), Transform.scale(
+      wide / d.wide, high / d.high))
+  var r = Work(0, w * h, w * h, limits, w, h)
+  let (sw, sh) = size
+  node(d, d.top, Env(plainStyle, scale.before(t),
+    size, (Some(sw), Some(sh)), true, true, [], None,
+    false), !c, !r)
+
+// ---- one element
+
+fn node(d: Drawing, x: Xml, e: Env, c: !Canvas,
+        r: !Work) | tooLarge =
+  if not isSvg(x) then return
+  let tag = x.name.local
+  let group = isGroup(tag)
+    or (tag == "symbol" and e.used)
+  if not group and not isShape(tag) then return
+  // a `clipPath` holds shapes and `use`
+  if e.clipping and group and tag != "use" then return
+  spendOne(!r, d, e)
+  let look = lookAt(d, x, e.style, across(e.view), !r)
+  let own = look.own
+  if not own.shown then return
+  let here = e with (style: look.style,
+    t: placeOf(x, look, e).before(e.t))
+  let opacity = if e.clipping then 1.0 else own.opacity
+  if opacity == 0.0 then return
+  if not group then
+    let steps = shapeOf(x, look.style, e.view)
+    spend(!r, steps.size)
+    if steps.isEmpty or not look.style.visible then
+      return
+    let m = maskOf(d, x, own, here, !r) on hidden =>
+      return
+    drawShape(d, x, Shape(steps), here, own, opacity, m,
+      !c, !r)
+    return
+  let m = maskOf(d, x, own, here, !r) on hidden =>
+    return
+  if opacity == 1.0 and m is None then
+    inside(d, x, own, here, !c, !r)
+    return
+  hold(!r)
+  var layer = Canvas.clear(r.wide, r.high)
+  inside(d, x, own, here, !layer, !r)
+  c.place((&layer).shown, opacity: opacity, mask: m)
+  r.held -= r.wide * r.high
+
+// Where an element is put: by its `transform`, and a
+// `use` by its `x` and `y` too.
+fn placeOf(x: Xml, look: Look, e: Env): Transform =
+  let t = look.own.transform
+  if x.name.local != "use" then return t
+  let (vw, vh) = e.view
+  let em = look.style.letters
+  let left = lengthAt(x, "x", Scale(vw, em)) orelse 0.0
+  let top = lengthAt(x, "y", Scale(vh, em)) orelse 0.0
+  Transform.move(left, top).before(t)
+
+fn isGroup(tag: Str): Bool =
+  match tag
+    "g" | "svg" | "use" | "a" | "switch" => true
+    _ => false
+
+// The elements inside of a group.
+fn inside(d: Drawing, x: Xml, own: Own, e: Env,
+          c: !Canvas, r: !Work) | tooLarge =
+  let (next, cut) = entered(x, own, e)
+    on none => return
+  let env = match cut
+    Some(b) => cutAt(next, e.t, b, !r)
+    None => next
+  if x.name.local == "use" then
+    let (other, used) = usedBy(d, x, env)
+      on none => return
+    node(d, other, used, !c, !r)
+    return
+  for n in x.nodes
+    if n is Element(one) then
+      if x.name.local == "switch" then
+        spend(!r, weightOf(one))
+        if isSvg(one) and holds(one) then
+          node(d, one, env, !c, !r)
+          return
+      else node(d, one, env, !c, !r)
+
+// Whether a `switch` may choose an element. The
+// language is taken to be English.
+fn holds(x: Xml): Bool =
+  let language = plainAttr(x, "systemLanguage")
+  plainAttr(x, "requiredExtensions").isEmpty
+    and (language.isEmpty or language.split(",")
+      .any(l => l.trim.startsWith("en")))
+
+// What those inside of an element are drawn with, and
+// the box that cuts them off.
+fn entered(x: Xml, own: Own, e: Env)
+    : (Env, Option<Box>) | none =
+  let tag = x.name.local
+  let plain = e with (via: (None, None), used: false,
+    top: false)
+  if tag != "svg" and tag != "symbol" then
+    return (plain, None)
+  let (vw, vh) = e.view
+  let (w0, h0) = e.via
+  let em = e.style.letters
+  fn side(name: Str, whole: Float, other: Float)
+      : Float =
+    lengthAt(x, name, Scale(whole, em)) orelse other
+  let wide = w0.get orelse side("width", vw, vw)
+  let high = h0.get orelse side("height", vh, vh)
+  if not (wide > 0.0 and high > 0.0) then exit none
+  let placed = tag == "svg" and not e.top
+  let left = if placed then side("x", vw, 0.0) else 0.0
+  let top = if placed then side("y", vh, 0.0) else 0.0
+  let to = Transform.move(left, top).before(e.t)
+  let cut = if own.overflows and not e.top then None
+    else Some(Box(left, top, wide, high))
+  match boxOf(x)
+    None => (plain with (t: to, view: (wide, high)),
+      cut)
+    Some(b) =>
+      if b.width == 0.0 or b.height == 0.0 then
+        exit none
+      let fit = fitted(b, wide, high,
+        plainAttr(x, "preserveAspectRatio"))
+      (plain with (t: fit.before(to),
+        view: (b.width, b.height)), cut)
+
+fn cutAt(e: Env, t: Transform, b: Box, r: !Work): Env
+    | tooLarge =
+  if covers(b, t, r.wide, r.high) then return e
+  let m = boxMask(b, t, !r)
+  e with (cut: joinedMask(e.cut, Some(m), !r))
+
+fn boxMask(b: Box, t: Transform, r: !Work): Mask
+    | tooLarge =
+  spendCanvas(!r)
+  Mask.shape(r.wide, r.high,
+    Shape.rect(b.x, b.y, b.width, b.height),
+    transform: t)
+
+fn joinedMask(a: Option<Mask>, b: Option<Mask>,
+              r: !Work): Option<Mask> | tooLarge =
+  let p = a.get orelse return b
+  let q = b.get orelse return a
+  spendCanvas(!r)
+  Some(both(p, q))
+
+// The element that a `use` names, and how it is drawn.
+fn usedBy(d: Drawing, x: Xml, e: Env): (Xml, Env)
+    | none =
+  let id = nameOf(x)
+  if e.active.any(a => a == id) then exit none
+  let other = d.named.get(id)
+  let (vw, vh) = e.view
+  let em = e.style.letters
+  fn side(name: Str, whole: Float): Option<Float> =
+    let n = lengthAt(x, name, Scale(whole, em))
+      on none => return None
+    Some(n)
+  let symbol = other.x.name.local == "symbol"
+  let w = side("width", vw)
+  let h = side("height", vh)
+  let via = if symbol
+    then (Some(w.get orelse vw), Some(h.get orelse vh))
+    else (w, h)
+  (other.x, e with (
+    via: via, used: true, active: e.active.push(id)))
+
+let xlink = "http://www.w3.org/1999/xlink"
+
+// The name in `href="#name"`.
+fn nameOf(x: Xml): Str | none =
+  let link = xml.attr(x, "href") on none =>
+    xml.attr(x, "href", space: xlink)
+  link.trim.stripPrefix("#")
+
+fn lengthAt(x: Xml, name: Str, scale: Scale): Float
+    | none =
+  length(xml.attr(x, name), scale)
+
+// ---- shapes
+
+fn isShape(tag: Str): Bool =
+  match tag
+    "path" | "rect" | "circle" | "ellipse" | "line"
+      | "polyline" | "polygon" => true
+    _ => false
+
+// The outline of an element, which is empty when there
+// is nothing to draw.
+fn shapeOf(x: Xml, s: Style, view: (Float, Float))
+    : List<Step> =
+  let (vw, vh) = view
+  fn size(name: Str, whole: Float): Float | none =
+    lengthAt(x, name, Scale(whole, s.letters))
+  fn at(name: Str): Float =
+    size(name, vw) orelse 0.0
+  fn down(name: Str): Float =
+    size(name, vh) orelse 0.0
+  match x.name.local
+    "path" => readPath(plainAttr(x, "d")).steps
+    "rect" =>
+      let w = at("width")
+      let h = down("height")
+      if not (w > 0.0 and h > 0.0) then return []
+      // one radius counts for both
+      let (rx, ry) = radii(size("rx", vw) orelse -1.0,
+        size("ry", vh) orelse -1.0, 0.0)
+      rounded(at("x"), down("y"), w, h,
+        smaller(rx, w / 2.0), smaller(ry, h / 2.0))
+    "circle" =>
+      let r = size("r", across(view)) orelse 0.0
+      if not (r > 0.0) then return []
+      Shape.circle(at("cx"), down("cy"), r).steps
+    "ellipse" =>
+      let (rx, ry) = radii(size("rx", vw) orelse -1.0,
+        size("ry", vh) orelse -1.0, 0.0)
+      if not (rx > 0.0 and ry > 0.0) then return []
+      Shape.ellipse(at("cx"), down("cy"), rx, ry).steps
+    "line" => [Step.Move(Point(at("x1"), down("y1"))),
+      Line(Point(at("x2"), down("y2")))]
+    "polyline" => corners(x, false)
+    "polygon" => corners(x, true)
+    _ => []
+
+fn radii(rx: Float, ry: Float, other: Float)
+    : (Float, Float) =
+  if rx < 0.0 and ry < 0.0 then (other, other)
+  else if rx < 0.0 then (ry, ry)
+  else if ry < 0.0 then (rx, rx)
+  else (rx, ry)
+
+fn rounded(x: Float, y: Float, w: Float, h: Float,
+           rx: Float, ry: Float): List<Step> =
+  if rx == ry or rx == 0.0 or ry == 0.0 then
+    return Shape.rect(x, y, w, h,
+      radius: smaller(rx, ry)).steps
+  // a corner that is round in a square, made longer
+  Shape.rect(x / rx, y / ry, w / rx, h / ry,
+    radius: 1.0)
+    .moved(Transform.scale(rx, ry)).steps
+
+fn corners(x: Xml, closed: Bool): List<Step> =
+  let n = numbers(plainAttr(x, "points"))
+  var out: List<Step> = []
+  for i in (0..n.size - 1).by(2)
+    let p = Point(n[i], n[i + 1])
+    out .= push(if i == 0 then Step.Move(p)
+      else Step.Line(p))
+  if closed and not out.isEmpty then
+    out .= push(Step.Close)
+  out
+
+fn drawShape(d: Drawing, x: Xml, shape: Shape,
+             e: Env, own: Own, opacity: Float,
+             mask: Option<Mask>, c: !Canvas,
+             r: !Work) | tooLarge =
+  let s = e.style
+  let there = shape.moved(e.t).steps
+  let area = around(there)
+  spendBox(!r, area, 0.0)
+  spendRows(!r, there)
+  if e.clipping then
+    let m = joinedMask(e.cut, mask, !r)
+    c.fill(shape, Plain(white), rule: s.clipRule,
+      transform: e.t, mask: m)
+    return
+  let filling = paintOf(d, s.fill, shape, e, !r)
+  let line = if s.pen.width > 0.0
+    then paintOf(d, s.stroke, shape, e, !r) else None
+  let marks = marksOf(d, x, shape.steps, e)
+  if filling is None and line is None
+      and marks.isEmpty then return
+  if line is Some(_) then
+    // it has two sides
+    spendRows(!r, there)
+    spendRows(!r, there)
+    if not s.pen.dashes.isEmpty then
+      spendDashes(!r, s.pen.dashes,
+        if own.fixedPen then there else shape.steps)
+    spendBox(!r, area, s.pen.width * across((
+      hypot(e.t.a, e.t.b), hypot(e.t.c, e.t.d))))
+  fn paint(c: !Canvas, opacity: Float,
+           m: Option<Mask>) =
+    fn fillIt() =
+      if filling is Some(p) then
+        c.fill(shape, p, rule: s.rule, transform: e.t,
+          opacity: opacity * s.fillOpacity, mask: m)
+    fn strokeIt() =
+      if line is Some(p) then
+        let strong = opacity * s.strokeOpacity
+        if own.fixedPen then
+          c.stroke(shape.moved(e.t), s.pen,
+            movedPaint(p, e.t), opacity: strong,
+            mask: m)
+        else c.stroke(shape, s.pen, p, transform: e.t,
+          opacity: strong, mask: m)
+    if s.strokeFirst then
+      strokeIt()
+      fillIt()
+    else
+      fillIt()
+      strokeIt()
+  // one paint can take the opacity and the mask itself
+  if (opacity == 1.0 and mask is None)
+      or (marks.isEmpty
+        and (filling is None or line is None)) then
+    paint(!c, opacity, joinedMask(e.cut, mask, !r))
+    drawMarks(d, marks, e, !c, !r)
+    return
+  hold(!r)
+  var layer = Canvas.clear(r.wide, r.high)
+  paint(!layer, 1.0, e.cut)
+  drawMarks(d, marks, e, !layer, !r)
+  c.place((&layer).shown, opacity: opacity, mask: mask)
+  r.held -= r.wide * r.high
+
+fn movedPaint(p: Paint, t: Transform): Paint =
+  fn moved(b: Blend): Blend =
+    b with (transform: b.transform.before(t))
+  match p
+    Plain(_) => p
+    Linear(a, b, blend) => Linear(a, b, moved(blend))
+    Radial(a, b, blend) => Radial(a, b, moved(blend))
+
+// ---- colors
+
+fn paintOf(d: Drawing, ink: Ink, shape: Shape, e: Env,
+           r: !Work): Option<Paint> | tooLarge =
+  match ink
+    NoInk => None
+    Color(p) => Some(Plain(p))
+    Current => Some(Plain(e.style.color))
+    Server(id, instead) =>
+      gradient(d, id, shape, e, !r) on none =>
+        paintOf(d, instead, shape, e, !r)
+
+// The paint of a gradient. The exit is for a name
+// that is not one.
+fn gradient(d: Drawing, id: Str, shape: Shape, e: Env,
+            r: !Work): Option<Paint> | none | tooLarge =
+  // what a gradient leaves out, the one that it names
+  // has
+  var chain: List<Named> = []
+  var seen: List<Str> = []
+  var next = id
+  loop
+    if seen.size == 16
+        or seen.any(s => s == next) then break
+    let one = d.named.get(next) orelse break
+    if not isGradient(one.x) then break
+    spend(!r, weightOf(one.x))
+    chain .= push(one)
+    seen .= push(next)
+    next = nameOf(one.x) orelse break
+  let first = chain.at(0)
+  fn find(name: Str): Str | none =
+    for one in chain
+      return xml.attr(one.x, name) on none => continue
+    exit none
+  let stops = stopsOf(d, chain, !r)
+  if stops.isEmpty then return None
+  let last = stops[stops.size - 1].color
+  if stops.size == 1 then return Some(Plain(last))
+  let own = (find("gradientTransform") orelse "")
+  let turned = transformOf(own) orelse still
+  let byUser = (find("gradientUnits") orelse "")
+    == "userSpaceOnUse"
+  let to = if byUser then turned
+    else
+      // a line that is flat has no box to fill
+      let b = around(shape.steps).get
+        orelse return None
+      if b.width == 0.0 or b.height == 0.0 then
+        return None
+      turned.before(onto(b))
+  let (vw, vh) = if byUser then first.view
+    else (1.0, 1.0)
+  fn size(name: Str, whole: Float, other: Float)
+      : Float =
+    length(find(name),
+      Scale(whole, e.style.letters))
+      orelse other * whole
+  let spread = match find("spreadMethod") orelse "pad"
+    "reflect" => Spread.Reflect
+    "repeat" => Spread.Repeat
+    _ => Spread.Pad
+  let blend = Blend(stops, spread, to)
+  if first.x.name.local == "linearGradient" then
+    let a = Point(size("x1", vw, 0.0),
+      size("y1", vh, 0.0))
+    let b = Point(size("x2", vw, 1.0),
+      size("y2", vh, 0.0))
+    return Some(if a == b then Plain(last)
+      else Linear(a, b, blend))
+  let all = across((vw, vh))
+  let cx = size("cx", vw, 0.5)
+  let cy = size("cy", vh, 0.5)
+  let radius = size("r", all, 0.5)
+  if not (radius > 0.0) then return Some(Plain(last))
+  let fx = length(find("fx"),
+    Scale(vw, e.style.letters)) orelse cx
+  let fy = length(find("fy"),
+    Scale(vh, e.style.letters)) orelse cy
+  Some(Radial(Circle(Point(fx, fy),
+    larger(0.0, size("fr", all, 0.0))),
+    Circle(Point(cx, cy), radius), blend))
+
+fn isGradient(x: Xml): Bool =
+  x.name.local == "linearGradient"
+    or x.name.local == "radialGradient"
+
+fn stopsOf(d: Drawing, chain: List<Named>, r: !Work)
+    : List<Stop> | tooLarge =
+  for one in chain
+    var out: List<Stop> = []
+    let outer = lookAt(d, one.x, one.outer, 0.0, !r)
+    for n in one.x.nodes
+      if n is Element(s) then
+        if s.name.local == "stop" then
+          spend(!r, 4 + d.rules / 4)
+          let look = lookAt(d, s, outer.style, 0.0, !r)
+          let color = match look.own.stop
+            Color(p) => p
+            Current => look.style.color
+            _ => black
+          let alpha = (color.alpha.toFloat
+            * look.own.stopOpacity).round.truncate
+            on overflow => 0
+          out .= push(Stop(
+            (portion(plainAttr(s, "offset"))
+              orelse 0.0).clamp(0.0, 1.0),
+            color with (alpha: alpha.toU8)))
+    if not out.isEmpty then return out
+  []
+
+// ---- clips and masks
+
+// What an element's `clip-path` and `mask` let
+// through. A name that is not there lets all through.
+fn maskOf(d: Drawing, x: Xml, own: Own, e: Env,
+          r: !Work): Option<Mask>
+    | hidden | tooLarge =
+  let clip = if own.clip.isEmpty then None
+    else clipOf(d, x, own.clip, e, !r)
+  if own.mask.isEmpty or e.clipping then return clip
+  joinedMask(clip, lightOf(d, x, own.mask, e, !r), !r)
+
+fn findNamed(d: Drawing, id: Str, tag: Str, e: Env)
+    : Named | none =
+  let one = d.named.get(id)
+  if one.x.name.local != tag
+      or e.active.any(a => a == id) then exit none
+  one
+
+fn clipOf(d: Drawing, x: Xml, id: Str, e: Env,
+          r: !Work): Option<Mask>
+    | hidden | tooLarge =
+  let clip = findNamed(d, id, "clipPath", e)
+    on none => return None
+  spendOne(!r, d, e)
+  let look = lookAt(d, clip.x, clip.outer,
+    across(clip.view), !r)
+  var t = e.t
+  if plainAttr(clip.x, "clipPathUnits")
+      == "objectBoundingBox" then
+    let found = extent(d, x, e, !r)
+    let b = found.get orelse exit hidden
+    t = onto(b).before(t)
+  let env = e with (style: look.style,
+    t: look.own.transform.before(t), view: clip.view,
+    active: e.active.push(id), cut: None,
+    clipping: true, via: (None, None), used: false,
+    top: false)
+  hold(!r)
+  var c = Canvas.clear(r.wide, r.high)
+  for n in clip.x.nodes
+    if n is Element(one) then
+      node(d, one, env, !c, !r)
+  let m = Mask.light((&c).shown)
+  r.held -= r.wide * r.high
+  if look.own.clip.isEmpty then return Some(m)
+  joinedMask(Some(m), clipOf(d, x, look.own.clip,
+    e with (active: e.active.push(id)), !r), !r)
+
+fn lightOf(d: Drawing, x: Xml, id: Str, e: Env,
+           r: !Work): Option<Mask>
+    | hidden | tooLarge =
+  let mask = findNamed(d, id, "mask", e)
+    on none => return None
+  spendOne(!r, d, e)
+  let look = lookAt(d, mask.x, mask.outer,
+    across(mask.view), !r)
+  let byBox = plainAttr(mask.x, "maskUnits")
+    != "userSpaceOnUse"
+  let boxed = plainAttr(mask.x, "maskContentUnits")
+    == "objectBoundingBox"
+  let found = if byBox or boxed
+    then extent(d, x, e, !r)
+    else Some(Box(0.0, 0.0, 1.0, 1.0))
+  let b = found.get orelse exit hidden
+  let (vw, vh) = if byBox then (1.0, 1.0) else mask.view
+  fn size(name: Str, whole: Float, other: Float)
+      : Float =
+    lengthAt(mask.x, name,
+      Scale(whole, look.style.letters))
+      orelse other * whole
+  let part = Box(size("x", vw, -0.1),
+    size("y", vh, -0.1), size("width", vw, 1.2),
+    size("height", vh, 1.2))
+  if not (part.width > 0.0 and part.height > 0.0) then
+    exit hidden
+  let env = e with (style: look.style,
+    t: if boxed then onto(b).before(e.t) else e.t,
+    view: if boxed then (1.0, 1.0) else mask.view,
+    active: e.active.push(id), cut: None,
+    via: (None, None), used: false, top: false)
+  let region = cutAt(env,
+    if byBox then onto(b).before(e.t) else e.t,
+    part, !r)
+  hold(!r)
+  var c = Canvas.clear(r.wide, r.high)
+  for n in mask.x.nodes
+    if n is Element(one) then
+      node(d, one, region, !c, !r)
+  let i = (&c).shown
+  let m = Mask.light(
+    if look.own.byAlpha then whitened(i) else i)
+  r.held -= r.wide * r.high
+  let inner = e with (active: e.active.push(id))
+  let more = maskOf(d, x, look.own, inner, !r)
+  joinedMask(Some(m), more, !r)
+
+// The picture in white, so that only its alpha counts.
+fn whitened(i: Image): Image =
+  var k = 0
+  let bytes = i.bytesOf.mapBytes { b =>
+    k += 1
+    if k % 4 == 0 then b else 255
+  }
+  Image.rgba(i.width, i.height, bytes)
+
+// The box around an element in its own units, for the
+// lengths that count by it. Clips and the width of
+// lines are left out, as SVG has it.
+fn extent(d: Drawing, x: Xml, e: Env, r: !Work)
+    : Option<Box> | tooLarge =
+  extentIn(d, x, e with (t: still), !r)
+
+fn extentIn(d: Drawing, x: Xml, e: Env, r: !Work)
+    : Option<Box> | tooLarge =
+  let tag = x.name.local
+  spendOne(!r, d, e)
+  if isShape(tag) then
+    let steps = shapeOf(x, e.style, e.view)
+    spend(!r, steps.size)
+    return around(if e.t == still then steps
+      else Shape(steps).moved(e.t).steps)
+  fn one(x: Xml, e: Env): Option<Box> | tooLarge =
+    let tag = x.name.local
+    if not isSvg(x) or not (isShape(tag)
+        or isGroup(tag) or tag == "symbol" and e.used)
+        then return None
+    let look = lookAt(d, x, e.style, across(e.view),
+      !r)
+    if not look.own.shown then return None
+    extentIn(d, x, e with (style: look.style,
+      t: placeOf(x, look, e).before(e.t)), !r)
+  let (env, _) = entered(x, plainOwn, e)
+    on none => return None
+  if tag == "use" then
+    let (other, used) = usedBy(d, x, env)
+      on none => return None
+    return one(other, used)
+  var out: Option<Box> = None
+  for n in x.nodes
+    if n is Element(inner) then
+      out = joined(out, one(inner, env))
+  out
