@@ -2,11 +2,10 @@
 # come from Python's fractions, with a rounding to p bits written here. Each
 # + - * / and sqrt is computed a second time with mpmath (pip install mpmath),
 # and the two must agree.
-import sys, random, struct, math, decimal
+import sys, random, struct, math
 from fractions import Fraction as F
 from decimal import Decimal as D
 import mpmath
-from mpmath import mp
 out = sys.argv[1]
 random.seed(20261224)
 if hasattr(sys, "set_int_max_str_digits"): sys.set_int_max_str_digits(0)

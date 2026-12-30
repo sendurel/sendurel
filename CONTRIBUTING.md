@@ -26,12 +26,20 @@ The first line fetches an earlier build of the compiler, and the second builds t
 ## Checking a change
 
 ```
+bash tools/lint/check.sh
+```
+
+This takes about a minute and needs no build: the linters of the workflow, the scripts and the pages. CI runs it first, and nothing else when it fails. `just hook` has git run it before each push. [The quick checks](tools/lint/README.md) has the rules.
+
+The tests, with the tool built:
+
+```
 bash tools/ci/fmt.sh
 sh tests/check-suite.sh
 sh compiler/check/scripts/check-outcomes.sh
 ```
 
-- `check-suite.sh std/json` runs one group. CI runs all of them on seven targets.
+- `check-suite.sh std/json` runs one group. CI tests a pull request on Linux x64, and all seven targets before it is merged.
 - A script compares with kept outcomes. When a change is meant, `--accept` writes the new ones; read them in the diff before you commit.
 - A change of the language changes its page under `docs/spec/`, the [syntax sheet](docs/syntax-sheet.md) and a test in the same commit.
 
@@ -43,7 +51,7 @@ Each commit carries a line that says you may give the work under the project's l
 Signed-off-by: Your Name <you@example.com>
 ```
 
-`git commit -s` writes it. You keep your copyright, and there is no other agreement to sign.
+`git commit -s` writes it. CI looks for it in each commit of a pull request, with the address of the commit's author; `git rebase --signoff main` adds it afterwards. When a tool wrote the commit, its author is still the person who gives the work, and signs. You keep your copyright, and there is no other agreement to sign.
 
 ## Licenses
 

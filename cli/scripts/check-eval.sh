@@ -33,10 +33,10 @@ X
 
 run $D/app -- x y
 expect "a package, with arguments" "args 2 / 7" "$out / $code"
-cd $D/app
+cd $D/app || exit 1
 run
 expect "the working folder" "args 0 / 7" "$out / $code"
-cd - >/dev/null
+cd - >/dev/null || exit 1
 run $D/bug.sndl
 expect "a bug" "bug: index out of range: 3 / 101" "$out / $code"
 run -e '[1, 2].map(x => x * 2)'

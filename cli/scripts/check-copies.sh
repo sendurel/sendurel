@@ -55,7 +55,7 @@ fn main() =
   let all = (0..40).toList.parMap(i => changed(xs, i))
   print(all.sum)
 P
-cd "$tmp"
+cd "$tmp" || exit 1
 out=$("$S" run --copies many.sndl 2> err)
 expect "the code of the program" 3 $?
 expect "the output of the program" 10070 "$out"

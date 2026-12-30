@@ -99,7 +99,7 @@ import acme/table
 fn main() =
   print(table.all())
 X
-cd "$D/app"
+cd "$D/app" || exit 1
 expect "add writes the line" \
   "acme/table = { git = \"$U/mono\", tag = \"v0.2.0\" }" \
   "$("$SNDL" add acme/table --git "$U/mono" 2> log)"
@@ -268,13 +268,13 @@ import acme/lib
 fn main() =
   print(lib.name())
 X
-cd "$D/ws/tool"
+cd "$D/ws/tool" || exit 1
 expect "a member runs" "lib over csv 1.0" "$("$SNDL" run 2> "$D/log")"
 expect "one lockfile, beside workspace.toml" "$D/ws/package.lock" \
   "$(find "$D/ws" -name package.lock)"
 has "a member another names is in it" "$(cat "$D/ws/package.lock")" \
   'path = "lib"'
-cd "$D/ws"
+cd "$D/ws" || exit 1
 cp package.lock lock
 "$SNDL" check > "$D/log" 2>&1
 expect "check of a workspace" 0 $?
@@ -310,7 +310,7 @@ echo '// a second commit' >> "$D/long/src/long/long.sndl"
 commit "$D/long" two
 L2=$(git -C "$D/long" rev-parse HEAD)
 git -C "$D/long" tag v2.0.1
-cd "$D/uses"
+cd "$D/uses" || exit 1
 expect "add by a commit of 64 digits" \
   "acme/long = { git = \"$U/long\", rev = \"$L2\" }" \
   "$("$SNDL" add acme/long --git "$U/long" --rev "$L2" 2> log)"

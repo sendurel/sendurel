@@ -41,7 +41,7 @@ echo '    let t = now()' >> $D/src/app/main.sndl
 cp $D/src/app/main.sndl $D/data/kept.sndl
 cp $D/src/app/main.sndl $D/out/kept.sndl
 cp $D/src/app/main.sndl $D/before
-cd $D
+cd $D || exit 1
 expect "--check names the file" "src/app/main.sndl
 1" \
   "$("$SNDL" fmt --check; echo $?)"

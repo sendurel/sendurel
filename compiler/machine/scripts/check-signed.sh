@@ -88,7 +88,7 @@ frames() { grep '^frames' "$tmp/err"; }
 # in 128 is all zeros, and one wrong address in
 # 128 passes. Each thing is tried 20 times.
 most=0
-for i in $(seq 20); do
+for _ in $(seq 20); do
   run look max; got=$?
   [ $got = 0 ] && [ "$(cat "$tmp/out")" = 6 ] || fail "look: exit $got"
   n=$(frames | sed 's/frames \([0-9]*\).*/\1/')
@@ -101,7 +101,7 @@ done
 echo "look: $n frames, $most signed, exit $got"
 for w in strip swap; do
   stopped=0
-  for i in $(seq 20); do
+  for _ in $(seq 20); do
     # the shell's word on the signal is not wanted
     { run $w max; got=$?; } 2> /dev/null
     case $got in 132 | 139) stopped=$((stopped + 1)); last=$got ;; esac

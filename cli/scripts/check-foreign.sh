@@ -339,7 +339,7 @@ runs "the folder of the whole target" $glibc
 archive $glibc -fPIC -fcommon
 want=$(echo "$want" | sed 's/ 503 / 1003 /')
 runs "a library that has changed" $glibc
-rm -r $N/$glibc
+rm -r "${N:?}/$glibc"
 archive linux-x64 -fno-pie -fcommon
 refuses "a library with no -fPIC" $glibc $D/tapp \
   "build the library with -fPIC"

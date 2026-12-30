@@ -38,6 +38,7 @@ while [ $r -le "$R" ]; do
   i=1
   while [ $i -le "$N" ]; do
     d=$tmp/p$i/hello
+    # shellcheck disable=SC2211  # hello or hello.exe
     if [ "$(cat "$d/code")" != 0 ]; then
       echo "round $r, build $i: exit $(cat "$d/code")"
       head -3 "$d/build.log" | sed 's/^/    /'

@@ -11,7 +11,7 @@
 # computed again with 25 digits more, and mpmath's own function is asked for every
 # 400th; the script stops if two of them differ. Needs `pip install mpmath`; gmpy2
 # makes it faster. It uses every processor and takes some minutes for 20000.
-import sys, os, math, random, struct, subprocess, tempfile, time
+import sys, os, math, random, struct, subprocess, tempfile
 from multiprocessing import Pool
 import mpmath as mp
 from mpmath import mpf
