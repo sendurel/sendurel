@@ -442,6 +442,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1274 | `provider_state.sndl` | A provider that keeps state: a block that may only exit, and turns |
 | T-075 | `return_resource.sndl` | A function hands an open resource to its caller |
 | T-082 | `shared_weak.sndl` | A Shared cell, same on two handles, and a Weak reference that goes empty |
+| T-1359 | `slice_holds_array.sndl` | A slice with a name holds its array until its last use: what stays free meanwhile, and after it |
 | T-1013 | `two_fields.sndl` | One call changes a field and reads another field of the record |
 | T-1275 | `unique_flow.sndl` | What lends a unique value and what moves it |
 | T-1412 | `use_in_a_branch.sndl` | A `use` in one branch that is closed by hand: the way that does not open the resource releases nothing |
@@ -1253,6 +1254,7 @@ Each breaks one rule, which its text names.
 | T-462 | `shape_no_block.sndl` | `shape<T>` outside a `derive` and a `comptime` block |
 | T-1212 | `shared_no_eq.sndl` | `Shared` has no `Eq` |
 | T-619 | `shared_update_waits.sndl` | The function given to `update` of a `Shared` waits |
+| T-1358 | `slice_array_replaced.sndl` | The array of a slice with a name gets no new value, and is not passed in-out, while the slice is still used |
 | T-841 | `slice_for_array.sndl` | A slice where an `Array` or `Bytes` is made or taken |
 | T-840 | `slice_for_list.sndl` | A slice where a `List` is expected |
 | T-872 | `slice_in_list.sndl` | A slice is stored in a list |
