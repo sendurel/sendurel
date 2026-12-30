@@ -1,0 +1,346 @@
+// compiler/pe/tests/pe.sndl
+// Reading, writing and laying out PE images and
+// COFF objects made in memory.
+
+import sndl/pe
+import sndl/pe {
+  ArmEpilogue, ArmFunctionEntry, ArmOp, ArmUnwind, File, FormatError, FunctionEntry, Import, Load,
+  Part, Reloc, Symbol, Unwind, UnwindCode,
+  UnwindOp,
+}
+
+fn sample(): File =
+  let code = Bytes([0x48.toU8, 0x8d.toU8, 0x05.toU8,
+    0.toU8, 0.toU8, 0.toU8, 0.toU8, 0xc3.toU8])
+  let text = Part(".text",
+    pe.scnCode | pe.scnExecute | pe.scnRead | pe.scnAlign(16),
+    code, 0, [Reloc(3, 1, pe.relRel32)])
+  let data = Part(".data",
+    pe.scnData | pe.scnRead | pe.scnWrite | pe.scnAlign(8),
+    b"abcdefgh", 0, [])
+  let bss = Part(".bss",
+    pe.scnBss | pe.scnRead | pe.scnWrite | pe.scnAlign(8),
+    b"", 64, [])
+  pe.object([text, data, bss], [
+    Symbol(".file", 0, -2, 0, pe.classFile,
+      b"a.sndl\0\0\0\0\0\0\0\0\0\0\0\0"),
+    Symbol("a_rather_long_name", 0, 2, 0, pe.classStatic, b""),
+    Symbol("get", 0, 1, 0x20, pe.classExternal, b""),
+  ], pe.machineX64)
+
+fn names(f: File): List<Str> =
+  var out: List<Str> = []
+  for s in f.sections
+    out .= push(s.name)
+  out
+
+test "an object has its sections in order" {
+  assert names(sample()) == [".text", ".data", ".bss"]
+  assert not pe.isImage(sample())
+}
+
+test "an object read back is the same bytes" {
+  let b = pe.write(sample())
+  let f = pe.read(b) on bad(e) => bug(e.text)
+  assert pe.write(f) == b
+  assert f.extra.size == 0
+  assert names(f) == names(sample())
+}
+
+test "a symbol names a section above 32767" {
+  let syms = [Symbol("low", 0, 32767, 0, pe.classStatic, b""),
+    Symbol("high", 0, 32768, 0, pe.classStatic, b""),
+    Symbol("last", 0, 0xFEFF, 0, pe.classStatic, b""),
+    Symbol("fixed", 0, -1, 0, pe.classStatic, b"")]
+  let (b, strings) = pe.symbolBytes(syms)
+  assert pe.readSymbols(b, strings) == syms
+}
+
+test "symbols keep their auxiliary records and long names" {
+  let f = pe.read(pe.write(sample())) on bad(e) => bug(e.text)
+  let syms = pe.symbols(f)
+  assert syms.size == 3
+  assert f.symbolCount == 4
+  assert syms[0].aux.size == 18
+  assert syms[1].name == "a_rather_long_name"
+  assert syms[2].name == "get"
+  assert syms[0].section == -2
+  assert pe.recordIndexes(syms) == [0, 2, 3]
+}
+
+test "a relocation counts records, not symbols" {
+  let f = pe.read(pe.write(sample())) on bad(e) => bug(e.text)
+  // symbol 1 of the list follows one auxiliary
+  // record, so it is record 2
+  assert f.sections[0].relocations == [Reloc(3, 2, pe.relRel32)]
+}
+
+test "a section holds more relocations than its count has room for" {
+  for n in [0xfffe, 0xffff, 0x10001]
+    let text = Part(".text", pe.scnCode | pe.scnAlign(16),
+      b"\0\0\0\0", 0, List.repeat(Reloc(0, 0, pe.relRel32), n))
+    let b = pe.write(pe.object([text], [
+      Symbol("get", 0, 1, 0, pe.classExternal, b"")], pe.machineX64))
+    let f = pe.read(b) on bad(e) => bug(e.text)
+    assert f.sections[0].relocations.size == n
+    assert (f.sections[0].characteristics & pe.scnManyRelocs != 0)
+      == (n >= 0xffff)
+    assert f.extra.isEmpty
+    assert pe.write(f) == b
+}
+
+test "a section of uninitialized data has no bytes" {
+  let f = pe.read(pe.write(sample())) on bad(e) => bug(e.text)
+  let bss = pe.section(f, ".bss") on none => bug("no .bss")
+  assert bss.rawAt == 0
+  assert bss.rawSize == 64
+  assert bss.data.size == 0
+}
+
+test "a long section name goes in the table of strings" {
+  let f = pe.object([Part(".debug_info", pe.scnData, b"x", 0, [])], [],
+    pe.machineX64)
+  let g = pe.read(pe.write(f)) on bad(e) => bug(e.text)
+  assert g.sections[0].name == ".debug_info"
+  assert g.sections[0].nameField[0].toInt == 0x2f
+}
+
+fn hello(): File =
+  let imp = pe.imports(0x3000, [
+    Import("KERNEL32.dll", ["ExitProcess"]),
+    Import("USER32.dll", ["MessageBeep", "Beep"]),
+  ])
+  pe.program(0x1000, [
+    Load(".text", pe.scnCode | pe.scnExecute | pe.scnRead,
+      0x1000, b"\x31\xc9\xff\x15\0\0\0\0", 0),
+    Load(".bss", pe.scnBss | pe.scnRead | pe.scnWrite,
+      0x2000, b"", 0x100),
+  ], imp)
+
+test "a table of imports has a slot for each function" {
+  let imp = pe.imports(0x3000, [
+    Import("KERNEL32.dll", ["ExitProcess"]),
+    Import("USER32.dll", ["MessageBeep", "Beep"]),
+  ])
+  assert imp.dirSize == 60
+  assert imp.iatSize == 5 * 8
+  assert (pe.slot(imp, "ExitProcess") on none => 0) == imp.iatRva
+  assert (pe.slot(imp, "Beep") on none => 0) == imp.iatRva + 24
+}
+
+test "a program has its headers, sections and directories" {
+  let f = hello()
+  assert pe.isImage(f)
+  assert names(f) == [".text", ".bss", ".idata"]
+  assert f.opt.entry == 0x1000
+  assert f.opt.imageBase == pe.imageBase
+  assert f.opt.dirs[pe.dirImport].rva == 0x3000
+  assert f.opt.sizeOfHeaders == 0x200
+  assert f.opt.sizeOfImage == 0x4000
+  assert f.sections[0].rawAt == 0x200
+  assert f.sections[0].rawSize == 0x200
+  assert f.sections[1].rawAt == 0
+  assert f.sections[2].rawAt == 0x400
+}
+
+test "a program read back is the same bytes" {
+  let b = pe.write(hello())
+  let f = pe.read(b) on bad(e) => bug(e.text)
+  assert pe.write(f) == b
+  assert pe.write(pe.layout(f)) == b
+  assert f.opt.dirs == hello().opt.dirs
+}
+
+fn readError(b: Bytes): FormatError | none =
+  let _ = pe.read(b) on bad(e) => return e
+  exit none
+
+test "bytes that are not PE or COFF are refused" {
+  let e = readError(b"MZ") on none => bug("read")
+  assert e.at == 0
+  let b = pe.write(hello())
+  let e2 = readError(b with [64: 0x4f.toU8]) on none => bug("read")
+  assert e2.text == "the file has no PE signature"
+  // the magic of the optional header is at 88
+  let e3 = readError(b with [88: 0x0c.toU8]) on none => bug("read")
+  assert e3.text == "magic 0x20c is not PE32 or PE32+"
+  let e4 = readError(pe.write(sample()) with [0: 0.toU8])
+    on none => bug("read")
+  assert e4.text == "machine 0x8600 is not known"
+}
+
+test "an image of another machine is read" {
+  let b = pe.write(hello()) with [68: 0x64.toU8, 69: 0xaa.toU8]
+  let f = pe.read(b) on bad(e) => bug(e.text)
+  assert f.machine == pe.machineArm64
+  assert pe.write(f) == b
+}
+
+// The program as PE32: a base of 4 bytes, a base
+// of data, and 224 bytes of optional header.
+fn hello32(): File =
+  let f = hello()
+  pe.layout(f with (
+    machine: pe.machineI386, optSize: 224,
+    opt: f.opt with (magic: pe.magicPe32,
+      baseOfData: 0x2000, imageBase: 0x400000)))
+
+test "a PE32 image reads back the same" {
+  let f = hello32()
+  assert not pe.isPlus(f.opt)
+  let b = pe.write(f)
+  let g = pe.read(b) on bad(e) => bug(e.text)
+  assert pe.write(g) == b
+  assert g.opt.baseOfData == 0x2000
+  assert g.opt.imageBase == 0x400000
+  assert g.opt.stackReserve == 0x200000
+  assert g.opt.dirs == hello().opt.dirs
+  assert g.sections[0].rawAt == 0x200
+}
+
+// ---- unwind information ----
+
+fn unwound(u: Unwind): Bytes =
+  pe.unwindBytes(u) on bad(m) => bug(m)
+
+fn hexOf(b: Bytes): Str =
+  var out = ""
+  for x in b
+    if x.toInt < 16 then out += "0"
+    out += x.hex
+  out
+
+test "the unwind information of a frame on rbp" {
+  // push rbp; mov rbp, rsp; sub rsp, 32
+  let u = Unwind(8, 5, 0, [UnwindCode(1, PushReg(5)),
+    UnwindCode(4, SetFrame), UnwindCode(8, Alloc(32))])
+  let b = unwound(u)
+  assert b == Bytes([1.toU8, 8.toU8, 3.toU8, 5.toU8,
+    8.toU8, 0x32.toU8, 4.toU8, 3.toU8, 1.toU8, 0x50.toU8, 0.toU8, 0.toU8])
+  assert (pe.readUnwind(b) orelse bug("not read")) == u
+}
+
+// The bytes that GNU as 2.41 writes for the same
+// prologues, given with its `.seh_` directives.
+test "the bytes are those of another assembler" {
+  // push rbp; mov rbp, rsp; push rbx; sub rsp, 40
+  let f = Unwind(9, 5, 0, [UnwindCode(1, PushReg(5)),
+    UnwindCode(4, SetFrame), UnwindCode(5, PushReg(3)),
+    UnwindCode(9, Alloc(40))])
+  assert hexOf(unwound(f)) == "010904050942053004030150"
+  // the long forms, and an xmm register
+  let g = Unwind(25, 0, 0, [UnwindCode(7, Alloc(0x100000)),
+    UnwindCode(12, SaveReg(3, 0x40)), UnwindCode(17, SaveXmm(6, 0x50)),
+    UnwindCode(25, SaveReg(6, 0x90000))])
+  assert hexOf(unwound(g)) ==
+    "01190a001965000009001168" + "05000c3408000711" + "00001000"
+  // the frame of the processor, with an error code
+  let h = Unwind(7, 0, 0, [UnwindCode(0, MachineFrame(true)),
+    UnwindCode(7, Alloc(0x1000))])
+  assert hexOf(unwound(h)) == "0107030007010002001a0000"
+}
+
+test "every kind of unwind code reads back" {
+  let u = Unwind(90, 13, 48, [UnwindCode(2, PushReg(15)),
+    UnwindCode(9, Alloc(128)), UnwindCode(16, Alloc(136)),
+    UnwindCode(23, Alloc(524_280)), UnwindCode(30, Alloc(524_288)),
+    UnwindCode(35, SetFrame), UnwindCode(40, SaveReg(3, 524_280)),
+    UnwindCode(50, SaveReg(6, 524_288)), UnwindCode(60, SaveXmm(6, 32)),
+    UnwindCode(70, SaveXmm(15, 1_048_576)),
+    UnwindCode(80, MachineFrame(true)), UnwindCode(90, MachineFrame(false))])
+  let b = unwound(u)
+  assert b.size % 4 == 0
+  assert (pe.readUnwind(b) orelse bug("not read")) == u
+}
+
+test "unwind information that does not fit is refused" {
+  let far = Unwind(256, 0, 0, [])
+  assert (pe.unwindBytes(far) orelse b"") == b""
+  let odd = Unwind(8, 0, 0, [UnwindCode(4, Alloc(12))])
+  assert (pe.unwindBytes(odd) orelse b"") == b""
+  let late = Unwind(8, 0, 0, [UnwindCode(4, PushReg(5)),
+    UnwindCode(1, PushReg(3))])
+  assert (pe.unwindBytes(late) orelse b"") == b""
+}
+
+test "the table of functions is in the order of addresses" {
+  let b = pe.functionTable([FunctionEntry(0x2000, 0x2010, 0x5000),
+    FunctionEntry(0x1000, 0x1020, 0x5008)])
+  assert b.size == 2 * pe.functionSize
+  assert pe.readFunctions(b).map(f => f.start) == [0x1000, 0x2000]
+}
+
+// ---- unwind information of ARM64 ----
+
+fn armUnwound(u: ArmUnwind): Bytes =
+  pe.armUnwindBytes(u) on bad(m) => bug(m)
+
+fn armBack(u: ArmUnwind): ArmUnwind =
+  pe.readArmUnwind(armUnwound(u)) on bad(m) => bug(m)
+
+// The function clang was given, with `.seh_`
+// lines: pacibsp; stp x29, x30, [sp, -32]!;
+// str x19, [sp, 16]; mov x29, sp; sub sp, sp, 64;
+// two ends that undo it. The bytes are those of
+// clang 18's `.xdata`.
+test "the unwind information of ARM64 is as clang writes it" {
+  let end = [AllocStack(64), SaveX(19, 16), SaveFpLrPre(32), SignLr]
+  let u = ArmUnwind(72, true,
+    [AllocStack(64), SetFp, SaveX(19, 16), SaveFpLrPre(32), SignLr],
+    [ArmEpilogue(28, end), ArmEpilogue(52, end)])
+  let b = armUnwound(u)
+  assert hexOf(b) == "120080200700c0010d00c00104e1d002" +
+    "83fce404d00283fce4e3e3e3"
+  assert armBack(u) == u
+}
+
+test "an end of ARM64 that the prologue ends with shares its codes" {
+  let u = ArmUnwind(24, true, [SaveFpLrPre(16), SignLr],
+    [ArmEpilogue(12, [SaveFpLrPre(16), SignLr])])
+  let b = armUnwound(u)
+  // a header, one end, and one word of codes
+  assert b.size == 12
+  assert hexOf(b).endsWith("81fce4e3")
+  assert armBack(u) == u
+}
+
+test "a stretch of ARM64 with no prologue starts with end_c" {
+  let u = ArmUnwind(16, false, [SaveX(30, 16), AllocStack(32), SignLr], [])
+  let b = armUnwound(u)
+  assert b[4] == 0xe5.toU8
+  assert armBack(u) == u
+}
+
+test "every kind of unwind code of ARM64 reads back" {
+  let u = ArmUnwind(400, true, [NoOp, AllocStack(0x100000),
+    AllocStack(4096), AllocStack(496), SetFp, SaveFpLr(504),
+    SaveX(30, 504), SaveX(19, 0), SaveFpLrPre(512), SignLr], [])
+  assert armBack(u) == u
+}
+
+test "many ends of ARM64 take the long header" {
+  var ends: List<ArmEpilogue> = []
+  for k in 0..40
+    ends = ends + [ArmEpilogue(16 + 8 * k, [SaveFpLrPre(16)])]
+  let u = ArmUnwind(400, true, [SaveFpLrPre(16)], ends)
+  let b = armUnwound(u)
+  // no count of ends or words in the first word
+  assert b[2].toInt / 64 == 0 and b[3] == 0.toU8
+  assert armBack(u) == u
+}
+
+test "unwind information of ARM64 that does not fit is refused" {
+  let odd = ArmUnwind(8, true, [AllocStack(12)], [])
+  assert (pe.armUnwindBytes(odd) orelse b"") == b""
+  let far = ArmUnwind(8, true, [SaveX(19, 512)], [])
+  assert (pe.armUnwindBytes(far) orelse b"") == b""
+  let long = ArmUnwind(4 * 0x40000, true, [SignLr], [])
+  assert (pe.armUnwindBytes(long) orelse b"") == b""
+}
+
+test "the table of functions of ARM64 is sorted by address" {
+  let b = pe.armFunctionTable([ArmFunctionEntry(0x2000.toU32, 0x5000.toU32),
+    ArmFunctionEntry(0x1000.toU32, 0x5008.toU32)])
+  assert b.size == 2 * pe.armFunctionSize
+  assert pe.readArmFunctions(b).map(f => f.start.toInt) == [0x1000, 0x2000]
+}
