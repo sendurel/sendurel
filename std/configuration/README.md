@@ -144,6 +144,7 @@ pub fn variables(start: Str,
 | `APP_SERVER__MAX_SIZE` | `server.maxSize` |
 
 - A part of the name is matched to a key that the sources before it have, with case, `-` and `_` not looked at. So `MAX_SIZE` finds `maxSize`, `max-size` and `max_size`. A key that no source has yet is written by the rule for names, see [Options](#options).
+- A key is a value or a table. With `APP_X` and `APP_X__Y` both set, `read` takes `bad` and names both, as the order of variables means nothing. This holds within one source; a stronger source replaces what a weaker one said.
 - **`Only(["PORT": "server.port"])`** takes the variables it names, each with its key.
 - `variables` makes the names for `Only` with one `_` everywhere, from a list of keys. Two keys that would get one name are a `bug`.
 
