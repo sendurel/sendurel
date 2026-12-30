@@ -416,7 +416,7 @@ with Db = tx          // only the block
 let t  = now()         // an operation
 let t2 = Clock.now()   // the full form
 
-effect Yield<T> =
+effect Yield<unique T> =
   .yield(x: T)
 
 // an operation that may be resumed
