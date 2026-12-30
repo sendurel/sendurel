@@ -1,0 +1,212 @@
+// T-197: A web service with a database, run against fake providers
+
+import std/db { DbError, sql, one }
+import std/json
+import std/net.http {
+  Request,
+  Response,
+  Method,
+  uri,
+  ok,
+  notFound,
+  badRequest,
+}
+
+data Draft = (customer: Str, cents: Int)
+  derives Eq, Codec
+
+data Invoice =
+  (id: Int, customer: Str, cents: Int)
+  derives Eq, Codec
+
+// the service reaches storage only here
+effect Invoices =
+  .load(id: Int): Invoice
+      | none
+      | fail: DbError
+  .insert(d: Draft): Invoice
+      | fail: DbError
+
+// --- the service ---
+
+fn dispatch(req: Request): Response =
+  route(req)
+    on fail(_) => unavailable()
+
+fn route(req: Request): Response =
+  match (req.method, req.path)
+    (Get, ["invoices", id]) =>
+      fetchInvoice(id)
+    (Post, ["invoices"]) =>
+      createInvoice(req.body)
+    _ => notFound()
+
+fn fetchInvoice(text: Str): Response =
+  let id = parseInt(text)
+    on bad(_) => return badRequest("id")
+  let inv = load(id)
+    on none => return notFound()
+  ok(json.encode(inv).bytes)
+
+fn createInvoice(body: Bytes): Response =
+  let text = body.decode
+    on bad(_) => return badRequest("utf-8")
+  let d = json.decode<Draft>(text)
+    on bad(e) => return badRequest(e.path)
+  if d.cents <= 0 then
+    return badRequest("cents")
+  let inv = insert(d)
+  created(json.encode(inv).bytes)
+
+// Status codes from the IANA HTTP Status
+// Code Registry: 201 Created is RFC 9110
+// section 15.3.2, 503 Service Unavailable
+// is RFC 9110 section 15.6.4.
+fn created(body: Bytes): Response =
+  Response(
+    status: 201,
+    headers: ["content-type": "application/json"],
+    body: body)
+
+fn unavailable(): Response =
+  Response(status: 503, headers: [:],
+           body: b"")
+
+// --- providers ---
+
+// the real one, over the database;
+// the tests below do not run it
+fn database(): Invoices =
+  .load(id) =>
+    one<Invoice>(sql"""
+      select * from invoices
+      where id = {id}
+      """)
+  .insert(d) =>
+    one<Invoice>(sql"""
+      insert into invoices (customer, cents)
+      values ({d.customer}, {d.cents})
+      returning *
+      """)
+      on none => bug("no row returned")
+
+// a fake that keeps rows in memory
+fn memory(): Invoices =
+  var rows: Map<Int, Invoice> = [:]
+  var last = 0
+  .load(id) => rows.get(id)
+  .insert(d) =>
+    last += 1
+    let inv = Invoice(last, d.customer, d.cents)
+    rows[last] = inv
+    inv
+
+// a fake whose database is down
+fn down(): Invoices =
+  .load(id) => exit fail(Timeout)
+  .insert(d) => exit fail(Timeout)
+
+// --- test helpers ---
+
+fn request(m: Method, path: List<Str>,
+           body: Bytes = b""): Request =
+  let joined = path.join("/")
+  let u = uri("http://shop.test/{joined}")
+    on bad(_) => bug("bad url")
+  Request(method: m, url: u, path: path,
+          headers: [:], body: body)
+
+fn postDraft(d: Draft): Response =
+  let body = json.encode(d).bytes
+  dispatch(request(Post, ["invoices"], body))
+
+fn getById(id: Str): Response =
+  dispatch(request(Get, ["invoices", id]))
+
+fn invoiceIn(r: Response): Invoice =
+  let text = r.body.decode orelse bug("not text")
+  json.decode<Invoice>(text)
+    on bad(_) => bug("not an invoice")
+
+// the library helpers set the status
+fn sameStatus(a: Response, b: Response): Bool =
+  a.status == b.status
+
+// --- tests ---
+
+test "a created invoice can be read back" {
+  with Invoices = memory()
+
+  let made = postDraft(Draft("Ann", 1250))
+  let inv  = invoiceIn(made)
+  let got  = getById("{inv.id}")
+
+  assert made.status == 201
+  assert inv == Invoice(1, "Ann", 1250)
+  assert sameStatus(got, ok(b""))
+  assert invoiceIn(got) == inv
+}
+
+test "ids count up" {
+  with Invoices = memory()
+
+  let a = invoiceIn(postDraft(Draft("Ann", 100)))
+  let b = invoiceIn(postDraft(Draft("Bob", 200)))
+
+  assert a.id == 1
+  assert b.id == 2
+  assert invoiceIn(getById("2")).customer == "Bob"
+}
+
+test "an unknown invoice is not found" {
+  with Invoices = memory()
+
+  let r = getById("42")
+
+  assert sameStatus(r, notFound())
+}
+
+test "an id that is not a number is rejected" {
+  with Invoices = memory()
+
+  let r = getById("abc")
+
+  assert sameStatus(r, badRequest())
+}
+
+test "a body that is not a draft is rejected" {
+  with Invoices = memory()
+  let req = request(Post, ["invoices"],
+                    b"not json")
+
+  let r = dispatch(req)
+
+  assert sameStatus(r, badRequest())
+}
+
+test "a draft with no amount is rejected" {
+  with Invoices = memory()
+
+  let r = postDraft(Draft("Ann", 0))
+
+  assert sameStatus(r, badRequest())
+  assert sameStatus(getById("1"), notFound())
+}
+
+test "an unknown route is not found" {
+  with Invoices = memory()
+
+  let r = dispatch(request(Get, ["users"]))
+
+  assert sameStatus(r, notFound())
+}
+
+test "a database failure becomes 503" {
+  with Invoices = down()
+
+  let a = getById("1")
+  let b = postDraft(Draft("Ann", 100))
+
+  assert a.status == 503
+  assert b.status == 503
+}

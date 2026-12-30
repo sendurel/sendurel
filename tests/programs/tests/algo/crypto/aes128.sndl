@@ -1,0 +1,278 @@
+// T-165: AES-128 on single blocks: encrypt, then decrypt
+
+import std/encoding.text { fromHex, hex }
+import std/test { expectBug }
+
+// AES-128 as FIPS 197 defines it. The state
+// is 16 bytes, column by column: byte r + 4c
+// is row r of column c.
+//
+// The key, the plaintext and the expected
+// ciphertext are the AES-128 example vector
+// of FIPS 197 as published in 2001,
+// Appendix C.1, read from nvlpubs.nist.gov/
+// nistpubs/FIPS/NIST.FIPS.197.pdf. The
+// update of 2023 moved the vectors out of
+// the standard. The ciphertext was checked
+// against the Python package cryptography
+// 50.0.1 on 9 December 2026.
+//
+// The S-box is computed from its definition
+// instead of being copied: the inverse in
+// GF(2 ** 8), then an affine map.
+//
+// The state, the round keys and the tables
+// are Bytes. A byte widens with toInt to
+// index a table.
+
+// ---- arithmetic in GF(2 ** 8), modulo
+// x ** 8 + x ** 4 + x ** 3 + x + 1
+
+// times x
+fn xtime(a: U8): U8 =
+  let shifted = (a.toInt << 1).wrapU8
+  if a & 0x80 == 0 then shifted
+  else shifted ^ 0x1B
+
+fn gmul(a: U8, b: U8): U8 =
+  var p: U8 = 0
+  var x = a
+  var y = b
+  for _ in 0..8
+    if y & 1 == 1 then p = p ^ x
+    x = xtime(x)
+    y = y >> 1
+  p
+
+// 0 has no inverse and maps to 0
+fn inverse(a: U8): U8 =
+  if a == 0 then return 0
+  for i in 1..256
+    let x = i.toU8
+    if gmul(a, x) == 1 then return x
+  bug("every non-zero byte has an inverse")
+
+fn sboxOf(x: U8): U8 =
+  let b = inverse(x)
+  b ^ b.rotateLeft(1) ^ b.rotateLeft(2)
+    ^ b.rotateLeft(3) ^ b.rotateLeft(4)
+    ^ 0x63
+
+let sbox: Bytes = comptime {
+  Bytes((0..256).map(i => sboxOf(i.toU8)))
+}
+
+// the position of each value in sbox
+let invSbox: Bytes = comptime {
+  var inv = sbox
+  for (i, v) in sbox.indexed
+    inv = inv with [v.toInt: i.toU8]
+  inv
+}
+
+fn sub(s: Bytes, table: Bytes): Bytes =
+  Bytes(s.map(b => table[b.toInt]))
+
+// a xor b, byte by byte, as long as a
+fn xor(a: Bytes, b: Bytes): Bytes =
+  Bytes((0..a.size).map(i => a[i] ^ b[i]))
+
+// ---- the key schedule: 11 round keys of
+// 16 bytes, built four bytes at a time
+
+fn rotWord(w: Bytes): Bytes =
+  w[1..] + w[0..1]
+
+fn roundKeys(key: Bytes): List<Bytes> =
+  assert key.size == 16
+  var words = (0..4).map(i => key[4 * i..4 * i + 4])
+  var rcon: U8 = 1
+  for i in 4..44
+    var t = words[i - 1]
+    if i % 4 == 0 then
+      t = sub(rotWord(t), sbox)
+      t = t with [0: t[0] ^ rcon]
+      rcon = xtime(rcon)
+    words += [xor(words[i - 4], t)]
+  (0..11).map(r =>
+    words[4 * r..4 * r + 4].fold(b"", (acc, w) => acc + w))
+
+// ---- the round steps
+
+// row r moves r places to the left
+fn shiftRows(s: Bytes): Bytes =
+  Bytes((0..16).map(i =>
+    let r = i % 4
+    let c = i / 4
+    s[r + 4 * ((c + r) % 4)]))
+
+fn unshiftRows(s: Bytes): Bytes =
+  Bytes((0..16).map(i =>
+    let r = i % 4
+    let c = i / 4
+    s[r + 4 * ((c - r) % 4)]))
+
+// each column times a fixed matrix
+fn mix(s: Bytes, m: List<List<U8>>): Bytes =
+  Bytes((0..16).map(i =>
+    let r = i % 4
+    let c = i / 4 * 4
+    var v: U8 = 0
+    for k in 0..4
+      v = v ^ gmul(m[r][k], s[c + k])
+    v))
+
+let mixM: List<List<U8>> =
+  [[2, 3, 1, 1], [1, 2, 3, 1],
+    [1, 1, 2, 3], [3, 1, 1, 2]]
+
+let unmixM: List<List<U8>> =
+  [[14, 11, 13, 9], [9, 14, 11, 13],
+    [13, 9, 14, 11], [11, 13, 9, 14]]
+
+// ---- one block
+
+fn encrypt(key: Bytes, block: Bytes): Bytes =
+  assert block.size == 16
+  let ks = roundKeys(key)
+  var s = xor(block, ks[0])
+  for r in 1..=10
+    s = shiftRows(sub(s, sbox))
+    if r < 10 then s = mix(s, mixM)
+    s = xor(s, ks[r])
+  s
+
+fn decrypt(key: Bytes, block: Bytes): Bytes =
+  assert block.size == 16
+  let ks = roundKeys(key)
+  var s = xor(block, ks[10])
+  for r in (0..10).reverse
+    s = sub(unshiftRows(s), invSbox)
+    s = xor(s, ks[r])
+    if r > 0 then s = mix(s, unmixM)
+  s
+
+fn hexBytes(text: Str): Bytes =
+  fromHex(text)
+    orelse bug("bad hex in a test")
+
+// in lower case, as the published values
+// are: the case encoding.hex writes is not
+// stated
+fn hexOf(b: Bytes): Str =
+  hex(b).lower
+
+// ---- the example of the standard
+
+test "FIPS 197 example for AES-128" {
+  // key 00 01 .. 0F, plaintext 00 11 22 ..
+  // FF
+  let key = hexBytes(
+    "000102030405060708090a0b0c0d0e0f")
+  let plain = hexBytes(
+    "00112233445566778899aabbccddeeff")
+
+  let ct = encrypt(key, plain)
+
+  // FIPS 197 (2001), Appendix C.1.
+  let expected =
+    "69c4e0d86a7b0430d8cdb78070b4c55a"
+  assert hexOf(ct) == expected
+  assert decrypt(key, ct) == plain
+}
+
+// ---- checks that need no published value
+
+test "decrypting gives the block back" {
+  let keys = [
+    hexBytes("000102030405060708090a0b0c0d0e0f"),
+    hexBytes("ffffffffffffffffffffffffffffffff"),
+    hexBytes("2b2b2b2b000000001111111180808080")]
+  let blocks = [
+    hexBytes("00000000000000000000000000000000"),
+    hexBytes("0123456789abcdef0123456789abcdef"),
+    hexBytes("ffeeddccbbaa99887766554433221100")]
+
+  for k in keys
+    for b in blocks
+      let ct = encrypt(k, b)
+      assert ct != b
+      assert decrypt(k, ct) == b
+}
+
+test "the key changes the ciphertext" {
+  let b = hexBytes(
+    "00112233445566778899aabbccddeeff")
+  let k1 = hexBytes(
+    "000102030405060708090a0b0c0d0e0f")
+  let k2 = hexBytes(
+    "000102030405060708090a0b0c0d0e0e")
+
+  assert encrypt(k1, b) != encrypt(k2, b)
+}
+
+test "the S-box is a permutation" {
+  assert sbox.size == 256
+  assert Set(sbox.toList).size == 256
+  for i in 0..256
+    let x = i.toU8
+    assert invSbox[sbox[i].toInt] == x
+}
+
+test "the S-box follows from its definition" {
+  // 0 has no inverse: only the constant
+  assert sbox[0] == 0x63
+  // 1 is its own inverse:
+  // 1 ^ 2 ^ 4 ^ 8 ^ 16 ^ 0x63
+  assert sbox[1] == 0x7C
+}
+
+test "the S-box has no fixed point" {
+  for i in 0..256
+    assert sbox[i] != i.toU8
+}
+
+test "multiplication in the field" {
+  assert gmul(0x80, 2) == 0x1B
+  assert gmul(0x53, 1) == 0x53
+  assert gmul(0, 0xFF) == 0
+  for i in 1..256
+    let a = i.toU8
+    assert gmul(a, inverse(a)) == 1
+    assert gmul(a, 3) == gmul(3, a)
+}
+
+test "the row and column steps undo" {
+  let s = Bytes((0..16).map(i => (i * 17).toU8))
+
+  assert unshiftRows(shiftRows(s)) == s
+  assert mix(mix(s, mixM), unmixM) == s
+}
+
+test "shifting rows moves row r by r" {
+  let s = Bytes((0..16).map(i => i.toU8))
+
+  let t = shiftRows(s)
+
+  // row 0 stays; row 1 of column 0 comes
+  // from column 1
+  assert t[0..4] == Bytes([0, 5, 10, 15])
+}
+
+test "the first round key is the key" {
+  let key = hexBytes(
+    "2b2b2b2b000000001111111180808080")
+
+  let ks = roundKeys(key)
+
+  assert ks.size == 11
+  assert ks[0] == key
+  assert ks.all(k => k.size == 16)
+}
+
+test "a block of the wrong size is a bug" {
+  let key = hexBytes(
+    "000102030405060708090a0b0c0d0e0f")
+
+  expectBug { encrypt(key, b"too short") }
+}
