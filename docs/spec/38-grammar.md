@@ -501,7 +501,7 @@ statement =
   | expr assign value
   | expr ".=" name {postfix}
   | clause
-  | ".." expr
+  | ".." expr ["as" "self"]
   | on
 let     = "let" pattern [":" type]
           "=" value
@@ -517,7 +517,7 @@ assign  = "=" | "+=" | "-=" | "*=" | "/="
 ```
 
 - `name or {handler}` is a statement call, as `assert x == 1`. After the name and a space, on the same line, stands a name, a literal, `not`, `if`, `match`, `(`, `[`, or a minus that touches what follows it.
-- A `clause` and `..expr` stand at the end of a block, which is then an object. An `on` on its own stands at the start of a `supervise` block.
+- `..expr as self` forwards with the object around it as `self`. A `clause` and `..expr` stand at the end of a block, which is then an object. An `on` on its own stands at the start of a `supervise` block.
 - The first member of `x .= f(a).g` is called on `x`.
 - A `let` that names a case needs an `orelse`, unless the case always fits.
 

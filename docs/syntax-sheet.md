@@ -195,7 +195,7 @@ fn loud(inner: Greeter): Greeter =
 // forward with this object as self
 fn louder(inner: Greeter): Greeter =
   .name => inner.name.upper
-  ..inner(self: self)
+  ..inner as self
 
 // another type: what both have
 fn named(inner: Repo): NamedRepo =
