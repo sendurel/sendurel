@@ -1,0 +1,508 @@
+// compiler/passes/src/passes/chains.sndl
+// The pass `chains`: a chain of core's walks over a
+// collection becomes one `for`, with the lambdas
+// put in its body. `xs.map(f).filter(p).sum` makes
+// no list on the way, and calls no function value.
+//
+//   $s3: List<I64> = @map(xs, #1, ...)
+//   $s4: List<I64> = @filter($s3, #2, ...)
+//   $s5: I64 = @sum($s4, ...)
+//     =>
+//   acc: I64 = slot 0
+//   join e
+//   for c let x: I64 in xs -> [e]
+//   ... the lines of #1, then of #2 ...
+//   store acc, $s9
+//   jump c
+// e(drop):
+//   $s5: I64 = load acc
+//
+// A chain is a source, steps and an end:
+//
+// - The source is a collection of core: a list, an
+//   array, a range, a text, bytes, a set or a map.
+// - The steps are `map`, `filter`, `flatMap`,
+//   `indexed`, `zip`, and `take` and `drop` of a
+//   list.
+// - The end is `fold`, `sum`, `min` and `max` of
+//   numbers, `count`, `any`, `all`, `find`,
+//   `first`, `size`, `isEmpty`, `has`, the `for`
+//   that walks the result, or a list.
+//
+// A step alone is a chain of one, and always a
+// loop. Two steps are joined where the program
+// cannot tell but by which bug ends it
+// (`quiet.sndl` has the words):
+//
+// - One step may be loud; then the others are sure
+//   and read nothing it can change.
+// - A step that stops early (`any`, `take`) wants
+//   each step before it to be sure: they no longer
+//   run for the items after the stop.
+// - No step changes a variable another one reads.
+//
+// Where a step does not fit, the chain is cut
+// before it: the steps so far make a list, and the
+// next loop walks that. `ChainNote` says where and
+// why (`sndl build --chains`).
+//
+// It runs first, before `loops`, which then sees
+// a range as the source, and before `counts`.
+
+import sndl/form
+import sndl/form {
+  Atom, BindHow, CapKind, Exits, FArg, FBlock, FClass, FLine, FModule,
+  FType, FUnit, Pos, Val,
+}
+
+/// A place where a chain was cut: the package, the
+/// file, the place of the step, and why.
+pub data ChainNote = (pkg: Str, path: Str, at: Pos, text: Str)
+
+/// The program with its chains as loops, and the
+/// places where one was cut.
+pub fn chainsProgram(mods: List<FModule>): (List<FModule>, List<ChainNote>) =
+  var walks: List<Bool> = []
+  for m in mods
+    walks .= push(m.pkg != "sndl/runtime" and hasWalk(m))
+  if not walks.any(x => x) then return (mods, [])
+  var w = worldOf(mods)
+  var notes: List<ChainNote> = []
+  var out = mods
+  for (mi, has) in walks.indexed
+    if has then out[mi] = chainsModule(!w, mods[mi], !notes)
+  (out, notes)
+
+fn hasWalk(m: FModule): Bool =
+  for s in m.syms
+    if s.kind == form.SFn and s.pkg == "std/core" and isWalk(s) then return true
+  false
+
+fn isWalk(s: form.Sym): Bool =
+  if s.on == "List" then return ["take", "drop", "zip"].has(s.name)
+  s.on == "" and (walkNames.has(s.name) or s.name == "zip" or s.name == "drop")
+
+// ---- what a chain is ----
+
+// A step or an end of a chain: the line of a block,
+// what it does by its name in core (`for` and
+// `list` too), the value it binds, what it walks,
+// its arguments and its exits.
+data Step = (
+  i: Int,
+  op: Str,
+  how: BindHow,
+  v: Int,
+  src: Atom,
+  args: List<FArg>,
+  xs: Exits,
+  at: Pos,
+  f: Int = -1,
+)
+
+let stepOps: List<Str> = [
+  "map", "filter", "flatMap", "indexed", "zip", "take", "drop",
+]
+
+fn argNamed(args: List<FArg>, name: Str): Option<Atom> =
+  for a in args
+    if a.name == name then return Some(a.a)
+  None
+
+// The arguments given by position.
+fn plain(args: List<FArg>): List<Atom> =
+  args.filter(a => a.name == "").map(a => a.a)
+
+// The step a line is, if it is one.
+fn stepOf(m: FModule, u: FUnit, defs: List<Option<Val>>, i: Int, l: FLine)
+    : Option<Step> =
+  match l
+    LBind(how, v, VCall(ASym(s), args), xs, at) =>
+      if s < 0 or s >= m.syms.size or args.isEmpty then return None
+      let e = m.syms[s]
+      if e.kind != form.SFn or e.pkg != "std/core" or not isWalk(e) then
+        return None
+      if xs.bug >= 0 or xs.cancel >= 0 then return None
+      if not walked(m, u, args[0].a) then return None
+      let n = plain(args).size
+      let want = match e.name
+        "fold" => 3
+        "first" => 1
+        "indexed" => 1
+        "sum" => 1
+        "min" => 1
+        "max" => 1
+        _ => 2
+      if n != want then return None
+      // `take` and `drop` of a list only
+      if (e.name == "take" or e.name == "drop") and e.on != "List"
+          and coreType(m, atomType(u, args[0].a)) != "List" then return None
+      Some(Step(i, e.name, how, v, args[0].a, args, xs, at, f: s))
+    LBind(how, v, VDot(g, name, args), xs, at) =>
+      if not ["size", "isEmpty", "has"].has(name) or args.isEmpty then
+        return None
+      if not isSeq(m, defs, g) or not walked(m, u, args[0].a) then return None
+      Some(Step(i, name, how, v, args[0].a, args, xs, at))
+    _ => None
+
+fn atomType(u: FUnit, a: Atom): FType =
+  match a
+    AVal(n) if n >= 0 and n < u.vals.size => u.vals[n].ty
+    _ => form.TUnknown
+
+fn walked(m: FModule, u: FUnit, a: Atom): Bool =
+  (a is AVal(_)) and isCoreSource(m, u, a)
+
+// Whether an atom is core's `Seq` of a collection.
+fn isSeq(m: FModule, defs: List<Option<Val>>, g: Atom): Bool =
+  let s = match rootAtom(defs, g)
+    ASym(x) => x
+    AVal(n) => match defs[n]
+      Some(VCall(ASym(x), _)) => x
+      _ => -1
+    _ => -1
+  s >= 0 and s < m.syms.size and m.syms[s].pkg == "std/core"
+    and m.syms[s].name.startsWith("Seq<")
+
+// The value an atom is, or -1.
+fn valOf(a: Atom): Int =
+  match a
+    AVal(n) => n
+    _ => -1
+
+// The line of a block that binds a value, before
+// line `i`, or -1.
+fn binder(ls: List<FLine>, i: Int, v: Int): Int =
+  var j = i - 1
+  while j >= 0
+    match ls[j]
+      LBind(_, n, _, _, _) => if n == v then return j
+      _ => ()
+    j -= 1
+  -1
+
+// The steps before a step, from the first, in one
+// block: each gives its list to the next one alone.
+// `stop` has the values a chain was cut at.
+fn stepsTo(m: FModule, u: FUnit, defs: List<Option<Val>>, uses: List<Int>,
+           ls: List<FLine>, last: Step, stop: Map<Int, Bool>)
+    : (List<Step>, List<Int>) =
+  var out = [last]
+  var names: List<Int> = []
+  var cur = last
+  while true
+    var v = valOf(cur.src)
+    var at = cur.i
+    var links: List<Int> = []
+    var found: Option<Step> = None
+    while v >= 0 and v < uses.size and uses[v] == 1 and not stop.has(v)
+      let j = binder(ls, at, v)
+      if j < 0 then break
+      match ls[j]
+        LBind(_, _, VAtom(a), _, _) =>
+          links .= push(j)
+          at = j
+          v = valOf(a)
+        _ =>
+          found = stepOf(m, u, defs, j, ls[j])
+          break
+    match found
+      Some(s) =>
+        if not stepOps.has(s.op) then break
+        out = [s] + out
+        names = names + links
+        cur = s
+      None => break
+  (out, names)
+
+// ---- which steps join ----
+
+// A step as the rule of joining sees it.
+data Piece = (eff: Eff, stops: Bool, i: Int, name: Str)
+
+// Whether the pieces of a joined loop may run in
+// turns: "" or why not.
+fn whyNot(items: List<Piece>): Str =
+  var loud = -1
+  for (k, it) in items.indexed
+    if it.eff.loud == "" then continue
+    if loud >= 0 then
+      return "{it.name} {it.eff.loud}, and {items[loud].name} "
+        + items[loud].eff.loud
+    loud = k
+  if loud >= 0 then
+    let l = items[loud]
+    for (k, it) in items.indexed
+      if k == loud then continue
+      if it.eff.bugs then
+        return "{l.name} {l.eff.loud}, and {it.name} may end in a bug"
+      if l.eff.wild and (it.eff.mut or not it.eff.reads.isEmpty) then
+        return "{l.name} {l.eff.loud}, and {it.name} reads what may change"
+  for (k, it) in items.indexed
+    if it.stops then
+      for j in 0..k
+        if items[j].eff.bugs or items[j].eff.loud != "" then
+          return "{it.name} stops early, and {items[j].name} may end in a bug"
+    for s in it.eff.writes
+      for (j, other) in items.indexed
+        if j == k then continue
+        if hasIn(other.eff.reads, s) or hasIn(other.eff.writes, s) then
+          return "{it.name} changes a variable that {other.name} reads"
+  ""
+
+// The function a step calls on each item.
+fn stepFn(s: Step): Option<Atom> =
+  let ps = plain(s.args)
+  if ["map", "filter", "flatMap", "any", "all", "count", "find"].has(s.op) then
+    Some(ps[1])
+  else if s.op == "fold" then Some(ps[2])
+  else None
+
+fn wholeLit(a: Atom): Bool =
+  match a
+    ALit(l) => l.kind == "int" and not l.text.startsWith("-")
+    _ => false
+
+fn stepItem(w: !World, m: FModule, u: FUnit, defs: List<Option<Val>>, b: Int,
+            s: Step): Piece =
+  var e = match stepFn(s)
+    Some(f) => calledEff(!w, m, u, defs, f)
+    None => sureEff()
+  if s.op == "take" or s.op == "drop" then
+    if not wholeLit(plain(s.args)[1]) then e = bugEff()
+  if s.op == "has" or s.op == "min" or s.op == "max" or s.op == "sum" then
+    let c = if s.v >= 0 then u.vals[s.v].cls else form.CUnit
+    let plainly = match argNamed(s.args, if s.op == "has" then "$g0" else "$g1")
+      Some(ASym(g)) => m.syms[g].pkg == "std/core"
+      _ => false
+    if not plainly or (s.op == "sum" and not form.isFloatClass(c)) then
+      e = bugEff()
+  if s.op == "for" then e = bodyEff(!w, m, u, defs, b)
+  let stops = ["take", "any", "all", "find", "first", "isEmpty", "has"]
+    .has(s.op)
+  let leaves = s.op == "for" and e.loud != "" and not e.wild
+  if leaves then
+    return Piece(e with (loud: ""), true, s.i, "the `for`")
+  Piece(e, stops, s.i, if s.op == "for" then "the `for`" else "`{s.op}`")
+
+// What the body of the `for` that ends block `b`
+// does in a round. It is the next block.
+fn bodyEff(w: !World, m: FModule, u: FUnit, defs: List<Option<Val>>, b: Int)
+    : Eff =
+  let ls = u.blocks[b].lines
+  let (body, end) = match ls[ls.size - 1]
+    LFor(x, _, y, _, _, _) => (x, y)
+    _ => return wildEff("is no `for`")
+  let lb = labelBlocks(u)
+  var seen: List<Bool> = List.repeat(false, u.blocks.size)
+  var work = [b + 1]
+  seen[b + 1] = true
+  var out = sureEff()
+  var own: List<Int> = []
+  var i = 0
+  while i < work.size
+    let blk = u.blocks[work[i]]
+    i += 1
+    for l in blk.lines
+      match l
+        LSlot(s, _, _) => own .= push(s)
+        _ => ()
+      out = bothEff(out, lineEff(!w, m, u, defs, l, true))
+      if l is LJoin(_, _) then continue
+      for j in form.lineLabels(l)
+        if j == body or j < 0 or j >= lb.size then continue
+        if j == end then
+          out = bothEff(out, leaveEff("leaves early"))
+          continue
+        let t = lb[j]
+        if t >= 0 and not seen[t] then
+          seen[t] = true
+          work .= push(t)
+  let ownS = sorted(own)
+  let writes = out.writes.filter(s => not own.has(s))
+  let reads = out.reads.filter(s => not own.has(s))
+  // a variable that someone reads after a bug, or
+  // that is not of this function
+  for s in writes
+    if keepsSlot(u, s) then
+      return wildEff("changes a variable that outlives the loop")
+  out with (reads: reads, writes: writes)
+
+fn keepsSlot(u: FUnit, s: Int): Bool =
+  for c in u.captures
+    if c.kind == form.CapSlot and c.inner == s then return true
+  for p in u.params
+    if p.isSlot and p.n == s then return true
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LUse(_, _, _, _) => return true
+        LDefer(_, _) => return true
+        LSupervise(_, _) => return true
+        LTaskScope(_, _) => return true
+        _ => ()
+  false
+
+// The steps from the last cut on, and the reason of
+// that cut, or "". `known` has what each step is.
+fn lastRun(w: !World, m: FModule, u: FUnit, defs: List<Option<Val>>, b: Int,
+           steps: List<Step>): (List<Step>, Str) =
+  let ls = u.blocks[b].lines
+  var run: List<Step> = []
+  var items: List<Piece> = []
+  var why = ""
+  for (k, s) in steps.indexed
+    let it = stepItem(!w, m, u, defs, b, s)
+    var next = items
+    if run.isEmpty then
+      if coreType(m, atomType(u, s.src)) == "Array" then
+        next .= push(Piece(Eff(mut: true), false, s.i, "the array"))
+    else
+      // the lines between the two steps
+      var between = sureEff()
+      for j in steps[k - 1].i + 1..s.i
+        between = bothEff(between, lineEff(!w, m, u, defs, ls[j], true))
+      next .= push(Piece(between, false, s.i, "the code between"))
+    next .= push(it)
+    let no = if run.isEmpty then "" else whyNot(next)
+    if no == "" then
+      run .= push(s)
+      items = next
+    else
+      why = no
+      run = [s]
+      items = if coreType(m, atomType(u, s.src)) == "Array" then
+          [Piece(Eff(mut: true), false, s.i, "the array"), it]
+        else [it]
+  (run, why)
+
+// ---- the units ----
+
+fn chainsModule(w: !World, m0: FModule, notes: !List<ChainNote>): FModule =
+  var m = m0
+  var touched: List<Bool> = List.repeat(false, m.units.size)
+  var gone: List<Int> = []
+  // the units inside come after the one around, and
+  // go first
+  var n = m.units.size - 1
+  while n >= 0
+    if not m.units[n].blocks.isEmpty and chainsUnit(!w, !m, n, !gone,
+        !notes) then touched[n] = true
+    n -= 1
+  if not touched.any(t => t) then return m
+  tidyModule(withoutUnits(m, gone), touched)
+
+// The module without the lambdas that were put in
+// place. A unit's number is part of its name, which
+// the value of a `comptime` block may hold as text,
+// so the others keep theirs: an object with nothing
+// in it, for which no code is written, stands where
+// a lambda was.
+fn withoutUnits(m: FModule, gone: List<Int>): FModule =
+  var units = m.units
+  for n in gone
+    let u = m.units[n]
+    units[n] = u with (parent: -1, kind: form.UObj, sym: -1, params: [],
+      exits: [], captures: [], vals: [], slots: [],
+      labels: u.labels.take(form.labelFirstExit), blocks: [])
+  m with (units: units)
+
+// Makes the chains of a unit loops. Whether it
+// changed.
+fn chainsUnit(w: !World, m: !FModule, n: Int, gone: !List<Int>,
+              notes: !List<ChainNote>): Bool =
+  var some = false
+  let d0 = defsOf(m.units[n])
+  for blk in m.units[n].blocks
+    for (i, l) in blk.lines.indexed
+      if stepOf(m, m.units[n], d0, i, l) is Some(_) then some = true
+  if not some then return false
+  var did = false
+  // the values a chain is cut at
+  var stop: Map<Int, Bool> = [:]
+  var b = 0
+  while b < m.units[n].blocks.size
+    var u = m.units[n]
+    var defs = defsOf(u)
+    var uses = valUses(m, u)
+    var i = u.blocks[b].lines.size - 1
+    while i >= 0
+      let ls = u.blocks[b].lines
+      let end = match ls[i]
+        LFor(_, src, _, _, xs, at) =>
+          if form.exitsEmpty(xs) and (src is AVal(_)) then
+            Some(Step(i, "for", BDrop, -1, src, [], xs, at))
+          else None
+        _ => stepOf(m, u, defs, i, ls[i])
+      i -= 1
+      match end
+        Some(last) =>
+          let (steps, cut) = stepsTo(m, u, defs, uses, ls, last, stop)
+          if not isEnd(last, steps.size == 1) then continue
+          let (run, why) = lastRun(!w, m, u, defs, b, steps)
+          if why != "" then
+            notes .= push(ChainNote(m.pkg, m.path, run[0].at, why))
+          if last.op == "for" and run.size == 1 then
+            stop = cutAt(stop, last.src)
+            continue
+          match writeRun(w, m, u, defs, uses, b, run, cut)
+            Some(k) =>
+              stop = cutAt(stop, run[0].src)
+              did = true
+              gone = gone + k.gone
+              u = cleaned(k.m, k.u, k.gone)
+              m = k.m with (units: k.m.units with [n: u])
+              defs = defsOf(u)
+              uses = valUses(m, u)
+              i = u.blocks[b].lines.size - 1
+            None => ()
+        None => ()
+    b += 1
+  did
+
+fn cutAt(stop: Map<Int, Bool>, a: Atom): Map<Int, Bool> =
+  match a
+    AVal(v) => stop with [v: true]
+    _ => stop
+
+// Whether a step is worth a loop of its own. A
+// `take`, a `drop`, a `zip` or a size alone is
+// quicker as it is.
+fn isEnd(s: Step, alone: Bool): Bool =
+  if not alone then return true
+  if s.op == "for" then return false
+  not ["take", "drop", "zip", "size", "isEmpty", "has", "first"].has(s.op)
+
+// The unit without the lines that made the lambdas
+// put in place, and without the types and givens
+// that nothing reads now.
+fn cleaned(m: FModule, u: FUnit, gone: List<Int>): FUnit =
+  var x = u
+  while true
+    let uses = valUses(m with (units: m.units with [u.n: x]), x)
+    var some = false
+    var blocks = x.blocks
+    for (b, blk) in x.blocks.indexed
+      var lines: List<FLine> = []
+      for l in blk.lines
+        let dead = match l
+          LBind(_, v, VAtom(AUnit(n)), _, _) => gone.has(n)
+          // the name of such a lambda too
+          LBind(how, v, y, xs, _) =>
+            (how == BTemp or (how == BLet and (y is VAtom(_)))) and v >= 0
+              and uses[v] == 0 and form.exitsEmpty(xs) and plainVal(m, y)
+          _ => false
+        if dead then some = true else lines .= push(l)
+      if lines.size < blk.lines.size then
+        blocks[b] = FBlock(blk.label, blk.params, lines)
+    if not some then return x
+    x = x with (blocks: blocks)
+  x
+
+fn plainVal(m: FModule, v: Val): Bool =
+  match v
+    VAtom(a) => not (a is ASym(_)) and not (a is AUnit(_))
+    VOp(w, _, _) => w == "type"
+    VCall(ASym(s), _) => s >= 0 and s < m.syms.size
+      and m.syms[s].kind == form.SGiven and m.syms[s].pkg == "std/core"
+    _ => false

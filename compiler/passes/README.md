@@ -48,6 +48,7 @@ Each pass takes a module and gives a module.
 `passModule` runs them once, in this order:
 
 ```
+chains
 loops
 append
 consts
@@ -62,6 +63,24 @@ No pass runs again until nothing changes.
 `counts` with `place`; the machine's flag
 `--no-passes` asks for that.
 
+- `chains`: calls of core's walks, as
+  `xs.map(f).filter(p).sum`, become one `for`
+  with the lambdas in its body. `stepOf` knows
+  the walks by their names, and `lastRun` cuts
+  a chain where two steps may not run in turns.
+  `quiet.sndl` says what a step does besides
+  giving a value: it reads the function of the
+  step, and through a `World` the functions of
+  the program that this one calls. The pass
+  takes the modules of a program at once
+  (`chainsProgram`), before they are linked,
+  and gives the cuts as `ChainNote`s. A lambda
+  put in place leaves the module. The new `for`
+  stands in the block of the last step, the
+  lines after that step in the block where the
+  loop ends. The label of the body is the label
+  of the next round, as in a `for` of the
+  source.
 - `loops`: a `for` over a range of whole
   numbers written in it, `a..b` or `a..=b`
   with `.by(s)`, `.reverse`, `.reverse.by(s)`
@@ -78,7 +97,8 @@ No pass runs again until nothing changes.
   in a `let`, one of a type variable, a `by`
   of a range that has a step. It runs before
   `counts`, which then places no count for
-  the range.
+  the range. Between the range and the `for`
+  may stand lines that cannot stop.
   When the ends and the steps are written as
   numbers and the walk has at most 8 rounds,
   the body is written once for each round
@@ -246,12 +266,18 @@ sndl test compiler/passes
 compiler/passes/scripts/check-counts.sh
 compiler/passes/scripts/check-passes.sh
 compiler/passes/scripts/check-loops.sh
+compiler/passes/scripts/check-chains.sh
 ```
 
 `check-loops.sh` runs a program of loops at the
 ends of the number types with the passes,
 without them and on the interpreter, and
 compares what the three print.
+`check-chains.sh` does the same with a program
+of random chains, whose steps print, leave by
+an exit, end in a bug or read a variable. Its
+two arguments are the number of chains and the
+seed.
 `check-passes.sh` runs every pass over the
 programs of `tests/` and the native cases of
 `compiler/machine/tests/native.d/`, and checks

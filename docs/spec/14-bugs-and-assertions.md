@@ -47,6 +47,16 @@ for s in b.trace
 
 The kinds are `Raised`, `DivisionByZero`, `Overflow`, `IndexOutOfRange`, `KeyMissing`, `AssertFailed`, `ExitInCleanup`, `Deadlock`, `NotImplemented`, `StackOverflow` and `NoProvider`. A program whose stack passes its cap takes a bug of the kind `StackOverflow`, which `supervise` can catch. The runtime keeps a reserve of stack so that the cleanup can run. `NoProvider` is the kind of an operation called with no handler and no provider around it. The compiler refuses that in `main` and in a test, so the kind is a guard.
 
+**Which bug ends a chain is not fixed.** The compiler may run the steps of a chain of core's functions in turns, item by item, as in `xs.map(f).filter(p).sum`. When two items or two steps of one chain would each end in a bug, the program ends in one of them, and which one is not said. Nothing else changes: what the steps print, the exit they leave by and the variables they set are as if each step ran alone, one after the other.
+
+```
+// both steps hold a bug: it ends in a
+// division by zero or an index out of
+// range
+[1, 0].map(x => 1 / x)
+  .map(x => xs[x + 9])
+```
+
 **`notImplemented()` stands for code that is not written yet.** It is a core function that gives `Never`, as `bug` does, so it fits wherever a value is wanted. Reaching it is a `bug` whose `kind` is `NotImplemented`.
 
 ```

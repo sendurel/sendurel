@@ -4,10 +4,11 @@ A pass takes a module of the sequent form and gives a module that means the same
 
 The passes are in the library `sndl.passes`, under `compiler/passes/`. [The sequent form](03-sequent-form.md) has the form, and [its text](04-sequent-text.md) the spelling of the examples here.
 
-## The nine passes
+## The ten passes
 
 | Pass | What it does |
 | --- | --- |
+| `chains` | A chain of `map`, `filter` and the like becomes one loop |
 | `loops` | A `for` over a range of whole numbers becomes a plain loop, or is written out round by round |
 | `append` | Adding to a list becomes one line |
 | `consts` | A list, a map or a record of constants becomes data |
@@ -21,6 +22,7 @@ The passes are in the library `sndl.passes`, under `compiler/passes/`. [The sequ
 They run in this order:
 
 ```
+chains
 loops
 append
 consts
@@ -32,6 +34,7 @@ early
 ```
 
 - `inline`, `known` and `forward` run twice, since each makes work for the others. No pass runs until nothing changes.
+- `chains` comes first: the loop it writes over a range is then one for `loops`. It reads the whole program, so it knows the functions of other packages that a step calls.
 - `loops`, `append` and `consts` come before `counts`: a range that is not made, a list of one item that is not made and a constant need no counts.
 - The others come after it. They keep the counts right, or leave alone what would need new ones.
 
@@ -50,6 +53,62 @@ main counts --passes --no-pos <path>
 ```
 
 It runs them on each file alone, so it inlines only functions of the same file. The examples below show a function before and after one pass. Hidden names, as `$s1` and `s$p9`, are the compiler's. A line wider than the page is wrapped and indented.
+
+## `chains`: a chain as one loop
+
+```
+fn total(xs: List<Int>): Int =
+  xs.map(x => x * 2)
+    .filter(x => x > 4).sum
+```
+
+Before, `map` and `filter` each make a list, and call a function value for each item. After all passes there is one `for`, with the lines of both lambdas in its body:
+
+```
+fn total(xs: List<I64>) done(I64) ..:
+  join E5
+  for C6($acc0$p7: I64 = 0)
+      $x22: I64 in xs -> [E5]
+  $s3$h23: I64 = mul.i64 $x22, 2
+  $s13$h24: Bool = gt.i64 $s3$h23, 4
+  br $s13$h24, Y9($acc0$p7),
+    C6($acc0$p7)
+Y9($acc0$p8: I64):
+  $h25: I64 = $acc0$p8
+  $h26: I64 = add.i64 $h25, $s3$h23
+  jump C6($h26)
+E5(drop, $acc0$p9: I64):
+  release xs
+  $s25: I64 = $acc0$p9
+  jump done($s25)
+```
+
+A chain is a source, steps and an end:
+
+- The source is a collection of core: a list, an array, a range, a text, bytes, a set or a map.
+- The steps are `map`, `filter`, `flatMap`, `indexed`, `zip`, and `take` and `drop` of a list.
+- The end is `fold`, `sum`, `count`, `any`, `all`, `find`, `first`, `has`, `size`, `isEmpty`, `min` or `max`, the `for` that walks the result, or a list. `sum`, `min` and `max` are for numbers.
+
+One step alone becomes a loop too. `take`, `drop`, `zip`, `first`, `has`, `size` and `isEmpty` alone stay calls, since the call is as quick. So does `sort`, which needs the whole list: a chain ends before it and another begins after it.
+
+**A lambda is put in place** when it is written in the chain or used there alone. Any other function is called in the loop, and so is a lambda with a function inside that the value of a `comptime` block holds. The pair that `indexed` or `zip` gives is not made when the lambda or the `for` only reads its parts.
+
+**Which steps join.** Run in turns, the steps must not be told apart from steps that run one after the other, but by which bug ends the program. The pass puts each step in one of three groups:
+
+| Group | What it does |
+| --- | --- |
+| sure | It has no effect, cannot end in a bug, and always ends |
+| quiet | It has no effect, and may end in a bug, as `x + 1` may |
+| loud | It has an effect, leaves by an exit, or changes a variable around it |
+
+- Quiet and sure steps join in any number.
+- One loud step joins sure steps that read nothing it can change.
+- A step that stops early, as `any`, `find` or `take`, wants each step before it to be sure: those steps no longer run for the items after the stop.
+- A step does not join one that reads a variable it changes.
+
+A function of the program is put in its group by its lines, and those of the functions it calls. A function value from elsewhere is loud.
+
+Where a step does not fit, the chain is cut before it. The steps so far make a list, and the next loop walks that one. `sndl build --chains` lists each cut with its reason.
 
 ## `loops`: a range as a loop
 
@@ -479,12 +538,12 @@ Now the `push` has the only holder. Where the change stores one item of a list, 
 
 ## What is not done
 
-- A `for` over a list, a map or a generator is not made a plain loop.
+- A `for` over a generator is not made a plain loop. So a chain over one, or over a type of a library, stays calls.
 - A function of another package is not inlined, nor one given as a value.
 - A number is not worked out through a function: `known` folds comparisons only, and `loops` the arithmetic on the number of a round.
 - The same value worked out twice is worked out twice. The same test made twice on one path is made twice.
 - A check that is the same in every round is not moved out of the loop. No pass removes the check of an index.
-- A chain of `map` and `filter` makes each list in between.
+- `toSet`, `toMap` and `join` at the end of a chain get a list. The list that a chain gives grows item by item, also where its size is known.
 - A list that never leaves its function still gets memory of its own.
 
 Some of these are planned for the next versions.

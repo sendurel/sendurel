@@ -1,0 +1,854 @@
+// compiler/passes/src/passes/chainloop.sndl
+// The loop that the pass `chains` writes for the
+// steps of a chain it joined (chains.sndl): the
+// head, the lines of each step with its lambda put in
+// place, the end, and the block after the loop.
+//
+// The parts that grow are in a `Made`. A step reads
+// the item as an `Elem` and gives the next one. What
+// ends a round goes to the label `next`, which is the
+// body of the `for`.
+
+import sndl/form
+import sndl/form {
+  Atom, BParam, BindHow, CapKind, Capture, Exits, FArg, FBlock, FClass,
+  FLabel, FLine, FModule, FTarget, FType, FUnit, FVar, LabelKind, Pos,
+  Renum, Val,
+}
+
+// An item on its way through the steps: an atom
+// with its type and class, or the two parts of a
+// pair that `indexed` or `zip` gives.
+data Elem =
+  | One(a: Atom, ty: FType, cls: FClass)
+  | Two(x: Elem, y: Elem, ty: FType)
+
+// What is written so far: the module, the unit, its
+// names, the blocks of the loop, and the block that
+// is open. `next` is the label of the next round,
+// `ends` the blocks that end a loop inside.
+data Made = (
+  m: FModule,
+  u: FUnit,
+  taken: Map<Str, Bool>,
+  blocks: List<FBlock>,
+  label: Int,
+  params: List<BParam>,
+  lines: List<FLine>,
+  next: Int,
+  pre: List<FLine>,
+  ends: List<FBlock>,
+  gone: List<Int>,
+)
+
+fn temp(k: !Made, base: Str, ty: FType, cls: FClass): Int =
+  let n = freshName(!k.taken, base, k.u.vals.size)
+  k.u.vals .= push(FVar(n, ty, cls))
+  k.u.vals.size - 1
+
+fn slot(k: !Made, base: Str, ty: FType, cls: FClass): Int =
+  let n = freshName(!k.taken, base, k.u.slots.size)
+  k.u.slots .= push(FVar(n, ty, cls))
+  k.u.slots.size - 1
+
+fn freshLabel(k: !Made, base: Str): Int =
+  let n = freshName(!k.taken, base, k.u.labels.size)
+  k.u.labels .= push(FLabel(n, LkBlock(-1)))
+  k.u.labels.size - 1
+
+fn put(k: !Made, l: FLine) = k.lines .= push(l)
+
+fn bind(k: !Made, ty: FType, cls: FClass, v: Val, at: Pos): Atom =
+  let n = temp(!k, "$h", ty, cls)
+  put(!k, LBind(BTemp, n, v, form.noExits(), at))
+  AVal(n)
+
+// Ends the open block with a jump and opens the
+// next one.
+fn turn(k: !Made, jump: FLine, to: Int, params: List<BParam>) =
+  k.blocks .= push(FBlock(k.label, k.params, k.lines + [jump]))
+  k.label = to
+  k.params = params
+  k.lines = []
+
+fn to(l: Int): FTarget = FTarget(l, [])
+
+fn boolTy(k: !Made): FType = form.TNamed(coreEntry(!k, "Bool"), [])
+fn intTy(k: !Made): FType = form.TNamed(coreEntry(!k, "I64"), [])
+
+// The entry of a type of core.
+fn coreEntry(k: !Made, name: Str): Int =
+  var m = k.m
+  let s = form.addSym(!m, form.Sym(form.SData, "std/core", "core", name))
+  k.m = m
+  s
+
+// The class of the values of a type, where it is
+// known.
+fn classIn(w: World, m: FModule, t: FType): Option<FClass> =
+  match form.typeClass(m.syms, t)
+    Some(c) => return Some(c)
+    None => ()
+  match t
+    TNamed(s, _, _) =>
+      match symAt(m, s)
+        Some(e) => toOption { w.classes.get(form.symKey(e)) }
+        None => None
+    TTuple(xs) =>
+      if xs.size != 2 then return None
+      match (classIn(w, m, xs[0]), classIn(w, m, xs[1]))
+        (Some(a), Some(b)) => Some(pairClass(a, b))
+        _ => None
+    TBorrow(x) => classIn(w, m, x)
+    _ => None
+
+fn pairClass(a: FClass, b: FClass): FClass =
+  let x = form.partClass(a)
+  let y = form.partClass(b)
+  if form.isWordClass(x) and form.isWordClass(y) then form.CPair(x, y)
+  else form.CPtr
+
+// The type of the items of a collection of core.
+fn itemType(k: !Made, t: FType): Option<FType> =
+  let name = coreType(k.m, t)
+  if name == "Str" or name == "Chars" then
+    return Some(form.TNamed(coreEntry(!k, "Char"), []))
+  if name == "Bytes" then return Some(form.TNamed(coreEntry(!k, "U8"), []))
+  match t
+    TBorrow(x) => itemType(!k, x)
+    TNamed(_, args, _) =>
+      if name == "Map" and args.size == 2 then Some(form.TTuple(args))
+      else if args.size == 1 then Some(args[0])
+      else None
+    _ => None
+
+fn elemType(e: Elem): FType =
+  match e
+    One(_, t, _) => t
+    Two(_, _, t) => t
+
+// The item as one atom.
+fn whole(k: !Made, e: Elem, at: Pos): (Atom, FClass) =
+  match e
+    One(a, _, c) => (a, c)
+    Two(x, y, t) =>
+      let (a, ca) = whole(!k, x, at)
+      let (b, cb) = whole(!k, y, at)
+      let c = pairClass(ca, cb)
+      (bind(!k, t, c, VOp("tuple", "", [a, b]), at), c)
+
+// Where an exit of a step goes: the label the call
+// gives it, or the exit of the unit when the call
+// passes on the rest.
+fn exitTo(k: Made, xs: Exits, name: Str): Int =
+  for e in xs.entries
+    if e.name == name then return e.to
+  if xs.rest == form.labelRest and xs.star < 0 then
+    for (i, x) in k.u.exits.indexed
+      if x.name == name then return form.exitLabel(i)
+  -1
+
+// The jump to an exit without a value.
+fn exitJump(k: Made, j: Int, at: Pos): FLine =
+  match form.blockOf(k.u, j)
+    Some(b) =>
+      if k.u.blocks[b].params.isEmpty then LJump(j, [], at)
+      else LJump(j, [form.unitLit()], at)
+    None => LJump(j, [], at)
+
+// ---- a function on an item ----
+
+// The result of a function called on items: its
+// lines put in place when it is a lambda that is
+// used here alone, else a call. None where neither
+// can be written; the loop is then not made.
+fn applied(w: World, k: !Made, defs: List<Option<Val>>, uses: List<Int>,
+           f: Atom, args: List<Elem>, xs: Exits, ty: FType, cls: FClass,
+           at: Pos): Option<Atom> =
+  var a = f
+  var alone = true
+  while a is AVal(n)
+    if n < 0 or n >= defs.size then break
+    if uses[n] != 1 then alone = false
+    match defs[n]
+      Some(VAtom(y)) => a = y
+      _ => break
+  match a
+    AUnit(n) =>
+      let lam = k.m.units[n]
+      if lam.cls != cls then return None
+      if alone and canPut(k, lam, args.size)
+          and not holdsInside(w, k.m.path, n) then
+        match putLambda(!k, lam, args, xs, at)
+          Some(r) => return Some(r)
+          None => return None
+      called(!k, f, lam.exits.map(e => e.name), lam.rest, args, xs, ty, cls, at)
+    ASym(s) =>
+      let e = match symAt(k.m, s)
+        Some(x) => x
+        None => return None
+      let (mi, n) = match (toOption { w.units.get(form.symKey(e)) })
+        Some(p) => p
+        None => return None
+      let g = w.mods[mi].units[n]
+      if g.params.size != args.size or g.params.any(p => p.isSlot) then
+        return None
+      if g.cls != cls then return None
+      called(!k, a, g.exits.map(e => e.name), g.rest, args, xs, ty, cls, at)
+    AVal(n) =>
+      if n < 0 or n >= k.u.vals.size then return None
+      match k.u.vals[n].ty
+        TFn(ps, _, es, rest) =>
+          if ps.size != args.size then return None
+          // the type of a local function leaves out
+          // the exits that were found in its body:
+          // the call takes those of the step
+          called(!k, a, es.map(e => e.name), rest or not form.exitsEmpty(xs),
+            args, xs, ty, cls, at)
+        _ => None
+    _ => None
+
+fn called(k: !Made, f: Atom, exits: List<Str>, rest: Bool, args: List<Elem>,
+          xs: Exits, ty: FType, cls: FClass, at: Pos): Option<Atom> =
+  var es: List<form.XEntry> = []
+  for name in exits
+    let j = exitTo(k, xs, name)
+    if j < 0 then return None
+    es .= push(form.XEntry(name, j))
+  if rest then
+    for e in xs.entries
+      if not exits.has(e.name) then es .= push(e)
+  var given: List<FArg> = []
+  for e in args
+    let (a, _) = whole(!k, e, at)
+    given .= push(FArg("", a))
+  let n = temp(!k, "$h", ty, cls)
+  let out = if rest then Exits(es, star: xs.star, rest: xs.rest) else Exits(es)
+  put(!k, LBind(BTemp, n, VCall(f, given), out, at))
+  Some(AVal(n))
+
+// Whether the lines of a lambda can stand in the
+// loop.
+fn canPut(k: Made, lam: FUnit, n: Int): Bool =
+  if lam.parent != k.u.n or lam.kind != form.ULam or lam.blocks.isEmpty then
+    return false
+  if lam.params.size != n or lam.params.any(p => p.isSlot) then return false
+  if not lam.blocks[0].params.isEmpty or doneArity(lam) < 0 then return false
+  for blk in lam.blocks
+    for l in blk.lines
+      match l
+        LUse(_, _, _, _) => return false
+        LDefer(_, _) => return false
+        LSupervise(_, _) => return false
+        LWith(_, _, _) => return false
+        LTaskScope(_, _) => return false
+        LBecome(_, _, _) => return false
+        LNotBuilt(_, _) => return false
+        LBind(_, _, _, xs, _) =>
+          if xs.bug >= 0 or xs.cancel >= 0 then return false
+          if xs.rest >= 0 and xs.rest != form.labelRest then return false
+        LCall(_, _, _, _) => return false
+        LFor(_, _, _, _, xs, _) => if not form.exitsEmpty(xs) then return false
+        _ => ()
+      for j in form.lineLabels(l)
+        if j == form.labelBug or j == form.labelCancel then return false
+        if j == form.labelRest and not (l is LBind(_, _, _, _, _)) then
+          return false
+        if j == lam.blocks[0].label then return false
+  true
+
+// Whether a value of a unit is only read by its
+// two parts, and no unit inside takes it.
+fn onlyParts(m: FModule, u: FUnit, v: Int): Bool =
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LBind(_, _, VField(AVal(n), _), _, _) => if n == v then continue
+        _ => ()
+      for a in form.lineAtoms(l)
+        if a == AVal(v) then return false
+  for c in m.units
+    if c.parent != u.n then continue
+    for x in c.captures
+      if x.kind == form.CapVal and x.outer == v then return false
+  true
+
+// Puts the lines of a lambda in the open block, its
+// parameters read as the items, and gives its
+// result.
+fn putLambda(k: !Made, lam: FUnit, args: List<Elem>, xs: Exits, at: Pos)
+    : Option<Atom> =
+  let arity = doneArity(lam)
+  // values: the captured ones and the parameters are
+  // those of the unit, the others are new
+  var vm: List<Int> = List.repeat(-1, lam.vals.size)
+  var sm: List<Int> = List.repeat(-1, lam.slots.size)
+  var lm: List<Int> = List.repeat(-1, lam.labels.size)
+  for c in lam.captures
+    match c.kind
+      CapVal => vm[c.inner] = c.outer
+      CapSlot => sm[c.inner] = c.outer
+      CapLabel => lm[c.inner] = c.outer
+  // a pair read by its parts: the value and the
+  // atoms of the parts
+  var pairs: List<(Int, Atom, Atom)> = []
+  for (i, p) in lam.params.indexed
+    let v = lam.vals[p.n]
+    let split = (args[i] is Two(_, _, _)) and onlyParts(k.m, lam, p.n)
+    if split then
+      match args[i]
+        Two(x, y, _) =>
+          let (a, _) = whole(!k, x, at)
+          let (b, _) = whole(!k, y, at)
+          let n = temp(!k, "$pair", v.ty, v.cls)
+          vm[p.n] = n
+          pairs .= push((n, a, b))
+        _ => ()
+      continue
+    let (a, c) = whole(!k, args[i], at)
+    if c != v.cls then return None
+    match a
+      AVal(n) => vm[p.n] = n
+      _ =>
+        let n = temp(!k, "$h", v.ty, v.cls)
+        put(!k, LBind(BTemp, n, VAtom(a), form.noExits(), at))
+        vm[p.n] = n
+  for (i, v) in lam.vals.indexed
+    if vm[i] < 0 then vm[i] = temp(!k, v.name + "$h", v.ty, v.cls)
+  for (i, s) in lam.slots.indexed
+    if sm[i] < 0 then sm[i] = slot(!k, s.name + "$h", s.ty, s.cls)
+  var usesDone = lam.blocks.size > 1
+  for c in k.m.units
+    if c.parent == lam.n and c.captures.any(x => x.kind == form.CapLabel) then
+      usesDone = true
+  var result = form.unitLit()
+  let after = if usesDone then freshLabel(!k, "D") else -1
+  for (i, l) in lam.labels.indexed
+    match l.kind
+      LkDone => lm[i] = after
+      LkRest => lm[i] = xs.rest
+      LkExit(_) =>
+        lm[i] = exitTo(k, xs, l.name)
+        if lm[i] < 0 and labelNamed(lam, i) then return None
+      LkBlock(_) => lm[i] = freshLabel(!k, "J")
+      _ => ()
+  // the units inside are units of this one now
+  for c in k.m.units
+    if c.parent != lam.n then continue
+    let caps = c.captures.map(x =>
+      match x.kind
+        CapVal => Capture(x.kind, vm[x.outer], x.inner)
+        CapSlot => Capture(x.kind, sm[x.outer], x.inner)
+        CapLabel => Capture(x.kind, lm[x.outer], x.inner))
+    if caps.any(x => x.outer < 0) then return None
+    k.m.units[c.n] = c with (parent: k.u.n, captures: caps)
+    namesDown(!k.m, c.n, k.u)
+  let r = Renum(vm, sm, lm)
+  if after >= 0 then put(!k, LJoin(after, at))
+  for (i, blk) in lam.blocks.indexed
+    if i > 0 then
+      k.label = lm[blk.label]
+      k.params = blk.params.map(p => form.reParam(r, p))
+      k.lines = []
+    for (j, l) in blk.lines.indexed
+      if after < 0 and j == blk.lines.size - 1 then
+        match form.reLine(r, l)
+          LJump(_, vals, _) =>
+            if not vals.isEmpty then result = vals[0]
+          LFail(msg, a, fat) =>
+            // it never gives a value: what follows is
+            // not reached
+            let dead = freshLabel(!k, "J")
+            turn(!k, LFail(msg, a, fat), dead, [])
+            return None
+          _ => return None
+        continue
+      match lineOf(k, form.reLine(r, l), pairs, xs)
+        Some(x) => put(!k, x)
+        None => return None
+    if after >= 0 then
+      k.blocks .= push(FBlock(k.label, k.params, k.lines))
+  if after >= 0 then
+    k.label = after
+    k.lines = []
+    k.params = []
+    if arity == 1 then
+      let n = temp(!k, "$h", lam.result, lam.cls)
+      k.params = [BParam(BTemp, n)]
+      result = AVal(n)
+  k.gone .= push(lam.n)
+  Some(result)
+
+fn labelNamed(u: FUnit, j: Int): Bool =
+  for blk in u.blocks
+    for l in blk.lines
+      if form.lineLabels(l).has(j) then return true
+  false
+
+// A line of a lambda in its new place: the parts of
+// a pair read as they are, and the exits a call
+// passes on with those of the step.
+fn lineOf(k: Made, l: FLine, pairs: List<(Int, Atom, Atom)>, xs: Exits)
+    : Option<FLine> =
+  match l
+    LBind(how, v, x, es, at) =>
+      var y = x
+      match x
+        VField(AVal(n), name) =>
+          for (p, a, b) in pairs
+            if p == n then y = VAtom(if name == "0" then a else b)
+        _ => ()
+      if es.rest < 0 then return Some(LBind(how, v, y, es, at))
+      var out = es.entries
+      for e in xs.entries
+        if not out.any(o => o.name == e.name) then out .= push(e)
+      Some(LBind(how, v, y, Exits(out, star: if es.star >= 0 then es.star
+        else xs.star, rest: xs.rest), at))
+    LJump(j, vals, at) =>
+      match form.blockOf(k.u, j)
+        Some(b) =>
+          if b < 0 then return Some(l)
+          let want = k.u.blocks[b].params.size
+          if want == vals.size or vals.isEmpty and want == 0 then Some(l)
+          else if vals.isEmpty and want == 1 then
+            Some(LJump(j, [form.unitLit()], at))
+          else None
+        None => Some(l)
+    LBr(_, _, yes, no, _) =>
+      if fits(k, yes) and fits(k, no) then Some(l) else None
+    LSwitch(_, _, arms, _) =>
+      if arms.all(a => fits(k, a.to)) then Some(l) else None
+    _ => Some(l)
+
+// Whether a branch gives a label of the unit what
+// it takes.
+fn fits(k: Made, t: FTarget): Bool =
+  match form.blockOf(k.u, t.label)
+    Some(b) => b < 0 or k.u.blocks[b].params.size == t.vals.size
+    None => true
+
+// The captured names of a unit are those of the
+// unit around, down to the units inside it.
+fn namesDown(m: !FModule, n: Int, around: FUnit) =
+  var u = m.units[n]
+  var did = false
+  for c in u.captures
+    match c.kind
+      CapVal =>
+        let v = around.vals[c.outer]
+        if u.vals[c.inner].name != v.name then
+          u.vals[c.inner] = u.vals[c.inner] with (name: v.name)
+          did = true
+      CapSlot =>
+        let v = around.slots[c.outer]
+        if u.slots[c.inner].name != v.name then
+          u.slots[c.inner] = u.slots[c.inner] with (name: v.name)
+          did = true
+      CapLabel =>
+        let v = around.labels[c.outer]
+        if u.labels[c.inner].name != v.name then
+          u.labels[c.inner] = u.labels[c.inner] with (name: v.name)
+          did = true
+  if not did then return
+  m.units[n] = u
+  for k in 0..m.units.size
+    if m.units[k].parent == n then namesDown(!m, k, u)
+
+// ---- the steps ----
+
+fn zeroOf(c: FClass): Atom =
+  if form.isFloatClass(c) then ALit(form.Lit("float", "0.0"))
+  else form.intLit(0)
+
+// A counter: a slot that starts at zero, its value
+// read now.
+fn counter(k: !Made, at: Pos): (Int, Atom) =
+  let ty = intTy(!k)
+  let s = slot(!k, "$n", ty, form.intClass())
+  k.pre .= push(LSlot(s, form.intLit(0), at))
+  let v = bind(!k, ty, form.intClass(), VLoad(s), at)
+  (s, v)
+
+fn step1(k: !Made, s: Int, v: Atom, at: Pos) =
+  let ty = intTy(!k)
+  let n = bind(!k, ty, form.intClass(),
+    VArith("addw", form.intClass(), [v, form.intLit(1)]), at)
+  put(!k, LStore(s, n, at))
+
+// Writes a step: the item after it, or None when
+// the loop cannot be made. `round` is the label for
+// the loop that a `flatMap` opens, or -1.
+fn writeStep(w: World, k: !Made, defs: List<Option<Val>>, uses: List<Int>,
+             s: Step, e: Elem, end: Int, first: Bool, round: Int)
+    : Option<Elem> =
+  let at = s.at
+  let ps = plain(s.args)
+  let int = form.intClass()
+  match s.op
+    "map" =>
+      let ty = match itemType(!k, atomType(k.u, AVal(s.v)))
+        Some(t) => t
+        None => return None
+      let c = match classIn(w, k.m, ty)
+        Some(x) => x
+        None => return None
+      match applied(w, !k, defs, uses, ps[1], [e], s.xs, ty, c, at)
+        Some(a) => Some(One(a, ty, c))
+        None => None
+    "filter" =>
+      let bt = boolTy(!k)
+      match applied(w, !k, defs, uses, ps[1], [e], s.xs, bt, form.boolClass(),
+          at)
+        Some(a) =>
+          let y = freshLabel(!k, "Y")
+          turn(!k, LBr("", a, to(y), to(k.next), at), y, [])
+          Some(e)
+        None => None
+    "flatMap" =>
+      let lt = atomType(k.u, AVal(s.v))
+      let ty = match itemType(!k, lt)
+        Some(t) => t
+        None => return None
+      let c = match classIn(w, k.m, ty)
+        Some(x) => x
+        None => return None
+      match applied(w, !k, defs, uses, ps[1], [e], s.xs, lt, form.CPtr, at)
+        Some(a) =>
+          // a loop needs a value as its source
+          let src = match a
+            AVal(_) => a
+            _ => bind(!k, lt, form.CPtr, VAtom(a), at)
+          let fin = freshLabel(!k, "E")
+          let body = if round >= 0 then round else freshLabel(!k, "C")
+          let v = temp(!k, "$x", ty, c)
+          put(!k, LJoin(fin, at))
+          k.ends .= push(FBlock(fin, [BParam(BDrop, -1)],
+            [LJump(k.next, [], at)]))
+          turn(!k, LFor(body, src, fin, [], form.noExits(), at), body,
+            [BParam(BTemp, v)])
+          k.next = body
+          Some(One(AVal(v), ty, c))
+        None => None
+    "indexed" =>
+      let (n, i) = counter(!k, at)
+      step1(!k, n, i, at)
+      let ty = match itemType(!k, atomType(k.u, AVal(s.v)))
+        Some(t) => t
+        None => return None
+      Some(Two(One(i, intTy(!k), int), e, ty))
+    "zip" =>
+      let ty = match itemType(!k, atomType(k.u, AVal(s.v)))
+        Some(t) => t
+        None => return None
+      let yt = match ty
+        TTuple(xs) => if xs.size == 2 then xs[1] else return None
+        _ => return None
+      let yc = match classIn(w, k.m, yt)
+        Some(x) => x
+        None => return None
+      let desc = match argNamed(s.args, "$type1")
+        Some(d) => d
+        None => return None
+      if coreType(k.m, atomType(k.u, ps[1])) != "List" then return None
+      let it = intTy(!k)
+      let size = temp(!k, "$len", it, int)
+      k.pre .= push(LBind(BTemp, size, VOp("len", "", [ps[1]]), form.noExits(),
+        at))
+      var m = k.m
+      let gs = form.addSym(!m, form.Sym(form.SGiven, "std/core", "core",
+        "Index<List<T>, Int => T>"))
+      k.m = m
+      let g = temp(!k, "$at", form.TUnknown, form.CWord)
+      k.pre .= push(LBind(BTemp, g, VCall(ASym(gs), [FArg("$type0", desc)]),
+        form.noExits(), at))
+      let (n, i) = counter(!k, at)
+      let bt = boolTy(!k)
+      let more = bind(!k, bt, form.boolClass(), VCmp("lt", int, i, AVal(size)),
+        at)
+      let y = freshLabel(!k, "Y")
+      // the steps before run for the items without a
+      // partner too, so the walk goes on
+      let over = if first then end else k.next
+      turn(!k, LBr("", more, to(y), to(over), at), y, [])
+      let v = bind(!k, yt, yc, VDot(AVal(g), "index",
+        [FArg("", ps[1]), FArg("", i)]), at)
+      step1(!k, n, i, at)
+      Some(Two(e, One(v, yt, yc), ty))
+    "take" =>
+      tested(!k, s, ps[1], at)
+      let (n, i) = counter(!k, at)
+      let bt = boolTy(!k)
+      let more = bind(!k, bt, form.boolClass(), VCmp("lt", int, i, ps[1]), at)
+      let y = freshLabel(!k, "Y")
+      turn(!k, LBr("", more, to(y), to(end), at), y, [])
+      step1(!k, n, i, at)
+      Some(e)
+    "drop" =>
+      tested(!k, s, ps[1], at)
+      let (n, i) = counter(!k, at)
+      let bt = boolTy(!k)
+      let less = bind(!k, bt, form.boolClass(), VCmp("lt", int, i, ps[1]), at)
+      let skip = freshLabel(!k, "S")
+      let y = freshLabel(!k, "Y")
+      turn(!k, LBr("", less, to(skip), to(y), at), skip, [])
+      step1(!k, n, i, at)
+      turn(!k, LJump(k.next, [], at), y, [])
+      Some(e)
+    _ => None
+
+// A count that is not written out is tested before
+// the loop, by the function itself on no item.
+fn tested(k: !Made, s: Step, n: Atom, at: Pos) =
+  if wholeLit(n) or s.f < 0 then return
+  let ty = k.u.vals[s.v].ty
+  let v = temp(!k, "$none", ty, form.CPtr)
+  k.pre .= push(LBind(BTemp, v, VOp("list", "", []), form.noExits(), at))
+  let r = temp(!k, "$none", ty, form.CPtr)
+  let more = s.args.filter(a => a.name != "")
+  k.pre .= push(LBind(BTemp, r, VCall(ASym(s.f),
+    [FArg("", AVal(v)), FArg("", n)] + more), form.noExits(), at))
+
+// ---- a chain written ----
+
+// The unit with the steps `run` of block `b` as one
+// loop. `cut` are the lines of names between the
+// steps.
+fn writeRun(w: World, m: FModule, u0: FUnit, defs: List<Option<Val>>,
+            uses: List<Int>, b: Int, run: List<Step>, cut: List<Int>)
+    : Option<Made> =
+  let blk = u0.blocks[b]
+  let last = run[run.size - 1]
+  let at = last.at
+  let isFor = last.op == "for"
+  var taken: Map<Str, Bool> = [:]
+  for v in u0.vals
+    taken = taken with [v.name: true]
+  for s in u0.slots
+    taken = taken with [s.name: true]
+  for l in u0.labels
+    taken = taken with [l.name: true]
+  var k = Made(m, u0, taken, [], -1, [], [], -1, [], [], [])
+  let src = run[0].src
+  let st = match itemType(!k, atomType(u0, src))
+    Some(t) => t
+    None => return None
+  let sc = match classIn(w, k.m, st)
+    Some(c) => c
+    None => return None
+  let bt = boolTy(!k)
+  let bc = form.boolClass()
+  // the `for` that ends the chain keeps its label
+  // for the next round
+  var oldBody = -1
+  var bodyP = BParam(BDrop, -1)
+  let end = if isFor then
+      match blk.lines[blk.lines.size - 1]
+        LFor(x, _, y, inits, _, _) =>
+          let bp = u0.blocks[b + 1].params
+          if not inits.isEmpty or bp.size != 1 then return None
+          bodyP = bp[0]
+          oldBody = x
+          y
+        _ => return None
+    else freshLabel(!k, "E")
+  let steps = if stepOps.has(last.op) then run else run.take(run.size - 1)
+  // after a `flatMap` the rounds of the `for` are
+  // those of the loop inside
+  var inner = -1
+  for (i, s) in steps.indexed
+    if isFor and s.op == "flatMap" then inner = i
+  let body = if isFor and inner < 0 then oldBody else freshLabel(!k, "C")
+  let x0 = temp(!k, "$x", st, sc)
+  k.label = body
+  k.params = [BParam(BTemp, x0)]
+  k.next = body
+  var e = One(AVal(x0), st, sc)
+  for (i, s) in steps.indexed
+    match writeStep(w, !k, defs, uses, s, e, end, i == 0,
+        if i == inner then oldBody else -1)
+      Some(x) => e = x
+      None => return None
+  // the end: what the open block does with the item,
+  // the lines of the block after the loop, and the
+  // label that takes a result found on the way
+  let tail: List<FLine> = if isFor then [] else blk.lines.drop(last.i + 1)
+  var endLines: List<FLine> = []
+  var res = -1
+  let ps = plain(last.args)
+  let none = form.noExits()
+  let rv = last.v
+  let rty = if rv >= 0 then u0.vals[rv].ty else form.TUnknown
+  let rcls = if rv >= 0 then u0.vals[rv].cls else form.CUnit
+  let op = if stepOps.has(last.op) then "list" else last.op
+  if op != "list" and op != "for" and rv < 0 then return None
+  match op
+    "for" =>
+      let to0 = freshLabel(!k, "B")
+      if bodyP.how == BDrop then
+        put(!k, LJump(to0, [], at))
+      else
+        let (a, c) = whole(!k, e, at)
+        if c != k.u.vals[bodyP.val].cls then return None
+        put(!k, LJump(to0, [a], at))
+      k.blocks .= push(FBlock(k.label, k.params, k.lines))
+      k.u.blocks[b + 1] = FBlock(to0,
+        if bodyP.how == BDrop then [] else [bodyP], k.u.blocks[b + 1].lines)
+    "list" =>
+      if rv >= 0 then
+        let l0 = temp(!k, "$none", rty, form.CPtr)
+        k.pre .= push(LBind(BTemp, l0, VOp("list", "", []), none, at))
+        let out = slot(!k, "$out", rty, form.CPtr)
+        k.pre .= push(LSlot(out, AVal(l0), at))
+        let (a, _) = whole(!k, e, at)
+        let l1 = bind(!k, rty, form.CPtr, VLoad(out), at)
+        let l2 = bind(!k, rty, form.CPtr, VOp("push", "", [l1, a]), at)
+        put(!k, LStore(out, l2, at))
+        endLines = [LBind(last.how, rv, VLoad(out), none, at)]
+      turn(!k, LJump(k.next, [], at), -1, [])
+    "fold" =>
+      let acc = slot(!k, "$acc", rty, rcls)
+      k.pre .= push(LSlot(acc, ps[1], at))
+      let a = bind(!k, rty, rcls, VLoad(acc), at)
+      let two = [One(a, rty, rcls), e]
+      match applied(w, !k, defs, uses, ps[2], two, last.xs, rty, rcls, at)
+        Some(r) => put(!k, LStore(acc, r, at))
+        None => return None
+      turn(!k, LJump(k.next, [], at), -1, [])
+      endLines = [LBind(last.how, rv, VLoad(acc), none, at)]
+    "sum" =>
+      let g = argNamed(last.args, "$g1").get orelse return None
+      if not coreGiven(k.m, g) then return None
+      if not (form.isIntClass(rcls) or form.isFloatClass(rcls)) then return None
+      let acc = slot(!k, "$acc", rty, rcls)
+      k.pre .= push(LSlot(acc, zeroOf(rcls), at))
+      let (x, c) = whole(!k, e, at)
+      if c != rcls then return None
+      let a = bind(!k, rty, rcls, VLoad(acc), at)
+      let r = bind(!k, rty, rcls, VArith("add", rcls, [a, x]), at)
+      put(!k, LStore(acc, r, at))
+      turn(!k, LJump(k.next, [], at), -1, [])
+      endLines = [LBind(last.how, rv, VLoad(acc), none, at)]
+    "count" =>
+      let r = applied(w, !k, defs, uses, ps[1], [e], last.xs, bt, bc, at).get
+        orelse return None
+      let y = freshLabel(!k, "Y")
+      turn(!k, LBr("", r, to(y), to(k.next), at), y, [])
+      let (n, i) = counter(!k, at)
+      step1(!k, n, i, at)
+      turn(!k, LJump(k.next, [], at), -1, [])
+      endLines = [LBind(last.how, rv, VLoad(n), none, at)]
+    "size" =>
+      let (n, i) = counter(!k, at)
+      step1(!k, n, i, at)
+      turn(!k, LJump(k.next, [], at), -1, [])
+      endLines = [LBind(last.how, rv, VLoad(n), none, at)]
+    "isEmpty" =>
+      res = freshLabel(!k, "R")
+      turn(!k, LJump(res, [form.boolLit(false)], at), -1, [])
+      endLines = [LJump(res, [form.boolLit(true)], at)]
+    "min" => if not best(!k, last, e, true, rty, rcls, !endLines, !res) then
+      return None
+    "max" => if not best(!k, last, e, false, rty, rcls, !endLines, !res) then
+      return None
+    _ =>
+      // the ends that stop at an item
+      let hit = freshLabel(!k, "Y")
+      var found = form.boolLit(op != "all")
+      if op == "first" then
+        turn(!k, LJump(hit, [], at), hit, [])
+      else
+        let r = if op == "has" then
+            let g = argNamed(last.args, "$g0").get orelse return None
+            let (a, _) = whole(!k, e, at)
+            bind(!k, bt, bc, VDot(g, "eq", [FArg("", a), FArg("", ps[1])]), at)
+          else
+            applied(w, !k, defs, uses, ps[1], [e], last.xs, bt, bc, at).get
+              orelse return None
+        let (yes, no) = if op == "all" then (k.next, hit) else (hit, k.next)
+        turn(!k, LBr("", r, to(yes), to(no), at), hit, [])
+      res = freshLabel(!k, "R")
+      if op == "find" or op == "first" then
+        let (a, c) = whole(!k, e, at)
+        if c != rcls then return None
+        found = a
+        let j = exitTo(k, last.xs, if op == "find" then "none" else "empty")
+        if j < 0 then return None
+        endLines = [exitJump(k, j, at)]
+      else endLines = [LJump(res, [form.boolLit(op == "all")], at)]
+      turn(!k, LJump(res, [found], at), -1, [])
+  // the head: the lines before the loop
+  var drops = cut.filter(j => j > run[0].i)
+  for s in run
+    drops .= push(s.i)
+  var head: List<FLine> = []
+  for (i, l) in blk.lines.take(last.i).indexed
+    if not drops.has(i) then head .= push(l)
+  head = head + k.pre
+  if not isFor then head .= push(LJoin(end, at))
+  if res >= 0 then head .= push(LJoin(res, at))
+  head .= push(LFor(body, src, end, [], none, at))
+  var mid = k.blocks + k.ends
+  if not isFor then
+    if res >= 0 then
+      mid .= push(FBlock(end, [BParam(BDrop, -1)], endLines))
+      mid .= push(FBlock(res, [BParam(last.how, rv)], tail))
+    else mid .= push(FBlock(end, [BParam(BDrop, -1)], endLines + tail))
+  let old = k.u.blocks
+  let blocks = old.take(b) + [FBlock(blk.label, blk.params, head)] + mid
+    + old.drop(b + 1)
+  var labels = k.u.labels
+  for (i, x) in blocks.indexed
+    labels[x.label] = FLabel(labels[x.label].name, LkBlock(i))
+  k.u = k.u with (blocks: blocks, labels: labels)
+  Some(k)
+
+fn coreGiven(m: FModule, a: Atom): Bool =
+  match a
+    ASym(s) => s >= 0 and s < m.syms.size and m.syms[s].pkg == "std/core"
+    _ => false
+
+// `min` and `max`: the best so far, and whether
+// there is one. For numbers only, which have a
+// value to start the slot with.
+fn best(k: !Made, last: Step, e: Elem, least: Bool, ty: FType, cls: FClass,
+        endLines: !List<FLine>, res: !Int): Bool =
+  let at = last.at
+  if not (form.isIntClass(cls) or form.isFloatClass(cls)) then return false
+  let g = argNamed(last.args, "$g1").get orelse return false
+  let j = exitTo(k, last.xs, "empty")
+  if j < 0 then return false
+  let bt = boolTy(!k)
+  let bc = form.boolClass()
+  let (x, c) = whole(!k, e, at)
+  if c != cls then return false
+  let some = slot(!k, "$some", bt, bc)
+  k.pre .= push(LSlot(some, form.boolLit(false), at))
+  let top = slot(!k, "$best", ty, cls)
+  let zero = temp(!k, "$h", ty, cls)
+  k.pre .= push(LBind(BTemp, zero, VAtom(zeroOf(cls)), form.noExits(), at))
+  k.pre .= push(LSlot(top, AVal(zero), at))
+  let h = bind(!k, bt, bc, VLoad(some), at)
+  let old = freshLabel(!k, "Y")
+  let set = freshLabel(!k, "S")
+  turn(!k, LBr("", h, to(old), to(set), at), old, [])
+  let y = bind(!k, ty, cls, VLoad(top), at)
+  let (a, b) = if least then (x, y) else (y, x)
+  let less = if form.isIntClass(cls) and coreGiven(k.m, g) then
+      VCmp("lt", cls, a, b)
+    else VDot(g, "less", [FArg("", a), FArg("", b)])
+  let r = bind(!k, bt, bc, less, at)
+  turn(!k, LBr("", r, to(set), to(k.next), at), set, [])
+  put(!k, LStore(top, x, at))
+  put(!k, LStore(some, form.boolLit(true), at))
+  turn(!k, LJump(k.next, [], at), -1, [])
+  res = freshLabel(!k, "R")
+  let yes = freshLabel(!k, "Y")
+  let no = freshLabel(!k, "N")
+  let h2 = temp(!k, "$h", bt, bc)
+  let t2 = temp(!k, "$h", ty, cls)
+  endLines = [LBind(BTemp, h2, VLoad(some), form.noExits(), at),
+    LBr("", AVal(h2), to(yes), to(no), at)]
+  k.ends .= push(FBlock(yes, [], [LBind(BTemp, t2, VLoad(top), form.noExits(),
+    at), LJump(res, [AVal(t2)], at)]))
+  k.ends .= push(FBlock(no, [], [exitJump(k, j, at)]))
+  true

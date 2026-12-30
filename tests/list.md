@@ -106,6 +106,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-046 | `match_patterns.sndl` | Literals, cases, records, tuples, lists and guards in one match |
 | T-282 | `orelse_block.sndl` | An `orelse` that ends its line takes the lines below as its block |
 | T-298 | `pattern_forms.sndl` | Every row of the pattern table, and how they nest |
+| T-1420 | `walk_order.sndl` | What a chain of walks prints, and which exit or variable it leaves, is as if each step ran alone, one after the other |
 | T-048 | `while_is.sndl` | While and while ... is |
 
 ### `data`

@@ -219,7 +219,7 @@ fn traced<A, B, ..R>(f: keep A -> B ..R)
     : (keep A -> B ..R needs Log)
 ```
 
-**The order of calls is part of a function's promise.** A lambda may change a `var`, so the order shows. `map`, `filter`, `count` and `flatMap` call their function once for each element, front to back. `all` and `any` stop at the first element that decides.
+**The order of calls is part of a function's promise.** A lambda may change a `var`, so the order shows. `map`, `filter`, `count` and `flatMap` call their function once for each element, front to back. `all` and `any` stop at the first element that decides. In a chain, only [which bug ends it](14-bugs-and-assertions.md) may differ.
 
 **A pack of types** stands for the whole list of a function's parameter types. With it a wrapper covers a function of any number of arguments.
 
