@@ -36,6 +36,16 @@ sndl run --copies src/app/main.sndl
 - A program that ends by a bug, by `quit` or by a signal writes no list.
 - The program is built apart from the one without `--copies`, and runs a little slower.
 
+**Finding cut chains.** A chain of `map`, `filter` and the like becomes one loop, with no list in between, where that cannot change what the program does. `sndl build --chains` builds, and writes to standard error each place where a chain is cut, with the reason.
+
+```
+sndl build --chains src/app/main.sndl
+```
+
+- At a cut the steps before it make a list.
+- A line is one of the program or of a package it depends on, not of the standard library.
+- [The page on the passes](../internals/05-sequent-passes.md) says what joins.
+
 **Running without a build.** `sndl eval` runs a program on the interpreter of the Sequent form. With `-e` it takes an expression and prints its value.
 
 ```
