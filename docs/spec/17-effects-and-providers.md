@@ -184,6 +184,8 @@ fn field(key: Str, v: Str,
 
 `outer` is the provider in scope at the line that reads it. Reading it counts as using the effect, so the function needs `Log`. A call of an operation on a provider kept in a value needs nothing: the value answers it.
 
+A provider that restricts the one around it, as a read-only `Fs`, writes out every clause and does not forward with `..inner`. [Objects](23-objects.md#reuse-without-inheritance) says why.
+
 An operation may declare a given in a `needs` of its own, which the caller supplies from the types of its arguments. The operation `choose` of `Search` does: it takes any `Seq`.
 
 ```

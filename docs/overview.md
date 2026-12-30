@@ -251,7 +251,7 @@ The weak points and open risks, as the documents record them.
 - Unification as a library will be slower than a dedicated engine.
 - `Decimal` has no hardware support and is implemented in software.
 - A view lets a match run library code, the same trade as `+` on a user type.
-- Forwarding `self` to a wrapped object gives the behavior of inheritance and its risk: the wrapper changes when the inner object changes what it calls on itself, and the version check cannot see it. An object with state can then be observed in the middle of its own update.
+- Forwarding `self` to a wrapped object gives the behavior of inheritance and its risk: the wrapper changes when the inner object changes what it calls on itself, and no signature shows it. An object with state can then be observed in the middle of its own update.
 - A wildcard import from another package covers only its prelude, and any addition to a prelude is a breaking change.
 - A new required effect with no default is a breaking change at the public boundary and the composition root.
 - When two `par` branches take different exits at once, the first wins and the other is dropped.

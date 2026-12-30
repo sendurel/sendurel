@@ -86,7 +86,7 @@ import acme/billing.rounding { round }
 // error: not exported
 ```
 
-The compiler can print a package's exported surface. This listing is what version checking compares between releases.
+The exported surface of a package is what its main module makes public, with the full signatures.
 
 ```
 billing

@@ -118,7 +118,7 @@ The parts of a list are written in their literal form, which the paragraph on `S
 
 - Two givens that could match one type are a compile error. `given<T> Show<T>` beside `given Show<Int>` is rejected. Nothing is ranked, and no given is a special case of another.
 - When the two are in different packages, the error is reported in the module that sees both. `given<T> Label<T>` in the package of `Label` and `given Label<Money>` in the package of `Money` clash in a module that imports both.
-- Adding a given with a type variable to a published interface is therefore a breaking change for the version check.
+- Adding a given with a type variable to a published interface is therefore a breaking change.
 - So there is no catch-all given with exceptions. A type has its own given, or gets one with `derives`.
 
 **A law of an interface** is written inside it, with the word `law`. It is a named condition that every given of the interface must keep.
@@ -307,7 +307,7 @@ for t in tags
 - No module may make a name its default. That would be finding by scope.
 - A type with no default may have named givens only. `Set<User by name>` is fine, and `Set<User>` is an error.
 - `sndl test` tries the laws of a named given as it does those of a default.
-- Adding a named given is a minor change for the version check. A name in a public type is part of the signature.
+- Adding a named given is a minor change. A name in a public type is part of the signature.
 
 **A name in a call.** A name may stand in any type argument of a call.
 

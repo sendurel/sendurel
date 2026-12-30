@@ -202,7 +202,7 @@ out/
 
 - The manifest states intent. The lockfile records exact versions, content hashes, approved grants and effect limits.
 - A build contains one copy of each package per major version. Two copies of a type would break the rule that a given has one meaning.
-- `update` is planned. It picks the highest compatible versions, and the lockfile then fixes them. The computed version check makes "compatible" a verified claim.
+- `update` is planned. It picks the highest compatible versions, and the lockfile then fixes them.
 - A package comes from a git tag or commit, or a local path. The registry is planned, with private registries and mirrors.
 - Package names carry their owner, as in `acme/billing`, which limits name squatting and look-alike names.
 - A published version will never change. `yank` hides a release from new resolutions without removing it.
