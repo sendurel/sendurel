@@ -1,0 +1,211 @@
+// T-772: A provider of the type `resource E` owns the resources its clauses
+//   capture. `with` takes it over and closes it after the lines it covers, on
+//   every way out: the end, an exit, a `return`, a bug and a cancel. A plain
+//   provider fits where one is expected
+// reference: 21-resources.md, A provider that owns a resource
+
+import std/sync { Latch, latch }
+import std/test { expectBug }
+import std/time { sleep }
+
+effect Db =
+  .find(id: Int): Int
+  .label(): Str = "db"
+
+resource codata Conn =
+  .query(id: Int): Int
+  .close()
+
+alias Trail = Shared<List<Str>>
+
+fn note(t: Trail, what: Str) = t.update(xs => xs + [what])
+
+fn connect(t: Trail, name: Str): Conn =
+  note(t, "open {name}")
+  .query(id) => id * 10
+  .close() => note(t, "close {name}")
+
+fn openDb(t: Trail): resource Db =
+  use a = connect(t, "a")
+  use b = connect(t, "b")
+  .find(id) => a.query(id) + b.query(1)
+
+let whole: List<Str> = ["open a", "open b", "in", "close b", "close a"]
+
+fn trail(): Trail = Shared<List<Str>>([])
+
+fn ask(id: Int): Int needs Db = find(id)
+
+test "it closes after the rest of the block" {
+  let t = trail()
+  fn run(): Int =
+    with Db = openDb(t)
+    note(t, "in")
+    ask(4)
+  assert run() == 50
+  assert t.value == whole
+}
+
+test "it closes after a block of its own" {
+  let t = trail()
+  with Db = openDb(t)
+    note(t, "in")
+    assert ask(1) == 20
+  note(t, "after")
+  assert t.value == whole + ["after"]
+}
+
+test "with and use close together, the last first" {
+  let t = trail()
+  if true then
+    use x = connect(t, "x")
+    with Db = openDb(t)
+    use y = connect(t, "y")
+    assert ask(y.query(1)) == 110
+  assert t.value == ["open x", "open a", "open b", "open y", "close y",
+    "close b", "close a", "close x"]
+}
+
+fn leaves(t: Trail, how: Int): Int | none =
+  with Db = openDb(t)
+  note(t, "in")
+  if how == 0 then exit none
+  if how == 1 then return ask(0)
+  bug("stop {ask(2)}")
+
+test "an exit closes it" {
+  let t = trail()
+  assert (leaves(t, 0) orelse 7) == 7
+  assert t.value == whole
+}
+
+test "a return closes it" {
+  let t = trail()
+  assert (leaves(t, 1) orelse 7) == 10
+  assert t.value == whole
+}
+
+test "a bug closes it" {
+  let t = trail()
+  let b = expectBug(() =>
+    let _ = leaves(t, 2) orelse 0
+    ())
+  assert b.message == "stop 30"
+  assert t.value == whole
+}
+
+fn waits(t: Trail, ready: Latch) =
+  with Db = openDb(t)
+  note(t, "in")
+  ready.set()
+  sleep(60.sec)
+  note(t, "woke {ask(1)}")
+
+fn quitEarly(t: Trail) | quit =
+  let ready = latch()
+  scope s
+    s.spawn { waits(t, ready) }
+    ready.wait()
+    exit quit
+
+test "a cancel closes it" {
+  with Async = deterministic(seed: 1)
+  let t = trail()
+  quitEarly(t) orelse ()
+  assert t.value == whole
+}
+
+test "each round closes its own" {
+  let t = trail()
+  for n in [1, 2]
+    with Db = openDb(t)
+    if ask(n) == 20 then continue
+    note(t, "in")
+  assert t.value == ["open a", "open b", "close b", "close a"] + whole
+}
+
+fn failing(t: Trail): Conn =
+  .query(id) => id
+  .close() => bug("the line is down")
+
+fn halfBad(t: Trail): resource Db =
+  use a = connect(t, "a")
+  use bad = failing(t)
+  use b = connect(t, "b")
+  .find(id) => a.query(id) + bad.query(id) + b.query(id)
+
+test "a close that fails does not stop the others" {
+  let t = trail()
+  let b = expectBug(() =>
+    with Db = halfBad(t)
+    note(t, "in")
+    assert ask(1) == 21)
+  assert b.message == "the line is down"
+  assert t.value == whole
+}
+
+test "a close that fails after a bug is attached to it" {
+  let t = trail()
+  let b = expectBug(() =>
+    with Db = halfBad(t)
+    note(t, "in")
+    bug("first"))
+  assert b.message == "first"
+  assert b.attached.map(x => x.message) == ["the line is down"]
+  assert t.value == whole
+}
+
+fn plain(): Db =
+  .find(id) => id
+
+fn wrapped(small: Bool): resource Db =
+  if small then plain() else openDb(trail())
+
+test "a plain provider fits" {
+  with Db = wrapped(true)
+  assert ask(7) == 7
+  assert label() == "db"
+}
+
+fn counted(t: Trail, inner: resource Db): resource Db =
+  var n = 0
+  ..inner
+  .find(id) =>
+    n += 1
+    note(t, "in")
+    inner.find(id) + n
+
+test "one that wraps another closes it" {
+  let t = trail()
+  if true then
+    with Db = counted(t, openDb(t))
+    assert ask(1) == 21
+    assert label() == "db"
+  assert t.value == whole
+}
+
+test "it is a resource like any other" {
+  let t = trail()
+  if true then
+    use db = openDb(t)
+    note(t, "in")
+    assert db.find(2) == 30
+  assert t.value == whole
+  let u = trail()
+  use db = openDb(u)
+  note(u, "in")
+  db.close()
+  assert u.value == whole
+}
+
+fn kept(t: Trail): Db =
+  with Db = openDb(t)
+  Db
+
+test "a use after the close is a bug" {
+  let db = kept(trail())
+  let b = expectBug(() =>
+    let _ = db.find(1)
+    ())
+  assert b.message == "`Db` is used after its provider was closed"
+}

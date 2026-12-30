@@ -1,0 +1,413 @@
+// T-385: `select` does exactly one of several channel operations
+
+import std/sync { Channel, channel, latch }
+import std/test { expectBug }
+import std/time { sleep }
+
+// the word or the number that comes first, or "late"
+fn pick(nums: Channel<Int>, words: Channel<Str>): Str | closed =
+  select
+    n = nums.receive()  => n.show
+    w = words.receive() => w
+    sleep(50.ms)        => "late"
+
+test "the ready channel wins" {
+  with Async = deterministic(seed: 1)
+  let nums = channel<Int>(1)
+  let words = channel<Str>(1)
+  words.send("hi")
+
+  assert pick(nums, words) == "hi"
+}
+
+test "the first arm written wins, and the other item stays" {
+  for s in 0..=8
+    with Async = deterministic(seed: s)
+    let nums = channel<Int>(1)
+    let words = channel<Str>(1)
+    nums.send(7)
+    words.send("hi")
+
+    let first = pick(nums, words)
+    let second = pick(nums, words)
+
+    assert [first, second] == ["7", "hi"]
+}
+
+test "sleep is the time limit" {
+  let s = deterministic()
+  with Async = s
+  with Clock = clock(s)
+
+  let got = pick(channel<Int>(), channel<Str>())
+
+  assert got == "late"
+  assert elapsed() == 50.ms
+}
+
+test "no item is lost when both channels get one while it waits" {
+  for s in 0..=20
+    with Async = deterministic(seed: s)
+    let a = channel<Int>(1)
+    let b = channel<Int>(1)
+    var got: List<Int> = []
+    scope sc
+      sc.spawn {
+        a.send(1) orelse ()
+        b.send(2) orelse ()
+      }
+      for _ in 0..2
+        select
+          x = a.receive() => got .= push(x)
+          x = b.receive() => got .= push(x)
+    assert got.sort == [1, 2]
+}
+
+test "a send waits for a receiver, and its item stays when it loses" {
+  with Async = deterministic(seed: 3)
+  let out = channel<Str>()
+  let stop = channel<Int>(1)
+  let item = "job"
+  stop.send(1)
+
+  let lost = select
+    n = stop.receive() => item + " kept"
+    out.send(item)     => "sent"
+
+  assert lost == "job kept"
+  par
+    won = select
+      out.send(item)     => "sent"
+      n = stop.receive() => "stopped"
+    seen = out.receive()
+  assert (won, seen) == ("sent", "job")
+}
+
+test "sleep(0.sec) as the last arm does not wait" {
+  with Async = deterministic()
+  let nums = channel<Int>(1)
+  let look = () =>
+    select
+      n = nums.receive() => Some(n)
+      sleep(0.sec)       => None
+
+  let before = look()
+  nums.send(5)
+
+  assert before == None
+  assert look() == Some(5)
+}
+
+test "a closed channel is ready: orelse answers it" {
+  with Async = deterministic()
+  let nums = channel<Int>()
+  nums.close()
+
+  let got = select
+    n = nums.receive() orelse -1 => n * 10
+    sleep(1.sec)                 => 0
+
+  assert got == -10
+}
+
+test "a closed channel with no orelse leaves by closed" {
+  with Async = deterministic()
+  let words = channel<Str>()
+  words.close()
+
+  let r = capture { pick(channel<Int>(), words) }
+
+  assert r is Closed
+}
+
+test "a channel that closes while it waits" {
+  with Async = deterministic(seed: 2)
+  let nums = channel<Int>()
+  var got = 0
+  scope s
+    s.spawn {
+      sleep(5.ms)
+      nums.close()
+    }
+    got = select
+      n = nums.receive() orelse 9 => n
+      sleep(1.sec)                => 0
+  assert got == 9
+}
+
+test "an arm whose guard is false is left out" {
+  with Async = deterministic()
+  let nums = channel<Int>(1)
+  let out = channel<Int>(1)
+  nums.send(4)
+  let none: List<Int> = []
+  let open = false
+
+  // `none[0]` would be a bug: it is not worked out
+  let got = select
+    out.send(none[0]) if not none.isEmpty => 1
+    n = nums.receive() if open            => n
+    sleep(0.sec)                          => 2
+
+  assert got == 2
+  assert nums.receive() == 4
+}
+
+test "every guard false is a bug" {
+  with Async = deterministic()
+  let nums = channel<Int>(1)
+  let open = false
+
+  let r = expectBug {
+    select
+      n = nums.receive() if open => n
+      sleep(1.sec) if open       => 0
+  }
+
+  assert r.message.contains("the guard of every arm is false")
+}
+
+test "guards and operands run once, from the top" {
+  with Async = deterministic()
+  let trail: Shared<List<Str>> = Shared([])
+  let say = (w: Str, c: Channel<Int>) =>
+    trail.update(xs => xs + [w])
+    c
+  let yes = (w: Str) =>
+    trail.update(xs => xs + [w])
+    true
+
+  select
+    _ = say("a", channel()).receive() if yes("ga") => ()
+    _ = say("b", channel()).receive()              => ()
+    sleep(1.ms)                                    => ()
+
+  assert trail.value == ["ga", "a", "b"]
+}
+
+test "an exit of an operand goes to the orelse of its arm" {
+  with Async = deterministic()
+  let chans: Map<Str, Channel<Int>> = [:]
+
+  let got = select
+    sleep(1.ms)                           => 1
+    n = chans.get("x").receive() orelse 7 => n
+
+  assert got == 7
+}
+
+test "wait of a latch is an arm" {
+  with Async = deterministic(seed: 5)
+  let l = latch()
+  let nums = channel<Int>()
+  var got = ""
+  scope s
+    s.spawn { l.set() }
+    got = select
+      n = nums.receive() => n.show
+      l.wait()           => "set"
+  let again = select
+    l.wait()     => "still set"
+    sleep(1.sec) => "late"
+  assert [got, again] == ["set", "still set"]
+}
+
+// adds what comes on both channels until each is closed
+fn merge(nums: Channel<Int>, words: Channel<Str>): List<Str> =
+  var got: List<Str> = []
+  loop
+    select
+      n = nums.receive()
+        orelse break => got .= push(n.show)
+      w = words.receive()
+        orelse break =>
+        let up = w.upper
+        got .= push(up)
+  for n in nums.drain()
+    got .= push(n.show)
+  for w in words.drain()
+    got .= push(w.upper)
+  got
+
+test "a body breaks out of a loop and changes a var" {
+  for s in 0..=8
+    with Async = deterministic(seed: s)
+    let nums = channel<Int>()
+    let words = channel<Str>(1)
+    par
+      for i in 1..=3
+        nums.send(i)
+        if i == 3 then nums.close()
+      for w in ["a", "b"]
+        words.send(w)
+        if w == "b" then words.close()
+      got = merge(nums, words)
+    assert got.sort == ["1", "2", "3", "A", "B"]
+}
+
+// what comes until the channel is closed
+fn all(ch: Channel<Int>): List<Int> =
+  var got: List<Int> = []
+  for x in ch.drain()
+    got .= push(x)
+  got
+
+// passes items on, holding what cannot go yet
+fn relay(input: Channel<Int>, output: Channel<Int>): Int =
+  var held: List<Int> = []
+  var most = 0
+  loop
+    select
+      j = input.receive()
+        orelse break => held .= push(j)
+      output.send(held[0])
+        orelse break
+        if not held.isEmpty
+        => held = held.drop(1)
+    if held.size > most then most = held.size
+  for x in held
+    output.send(x) orelse ()
+  output.close()
+  most
+
+test "a relay takes and gives, whichever can go" {
+  for s in 0..=8
+    with Async = deterministic(seed: s)
+    let a = channel<Int>()
+    let b = channel<Int>()
+    par
+      for i in 1..=5
+        a.send(i)
+        if i == 5 then a.close()
+      most = relay(a, b)
+      got = all(b)
+    assert got == [1, 2, 3, 4, 5]
+    assert most >= 1
+}
+
+// the first even number, and by return
+fn even(nums: Channel<Int>): Int =
+  loop
+    select
+      n = nums.receive() orelse return -1 =>
+        if n % 2 == 0 then return n
+        continue
+      sleep(1.minutes) => return 0
+
+test "a body leaves by return and continue" {
+  with Async = deterministic()
+  let nums = channel<Int>(3)
+  nums.send(1)
+  nums.send(8)
+  let first = even(nums)
+  let late = even(nums)
+  nums.close()
+
+  assert [first, late, even(nums)] == [8, 0, -1]
+}
+
+test "an arm binds a pattern that cannot fail" {
+  with Async = deterministic()
+  let pairs = channel<(Int, Str)>(1)
+  pairs.send((2, "two"))
+
+  let got = select
+    (n, w) = pairs.receive() => "{w} {n}"
+    sleep(1.sec)             => "late"
+
+  assert got == "two 2"
+}
+
+test "a cancel that is pending lands before any operation" {
+  with Async = deterministic()
+  let nums = channel<Int>(1)
+  nums.send(6)
+
+  // the first branch ends before the second starts
+  let r = race
+    "first"
+    select
+      n = nums.receive() => "took {n}"
+
+  assert r == "first"
+  assert nums.tryReceive() == 6
+}
+
+// sends until the channel is closed: how many went
+fn feed(nums: Channel<Int>): Int =
+  var sent = 0
+  loop
+    nums.send(sent) orelse break
+    sent += 1
+  sent
+
+// takes what comes in short turns
+fn turns(nums: Channel<Int>, got: Shared<List<Int>>) =
+  for i in 0..6
+    timeout(5.ms) {
+      loop
+        select
+          n = nums.receive() => got.update(xs => xs + [n])
+          sleep(1.sec)       => ()
+        sleep((i % 3 + 1).ms)
+    } orelse ()
+  nums.close()
+
+test "a cancel after the operation loses no item" {
+  for s in 0..=20
+    with Async = deterministic(seed: s)
+    let nums = channel<Int>()
+    let got: Shared<List<Int>> = Shared([])
+    par
+      sent = feed(nums)
+      turns(nums, got)
+    assert got.value.size == sent
+    assert sent > 0
+}
+
+test "a task that waits in a select is named" {
+  with Async = deterministic()
+
+  let r = expectBug {
+    select
+      n = channel<Int>().receive() => n
+  }
+
+  assert r.message.contains("the root task (select)")
+}
+
+test "select is a name elsewhere" {
+  let select = 3
+  let twice = select
+    + select
+
+  assert twice == 6
+}
+
+// an arm on more lines, and a bare return in one
+fn relayOnce(jobs: Channel<Int>, out: Channel<Int>, go: Bool,
+             log: Shared<List<Str>>) =
+  var ready = go
+  select
+    j = jobs.receive() orelse return
+      => log.update(xs => xs + ["ran {j}"])
+    out.send(1) orelse return if ready
+      => ready = false
+    sleep(50.ms) => log.update(xs => xs + ["late"])
+  log.update(xs => xs + ["ready {ready}"])
+
+test "an arm goes on below, and orelse returns with no value" {
+  with Async = deterministic()
+  let log: Shared<List<Str>> = Shared([])
+  let jobs = channel<Int>(1)
+  let out = channel<Int>(1)
+  relayOnce(jobs, out, true, log)
+  relayOnce(jobs, out, false, log)
+  jobs.send(3)
+  relayOnce(jobs, out, true, log)
+  jobs.close()
+  relayOnce(jobs, out, true, log)
+
+  assert log.value == ["ready false", "late", "ready false",
+    "ran 3", "ready true"]
+}

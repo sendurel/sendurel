@@ -1,0 +1,353 @@
+// T-1296: Effects, providers, handlers and `resume`
+
+import std/test { expectBug }
+
+effect Clock =
+  .now(): Int
+
+effect Log =
+  .note(text: Str)
+
+fn fixed(t: Int): Clock =
+  .now() => t
+
+fn isDue(due: Int): Bool =
+  due < now()
+
+fn recorder(): Log =
+  .note(s) => yield(s)
+
+fn tick(): Clock =
+  .now() =>
+    note("asked")
+    5
+
+test "a provider answers an operation" {
+  with Clock = fixed(10)
+  assert isDue(3)
+  assert not isDue(30)
+  assert Clock.now() == 10
+}
+
+test "a second provider hides the first" {
+  with Clock = fixed(1)
+  let a = now()
+  with Clock = fixed(2)
+  assert a == 1
+  assert now() == 2
+}
+
+test "a with block covers only the block" {
+  with Clock = fixed(1)
+  var inner = 0
+  with Clock = fixed(2)
+    inner = now()
+  assert inner == 2
+  assert now() == 1
+}
+
+test "a provider gets its effects where it is installed" {
+  let seen = toList {
+    with Log = recorder()
+    with Clock = tick()
+    let t = now()
+    note("t {t}")
+  }
+  assert seen == ["asked", "t 5"]
+}
+
+effect Ask =
+  .ask(): Int
+
+fn twice(): Int = ask() + ask()
+
+test "a handler resumes once" {
+  let r = handle twice()
+    .ask() => resume(10)
+  assert r == 20
+}
+
+test "a handler that never resumes aborts" {
+  let r = handle twice()
+    .ask() => 7
+  assert r == 7
+}
+
+test "done answers the value of the block" {
+  let r = handle twice()
+    .ask()  => resume(1)
+    done(v) => v * 100
+  assert r == 200
+}
+
+effect Choose =
+  @multishot
+  .choose(): Bool
+
+fn coin(): Str =
+  let a = if choose() then "H" else "T"
+  let b = if choose() then "H" else "T"
+  a + b
+
+fn myToList<T>(body: {() needs Yield<T>}): List<T> =
+  handle body()
+    .yield(x) => x :: resume()
+    done      => []
+
+test "toList written with handle" {
+  assert myToList { yield(1); yield(2) } == [1, 2]
+}
+
+fn check(name: Str, age: Int): Int | invalid: List<Str> =
+  let errs = toList {
+    if name.isEmpty then
+      yield("name is required")
+    if age < 18 then
+      yield("must be an adult")
+  }
+  if errs.isEmpty then age
+  else exit invalid(errs)
+
+test "collecting every failure" {
+  let r = capture { check("", 3) }
+  assert r is Invalid(["name is required", "must be an adult"])
+}
+
+fn walkDepth(n: Int): Int =
+  if n == 0 then 0 else 1 + walkDepth(n - 1)
+
+test "deep recursion uses no host stack" {
+  assert walkDepth(100_000) == 100_000
+}
+
+// ---- a var per branch, and operations from cleanup
+
+effect Pick =
+  @multishot
+  .pick(xs: List<Int>): Int
+
+fn every(body: {List<Int> needs Pick}): List<List<Int>> =
+  handle body()
+    .pick(xs) =>
+      var out: List<List<Int>> = []
+      for x in xs
+        out += resume(x)
+      out
+    done(v) => [v]
+
+test "each resume sees the vars of its branch" {
+  let r = every {
+    var path = [0]
+    let a = pick([1, 2])
+    path += [a]
+    path
+  }
+  assert r == [[0, 1], [0, 2]]
+}
+
+effect Say =
+  .say(s: Str)
+
+resource codata Door =
+  .close()
+
+fn door(): Door =
+  .close() => say("shut")
+
+test "a handler that drops an operation of cleanup is a bug" {
+  let b = expectBug {
+    handle { use d = door() }()
+      .say(_) => ()
+  }
+  assert b.message.contains("cleanup")
+}
+
+// A resume called from inside the part it resumed, before the first
+// call of it returned: each answers to its own caller.
+effect Again =
+  @multishot
+  .again(): unique keep () -> Int needs Again
+
+fn picked(): Int =
+  let k = again()
+  k() + 1
+
+// A copy brings no handler, so what resumes it installs one.
+fn endAgain(k: Resume<unique keep () -> Int, Int ..Again>): Int =
+  handle k.resume(() => 100)
+    .again() => bug("asked again")
+
+test "a resume entered again before it returned" {
+  let r = handle picked()
+    .again() => resume(() => endAgain(resume.copy()))
+  assert r == 102
+}
+
+// The same, with a `var` inside the handled block: each branch has its
+// own `n`. The inner branch sets it to 101; when that resume returns,
+// the outer branch reads its own 1 again, after the call.
+effect PickK =
+  @multishot
+  .pickK(): unique keep () -> Int needs PickK
+
+fn endPick(k: Resume<unique keep () -> Int, Int ..PickK>): Int =
+  handle k.resume(() => 100)
+    .pickK() => bug("asked again")
+
+fn counted(): Int =
+  var n = 0
+  let k = pickK()
+  n += 1
+  let got = k()
+  n += got
+  n
+
+test "a var inside the block is per branch when a resume nests" {
+  let r = handle counted()
+    .pickK() => resume(() => endPick(resume.copy()))
+  assert r == 102
+}
+
+// A `var` outside the handled block keeps every write.
+test "a var outside the block keeps the writes of a nested resume" {
+  var m = 0
+  let r = handle {
+    let k = pickK()
+    m += 1
+    k() + m
+  }()
+    .pickK() => resume(() => endPick(resume.copy()))
+  assert m == 2
+  assert r == 104
+}
+
+// A value bound after the operation is per branch too: the inner
+// branch computes `m * 1000` with m == 2, the outer one kept 1000.
+test "a temporary after the operation is per branch" {
+  var m = 0
+  let r = handle {
+    let k = pickK()
+    if true then
+      m += 1
+      m * 1000 + k()
+    else 0
+  }()
+    .pickK() => resume(() => endPick(resume.copy()))
+  assert r == 3100
+}
+
+// a program's own name `done`, beside the continuation `done` of the
+// sequent form and the clause `done` of a handler
+fn countDone(done: Int, body: {() needs Yield<Int>}): Int =
+  handle body()
+    .yield(x) =>
+      let finished = resume()
+      finished + x
+    done => done
+
+test "a name done, a clause done and the end done" {
+  assert countDone(10, { yield(1); yield(2) }) == 13
+  let done = 5
+  assert done + countDone(0, { yield(4) }) == 9
+}
+
+// ---- blocks and providers, decided on 11 and 12 December 2026
+
+effect Tick2 =
+  .tick2(): Int
+
+effect Html =
+  .text(s: Str)
+
+effect Trace =
+  .trace(s: Str): Str
+
+fn fixedTick(n: Int): Tick2 =
+  .tick2() => n
+
+fn collector(t: Shared<List<Str>>): Html =
+  .text(s) => t.update(xs => xs.push(s))
+
+fn noTrace(): Trace =
+  .trace(s) => "off " + s
+
+fn loudTrace(): Trace =
+  .trace(s) => "on " + s
+
+// the default provider of Trace
+given Trace = noTrace()
+
+fn traced(): Str needs Trace = trace("x")
+
+fn page(t: Shared<List<Str>>, body: {() needs Html}) =
+  with Html = collector(t)
+    body()
+
+fn ticked(): Int needs Tick2 = tick2() + 1
+
+effect Pick2 =
+  .pick2(xs: List<Int>): Int
+
+fn picked2() needs Pick2, Yield<Int> =
+  yield(pick2([1, 2, 3]))
+
+fn countdown() =
+  defer { yield(0) }
+  yield(2)
+  yield(1)
+
+effect Ask2 =
+  .ask2(): Int
+
+fn askInCleanup(log: Shared<List<Str>>): Int =
+  defer { log.update(xs => xs.push("got {ask2()}")) }
+  ask2()
+
+test "the block form of with gives a value" {
+  let total =
+    with Tick2 = fixedTick(41)
+      ticked()
+  assert total == 42
+}
+
+test "a block sees the provider its function installs" {
+  let t: Shared<List<Str>> = Shared([])
+  page(t) { text("hi") }
+  assert t.value == ["hi"]
+}
+
+test "a default provider, and with replaces it" {
+  assert traced() == "off x"
+  let r =
+    with Trace = loudTrace()
+      traced()
+  assert r == "on x"
+}
+
+test "resume in a lambda that borrows" {
+  let r = toList {
+    handle picked2()
+      .pick2(xs) => let _ = xs.map(x => resume(x))
+  }
+  assert r == [1, 2, 3]
+}
+
+test "a for stays installed while its generator cleans up" {
+  var seen: List<Int> = []
+  let b = expectBug {
+    for x in countdown()
+      seen = seen.push(x)
+      break
+  }
+  assert b.message.contains("cleanup")
+  assert seen == [2]
+}
+
+test "a handler stays installed while an aborted block cleans up" {
+  let log: Shared<List<Str>> = Shared([])
+  let b = expectBug {
+    handle askInCleanup(log)
+      .ask2() => 5
+  }
+  assert b.message.contains("did not resume")
+}
