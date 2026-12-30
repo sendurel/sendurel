@@ -1,6 +1,6 @@
 # crypto
 
-Hashes, encryption, bytes nobody can guess, and a type for secrets.
+Hashes, encryption, signatures, keys, bytes nobody can guess, and a type for secrets.
 
 ```
 import std/crypto
@@ -28,10 +28,12 @@ Functions are called with the prefix, as `crypto.sha256(data)`. Types, effects a
 | [crypto.cipher](docs/cipher.md) | `seal` and `open`: AES-GCM and ChaCha20-Poly1305 |
 | [crypto.kdf](docs/kdf.md) | Keys from other secrets: HKDF, Argon2id and PBKDF2 |
 | [crypto.password](docs/password.md) | A password kept for a login |
+| [crypto.exchange](docs/exchange.md) | Two sides agree on a secret: X25519 |
+| [crypto.signature](docs/signature.md) | Signatures: Ed25519 |
 
 **No expert outside the project has reviewed the code of this package.** It gives the published results. The page of `crypto.cipher` says what was checked and what is not guaranteed.
 
-There are no signatures, no key exchange and no TLS here yet.
+There is no TLS here yet.
 
 ## Hashes
 
@@ -147,7 +149,7 @@ Many processors have instructions for SHA, for a CRC and for AES. A program asks
 
 - The environment variable `SNDL_CPU=plain` turns the instructions off for a run. It is for testing the code in Sendurel, and to find a fault again.
 - The interpreter, and so compile-time code, always runs the code in Sendurel.
-- `adler32` sums 8 bytes in one word on every processor. `md5`, `sha3`, `blake3` and ChaCha20-Poly1305 have no instructions of their own. `hmac`, `hkdf` and `pbkdf2` gain from the hash under them.
+- `adler32` sums 8 bytes in one word on every processor. `md5`, `sha3`, `blake3`, ChaCha20-Poly1305, X25519 and Argon2id have no instructions of their own. `hmac`, `hkdf`, `pbkdf2` and Ed25519 gain from the hash under them.
 
 ## Entropy
 
@@ -223,4 +225,4 @@ The list of each module is empty, so `import std/crypto { * }` brings nothing.
 ## Code and data of others
 
 - `NOTICE` has the license of BearSSL, which part of the ciphers follows.
-- The test vectors in `data/vectors.txt` are from Wycheproof, under the license in `data/vectors-LICENSE`, and from the files NIST publishes. No program holds them.
+- The test vectors in `data/vectors.txt` are from Wycheproof, under the license in `data/vectors-LICENSE`, from the files NIST publishes, from the RFCs, and from the authors of Ed25519 and BLAKE3. No program holds them.

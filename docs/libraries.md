@@ -18,7 +18,7 @@ import std/json
 | [collections](../std/collections/README.md) | A hashing table, a heap, a deque, a set of bits |
 | [compress](../std/compress/README.md) | Deflate, zlib and gzip, at once and as streams |
 | [configuration](../std/configuration/README.md) | Settings joined from files, the environment and the arguments |
-| [crypto](../std/crypto/README.md) | Hashes, encryption, keys from passwords, bytes for a key or a token, and a type for secrets |
+| [crypto](../std/crypto/README.md) | Hashes, encryption, signatures, key agreement, keys from passwords, bytes for a key or a token, and a type for secrets |
 | [csv](../std/csv/README.md) | Rows of text fields |
 | [encoding](../std/encoding/README.md) | Bytes as text: hex, Base32, Base64, percent encoding; numbers as bytes in `encoding.binary` |
 | [fs](../std/fs/README.md) | Files, directories and paths |
