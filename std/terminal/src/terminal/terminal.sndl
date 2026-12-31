@@ -25,17 +25,41 @@ resource codata RawMode =
   .close()
 
 // The modes that were, put back at the end, with
-// the codes that undo what `open` wrote.
-fn rawMode(saved: Saved, last: Str): RawMode
-    needs Console =
+// the codes that undo what `open` wrote. A program that
+// was stopped has others since.
+fn rawMode(saved: Shared<Saved>, last: Str,
+           line: Line): RawMode needs Console =
   .close() =>
-    send(last)
-    hostRestore(saved)
+    send(last, line)
+    hostRestore(saved.value, line)
+
+// The terminal itself, closed at the end.
+fn lineOpen(line: Line): RawMode =
+  .close() => hostEndLine(line)
 
 // Writes to the terminal now.
-fn send(text: Str) needs Console =
-  Console.write(text)
-  os.writer(os.Out).flush() orelse ()
+fn send(text: Str, line: Line = Streams)
+    needs Console =
+  match line
+    Streams =>
+      Console.write(text)
+      os.writer(os.Out).flush() orelse ()
+    Direct(fd, _) => hostSend(fd, text)
+
+// What `open` was asked for.
+data Asked =
+  (full: Bool, mouse: Bool, allKeys: Bool,
+   exact: Bool, releases: Bool, stops: Bool)
+
+// The streams, when both are the terminal. Else, with
+// `direct`, the terminal itself.
+fn lineFor(direct: Bool): Line | none
+    needs Console =
+  if os.isTerminal(os.In)
+      and os.isTerminal(os.Out) then
+    return Streams
+  if not direct then exit none
+  hostLine()
 
 /// Takes over the terminal for a block, and puts it
 /// back at its end: on an exit, a bug and Ctrl+C too.
@@ -55,9 +79,20 @@ fn send(text: Str) needs Console =
 ///   byte, such as Ctrl+I and Tab. Not every terminal
 ///   can. Ctrl+C then ends the program at its next
 ///   `readEvent`, and not before.
+/// @param(keyReleases) Also tell when a key is let go,
+///   as a `Release`. It has all of `exactKeys`. Not
+///   every terminal can.
+/// @param(stopKey) Let Ctrl+Z stop the program, as
+///   everywhere, at its next `readEvent`. When it goes
+///   on, a `Resized` tells it to draw again. Without
+///   it Ctrl+Z is a key, and always on Windows.
+/// @param(evenPiped) When the input or the output is a
+///   file or a pipe, read the keys from the terminal
+///   itself and draw there. Not on Windows.
 /// @returns What the block gives.
 /// @exit(noTerminal) The input or the output is a
-///   file or a pipe. The block has not run.
+///   file or a pipe, or with `evenPiped` there is no
+///   terminal at all. The block has not run.
 /// @needs(Console) Reads and writes the console.
 /// @needs(Env) Reads which colors there are.
 /// @needs(Async) Waits for keys.
@@ -66,37 +101,46 @@ pub fn open<T, ..R>(
     fullScreen: Bool = true,
     mouse: Bool = false,
     interruptKey: Bool = false,
-    exactKeys: Bool = false)
+    exactKeys: Bool = false,
+    keyReleases: Bool = false,
+    stopKey: Bool = false,
+    evenPiped: Bool = false)
     : T ..R
     | noTerminal
     needs Console, Env, Async =
-  if not os.isTerminal(os.In)
-      or not os.isTerminal(os.Out) then
-    exit noTerminal
-  let depth = colorDepth(os.Out)
-  let saved = hostRaw(interruptKey)
+  let line = lineFor(evenPiped)
     on none => exit noTerminal
-  use mode = rawMode(saved,
-    endCodes(fullScreen, mouse, exactKeys))
-  send(startCodes(fullScreen, mouse, exactKeys))
-  with Terminal = hostTerminal(depth,
-    exactKeys and not interruptKey)
+  use itself = lineOpen(line)
+  let depth = if line is Streams
+    then colorDepth(os.Out) else depthOf(vars())
+  let asked = Asked(full: fullScreen, mouse: mouse,
+    allKeys: interruptKey,
+    exact: exactKeys or keyReleases,
+    releases: keyReleases,
+    stops: stopKey and hostStops)
+  let modes = hostRaw(interruptKey, line)
+    on none => exit noTerminal
+  let saved = Shared(modes)
+  use mode = rawMode(saved, endCodes(asked), line)
+  send(startCodes(asked), line)
+  with Terminal =
+    hostTerminal(depth, asked, line, saved)
     body()
 
-// With `interrupts` a Ctrl+C that comes as a key ends
-// the program.
-fn hostTerminal(depth: ColorDepth,
-                interrupts: Bool): Terminal
+fn hostTerminal(depth: ColorDepth, asked: Asked,
+                line: Line, saved: Shared<Saved>)
+    : Terminal
     needs Console, Async =
   let clock = clock(Async)
   let input = Shared(Input(
     pending: nothingPending, ready: [],
-    size: sizeNow(), form: None, since: None))
-  .emit(text) => send(text)
-  .windowSize() => sizeNow()
+    size: sizeNow(line), form: None, since: None,
+    line: line))
+  .emit(text) => send(text, line)
+  .windowSize() => sizeNow(line)
   .colors() => depth
-  .readEvent() => nextEvent(input, clock,
-    interrupts)
+  .readEvent() => nextEvent(input, clock, asked,
+    saved)
   .askCursor() => cursorNow(input)
   .askBackground() => backgroundNow(input)
   .pictureForm() => formNow(input, depth)
@@ -113,8 +157,8 @@ pub fn size(): Size | none
   let _ = os.isTerminal(os.Out)
   hostSize()
 
-fn sizeNow(): Size =
-  hostSize() orelse Size(rows: 24, columns: 80)
+fn sizeNow(line: Line): Size =
+  hostSize(line) orelse Size(rows: 24, columns: 80)
 
 // What was read and not yet given.
 data Input =
@@ -123,7 +167,8 @@ data Input =
    // what the terminal said of pictures
    form: Option<PictureForm>,
    // when the wait for the rest of a code began
-   since: Option<Duration>)
+   since: Option<Duration>,
+   line: Line)
 
 // How long the rest of a code may take after an
 // escape byte.
@@ -133,9 +178,13 @@ fn escapeWait(): Duration = 50.ms
 fn sizeWait(): Duration = 250.ms
 
 fn nextEvent(input: Shared<Input>, clock: Clock,
-             interrupts: Bool): Event
+             asked: Asked, saved: Shared<Saved>)
+    : Event
     | end
     needs Console, Async =
+  let line = input.value.line
+  // exact keys send Ctrl+C as a key
+  let interrupts = asked.exact and not asked.allKeys
   loop
     let i = input.value
     if i.ready is [e, ..rest] then
@@ -144,8 +193,14 @@ fn nextEvent(input: Shared<Input>, clock: Clock,
         // the wait below ends with it
         hostInterrupt()
         continue
+      if asked.stops and isCtrl(e, 'z', 'Z') then
+        stopHere(asked, line, saved)
+        // what was drawn may be gone
+        let size = sizeNow(line)
+        input.update(s => s with (size: size))
+        return Resized(size)
       return e
-    let size = sizeNow()
+    let size = sizeNow(line)
     if size != i.size then
       input.update(s => s with (size: size))
       return Resized(size)
@@ -166,7 +221,7 @@ fn nextEvent(input: Shared<Input>, clock: Clock,
     // no wait at all when it is over and nothing came,
     // so a caller with little time gets the key too
     let over = half and left <= 0.ms
-      and not hostReady()
+      and not hostReady(line)
     if not over then
       timeout(wait) { takeSome(input) }
         on late => ()
@@ -178,12 +233,25 @@ fn nextEvent(input: Shared<Input>, clock: Clock,
       input.update(s => s with (
         pending: rest, ready: es, since: None))
 
+// Gives the terminal back, stops the program, and takes
+// the terminal again when the program goes on.
+fn stopHere(asked: Asked, line: Line,
+            saved: Shared<Saved>) needs Console =
+  send(endCodes(asked), line)
+  hostRestore(saved.value, line)
+  hostStop()
+  // the shell may have changed the modes
+  let modes = hostRaw(asked.allKeys, line)
+    on none => return
+  saved.update(_ => modes)
+  send(startCodes(asked), line)
+
 // Reads what comes and keeps it before anything can
 // stop the task. A caller whose time is over would
 // lose the bytes that a block gave back.
 fn takeSome(input: Shared<Input>) | end
     needs Console =
-  let more = readSome()
+  let more = readSome(input.value.line)
   let p = input.value.pending
   let (es, rest) = decode(
     p with (bytes: p.bytes + more), more.size == 0)
@@ -191,9 +259,14 @@ fn takeSome(input: Shared<Input>) | end
     pending: rest, ready: s.ready + es, since: None))
 
 fn isInterrupt(e: Event): Bool =
+  isCtrl(e, 'c', 'C')
+
+// Whether it is Ctrl with this letter.
+fn isCtrl(e: Event, small: Char, large: Char)
+    : Bool =
   match e
     Press(Typed(c), m) =>
-      (c == 'c' or c == 'C') and m.ctrl
+      (c == small or c == large) and m.ctrl
         and not m.alt
     _ => false
 
@@ -207,11 +280,12 @@ fn ask<A>(input: Shared<Input>, first: Str,
           taken: Bytes -> (A, Bytes))
     : (Spot, A) | none
     needs Console, Async =
-  send(first + "{esc}[6n")
+  let line = input.value.line
+  send(first + "{esc}[6n", line)
   loop
     // kept at once, as in `takeSome`
     timeout(1.sec) {
-      let more = readSome()
+      let more = readSome(line)
       let p = input.value.pending
       input.update(s => s with (
         pending: p with (bytes: p.bytes + more),
@@ -247,7 +321,7 @@ fn formNow(input: Shared<Input>, depth: ColorDepth)
     : PictureForm needs Console, Async =
   if input.value.form is Some(f) then return f
   // the console of Linux would show the question
-  let cell = hostCell() orelse usualCell
+  let cell = hostCell(input.value.line) orelse usualCell
   let (height, width) = cell
   let none = PictureForm(Blocks, height, width)
   let form = if depth == Colors16 then none
@@ -261,7 +335,10 @@ fn formNow(input: Shared<Input>, depth: ColorDepth)
   input.update(s => s with (form: Some(form)))
   form
 
-fn readSome(): Bytes | end needs Console =
+fn readSome(line: Line): Bytes | end
+    needs Console =
+  if line is Direct(_, name) then
+    return hostRead(name)
   os.reader(os.In).read(65536)
     on end =>
       if endByte.size == 0 then exit end
@@ -269,27 +346,28 @@ fn readSome(): Bytes | end needs Console =
     // the terminal is gone
     on io(_) => exit end
 
-fn startCodes(full: Bool, mouse: Bool,
-              exact: Bool): Str =
-  let a = if full then "{esc}[?1049h{esc}[H" else ""
+fn startCodes(asked: Asked): Str =
+  let a = if asked.full then "{esc}[?1049h{esc}[H" else ""
   // the mouse with movement, in the SGR form
-  let b = if mouse
+  let b = if asked.mouse
     then "{esc}[?1003h{esc}[?1006h" else ""
   // keys that send the same byte told apart, with what
   // a key gives with Shift. The full screen has a
-  // state of its own for this.
-  let c = if exact then "{esc}[>5u" else ""
+  // state of its own for this. A key let go is told
+  // when every key is a code, with its text.
+  let c = if asked.releases then "{esc}[>31u"
+    else if asked.exact then "{esc}[>5u" else ""
   // pastes marked, and the focus told
   a + b + c + "{esc}[?2004h{esc}[?1004h"
 
-fn endCodes(full: Bool, mouse: Bool,
-            exact: Bool): Str =
+fn endCodes(asked: Asked): Str =
   let a = "{esc}[?1004l{esc}[?2004l"
-    + (if exact then "{esc}[<u" else "")
-  let b = if mouse
+    + (if asked.exact then "{esc}[<u" else "")
+  let b = if asked.mouse
     then "{esc}[?1006l{esc}[?1003l" else ""
   let c = "{esc}[0m{esc}[0 q{esc}[?25h"
-  a + b + c + (if full then "{esc}[?1049l" else "")
+  a + b + c
+    + (if asked.full then "{esc}[?1049l" else "")
 
 // ---- drawing
 
@@ -404,13 +482,16 @@ pub data CursorShape =
 pub fn setCursor(shape: CursorShape,
                  blinks: Bool = false)
     needs Terminal =
+  emit(shapeCode(shape, blinks))
+
+fn shapeCode(shape: CursorShape, blinks: Bool): Str =
   let n = match shape
     OwnShape => 0
     Block => 2
     Underscore => 4
     Bar => 6
   let still = if blinks and n > 0 then n - 1 else n
-  emit("{esc}[{still} q")
+  "{esc}[{still} q"
 
 /// Rings the bell: a sound, a flash, or a mark on the
 /// window, as the user has set it.
@@ -426,11 +507,14 @@ pub fn bell() needs Terminal =
 /// @param(message) What it says, as one line.
 /// @needs(Terminal) Shows it.
 pub fn notify(message: Str) needs Terminal =
+  emit(notifyCode(message))
+
+fn notifyCode(message: Str): Str =
   let one = harmless(message).replace("\n", " ")
   // a number first is another code in some terminals
   let first = one.chars.toList.first orelse ' '
   let gap = if '0' <= first <= '9' then " " else ""
-  emit("{esc}]9;{gap}{one}\u{7}")
+  "{esc}]9;{gap}{one}\u{7}"
 
 /// Copies a text to the user's clipboard, also over
 /// SSH. Some terminals ask the user first or have it
@@ -439,15 +523,21 @@ pub fn notify(message: Str) needs Terminal =
 /// @param(text) The text.
 /// @needs(Terminal) Changes the clipboard.
 pub fn copyText(text: Str) needs Terminal =
-  emit("{esc}]52;c;{base64(text.bytes)}\u{7}")
+  emit(copyCode(text))
+
+fn copyCode(text: Str): Str =
+  "{esc}]52;c;{base64(text.bytes)}\u{7}"
 
 /// Sets the title of the window.
 ///
 /// @param(title) The title.
 /// @needs(Terminal) Changes its title.
 pub fn setTitle(title: Str) needs Terminal =
+  emit(titleCode(title))
+
+fn titleCode(title: Str): Str =
   let one = harmless(title).replace("\n", " ")
-  emit("{esc}]2;{one}\u{7}")
+  "{esc}]2;{one}\u{7}"
 
 /// Draws one picture with no flicker: what the block
 /// draws is kept, and goes out in one piece at its
@@ -495,6 +585,28 @@ pub fn printStyledError(t: Styled)
   hostCodes()
   Console.writeError(
     t.codes(colorDepth(os.Error)) + "\n")
+
+/// Rings the bell for a program that only prints, with
+/// no need to [open] the terminal. A file and a pipe
+/// get nothing.
+///
+/// @needs(Console) Writes to the terminal.
+pub fn printBell() needs Console =
+  if os.isTerminal(os.Out) then send("\u{7}")
+
+/// Shows a notification for a program that only prints,
+/// with no need to [open] the terminal. A file and a
+/// pipe get nothing, and a terminal without
+/// notifications shows nothing.
+///
+/// @param(message) What it says, as one line.
+/// @needs(Console) Writes to the terminal.
+/// @needs(Env) Reads whether it takes codes.
+pub fn printNotification(message: Str)
+    needs Console, Env =
+  if colorDepth(os.Out) == NoCodes then return
+  hostCodes()
+  send(notifyCode(message))
 
 /// The progress of the program, as the terminal shows
 /// it on its tab or in the taskbar. At its end the
@@ -582,21 +694,52 @@ pub fn mark(m: Mark) needs Console, Env =
 /// such as a password.
 ///
 /// @param(prompt) Is written first.
+/// @param(evenPiped) When the input or the output is a
+///   file or a pipe, ask at the terminal itself. Not on
+///   Windows.
 /// @returns The line, without its break.
-/// @exit(end) The input has no more lines.
+/// @exit(end) The input has no more lines, or with
+///   `evenPiped` there is no terminal.
 /// @needs(Console) Reads the console.
-pub fn readHidden(prompt: Str): Str | end
+pub fn readHidden(prompt: Str,
+                  evenPiped: Bool = false)
+    : Str | end
     needs Console =
+  if evenPiped then
+    let line = lineFor(true) on none => exit end
+    if line is Direct(_, name) then
+      use itself = lineOpen(line)
+      let modes = hostNoEcho(line)
+        on none => exit end
+      use mode = rawMode(Shared(modes), hiddenEnd,
+        line)
+      send(prompt, line)
+      return lineFrom(name)
   // a terminal that shows nothing first: the user may
   // type as soon as the prompt is there
   let saved = hiddenFrom()
     on none =>
       send(prompt)
       return readLine()
-  use mode = rawMode(saved, hiddenEnd)
+  use mode = rawMode(Shared(saved), hiddenEnd,
+    Streams)
   send(prompt)
   readLine()
 
+// A line of the terminal itself. It gives a line at a
+// time, and more than one read for a long one.
+fn lineFrom(name: Str): Str | end =
+  var all = b""
+  loop
+    let more = hostRead(name) on end =>
+      if all.size == 0 then exit end
+      break
+    all = all + more
+    if all[all.size - 1] == b'\n' then
+      all = all[..all.size - 1]
+      break
+  all.decodeLossy
+
 fn hiddenFrom(): Saved | none needs Console =
   if not os.isTerminal(os.In) then exit none
-  hostNoEcho()
+  hostNoEcho(Streams)

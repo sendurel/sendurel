@@ -162,6 +162,26 @@ for i in 0..files.size
 - The terminal shows it on its tab or in the taskbar. It ends with the scope.
 - Windows Terminal, iTerm2, WezTerm, Ghostty and ConEmu have it. Another terminal gets nothing.
 
+## A bell and a notification
+
+```
+pub fn printBell() needs Console
+pub fn printNotification(message: Str)
+    needs Console, Env
+```
+
+A program that only prints says that it is done, with no need to take the terminal over:
+
+```
+build(files)
+terminal.printBell()
+terminal.printNotification("built")
+```
+
+- The bell is a sound, a flash or a mark on the window, as the user has set it.
+- Not every terminal has notifications, and one that has none shows nothing.
+- A file and a pipe get neither.
+
 ## Marks for a shell
 
 ```
@@ -193,14 +213,16 @@ mark(CommandEnd(code))
 ```
 pub fn size(): Size | none
     needs Console
-pub fn readHidden(prompt: Str): Str | end
+pub fn readHidden(prompt: Str,
+    evenPiped: Bool = false): Str | end
     needs Console
 pub fn columns(s: Str): Int
 pub fn fit(s: Str, most: Int): Str
 ```
 
 - `size` is the window's `rows` and `columns`. It takes `none` when no stream is a terminal.
-- `readHidden` reads a line that is not shown, such as a password.
+- `readHidden` reads a line that is not shown, such as a password. When the input is no terminal, it reads a line of the input.
+- With `evenPiped` it asks at the terminal itself when the input or the output is a file or a pipe. So `cat notes | seal > notes.sealed` can ask for a password. It takes `end` when there is no terminal, and on Windows when a stream is no console.
 - `columns` is the width of a text. A Chinese character and an emoji take two columns, and an accent written apart takes none. It takes a `Styled` too. Terminals differ on some new emoji, and the Windows console counts each part of a joined one by itself.
 - `fit` is the longest start of a text that has room in so many columns.
 
@@ -212,7 +234,10 @@ pub fn open<T, ..R>(
     fullScreen: Bool = true,
     mouse: Bool = false,
     interruptKey: Bool = false,
-    exactKeys: Bool = false)
+    exactKeys: Bool = false,
+    keyReleases: Bool = false,
+    stopKey: Bool = false,
+    evenPiped: Bool = false)
     : T ..R
     | noTerminal
     needs Console, Env, Async
@@ -226,12 +251,24 @@ pub fn open<T, ..R>(
 - **Ctrl+C ends the program,** as everywhere. With `interruptKey` it is a key: `Press(Typed('c'), terminal.ctrl)`.
 - **With `exactKeys` each key is told apart** from one that sends the same byte: Ctrl+I from `Tab`, Ctrl+M from `Enter`, and Shift+Enter from `Enter`. kitty, Ghostty, foot, Alacritty, iTerm2 and Windows Terminal 1.25 can do it. Another terminal sends the keys as before.
 - Ctrl+C is then a key for the terminal too, so it ends the program at its next `readEvent` and not before.
-- Ctrl+Z is always a key. The program does not stop behind the shell with the terminal in this state.
+- **With `keyReleases` a key that is let go is told too,** as a `Release`. It has all that `exactKeys` has. A terminal needs the whole of kitty's way for it. Another sends no `Release`, so a program must not wait for one.
+- A `Release` names the key and not the character: after `@` typed with AltGr and Q it is `Typed('q')`. A key held down comes as a `Press` again and again.
+- **Ctrl+Z is a key,** `Press(Typed('z'), terminal.ctrl)`. **With `stopKey` it stops the program,** as everywhere, at its next `readEvent`. The terminal is put back first. When the shell lets the program go on, it takes the terminal again, and `readEvent` gives a `Resized`: draw everything then. On Windows it stays a key.
 - It takes `noTerminal` when the input or the output is a file or a pipe. The block has not run then.
+- **With `evenPiped` it opens the terminal itself in that case,** `/dev/tty`. Keys come from there and the picture goes there, and the streams of the program stay as they are. So a program can choose from the lines of a pipe and print the choice into the next one. It takes `noTerminal` when the program has no terminal at all, and on Windows as without it.
 
 ```
 terminal.open(mouse: true) { paint() }
   on noTerminal => usage()
+```
+
+```
+// ls | choose | xargs rm
+let one = terminal.open(evenPiped: true) {
+  choose(names)
+}
+  on noTerminal => return 2
+print(one)
 ```
 
 ```
@@ -301,6 +338,37 @@ pub fn frame<T, ..R>(
 - `notify` shows a notification on the desktop, and `copyText` puts a text on the clipboard, also over SSH. Not every terminal does so, some ask the user first, and the program is not told.
 - `frame` keeps what its block draws and writes it in one piece, so a picture does not flicker.
 
+## Drawing only what changed
+
+```
+pub fn redraw<..R>(last: Screen,
+    body: {() ..R needs Terminal})
+    : Screen ..R
+    needs Terminal
+```
+
+`redraw` draws a picture and writes to the terminal only the places that differ from the picture before. That is less to send, which counts over SSH.
+
+```
+let size = windowSize()
+var last =
+  Screen.blank(size.rows, size.columns)
+loop
+  last = terminal.redraw(last) {
+    terminal.clear()
+    paint()
+  }
+  let e = readEvent() orelse break
+  obey(e)
+```
+
+- It takes the picture that the terminal shows, and gives the new one for the next call. Start with an empty `Screen` when the terminal is clear, as after `open`.
+- The block draws on a [`Screen`](#a-screen-in-memory) in memory, which starts as `last`. So it may clear and draw everything, or change a part.
+- All of it goes out in one piece, as with `frame`. When nothing differs, nothing is written. When the block leaves by an exit, nothing is written either, and `last` is still right.
+- When the window has another size than `last`, everything is written again. The block must draw everything then.
+- Draw only through `redraw` between two calls. What is drawn past it is not known.
+- A picture comes out as `Blocks`, and `clearHistory` does nothing.
+
 ## Pictures
 
 ```
@@ -336,6 +404,7 @@ moveTo(size.rows, 0)
 ```
 pub data Event =
   | Press(key: Key, mods: Mods)
+  | Release(key: Key, mods: Mods)
   | Mouse(act: MouseAct, at: Spot,
           mods: Mods)
   | Paste(text: Str)
@@ -368,6 +437,7 @@ pub data Mods =
 - `noMods`, `ctrl`, `alt` and `shift` are the usual `Mods`: `Press(Typed('s'), terminal.ctrl)`.
 - Shift with a character is in the character: `Typed('A')`.
 - A terminal sends the same byte for some keys. Ctrl+I is `Tab`, and Ctrl+M is `Enter`, unless `open` has `exactKeys`.
+- `Release` comes only when `open` has `keyReleases`.
 - A paste is one event, so a line break in it is no `Enter`.
 - `Resized` comes within a quarter of a second after the window has another size.
 - `events(bytes)` reads the events in bytes from elsewhere, such as a recording.
