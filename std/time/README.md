@@ -92,9 +92,24 @@ assert c.get("a") is None
 
 ```
 pub fn sleep(d: Duration) needs Async
+pub fn ticks(every: Duration)
+    needs Async, Clock, Yield<Instant>
 ```
 
 `sleep` ends after at least `d`. The other tasks run meanwhile. The timer is the scheduler's, so under a scheduler of a test no real time passes.
+
+`ticks` waits `every`, yields the time, and waits again, without end: a `for` over it ends by `break`.
+
+```
+for t in time.ticks(1.sec)
+  report(t)
+  if done() then break
+```
+
+- What the loop takes, and what a wait runs over, are taken off the next wait, so the ticks do not drift.
+- A tick that is late comes at once. The ticks that were missed are not made up.
+- The waits are measured by `elapsed()` of the clock. Under a scheduler of a test, install its clock too.
+- A zero or negative `every` is a `bug`.
 
 ## Dates and times of day
 
@@ -172,6 +187,57 @@ daysBetween(Date(2026, 1, 1),
             Date(2026, 12, 25))  // 358
 ```
 
+## Cutting a time
+
+```
+pub fn truncate(t: Instant,
+    unit: Duration): Instant
+pub fn truncate(t: TimeOfDay,
+    unit: Duration): TimeOfDay
+pub fn truncate(d: DateTime,
+    unit: Duration): DateTime
+pub fn truncate(d: OffsetDateTime,
+    unit: Duration): OffsetDateTime
+```
+
+`truncate` cuts a time down to the start of its unit, such as its hour or its day.
+
+- An `Instant` is cut in UTC. A local time is cut by its own clock, and keeps its offset.
+- The unit is more than zero and at most a day, and a day holds a whole number of it: `1.days`, `1.hours`, `15.minutes`, `100.ms`. Any other is a `bug`.
+
+```
+// import std/time { truncate }
+let t = date("2026-01-07T09:47:31Z")
+t.truncate(1.hours)
+        // 2026-01-07T09:00:00Z
+t.truncate(15.minutes)
+        // 2026-01-07T09:45:00Z
+t.toDateTime(fixedOffset(1.hours))
+  .truncate(1.days)
+        // 2026-01-07T00:00:00+01:00
+```
+
+## A duration of the calendar
+
+```
+pub data CalendarDuration =
+  (months: Int = 0, days: Int = 0)
+```
+
+A month has no fixed number of seconds, so "a month and a day" is not a `Duration`.
+
+- `date + d` adds the months as `addMonths` does, then the days.
+- `date - d` takes the months away, then the days. After a shorter month it may not give back the date that `+` started from.
+- A year is 12 months.
+- It has `Eq` and `Hash`.
+
+```
+let step = CalendarDuration(
+  months: 1, days: 1)
+Date(2026, 1, 31) + step
+                 // 2026-03-01
+```
+
 ## Zones
 
 ```
@@ -185,6 +251,7 @@ pub fn fixedOffset(d: Duration): Zone
 - `utc` has the offset zero.
 - `fixedOffset(d)` has the same offset always. It has whole minutes, and it is less than 24 hours either way. Another `d` is a `bug`.
 - Zones by name, such as `Europe/Budapest`, and summer time are in [`ext/zones`](../../ext/zones/README.md), whose `TimeZone` is a type of its own.
+- The zone of the machine has a name in `std/os`, `timeZoneName()`, and `systemZone` of `ext/zones` gives its `TimeZone`.
 
 ## Between an instant and a date
 
@@ -335,6 +402,10 @@ d.date    // 2026-01-07
 | `H`, `HH` | hour, 0 to 23 | `9`, `09` |
 | `h`, `hh` | hour, 1 to 12 | `9`, `09` |
 | `a` | half of the day | `AM`, `PM` |
+| `D` | day of the year | `7`, `123` |
+| `DD`, `DDD` | day of the year, padded | `07`, `007` |
+| `w`, `ww` | week of the year | `2`, `02` |
+| `YYYY`, `Y`, `YY` | the year of that week | `2026` |
 | `m`, `mm` | minute | `5`, `05` |
 | `s`, `ss` | second | `3`, `03` |
 | `S` to `SSSSSSSSS` | fraction, that many digits | `0`, `040` |
@@ -342,7 +413,16 @@ d.date    // 2026-01-07
 | `XX` | offset | `Z`, `+0100` |
 | `XXX` | offset | `Z`, `+01:00` |
 
-- A letter of the English alphabet that is not in the table, or a count that is not, is a `bug`: `"YYYY"`, `"ddd"`. A pattern is written in the program.
+- A letter of the English alphabet that is not in the table, or a count that is not, is a `bug`: `"G"`, `"ddd"`. A pattern is written in the program.
+- The week is that of ISO 8601: it starts on Monday, and week 1 is the one that holds 4 January.
+- The first days of January may be in the last week of the year before, and the last days of December in week 1 of the next. So a week goes with `Y`, not with `y`: 1 January 2027 is in week 53 of 2026.
+- `Y` without `w` is a `bug`, so `"YYYY-MM-dd"` cannot be written by mistake.
+
+```
+let t = date("2027-01-01T00:00:00Z")
+t.format("YYYY-'W'ww")   // 2026-W53
+t.format("yyyy-DDD")     // 2027-001
+```
 - Any other character stands for itself: `-`, `.`, `:`, a space.
 - Text between two `'` stands for itself, letters too: `"yyyy'T'HH"`. Two `'` together are one `'`.
 - The names are English. Names in another language come with the locale package.
@@ -352,15 +432,16 @@ What `parse` does:
 - One letter of a number reads one or two digits. Two letters read two. `yyyy` reads four, `yy` reads two and means 2000 to 2099, and `y` reads up to nine.
 - A name is read as written, capitals too.
 - A part the pattern does not name is taken from 1 January 1970, midnight, UTC.
+- With `Y` the day is in week `w` of that year, on Monday when no weekday is named. Else with `D` it is that day of the year. Every other part that names the day must agree, or it is `bad`.
 - Text that does not fit takes `bad`, with the offset where it stopped. So does a day or a time of day that does not exist, and a weekday that is not the one of the date.
 
 ## Limits
 
 - A zone is UTC or a fixed offset. Zones by name and summer time are in [`ext/zones`](../../ext/zones/README.md).
 - Text has an offset in whole minutes. `OffsetDateTime` takes any `Duration`, and a part of a minute is lost when it is written.
-- `parse` and `format` have no letter for the week of the year, the day of the year or a zone by name.
+- `parse` and `format` have no letter for a zone by name, and no week but that of ISO 8601.
 - With `HH` and `a` in one pattern, `parse` reads the `a` and does not compare it with the hour.
-- There is no duration of the calendar, such as "a year and a month": `addMonths` and `addDays` do one each.
+- A `CalendarDuration` moves a `Date` only. It has no text form.
 
 ## Prelude
 
