@@ -1067,6 +1067,7 @@ Each breaks one rule, which its text names.
 | T-233 | `field_named_function.sndl` | A function with the name of a field of its first parameter's type |
 | T-1178 | `field_named_reserved.sndl` | A field with a reserved word as its name |
 | T-1328 | `file_when_name.sndl` | The condition of `@file:when` asks for the system or the processor only |
+| T-1621 | `finish_close_by_name/` | Only the module of a type marked `@finish` calls its `close` by name |
 | T-1617 | `finish_forgotten.sndl` | A value that must be finished is finished on each normal way |
 | T-1618 | `finish_generic.sndl` | A `pinned T` may stand for a value that must be finished, so a generic function passes it on |
 | T-990 | `fn_items_untyped.sndl` | A list with no type written, of functions that need an effect |
