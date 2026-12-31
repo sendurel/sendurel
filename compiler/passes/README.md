@@ -246,7 +246,7 @@ rule of the counts read the result.
 
 ```
 main counts [--fn f] [--no-pos] [--passes]
-  [--all] [--quiet] <path>
+  [--each] [--all] [--quiet] <path>
 main stats <path>
 ```
 
@@ -254,6 +254,9 @@ main stats <path>
 what the rule finds and what the checker of
 the form finds; the exit code is 1 when either
 finds something. `--passes` runs every pass,
+`--each` does that and checks the module after
+each pass too, so a finding names the first
+pass that leaves it,
 `--all` takes every module the program uses,
 and `--quiet` prints only the findings.
 `stats` counts what the lowering left
@@ -267,6 +270,7 @@ compiler/passes/scripts/check-counts.sh
 compiler/passes/scripts/check-passes.sh
 compiler/passes/scripts/check-loops.sh
 compiler/passes/scripts/check-chains.sh
+compiler/passes/scripts/check-left.sh
 ```
 
 `check-loops.sh` runs a program of loops at the
@@ -278,10 +282,14 @@ of random chains, whose steps print, leave by
 an exit, end in a bug or read a variable. Its
 two arguments are the number of chains and the
 seed.
+`check-left.sh` counts the lines that the
+passes leave of the programs under
+`tests/left/`, as each `// left:` line says
+them.
 `check-passes.sh` runs every pass over the
 programs of `tests/` and the native cases of
 `compiler/machine/tests/native.d/`, and checks
-the result. The programs
+the module after each pass and the result. The programs
 under `tests/tables/` are tables of thousands
 of entries, made by `scripts/gen_tables.py`;
 the machine must build each in seconds, and
