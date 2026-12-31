@@ -1,0 +1,220 @@
+// compiler/build/src/build/surfaces.sndl
+// The surfaces of modules, kept in the cache, and
+// the check of a unit that reads them.
+//
+// The surface of a module is kept under a hash of
+// the compiler and of the texts of its files:
+//
+//   sndl-surface 2
+//   id    <hash>
+//   text  <bytes>
+//   <the surface of a file, that many bytes>
+//
+// `id` is the hash of the surface (`surfaceHash`).
+// The keys of what is made from a module that reads
+// this one hold it, and not the text of the module.
+// So a change inside a body leaves the keys of every
+// other module as they were.
+//
+// A unit is loaded with each module of its
+// dependencies by its surface. A module is then read
+// from its files when the cache has no mark that it
+// is right, or, for a build, not its form.
+
+import std/fs
+import std/fs { Fs, path }
+import std/os { Env, Process }
+import sndl/check
+import sndl/check { Db, KeptSurface, Stop, SurfaceFile }
+import sndl/eval
+import sndl/form { FModule }
+
+/// The hash of a module's surface: one hash
+/// for all another module reads of it. A new
+/// comment, a moved line and a changed body
+/// leave it as it was.
+pub fn surfaceHash(files: List<SurfaceFile>): Str =
+  hashText("sndl-surface 2\n" + check.surfaceText(files))
+
+/// The surfaces the cache at `dir` keeps, each made
+/// when it is first asked. A module with a file that
+/// does not parse has none.
+///
+/// @param(compiler) What names this compiler.
+pub fn surfacesIn(dir: Str, compiler: Str)
+    : (keep List<Str> -> Option<KeptSurface> needs Fs, Clock) =
+  if dir == "" then return check.noSurfaces
+  texts => surfaceFor(dir, compiler, texts)
+
+fn surfaceFor(dir: Str, compiler: Str, texts: List<Str>): Option<KeptSurface>
+    needs Fs, Clock =
+  let key = hashText("sndl-surface 2\n" + compiler + "\n"
+    + texts.map(t => hashText(t)).join("\n"))
+  let file = "{dir}/surface/{key[0..2]}/{key}"
+  match readSurface(file, texts.size)
+    Some(s) =>
+      touch(file)
+      return Some(s)
+    None => ()
+  let made = check.surfaceOfTexts(texts).get orelse return None
+  let id = surfaceHash(made.map(t => SurfaceFile("", t)))
+  var out = "sndl-surface 2\nid\t{id}\n"
+  for t in made
+    out = out + "text\t{t.byteSize}\n" + t
+  writeKeyed(file, out.bytes) on bad(t) => ()
+  Some(KeptSurface(made, id))
+
+fn readSurface(file: Str, n: Int): Option<KeptSurface> needs Fs =
+  let b = fs.readBytes(path(file)) on io(e) => return None
+  let t = b.decode orelse return None
+  var at = 0
+  var id = ""
+  var texts: List<Str> = []
+  while at < t.byteSize
+    var end = at
+    while end < t.byteSize and t.bytes[end].toInt != 10
+      end += 1
+    let xs = t[at..end].split("\t")
+    at = end + 1
+    if xs[0] == "id" and xs.size == 2 then id = xs[1]
+    else if xs[0] == "text" and xs.size == 2 then
+      let k = parseInt(xs[1]) orelse return None
+      if at + k > t.byteSize then return None
+      texts .= push(t[at..at + k])
+      at += k
+    else if xs[0] != "sndl-surface 2" then return None
+  if id == "" or texts.size != n then None else Some(KeptSurface(texts, id))
+
+// ---- a unit ----
+
+/// A unit that is loaded and not checked.
+/// - `base`: its table.
+/// - `inputs`: the lines of what it read, for an
+///   index; none with no cache.
+data Loaded = (base: Db, inputs: List<Str>)
+
+// Loads the target of the options. Of the modules of
+// its dependencies, those the cache has all of are
+// read by their surfaces: the mark that the module is
+// right, and with `forms` its form too. `core` is
+// what a start read ready.
+fn loadKept(o: Options, forms: Bool, core: Option<Start> = None): Loaded
+    needs Fs, Clock =
+  let surfaces: List<SurfaceFile> = match core
+    Some(s) => s.core
+    None => []
+  var db = check.loadUnit(o.input, o.target.os, o.std, o.more, o.run,
+    o.target.arch, o.packages, surfaces, surfacesIn(o.cache, o.compiler))
+  if o.cache == "" then return Loaded(db, [])
+  let ready = db.mods[0].surface and db.mods[0].surfaceId == ""
+  if core is Some(s) and ready then
+    db.mods[0] = db.mods[0] with (surfaceId: s.hash)
+  // the hash of the surface of each other module, for
+  // the keys of those that read it
+  for (m, md) in db.mods.indexed
+    if md.surfaceId != "" or not md.found then continue
+    let texts = md.files.map(fi => db.files[fi])
+      .filter(f => not check.isMadeFile(f.path)).map(f => check.diskText(f))
+    if texts.isEmpty then continue
+    let s = surfaceFor(o.cache, o.compiler, texts).get orelse continue
+    db.mods[m] = md with (surfaceId: s.id)
+  let ids = moduleIds(db, o.std)
+  let salt = saltOf(o)
+  let loaded = loadedNames(db)
+  for (m, md) in db.mods.indexed
+    if md.own or not md.found or m == 0 and ready then continue
+    var whole = false
+    if md.pkg != "" then
+      match readStamp(stampOf(o.cache, ids[m], salt))
+        Some(t) => db.facts = db.facts with [m: t]
+        None => whole = true
+    if forms and not whole then
+      let file = formsFile(o.cache, ids[m], formsSalt(o, db))
+      whole = file == "" or not exists(path(file))
+        and not exists(path(noneFile(file, loaded)))
+    if whole then check.readWhole(!db, m)
+  // a start holds the lines of core's files, whose text
+  // on disk it does not have
+  if core is Some(s) and ready then
+    let rest = db with (files: db.files.filter(f => f.module != 0))
+    return Loaded(db, s.inputs + inputLines([rest], o.std))
+  Loaded(db, inputLines([db], o.std))
+
+// Checks a loaded unit, then the modules of its
+// dependencies that are read from their files, then
+// the rules on what a dependency reaches, which ask
+// what the check of each found. Gives the table and
+// the errors of the dependencies, as lines.
+fn checkKept(u: !Loaded, o: Options): (Db, List<Str>)
+    needs Fs, Process, Env, Clock, Console =
+  loop
+    var db = eval.checkKnownOf(u.base, StopAll, o.testing, not o.release,
+      ["X17", "X22"])
+    let errors = checkedDeps(!db, o)
+    if not db.wants.isEmpty then
+      readWanted(!u, db)
+      continue
+    check.dependencyRules(!db)
+    return (db, errors)
+
+// Reads the modules from their files whose cut bodies
+// a rule or the lowering asked for.
+fn readWanted(u: !Loaded, db: Db) needs Fs =
+  for m in db.wants.toList
+    check.readWhole(!u.base, m)
+
+/// The target of the options, checked: its table, and
+/// the errors in its dependencies, as lines. The cache
+/// of the options says which of these are known to be
+/// free of errors, and those are read by their
+/// surfaces, core among them.
+pub fn checkedUnit(o: Options, core: Option<Start> = None): (Db, List<Str>)
+    needs Fs, Process, Env, Clock, Console =
+  var u = loadKept(o, false, core)
+  checkKept(!u, o)
+
+/// A target that is ready for the interpreter.
+/// - `db`: its table, checked;
+/// - `errors`: the errors in its dependencies, as
+///   lines;
+/// - `forms`: the forms of its modules before compile
+///   time; none when the check has an error;
+/// - `ready`: core after compile time, when a start
+///   had it and core is not in `forms`;
+/// - `inputs`: the lines of what it read, for an index;
+/// - `whole`: how many modules were read from their
+///   files;
+/// - `lowered`: how many were lowered, and not read
+///   from the cache.
+pub data OnMachine = (
+  db: Db,
+  errors: List<Str>,
+  forms: List<FModule>,
+  ready: eval.Ready,
+  inputs: List<Str>,
+  whole: Int,
+  lowered: Int,
+)
+
+/// Checks the target of the options and gives its
+/// forms, from the cache where it has them. `core` is
+/// what a start read ready.
+pub fn programOnMachine(o: Options, core: Option<Start>): OnMachine
+    needs Fs, Process, Env, Clock, Console =
+  var u = loadKept(o, true, core)
+  loop
+    var (db, errors) = checkKept(!u, o)
+    let whole = db.mods.filter(m => not m.surface).size
+    let stops = not errors.isEmpty
+      or check.buildMessages(db).any(d => not d.message.rule.startsWith("W"))
+    if stops then return OnMachine(db, errors, [], eval.Ready(), [], whole, 0)
+    let ready: eval.Ready = match core
+      Some(s) => if db.mods[0].surface then s.ready else eval.Ready()
+      None => eval.Ready()
+    db.specialize = o.specialize
+    let (forms, st) = lowerCached(!db, o.cache, formsSalt(o, db), o.std,
+      withCore: ready.modules.isEmpty)
+    if not db.wants.isEmpty then
+      readWanted(!u, db)
+      continue
+    return OnMachine(db, [], forms, ready, u.inputs, whole, st.lowered)

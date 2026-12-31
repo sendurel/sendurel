@@ -287,7 +287,9 @@ pub fn isSome<T>(o: Option<T>): Bool = ()
 
 A surface has one hash, over the files in order with their paths, less blank lines and blanks at the end of a line. A change inside a body, a comment or a blank line leaves the hash as it was. A change to a signature, a type, a given or a constant changes it. The declarations that are not `pub` are in it too.
 
-The checker reads the core library from its surface in place of its files. A module read so has no bodies to check and none to lower. A rule that needs a body of core says so, and the unit is then checked again from the files. A unit of the core library's own package always reads the files.
+Two kinds of body stay in a surface, because the check of another module reads them: that of a function marked `@specialize`, and that of a private function which such a body or the default of a parameter calls.
+
+The checker reads each module of a dependency from its surface in place of its files, once the module is known to be free of errors. A module read so has few bodies to check and none to lower. The key of what the cache keeps of a module holds the module's own text and the surfaces of the modules it reads, so an edit inside a body checks and lowers that module alone. A rule that needs a body that was cut says so, and the unit is then checked again with that module read from its files. The rules on what a dependency reaches (X17 and X22) read facts that the cache keeps from the module's own check. The modules of the unit itself are always read from their files.
 
 **Three kinds of continuation**
 
