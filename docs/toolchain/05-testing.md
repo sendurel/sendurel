@@ -377,6 +377,12 @@ test "reverse twice is identity" {
 sndl test --values 1000 --seed 7
 ```
 
+`arbitraryWhere<T>(rule)` gives only values that a rule of the test takes. When it takes none of 50, the case is given up.
+
+```
+let n = arbitraryWhere<Int>(n => n > 0)
+```
+
 A generator is made of draws. `draw(n)` of the effect `Draws` gives a whole number from 0 to `n - 1`, and `arbitrary` of another type gives a value to build on. The runner shrinks a case by making its draws fewer and smaller, so a generator needs no code for it. It gives its simplest value for draws of 0.
 
 ```
