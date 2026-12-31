@@ -70,6 +70,18 @@ for h in help --help -h; do
 done
 expect "help of a command" 0 "usage: sndl" build --help
 
+# `check` of a package reads its tests too
+printf 'test "bad" {\n  assert nope\n}\n' > ws/one/tests/bad.sndl
+expect "check reads tests/" 1 "tests/bad.sndl:2" check ws/one
+rm ws/one/tests/bad.sndl
+
+expect "check as JSON" 0 '"ok":true' check --json hi.sndl
+expect "a message as JSON" 1 '"rule":"B02"' check --json bad.sndl
+expect "a build as JSON" 1 '"ok":false' build --json bad.sndl
+expect "the version as JSON" 0 '"version":"' version --json
+expect "a setting as JSON" 0 '"term.color":{' config --json
+expect "no JSON of run" 2 "no option \`--json\`" run --json hi.sndl
+
 # a folder that SNDL_OUT names holds other files too
 mkdir mine
 echo keep > mine/mine.txt
