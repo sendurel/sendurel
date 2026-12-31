@@ -954,6 +954,17 @@ extern "C"
 // a pointer
 let third = unsafe p.offset(2).load()
 
+// a call through a pointer to a function of C
+let f = unsafe q.cast<(CStr, ...) -> CInt>()
+let n = unsafe f("%d", 1)
+
+// functions that the program finds as it runs
+extern "C" late "gl"
+  fn glClear(mask: CUInt)
+
+let missing = unsafe bindLate("gl",
+  name => unsafe getProc(name))
+
 // a data type with the layout of C
 @layout(C)
 data Timeval = (sec: CLong, usec: CLong)
