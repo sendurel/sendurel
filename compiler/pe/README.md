@@ -19,10 +19,11 @@ fn importSize(b: Bytes): U32
 
 ## What it reads
 
+- COFF objects of either form, the usual one and the large one (`bigobj`) for more than `maxSections` (65,279) sections: `object` picks it, and `File.big` says which a file has.
 - PE32 and PE32+ images, of any machine, and COFF objects of the machines it names (`machineI386`, `machineX64`, `machineArm64` and others).
 - A file that starts with `MZ` is an image; any other is an object.
 - `object` makes an object for the `machine` given, x64 unless said. `program` makes a program of x64 only.
-- Each field has the width of the format: `U8`, `U16`, `U32`, and `I32` for a symbol's section, which has 16 bits in the file, signed only above 0xFEFF. A field whose width differs between PE32 and PE32+ is a `U64`.
+- Each field has the width of the format: `U8`, `U16`, `U32`, and `I32` for a symbol's section, which has 16 bits in the file, signed only above 0xFEFF, and 32 bits in the large form. A field whose width differs between PE32 and PE32+ is a `U64`.
 
 ## Types
 
