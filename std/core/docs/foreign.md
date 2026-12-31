@@ -50,6 +50,25 @@ let missing = unsafe bindLate("gl",
   name => unsafe getProc(name))
 ```
 
+## Values kept for C
+
+```
+pub opaque data Kept<T>
+
+Kept(v): Kept<T>
+pub fn ptr<T>(k: Kept<T>): Ptr<U8>
+pub fn release<T>(k: Kept<T>)
+
+pub fn Kept.at<T>(p: Ptr<U8>): T
+pub fn Kept.release(p: Ptr<U8>)
+```
+
+- `Kept(v)` keeps a plain value alive, and `ptr` is the word that C takes as its user pointer and passes back.
+- `Kept.at` gives the value of a word. A word that was released, one that `Kept` did not give, and another type are each a `bug`.
+- `Kept.at` and `Kept.release` are used inside `unsafe`.
+- `T` is written out where the value is kept and where it is read: it is no type parameter.
+- To read takes no lock, and any thread may do it. To keep and to release takes a short one.
+
 ## Sizes
 
 ```
