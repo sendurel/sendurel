@@ -264,7 +264,7 @@ Every program has relro, binds its names at start (`-z now`), and has no executa
 
 ## macOS
 
-- The program is for arm64, from macOS 11 on, and is position independent.
+- The program is for arm64 and is position independent. Its file asks for macOS 11, so it should run from there on. It is tested on macOS 26.
 - Its imported names are bound at start, by chained fixups. Their pointers are in `__DATA_CONST`, which the loader then makes read only. No name is bound lazily.
 - The own linker takes the ELF objects of ARM64 as they are (`machoout.sndl`), so the back end makes one kind of object for each system. A name `write` of an object is `_write` in the program, as a name of C is.
 - Its names are those of `libSystem.B.dylib`. A call of one goes through a stub of three instructions, which jumps through the name's pointer in `__DATA_CONST,__got`.
