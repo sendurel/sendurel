@@ -115,6 +115,10 @@ data UCtx = (
   name: Str,
   // the type variables marked `pinned`
   pvars: List<Str> = [],
+  // those of them that may stand for a value that must
+  // be finished: in std/sync none, where the end of a
+  // scope closes what a channel holds
+  fvars: List<Str> = [],
   // `Resume`, and whether one can leave the function
   resume: Int = -1,
   leaves: Bool = false,
@@ -161,17 +165,21 @@ pub fn uniqueOut(bx: BX, ev: !Env, name: Str): UOut =
     if k > 0 or l.how == 1 or l.how == 3 or l.borrowed then any = true
   if not any then return UOut(ws, [])
   let pvars = ev.tvs.filter(v => v.pinned).map(v => v.name)
+  let fvars: List<Str> =
+    if bx.db.mods[ev.mod].display == "std/sync" then [] else pvars
   let rr = bx.ifaces.get("Resume") orelse -1
   let fns = localFns(ev.ur.evs)
   let rc = reachOf(ls, kinds, ev.ur.evs, fns,
     ls.map(l => isWord(bx.db, l.ty)))
   let split = ev.ur.evs.any(e => e.k == 70)
   let cx = UCtx(bx, ev.fi, ls, kinds, ev.ur.evs, name, pvars: pvars,
+    fvars: fvars,
     fns: fns, state: rc, holds: holdsOf(rc),
     roots: if split then ls.indexed.map(((u, l)) => rootsOf(rc, u)).toList()
       else [],
     resume: rr, leaves: resumeLeaves(bx.db, rr, ev.entry),
-    owns: ls.indexed.any(((u, l)) => (l.how == 2 or l.how == 5)
+    owns: ls.indexed.any(((u, l)) => (l.how == 2 or l.how == 5
+      or l.how == 6 and finishTy(bx.db, l.ty, fvars))
       and kinds[u] == 2 and not l.borrowed),
     hands: ev.entry >= 0 and givesToTask(bx.db, bx.db.entries[ev.entry]))
   var zero: List<Int> = []
@@ -292,9 +300,10 @@ fn backStep(cx: UCtx, w: !UWalk, e: UEv) =
     + "parameter lends, or the value itself")
 
 // The scope of local `u` ends here: a resource that a
-// pattern bound has gone on, as a parameter has.
+// pattern bound has gone on, as a parameter has, and so
+// has the value of a `use` that must be finished.
 fn scopeEnd(cx: UCtx, w: !UWalk, u: Int) =
-  if w.dead or cx.locals[u].how != 5 or w.gone.has(u) then return
+  if w.dead or cx.locals[u].how < 5 or w.gone.has(u) then return
   dropCheck(cx, !w, u, -1, "its block")
 
 // The locals from outside that the local function whose
@@ -371,7 +380,8 @@ fn ownedStep(cx: UCtx, w: !UWalk, e: UEv) =
   if w.dead or not cx.owns then return
   let lam = innerLam(w)
   for (u, l) in cx.locals.indexed
-    if not ownedParam(cx, w, u) or w.depth[u] <= lam then continue
+    if l.how == 6 or not ownedParam(cx, w, u) or w.depth[u] <= lam then
+      continue
     w.owned .= push(XPin(e.a, u, l.name, pinnedWhy(cx.bx, l.ty, cx.pvars)))
     return
 
@@ -1056,12 +1066,13 @@ fn leftParams(cx: UCtx, w: !UWalk, lam: Int, i: Int, at: Int) =
   for x in cx.evs[from..i]
     if x.k == 1 and w.depth[x.a] > lam then dropCheck(cx, !w, x.a, at, of)
 
-// The names that patterns bound in the loop at frame `j`,
-// where a `break` or a `continue` at event `i` leaves it.
+// The names that patterns and `use` bound in the loop at
+// frame `j`, where a `break` or a `continue` at event `i`
+// leaves it.
 fn leftNames(cx: UCtx, w: !UWalk, j: Int, i: Int, at: Int) =
   if not cx.owns then return
   for (u, l) in cx.locals.indexed
-    if l.how == 5 and w.depth[u] > j then
+    if l.how >= 5 and w.depth[u] > j then
       dropCheck(cx, !w, u, at, "its block")
 
 // The outermost function value inside the innermost
@@ -1293,9 +1304,15 @@ fn closeCheck(cx: UCtx, w: !UWalk) =
 // still owned here, on some way at least.
 fn ownedParam(cx: UCtx, w: UWalk, u: Int): Bool =
   let l = cx.locals[u]
-  (l.how == 2 or l.how == 5) and not l.borrowed and cx.kinds[u] == 2
+  (l.how == 2 or l.how == 5 or l.how == 6 and mustFinish(cx, u))
+    and not l.borrowed and cx.kinds[u] == 2
     and l.name != "resume" and (w.st[u] == 1 or w.st[u] == 3)
     and (l.how == 2 or not w.gone.has(u))
+
+// Whether the value of a local must be finished: a `use`
+// does not close it at a normal end.
+fn mustFinish(cx: UCtx, u: Int): Bool =
+  finishTy(cx.bx.db, cx.locals[u].ty, cx.fvars)
 
 // A function value in a message that does not ask
 // whether it is kept.
@@ -1309,6 +1326,8 @@ fn dropCheck(cx: UCtx, w: !UWalk, u: Int, at: Int, of: Str) =
   if not ownedParam(cx, w, u) then return
   let l = cx.locals[u]
   let pos = if at < 0 then l.at else at
+  if l.how == 6 or finishTy(cx.bx.db, l.ty, []) then
+    return finishMsg(cx, !w, u, pos, of)
   if w.st[u] == 3 then
     let m = w.mat[u]
     let line = if m >= 0 then " (line {lineOf(cx, cx.evs[m].at)})" else ""
@@ -1320,3 +1339,27 @@ fn dropCheck(cx: UCtx, w: !UWalk, u: Int, at: Int, of: Str) =
   msg(cx, !w, pos, "U09", "the resource {q(l.name)} is dropped at the "
     + "end of {of}: close it, return it, or pass it to a "
     + "parameter that takes it over{pinnedWhy(cx.bx, l.ty, cx.pvars)}")
+
+// U32: a value that must be finished is still owned
+// where the block or the function `of` ends normally.
+fn finishMsg(cx: UCtx, w: !UWalk, u: Int, pos: Int, of: Str) =
+  let l = cx.locals[u]
+  let m = w.mat[u]
+  let ways = if w.st[u] != 3 then ""
+    else if m >= 0 then " on every way (it is on line "
+    + "{lineOf(cx, cx.evs[m].at)})"
+    else " on every way"
+  let root = finishRoot(cx.bx.db, l.ty)
+  let by = if root < 0 then "pass it on or return it"
+    + pinnedWhy(cx.bx, l.ty, cx.pvars).replace("a resource",
+      "a value that must be finished")
+    else
+      let t = tyText(cx.bx.db, l.ty, false)
+      let r = cx.bx.db.entries[root].name
+      let names = finishers(cx.bx.db, root)
+      let what = if t == r then "" else "{q(t)} holds a {q(r)}, and "
+      if names == "" then "{what}a function that takes a {q(r)} over "
+        + "finishes it"
+      else "{what}a {q(r)} is finished by {names}"
+  msg(cx, !w, pos, "U32", "{q(l.name)} is not finished{ways} at the end "
+    + "of {of}: {by}")
