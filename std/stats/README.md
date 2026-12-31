@@ -1,6 +1,6 @@
 # stats
 
-Statistics of a sequence of floats: a sum, the mean, the spread, the median and quantiles, and how two sequences move together.
+Statistics of a sequence of floats: a sum, the mean, the spread, the smallest and the largest, the median and quantiles, and how sequences move together.
 
 ```
 import std/stats
@@ -82,6 +82,52 @@ let xs = [2.0, 4.0, 4.0, 4.0,
 stats.stdDev(xs, corrected: false) // 2.0
 ```
 
+## Smallest and largest
+
+```
+pub fn minMax<C>(xs: C)
+    : (Float, Float) | empty
+    needs Seq<C => Float>
+```
+
+- `minMax` gives both ends in one pass.
+- A NaN among the values gives a NaN for both.
+
+```
+let xs = [3.0, -2.0, 9.0]
+stats.minMax(xs)     // (-2.0, 9.0)
+```
+
+## One value at a time
+
+```
+pub opaque data Running
+
+pub fn running(): Running
+pub fn add(r: Running, x: Float): Running
+pub fn count(r: Running): Int
+pub fn mean(r: Running): Float | empty
+pub fn variance(r: Running,
+    corrected: Bool = true): Float | empty
+pub fn stdDev(r: Running,
+    corrected: Bool = true): Float | empty
+```
+
+- A `Running` holds the count, the mean and the spread of the values seen. It does not keep the values, so it takes data that does not fit in memory.
+- `running()` has seen none. `add` gives a new one with a value more.
+- The method is Welford's. The last bits can differ from those of `mean` and `variance` of a list of the same values.
+- A NaN or an infinity among the values gives a NaN variance. The mean is as that of a list.
+
+```
+import std/stats { add }
+
+var seen = stats.running()
+for line in lines
+  let x = parseFloat(line) orelse continue
+  seen .= add(x)
+let m = stats.mean(seen) orelse return
+```
+
 ## Median and quantiles
 
 ```
@@ -133,6 +179,25 @@ let xs = [1.0, 2.0, 3.0]
 let ys = [6.0, 4.0, 2.0]
 stats.covariance(xs, ys)   // -2.0
 stats.correlation(xs, ys)  // -1.0
+```
+
+## A covariance matrix
+
+```
+pub fn covariance(m: Matrix,
+    corrected: Bool = true): Matrix | empty
+```
+
+- `m` is a `Matrix` of `std/math`. Each row is one observation, and each column one variable.
+- The result has a row and a column for each column of `m`. The item at `(i, j)` is the covariance of the columns `i` and `j`.
+- A matrix with no rows is `empty`.
+
+```
+let m = Matrix.of([[1.0, 6.0],
+                   [2.0, 4.0],
+                   [3.0, 2.0]])
+stats.covariance(m)
+// Matrix.of([[1.0, -2.0], [-2.0, 4.0]])
 ```
 
 ## Exits
