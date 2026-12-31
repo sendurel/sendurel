@@ -19,6 +19,7 @@ A message ends in its code, as `[U01]`, and the entry has the code as its headin
 | [U16](#u16) | A clause keeps `resume`, and the block is borrowed |
 | [U18](#u18) | A branch of `par` changes a variable |
 | [U20](#u20) | An `@inplace` variable would be copied |
+| [U22](#u22) | A function gives back a borrow of its own value |
 | [X01](#x01) | An exit the signature does not list |
 | [X03](#x03) | One exit name with two types |
 | [X04](#x04) | One clause for two types |
@@ -540,6 +541,56 @@ fn main() =
 ```
 
 If a copy is what you want, leave `@inplace` out. [Fast code with much state](fast-state.md) says where a copy matters.
+
+### U22
+
+> `fresh` gives back a borrow, and `c` belongs to this function, so it is gone when the caller gets it: give back a borrow of what a parameter lends, or the value itself [U22]
+
+The result `&Counter` says that the caller gets a look at an object that lives somewhere else. `c` lives in the function, and ends with it.
+
+```
+unique codata Counter =
+  .next(): Int
+
+unique data Pair =
+  (left: Counter, right: Counter)
+
+fn counter(): Counter =
+  var n = 0
+  .next() =>
+    n += 1
+    n
+
+fn fresh(p: &Pair): &Counter =
+  let c = counter()
+  c
+
+fn main() =
+  let p = Pair(counter(), counter())
+  print("{fresh(&p).next()}")
+```
+
+Give the value itself, with the result `Counter`:
+
+```
+unique codata Counter =
+  .next(): Int
+
+fn counter(): Counter =
+  var n = 0
+  .next() =>
+    n += 1
+    n
+
+fn fresh(): Counter =
+  let c = counter()
+  c
+
+fn main() =
+  print("{fresh().next()}")
+```
+
+A part of a parameter that is lent may be given back as a borrow: `fn leftOf(p: &Pair): &Counter = p.left`.
 
 ## Exits
 
