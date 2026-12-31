@@ -88,7 +88,11 @@ sorted list, a larger one a tree of such lists;
 the head of `map.sndl` has the form.
 
 A routine in assembly is a function of an
-`extern` with an `asm(...)`.
+`extern` with an `asm(...)`, marked `@cpu` with
+what it needs. `has(bit)` of `cpu.sndl` guards
+it: the rule B110 of the checker leaves the
+runtime out. `cpu.has` of core reads the same
+word.
 
 ## Environment variables
 
