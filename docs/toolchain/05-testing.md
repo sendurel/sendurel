@@ -272,7 +272,7 @@ sndl test --timeout 60
 - `--name` runs the tests with that text in their name.
 - `--tag slow` runs the tests marked with the tag, and `--tag -slow` those that are not. It takes the text in `Tag("slow")`. A test that runs fits each `--tag` and the `--name`.
 - A test that is left out is still checked. It has no line in the report and counts in no total. When no test is left at all, the run fails.
-- `--timeout` gives each test a limit in seconds, and none is the default. A test with `@cases` has it for all its cases together. The test that passes the limit fails, with its name, and the run ends there: no code can be stopped from outside, so what the test holds is not closed.
+- `--timeout` gives each test a limit in seconds, and none is the default. A test with `@cases` has it for all its cases together. The test that passes the limit fails, with its name, and the run goes on with the tests after it. No code can be stopped from outside, so the runner ends and is started again: what the test held is not closed by its `close`, and a fixture kept for a module or a run is made again.
 
 ## Control
 
