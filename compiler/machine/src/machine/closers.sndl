@@ -9,6 +9,12 @@
 // its end, a map from its last key, an option or
 // a result its one value.
 //
+// The body of a generic function has one copy, so
+// it does not know what a value of its type
+// variable holds. The closer of such a type (`?`)
+// asks the runtime, which finds the resources in
+// the value by the headers of its objects.
+//
 // A closer takes one word: the value, or for a
 // value of two words its box (words 1 and 2). An
 // item of a list and a field of an object are
@@ -32,6 +38,8 @@ import sndl/x64 { Cond, Op, Size }
 pub data CTy =
   | CtNamed(key: Str, args: List<CTy>)
   | CtTuple(items: List<CTy>)
+  // a type variable of the unit
+  | CtVar
   | CtNone
   derives Eq
 
@@ -43,7 +51,7 @@ fn ctOf(p: Prog, mi: Int, t: FType, vars: List<Str>, args: List<CTy>): CTy =
     TVar(v) =>
       for (i, n) in vars.indexed
         if n == v and i < args.size then return args[i]
-      CtNone
+      CtVar
     TTuple(xs) => CtTuple(xs.map(x => ctOf(p, mi, x, vars, args)))
     TNamed(sy, xs, _) =>
       let m = p.mods[mi]
@@ -67,6 +75,7 @@ fn ctKey(t: CTy): Str =
   match t
     CtNamed(k, xs) => "{k}/{xs.size}" + ctKeys(xs)
     CtTuple(xs) => "(/{xs.size}" + ctKeys(xs)
+    CtVar => "?/0"
     CtNone => "_/0"
 
 fn ctKeys(xs: List<CTy>): Str = xs.map(x => " " + ctKey(x)).join("")
@@ -88,6 +97,7 @@ fn ctRead(ws: List<Str>, at: Int): (CTy, Int) =
     j += 1
   if k == "(" then return (CtTuple(xs), i)
   if k == "_" then return (CtNone, i)
+  if k == "?" then return (CtVar, i)
   (CtNamed(k, xs), i)
 
 // What the value of a type is to a closer.
@@ -98,6 +108,9 @@ data CKind =
   | CkOwn
   // a closer of its type
   | CkHeld
+  // it holds a value of a type variable: what it
+  // closes is known when the program runs
+  | CkAny
   derives Eq
 
 fn kindOf(p: Prog, t: CTy): CKind = kindIn(p, t, [])
@@ -108,6 +121,7 @@ fn kindIn(p: Prog, t: CTy, seen: List<CTy>): CKind =
   if seen.has(t) or seen.size > 12 then return CkNone
   match t
     CtNone => CkNone
+    CtVar => CkAny
     CtTuple(xs) => heldBy(p, xs, seen + [t])
     CtNamed(k, xs) =>
       if k == "std/core:List" or k == "std/core:Map" then
@@ -118,15 +132,20 @@ fn kindIn(p: Prog, t: CTy, seen: List<CTy>): CKind =
       if pd.d.kind == form.DCodata then
         return if pd.d.mods.has("resource") then CkOwn else CkNone
       if pd.d.kind != form.DData then return CkNone
+      var held = CkNone
       for c in pd.d.cases
         let r = heldBy(p, fieldTys(p, pd, c, xs), seen + [t])
-        if r != CkNone then return r
-      CkNone
+        if r == CkAny then return r
+        if r != CkNone then held = r
+      held
 
 fn heldBy(p: Prog, xs: List<CTy>, seen: List<CTy>): CKind =
+  var held = CkNone
   for x in xs
-    if kindIn(p, x, seen) != CkNone then return CkHeld
-  CkNone
+    let r = kindIn(p, x, seen)
+    if r == CkAny then return r
+    if r != CkNone then held = CkHeld
+  held
 
 fn fieldTys(p: Prog, pd: PDecl, c: form.FCase, args: List<CTy>): List<CTy> =
   c.fields.map(f => ctOf(p, pd.mod, f.ty, pd.d.tvars, args))
@@ -139,8 +158,10 @@ pub fn closerOf(ux: Ux, s: !S, a: Atom): Str =
   let t = match a
     AVal(n) => ctOf(ux.p, ux.mi, ux.u.vals[n].ty, [], [])
     _ => CtNone
-  if kindOf(ux.p, t) != CkHeld then return ""
-  let k = ctKey(t)
+  let k = match kindOf(ux.p, t)
+    CkHeld => ctKey(t)
+    CkAny => ctKey(CtVar)
+    _ => return ""
   want(!s.g, "closer " + k)
   "CL:" + k
 
@@ -188,8 +209,10 @@ pub fn closerFn(p: Prog, key: Str, g: !G): MFn =
     CtTuple(xs) => closeWords(p, !s, !out, !c, xs, -1)
     CtNamed(k, xs) =>
       if k == "std/core:List" or k == "std/core:Map" then
-        closeEach(p, !s, !out, !c, xs[xs.size - 1], k == "std/core:Map")
+        closeEach(p, !s, !out, !c, xs[xs.size - 1],
+          if k == "std/core:Map" then "rtItemsLent" else "")
       else closeCases(p, !s, !out, !c, p.decls[p.declIx.get(k) orelse 0], xs)
+    CtVar => closeEach(p, !s, !out, !c, CtVar, "rtResources")
     CtNone => ()
   label(!out, 0)
   // a bug that a close raised goes on
@@ -212,20 +235,23 @@ fn plainSite(out: !List<MItem>, c: !Cl) =
   out .= push(siteMark(c.infos.size))
   c.infos .= push(SiteInfo(siteCall, -1, []))
 
-// The items of a list, or the values of a map
-// (a list of boxes, the value in word 2): the
-// size in word 1, the items from word 3.
+// The items of a list, or of the list that the
+// function `via` of the runtime makes of the value:
+// the values of a map (a list of boxes, the value
+// in word 2), or the resources in a value of a type
+// variable. The size is in word 1, the items from
+// word 3.
 fn closeEach(p: Prog, s: !S, out: !List<MItem>, c: !Cl, item: CTy,
-             map: Bool) =
+             via: Str) =
+  let made = via != ""
   let i = newTemp(!s)
-  // of a map that is a tree, a list of its boxes
-  // made for the walk
+  // of a list made for the walk, what it was made of
   let whole = newTemp(!s)
-  let end = if map then newLabel(!s) else 0
-  if map then
+  let end = if made then newLabel(!s) else 0
+  if made then
     ins(s, !out, Mov, [reg(7), tmp(c.value)])
     ins(s, !out, Mov, [tmp(whole), reg(7)])
-    callSym(s, !out, rtName("rtItemsLent"))
+    callSym(s, !out, rtName(via))
     ins(s, !out, Mov, [tmp(c.value), reg(0)])
   ins(s, !out, Mov, [reg(11), tmp(c.value)])
   ins(s, !out, Test, [reg(11), reg(11)])
@@ -242,10 +268,10 @@ fn closeEach(p: Prog, s: !S, out: !List<MItem>, c: !Cl, item: CTy,
   ins(s, !out, Shl, [reg(0), imm(3)])
   ins(s, !out, Add, [reg(0), tmp(c.value)])
   ins(s, !out, Mov, [reg(6), mem(0, 24)])
-  if map then ins(s, !out, Mov, [reg(6), mem(6, 16)])
+  if via == "rtItemsLent" then ins(s, !out, Mov, [reg(6), mem(6, 16)])
   closeWord(p, !s, !out, !c, item)
   ins(s, !out, Jmp, [lbl(top)])
-  if map then
+  if made then
     label(!out, end)
     ins(s, !out, Mov, [reg(11), tmp(c.value)])
     ins(s, !out, Cmp, [reg(11), tmp(whole)])
@@ -301,7 +327,8 @@ fn closeWord(p: Prog, s: !S, out: !List<MItem>, c: !Cl, t: CTy) =
   let land = newLabel(!s)
   ins(s, !out, Test, [reg(6), reg(6)])
   ins(s, !out, Jcc(CE), [lbl(next)])
-  if kindOf(p, t) == CkOwn then
+  // (what `rtResources` finds is a resource)
+  if t == CtVar or kindOf(p, t) == CkOwn then
     ins(s, !out, Mov, [reg(11), reg(6)])
     ins(s, !out, Mov, [reg(10), imm(methodId(!s.g, "close"))])
     callSym(s, !out, "sndl_find")
