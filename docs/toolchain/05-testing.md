@@ -369,6 +369,7 @@ test "reverse twice is identity" {
 - `std/test` has a given for the plain types of core, and for tuples of up to four parts, `Option`, `Result`, `List`, `Set` and `Map` of types that have one. A data type gets one with `derives Arbitrary`, or has one written by hand.
 - A test tries 100 values, small ones first. `--values <n>` sets another number.
 - The values are the same in every run. `--seed <n>` picks others.
+- When a run with another seed than 0 fails on a value, `sndl test` keeps the seed under `out/` and the next run takes it again, until a whole run passes. `--seed` wins over it.
 - A failure says which value failed, the seed, and the message of the smallest failing case found.
 - `forAll(values: 1000) { ... }` runs a block on a number of values of its own.
 

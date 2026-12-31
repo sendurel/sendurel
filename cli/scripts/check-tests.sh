@@ -778,6 +778,26 @@ pass       after
 tests: 2 blocks, 1 passed, 1 failed, 0 not built, \
 0 skipped, 0 failed as expected
 exit 1" "$(cat $D/log; echo "exit $code")"
+# a seed whose values failed is tried again
+mkdir -p $D/seed
+cat > $D/seed/seed.sndl <<'X'
+import std/test { Arbitrary }
+
+test "all small" {
+  let n = arbitrary<Int>()
+  assert n < 5 and n > -5
+}
+X
+cd $D/seed || exit 1
+run test --seed 7 seed.sndl
+run test seed.sndl
+grep -q 'trying the seed 7 again' $D/log && grep -q ', seed 7: ' $D/log
+expect "the failing seed is kept" 0 $?
+printf 'test "all small" { assert true }\n' > seed.sndl
+run test seed.sndl
+run test seed.sndl
+grep -q 'trying the seed' $D/log
+expect "and forgotten once the run passes" 1 $?
 cd /
 rm -rf $D
 exit $bad
