@@ -107,7 +107,7 @@ pub fn open(path: Path): Db
 - **A package says its way for each target.** A library can be static on Linux and the system's own on macOS. [The manifest](04-manifest.md), "[native]", has the keys.
 - **A library that a package carries is read at the build,** a static one and a shared one. A declared function that is not in it is an error at the declaration.
 - **A shared library of the system is not read at the build.** The program names the file, and the system's loader finds it at the start. A name that the library does not have shows then, with the loader's message.
-- **A self-contained program for musl loads no shared library.** It is one static file. The build stops and says to build for glibc, to use a static library, or to build on the system. A program for glibc loads libraries, and so does one for musl that is built on the system.
+- **A self-contained program for musl loads no shared library.** It is one static file. The build stops and says to build for glibc, to use a static library, or to build on the system. A program for glibc loads libraries, and so does one for musl that is built on the system. In a self-contained one, `Library.open` takes `notFound` as the program runs.
 
 **A carried shared library goes beside the program.** The build copies the file into the folder of the program, and the program looks for it there first.
 

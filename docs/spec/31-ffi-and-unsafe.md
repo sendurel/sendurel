@@ -34,7 +34,7 @@ let b = unsafe p.offset(2).load()
 let c = unsafe crc32(0, a.ptr, 16)
 ```
 
-- These need it: a call of a foreign function, a call through a `Ptr`, `bindLate`, `Kept.at`, `Kept.release`, `a.ptr`, the functions `load`, `store`, `offset`, `cast` and `Ptr.at`, `Bytes.fromPtr` and `Str.fromCStr`. Without it the call is an error.
+- These need it: a call of a foreign function, a call through a `Ptr`, `bindLate`, `Kept.at`, `Kept.release`, `a.ptr`, the functions `load`, `store`, `offset`, `cast`, `field` and `Ptr.at`, `Bytes.fromPtr`, `Str.fromCStr`, and `Library.open` of `std/os`. Without it the call is an error.
 - One `unsafe` covers its whole operand: the call, its receiver and its arguments.
 - It is not a reserved word: it is the prefix only where an operand follows it on its line, and elsewhere it is a name.
 - `unsafe` needs a grant in the build manifest, and so does a function of an `extern`. The grants are the trace of foreign code through the tree of dependencies. [Packages](../toolchain/03-packages.md) has them.
@@ -286,6 +286,8 @@ let n = unsafe snprintf(to, 200,
 
 Some functions of C are known only when the program runs: a library gives their addresses, or a struct holds them. There are two ways to call one.
 
+`Library.open` of [os](../../std/os/README.md) loads a library by its name, and `find` gives the address of a function in it.
+
 **A pointer is called.** A `Ptr` of a function type is called as a function is, inside `unsafe`.
 
 ```
@@ -403,4 +405,4 @@ extern "C" blocking
   fn sleep(seconds: CUInt): CUInt
 ```
 
-Not in the language: a union, a bit field and a fixed array inside a struct; loading a library by name at run time.
+Not in the language: a bit field in a struct.
