@@ -43,8 +43,13 @@ A message ends in its code, as `[U01]`, and the entry has the code as its headin
 ## Reading a message
 
 - **The position is where the rule breaks,** which may be some lines after the cause. For a value that moved, the message also names the line of the move.
-- **The lines under a message are the way there.** They name the calls that lead to the exit or the effect, from the outside in.
+- **A line under a message that starts with two spaces belongs to it.** For an exit or an effect, these lines name the calls that lead to it, from the outside in. For a mistake that has two places, the line has the other one, as `first declared here  app.sndl:1:6`.
+- **"Did you mean" is a guess.** The message names something that is known and written almost the same. Check that it is what you want.
 - **One mistake can give two messages.** A clause that names the wrong exit gives one for the clause and one for the exit that still leaves. Repair one, and check again.
+
+For example, a misspelt `print` gets this one:
+
+> no function `pritn` is known here: did you mean `print`? [B03]
 
 A line number in a message below counts from the first line of the program above it.
 
@@ -428,7 +433,7 @@ fn same<unique T>(x: T): T = x
 
 ### U16
 
-> `body` is a borrow, and a clause of this `handle` keeps `resume`, so the block can go on after `body` is gone: move what the block uses into it, as a `unique keep` parameter does [U16]
+> `body` is a borrow, and a clause keeps `resume`, so the block can go on after `body` is gone: let the block own what it uses, as one that a function takes as a `unique keep` parameter does [U16]
 
 A clause that uses `resume` as a value, and does not call it, stores the rest of the block. That rest can run after the function has returned. The block came in as a borrow, which ends when the function returns.
 
@@ -450,7 +455,7 @@ fn begin(
     done => End
 ```
 
-The two examples use these types:
+The examples of U16 use these types:
 
 ```
 effect Give =
@@ -461,7 +466,29 @@ data Step =
   | End
 ```
 
-The message can also name a variable of the function: the block uses it, and it would be gone. Move it into the block, or keep it in a `Shared`. [Saved continuations](spec/19-saved-continuations.md) has the rules.
+**A variable of the function** would be gone in the same way:
+
+```
+fn begin(): Step =
+  var n = 7
+  handle give(n)
+    .give(x) => More(x, resume)
+    done => End
+```
+
+> `n` is a `var` of the function around, and a clause keeps `resume`, so the block can go on after `n` is gone: let the block own what it uses, as one that a function takes as a `unique keep` parameter does [U16]
+
+Make it a `var` of the block itself. Or keep it in a `Shared`, or in a `let` when it does not change:
+
+```
+fn begin(): Step =
+  let n = Shared(7)
+  handle give(n.value)
+    .give(x) => More(x, resume)
+    done => End
+```
+
+[Saved continuations](spec/19-saved-continuations.md) has the rules.
 
 ### U18
 
@@ -1053,7 +1080,7 @@ A provider that `with` installs does reach the branches.
 
 > `from` is an in-out parameter, and the operation `take` may not have one: a clause gets the value, and what it writes does not reach the caller. Give the new value back as the result [R41]
 
-`!` works for a function, which gets the variable itself. A provider gets a value.
+`!` works for a function, which gets the variable itself. A provider gets a value. The same holds for an observation of a `codata` type, and the message then says "observation".
 
 ```
 effect Pool =
