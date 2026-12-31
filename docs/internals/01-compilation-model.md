@@ -310,7 +310,7 @@ In the logic, these are restrictions on the structural rules for conclusions: se
 - Generated code is safe for a shadow stack on every platform: every `ret` returns to its own `call`, and no return address is changed. A jump past frames, as a caught bug, moves the shadow stack with it, and a stack segment has a shadow stack of its own.
 - On ARM64, for Linux and Windows, a return address on the stack is signed, and checked before the return.
 
-**The linked program** is position independent in every build, so the system loads it at a random address. Imported names are bound at start and are read-only after it, and the stack holds no code.
+**The linked program** is position independent in every build, so the system loads it at a random address. Imported names are bound at start and are read-only after it, and the stack holds no code. A program for Linux has a build id, a hash of its own bytes in the note `.note.gnu.build-id`.
 
 **The packages of a program are listed inside it.** Every built program holds the names and versions of its packages, from the lockfile, in one small section. A scanner reads it to say which programs hold a package with a known fault.
 
