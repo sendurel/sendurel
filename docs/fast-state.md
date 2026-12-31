@@ -61,7 +61,7 @@ Making a slice costs an allocation. That is nothing before a loop, and much in a
 
 ```
 fn step(t: &Tables, i: Int) =
-  let head = &t.head[0..]
+  let head = !t.head[0..]
   head[i & 1023] = i
 
 data Tables =
@@ -75,7 +75,7 @@ fn step(t: &Tables, i: Int) =
   t.head[i & 1023] = i
 ```
 
-Or make the slice in the caller, before its loop, and pass it as a parameter `head: &[Int]`.
+Or make the slice in the caller, before its loop, and pass it as a parameter `head: ![Int]`.
 
 ## Split the state
 
@@ -225,11 +225,11 @@ fn run(r: Rule, n: Int): Int =
 A function over `T` that stores into an array takes several times as long as one for a single type:
 
 ```
-fn put<T>(a: &[T], i: Int, v: T) =
+fn put<T>(a: ![T], i: Int, v: T) =
   a[i] = v
 ```
 
-In a hot loop, write it for the type you have: `fn put(a: &[Int], i: Int, v: Int)`.
+In a hot loop, write it for the type you have: `fn put(a: ![Int], i: Int, v: Int)`.
 
 ## Find the slow line
 

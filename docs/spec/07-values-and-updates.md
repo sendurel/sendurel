@@ -110,7 +110,7 @@ req[0] = 0x47        // "Get "
 fn first(xs: !List<Int>) =
   xs[0] = 1          // the caller's list
 
-fn clear(s: &[U8]) =
+fn clear(s: ![U8]) =
   s[0] = 0           // the array's byte
 ```
 

@@ -302,34 +302,65 @@ s.child = counter(0)   // fine: `c` is done
 
 A borrow fills no type variable either: `List<&Counter>` is an error. Nor is it the type of a result: `fn first(cs: &List<Counter>): &Counter` is an error. The one exception is `split` of core, whose two slices do not overlap. An alias does not hide a borrow: a name for `&Counter` or for a function type without `keep` counts as the type itself.
 
-**Slices.** A slice is a borrowed view of part of an array: a pointer and a length, with no copy. It follows the borrowing rules, so it cannot be stored or outlive the call.
+**Slices.** A slice is a borrowed view of part of an array: a pointer and a length, with no copy. It follows the borrowing rules, so it cannot be stored or outlive the call. There are two kinds. `&[T]` reads. `![T]` reads and stores.
 
 ```
 fn checksum(bytes: &[U8]): U32 = ...
+fn sort(xs: ![Int]) = ...
 
 let header = &buf[0..16]
 let body   = &buf[16..]
 checksum(body)
+sort(!nums[..n])
 
-let (left, right) = buf.split(at: mid)
+let (left, right) = nums.split(at: mid)
 par
-  sort(left)
-  sort(right)
+  sort(!left)
+  sort(!right)
 ```
 
-`split` lends two views that do not overlap, so both halves can be changed in parallel safely.
+- `&a[lo..hi]` is a slice that reads, and `!a[lo..hi]` one that stores. The items of a `![T]` are changed in place, and its size is fixed.
+- The call says which. An argument for a `![T]` repeats the mark, as an in-out argument does: `sort(!buf[..n])`. So a change to a buffer shows where it happens. A call with no mark there is a compile error.
+- A whole array follows: `&a` fits a `&[T]`, and `!a` a `![T]`.
+- `![T]` is always the slice. A list that is passed in-out is written `!List<T>`.
+- A store through a `&[T]` is a compile error, and so is a `!` before one. A `![T]` passes where a `&[T]` is expected, and never the other way.
+- A slice lends on. `&w[a..b]` reads a part of `w`, and `!w[a..b]` passes a part of a `![T]` on.
+- A name holds either kind: `let key = &s.keys[..]` reads, and `let win = !s.window[..]` stores, as in `win[0] = key[0]`.
+- In a dot call the receiver goes to a `![T]` with no mark, as it does to an in-out parameter: `buf.fill(0)` and `buf[2..4].fill(1)`.
 
-- An array can be changed through a slice of it, so a slice counts as the array it views, also when its items are plain. Two slices of one array, or a slice and its array, are not used in two branches. The halves of one `split` are the exception, where a pattern binds them: `let (left, right) = ...`.
+```
+fn clear(xs: &[U8]) =
+  xs[0] = 0
+// error: `xs` only reads
+
+sort(nums[..n])
+// error: the call repeats the mark
+```
+
+**Slices side by side.**
+
+- Any number of `&[T]` of plain items view one array at a time. They may overlap, go into one call, and each into a branch of a `par`.
+- A `![T]` has its part alone. An array is changed through it, so it counts as the array it views: a `![T]` and another slice of the same array, or its array, are not used in two branches, and not given to one call.
+- Two parts of one array do go into one call when their bounds show that they are apart, as they are written. The end of one part and the start of the other are the same number, the same `let` name or parameter, or that name with numbers added. Nothing is worked out, so `!a[i..j]` beside `!a[m..n]` is refused also where `j <= m` holds. `split` gives two parts with names.
 - A slice is taken from an array. A list or `Bytes` does not pass where a slice is expected: `b.toArray` copies the bytes into an array, and `let a: Array<T> = [..xs]` the items of a list.
-- One slice is not lent twice in one call. `copyFrom` of core takes two slices that overlap.
+- The halves of one `split` are both `![T]`, and they do not overlap, where a pattern binds them: `let (left, right) = ...`. Each may go to its own branch.
+- A slice of items that are not plain lends objects, and an object is changed through a lend. So a `&[T]` of such items counts as a `![T]` for what may stand beside it.
+- One slice is not lent twice in one call, unless both parameters are `&[T]` of plain items. `copyFrom` of core takes two slices that overlap.
 - A slice is a borrow like any other: no kept function, object or task captures it, and it fills no type variable, as in `[&buf[0..2]]`. The functions of core over a `Seq` do take one, such as `map` and `sum`.
-- A slice with a name holds its array until the name is used for the last time, as every borrow with a name does. Till then the array gets no new value, does not move and is not passed in-out, by its own name or as a part of what holds it: the slice would view an array that the place no longer has. An item may still be stored, and the other fields stay free. After the last use the place is free again.
+- A slice with a name holds its array until the name is used for the last time, as every borrow with a name does. Till then the array gets no new value, does not move and is not passed in-out, by its own name or as a part of what holds it: the slice would view an array that the place no longer has. No item is stored into the array either, and no `![T]` is made of it: a store goes through a slice that stores. The other fields stay free. After the last use the place is free again.
+
+```
+copyFrom(!a[0..4], &a[8..12])
+add(!a[..k], &a[k..])    // `k` is a `let`
+add(!a[0..4], &a[2..6])
+// error: the bounds do not keep them apart
+```
 
 ```
 var s = S(Array<Float>(3, fill: 0.5), 0)
-let act = &s.act[0..]
+let act = !s.act[0..]
 s.n = 4            // another field
-s.act[1] = 2.0     // an item
+act[1] = 2.0       // an item, by the slice
 s.act = grown(act)
 // error: `act` is used below
 print(act[0])

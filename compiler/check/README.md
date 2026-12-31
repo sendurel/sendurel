@@ -546,7 +546,7 @@ The page is that of the reference.
 | B48 | a variadic argument that C does not take | [FFI][ffi] |
 | B49 | an item of a `Ptr` that has no size or layout in C | [FFI][ffi] |
 | B50 | a function given to C that is no `export "C"` function | [FFI][ffi] |
-| B51 | an in-out argument with no `!`, or a `!` where nothing is passed in-out | [State and borrowing][bor] |
+| B51 | an in-out argument, or one for a slice that stores, with no `!`, or a `!` where nothing is passed in-out | [State and borrowing][bor] |
 | B52 | a written number that breaks the condition of its parameter | [Data and codata][data] |
 | B53 | `break` or `continue` with no loop around it in the same function | [Blocks and control flow][blk] |
 | B54 | a bare name that operations of two effects fit, or an operation and a function of core, or functions of two imported modules | [Effects][eff] |
@@ -562,6 +562,7 @@ The page is that of the reference.
 | B65 | a `Kept` of a type that is not written out | [FFI][ffi] |
 | B66 | a union not built from one member, or a member changed alone | [FFI][ffi] |
 | B67 | a `p.field` that does not name a field of data with C's layout | [FFI][ffi] |
+| B61 | a store through a slice that reads, or `!` before one | [State and borrowing][bor] |
 
 ### Compile time: D
 
@@ -622,7 +623,7 @@ The page is that of the reference.
 | U18 | a branch of `par` or `race` that changes a `var` from outside, or shares a value that is not plain | [Concurrency][conc] |
 | U19 | `use` of a value that is no resource | [Resources][res] |
 | U20 | a second use of the value of an `@inplace` variable, which would copy it | [Memory model][mem] |
-| U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used | [State and borrowing][bor] |
+| U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used; an item stored into an array while a slice of it with a name is still used | [State and borrowing][bor] |
 
 ### Warnings: W
 
