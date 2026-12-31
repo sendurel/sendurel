@@ -1,0 +1,253 @@
+// std/sync/tests/more.sndl
+// The size of a channel, a lock for readers and
+// writers, a barrier, a condition and a permit
+// taken without waiting.
+
+import std/sync { Channel, Condition, Lock, add, atomic, barrier, channel, condition, get, giveWay, hold, holdRead, holdWrite, lock, notify, notifyAll, parMap, release, rwLock, semaphore, size, tryAcquire, wait }
+import std/test { expectBug }
+import std/time { sleep }
+
+test "a channel says how many values it holds" {
+  let ch: Channel<Str> = channel(3)
+  assert ch.size == 0
+  ch.send("a")
+  ch.send("b")
+  assert ch.size == 2
+  let _ = ch.receive()
+  assert ch.size == 1
+  ch.close()
+  assert ch.size == 1
+  let direct: Channel<Int> = channel(0)
+  scope s
+    s.spawn { direct.send(1) orelse () }
+    giveWay()
+    assert direct.size == 0
+    let _ = direct.receive()
+}
+
+test "readers hold the lock at once, a writer alone" {
+  let sched = deterministic()
+  with Async = sched
+  with Clock = sched.clock
+  let l = rwLock()
+  let steps = Shared<List<Str>>([])
+  scope s
+    for name in ["r1", "r2"]
+      s.spawn {
+        l.holdRead {
+          steps.update(x => x.push(name + " in"))
+          sleep(10.ms)
+          steps.update(x => x.push(name + " out"))
+        }
+      }
+    s.spawn {
+      l.holdWrite {
+        steps.update(x => x.push("w in"))
+        sleep(10.ms)
+        steps.update(x => x.push("w out"))
+      }
+    }
+    s.spawn {
+      l.holdRead {
+        steps.update(x => x.push("r3 in"))
+      }
+    }
+  assert steps.value == ["r1 in", "r2 in", "r1 out", "r2 out",
+    "w in", "w out", "r3 in"]
+}
+
+test "a canceled writer and reader leave the lock free" {
+  let sched = deterministic()
+  with Async = sched
+  with Clock = sched.clock
+  let l = rwLock()
+  l.holdRead {
+    let r = capture {
+      timeout(1.sec) { l.holdWrite { () } }
+    }
+    assert r is Late
+  }
+  l.holdWrite {
+    let r = capture {
+      timeout(1.sec) { l.holdRead { () } }
+    }
+    assert r is Late
+  }
+  var ran = 0
+  l.holdRead { ran += 1 }
+  l.holdWrite { ran += 1 }
+  assert ran == 2
+}
+
+test "the exit of a block lets the lock go" {
+  let l = rwLock()
+  fn leaving(): Int | out =
+    l.holdWrite { exit out }
+  fn reading(): Int | out =
+    l.holdRead { exit out }
+  assert (leaving() orelse 1) == 1
+  assert (reading() orelse 2) == 2
+  var ran = false
+  l.holdWrite { ran = true }
+  assert ran
+}
+
+test "readers and writers on a pool of threads" {
+  with Async = threadPool(4)
+  let l = rwLock()
+  let inside = atomic(0)
+  let bad = atomic(0)
+  let total = atomic(0)
+  let _ = (0..400).toList.parMap(i =>
+    if i % 8 == 0 then
+      l.holdWrite {
+        if inside.add(1000) != 0 then bad.add(1)
+        total.add(1)
+        inside.add(-1000)
+      }
+    else
+      l.holdRead {
+        if inside.add(1) >= 1000 then bad.add(1)
+        total.add(1)
+        inside.add(-1)
+      })
+  assert bad.get() == 0
+  assert total.get() == 400
+}
+
+test "a barrier lets all go when the last has come" {
+  let sched = deterministic()
+  with Async = sched
+  let b = barrier(3)
+  let steps = Shared<List<Str>>([])
+  scope s
+    for i in 0..3
+      s.spawn {
+        for round in 0..2
+          steps.update(x => x.push("come {round}"))
+          b.wait()
+          steps.update(x => x.push("go {round}"))
+      }
+  let all = steps.value
+  assert all.size == 12
+  assert all.take(3) == ["come 0", "come 0", "come 0"]
+  assert all.count(x => x == "go 0") == 3
+  assert all.drop(9) == ["go 1", "go 1", "go 1"]
+}
+
+test "a canceled task no longer counts at a barrier" {
+  let sched = deterministic()
+  with Async = sched
+  with Clock = sched.clock
+  let b = barrier(2)
+  let r = capture {
+    timeout(1.sec) { b.wait() }
+  }
+  assert r is Late
+  let passed = atomic(0)
+  scope s
+    s.spawn {
+      b.wait()
+      passed.add(1)
+    }
+    giveWay()
+    assert passed.get() == 0
+    b.wait()
+  assert passed.get() == 1
+}
+
+test "a barrier of one does not wait, and of none is a bug" {
+  barrier(1).wait()
+  let none = 0
+  expectBug { barrier(none) }
+}
+
+fn take(items: Shared<List<Int>>, l: Lock,
+        filled: Condition, got: Shared<List<Int>>)
+    needs Async =
+  l.hold {
+    while items.value.isEmpty
+      filled.wait()
+    let x = items.value[0]
+    items.update(xs => xs.drop(1))
+    got.update(xs => xs.push(x))
+  }
+
+test "a condition wakes who waits for it" {
+  let sched = deterministic()
+  with Async = sched
+  let l = lock()
+  let filled = condition(l)
+  let items = Shared<List<Int>>([])
+  let got = Shared<List<Int>>([])
+  scope s
+    for _ in 0..3
+      s.spawn { take(items, l, filled, got) }
+    giveWay()
+    l.hold { items.update(xs => xs.push(1)) }
+    filled.notify()
+    giveWay()
+    giveWay()
+    assert got.value == [1]
+    l.hold { items.update(xs => xs + [2, 3]) }
+    filled.notifyAll()
+  assert got.value == [1, 2, 3]
+}
+
+test "a condition with a pool of threads" {
+  with Async = threadPool(4)
+  let l = lock()
+  let filled = condition(l)
+  let items = Shared<List<Int>>([])
+  let got = Shared<List<Int>>([])
+  scope s
+    for _ in 0..50
+      s.spawn { take(items, l, filled, got) }
+    for i in 0..50
+      s.spawn {
+        l.hold {
+          items.update(xs => xs.push(i))
+          filled.notify()
+        }
+      }
+  assert got.value.sort == (0..50).toList
+}
+
+test "a canceled wait keeps the lock in order and passes on" {
+  let sched = deterministic()
+  with Async = sched
+  with Clock = sched.clock
+  let l = lock()
+  let c = condition(l)
+  let woken = atomic(0)
+  let r = capture {
+    timeout(1.sec) { l.hold { c.wait() } }
+  }
+  assert r is Late
+  scope s
+    s.spawn {
+      l.hold {
+        c.wait()
+        let _ = woken.add(1)
+      }
+    }
+    giveWay()
+    l.hold { c.notify() }
+  assert woken.get() == 1
+}
+
+test "notify with nobody waiting does nothing" {
+  let c = condition(lock())
+  c.notify()
+  c.notifyAll()
+}
+
+test "tryAcquire keeps a permit until release" {
+  let s = semaphore(2)
+  s.tryAcquire() orelse bug("a permit is free")
+  s.tryAcquire() orelse bug("a permit is free")
+  let third = capture { s.tryAcquire() }
+  assert third is Busy
+  s.release()
+  s.tryAcquire() orelse bug("a permit was given back")
+}
