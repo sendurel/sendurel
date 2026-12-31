@@ -81,8 +81,8 @@ receipt(total, euros())
 **A type that the given fixes** is written after `=>`.
 
 ```
-codata Seq<C => T> =
-  .each(c: C) needs Yield<T>
+codata Seq<pinned C => pinned T> =
+  .each(c: &C) needs Yield<&T>
 
 codata Add<A, B => Out> =
   .add(a: A, b: B): Out
@@ -195,13 +195,13 @@ given Monoid<Spot> =
 
 **What a clause of a given may use.** A given is not installed anywhere, so it has no scope to take effects from.
 
-- An operation may declare a `needs` of its own in the interface. The caller of the operation supplies it. `Seq` does this: `.each(c: C) needs Yield<T>`, and the `yield` reaches the `for` loop that walks the collection. A given in such a `needs`, as in `.render<U>(c: C, x: U): Str needs Show<U>`, is one more that the clause may use.
+- An operation may declare a `needs` of its own in the interface. The caller of the operation supplies it. `Seq` does this: `.each(c: &C) needs Yield<&T>`, and the `yield` reaches the `for` loop that walks the collection. A given in such a `needs`, as in `.render<U>(c: C, x: U): Str needs Show<U>`, is one more that the clause may use.
 - Apart from that, a clause may use only other givens, through the `needs` of its given.
 - A given cannot read the clock or the database on the quiet. A `Show` that calls `now()` is a compile error.
 
 ```
-codata Seq<C => T> =
-  .each(c: C) needs Yield<T>
+codata Seq<pinned C => pinned T> =
+  .each(c: &C) needs Yield<&T>
 
 given<T> Seq<Tree<T> => T> =
   .each(t) => walk(t)   // yields

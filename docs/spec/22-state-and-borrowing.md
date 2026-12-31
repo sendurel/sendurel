@@ -239,7 +239,7 @@ each(!s.order, x => print(total(s)))
 - A dot call passes its receiver as the first parameter takes it. An operation of a codata type and a `&` parameter lend it, `c.next()`; a `!` parameter takes it in-out; any other parameter takes it over, so `c.consume()` moves `c`. A dot call that lends on a field path lends the root: `self.inner.next()` lends `self`.
 - An operator lends its operands: `a == b` leaves `a` and `b` as they are. A `+` whose value is a resource takes its operands, since the list it gives holds their items: `xs + [w]` moves `xs`.
 - `match c` and `c is P` lend `c`, unless a pattern binds a part that is not plain. Then the parts are taken out, and `c` is moved.
-- `for c in cs` lends `cs`, and the body gets each element as a borrow.
+- `for c in cs` lends `cs`, and the body gets each element as a borrow. So do `map`, `flatMap`, `any`, `all`, `count` and `fold`: `cs.map(c => c.next())` leaves `cs` owned. A type whose items are taken out one by one has a given of `Each` in place of `Seq`. There the `for` takes the value over, and the body owns each item.
 - An index lends its collection and its key: `xs[i]` leaves `xs` owned.
 
 **A part of a unique value.**
