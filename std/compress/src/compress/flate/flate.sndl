@@ -14,13 +14,17 @@ import std/io { IoError, Reader, Writer }
 ///
 /// @param(data) The packed bytes.
 /// @param(limit) The most bytes it may give.
+/// @param(dictionary) The bytes the packer
+///   was primed with, if it was.
 /// @returns The unpacked bytes.
 /// @exit(bad) The data is broken, or unpacks
 ///   to more than `limit`.
 pub fn inflate(data: Bytes,
-               limit: Int = defaultLimit)
+               limit: Int = defaultLimit,
+               dictionary: Bytes = b"")
     : Bytes | bad: CompressError =
-  let u = unpacker(io.reader(data), Raw, limit)
+  let u = unpacker(io.reader(data), Raw, limit,
+    dictionary)
   readAll(&u)
     on io(_) => exit bad(Truncated)
 
@@ -28,32 +32,53 @@ pub fn inflate(data: Bytes,
 ///
 /// @param(data) The bytes.
 /// @param(level) How hard it tries.
+/// @param(dictionary) Bytes that the data
+///   is likely to repeat. A match may reach
+///   into the last 32K of them, and the
+///   unpacker needs the same ones.
 /// @returns The packed bytes.
 pub fn deflate(data: Bytes,
-               level: Level = defaultLevel)
+               level: Level = defaultLevel,
+               dictionary: Bytes = b"")
     : Bytes =
-  pack(data, 0, level.value, true)
+  if dictionary.size == 0 then
+    return pack(data, 0, level.value, true)
+  let tail = window(dictionary)
+  pack(tail + data, tail.size, level.value,
+    true)
+
+// the part of a dictionary a match can reach
+fn window(dictionary: Bytes): Bytes =
+  if dictionary.size > 32768 then
+    dictionary.drop(dictionary.size - 32768)
+  else dictionary
 
 /// An unpacker of deflate data from a
 /// reader.
 ///
 /// @param(src) The packed bytes.
 /// @param(limit) The most bytes it gives.
+/// @param(dictionary) The bytes the packer
+///   was primed with, if it was.
 /// @returns The unpacker.
 pub fn reader(src: Reader,
-              limit: Int = defaultLimit)
+              limit: Int = defaultLimit,
+              dictionary: Bytes = b"")
     : Unpacker =
-  unpacker(src, Raw, limit)
+  unpacker(src, Raw, limit, dictionary)
 
 /// A packer that writes deflate data.
 ///
 /// @param(to) Where the packed bytes go.
 /// @param(level) How hard it tries.
+/// @param(dictionary) Bytes that the data
+///   is likely to repeat.
 /// @returns The packer.
 pub fn writer(to: Writer,
-              level: Level = defaultLevel)
+              level: Level = defaultLevel,
+              dictionary: Bytes = b"")
     : Packer =
-  packer(to, Raw, level)
+  packer(to, Raw, level, dictionary)
 
 /// Deflate as a method: number 8 of zip.
 pub let method: Method = Method(
@@ -79,13 +104,36 @@ let gather = 262144
 /// @param(frame) What stands around the
 ///   blocks.
 /// @param(level) How hard it tries.
+/// @param(dictionary) Bytes that the data
+///   is likely to repeat. Zlib data names
+///   them by their Adler-32; gzip has no
+///   place for that, so gzip with a
+///   dictionary is a bug.
+/// @param(name) The name of the packed file,
+///   in a gzip header.
+/// @param(time) When the file was changed,
+///   in a gzip header.
 /// @returns The packer.
 pub fn packer(to: Writer, frame: Frame,
-              level: Level): Packer =
+              level: Level,
+              dictionary: Bytes = b"",
+              name: Str = "",
+              time: Option<Instant> = None)
+    : Packer =
+  if frame == Gzip and dictionary.size > 0 then
+    bug("gzip data takes no dictionary")
+  // made now, so that a name or a time that
+  // does not fit is a bug at the call
+  let head =
+    if frame == Gzip then
+      gzipHeader(level, name, time)
+    else if frame == Zlib then
+      zlibHeader(level, dictionary)
+    else b""
   // the last 32K that were packed, then
   // what waits
-  var held = b""
-  var before = 0
+  var held = window(dictionary)
+  var before = held.size
   var check = if frame == Zlib then 1 else 0
   var total = 0
   var begun = false
@@ -94,10 +142,7 @@ pub fn packer(to: Writer, frame: Frame,
   fn begin() | io: IoError =
     if begun then return
     begun = true
-    match frame
-      Raw => ()
-      Zlib => to.write(zlibHeader(level))
-      Gzip => to.write(gzipHeader(level))
+    if head.size > 0 then to.write(head)
 
   fn packHeld(final: Bool) | io: IoError =
     to.write(pack(held, before, level.value,
@@ -142,33 +187,67 @@ pub fn packer(to: Writer, frame: Frame,
 /// The two bytes before zlib data: deflate
 /// with a window of 32K, then how hard the
 /// packer tried, filled up so that the two
-/// are a multiple of 31.
+/// are a multiple of 31. With a dictionary
+/// a flag is set, and its Adler-32 follows.
 ///
 /// @param(level) The level of the packer.
-/// @returns The two bytes.
-pub fn zlibHeader(level: Level): Bytes =
+/// @param(dictionary) The dictionary of the
+///   packer.
+/// @returns The bytes.
+pub fn zlibHeader(level: Level,
+                  dictionary: Bytes = b"")
+    : Bytes =
   let l = level.value
   let tried =
     if l < 2 then 0 else if l < 6 then 1
     else if l == 6 then 2 else 3
-  let flags = tried << 6
+  let named = dictionary.size > 0
+  let flags =
+    (tried << 6) | (if named then 32 else 0)
   let fill = 31 - (0x7800 + flags) % 31
-  Bytes([0x78, (flags + fill % 31).toU8])
+  let two =
+    Bytes([0x78, (flags + fill % 31).toU8])
+  if not named then return two
+  two + bytesBe32(adler32(dictionary).toInt)
 
-/// The ten bytes before gzip data: the two
-/// marks, deflate, no flags, no time, how
-/// hard the packer tried, and a system that
-/// is not named.
+/// The bytes before gzip data: the two
+/// marks, deflate, which fields follow, the
+/// time, how hard the packer tried, a system
+/// that is not named, and the name.
 ///
 /// @param(level) The level of the packer.
-/// @returns The ten bytes.
-pub fn gzipHeader(level: Level): Bytes =
+/// @param(name) The name of the packed file,
+///   without a zero byte. An empty name is
+///   not written.
+/// @param(time) When the file was changed,
+///   after 1970 and before 2106. `None` is
+///   written as zero.
+/// @returns The bytes: ten, and the name.
+pub fn gzipHeader(level: Level,
+                  name: Str = "",
+                  time: Option<Instant> = None)
+    : Bytes =
   let extra =
     if level.value == 9 then 2
     else if level.value == 1 then 4
     else 0
-  Bytes([0x1F, 0x8B, 8, 0, 0, 0, 0, 0,
-    extra.toU8, 255])
+  let seconds =
+    match time
+      None => 0
+      Some(t) => t.unixSeconds
+  if time.isSome
+      and (seconds <= 0 or seconds > 0xFFFFFFFF)
+      then
+    bug("a gzip header holds no time {seconds}")
+  let named = name.byteSize > 0
+  if name.contains("\0") then
+    bug("a gzip name holds no zero byte")
+  let flags = if named then 8 else 0
+  let head = (Bytes([0x1F, 0x8B, 8, flags.toU8])
+    + bytesLe32(seconds)
+    + Bytes([extra.toU8, 255]))
+  if not named then return head
+  head + name.bytes + b"\0"
 
 /// Four bytes of a number, the low byte
 /// first.
