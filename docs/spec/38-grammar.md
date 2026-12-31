@@ -330,6 +330,8 @@ alias Block = {Int | none needs Log}
 alias Bytes2 = &[U8]
 alias Window = ![U8]
 alias Percent = Int where 0 <= it <= 100
+alias Positive<T> = T where it > 0
+    needs Real<T>
 ```
 
 ## Data and codata
@@ -445,7 +447,8 @@ derive Named<T> =
 
 ```grammar
 alias   = "alias" Cap [tparams]
-          "=" typeby ["where" expr]
+          "=" typeby
+          ["where" expr [needs]]
 annotation = "annotation" word
           ["(" list(param) ")"]
           ["as" Cap]
