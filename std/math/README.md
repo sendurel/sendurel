@@ -107,6 +107,24 @@ math.nextUp(1.0)      // 1.0000000000000002
 math.copySign(3.0, -0.0) // -3.0
 ```
 
+## Remainder and whole part
+
+```
+pub fn ieeeRem(x: Float, y: Float): Float
+pub fn modf(x: Float): (Float, Float)
+```
+
+- `ieeeRem(x, y)` is the remainder of IEEE 754: `x - n * y`, where `n` is the whole number nearest to the true `x / y`, and the even one of two as near. The result is exact, at most half of `y` in size, and a zero has the sign of `x`.
+- It is not `%`, which rounds the quotient down.
+- An infinite `x`, a zero `y` or a NaN gives a NaN. A finite `x` with an infinite `y` gives `x`.
+- `modf(x)` is `(fraction, whole)`: `x` split at the point, both parts with the sign of `x`. It is exact. An infinity gives `(0.0, x)` with its sign, and a NaN two NaNs.
+
+```
+math.ieeeRem(5.0, 3.0)  // -1.0
+math.ieeeRem(-5.0, 3.0) // 1.0
+math.modf(-2.5)         // (-0.5, -2.0)
+```
+
 ## Angles
 
 ```
@@ -398,6 +416,51 @@ math.det(a)       // 5.0
 (a * a)[0, 1]     // 5.0
 ```
 
+### Solving again with the same matrix
+
+```
+pub opaque data Lu
+
+pub fn lu(m: Matrix): Lu | singular
+pub fn solve(f: Lu, b: Vector): Vector
+```
+
+- `lu(a)` factors the square matrix `a` once. `solve(f, b)` then gives the same bits as `solve(a, b)`, without the work of factoring again.
+- A matrix with no inverse leaves `lu` by `singular`, so `solve` of its factors has no exit.
+- The factors are a value: a later change of `a` is not in them.
+
+```
+let f = math.lu(a)
+  on singular => return
+let y = math.solve(f, b)
+let z = math.solve(f, y)
+```
+
+### Parts and joins
+
+```
+pub fn slice(m: Matrix, rows: Range<Int>,
+             cols: Range<Int>): Matrix
+pub fn stackRows(a: Matrix, b: Matrix)
+    : Matrix
+pub fn stackCols(a: Matrix, b: Matrix)
+    : Matrix
+```
+
+- `slice` copies the rows and the columns that the two ranges walk over, in that order, so `by` and `reverse` count. A row or a column that is not there is a `bug`.
+- `stackRows(a, b)` has the rows of `a` and then those of `b`. The two need the same number of columns.
+- `stackCols(a, b)` has the columns of `a` and then those of `b`. The two need the same number of rows.
+- Each result is a matrix of its own.
+
+```
+let m = Matrix.of([[1.0, 2.0],
+                   [3.0, 4.0]])
+math.slice(m, 1..2, 0..2).items
+                     // [3.0, 4.0]
+math.stackRows(m, m).rows   // 4
+math.stackCols(m, m).cols   // 4
+```
+
 A matrix whose sizes are in its type is not here.
 
 ## The order of a sum
@@ -433,7 +496,7 @@ pub fn sinCos(x: F32): (F32, F32)
 - Each computes as a `Float` and rounds the result once to 32 bits. So the result is the same on every machine, and nearly always the nearest `F32`.
 - `sqrt` is always the nearest.
 - `isClose` takes two `F32` as well. Its `relative` is 1.0e-5 there, about five equal digits, since an `F32` holds about seven.
-- `fma`, `nextUp`, `nextDown`, `frexp` and `ldexp` are on `Float` only.
+- `fma`, `nextUp`, `nextDown`, `frexp`, `ldexp`, `ieeeRem` and `modf` are on `Float` only.
 
 ```
 let x: F32 = 2.0
