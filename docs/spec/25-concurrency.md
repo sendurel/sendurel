@@ -95,9 +95,32 @@ fn main() =
     reporter()
 ```
 
-- When `serve` ends, the other branches are canceled and their cleanups run.
+- When `serve` ends, the other branches are canceled together and their cleanups run.
 - An interrupt from the keyboard cancels `main`, and with it every branch. Cancellation has the rule.
 - A bug in a branch ends the `race` and leaves it. A service that should start again wraps its work in `supervise` with `restart`.
+
+**`start` gives a task as a resource.** It is `spawn` that gives the task back, as a `Task`. Closing it cancels the task and waits for its end, so `use` lines stop their tasks in the reverse order.
+
+```
+fn main() =
+  scope s
+    with Db = openDb(url)
+    use sweep = s.start { sweeper() }
+    use mail  = s.start { mailer() }
+    serve(8080, routes)
+// serve ends, or Ctrl+C:
+// mail stops, then sweep, then Db closes
+```
+
+- What a service does before it is ready is plain code before its `start`. So services start in the order of the lines.
+- The `use` closes the task before the scope waits for its tasks. So a scope whose tasks never end by themselves ends when its block does.
+- A cancel of the task around the scope, and an exit or a bug that leaves the block, stop the started tasks in the same order: each is canceled when its `use` closes it. The tasks of `spawn` are canceled at once.
+- A bug in a started task ends the scope, as one in a spawned task does. The others stop in order, and the bug leaves the scope.
+- `t.wait()` waits until a task has ended by itself. It is a suspension point.
+- `t.stop(within: 5.sec)` cancels the task and waits for its end for at most that time. It gives whether the task has ended.
+- `t.close()` can be called early, as for every resource. Neither `close` nor `stop` is a suspension point: a cancel that comes meanwhile lands at the next one.
+- A `Task` that is handed out of the block of its scope is not closed there, and the scope waits for the task to end.
+- The block is a kept function that captures what `spawn` may capture: no resource and no borrow. What several services use is a provider that owns the resource, as `Db` above, a channel or a `Shared`. An exit may not leave the block.
 
 **Tasks and channels** are scoped. A task cannot outlive the `scope` that spawned it. A `scope` that ends normally waits for its tasks first.
 

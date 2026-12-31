@@ -75,6 +75,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-086 | `scope_spawn.sndl` | A scope waits for every task it spawned |
 | T-385 | `select.sndl` | `select` does exactly one of several channel operations |
 | T-089 | `shield.sndl` | A shield block finishes although its task is canceled |
+| T-1432 | `start.sndl` | `start` gives a task as a resource, which `use` stops in order |
 | T-090 | `timeout.sndl` | Timeout leaves by late |
 | T-824 | `var_and_tasks.sndl` | The ways in which a `var`, and an object that keeps state, may be used beside other tasks |
 | T-268 | `virtual_time.sndl` | `sleep` and `timeout` under the deterministic scheduler, with its clock |
@@ -1274,6 +1275,10 @@ Each breaks one rule, which its text names.
 | T-835 | `spawn_local_fn_reads.sndl` | A task calls a local function that reads a `var`, while the block around it changes it |
 | T-834 | `spawn_local_fn_var.sndl` | A task calls a local function that changes a `var`, and a second task does too |
 | T-243 | `spawn_with_exit.sndl` | A spawned block that can still take an exit |
+| T-1433 | `start_handler.sndl` | A handler around `start`: the task does not reach it |
+| T-1434 | `start_not_owned.sndl` | The task that `start` gives is a resource, and is not dropped |
+| T-1435 | `start_pinned.sndl` | A pinned value captured by a started task |
+| T-1436 | `start_resource.sndl` | A resource captured by a started task |
 | T-1213 | `statement_function_result.sndl` | A statement function gives nothing |
 | T-1136 | `step_of_zero.sndl` | A range with a step of zero |
 | T-828 | `stored_lambda_var.sndl` | A lambda that changes a `var` is stored in a list, and a task takes the list |
