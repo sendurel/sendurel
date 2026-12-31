@@ -131,8 +131,13 @@ main check [--decls|--bodies|--exits]
 pub data SurfaceFile =
   (path: Str, text: Str)
 
+pub data KeptSurface =
+  (texts: List<Str>, id: Str)
+
 pub fn moduleSurface(
     db: Db, m: Int): List<SurfaceFile>
+pub fn surfaceOfTexts(texts: List<Str>)
+    : Option<List<Str>>
 pub fn surfaceOfText(text: Str): Str
 pub fn surfaceText(
     files: List<SurfaceFile>): Str
@@ -144,12 +149,16 @@ pub fn surfaceText(
   no comment. A token that stays is on its line
   and at its column. A file that compile time
   added is not in it.
-- `surfaceOfText` does the same for one text.
+- `surfaceOfTexts` does the same for the texts of
+  a module's files, or gives `None` when one does
+  not parse. `surfaceOfText` takes one text.
 - `surfaceText` is the text a hash of the surface
   is taken of: each path and text in order, with
   no blank line and no blank at the end of a
   line. A change inside a body or a comment
-  leaves it as it was.
+  leaves it as it was. A file with a function
+  marked `@specialize` keeps its blank lines,
+  since the copies of the function name lines.
 
 ```
 // before
@@ -161,15 +170,68 @@ pub fn isSome<T>(o: Option<T>): Bool =
 pub fn isSome<T>(o: Option<T>): Bool = ()
 ```
 
+A module that reads another needs a few bodies of
+it, and these stay in the surface:
+
+- that of a function marked `@specialize`, which is
+  checked again for each set of types;
+- that of a private function that such a body names,
+  or the default of a parameter, and so on from
+  there: its needs and exits are worked out from
+  its body.
+
 `checkUnit` with `core` reads the core library
 from these files and not from its folder. The
-module is marked `surface` in the table: its
-bodies are not checked, and the lowering leaves
-it out. When a rule asks for a body of core,
-the table's `wantsFull` is true at the end and
-the caller checks again with no `core`. The
 package `std/core` itself, and a file of it, is
 always read from its files.
+
+A caller that keeps surfaces does the steps of
+`checkUnit` itself:
+
+```
+var db = check.loadUnit("app",
+  kept: texts => surfaceFrom(cache, texts))
+check.readWhole(!db, m)
+check.checkLoaded(!db, StopAll)
+```
+
+- `loadUnit` reads the files of the unit and of
+  what it imports. `kept` is asked for the surface
+  of each module that is not the unit's own, by the
+  texts of its files, and gives `None` for one to
+  read from its files.
+- A module read by its surface is marked `surface`
+  in the table, `surfaceId` has the hash that `kept`
+  gave with it, and `diskText` gives the text of a
+  file as it is on disk. The bodies that were cut
+  are not checked, and the lowering leaves the
+  module out.
+- `readWhole` reads the files of a module after all.
+- `checkLoaded` checks the unit. When a rule or the
+  lowering asked for a body that was cut, the table
+  has the module in `wants`. The caller then reads
+  that module whole in the table that `loadUnit`
+  gave, and checks again.
+
+## The facts of a module
+
+X17 asks what each body of a dependency names and
+needs, and X22 the grants its files use. Both read
+the facts of a module (`facts.sndl`) and not its
+bodies. The facts are lines of text that hold in
+every table with the module.
+
+- `dependencyErrors` checks modules of the
+  dependencies and puts the facts of each in
+  `facts` of the table.
+- A caller that keeps them puts the facts of a
+  module it does not check there itself. The facts
+  hold while the module, and the surface of each
+  module it reads, stay as they were.
+- `dependencyRules` runs X17 and X22 from the
+  facts. A caller that keeps facts leaves the two
+  out of the check of the unit with `allow`, and
+  asks for them after `dependencyErrors`.
 
 ## The files
 
@@ -180,6 +242,7 @@ The first letter of a file says its subject.
 | `check`, `load`, `manifest`, `builtin` | the entry; the files of a unit; what it reads of `package.toml`; what the compiler declares for core |
 | `surface` | the surface of a module |
 | `passes` | what a module passes on with `pub import`, and R116 |
+| `facts` | what X17 and X22 ask of the bodies of a module |
 | `db`, `table`, `entries`, `decls` | the table of answers and the declarations in it |
 | `tyops`, `kinds` | resolved types; plain, unique, resource and pinned |
 | `r*` | a rule of declarations: `rnames`, `rdata`, `rgivens`, `rnamed`, `rannot`, `rcond`, `rforeign`, `rdoc`, and `rrest` for the others |
