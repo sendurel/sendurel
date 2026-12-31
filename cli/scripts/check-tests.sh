@@ -703,6 +703,19 @@ expect "the message of a dependency" \
 \`Strin\` is known here: it is not declared in the module, imported, or \
 in core [R02]
 exit 1" "$(grep 'R02' $D/log; echo "exit $code")"
+# a law that fails on made values says where they
+# come from
+mkdir -p $D/law
+cat > $D/law/law.sndl <<'X'
+pub data P = (n: Int)
+
+given Eq<P> =
+  .eq(a, b) => a.n < b.n
+X
+cd $D/law || exit 1
+run test law.sndl
+grep -q 'these values are made from the fields of `P`' $D/log
+expect "a broken law names opaque" 0 $?
 cd /
 rm -rf $D
 exit $bad
