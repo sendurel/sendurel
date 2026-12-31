@@ -34,7 +34,7 @@ let b = unsafe p.offset(2).load()
 let c = unsafe crc32(0, a.ptr, 16)
 ```
 
-- These need it: a call of a foreign function, a call through a `Ptr`, `bindLate`, `a.ptr`, the functions `load`, `store`, `offset`, `cast` and `Ptr.at`, `Bytes.fromPtr` and `Str.fromCStr`. Without it the call is an error.
+- These need it: a call of a foreign function, a call through a `Ptr`, `bindLate`, `Kept.at`, `Kept.release`, `a.ptr`, the functions `load`, `store`, `offset`, `cast` and `Ptr.at`, `Bytes.fromPtr` and `Str.fromCStr`. Without it the call is an error.
 - One `unsafe` covers its whole operand: the call, its receiver and its arguments.
 - It is not a reserved word: it is the prefix only where an operand follows it on its line, and elsewhere it is a name.
 - `unsafe` needs a grant in the build manifest, and so does a function of an `extern`. The grants are the trace of foreign code through the tree of dependencies. [Packages](../toolchain/03-packages.md) has them.
@@ -258,7 +258,7 @@ unsafe qsort(xs.ptr, 5, 4, byValue)
 ```
 
 - The name of an `export "C"` function, used as a value, is its address: a `Ptr` of its function type.
-- It captures nothing. Its state travels in the pointer that the C function takes and passes back.
+- It captures nothing. Its state travels in the pointer that the C function takes and passes back, as a `Kept` below.
 - Its parameters and result are types that cross, with no `CStr`, no out-parameter and no `...`.
 - It is also an ordinary function, and Sendurel code may call it.
 - Two exported functions of one C name in a program are an error, and so is the name `main`. So is the name of a function that the runtime calls, such as `write`: `@symbol` gives the function another name in C.
@@ -266,6 +266,36 @@ unsafe qsort(xs.ptr, 5, 4, byValue)
 - A dependency with an `export "C"` needs the grant `native`, as one with an `extern` does.
 - Four limits hold inside it, because a continuation cannot be captured across a foreign frame and nothing can unwind one: no exit leaves it, no effect leaves it unhandled, it cannot suspend, and a `bug` in it ends the process. So its signature has no exits and no `needs`.
 - C may call it on any thread: the one that made the foreign call, or one that C started. It is written the same.
+
+### A value kept for C
+
+Many functions of C take a pointer beside the function, and pass it back at each call. `Kept` makes such a pointer from any plain value, so a closure travels as well.
+
+```
+extern "C"
+  fn onEvent(f: Ptr<(Ptr<U8>, CInt) -> ()>,
+             user: Ptr<U8>)
+
+export "C" fn event(user: Ptr<U8>,
+                    code: CInt) =
+  let f = unsafe Kept.at<Int -> ()>(user)
+  f(code.toInt)
+
+let k = Kept<keep Int -> ()>(n => print(n))
+unsafe onEvent(event, k.ptr)
+```
+
+- `Kept(v)` keeps `v` alive, and `k.ptr` is the word for C. `k.release()` lets the value go, and so does `Kept.release(p)` with the word, for a function that C calls when it is done.
+- `Kept.at<T>(p)` gives the value. `T` is the type that was kept.
+- The word is no address. A word that was released, one that `Kept` did not give, and another type than the one kept are each a `bug` with a message.
+- The type is written out where the value is kept and where it is read. It is no type parameter.
+- `Kept.at` and `Kept.release` need `unsafe`.
+- The value may be read on any thread. To read it takes no lock.
+- One function of `export "C"` serves every closure of its type.
+- A value that is never released lives until the program ends.
+- While a value is kept, a program whose tasks all wait goes on waiting: C may call a function that wakes one.
+
+Where C passes no pointer back, the function has only what a module holds.
 
 ## Tasks and threads
 
@@ -282,4 +312,4 @@ extern "C" blocking
   fn sleep(seconds: CUInt): CUInt
 ```
 
-Not in the language: a struct by value, a union, a bit field and a fixed array inside a struct; a closure as a callback; loading a library by name at run time.
+Not in the language: a struct by value, a union, a bit field and a fixed array inside a struct; loading a library by name at run time.
