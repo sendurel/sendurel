@@ -337,12 +337,32 @@ sort(nums[..n])
 // error: the call repeats the mark
 ```
 
+**A list lends as a slice that reads.** A function over a `&[T]` then has one body for a list and an array.
+
+```
+fn dot(a: &[Float], b: &[Float]): Float =
+  ...
+
+let xs = [1.0, 2.0, 3.0]
+let m = Array<Float>(2, fill: 2.0)
+
+dot(&xs, &xs)        // two lists
+dot(&xs[1..], &m)    // a list, an array
+```
+
+- `&xs` of a `List<T>` fits a `&[T]`, and `&xs[a..b]` is a `&[T]` of that part. Nothing is copied.
+- `&xs[a..b]` is a slice and `xs[a..b]` is a list, a value of its own. So `&xs[a..b]` does not pass where a `&List<T>` is expected: drop the `&` there. `toList` copies a slice into a list.
+- `&xs` where a list or a type variable is expected stays the list. It is a slice only where a slice is expected.
+- A part with a name holds the list as it holds an array: `let part = &xs[1..]`, and till the last use of `part` the list gets no new value and no item is stored into it.
+- A list holds a word for each item, and an array holds small numbers packed. So a list of `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `F32`, `Bool` or `Char` does not lend as a slice. `let a: Array<T> = [..xs]` copies its items into an array.
+- A list does not lend as a `![T]`. A slice that stores is taken from an array.
+- `Bytes` does not pass where a slice is expected: `b.toArray` copies the bytes into an array.
+
 **Slices side by side.**
 
 - Any number of `&[T]` of plain items view one array at a time. They may overlap, go into one call, and each into a branch of a `par`.
 - A `![T]` has its part alone. An array is changed through it, so it counts as the array it views: a `![T]` and another slice of the same array, or its array, are not used in two branches, and not given to one call.
 - Two parts of one array do go into one call when their bounds show that they are apart, as they are written. The end of one part and the start of the other are the same number, the same `let` name or parameter, or that name with numbers added. Nothing is worked out, so `!a[i..j]` beside `!a[m..n]` is refused also where `j <= m` holds. `split` gives two parts with names.
-- A slice is taken from an array. A list or `Bytes` does not pass where a slice is expected: `b.toArray` copies the bytes into an array, and `let a: Array<T> = [..xs]` the items of a list.
 - The halves of one `split` are both `![T]`, and they do not overlap, where a pattern binds them: `let (left, right) = ...`. Each may go to its own branch.
 - A slice of items that are not plain lends objects, and an object is changed through a lend. So a `&[T]` of such items counts as a `![T]` for what may stand beside it.
 - One slice is not lent twice in one call, unless both parameters are `&[T]` of plain items. `copyFrom` of core takes two slices that overlap.
