@@ -1,11 +1,11 @@
 #!/bin/bash
 # compiler/passes/scripts/check-passes.sh [--all]
 # Runs every pass with the policy of the
-# form alone (`main counts --passes`) over the
+# form alone (`main counts --each`) over the
 # programs of tests/ (not the refused ones) and of
 # compiler/machine/tests/native.d, and runs the
 # checker of the form and the rule of the counts
-# on the result. Prints each program with a
+# on the result and after each pass. Prints each program with a
 # finding or a crash, then the totals. With
 # `--all` the modules of std/ that a program
 # uses are checked too. A program marked
@@ -38,7 +38,7 @@ for p in $packages; do
   grep -rqE '^// (windows: only|build: fails)$' "$p/src" || echo "$p"
 done >> "$tmp/list"
 one() {
-  out=$("$T" counts --passes --quiet $ALL "$1" 2>&1)
+  out=$("$T" counts --each --quiet $ALL "$1" 2>&1)
   rc=$?
   last=$(printf '%s\n' "$out" | tail -1)
   case "$last" in
