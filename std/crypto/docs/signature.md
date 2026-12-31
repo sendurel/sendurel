@@ -49,12 +49,13 @@ pub fn verify(key: Bytes, message: Bytes,
 - `verify` gives false for a key or a signature of a wrong size too.
 - The message is in memory whole. For a large file, sign its hash, and let the message say that it is one.
 - An old message that is sent again is still signed. Put a number or a time into it where that matters.
-- **The owner of a key can make a bad one,** under which one signature fits several messages. Where the owner may cheat, a signature does not prove which message was meant.
-- Two libraries may differ on signatures that only such a bad key makes. This one follows the check of OpenSSL there.
+- **`verify` refuses the weak public keys,** where OpenSSL accepts them. They are the 8 points of small order, which no honest side makes. Under such a key one signature fits many messages, so its owner could sign one text and later claim another. Where such a key is refused, a signature fits one message.
+- It refuses a key whose number is written in a second way too, as RFC 8032 asks. OpenSSL accepts some of these.
+- On every other key its answer is meant to be that of OpenSSL. Libraries differ on some signatures that only the owner of a key can make, so do not count on every program giving the same answer for those.
 
 ## What was checked
 
-- **The results:** the 1,024 signatures that the authors of Ed25519 published, all vectors of Wycheproof, and random messages compared with OpenSSL. `scripts/check-vectors.sh` runs them.
+- **The results:** the 1,024 signatures that the authors of Ed25519 published, all vectors of Wycheproof, and random messages compared with OpenSSL. `tests/keys.sndl` has every weak key, with a signature that OpenSSL accepts under it. `scripts/check-vectors.sh` runs them.
 - **Constant time:** making a key and signing take no branch and no address from the secret key. The machine code for x86-64 was run under valgrind, as for the ciphers: `scripts/check-secret-marks.sh`. `verify` handles no secret, and its time depends on what it is given.
 
 The machine code for ARM64 was not looked at. The code multiplies words that depend on the key, and asks of the processor that every product takes the same time. [crypto.cipher](cipher.md) has the rest of what is not guaranteed.

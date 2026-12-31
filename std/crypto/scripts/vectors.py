@@ -46,7 +46,8 @@
 # Wycheproof leaves some signatures open, under a public
 # key that no honest side makes. For those the answer of
 # OpenSSL counts, so this needs the Python package
-# cryptography.
+# cryptography. A public key of small order is the one
+# exception: OpenSSL takes it, and std/crypto does not.
 #
 # --all writes every case of both that fits: the rest of
 # NIST's, and PBKDF2, whose cases take 4096 rounds and
@@ -221,6 +222,22 @@ def openssl_verifies(key, msg, sig):
     return True
 
 
+# y of the points whose order is 1, 2, 4 or 8. The highest
+# bit of a key is the sign of x.
+SMALL_ORDER = {
+    1, 2**255 - 20, 0, 2**255 - 19, 2**255 - 18,
+    int.from_bytes(bytes.fromhex("26e8958fc2b227b045c3f489f2ef98f0"
+                                 "d5dfac05d3c63339b13802886d53fc05"), "little"),
+    int.from_bytes(bytes.fromhex("c7176a703d4dd84fba3c0b760d10670f"
+                                 "2a2053fa2c39ccc64ec7fd7792ac037a"), "little"),
+}
+
+
+def small_order(key):
+    y = int.from_bytes(bytes.fromhex(key), "little") % 2**255
+    return y in SMALL_ORDER
+
+
 def ed25519(wyche, folder, every):
     path = os.path.join(folder, "asymmetric", "Ed25519", "sign.input")
     for i, line in enumerate(open(path)):
@@ -236,7 +253,8 @@ def ed25519(wyche, folder, every):
         seen.add(kind)
         key = g["publicKey"]["pk"]
         right = t["result"] == "valid" or t["result"] == "acceptable" and (
-            openssl_verifies(key, t["msg"], t["sig"]))
+            not small_order(key)
+            and openssl_verifies(key, t["msg"], t["sig"]))
         yield " ".join([
             "verify", "wycheproof:ed25519:%d" % t["tcId"], key, h(t["msg"]),
             h(t["sig"]), str(right).lower()])
