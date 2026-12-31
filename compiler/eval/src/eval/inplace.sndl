@@ -1,0 +1,266 @@
+// compiler/eval/src/eval/inplace.sndl
+// A change of a field in place. The lines of
+// `o.items .= push(x)` read the list, change it, and
+// read the record again to put the list back:
+//
+//   $s1 = load o
+//   $s2 = $s1.items
+//   $s3 = @push($s2, x)
+//   $s4 = load o
+//   $s5 = update $s4.items, $s3
+//   store o, $s5
+//
+// The record in `o` holds the list while `push` works
+// on it, so the list would be copied each time. The
+// linker puts `put o.items, ()` before the line that
+// changes the list: the field is empty until the store,
+// and the list has one holder. `holes` does it where
+// nothing can read the field in between.
+
+import sndl/form
+import sndl/form { Atom, FBlock, FLine, FModule, FUnit, PStep, Place, Val }
+import sndl/passes
+
+// A block read by the values that its lines bind.
+data Lines = (ls: List<FLine>, defs: Map<Int, Int>)
+
+// A part of a slot: its fields from the slot on, and
+// the first and the last line of the block that loads
+// the slot for it.
+data SlotPart = (path: List<Str>, first: Int, last: Int)
+
+/// The unit with an empty field before each change of
+/// it. `shared` has the slots that others may read
+/// while a line of this unit runs.
+fn holes(m: FModule, u: FUnit, shared: Set<Int>, caps: Set<Int>): FUnit =
+  var blocks = u.blocks
+  var changed = false
+  var pads = false
+  for blk in u.blocks
+    if hasPads(blk.lines) then pads = true
+  let lb = labelBlocks(u)
+  for (b, blk) in u.blocks.indexed
+    if not hasUpdate(blk.lines) then continue
+    var defs: Map<Int, Int> = [:]
+    for (i, l) in blk.lines.indexed
+      if l is LBind(_, v, _, _, _) and v >= 0 then
+        defs = defs with [v: if defs.has(v) then -1 else i]
+    let t = Lines(blk.lines, defs)
+    var at: Map<Int, FLine> = [:]
+    for (k, l) in blk.lines.indexed
+      match l
+        LStore(s, a, _) =>
+          let p = changedPart(t, s, a).get orelse continue
+          let strict = pads or shared.has(s)
+          let j = holeAt(m, u, lb, t, s, p, strict)
+          if j < 0 or at.has(j) then continue
+          if emptyTo(m, u, lb, t, s, p.path, j, k, strict, caps) then
+            at = at with [j: LPut(Place(s, p.path.map(n => PField(n))),
+              form.unitLit(), form.lineAt(blk.lines[j]))]
+        _ => ()
+    if at.isEmpty then continue
+    var lines: List<FLine> = []
+    for (i, l) in blk.lines.indexed
+      if at.has(i) then lines .= push(at[i])
+      lines .= push(l)
+    blocks[b] = FBlock(blk.label, blk.params, lines)
+    changed = true
+  if changed then u with (blocks: blocks) else u
+
+fn hasUpdate(ls: List<FLine>): Bool =
+  for l in ls
+    if l is LBind(_, _, VUpdate(_, _, _), _, _) then return true
+  false
+
+/// Whether a line sets a pad: code that a bug or
+/// another way out runs, and that may read the slots.
+fn hasPads(ls: List<FLine>): Bool =
+  for l in ls
+    match l
+      LUse(_, _, _, _) => return true
+      LDefer(_, _) => return true
+      LSupervise(_, _) => return true
+      _ => ()
+  false
+
+// The line that makes a value, past the lines that only
+// name it again, or -1.
+fn madeAt(t: Lines, a: Atom): Int =
+  var x = a
+  for _ in 0..8
+    let i = match x
+      AVal(n) => t.defs.get(n) orelse -1
+      _ => -1
+    if i < 0 then return -1
+    match t.ls[i]
+      LBind(_, _, VAtom(y), _, _) => x = y
+      _ => return i
+  -1
+
+// What part of slot `s` a value was read as.
+fn partRead(t: Lines, s: Int, a: Atom): Option<SlotPart> =
+  let i = madeAt(t, a)
+  if i < 0 then return None
+  match t.ls[i]
+    LBind(_, _, VLoad(x), _, _) => if x == s then Some(SlotPart([], i, i)) else None
+    LBind(_, _, VField(r, n), _, _) =>
+      match partRead(t, s, r)
+        Some(p) => Some(p with (path: p.path.push(n)))
+        None => None
+    _ => None
+
+// The part that a store of `a` into slot `s` changes:
+// the value is the slot's own with a field replaced,
+// that field may be its own with a field replaced, and
+// so on. `first` is the first load for it.
+fn changedPart(t: Lines, s: Int, a: Atom): Option<SlotPart> =
+  var out = SlotPart([], -1, -1)
+  var x = a
+  for _ in 0..8
+    let i = madeAt(t, x)
+    if i < 0 then break
+    match t.ls[i]
+      LBind(_, _, VUpdate(r, n, y), _, _) =>
+        match partRead(t, s, r)
+          Some(p) =>
+            // a field of a tuple has a number: it may
+            // stand for a variable
+            if p.path != out.path or isDigit(n) then break
+            let first = if out.first < 0 or p.first < out.first then p.first
+              else out.first
+            out = SlotPart(p.path.push(n), first, first)
+            x = y
+          None => break
+      _ => break
+  if out.path.isEmpty then None else Some(out)
+
+fn isDigit(n: Str): Bool = n >= "0" and n < ":"
+
+// Whether a line leaves a slot alone that is empty in a
+// part: `strict` when others may read it, so that the
+// line may not stop or run code of the program.
+fn leaves(m: FModule, u: FUnit, lb: List<Int>, t: Lines, i: Int, s: Int,
+          strict: Bool): Bool =
+  match t.ls[i]
+    LBind(_, _, _, xs, _) =>
+      if noExits(xs) then not strict or not passes.stopsAt(m, t.ls, i)
+      else not strict and exitsLeave(u, lb, form.exitsLabels(xs), s)
+    LJoin(_, _) => true
+    _ => false
+
+// The line before which the part `p` of slot `s` is made
+// empty: the first that changes the part's value and
+// that lines leaving the slot alone follow, up to the
+// load for the update. -1 for none.
+fn holeAt(m: FModule, u: FUnit, lb: List<Int>, t: Lines, s: Int, p: SlotPart,
+          strict: Bool): Int =
+  var out = -1
+  var i = p.first - 1
+  while i >= 0
+    if namesSlot(t.ls[i], s) or not leaves(m, u, lb, t, i, s, strict) then break
+    if changes(u, t, i, s, p.path) then out = i
+    i -= 1
+  out
+
+// Whether line `i` works on the value of a part of the
+// slot in a way that may change it in place.
+fn changes(u: FUnit, t: Lines, i: Int, s: Int, path: List<Str>): Bool =
+  match t.ls[i]
+    LBind(_, _, v, _, _) =>
+      match v
+        VCall(_, _) => ()
+        VDot(_, _, _) => ()
+        VOp(w, _, _) => if w == "len" or w == "index" then return false
+        VUpdate(_, _, _) => ()
+        _ => return false
+      for a in form.valAtoms(v)
+        match a
+          AVal(n) =>
+            if isNumVal(u, n) then continue
+            match partRead(t, s, a)
+              Some(p) => if p.path == path then return true
+              None => ()
+          _ => ()
+      false
+    _ => false
+
+// Whether the lines `j` to `k`, the store, leave alone
+// what is empty in the slot's part, and the values that
+// have the empty field are read nowhere else.
+fn emptyTo(m: FModule, u: FUnit, lb: List<Int>, t: Lines, s: Int,
+           path: List<Str>, j: Int, k: Int, strict: Bool,
+           caps: Set<Int>): Bool =
+  // by value: the way from it to the empty field
+  var hole: Map<Int, List<Str>> = [:]
+  var reads = 0
+  var i = j
+  while i < k
+    let l = t.ls[i]
+    if not leaves(m, u, lb, t, i, s, strict) then return false
+    var mine = 0
+    for a in form.lineAtoms(l)
+      if holed(hole, a) then mine += 1
+    reads += mine
+    match l
+      LBind(_, v, x, _, _) =>
+        match x
+          VLoad(z) => if z == s then hole = hole with [v: path]
+          VField(r, n) =>
+            if mine > 0 then
+              let p = wayOf(hole, r)
+              if p[0] == n then
+                if p.size == 1 then return false
+                hole = hole with [v: p.drop(1)]
+          VUpdate(r, n, y) =>
+            if mine > 0 then
+              if holed(hole, y) then return false
+              let p = wayOf(hole, r)
+              if p[0] != n then hole = hole with [v: p]
+          VAtom(r) => if mine > 0 then hole = hole with [v: wayOf(hole, r)]
+          _ => if mine > 0 or namesSlot(l, s) then return false
+      _ => if namesSlot(l, s) then return false
+    i += 1
+  for a in form.lineAtoms(t.ls[k])
+    if holed(hole, a) then return false
+  var all = 0
+  for blk in u.blocks
+    for l in blk.lines
+      for a in form.lineAtoms(l)
+        if holed(hole, a) then all += 1
+  for (v, _) in hole
+    if caps.has(v) then return false
+  all == reads
+
+fn holed(hole: Map<Int, List<Str>>, a: Atom): Bool =
+  match a
+    AVal(n) => hole.has(n)
+    _ => false
+
+fn wayOf(hole: Map<Int, List<Str>>, a: Atom): List<Str> =
+  match a
+    AVal(n) => hole.get(n) orelse []
+    _ => []
+
+/// Whether the field that line `i` reads of a value may
+/// leave it empty: the value's last reader replaces the
+/// field, and the lines between read other fields of it.
+fn fieldGiven(u: FUnit, ls: List<FLine>, i: Int, ds: List<List<Int>>): Bool =
+  let (r, name) = match ls[i]
+    LBind(_, v, VField(AVal(r), name), _, _) =>
+      if v < 0 or isNumVal(u, v) or isDigit(name) then return false
+      (r, name)
+    _ => return false
+  var k = i + 1
+  while k < ls.size and k < ds.size
+    var reads = 0
+    for a in form.lineAtoms(ls[k])
+      if a == AVal(r) then reads += 1
+    if reads > 0 then
+      match ls[k]
+        LBind(_, _, VField(_, n), _, _) => if n == name then return false
+        LBind(_, _, VUpdate(AVal(x), n, _), _, _) =>
+          return x == r and reads == 1 and n == name and ds[k].has(r)
+        _ => return false
+      if ds[k].has(r) then return false
+    k += 1
+  false
