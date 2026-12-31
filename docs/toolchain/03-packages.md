@@ -2,7 +2,7 @@
 
 Code is organized on two levels. A package is the unit of distribution, versioning and grants, and it has the manifest. A module is the unit of naming and privacy inside a package.
 
-**Layout.** A directory is a module and its path is the module's name. All files in it share one private scope. There is no `module` line, so a file cannot claim a name its location does not give it. The `.sndl` extension follows the working name.
+**Layout.** A directory is a module and its path is the module's name. All files in it share one private scope. There is no `module` line, so a file cannot claim a name its location does not give it. The `.sndl` extension follows the working name. A single file is no module: `src/geo.sndl` cannot be imported as `geo`, which is the folder `src/geo/`.
 
 ```
 billing/
