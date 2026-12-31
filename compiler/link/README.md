@@ -66,6 +66,7 @@ A Linux program has these parts, each kind of memory on pages of its own:
 - An imported function is called through a stub in `.plt`, which jumps through the name's slot in `.got`. The loader fills every slot at start. Nothing is bound later.
 - A position independent program lists each address the loader must move in `.rela.dyn`. One in read-only memory stops the link.
 - `.debug_*` sections are kept and relocated. A `.symtab` names the symbols, for a debugger, unless the job's `symbols` is false.
+- `.note.gnu.build-id` has the build id: 16 bytes, a hash of the whole file as it is with zeros in their place. A debugger finds the file by it, and the `sndl` tool names itself by it.
 - Sections are not merged by content. A section of the job's own objects or of musl that nothing reaches is left out.
 
 A program for Windows leaves out what nothing reaches from the entry, in the ELF objects it takes. A COFF object is kept whole.
