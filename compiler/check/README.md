@@ -626,6 +626,7 @@ The page is that of the reference.
 | U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used; an item stored into an array while a slice of it with a name is still used | [State and borrowing][bor] |
 | U22 | a function that gives back a borrow of what it owns or made, or a name for a borrow of a value that has none | [State and borrowing][bor] |
 | U32 | a value that must be finished, still owned at a normal end of its block | [Resources][res] |
+| U33 | `close` by name of a type marked `@finish`, outside its module | [Resources][res] |
 
 ### Warnings: W
 
