@@ -226,6 +226,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-252 | `with_block.sndl` | The block form of `with`, a second provider that hides the first, and where each ends |
 | T-616 | `with_in_a_clause.sndl` | A clause that resumes keeps its own `with` after the `resume`, and gives it back at its end |
 | T-615 | `with_in_a_loop.sndl` | A `with` in the body of a loop ends with its round, also when `continue` or `break` ends the round |
+| T-2112 | `with_type_variable.sndl` | `with` installs a provider for a type variable |
 | T-693 | `yield_answered.sndl` | What a `handle` or a `for` takes says nothing about the generator around it, and a clause knows the type a function yields without `needs` |
 | T-672 | `yield_of_call.sndl` | `yield` of the result of a function whose effects are worked out keeps the element type |
 
@@ -1387,6 +1388,7 @@ Each breaks one rule, which its text names.
 | T-726 | `type_variable_bound.sndl` | A bound on a type variable |
 | T-1226 | `type_variable_in_no_parameter.sndl` | A type variable that no argument fixes is written |
 | T-1227 | `type_variable_named_type.sndl` | A type variable with the name of a type of the module |
+| T-2113 | `type_variable_not_installed.sndl` | A block that needs a type variable runs where nothing installs it |
 | T-1228 | `type_variable_not_listed.sndl` | A type variable is written before it is used |
 | T-943 | `types_before_dot.sndl` | Types written before the dot of a call on a type |
 | T-1140 | `underscore_after_prefix.sndl` | An underscore after the prefix of a number |
@@ -1422,7 +1424,7 @@ Each breaks one rule, which its text names.
 | T-237 | `with_on_given.sndl` | A `with` that tries to replace a given |
 | T-1238 | `with_owned_in_search.sndl` | A `with` that closes stands in no such block either |
 | T-1239 | `with_plain_value.sndl` | A `with` whose value is no provider |
-| T-1353 | `with_type_variable.sndl` | `with` cannot install a provider for a type variable |
+| T-1353 | `with_type_variable.sndl` | `with` for a type variable cannot install what is no effect |
 | T-1707 | `yield_borrow_kept.sndl` | `toList` over a generator that lends |
 | T-1100 | `yield_other_type.sndl` | A `yield` of a text under `needs Yield<Int>` |
 

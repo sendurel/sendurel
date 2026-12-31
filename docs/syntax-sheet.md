@@ -420,6 +420,11 @@ with Db = tx          // only the block
   save(order)
   audit(order.id)
 
+fn under<A, T>(a: A, body: {T needs A}): T
+    needs Effect<A> =
+  with A = a          // `A` stands for one
+  body()
+
 let t  = now()         // an operation
 let t2 = Clock.now()   // the full form
 
