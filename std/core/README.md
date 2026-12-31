@@ -36,6 +36,7 @@ Core is one package of several modules. Each has a page.
 | [task](docs/task.md) | `spawn`, `start`, `Task`, `Shared`, `Weak`, `greenThreads`, `threadPool`, `deterministic`, `clock` |
 | [console](docs/console.md) | `Console`, `print` |
 | [build](docs/build.md) | `build`, `embed`, `callSite`, `Site`, `Annotated`, `TestInfo` |
+| [cpu](docs/cpu.md) | `cpu.has`, `CpuFeature`: what the processor can do |
 | [codec](docs/codec.md) | `Codec`, `CodecKey`, `Plain`, `DecodeError` |
 
 ## How to read a declaration

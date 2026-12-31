@@ -1061,6 +1061,21 @@ extern "sysv64"
       mov eax, dword ptr [rax + rdi*4]
       ret
       """, t: table(squares))
+
+// it needs a feature of the processor
+@cpu(Crc32c)
+extern "sysv64"
+  fn step(c: U32, w: U64): U32 =
+    asm(stepText())
+
+let c2 = if cpu.has(Crc32c) then
+    unsafe step(c, w)
+  else plainStep(c, w)
+
+// the default, and a version for a target
+fn turn(x: U32): U32 = plain(x)
+@when(build.target.arch == Arm64)
+fn turn(x: U32): U32 = unsafe rev(x)
 ```
 
 A value in a type:
