@@ -277,6 +277,44 @@ let c =
   config.combineOver(base, sources, kebab)
 ```
 
+## Items of a list
+
+A part of a key that is a number names an item, from 0.
+
+```
+APP_SERVERS__0__NAME=alpha
+APP_SERVERS__1__NAME=beta
+--set servers.0.port=8080
+```
+
+With a list from an earlier source, the item with that number changes, and a number past the end adds one. With no list, the numbers make one in their order. Numbers go up to 9999.
+
+## Hidden settings
+
+```
+data App = (key: Hidden)
+  derives Codec, Show
+```
+
+A `Hidden` field reads as a text and shows as `(hidden)`. `reveal(app.key)` gives the text. `settings` and `unknown` give values as they are, so leave secrets out of what they list.
+
+## Watching a file
+
+```
+pub fn watch(p: Path,
+    every: Duration = 2.sec,
+    format: Option<Format> = None)
+    needs Fs, Async,
+      Yield<Result<Source, Problem>>
+
+for r in watch(path("app.toml"))
+  match r
+    Ok(source) => apply(source)
+    Err(problem) => warn("{problem}")
+```
+
+`watch` gives the file as it is, and again after each change of its text. It looks every `every`. It does not return: leave the loop, or cancel the task.
+
 ## In a test
 
 A test gives its own `Env` and `Fs`, or makes a source with `text` or `assignments`.
@@ -290,10 +328,8 @@ let s = config.text(
 
 ## What it does not do
 
-- A file is read once. A change of it later is not seen.
 - A name that `@alias` gives is another key. A file with the old name does not win over a default under the new one.
-- A list cannot be set item by item, and an item of a list in a variable cannot hold a comma.
-- Secrets are not handled apart.
+- An item of a list that is written as one text, `a, b`, cannot hold a comma.
 
 ## Prelude
 
