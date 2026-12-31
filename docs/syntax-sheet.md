@@ -349,7 +349,7 @@ xs.reverse        // pure: no parentheses
 counter.next()    // changes state
 
 xs.map(x => x * 2)
-pairs.map(((a, b)) => a + b)
+pairs.map((a, b) => a + b)     // each pair
 
 retry(3) { fetch(url) }
 
