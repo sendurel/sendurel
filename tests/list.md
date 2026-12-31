@@ -64,6 +64,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-664 | `called_block.sndl` | An exit in a block that is called where it stands, also as a branch of `par`, and the kind of a deadlock |
 | T-088 | `cancel_cleanup.sndl` | A canceled task still runs its use cleanup |
 | T-267 | `channel_close.sndl` | A channel closed by its producer, walked with `for`, and `tryReceive` |
+| T-1607 | `channel_unique.sndl` | A channel carries unique values: each goes to one task, and `select` moves an item only in the arm that wins |
 | T-087 | `channels.sndl` | A producer and a consumer over a channel |
 | T-1245 | `close_while_waiting.sndl` | A channel that closes while a task waits on it |
 | T-1246 | `end_of_branches.sndl` | How `par`, `race` and a cancel end |
@@ -991,6 +992,9 @@ Each breaks one rule, which its text names.
 | T-761 | `cases_row_type.sndl` | A row that does not fit the parameters |
 | T-764 | `cases_rows_and_from.sndl` | Rows and `from:` in one `@cases` |
 | T-1115 | `change_of_let.sndl` | A dot call that changes its receiver, on a `let` |
+| T-1612 | `channel_item_moved.sndl` | An item is moved by `send` |
+| T-1613 | `channel_of_pinned.sndl` | A channel carries no pinned value |
+| T-1615 | `channel_try_send_unique.sndl` | `trySend` takes a plain item, which it can leave with the sender |
 | T-812 | `choose_in_a_for.sndl` | A `choose` in the body of a `for` over a generator that waits with a `use` pending |
 | T-1163 | `cint_for_int.sndl` | `CInt` and `Int` are two types |
 | T-856 | `clause_gives_fn_over_state.sndl` | A clause gives a plain function over the `var` of its object |
