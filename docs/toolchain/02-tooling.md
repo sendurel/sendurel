@@ -68,7 +68,9 @@ The first `sndl eval` on a machine keeps the core library ready in the cache: it
 **Shared behavior**
 
 - `check`, `build`, `test` and `clean` work on one package or on a whole workspace. `run` and `eval` take one package, and `add` works on the package of the working folder.
-- The exit codes are the same for every command, for build pipelines and for agents. An option `--json` on every command is planned.
+- The exit codes are the same for every command, for build pipelines and for agents.
+- `check`, `build`, `fmt`, `pack`, `config` and `version` take `--json`. "Results as JSON" says what they write.
+- `check` of a package reads its `tests/` too, as `test` does.
 - An option that a command does not take, one with no value, and one word more than it takes are wrong use, and nothing is done. For an option it does not have, the message names the one that is close to it, or lists those it takes.
 - A message has the form `file:line:col: text [code]`. A line below it that starts with two spaces belongs to it. It gives another place, as `first declared here  file:line:col`, or a step of a chain of calls.
 - `sndl help` prints the commands and the options, and so does `--help` after a command.
@@ -93,14 +95,42 @@ toolchain = "1.4"
 
 Else `run` and `eval` end with the exit code of the program.
 
+**Results as JSON**
+
+With `--json` a command writes its result to standard output as one object on one line. Exit codes do not change. What stops a command before it has a result, such as a package that is not found, is still words on standard error.
+
+```
+$ sndl check --json
+{"errors":1,"messages":[...],
+  "ok":false,"target":".","warnings":0}
+```
+
+| Command | Fields |
+| --- | --- |
+| `check` | `target`, `ok`, `errors`, `warnings`, `messages` |
+| `build` | `target`, `ok`, `messages`, and `program` and `notices` when they are made |
+| `fmt` | `changed`, `failed`: lists of files |
+| `pack` | `archive`, `hash`, `effects`, `grants` |
+| `config` | a field for each key, with `value` and `source` |
+| `version` | `version`, `commit`, `target` |
+
+- A message has `severity` and `text`, and `rule`, `file`, `line` and `column` when it has them.
+- A workspace gives one line for each package.
+- The format may change with any release until version 1.0.
+
 **The layout**
 
-`sndl fmt` puts the source files of a package, or the files it is given, in the one layout, and prints the name of each file it changed. `sndl fmt --check` changes nothing: it prints the files that would change and exits with 1 when there is one.
+`sndl fmt` puts the source files of a package, or the files it is given, in the one layout, and prints the name of each file it changed.
+
+`sndl fmt --check` changes nothing. It prints each file that would change, then the lines that would, as a unified diff, and exits with 1 when there is one.
+
+`sndl fmt -` reads the standard input and writes the text in the layout to standard output, for an editor. It takes the text for a file of the working folder. With `--check` it shows the diff.
 
 ```
 sndl fmt
 sndl fmt src/app/main.sndl
 sndl fmt --check
+sndl fmt - < main.sndl
 ```
 
 It enforces no line width and does not rewrap lines: where a long line breaks is the author's choice. It decides how far in each line starts, and the blanks inside a line.
