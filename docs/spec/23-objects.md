@@ -324,7 +324,15 @@ let post = draft
 ```
 
 - It is the rule of a dot call on a function whose first parameter is owned: the call moves its receiver.
-- The clause may return `self`, or give it to another function.
+- The clause names `self` too, and may return it or give it to another function. A clause that leaves `self` out is a compile error.
+- `..inner` does not forward such an observation, since it would leave the wrapper without its inner object. The wrapper writes the clause.
+
+```
+fn draft(lines: List<Str>): Draft =
+  .add(self, line) =>
+    draft(lines + [line])
+  .publish(self) => Post(lines)
+```
 
 ## Identity
 

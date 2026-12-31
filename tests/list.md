@@ -570,6 +570,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1344 | `shift_literal.sndl` | A literal that is shifted takes the type written for the result |
 | T-1021 | `size_of_objects.sndl` | Size and isEmpty of a list of unique objects only read it |
 | T-014 | `stateful_object.sndl` | An account object with a captured var and an exit |
+| T-1409 | `takes_object_over.sndl` | Observations that take the object over: they give it back, turn it into another one, or end it |
 | T-1125 | `wrapper_uses_inner.sndl` | A wrapper that calls the object it forwards to |
 | T-1341 | `yield_empty.sndl` | `needs Yield<T>` says the type of a yield that does not |
 
@@ -1126,6 +1127,7 @@ Each breaks one rule, which its text names.
 | T-1019 | `number_in_branch_range.sndl` | A number in a branch does not fit the type the place asks for |
 | T-1020 | `number_past_int.sndl` | A number with no other type is an `Int`, and must fit it |
 | T-567 | `number_type_called.sndl` | A number type called as a function |
+| T-1406 | `object_taken_over_used.sndl` | An observation that names `self` moves its object |
 | T-344 | `obsolete_error/` | A use of a declaration marked obsolete with error: true |
 | T-1145 | `obsolete_type_error/` | A use of a type marked obsolete with `error: true` |
 | T-1143 | `omit_no_option.sndl` | `@omit` on a field that is no `Option` |
