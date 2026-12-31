@@ -216,7 +216,7 @@ pub fn step<..R>(name: Str,
 ```
 
 - A scenario with an order is one test with steps. Tests do not depend on each other.
-- A failure inside a step ends the test. Its trace has the line of the step, and the report does not have the name of the step yet.
+- A failure inside a step ends the test, and the report names the step: the innermost one the `bug` was in.
 
 ```
 test "checkout" {
