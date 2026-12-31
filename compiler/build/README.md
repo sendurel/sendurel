@@ -315,6 +315,25 @@ pub fn surfaceHash(
 The forms of core do not depend on the program,
 since core is the first module of every table.
 
+A program itself is kept there as well, after a
+start that found no message:
+
+```
+pub fn keptProgram(o: Options)
+    : Option<eval.Compiled> needs Fs, Clock
+pub fn keepProgram(o: Options,
+    p: OnMachine, ct: eval.Compiled)
+    needs Fs, Clock
+```
+
+- The entry has the forms of the program after
+  compile time, with the units alone that a run of
+  `main` can reach (`eval.shaken`), and the files
+  and folders the check read. While none of those
+  changed, the next start checks and lowers
+  nothing.
+- A program whose files call `embed` has no entry.
+
 ## The name of the compiler
 
 Every key holds a hash that names the compiler.
