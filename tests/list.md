@@ -1042,6 +1042,19 @@ Each breaks one rule, which its text names.
 | T-583 | `codec_tag_field.sndl` | A case with a field written as the key of `@tag` |
 | T-581 | `codec_tag_record.sndl` | `@tag` on a record |
 | T-582 | `codec_tag_unnamed.sndl` | `@tag` with one key on a case whose field has no name |
+| T-2700 | `comptime_bug.sndl` | A bug that leaves a `comptime` block |
+| T-2701 | `comptime_callback.sndl` | A `comptime` block that asks for the address C would call |
+| T-2702 | `comptime_cycle.sndl` | A `comptime` block that needs its own value |
+| T-2703 | `comptime_exit.sndl` | An exit that leaves a `comptime` block |
+| T-2704 | `comptime_limit.sndl` | A `comptime` block that never ends |
+| T-2705 | `comptime_parts.sndl` | A value of more parts than `@limit(parts:)` allows |
+| T-2706 | `comptime_random.sndl` | A `comptime` block that draws a random number |
+| T-2710 | `comptime_refinement.sndl` | Constants of a refinement, computed or not, that do not fit, and one with no value |
+| T-2712 | `comptime_shape_two.sndl` | A `comptime` block that reads the shape of two types, or of a type that is not there |
+| T-2707 | `comptime_shared.sndl` | A `comptime` value that holds a `Shared` cell |
+| T-2708 | `comptime_steps.sndl` | A block that passes the steps of `@limit(steps:)` |
+| T-2709 | `comptime_system.sndl` | A `comptime` block that prints |
+| T-2711 | `comptime_two_when.sndl` | Two declarations under `@when` that both hold for the build |
 | T-1164 | `const_case_mixed.sndl` | A case in a type makes two types |
 | T-1165 | `const_default_of_field.sndl` | The default of a field does not see a `const` |
 | T-891 | `copy_in_list_no_handler.sndl` | A function gives back one of the kept continuations of a list, and it is resumed with no handler of its effect around |
