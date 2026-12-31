@@ -174,6 +174,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-444 | `cleanup_served.sndl` | Operations in the cleanups of a block its clause left: served, not served, and the bug caught inside the block |
 | T-650 | `dropped_cleanup.sndl` | The cleanups of a dropped continuation perform operations: the handlers around the code that drops it take them |
 | T-270 | `effect_operations.sndl` | An effect declared in the file, its operations called bare and in the full form |
+| T-2111 | `effect_with_rest.sndl` | An effect with a rest variable is installed |
 | T-669 | `exit_around_resume.sndl` | An exit of the handled block is an exit of the `resume` call: an `on` or an `orelse` around it takes it |
 | T-606 | `exit_past_clause.sndl` | An exit that leaves a handled block runs the cleanups of the clauses that wait in `resume` |
 | T-614 | `exit_past_provider.sndl` | An exit that a call passes on leaves a `with`, whose provider is no longer in force and is freed |
