@@ -1,0 +1,261 @@
+// std/compress/src/compress/zstd/tables.sndl
+// The two codes of Zstandard (RFC 8878, chapter
+// 4): the tables that decode them, and how a
+// block describes them.
+//
+// A row of an FSE table is one number: the
+// symbol from bit 16, how many bits lead to the
+// next state from bit 12, and the first of
+// those states below. A row of a Huffman table
+// is the length of the code from bit 8 and the
+// byte below.
+
+import std/compress { CompressError }
+
+// The tables a block leaves to the next one of
+// its frame. `state` has the numbers beside
+// them, at the places below.
+unique data Tables = (
+  huff: Array<U16>,
+  lits: Array<Int>,
+  offs: Array<Int>,
+  lens: Array<Int>,
+  state: Array<Int>,
+)
+
+// the longest Huffman code, 0 for no table
+let huffBits = 0
+// the logs of the sizes of the three FSE
+// tables, -1 for no table
+let litsLog = 1
+let offsLog = 2
+let lensLog = 3
+// the three offsets that were used last
+let recent = 4
+let stateSize = 7
+
+fn newTables(): Tables =
+  Tables(Array<U16>(2048), Array<Int>(512),
+    Array<Int>(256), Array<Int>(512),
+    Array<Int>(stateSize))
+
+// what a frame starts with
+fn reset(t: &Tables) =
+  t.state[huffBits] = 0
+  t.state[litsLog] = -1
+  t.state[offsLog] = -1
+  t.state[lensLog] = -1
+  t.state[recent] = 1
+  t.state[recent + 1] = 4
+  t.state[recent + 2] = 8
+
+// the place of the highest bit that is set
+fn topBit(x: Int): Int =
+  var n = -1
+  var y = x
+  while y > 0
+    y = y >> 1
+    n += 1
+  n
+
+// up to 16 bits at a place counted in bits, low
+// bit first. Past `end` they are 0
+fn bitsAt(b: &[U8], bit: Int, n: Int,
+          end: Int): Int =
+  let i = bit >> 3
+  var x = 0
+  for k in 0..3
+    if i + k < end then
+      x = x | (b[i + k].toInt << (8 * k))
+  (x >> (bit & 7)) & ((1 << n) - 1)
+
+// Reads how likely each symbol is: `probs` gets
+// a number for each symbol up to `maxSymbol`,
+// -1 for "less than 1". It gives the log of the
+// table's size and the place after the text.
+fn readProbs(b: &[U8], start: Int, end: Int,
+             maxSymbol: Int, maxLog: Int,
+             probs: &[Int]): (Int, Int)
+    | bad: CompressError =
+  probs.fill(0)
+  if start >= end then
+    exit bad(Corrupt("a table that is cut short"))
+  let log = (b[start].toInt & 15) + 5
+  if log > maxLog then
+    exit bad(Corrupt("a table that is too large"))
+  var bit = start * 8 + 4
+  var left = 1 << log
+  var symbol = 0
+  var used = 0
+  while left > 0
+    if symbol > maxSymbol then
+      exit bad(Corrupt("a table with a symbol that does not exist"))
+    // a number up to left + 1. The small ones
+    // take one bit less
+    let most = left + 1
+    let n = topBit(most) + 1
+    let short = (1 << n) - 1 - most
+    let v = bitsAt(b, bit, n, end)
+    let low = v & ((1 << (n - 1)) - 1)
+    var value = low
+    if low < short then bit += n - 1
+    else
+      bit += n
+      value = if v > low then v - short else v
+    let p = value - 1
+    probs[symbol] = p
+    symbol += 1
+    if p != 0 then
+      used += 1
+      left -= if p < 0 then 1 else p
+    else
+      // how many more symbols never come
+      loop
+        let more = bitsAt(b, bit, 2, end)
+        bit += 2
+        symbol += more
+        if more != 3 or symbol > maxSymbol then break
+  if bit > end * 8 then
+    exit bad(Corrupt("a table that is cut short"))
+  if used < 2 then
+    exit bad(Corrupt("a table with one symbol"))
+  (log, (bit + 7) >> 3)
+
+// Builds the rows of an FSE table of
+// `1 << log` states.
+fn buildRows(probs: &[Int], symbols: Int,
+             log: Int, rows: &[Int]) =
+  let size = 1 << log
+  // how many states each symbol has had
+  var next = Array<Int>(symbols)
+  var high = size
+  for s in 0..symbols
+    let p = probs[s]
+    if p < 0 then
+      high -= 1
+      rows[high] = s
+      next[s] = 1
+    else next[s] = p
+  let step = (size >> 1) + (size >> 3) + 3
+  var at = 0
+  for s in 0..symbols
+    for k in 0..probs[s]
+      rows[at] = s
+      at = (at + step) & (size - 1)
+      while at >= high
+        at = (at + step) & (size - 1)
+  for i in 0..size
+    let s = rows[i]
+    let x = next[s]
+    next[s] = x + 1
+    let bits = log - topBit(x)
+    rows[i] = (s << 16) | (bits << 12)
+      | ((x << bits) - size)
+
+// Reads the description of a Huffman code into
+// the table, and gives the place after it.
+fn readHuffman(t: &Tables, b: &[U8],
+               start: Int, end: Int): Int
+    | bad: CompressError =
+  if start >= end then
+    exit bad(Corrupt("a Huffman code that is cut short"))
+  let head = b[start].toInt
+  var weights = Array<Int>(256)
+  var count = 0
+  var after = 0
+  if head >= 128 then
+    // four bits for each
+    count = head - 127
+    after = start + 1 + (count + 1) / 2
+    if after > end then
+      exit bad(Corrupt("a Huffman code that is cut short"))
+    for i in 0..count
+      let two = b[start + 1 + (i >> 1)].toInt
+      weights[i] =
+        if i & 1 == 0 then two >> 4 else two & 15
+  else
+    after = start + 1 + head
+    if after > end then
+      exit bad(Corrupt("a Huffman code that is cut short"))
+    count = fseWeights(b, start + 1, after, &weights)
+  // the weight of the last byte is what is
+  // missing to a power of two
+  var total = 0
+  var ones = 0
+  for i in 0..count
+    let w = weights[i]
+    if w > 11 then
+      exit bad(Corrupt("a Huffman code that is too long"))
+    if w == 1 then ones += 1
+    if w > 0 then total += 1 << (w - 1)
+  if total == 0 then
+    exit bad(Corrupt("a Huffman code with no symbols"))
+  let bits = topBit(total) + 1
+  if bits > 11 then
+    exit bad(Corrupt("a Huffman code that is too long"))
+  let missing = (1 << bits) - total
+  let last = topBit(missing) + 1
+  if missing != 1 << (last - 1) then
+    exit bad(Corrupt("a Huffman code that is not complete"))
+  weights[count] = last
+  count += 1
+  if last == 1 then ones += 1
+  if ones == 0 then
+    exit bad(Corrupt("a Huffman code that is not complete"))
+  // the codes stand in the order of the
+  // weights, the low weights first
+  var place = Array<Int>(13)
+  for i in 0..count
+    let w = weights[i]
+    if w > 0 then
+      place[w + 1] = place[w + 1] + (1 << (w - 1))
+  for w in 1..13
+    place[w] = place[w] + place[w - 1]
+  for i in 0..count
+    let w = weights[i]
+    if w > 0 then
+      let from = place[w]
+      let to = from + (1 << (w - 1))
+      place[w] = to
+      fill(&t.huff[from..to],
+        (((bits + 1 - w) << 8) | i).toU16)
+  t.state[huffBits] = bits
+  after
+
+// The weights of a Huffman code, packed with an
+// FSE code of their own. Two states take turns.
+fn fseWeights(b: &[U8], start: Int, end: Int,
+              weights: &[Int]): Int
+    | bad: CompressError =
+  var probs = Array<Int>(12)
+  let (log, from) =
+    readProbs(b, start, end, 11, 6, &probs)
+  var rows = Array<Int>(64)
+  buildRows(&probs, 12, log, &rows)
+  if from >= end or b[end - 1].toInt == 0 then
+    exit bad(Corrupt("packed bits with no end mark"))
+  // the bits are read from the end down to
+  // `low`
+  let low = from * 8
+  var bit = (end - 1) * 8 + topBit(b[end - 1].toInt)
+  if bit - low < 2 * log then
+    exit bad(Corrupt("a Huffman code that is cut short"))
+  bit -= log
+  var one = bitsAt(b, bit, log, end)
+  bit -= log
+  var two = bitsAt(b, bit, log, end)
+  var count = 0
+  loop
+    if count >= 254 then
+      exit bad(Corrupt("a Huffman code of too many symbols"))
+    let row = rows[one]
+    weights[count] = row >> 16
+    count += 1
+    let n = (row >> 12) & 15
+    if n > bit - low then
+      weights[count] = rows[two] >> 16
+      return count + 1
+    bit -= n
+    // the states change places
+    one = two
+    two = (row & 0xFFF) + bitsAt(b, bit, n, end)

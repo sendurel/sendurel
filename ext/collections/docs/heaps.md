@@ -190,7 +190,7 @@ pub fn remove<T>(h: !IndexedHeap<T>,
     id: Int): T | none
 pub fn get<T>(h: IndexedHeap<T>, id: Int)
     : T | none
-pub fn hasKey<T>(h: IndexedHeap<T>, id: Int)
+pub fn contains<T>(h: IndexedHeap<T>, id: Int)
     : Bool
 ```
 

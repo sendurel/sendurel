@@ -1,0 +1,231 @@
+// std/compress/src/compress/zstd/frame.sndl
+// Frames of Zstandard data (RFC 8878, section
+// 3.1): what stands around the blocks, and what
+// is kept from one block to the next.
+
+import std/compress {
+  CompressError, Unpacker }
+import std/io { IoError, Reader }
+
+let frameMark = 0xFD2FB528
+// 16 marks of a frame to pass over, which
+// differ in the low four bits
+let skipMark = 0x184D2A50
+
+// the most bytes of one block
+let blockSize = 131072
+
+// the steps of the object
+let atStart = 0  // before a frame, or the end
+let atBlock = 1
+let atEnd = 2
+
+// moves n bytes from a place to the start
+fn toFront(out: &[U8], from: Int, n: Int) =
+  copyFrom(out, &out[from..from + n])
+
+// An unpacker of Zstandard data. After a read
+// took `io` or `bad`, every later one takes the
+// same.
+fn unpacker(src: Reader, limit: Int): Unpacker =
+  // the input
+  var buf = Array<U8>(0)
+  var bufPos = 0
+  var block = Array<U8>(blockSize)
+  // The last bytes that were unpacked, for the
+  // blocks after them: `outPos` of them. It
+  // starts small and grows, since a frame may
+  // ask for a large window and hold little.
+  var out = Array<U8>(2 * blockSize)
+  var outPos = 0
+  var ready = b""
+  var readyPos = 0
+  // the frame
+  var mode = atStart
+  var frames = 0
+  var made = 0     // bytes, of all frames
+  var frameAt = 0  // of them before this one
+  var window = 0
+  var content = -1  // its size, -1 for unknown
+  var checked = false
+  var sum = check64()
+  let tables = newTables()
+  var lits = Array<U8>(blockSize)
+  // why it stopped: the state is then half
+  // read, so no byte may come after it
+  var broken: Option<CompressError> = None
+  var failed: Option<IoError> = None
+
+  // whether a byte waits: false at the end of
+  // the source
+  fn more(): Bool | io: IoError =
+    while bufPos == buf.size
+      let next = src.read(65536)
+        on end => return false
+      buf = next.toArray
+      bufPos = 0
+    true
+
+  // the next n bytes, to the start of `block`
+  fn take(n: Int)
+      | io: IoError | bad: CompressError =
+    var at = 0
+    while at < n
+      if not more() then exit bad(Truncated)
+      let waits = buf.size - bufPos
+      let k = if waits < n - at then waits else n - at
+      copyFrom(&block[at..at + k],
+        &buf[bufPos..bufPos + k])
+      at += k
+      bufPos += k
+
+  // a number of n bytes, the low byte first
+  fn number(n: Int): Int
+      | io: IoError | bad: CompressError =
+    take(n)
+    var x = 0
+    for i in 0..n
+      x = x | (block[i].toInt << (8 * i))
+    x
+
+  fn skip(n: Int)
+      | io: IoError | bad: CompressError =
+    var left = n
+    while left > 0
+      if not more() then exit bad(Truncated)
+      let waits = buf.size - bufPos
+      let k = if waits < left then waits else left
+      left -= k
+      bufPos += k
+
+  fn header()
+      | io: IoError | bad: CompressError =
+    if frames > 0 and not more() then
+      mode = atEnd
+      return
+    let mark = number(4)
+    frames += 1
+    if mark & 0xFFFFFFF0 == skipMark then
+      skip(number(4))
+      return
+    if mark != frameMark then
+      exit bad(Corrupt(
+        if frames == 1 then "not Zstandard data"
+        else "bytes after the last Zstandard frame"))
+    let flags = number(1)
+    if flags & 8 != 0 then
+      exit bad(Corrupt("a Zstandard flag that does not exist"))
+    checked = flags & 4 != 0
+    let single = flags & 32 != 0
+    window = 0
+    if not single then
+      let w = number(1)
+      let whole = 1 << (10 + (w >> 3))
+      window = whole + (whole >> 3) * (w & 7)
+    let idSize = [0, 1, 2, 4][flags & 3]
+    if number(idSize) != 0 then
+      exit bad(Corrupt("Zstandard data that needs a dictionary"))
+    let sizeKind = flags >> 6
+    content = -1
+    if single or sizeKind > 0 then
+      content = number(1 << sizeKind)
+      if sizeKind == 1 then content += 256
+      // -1 and -2 are no sizes. Any other
+      // below zero is one of 63 bits or more
+      if content == -1 or content == -2 then
+        exit bad(Corrupt("a size that is no size"))
+      if content < 0 or content > limit - made then
+        exit bad(TooLarge(limit))
+      if single then window = content
+    if window > maxWindow then
+      exit bad(Corrupt("a window of more than 128 MiB"))
+    frameAt = made
+    outPos = 0
+    reset(&tables)
+    if checked then sum = check64()
+    mode = atBlock
+
+  // makes room for one more block in `out`
+  fn room() =
+    if out.size - outPos >= blockSize then return
+    // what is kept beside the window makes it
+    // rare that the window is moved
+    let spare = window >> 2
+    let whole = window + blockSize
+      + (if spare > blockSize then spare else blockSize)
+    if out.size < whole then
+      let twice = 2 * out.size
+      var next = Array<U8>(
+        if twice < whole then twice else whole)
+      next.copyFrom(&out[0..outPos])
+      out = next
+      if out.size - outPos >= blockSize then return
+    // here outPos is above the window
+    toFront(&out, outPos - window, window)
+    outPos = window
+
+  fn oneBlock()
+      | io: IoError | bad: CompressError =
+    let head = number(3)
+    let kind = (head >> 1) & 3
+    let size = head >> 3
+    let most =
+      if window < blockSize then window else blockSize
+    if kind == 3 then
+      exit bad(Corrupt("a block of a kind that does not exist"))
+    if size > most or (kind == 1 and most == 0) then
+      exit bad(Corrupt("a block that is too large"))
+    room()
+    take(if kind == 1 then 1 else size)
+    let from = outPos
+    if kind == 0 then
+      copyFrom(&out[from..], &block[0..size])
+      outPos = from + size
+    else if kind == 1 then
+      fill(&out[from..from + size], block[0])
+      outPos = from + size
+    else
+      outPos = unpackBlock(&tables, &block, size,
+        &lits, &out, from, most, from, window)
+    made += outPos - from
+    if made > limit then exit bad(TooLarge(limit))
+    if content >= 0 and made - frameAt > content then
+      exit bad(Corrupt("a frame larger than its size"))
+    if checked then sum.add(&out[from..outPos])
+    ready = toBytes(&out[from..outPos])
+    readyPos = 0
+    if head & 1 == 1 then
+      if content >= 0 and made - frameAt != content then
+        exit bad(Corrupt("a frame smaller than its size"))
+      if checked then
+        let want = number(4)
+        if sum.sum() != want then
+          exit bad(Checksum)
+      mode = atStart
+
+  fn step()
+      | io: IoError | bad: CompressError =
+    if mode == atStart then header()
+    else oneBlock()
+
+  .read(max) =>
+    if max <= 0 then
+      bug("read needs a count above zero, not {max}")
+    if broken is Some(e) then exit bad(e)
+    if failed is Some(e) then exit io(e)
+    while (readyPos == ready.size
+        and mode != atEnd)
+      step()
+        on bad(e) =>
+          broken = Some(e)
+          exit bad(e)
+        on io(e) =>
+          failed = Some(e)
+          exit io(e)
+    if readyPos == ready.size then exit end
+    let n =
+      if ready.size - readyPos < max
+          then ready.size - readyPos else max
+    let chunk = ready[readyPos..readyPos + n]
+    readyPos += n
+    chunk

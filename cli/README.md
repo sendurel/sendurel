@@ -125,7 +125,7 @@ cd sendurel-0.1.0
 
 `cli/scripts/check-archives.sh` checks `sndl pack` and dependencies by the file of an archive. It needs python3, and no network.
 
-`cli/scripts/check-ext.sh` checks the extended packages on a toolchain it makes with two of them: the line with a version alone, the messages, `sndl add ext/<name>`, the notice, and the same bytes wherever the toolchain is.
+`cli/scripts/check-ext.sh` checks the extended packages on a toolchain it makes with two of them: the line with a version alone, the messages, `sndl add ext/<name>`, the notice, a version taken from the workspace, and the same bytes wherever the toolchain is.
 
 `cli/scripts/check-ready.sh` checks the ready-built files: that they are used on every target and after the toolchain has moved, that nothing stale or damaged is, and that the program always has the same bytes.
 

@@ -24,7 +24,7 @@ All seven have the same functions, but `SkipList` has no `popLast` and no `depth
 
 - `Xxx.empty()`, `xs.toXxx`: a new map. `BTreeMap.empty(degree)` and `BPlusMap.empty(degree)` take a minimum degree, 16 when left out, a `bug` below 2. `TreapMap.empty(seed)` takes the seed of its priorities, and `SkipList.empty(seed)` that of its heights.
 - `put`, `remove`, `m[k] = v`: the changed map, in place when it has one owner. `m .= put(k, v)`.
-- `get` (exit `none`), `hasKey`, `m[k]` (a `bug` when missing).
+- `get` (exit `none`), `contains`, `m[k]` (a `bug` when missing).
 - `first`, `last` (exit `empty`), `floor`, `ceiling` (exit `none`): pairs at the ends and next to a key.
 - `between(lo, hi)`: the pairs from `lo` to before `hi`, as a list.
 - `popFirst`, `popLast`: in-out, take a pair out (exit `empty`).
@@ -34,7 +34,7 @@ All seven have the same functions, but `SkipList` has no `popLast` and no `depth
 What is special:
 
 - `TreapMap`: `m.split(k)` gives the pairs before `k` and the others; `a.union(b)` has the pairs of both: a key of both stays as it is in `a` and gets the value of `b`. The same calls give the same tree in every run. Keys that a stranger chooses need a seed that the stranger cannot know.
-- `SplayMap`: a lookup changes the tree, so `get`, `hasKey`, `first`, `last`, `floor` and `ceiling` take the map in-out, and it has to be a `var`. `m[k]`, `between` and a walk leave the tree as it is. A removed key is held until its place is used again. A lookup in a map with two holders copies it.
+- `SplayMap`: a lookup changes the tree, so `get`, `contains`, `first`, `last`, `floor` and `ceiling` take the map in-out, and it has to be a `var`. `m[k]`, `between` and a walk leave the tree as it is. A removed key is held until its place is used again. A lookup in a map with two holders copies it.
 
 ```
 var m = SplayMap.empty<Int, Str>()

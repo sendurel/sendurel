@@ -7,7 +7,8 @@ Packing and unpacking bytes. It is written in Sendurel and calls no C library.
 | `compress.flate` | Deflate, the packing inside zip, gzip and zlib (RFC 1951) |
 | `compress.gzip` | A `.gz` file (RFC 1952) |
 | `compress.zlib` | Deflate with two bytes before and a check after (RFC 1950) |
-| `compress` | What the three share |
+| `compress.zstd` | Zstandard, a `.zst` file (RFC 8878). It is read, not written |
+| `compress` | What they share |
 
 ```
 import std/compress.gzip as gzip
@@ -109,7 +110,7 @@ pub fn readAll(u: &Unpacker): Bytes
 pub fn text(e: CompressError): Str
 ```
 
-Each of the three modules has `reader` and `writer`.
+Each module has `reader`, and each but `zstd` has `writer`.
 
 - An `Unpacker` reads as a `Reader` does, with one more exit, `bad`.
 - After a read took `io` or `bad`, a later one takes an exit again. It never gives more bytes, or `end`.
@@ -129,6 +130,28 @@ fn save(log: Path, lines: List<Str>)
   out.finish()
 ```
 
+## Zstandard
+
+```
+import std/compress.zstd as zstd
+
+let back = zstd.unpack(small)
+  on bad(e) => return broken(e)
+```
+
+`zstd` has `unpack`, `reader` and `method`. It only reads: nothing here packs to Zstandard.
+
+- Frames that follow one another give their bytes one after the other. A skippable frame gives none. Other bytes after the last frame are `Corrupt`.
+- The check of a frame is verified when the frame has one.
+- A frame that says its size, and says more than the limit, takes `TooLarge` before any of it is unpacked.
+- Data that needs a dictionary is `Corrupt`.
+
+**The window.** A part of the data may repeat bytes from far back, so the unpacker holds the last ones it gave. A frame says how many it needs, its window. A window above `zstd.maxWindow`, 128 MiB, is `Corrupt`: it is the most the tool `zstd` reads too, unless it is told otherwise. Memory is taken as the bytes come, so a small file that asks for a large window does not get it.
+
+```
+pub let maxWindow: Int   // compress.zstd
+```
+
 ## A method
 
 A container such as zip names the packing of an entry by a number. Each algorithm gives itself as a value, and the container is handed the methods it may use.
@@ -143,10 +166,12 @@ pub data Method = (
 
 pub let stored: Method   // compress
 pub let method: Method   // compress.flate
+pub let method: Method   // compress.zstd
 ```
 
-- `id` is the number in a zip archive: 0 for `compress.stored`, which keeps the bytes as they are, and 8 for `flate.method`.
+- `id` is the number in a zip archive: 0 for `compress.stored`, which keeps the bytes as they are, 8 for `flate.method`, and 93 for `zstd.method`.
 - `unpack` takes the limit as its second argument.
+- `zstd.method` only unpacks. What its packer is given takes `io` with `Invalid`.
 - A package outside `std` adds an algorithm by giving a `Method`.
 
 ## The parts of a frame

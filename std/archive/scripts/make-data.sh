@@ -3,7 +3,8 @@
 # Makes the archives under data/ that the tests
 # read: each by a usual tool, so that the tests
 # show that this package reads what others write.
-# Needs zip (Info-ZIP), GNU tar, gzip and python3.
+# Needs zip (Info-ZIP), GNU tar, gzip, zstd and
+# python3, 3.14 or later: PY names another one.
 # Run from std/archive. The files are committed;
 # run it again only to change them.
 set -e
@@ -41,6 +42,24 @@ tar --format=pax -b 1 --owner=0 --group=0 \
 # tar and gzip together
 tar --format=gnu -b 1 --owner=0 --group=0 \
   -cf - hello.txt dir | gzip -n -9 > "$D/tree.tar.gz"
+# tar and zstd together, and a zip archive whose
+# entries are packed with Zstandard, a link too
+tar --format=gnu -b 1 --owner=0 --group=0 \
+  -cf - hello.txt dir | zstd -q -19 --check \
+  > "$D/tree.tar.zst"
+"${PY:-python3}" - "$D" <<'EOF'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1] + '/zstd.zip', 'w',
+                    zipfile.ZIP_ZSTANDARD)
+z.writestr('note.txt', 'from python\n' * 20)
+z.writestr('sub/empty', '')
+link = zipfile.ZipInfo('link')
+link.create_system = 3
+link.external_attr = 0o120777 << 16
+link.compress_type = zipfile.ZIP_ZSTANDARD
+z.writestr(link, 'note.txt')
+z.close()
+EOF
 # Python's zipfile, and names that leave the
 # folder
 python3 - "$D" <<'PY'

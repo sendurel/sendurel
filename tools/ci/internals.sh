@@ -116,6 +116,7 @@ if in_part run; then
   run eval-secret sh compiler/eval/scripts/check-secret.sh
   run eval-hash sh compiler/eval/scripts/check-hash.sh
   run growth sh compiler/machine/scripts/check-growth.sh
+  run build-growth sh compiler/build/scripts/check-growth.sh
   run slices sh compiler/machine/scripts/check-slices.sh
   run memory sh compiler/machine/scripts/check-memory.sh
 fi

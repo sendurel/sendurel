@@ -85,7 +85,7 @@ toolchain = "1.4"
 | Key | Type | Required | Says |
 | --- | --- | --- | --- |
 | `name` | text | yes | The group and the name |
-| `version` | text | yes | The version, as `1.4.0` |
+| `version` | text | yes | The version, as `1.4.0`, or `workspace` |
 | `kind` | text | no | `library`, `app`, `native`, `c-library` or `test` |
 | `exports` | list of texts | no | The modules other packages see |
 | `toolchain` | text | no | The toolchain version to build with |
@@ -93,7 +93,18 @@ toolchain = "1.4"
 
 **`name`** is a group and a name, joined by `/`: `acme/billing`. Each is lower case letters `a` to `z`, digits and `-`. The manifest does not say who may use a group: a registry does. The project's own groups are `std`, `sndl` and `ext`, as [Levels and distributions](01-levels-and-distributions.md) lists.
 
-**`version`** is three numbers, major, minor and patch. The author writes it, and the compiler checks it against the exported surface: if the surface changed incompatibly and only the patch number was raised, the build fails. Until 1.0 a raised minor number may break.
+**`version`** is a version of [Semantic Versioning 2.0.0](https://semver.org): three numbers, major, minor and patch, then a pre-release after `-` and a build after `+`, if it has them. The author writes it, and the compiler checks it against the exported surface: if the surface changed incompatibly and only the patch number was raised, the build fails. Until 1.0 a raised minor number may break.
+
+```
+version = "1.4.0"
+version = "2.0.0-rc.1"
+version = "0.9.0-dev.20261231+a1b2c3d"
+```
+
+- A pre-release is before its release: `2.0.0-rc.1` is before `2.0.0`, and after `2.0.0-beta`.
+- The build does not count when two versions are compared. The lockfile and the notices keep it.
+- `version = "workspace"` takes the version from the `[package]` table of `workspace.toml`, so the number of a repository with many packages stands once. It is an error in a package that is no member of a workspace, or of one that gives no version.
+- The package [`std/semver`](../../std/semver/README.md) reads and compares versions, for any program.
 
 **`kind`** is what the build makes. It is `library` when absent. [Packages](03-packages.md), "Package kinds", has what each produces.
 
@@ -191,6 +202,7 @@ The key is the package's name. The value is a version, or a table with these key
 
 - A bare text is the same as `{ version = "..." }`.
 - **`version`** accepts the same major number, at or above what is written: `"1.0"` takes 1.0.0 up to, not including, 2.0.0. Before 1.0 the minor number counts as the major: `"0.9"` takes 0.9.0 up to 0.10.0. The lockfile pins the one picked.
+- **A pre-release is taken only by a line that names one** of the same three numbers. `"2.0.0-rc.1"` takes 2.0.0-rc.2, 2.0.0 and 2.1.0, and not 2.1.0-rc.1. `"2.0"` takes no pre-release. An extended package has a rule of its own, below. A build in the line, after `+`, is allowed and does not count.
 - **`path`** is the folder of the package, relative to this manifest. The tool reads the manifest there, in turn, and builds the package from its source.
 - A line may have both `version` and `path`. The build uses `path`, and the published package keeps `version`. A package with a `path` line that has no `version` cannot be packed.
 - **`git`** fetches the package from a git repository, at a `tag` or a `rev`, one of the two. A branch is not accepted: the build says exactly which code it took. The lockfile pins the commit. "Dependencies by git", below, has the rest.
@@ -313,7 +325,8 @@ this toolchain has no package
 
 - An extended package is a dependency as any other: it has a line, it may use no effect that the line does not allow, and its notices go with the program.
 - An extended package names another extended package the same way, in its own manifest.
-- `sndl add ext/events` writes the line, with the version of the one that is there.
+- `sndl add ext/events` writes the line, with the version of the one that is there: its first two numbers.
+- A pre-release of the toolchain's own package fits where its release will: `"0.2"` takes 0.2.0-dev. The line can bring no other, since the toolchain settles which one is there.
 - The line stays as it is when the extended packages come from a registry.
 
 ## [dev-dependencies]
@@ -630,6 +643,7 @@ members = ["compiler/*", "std/*"]
 exclude = ["std/core"]
 
 [package]
+version = "1.4.0"
 license = "Apache-2.0 WITH LLVM-exception"
 license-files = ["LICENSE"]
 ```
@@ -638,7 +652,7 @@ license-files = ["LICENSE"]
 | --- | --- | --- |
 | `members` | list of texts | The member folders |
 | `exclude` | list of texts | Folders left out |
-| `[package]` | table | What a member takes with `license = "workspace"`: `license` and `license-files` |
+| `[package]` | table | What the members share: `version`, which a member takes with `version = "workspace"`, and `license` and `license-files`, which it takes with `license = "workspace"` |
 
 - A path is relative to the file, written with `/`. It has no `..`, since a member stands under the folder of the file.
 - A `*` stands for any part of one folder's name: `std/*` is every folder right under `std`.

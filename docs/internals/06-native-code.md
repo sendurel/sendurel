@@ -66,6 +66,24 @@ The caller of a function gives it each argument with a count, or lends it: the c
 - A part of a lent value, as `b.xs`, has no count of its own while it is only read.
 - A store into an array that lives on, `a[i] = v`, reads the array and counts nothing.
 
+## A `match` over numbers
+
+A `switch` tries its arms in order. When many arms test whole numbers or characters, the machine level finds the arm in another way.
+
+- Up to 8 numbers are compared one after another. So are up to 16 that are not near each other.
+- Numbers near each other are a row of jumps, one for each number from the least to the most. The code subtracts the least number, compares once, and jumps into the row. A number with no arm has a jump too, to what comes after these arms. There are at most four jumps for each number that has an arm.
+- Other numbers are cut in two at a wide gap, with one compare, until a part is few numbers or a row.
+
+```
+  cmp rax, 12
+  jae .L26
+  jmp.row
+  jmp.ent .L14
+  jmp.ent .L15
+```
+
+A row is code: each entry is a jump, of 5 bytes on x64 and of 4 on ARM64. So the linker has nothing to fill in, and a pass over the items sees where each entry goes. `jmp.row` is a few instructions, which make the address of an entry from the number and jump there.
+
 ## A frame and a call
 
 A function has a frame on `rbp`. Values, slots and temporaries are words of the frame.

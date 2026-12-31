@@ -423,7 +423,7 @@ A `switch` tests the constructor of one value. It has an arm for each constructo
 ```
 
 - The parts of an arm are names with their types, or `_`. A part that is a pattern is a value of its own, and a switch on it.
-- A literal is an arm too: `| 0 => L2`.
+- A literal is an arm too: `| 0 => L2`. Alternatives that are literals, `6 | 7`, are an arm each, which go to one join label.
 - An arm names a block, or a label with the values it takes.
 - The arms of a `match` that test the constructor of the value, one after another, are one switch. The machine tries its arms in order.
 - An arm that can fail after its constructor fits, by a part that is a pattern or by a guard, ends its switch. Its failure, and the last arm, jump to a join label, `F2`, that holds the arms after it.

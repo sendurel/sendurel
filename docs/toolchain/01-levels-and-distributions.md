@@ -62,7 +62,7 @@ The runtime has no public interface. Programs use it through core.
 | Package | Contents |
 | --- | --- |
 | `archive` | Zip and tar, safe unpacking, an archive as a provider of `Fs` |
-| `compress` | Deflate, zlib and gzip, at once and as streams |
+| `compress` | Deflate, zlib and gzip, and reading Zstandard, at once and as streams |
 | `configuration` | Settings joined from files, the environment and arguments |
 | `csv` | Rows of text fields |
 | `fs` | Files, directories, links and paths |
@@ -81,6 +81,7 @@ The runtime has no public interface. Programs use it through core.
 | `random` | Seedable random numbers behind an effect; `crypto` keeps the secure generator |
 | `collections` | Structures for narrower uses: a priority queue, a flat hash table |
 | `sync` | Channels, locks, latches, semaphores, atomic values, `background`, `parMap` |
+| `version` | Versions by Semantic Versioning: reading, order, ranges |
 
 These are planned, and not there: `net` (sockets, DNS, TLS, HTTP) and `db`. `logic` is a proposal.
 

@@ -6,7 +6,7 @@ The files that say what a package is and what a build used: `package.toml`, `wor
 import sndl/manifest
 ```
 
-The tool and the build read them through this library. It reads TOML with `std/toml`, and checks every key and its value as [the manifest page](../../docs/toolchain/04-manifest.md) says. It reads no file, so a rule that takes other files or packages to check is checked by [`sndl/build`](../build/README.md): whether a path is there, which addresses of git are taken, and which kinds of packages may stand under `[dependencies]`.
+The tool and the build read them through this library. It reads TOML with `std/toml` and versions with [`std/semver`](../../std/semver/README.md), and checks every key and its value as [the manifest page](../../docs/toolchain/04-manifest.md) says. It reads no file, so a rule that takes other files or packages to check is checked by [`sndl/build`](../build/README.md): whether a path is there, which addresses of git are taken, and which kinds of packages may stand under `[dependencies]`.
 
 ```
 let m = manifest.parse(text)
@@ -63,8 +63,8 @@ pub data Manifest = (
 )
 ```
 
-- `[package]` is `Package`: the name, the version, the `Kind`, the exports, the toolchain, and the describing keys in `About`.
-- A line of `[dependencies]` is a `Dependency`: a `VersionRange` of versions, a path, a `Git` with a `Tag` or a `Rev`, the `url` of an archive, the effects it may use and its grants. `allow` is `None` when the line has none.
+- `[package]` is `Package`: the name, the version, which is `None` for `version = "workspace"`, the `Kind`, the exports, the toolchain, and the describing keys in `About`.
+- A line of `[dependencies]` is a `Dependency`: a `Range` of versions, a path, a `Git` with a `Tag` or a `Rev`, the `url` of an archive, the effects it may use and its grants. `allow` is `None` when the line has none.
 - A line is checked: it has a version, a path, git or a url; not two of path, git and url; git with a tag or a rev, one of the two; grants among the five.
 - `[vars]` gives each a `Var`, with its type from its value or from `type`.
 - `[native]` is `Native`: the library's name, `static` or `shared`, and `bundled` or `system`. A package of kind `native` has it, and no other does. Each `[native.TARGET]` is a `NativeTarget` in `targets`, by its name. `wayFor` gives the `Way` of a target by its full name, as `linux-x64-musl`: the pair of `link` and `provider`, the carried file's name, the system's copy and what the library needs, each from the longest section that has it.
@@ -97,35 +97,6 @@ pub fn parseSize(text: Str): Int
 - `buildFor` gives what a manifest says for a target, as `buildFor(m, "linux", "arm64")`. Each key comes from the longest name that has it: `linux-arm64`, then `linux`, then `[build]`. A key that no section has is `None`.
 - `parseSize` reads a size, as `"2 GB"`, `"500MiB"` or a bare number of bytes. The units are `KB`, `MB` and `GB` in thousands, and `KiB`, `MiB` and `GiB` in 1024s.
 
-## Versions
-
-```
-pub data Version =
-  (major: Int, minor: Int, patch: Int)
-pub data VersionRange =
-  (low: Version, high: Version)
-
-pub fn version(text: Str): Version
-    | none
-pub fn versionRange(text: Str): VersionRange | none
-pub fn accepts(r: VersionRange, v: Version)
-    : Bool
-pub fn versionText(v: Version): Str
-pub fn rangeText(r: VersionRange): Str
-```
-
-- A version is three numbers, with no leading zero.
-- A range is the `version` of a dependency line: the same major number, at or above what is written. Before 1.0 the minor number counts as the major.
-
-```
-let r = manifest.versionRange("0.9")
-  orelse bug("not a version")
-manifest.accepts(r, Version(0, 9, 4))
-// true
-manifest.accepts(r, Version(0, 10, 0))
-// false
-```
-
 ## workspace.toml
 
 ```
@@ -133,7 +104,8 @@ pub data Workspace =
   (members: List<Str>,
    exclude: List<Str>,
    license: Option<Str> = None,
-   licenseFiles: List<Str> = [])
+   licenseFiles: List<Str> = [],
+   version: Option<Version> = None)
 
 pub fn parseWorkspace(text: Str)
     : Workspace | bad: ManifestError
@@ -144,6 +116,7 @@ pub fn memberFolders(w: Workspace,
     folders: List<Str>): List<Str>
 ```
 
+- `version`, `license` and `licenseFiles` are of the table `[package]`: what the members share.
 - A `*` stands for any part of one folder's name.
 - `memberFolders` takes the folders that hold a `package.toml`, found by the caller, and keeps the members. The library reads no file.
 

@@ -164,13 +164,13 @@ exports = ["billing", "billing.tax"]
 ```
 
 - A package is named by its group and its name. The groups in these examples are made up.
-- `version` is declared by the author and checked by the compiler. If the exported surface changed incompatibly and only the patch number was raised, the build fails.
+- `version` is a version of [Semantic Versioning](https://semver.org), declared by the author and checked by the compiler. If the exported surface changed incompatibly and only the patch number was raised, the build fails.
 - A dependency in the same repository is named by its folder, as `"acme/money" = { path = "../money" }`. The tool builds it from its source.
 - `allow` caps the effects a dependency may use. If `yaml` starts needing `Net` in an update, the build fails. With no `allow`, a dependency may use no effect: a package that does I/O needs the line.
 - `grant` permits a dependency to link native code or use `unsafe`.
 - A dependency may come from a git repository, at a tag or a commit: `{ git = "https://example.org/csv", tag = "v1.2.0" }`.
 - Or from the file of an archive: `{ url = "../dist/acme.csv-1.2.0.sndlib" }`.
-- A lockfile pins exact versions and content hashes. A workspace file groups several packages in one repository under one lockfile.
+- A lockfile pins exact versions and content hashes. A workspace file groups several packages in one repository under one lockfile, and may give them one version and one license.
 - Build variables and native libraries are further manifest sections, described under Builds.
 - A `[preludes]` section lists, for a module, the names another package gets from `import m { * }`. It is described in the reference under Modules and imports.
 
@@ -390,7 +390,7 @@ acme.billing-1.4.0.sndlib
 - It is a zip archive, so any tool for zip files shows what is in it. The first entry is `SNDLIB`, not compressed. It holds the word `sndlib` and the number of the format, now 1.
 - The other files follow in the order of their names, with a fixed time. The same files give the same bytes.
 - In it are the manifest, the readme, the license and notice files, `src/`, `docs/`, and what `[publish] files` names. Files of tests, `tests/`, `bench/` and files whose name begins with a dot are left out.
-- The manifest is written anew. It has no comments and no `[dev-dependencies]`, a license of the workspace is written out, and a line with a `path` and a `version` keeps the version alone.
+- The manifest is written anew. It has no comments and no `[dev-dependencies]`, a version or a license of the workspace is written out, and a line with a `path` and a `version` keeps the version alone.
 - A program names a source file of the package as `acme.billing-1.4.0/src/billing/invoice.sndl`, in a trace too, wherever the cache is.
 
 **What `pack` refuses:**

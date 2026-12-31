@@ -218,7 +218,7 @@ The key of a module's forms is a hash of the compiler, the system, the manifests
 
 ## The dependencies
 
-An error of the checker in a dependency stops a build, as one in the unit's own files does. Its warnings are not shown, and a package of `std/` is not checked. The cache keeps an empty file for each module of a dependency that has no error:
+An error of the checker in a dependency stops a build, as one in the unit's own files does, and its message names the package. A package of `std/` is a dependency, and so is core. Warnings of a dependency are not shown. The cache keeps an empty file for each module of a dependency that has no error:
 
 ```
 <cache>/checked/<k0k1>/<key>
@@ -326,6 +326,8 @@ Past the bound, at most once an hour, a build removes the entries used longest a
 `compiler/build/scripts/check-cache.sh` builds a small app and a library after each of a list of edits: a body, a new function, a field, a line in core. Each time the program built with the cache must have the same bytes as the one built with none, and print what it should. It prints how many objects each build made.
 
 `compiler/build/scripts/check-options.sh` checks the keys of `[build]` in a manifest on Linux x64: what each one changes in a program, that a target's section wins, and that a changed key builds again with the same cache.
+
+`compiler/build/scripts/check-growth.sh` checks that a check and a build of twice the source take about twice the time, over programs it writes itself. It fails above a ratio of 3.4, where a straight line is near 2 and a square near 4.
 
 `cli/scripts/check-ready.sh` checks the ready-built files with the tool.
 

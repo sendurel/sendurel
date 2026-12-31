@@ -328,23 +328,24 @@ printf 'import acme/kit\n\npub fn one(): Int = 1\n' > src/billing/one.sndl
 refuses "a package of the tests alone" "kit"
 rm src/billing/one.sndl
 
-# a member with the license of its workspace, and a
-# line with a version and a path
+# a member with the version and the license of its
+# workspace, and a line with a version and a path
 mkdir -p "$D/ws/lib/src/lib" "$D/ws/base/src/base"
 cat > "$D/ws/workspace.toml" <<'X'
 members = ["lib", "base"]
 [package]
+version = "1.2.0-rc.1+b.5"
 license = "MIT"
 license-files = ["LICENSE"]
 X
 echo "of the workspace" > "$D/ws/LICENSE"
 for n in lib base; do
-  printf '[package]\nname = "acme/%s"\nversion = "1.2.0"\n' "$n" \
+  printf '[package]\nname = "acme/%s"\nversion = "workspace"\n' "$n" \
     > "$D/ws/$n/package.toml"
   printf 'description = "x"\nlicense = "workspace"\nexports = ["%s"]\n' "$n" \
     >> "$D/ws/$n/package.toml"
 done
-printf '[dependencies]\n"acme/base" = { path = "../base", version = "1.2" }\n' \
+printf '[dependencies]\n"acme/base" = { path = "../base", version = "1.2.0-rc.1" }\n' \
   >> "$D/ws/lib/package.toml"
 echo 'pub fn one(): Int = 1' > "$D/ws/base/src/base/base.sndl"
 printf 'import acme/base\n\npub fn two(): Int = base.one() + 1\n' \
@@ -355,10 +356,27 @@ expect "pack a member" 0 $?
 python3 -c 'import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
 print(z.read("package.toml").decode() + z.read("LICENSE").decode())' \
-  out/pack/acme.lib-1.2.0.sndlib > "$D/inside"
+  out/pack/acme.lib-1.2.0-rc.1+b.5.sndlib > "$D/inside"
+has "the version is written out" "$(cat "$D/inside")" \
+  'version = "1.2.0-rc.1+b.5"'
 has "the license is written out" "$(cat "$D/inside")" 'license = "MIT"'
 has "its file comes along" "$(cat "$D/inside")" "of the workspace"
-has "the line keeps the version" "$(cat "$D/inside")" '"acme/base" = "1.2"'
+has "the line keeps the version" "$(cat "$D/inside")" \
+  '"acme/base" = "1.2.0-rc.1"'
+cd "$D/ws/base" || exit 1
+"$SNDL" pack > "$D/log" 2>&1
+expect "pack a pre-release" 0 $?
+cp out/pack/acme.base-1.2.0-rc.1+b.5.sndlib "$D/www/base.sndlib"
+app "$D/pre"
+cd "$D/pre" || exit 1
+printf 'import acme/base\n\nfn main() = print("{base.one()}")\n' \
+  > src/app/main.sndl
+"$SNDL" add --url "$U/base.sndlib" > "$D/log" 2>&1
+has "a pre-release is pinned whole" "$(cat "$D/log")" \
+  "package.lock: acme/base 1.2.0-rc.1+b.5 blake3:"
+has "and locked" "$(cat package.lock)" 'version = "1.2.0-rc.1+b.5"'
+rm "$D/www/base.sndlib"
+expect "the cache has it by its version" 1 "$("$SNDL" run 2> "$D/log")"
 
 # ---- hostile archives ----
 python3 - "$D/first" "$D/www" <<'X'
@@ -388,6 +406,8 @@ make("link", good + [("l", b"/etc")], link="l")
 make("tail", good, b"more")
 make("nomark", good[1:])
 make("format", [("SNDLIB", b"sndlib 2\n")] + good[1:])
+make("nospace", [(n, b.replace(b'"1.0.0"', b'"workspace"')
+                 if n == "package.toml" else b) for n, b in good])
 make("notoml", [g for g in good if g[0] != "package.toml"])
 open(out + "/junk", "wb").write(b"junk")
 open(out + "/empty", "wb").write(b"")
@@ -411,6 +431,7 @@ no "a path with a drive" "it has the path" --url "$U/drive"
 no "one name twice" "it has two files" --url "$U/twice"
 no "names that differ in case" "it has two files" --url "$U/case"
 no "a link" "is not a file" --url "$U/link"
+no "the version of a workspace" "is in no workspace" --url "$U/nospace"
 no "bytes after the end" "does not end where" --url "$U/tail"
 no "no first entry" "its first entry is not" --url "$U/nomark"
 no "another format" 'its format is `sndlib 2' --url "$U/format"

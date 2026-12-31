@@ -16,21 +16,24 @@ import std/json
 | [archive](../std/archive/README.md) | Zip and tar, safe unpacking, an archive as a provider of `Fs`, office packages |
 | [cli](../std/cli/README.md) | Flags, options, subcommands, the help text and completion in a shell |
 | [collections](../std/collections/README.md) | A hashing table, a heap, a deque, a set of bits |
-| [compress](../std/compress/README.md) | Deflate, zlib and gzip, at once and as streams |
+| [compress](../std/compress/README.md) | Deflate, zlib and gzip, and reading Zstandard, at once and as streams |
 | [configuration](../std/configuration/README.md) | Settings joined from files, the environment and the arguments |
 | [crypto](../std/crypto/README.md) | Hashes, encryption, signatures, key agreement, keys from passwords, bytes for a key or a token, and a type for secrets |
 | [csv](../std/csv/README.md) | Rows of text fields |
 | [encoding](../std/encoding/README.md) | Bytes as text: hex, Base32, Base64, percent encoding; numbers as bytes in `encoding.binary` |
 | [fs](../std/fs/README.md) | Files, directories and paths |
 | [graphs](../std/graphs/README.md) | A graph, walks, a topological order, cheapest paths |
+| [http](../std/http/README.md) | The headers of HTTP: checked names and values, and their lines |
 | [io](../std/io/README.md) | Readers and writers of bytes |
 | [json](../std/json/README.md) | Reading and writing JSON |
 | [log](../std/log/README.md) | Logging with levels, fields and named loggers; files that rotate |
 | [math](../std/math/README.md) | Functions on numbers |
+| [net](../std/net/README.md) | IP addresses and ranges, a host with a port, URIs |
 | [numerics](../std/numerics/README.md) | Number types: integers of 128 bits, integers, floats and decimals of any size, fractions, complex numbers, 16-bit floats |
 | [os](../std/os/README.md) | Arguments, the environment, processes, the standard streams |
 | [random](../std/random/README.md) | Random numbers behind an effect |
 | [search](../std/search/README.md) | Search as an effect: first, all, by depth, by breadth, cheapest first |
+| [semver](../std/semver/README.md) | Versions by Semantic Versioning: reading, order, compatible ranges |
 | [stats](../std/stats/README.md) | Mean, variance, median, quantiles, correlation |
 | [sync](../std/sync/README.md) | Channels, latches, locks, semaphores, atomic values, work in parallel |
 | [terminal](../std/terminal/README.md) | Color, keys, the mouse and the whole screen of a terminal, and a terminal in memory |

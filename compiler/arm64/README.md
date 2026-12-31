@@ -35,6 +35,7 @@ An instruction is an operation and its operands, the destination first, as in th
 - `FReg(n)` is a register of floats: `OD` at 8 bytes, `OS` at 4. `OQ` is one at 16 bytes, whole or as words; the form says which.
 - `OMem(b, off)` is `[b, #off]`. `OPre` and `OPost` also change the base, for a pair. `OMemX(b, x, s)` is `[b, x, lsl #s]`.
 - `OMemLow(b, sym, add)` is memory at the offset of a symbol in its page, and `OLow` the offset itself. `Adrp` with `OSym` gives the page.
+- `Adr` with `OImm` gives the address that many bytes ahead of itself, a multiple of 4.
 - `OLabel(n)` is a label of the same code. `OSym` is a symbol, called or jumped to.
 - `OImm` is a number, and `OCond` a condition.
 

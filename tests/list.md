@@ -103,6 +103,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-671 | `local_exit_values.sndl` | The value of an exit handled in the same function has its type in the `on` clause: from a loop, an `if`, a lambda and a local function |
 | T-050 | `local_exits.sndl` | A local exit handled by on after the block |
 | T-303 | `loop_forms.sndl` | Steps, direction, break, continue and local exits |
+| T-1370 | `match_many_numbers.sndl` | A match over many numbers takes the arm of its number: numbers in a row, with holes, far apart, below 0, at both ends of Int, characters, and small and unsigned types |
 | T-046 | `match_patterns.sndl` | Literals, cases, records, tuples, lists and guards in one match |
 | T-282 | `orelse_block.sndl` | An `orelse` that ends its line takes the lines below as its block |
 | T-298 | `pattern_forms.sndl` | Every row of the pattern table, and how they nest |

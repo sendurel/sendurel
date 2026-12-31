@@ -9,7 +9,7 @@ A block that is added here needs a reason and the version that closes it. A bloc
 | File | What it needs | Placed |
 | --- | --- | --- |
 | `lang/data/waiting/comptime` | Quoted code, `Code<F>` | 0.2 |
-| `workloads/crawler` | `std/net` | 0.2 |
+| `workloads/crawler` | The connections of `std/net` | 0.2 |
 | `workloads/web_service` | `std/net.http` and `std/db` | 0.2, and 0.x for `std/db` |
 
 None of the three builds, so none of their blocks runs. The features are designed or sketched, and not started.
