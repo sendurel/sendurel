@@ -107,9 +107,17 @@ h=$(other file)
 printf '// src/runtime/spare.sndl\nfn spare(): I64 = 5\n' \
   > "$h/runtime/src/runtime/spare.sndl"
 one runtime-file "$h" "the runtime's forms not" > log/r9 &
-# another build of the compiler
+# another build of the compiler, which has another
+# build id
 h=$(other compiler)
-printf 'x' >> "$h/bin/sndl"
+python3 - "$h/bin/sndl" <<'X'
+import sys
+p = sys.argv[1]
+b = bytearray(open(p, "rb").read())
+at = b.index(b"\3\0\0\0GNU\0") + 8
+b[at] ^= 1
+open(p, "wb").write(b)
+X
 one other-compiler "$h" "another compiler made them" > log/ra &
 # damage: one byte of the front, of each object,
 # of each meta file, of the index
