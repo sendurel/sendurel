@@ -878,6 +878,7 @@ import billing.tax
 import billing { Invoice, total as sum }
 import billing.tax { * }
 import std/log { *, minLevel }
+// braces give the prefix too: `log.warn(x)`
 
 pub opaque data InvoiceId = InvoiceId(Int)
 pub alias Cents = Int
