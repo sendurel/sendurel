@@ -68,6 +68,7 @@ encodeRelocs(i: Insn)
 - An item is an instruction, `ILabel(n)`, which puts label `n` here, or `IAlign(n)`, which pads with no-ops to a multiple of `n`. The no-ops are those of llvm-mc.
 - A jump to a label is short when it can be. Every jump starts short; one that cannot reach grows, until none grows. The same items give the same bytes.
 - `Code` has the bytes, the relocations, the offset of each label, -1 when not defined, and the offset of each item.
+- `JmpRow` jumps into the row of `RowEnt` right after it, by the number in rax: 0 is the first. A `RowEnt` is a jump to a label that is always 5 bytes. `JmpRow` writes rax, r11 and the flags.
 - A relocation's addend counts the bytes from its field to the end of its instruction: `mov rax, [rip + x + 8]` gives `RPc32` with addend 4. A call of a symbol gives `RPlt32` with addend -4.
 - A label used and not defined, or defined twice, is bad.
 - A relocation's kind is `RPc32` (memory at `rip`), `RPlt32` (a call or a jump to a symbol), `RAbs64` (an address of 8 bytes) or `RGotPcRel` (a slot of the table of addresses). The assembler makes the first two.
