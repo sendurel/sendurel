@@ -214,7 +214,8 @@ The text is that of the `///` or `//!` lines, each without its mark and one blan
 **Imports.**
 
 ```grammar
-import = "import" path ["as" name]
+import = ["pub"] "import" path
+         ["as" name]
          ["{" list(import1) "}"]
 path   = name {("/" | ".") name}
 import1 = "*" | word ["as" word]
@@ -224,6 +225,7 @@ import1 = "*" | word ["as" word]
 import std/time.calendar as cal
 import billing { Invoice, total as sum }
 import std/log { *, minLevel }
+pub import billing.tax { Rate }
 ```
 
 ## Functions

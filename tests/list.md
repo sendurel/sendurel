@@ -667,6 +667,8 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 | T-1132 | `named_over_wildcard/` | A name listed in braces wins over one that `*` brings |
 | T-110 | `opaque_alias/` | An opaque data type with a checked constructor, and an alias |
 | T-728 | `open_data/` | A match on the open data of another package has a fallback |
+| T-2114 | `passed_on_library/` | A library passes on names of a module that it does not export |
+| T-2104 | `passed_on_names/` | A module passes on public names of an inner module |
 | T-1512 | `same_named_interfaces/` | Interfaces of one name from two modules are two interfaces |
 | T-1279 | `which_name/` | Which of several functions of one name a call takes, over a package and a library |
 
@@ -1253,6 +1255,9 @@ Each breaks one rule, which its text names.
 | T-827 | `parmap_local_fn.sndl` | A function given to `parMap` changes a `var` through a local one |
 | T-1631 | `part_left_behind.sndl` | What takes one part of a value takes each part that is a resource: a field, and a part of a pattern with no name |
 | T-248 | `partial_exits.sndl` | A private function that writes one of its exits and not the other |
+| T-2107 | `passed_on_ring/` | Two modules that pass on one name to each other |
+| T-2106 | `passed_on_star/` | A module names what it passes on |
+| T-2105 | `passed_on_twice/` | A name is passed on once, and not beside a declaration of its own |
 | T-477 | `pattern_call_effect.sndl` | A function with an effect in a record pattern |
 | T-478 | `pattern_call_uncovered.sndl` | A match whose one arm names a function that has an exit |
 | T-1616 | `pattern_drops_resource.sndl` | A resource that a pattern took out is closed or passed on |
