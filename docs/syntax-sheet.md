@@ -885,6 +885,9 @@ import billing.tax { * }
 import std/log { *, minLevel }
 // braces give the prefix too: `log.warn(x)`
 
+// passes the name on as this module's own
+pub import billing.rates { Rate }
+
 pub opaque data InvoiceId = InvoiceId(Int)
 pub alias Cents = Int
 
