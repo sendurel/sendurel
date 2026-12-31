@@ -150,6 +150,81 @@ fn relocateArm(buf: !List<U8>, at: Int, kind: Int, sv: Int, p: Int)
   let f = armField(k, sv + add, p) on bad(t) => exit bad(t)
   set(!buf, at, (w - (w & field)) | f, 4)
 
+// The routine that runs the code of static
+// libraries that C runs before `main`, then goes
+// on at the entry: each function in `.CRT$XC` in
+// order, then each in `.ctors` from its end. The
+// addresses of the two tables and of the entry
+// are put in by `putInit`. For x64 and for ARM64,
+// which holds it as instructions.
+let initX64: List<Int> = [
+  0x53, 0x56, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d,
+  0x1d, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x35,
+  0x00, 0x00, 0x00, 0x00, 0x48, 0x39, 0xf3, 0x73,
+  0x10, 0x48, 0x8b, 0x03, 0x48, 0x83, 0xc3, 0x08,
+  0x48, 0x85, 0xc0, 0x74, 0xef, 0xff, 0xd0, 0xeb,
+  0xeb, 0x48, 0x8d, 0x1d, 0x00, 0x00, 0x00, 0x00,
+  0x48, 0x8d, 0x35, 0x00, 0x00, 0x00, 0x00, 0x48,
+  0x39, 0xde, 0x76, 0x15, 0x48, 0x83, 0xee, 0x08,
+  0x48, 0x8b, 0x06, 0x48, 0x8d, 0x48, 0x01, 0x48,
+  0x83, 0xf9, 0x01, 0x76, 0xea, 0xff, 0xd0, 0xeb,
+  0xe6, 0x48, 0x83, 0xc4, 0x28, 0x5e, 0x5b, 0xe9,
+  0x00, 0x00, 0x00, 0x00,
+]
+let initArm: List<Int> = [
+  0xa9be7bfd, 0xa90153f3, 0x90000013, 0x91000273,
+  0x90000014, 0x91000294, 0xeb14027f, 0x540000a2,
+  0xf8408668, 0xb4ffffa8, 0xd63f0100, 0x17fffffb,
+  0x90000013, 0x91000273, 0x90000014, 0x91000294,
+  0xeb13029f, 0x540000e9, 0xf85f8e88, 0x91000509,
+  0xf100053f, 0x54ffff69, 0xd63f0100, 0x17fffff9,
+  0xa94153f3, 0xa8c27bfd, 0x14000000,
+]
+
+// The probe of the stack that a C compiler calls
+// in a function with a large frame: it touches
+// each page of the frame, so that the system
+// commits them in order. The size is in `rax`
+// for x64, and in `x15`, counted in 16 bytes, for
+// ARM64; no register changes that the caller
+// keeps.
+let probeX64: List<Int> = [
+  0x51, 0x50, 0x48, 0x3d, 0x00, 0x10, 0x00, 0x00,
+  0x48, 0x8d, 0x4c, 0x24, 0x18, 0x72, 0x19, 0x48,
+  0x81, 0xe9, 0x00, 0x10, 0x00, 0x00, 0x48, 0x83,
+  0x09, 0x00, 0x48, 0x2d, 0x00, 0x10, 0x00, 0x00,
+  0x48, 0x3d, 0x00, 0x10, 0x00, 0x00, 0x77, 0xe7,
+  0x48, 0x29, 0xc1, 0x48, 0x83, 0x09, 0x00, 0x58,
+  0x59, 0xc3,
+]
+let probeArm: List<Int> = [
+  0xd37cedf0, 0x910003f1, 0xd1400631, 0xf1400610,
+  0xf940023f, 0x54ffffac, 0xd65f03c0,
+]
+
+// The names by which compilers call the probe.
+let probeNames: List<Str> = ["___chkstk_ms", "__chkstk"]
+
+// Writes the routine of `initX64` or `initArm` at
+// `at` of the code, which is at `p` in memory:
+// the table of `.CRT` from `a` to `b`, that of
+// `.ctors` from `c` to `d`, and the entry `e`.
+fn putInit(buf: !List<U8>, at: Int, p: Int, arm: Bool, a: Int, b: Int,
+           c: Int, d: Int, e: Int) | bad: Str =
+  if not arm then
+    for (i, x) in initX64.indexed
+      buf[at + i] = x.toU8
+    for (off, to) in [(9, a), (0x10, b), (0x2c, c), (0x33, d), (0x58, e)]
+      set(!buf, at + off, to - (p + off + 4), 4)
+    return
+  for (i, x) in initArm.indexed
+    set(!buf, at + 4 * i, x, 4)
+  for (off, to) in [(8, a), (0x10, b), (0x30, c), (0x38, d)]
+    let page = armField(akAdrPage, to, p + off) on bad(t) => exit bad(t)
+    set(!buf, at + off, s32(buf, at + off) | page, 4)
+    set(!buf, at + off + 4, s32(buf, at + off + 4) | ((to & 4095) << 10), 4)
+  set(!buf, at + 0x68, 0x14000000 | (((e - (p + 0x68)) >> 2) & 0x3ffffff), 4)
+
 /// The program of a link for Windows, as
 /// bytes, made with no other tool. `objects`
 /// are the job's objects in order; the
@@ -277,11 +352,16 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
   // the names asked for by a slot that an object
   // defines: each gets a slot of the program's own
   var ownSlots: List<Str> = []
+  // whether an object calls the probe of the stack
+  var probe = false
   for (oi, o) in objs.indexed
     for (si, s) in o.syms.indexed
       if not kept.used[kept.symAt[oi] + si]
           or s.storage != pe.classExternal or bits(s.section) != 0
           or defs.has(s.name) or s.name == "__ImageBase" then
+        continue
+      if probeNames.has(s.name) then
+        probe = true
         continue
       let plain = not s.name.startsWith("__imp_")
       let n = if plain then s.name
@@ -332,7 +412,16 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
         else bits(s.rawSize)
       if kept.live[kept.secAt[oi] + si] and fl & (scnRemove | scnInfo) == 0
           and not s.name.startsWith(".debug") and size > 0 then
-        let name = beforeDollar(s.name)
+        let name = if s.name.startsWith(".ctors.") then ".ctors"
+          else beforeDollar(s.name)
+        if oi >= members then
+          if name == ".CRT" and not s.name.startsWith(".CRT$XC") then
+            exit bad(LinkError("{o.name}: {s.name} holds code for the end "
+              + "of the program or for each thread, which is not linked", []))
+          if name == ".tls" or name == ".dtors" then
+            exit bad(LinkError("{o.name}: {s.name} is not linked: a "
+              + "static library for Windows has no variable of a thread "
+              + "and no code for the end of the program", []))
         var k = index.get(name) orelse -1
         if k < 0 then
           k = outs.size
@@ -352,8 +441,17 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
   if textAt < 0 then
     exit bad(LinkError("the objects have no code", []))
   let stubsAt = alignUp(outs[textAt].size, 16)
+  // then the routine for the code before `main`,
+  // and the probe of the stack
+  let crtAt = index.get(".CRT") orelse -1
+  let ctorsAt = index.get(".ctors") orelse -1
+  let inits = crtAt >= 0 or ctorsAt >= 0
+  let initAt = alignUp(stubsAt + stubSize * stubNames.size, 16)
+  let initCode = if arm then 4 * initArm.size else initX64.size
+  let probeAt = alignUp(initAt + (if inits then initCode else 0), 16)
+  let probeCode = if arm then 4 * probeArm.size else probeX64.size
   outs[textAt] = outs[textAt] with (
-    size: stubsAt + stubSize * stubNames.size)
+    size: probeAt + (if probe then probeCode else 0))
   // the mark for shadow stacks: an entry of the
   // debug table, then its four bytes, in the
   // data that is read only
@@ -425,6 +523,9 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
           s = from.syms[d.sym]
         else if s.name == "__ImageBase" then
           v[si] = 0
+        else if probeNames.has(s.name) then
+          v[si] = textRva + probeAt
+          so[si] = place[textAt]
         else if s.name.startsWith("__imp_") then
           let n = s.name[6..s.name.byteSize]
           let x = ownSlots.indexOf(n) orelse -1
@@ -456,6 +557,19 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
     oi += 1
   if missed != "" then
     exit bad(LinkError("{missed} is defined in a section that is left out", []))
+
+  // the entry
+  let ed = defs.get(job.entry) orelse WDef(-1, 0)
+  if ed.obj < 0 then
+    exit bad(LinkError("the entry {job.entry} is not defined", [job.entry]))
+  let eo = objs[ed.obj]
+  let es = eo.syms[ed.sym]
+  let esec = bits(es.section)
+  if esec <= 0 or esec >= eo.out.size or eo.out[esec] < 0 then
+    exit bad(LinkError("the entry {job.entry} is in no section", [job.entry]))
+  let entry0 = outs[eo.out[esec]].rva + eo.at[esec]
+    + bits(es.value)
+  let entry = if inits then textRva + initAt else entry0
 
   // the bytes of each section, with its
   // relocations applied
@@ -500,6 +614,20 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
         set(!buf, ownAt + 8 * x, wBase + outs[from.out[sec]].rva
           + from.at[sec] + bits(y.value), 8)
         based .= push(u.rva + ownAt + 8 * x)
+    if k == textAt and inits then
+      let a = if crtAt >= 0 then outs[crtAt].rva else 0
+      let b = if crtAt >= 0 then a + outs[crtAt].size else 0
+      let c = if ctorsAt >= 0 then outs[ctorsAt].rva else 0
+      let d = if ctorsAt >= 0 then c + outs[ctorsAt].size else 0
+      putInit(!buf, initAt, u.rva + initAt, arm, a, b, c, d, entry0)
+        on bad(t) => exit bad(LinkError("the code before main: {t}", []))
+    if k == textAt and probe then
+      if arm then
+        for (i, x) in probeArm.indexed
+          set(!buf, probeAt + 4 * i, x, 4)
+      else
+        for (i, x) in probeX64.indexed
+          buf[probeAt + i] = x.toU8
     for c in chunks
       if c.out != k then continue
       let o = objs[c.obj]
@@ -568,18 +696,6 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
       put(!rb, 0xa000 | (sortedBased[i] - pg), 2)
       i += 1
     if n % 2 == 1 then put(!rb, 0, 2)
-
-  // the entry
-  let ed = defs.get(job.entry) orelse WDef(-1, 0)
-  if ed.obj < 0 then
-    exit bad(LinkError("the entry {job.entry} is not defined", [job.entry]))
-  let eo = objs[ed.obj]
-  let es = eo.syms[ed.sym]
-  let esec = bits(es.section)
-  if esec <= 0 or esec >= eo.out.size or eo.out[esec] < 0 then
-    exit bad(LinkError("the entry {job.entry} is in no section", [job.entry]))
-  let entry = outs[eo.out[esec]].rva + eo.at[esec]
-    + bits(es.value)
 
   // the file
   var secs: List<pe.Section> = []
