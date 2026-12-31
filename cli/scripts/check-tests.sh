@@ -632,6 +632,36 @@ expect "and one that sleeps" \
 "pass       before
 fail       never ends: it ran longer than 1 s, and the run ends here
 exit 1" "$(ran)"
+cat > tests/b.sndl <<'X'
+import std/test { cases }
+
+data Why = (code: Int, text: Str) derives Show
+
+fn half(n: Int): Int | odd: Int | none | why: Why =
+  if n == 0 then exit none
+  if n == 9 then exit why(Why(9, "x"))
+  if n % 2 == 1 then exit odd(n)
+  n / 2
+
+test "a number" { let _ = half(3) }
+
+test "no value" { let _ = half(0) }
+
+test "a record" { let _ = half(9) }
+
+@cases((4, 2), (5, 2))
+test "a case" (n: Int, m: Int) { assert half(n) == m }
+X
+run test tests/b.sndl
+expect "an exit that leaves a test, with its value" \
+"fail       a number: exit odd(3)
+fail       no value: exit none
+fail       a record: exit why(Why(code: 9, text: \"x\"))
+pass       a case (4, 2)
+fail       a case (5, 2): exit odd(5)
+tests: 5 blocks, 1 passed, 4 failed, 0 not built, \
+0 skipped, 0 failed as expected
+exit 1" "$(ran)"
 cd /
 rm -rf $D
 exit $bad
