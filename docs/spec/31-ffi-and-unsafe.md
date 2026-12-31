@@ -478,7 +478,7 @@ What the text does with memory is not checked. That is what the `unsafe` at the 
 Two processors of one architecture differ. `cpu.has(F)` asks for a feature as the program runs, and the mark `@cpu(F)` says that a function needs one.
 
 ```
-@cpu(Crc32c)
+@cpu(Crc32cNi)
 extern "sysv64"
   fn step(crc: U32, w: U64): U32 =
     asm(r"""
@@ -488,7 +488,7 @@ extern "sysv64"
       """)
 
 fn next(crc: U32, w: U64): U32 =
-  if cpu.has(Crc32c) then
+  if cpu.has(Crc32cNi) then
     unsafe step(crc, w)
   else plainStep(crc, w)
 ```
@@ -508,15 +508,15 @@ fn next(crc: U32, w: U64): U32 =
 | `Fma` | the product and sum in one step. Holds `Sse4` | always |
 | `Avx512` | AVX-512 F, BW, DQ and VL. Holds `Avx2` and `Fma` | never |
 | `Bmi` | BMI1, BMI2, `lzcnt` | never |
-| `Aes` | AES-NI. Holds `Sse4` | FEAT_AES |
+| `AesNi` | AES-NI. Holds `Sse4` | FEAT_AES |
 | `ClMul` | PCLMULQDQ. Holds `Sse4` | FEAT_PMULL |
-| `WideAes` | VAES and VPCLMULQDQ. Holds `Avx2`, `Aes` and `ClMul` | never |
-| `Sha1`, `Sha256` | SHA-NI. Hold `Sse4` | FEAT_SHA1, FEAT_SHA256 |
-| `Sha512` | never | FEAT_SHA512 |
-| `Crc32c` | `crc32` of SSE4.2 | FEAT_CRC32 |
-| `Crc32` | never: `ClMul` does it | FEAT_CRC32 |
+| `WideAesNi` | VAES and VPCLMULQDQ. Holds `Avx2`, `AesNi` and `ClMul` | never |
+| `Sha1Ni`, `Sha256Ni` | SHA-NI. Hold `Sse4` | FEAT_SHA1, FEAT_SHA256 |
+| `Sha512Ni` | never | FEAT_SHA512 |
+| `Crc32cNi` | `crc32` of SSE4.2 | FEAT_CRC32 |
+| `Crc32Ni` | never: `ClMul` does it | FEAT_CRC32 |
 
-The assembler has no instruction yet for `Avx2`, `Fma`, `Avx512` and `WideAes`. A text writes those as `.byte`, which is not checked for a feature.
+The assembler has no instruction yet for `Avx2`, `Fma`, `Avx512` and `WideAesNi`. A text writes those as `.byte`, which is not checked for a feature.
 
 ## Tasks and threads
 
