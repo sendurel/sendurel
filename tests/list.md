@@ -1295,6 +1295,7 @@ Each breaks one rule, which its text names.
 | T-1428 | `slice_array_replaced.sndl` | The array of a slice with a name gets no new value, and is not passed in-out, while the slice is still used |
 | T-841 | `slice_for_array.sndl` | A slice where an `Array` or `Bytes` is made or taken |
 | T-840 | `slice_for_list.sndl` | A slice where a `List` is expected |
+| T-1721 | `slice_in_a_var.sndl` | A slice is bound to a `var` |
 | T-872 | `slice_in_list.sndl` | A slice is stored in a list |
 | T-870 | `slice_in_spawn.sndl` | A spawned task captures a slice that has a name |
 | T-871 | `slice_in_type_variable.sndl` | A slice fills a type variable, and gets a name that nothing follows |

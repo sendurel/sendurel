@@ -562,6 +562,7 @@ The page is that of the reference.
 | B65 | a `Kept` of a type that is not written out | [FFI][ffi] |
 | B66 | a union not built from one member, or a member changed alone | [FFI][ffi] |
 | B67 | a `p.field` that does not name a field of data with C's layout | [FFI][ffi] |
+| B90 | a `var` whose value is a borrow or a slice | [State and borrowing][bor] |
 | B61 | a store through a slice that reads, or `!` before one | [State and borrowing][bor] |
 
 ### Compile time: D
