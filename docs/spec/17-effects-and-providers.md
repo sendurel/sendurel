@@ -111,9 +111,25 @@ assert isDue(morning)
 - The line `with Clock = ...` uses the name `Clock`. `Clock` is in core, so it needs no import. A file that installs a provider for an effect of another module imports the effect.
 - An alias of an effect stands for it: after `alias IntGet = Get<Int>`, `with IntGet = p` installs a provider of `Get<Int>`.
 - An effect may have only a rest of effects, as `effect Sim<..E>`. `with Sim = sim()` takes the rest from the provider, and `with Sim<Int needs Log> = p` writes it after the type arguments.
-- A type variable names no effect. In a function generic in an effect `A`, `with A = a` is a compile error: write the `with` where the effect is known.
 - A package does not export a function that only repeats an operation. `now` is the operation, and there is no second `now` beside it.
 - Name an operation so that it reads well bare, as `now()`, `yield(x)` and `env("DB")` do, since an operation is called by its bare name.
+
+**A provider for a type variable.** A function generic in an effect `A` installs one with `with A = a`. It needs `Effect<A>`, which says that `A` is an effect, and the block it calls names `A` in its type.
+
+```
+fn under<A, T>(a: A, body: {T needs A}): T
+    needs Effect<A> =
+  with A = a
+  body()
+
+under<Clock, Bool>(fixed(noon)) {
+  isDue(morning)
+}
+```
+
+- The provider is in force for the rest of the scope, for every use of the effect that `A` stands for, as with an effect written by name.
+- A block that needs `A`, called where nothing installs `A`, is a compile error.
+- A function that installs no provider writes `needs A`. A call of it then needs the effect that it gives `A`.
 
 **Bare names that meet.** An operation is found as a function is, by its name and the type of its first argument.
 

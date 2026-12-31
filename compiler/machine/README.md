@@ -555,7 +555,9 @@ calls a program holds as data:
   the value, and the number of the exit.
 - The given `Effect<E>` has the members
   `answering`, `send` and `text`, which the
-  runtime calls (`answer.sndl`).
+  runtime calls (`answer.sndl`), and `number`,
+  the mark of the effect. `with A = a` for a type
+  variable asks it where to install `a`.
 - `Eq`, `Hash` and `Show` of a call are derived.
 
 An effect with a type parameter has one such
