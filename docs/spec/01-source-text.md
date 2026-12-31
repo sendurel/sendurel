@@ -41,7 +41,7 @@ resource
     before a declaration
 law
     a law in an interface
-lib blocking
+lib late blocking
     in the header of an extern
 unsafe
     before an operand

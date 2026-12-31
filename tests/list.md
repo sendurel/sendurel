@@ -1194,7 +1194,7 @@ Each breaks one rule, which its text names.
 | T-377 | `pinned_resource_unique_var.sndl` | A pinned resource fills a type variable marked `unique` |
 | T-367 | `pinned_unique_var.sndl` | A pinned type fills a type variable marked `unique` |
 | T-379 | `pinned_var_dropped.sndl` | The body of a `pinned T` drops a `T`, which may be a resource |
-| T-1203 | `pointer_called.sndl` | A `Ptr` of a function type is called |
+| T-1203 | `pointer_called.sndl` | A `Ptr` of a function type is called without `unsafe` |
 | T-342 | `positional_after_named.sndl` | A positional argument after a named one |
 | T-1421 | `program_body_and_main.sndl` | A program file with a body and a `main` |
 | T-1360 | `program_body_exit.sndl` | An exit that leaves the body of a program |
