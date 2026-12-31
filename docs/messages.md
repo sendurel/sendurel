@@ -7,7 +7,7 @@ A message ends in its code, as `[U01]`, and the entry has the code as its headin
 | Code | In short |
 | --- | --- |
 | [U01](#u01) | Used after it moved |
-| [U02](#u02) | A borrow is moved, stored or named |
+| [U02](#u02) | A borrow is moved, stored or returned |
 | [U03](#u03) | Moved inside a loop |
 | [U04](#u04) | Moved inside a lambda |
 | [U05](#u05) | A borrow is captured by something that is kept |
@@ -162,11 +162,7 @@ fn main() = print("{sum(&[counter(0)])}")
 
 If the function must own the value, it takes `cs: List<Counter>` and removes the items, as with `pop`.
 
-**A borrow has no name of its own.** `let d = &c` gets the same code:
-
-> `&` lends `c` to a call, and this one stands outside a call: a borrow is not bound to a name, stored or returned [U02]
-
-Write `&c` in the call. Only a slice, as `&buf[0..16]`, can be bound to a name.
+A borrow may have a name, as `let d = &c`, and the name is lent on in the same way. It is not moved, stored or returned either.
 
 ### U03
 
