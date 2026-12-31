@@ -84,6 +84,16 @@ echo 'pub fn three(): Int = 3' > geo/src/geo/area/a.sndl
 printf 'import geo.area\nfn f(): Int = area.three()\n' > geo/src/geo/use.sndl
 expect "the prefix of a submodule" 1 "add \`as area\`" check geo
 
+# `[imports]` adds an import to every file
+"$SNDL" new local/im > /dev/null 2>&1
+mkdir im/src/extra
+echo 'pub fn who(): Str = "extra"' > im/src/extra/e.sndl
+printf '[imports]\nall = ["extra { who }"]\n' >> im/package.toml
+printf 'fn main() =\n  print(who())\n' > im/src/im/main.sndl
+printf 'test "t" {\n  assert who() == "extra"\n}\n' > im/tests/im.sndl
+expect "an import of the manifest" 0 "extra" run im
+expect "one in the tests" 0 "1 passed" test im
+
 # `check` of a package reads its tests too
 printf 'test "bad" {\n  assert nope\n}\n' > ws/one/tests/bad.sndl
 expect "check reads tests/" 1 "tests/bad.sndl:2" check ws/one
