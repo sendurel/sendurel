@@ -276,6 +276,18 @@ module is read from its files, since the question
 runs on the whole program. When a rule asks for a
 body that was cut, that module is.
 
+## The part a run reaches
+
+`shaken` (`shake.sndl`) gives a program with the
+code of the units that a run of its `main` can
+reach, for a caller that keeps the program for its
+next start. A unit reaches what its lines name and
+the units inside it. The machine finds some givens
+by a key it makes while the program runs, so `Eq`,
+`Hash` and `Add` of every type stay, and so do all
+givens of a type once one of them is reached. A
+unit that goes keeps its number.
+
 ## Host functions
 
 The builtins of core and of the packages the

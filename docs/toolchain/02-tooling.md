@@ -57,7 +57,7 @@ sndl eval src/app/main.sndl -- in.txt
 sndl eval -e '[1, 2].map(x => x * 2)'
 ```
 
-The first `sndl eval` on a machine keeps the core library ready in the cache: its surface, and its form after compile time. A later one reads them, and neither reads the bodies of core nor lowers it. `--times` writes on stderr how long each part of the start took.
+The first `sndl eval` on a machine keeps the core library ready in the cache: its surface, and its form after compile time. A later one reads them, and neither reads the bodies of core nor lowers it. A program that did not change since its last `sndl eval` is read ready as a whole, and nothing of it is checked again. `--times` writes on stderr how long each part of the start took.
 
 **The debugger** is planned. `sndl debug` runs the program in the interpreter of the sequent form and speaks the Debug Adapter Protocol to the editor. This is the first debugger: the interpreter knows every type, handler and task. Debug data for native code comes after it: DWARF on Linux, and on Windows CodeView records in the objects, from which the linker writes a `.pdb` file beside the program.
 
