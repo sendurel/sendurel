@@ -532,6 +532,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | Id | File | What it shows |
 | --- | --- | --- |
 | T-307 | `comment_forms.sndl` | The three comment forms, and where a comment may stand |
+| T-2110 | `doc_comment_in_record.sndl` | Documentation comments beside the parentheses of a record |
 | T-294 | `layout_lines.sndl` | Layout goes by the column of a line, never by its first token |
 | T-340 | `line_forms.sndl` | The forms of the language pass: a byte literal, var with a pattern, a spread in a list literal, a trailing operator, defer with a block, else after orelse, an assignment after orelse |
 | T-306 | `source_bom.sndl` | A byte order mark at the start of a file is skipped |

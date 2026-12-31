@@ -22,6 +22,7 @@ pub fn withTax(m: Money, c: Country)
 //! Invoices, taxes and payments.
 ```
 - A `///` with no declaration after it is a compile error.
+- The comment of a field may start right after the `(` of its record, on the same line.
 - There are no block comments. Commenting out several lines is an editor command, and a single form avoids the question of nesting.
 - Documentation comments appear in editor hints and beside the printed interface of a package.
 
