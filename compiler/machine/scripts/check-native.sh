@@ -27,6 +27,7 @@
 # The `sndl` tool (MACHINE=out/p9/sndl) reads no
 # SNDL_LIBC: a case with `// env: SNDL_LIBC=glibc`
 # is built with `--target linux-x64-glibc`.
+# A case with `// x64: only` runs on Linux x64 alone.
 # With TARGET=linux-arm64 the programs are built
 # for that target, and RUNNER runs them, such as
 # RUNNER="qemu-aarch64". For macos-arm64 that is
@@ -60,6 +61,11 @@ for f in $X/*.sndl; do
   pick "$name" || continue
   case "$TARGET" in
     macos*) grep -q '^// linux: only$' "$f" && continue ;;
+  esac
+  # what only this back end has, as the turns of 10 ms
+  case "$TARGET" in
+    ""|linux-x64*) ;;
+    *) grep -q '^// x64: only$' "$f" && continue ;;
   esac
   if [ -n "$PROGS" ]; then
     [ -x "$PROGS/$name" ] || continue
