@@ -63,11 +63,9 @@ These are refused in version 0.1, and come in a later version:
 ```
 kind = "c-library"     [package]
 toolchain              [package]
-[imports]              with an entry
 [vars]                 with a variable
-entry, stopTimeout     [app]
-interface              [app], but "console"
-[app.TARGET]
+entry, stopTimeout     [app], [app.TARGET]
+interface              the same, but "console"
 [app.service]
 ```
 
@@ -374,6 +372,7 @@ tests = ["std/test { * }"]
 
 - Each entry is written as the text after `import` on an import line.
 - A file's own imports and declarations come first.
+- An entry that would bind a prefix or a name that the file's own imports bind is left out, and so is the module of the file itself.
 - They apply to this package only, never to the packages that use it.
 
 ## [vars]
