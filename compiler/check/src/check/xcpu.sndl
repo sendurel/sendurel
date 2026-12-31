@@ -1,7 +1,16 @@
 // compiler/check/src/check/xcpu.sndl
-// The features of the processor that a function is
-// marked with, by `@cpu`. A feature holds others
-// (`cpuHeld`).
+// B110: a function marked `@cpu(F)` needs a
+// processor that has F, so it is used only where the
+// program knows of F: in the block of an `if
+// cpu.has(F)`, after an `if not cpu.has(F)` that
+// leaves, or in a function with the mark. A feature
+// holds others (`cpuHeld`).
+//
+// The features of a processor do not change while the
+// program runs. So what is known stays known in a
+// lambda, and a marked function may be a value where
+// it may be called. The runtime has its own question
+// (`has` of its cpu.sndl), so it is left out.
 
 import sndl/syntax { Annotation, Arg }
 
@@ -41,3 +50,155 @@ fn cpuMarks(annots: List<Annotation>): List<Str> =
       let n = caseNameOf(e)
       if n != "" and not out.has(n) then out .= push(n)
   out
+
+/// B110, for the bodies of the unit's own files.
+pub fn cpuRule(db: !Db) =
+  if not db.entries.any(e => not e.cpu.isEmpty) then return
+  for fo in db.checked
+    if fo.file < 0 or pkgOfFile(db, fo.file) == "sndl/runtime" then continue
+    for b in fo.bodies
+      let own = if b.entry >= 0 then db.entries[b.entry].cpu else []
+      let known = Set(cpuHeld(own))
+      if b.entry >= 0 and not own.isEmpty then mainMark(!db, db.entries[b.entry])
+      for p in b.params
+        if p.dflt is Some(d) then cpuExpr(!db, b.file, known, d)
+      cpuBlock(!db, b.file, known, b.block)
+
+fn pkgOfFile(db: Db, fi: Int): Str =
+  let pkg = db.mods[db.files[fi].module].pkg
+  if pkg == "" then db.unitName else pkg
+
+// Nobody asks before `main` runs.
+fn mainMark(db: !Db, e: Entry) =
+  if e.name != "main" or e.what != WFn or e.parent >= 0 then return
+  addMessage(!db, e.file, e.at, "B110", "`main` is marked "
+    + "{q("@cpu({e.cpu.join(", ")})")}, and nothing asks the processor "
+    + "before it: ask in `main` with `if cpu.has({e.cpu[0]})`")
+
+fn cpuBlock(db: !Db, fi: Int, known: Set<Str>, b: CBlock) =
+  var here = known
+  for s in b.stmts
+    let parts = stmtParts(s)
+    for x in parts.exprs
+      cpuExpr(!db, fi, here, x)
+    for c in parts.blocks
+      cpuBlock(!db, fi, here, c)
+    here = afterStmt(db, here, s)
+
+// What is known after a statement: an `if` of which
+// one side leaves was the other one.
+fn afterStmt(db: Db, known: Set<Str>, s: CStmt): Set<Str> =
+  let x = match s.kind
+    SKExpr(v) => v
+    _ => return known
+  match x.kind
+    KIf(c, yes, els) =>
+      if leaves(db, yes) then whenNot(db, known, c)
+      else if els is Some(e) and gone(db, e) then whenSo(db, known, c)
+      else known
+    _ => known
+
+// Whether nothing after a block runs: it ends in a jump,
+// in a call that gives `Never`, or in an `if` of which
+// both sides do.
+fn leaves(db: Db, b: CBlock): Bool =
+  if b.stmts.isEmpty then return false
+  match b.stmts[b.stmts.size - 1].kind
+    SKExpr(v) => gone(db, v)
+    _ => false
+
+fn gone(db: Db, x: CExpr): Bool =
+  match x.kind
+    KJump(_, _) => return true
+    KBlock(b) => return leaves(db, b)
+    KIf(_, yes, els) =>
+      if els is Some(e) then return leaves(db, yes) and gone(db, e)
+    _ => ()
+  match stripMarks(x.ty)
+    YNamed(r, _, _, _) =>
+      r >= 0 and db.entries[r].module == 0 and db.entries[r].name == "Never"
+    _ => false
+
+fn cpuExpr(db: !Db, fi: Int, known: Set<Str>, x: CExpr) =
+  if x.ref >= 0 and x.ref < db.entries.size then
+    let e = db.entries[x.ref]
+    if not e.cpu.isEmpty and isUse(x) then needsKnown(!db, fi, known, x, e)
+  match x.kind
+    KIf(c, yes, els) =>
+      cpuExpr(!db, fi, known, c)
+      cpuBlock(!db, fi, whenSo(db, known, c), yes)
+      if els is Some(e) then cpuExpr(!db, fi, whenNot(db, known, c), e)
+    KWhile(c, body) =>
+      cpuExpr(!db, fi, known, c)
+      cpuBlock(!db, fi, whenSo(db, known, c), body)
+    KOp(op, xs) =>
+      var here = known
+      for y in xs
+        cpuExpr(!db, fi, here, y)
+        if op == "and" then here = whenSo(db, here, y)
+        else if op == "or" then here = whenNot(db, here, y)
+    KMatch(subject, arms) =>
+      cpuExpr(!db, fi, known, subject)
+      for a in arms
+        var here = known
+        if a.guard is Some(g) then
+          cpuExpr(!db, fi, known, g)
+          here = whenSo(db, known, g)
+        cpuBlock(!db, fi, here, a.body)
+    _ =>
+      let parts = exprParts(x)
+      for y in parts.exprs
+        cpuExpr(!db, fi, known, y)
+      for b in parts.blocks
+        cpuBlock(!db, fi, known, b)
+
+// A call of a function, or the function as a value.
+fn isUse(x: CExpr): Bool =
+  match x.kind
+    KCall(_, _, _) => true
+    KEntry(_) => true
+    _ => false
+
+// What is known where the condition is true.
+fn whenSo(db: Db, known: Set<Str>, c: CExpr): Set<Str> =
+  match c.kind
+    KOp("and", xs) => xs.fold(known, (k, y) => whenSo(db, k, y))
+    KOp("not", xs) => whenNot(db, known, xs[0])
+    KCall(_, args, _) =>
+      let f = askedFor(db, c, args)
+      if f == "" then return known
+      cpuHeld([f]).fold(known, (k, g) => k.add(g))
+    _ => known
+
+// What is known where the condition is false.
+fn whenNot(db: Db, known: Set<Str>, c: CExpr): Set<Str> =
+  match c.kind
+    KOp("or", xs) => xs.fold(known, (k, y) => whenNot(db, k, y))
+    KOp("not", xs) => whenSo(db, known, xs[0])
+    _ => known
+
+// The feature that a call of core's `cpu.has` asks for,
+// where it is written there; "" for another call.
+fn askedFor(db: Db, c: CExpr, args: List<CExpr>): Str =
+  if c.ref < 0 or args.isEmpty then return ""
+  let e = db.entries[c.ref]
+  if e.module != 0 or e.name != "has" or e.params.size != 2 then return ""
+  let own = match stripMarks(e.params[0].ty)
+    YNamed(r, _, _, _) => r >= 0 and db.entries[r].name == "Cpu"
+    _ => false
+  if not own then return ""
+  let last = args[args.size - 1]
+  if last.ref < 0 or last.kind is KCall(_, _, _) then return ""
+  let k = db.entries[last.ref]
+  if k.what == WCase then k.name else ""
+
+fn needsKnown(db: !Db, fi: Int, known: Set<Str>, x: CExpr, e: Entry) =
+  let left = e.cpu.filter(f => not known.has(f))
+  if left.isEmpty then return
+  let asks = left.map(f => "cpu.has({f})").join(" and ")
+  let some = if left.size == 1 then "that has {q(left[0])}"
+    else "that has {left.map(f => q(f)).join(" and ")}"
+  addMessage(!db, fi, x.range.start, "B110", "{q(e.name)} needs a processor "
+    + "{some}, and nothing here has asked: write {q("if {asks}")} around "
+    + "it, or mark this function {q("@cpu({left.join(", ")})")}"
+    + also(db, "marked here", e.file, e.at))
