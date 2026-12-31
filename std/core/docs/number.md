@@ -245,7 +245,7 @@ pub fn isInfinite(x: Float): Bool
 - `round` gives the nearest whole number, and a tie goes away from zero: `round(2.5)` is `3.0` and `round(-2.5)` is `-3.0`. `fixed` rounds the same way.
 - `roundEven` sends a tie to the even neighbor, as the machine does: `roundEven(2.5)` is `2.0`.
 - `truncate` drops the fraction. It takes `overflow` when the whole part does not fit an `Int`, and for a NaN.
-- `isNaN` and `isInfinite` exist for `F32` too. The other functions take a `Float`: `x.toFloat.round`.
+- `isNaN`, `isInfinite`, `floor`, `ceil`, `round` and `roundEven` exist for `F32` too, and the last four give an `F32`. For `truncate` write `x.toFloat.truncate`.
 
 The bits of a float, by IEEE 754:
 
@@ -318,6 +318,8 @@ pub fn parseBin(s: Str): Int
     | bad: ParseError
 pub fn parseOct(s: Str): Int
     | bad: ParseError
+pub fn parseU64(s: Str, base: Int = 10): U64
+    | bad: ParseError
 pub fn parseFloat(s: Str): Float
     | bad: ParseError
 pub fn parseDecimal(s: Str): Decimal
@@ -328,6 +330,7 @@ pub fn parseDecimal(s: Str): Decimal
 - An empty text is `bad` with `Empty`.
 - `parseInt` reads base ten, with an optional `-` or `+`. A number that does not fit an `Int` is `bad`.
 - `parseHex`, `parseBin` and `parseOct` read base 16, 2 and 8, as `hex`, `bin` and `oct` write them, so with no `+`. The letters may be large or small. No prefix is read: `s.stripPrefix("0x")` takes one off.
+- `parseU64` reads a `U64` in a base from 2 to 16, with no sign: `parseU64("ff", base: 16)`. Another base is a `bug`.
 - `parseFloat` and `parseDecimal` read an optional `-` or `+`, digits with at most one point, and an optional exponent: `-1.5e-3`, `.5`, `5.`.
 - `parseFloat` gives the nearest `Float`, a tie to the even one. A number past the range is an infinity, not `bad`.
 - `parseFloat` also reads `nan`, `inf` and `infinity`, with an optional sign and in small letters. `parseDecimal` does not.
