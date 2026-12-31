@@ -368,6 +368,39 @@ import std/io { copy }
 let n = os.reader(In).copy(&os.writer(Out))
 ```
 
+## A library loaded as the program runs
+
+```
+pub opaque data Library
+
+pub fn Library.open(name: Str): Library
+    | notFound: Str needs Fs
+pub fn find(lib: Library, name: Str)
+    : Ptr<U8>
+```
+
+A binding whose library may be missing, as one for a graphics driver, loads it by name:
+
+```
+extern "C" late "vulkan"
+  @symbol("vkEnumerateInstanceVersion")
+  fn vulkanVersion(v: !U32): CInt
+
+let lib = unsafe Library.open(
+    "libvulkan.so.1")
+  on notFound(why) => return print(why)
+let missing = unsafe bindLate("vulkan",
+  name => lib.find(name))
+```
+
+- `Library.open` needs `unsafe`, since a library runs code of its own as it is loaded. `notFound` has the message of the system.
+- `find` gives the address of a function or of a variable by its name in C, or a null pointer. [FFI and unsafe code](../../docs/spec/31-ffi-and-unsafe.md) has what to do with it.
+- **A library is never unloaded.** So an address from it stays good, and a `Library` has no `close`.
+- The name of the file differs by system, as `libz.so.1`, `libz.1.dylib` and `zlib1.dll`. The program picks it with `build.target.os`.
+- **A bare name is never looked for in the current folder.** Linux looks in the folders of its loader. On macOS it is the run path of the program, `/usr/local/lib` and `/usr/lib`. On Windows it is the folder of the program and that of the system, and not the `PATH`.
+- A name with a `/`, or a `\` on Windows, is a path. On Windows a whole path is written with `\`.
+- **A static program with musl loads no library,** and `Library.open` always takes `notFound` there. Build for `linux-x64-glibc` or `linux-arm64-glibc`.
+
 ## Limits
 
 - `run` keeps all that a program writes in memory. For much output, or for output that is wanted as it comes, use `start`.
