@@ -213,6 +213,7 @@ with Invoices = seeded()
 - The tests of a program run one after another.
 - A fixture that opens something gives a provider that owns it, and the test closes it. The next section has the rules.
 - Tests should not depend on each other. An ordered scenario is one test with `step("name") { }` blocks.
+- Under a test that ended in a `bug`, the report says where: `in the step "pay"`, the innermost one; `in the setup of its fixtures`; or `in the cleanup`, past the last line of a test with fixtures.
 
 ### A fixture that closes what it opens
 
