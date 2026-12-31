@@ -439,7 +439,7 @@ The page is that of the reference.
 | R14 | a given of an interface that requires another, with no given of that one | [Givens][giv] |
 | R15 | a function with the name of a field, an observation or an operation that its first parameter's type has | [Modules][mod] |
 | R16 | a `var` of a module, or a `pub` value that writes no type | [Modules][mod] |
-| R17 | an annotation that is not declared or not imported, that stands in the wrong place, that has wrong arguments, or that has none and stands twice on one declaration | [Compile time][ct] |
+| R17 | an annotation that is not declared or not imported, that stands in the wrong place, that has wrong arguments or names in them that nothing declares, or that has none and stands twice on one declaration | [Compile time][ct] |
 | R18 | `@multishot` on anything but an operation of an effect | [Saved continuations][saved] |
 | R19 | an operation that leaves out the type of a parameter or of its result | [Data and codata][data] |
 | R20 | a `main` whose result is not `U8`, `U32` or nothing | [Packages][pkg] |
@@ -475,6 +475,8 @@ The page is that of the reference.
 | R51 | two imports of a file that bring one name for two types, two values, or two functions whose first parameters have one outer type. One for any type, `<T>(x: T)`, may stand beside one for a particular type | [Modules and imports][mod] |
 | R52 | a statement outside a declaration, in a file of a package or beside a `fn main` | [Modules and imports][mod] |
 | R53 | a `//:` line below the first line of code, or a `//:` or `#!` line in a file of a package | [Modules and imports][mod] |
+| R54 | an operation of an effect whose `needs` names an effect | [Effects][eff] |
+| R55 | the item of a `Set` or the key of a `Map`, in a declaration, that has no `Ord` | [Givens][giv] |
 
 ### Values in types: V
 
@@ -504,7 +506,7 @@ The page is that of the reference.
 | B11 | too few or too many arguments, or a lambda with another number of parameters | [Calling functions][call] |
 | B12 | a field that the type, or one of its cases, does not have | [Data and codata][data] |
 | B13 | a clause for an operation that is not there | [Objects][obj] |
-| B14 | an object that lacks a clause | [Objects][obj] |
+| B14 | an object that lacks a clause, also one that `..` cannot forward because it takes the object over | [Objects][obj] |
 | B15 | a literal that does not fit its type | [Literals][lit] |
 | B16 | a last line with a value, in a function that writes no result type | [Functions and exits][fn] |
 | B17 | a named argument that names no parameter or names one twice, or a positional one after it that is not allowed | [Calling functions][call] |
@@ -541,11 +543,14 @@ The page is that of the reference.
 | B51 | an in-out argument with no `!`, or a `!` where nothing is passed in-out | [State and borrowing][bor] |
 | B52 | a written number that breaks the condition of its parameter | [Data and codata][data] |
 | B53 | `break` or `continue` with no loop around it in the same function | [Blocks and control flow][blk] |
-| B54 | a bare name that operations of two effects fit | [Effects][eff] |
+| B54 | a bare name that operations of two effects fit, or an operation and a function of core, or functions of two imported modules | [Effects][eff] |
 | B55 | one literal key twice in an update | [Values and updates][val] |
 | B56 | a step `by(0)` with the zero written as a literal | [Blocks and control flow][blk] |
 | B57 | a name twice in one pattern | [Patterns][pat] |
 | B58 | two clauses for one observation or operation | [Objects][obj] |
+| B62 | a lambda over several lines that is not the last argument | [Function values][fv] |
+| B63 | a clause that names `self` where its observation does not, or leaves it out where the observation takes the object over | [Objects][obj] |
+| B64 | a dot call without parentheses of a function that changes its receiver or needs an effect | [Calling functions][call] |
 
 ### Compile time: D
 

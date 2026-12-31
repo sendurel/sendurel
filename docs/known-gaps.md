@@ -69,14 +69,8 @@ What the compiler is known to get wrong or not to build, with the program that s
 | `run` and `start` of a program that holds much memory | A start costs 1.6 ms with nothing held and 5.2 ms with 300 MB, since `fork` copies the page tables | The same cost at any size |
 | Tasks of a `threadPool` that call `giveWay()` before any work | They all stay on the thread of the task that made them: 160 ms where four threads take 45 ms | They spread over the threads |
 | A resource that a pattern binds from a value with no name, as `if find() is Some(c) then use(&c)`, or that an exit carries, as `open() on bad(c) => 3` and `open() orelse 3` | It is accepted when nothing closes it, and it is never closed | A compile error (U09), as for a parameter |
-| An operation whose `needs` names an effect | It is accepted | A compile error, as Effects and providers says |
-| An `effect` with an operation of the name of a function of core, as `print`, imported from another module | A call `print("ready")` in the scope of the provider runs the operation, with no word of it | The import is refused, or the call says that the name is hidden |
 | A type argument that is a list of functions with fewer exits, as a `List<keep Int -> Int>` where the functions of the list may leave by the exit `bad` | It is accepted, and runs right | The types differ, so it is refused |
-| `Set<User>` where `User` has no `Ord`, in a signature | It is accepted, until an item is added | A compile error at the type |
-| Parentheses that Calling functions asks for or leaves out, as `xs.reverse()` for a pure function and `xs.pop` for one that changes `xs` | Both forms are accepted | The form that the page gives, or a warning |
-| A lambda over several lines that is not the last argument | It is accepted | A compile error, as Function values says |
-| A tag that no value names, as `@tags(slow)` with no `slow` | It is accepted | A compile error for an unknown name |
-| A dot call where two imported modules each have a generic function of that name, told apart only by their `needs` | The first one is taken, with no word | A compile error that names both |
+| Parentheses on a dot call that does nothing but give a value, as `xs.reverse()` | It is accepted. The other direction is a compile error (B64) where the types show it: `xs.pop` for a function that changes `xs`, or a call that needs an effect. A call that changes shared state, as `ch.close`, is accepted without them | The form that Calling functions gives, or a warning |
 | A provider with a `var` of its own, used by its name after the `with` that took it | It is accepted, and both reach one state | It has moved, so it is a compile error |
 | A map literal with one key twice, as `["a": 1, "a": 2]` | The last one counts, with no word | The reference does not say. In an update it is a compile error |
 | An effect with a rest variable, as `effect Twice<T, ..E>` | It can be declared, and `with Twice = doubled<Int ..Console>()` is refused with R02 and B01 | It is installed, as a codata type with a rest is used |

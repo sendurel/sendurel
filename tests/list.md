@@ -1098,6 +1098,7 @@ Each breaks one rule, which its text names.
 | T-245 | `literal_too_big.sndl` | A literal that does not fit its type |
 | T-968 | `local_function_names.sndl` | A named argument of a local function names a parameter of it, once |
 | T-234 | `local_hides_import.sndl` | A top-level declaration with the name of an imported prefix |
+| T-1402 | `long_lambda_first.sndl` | A lambda over several lines is the last argument |
 | T-331 | `main_returns_int.sndl` | `main` returns an `Int` |
 | T-874 | `mark_as_not.sndl` | The mark `!` where no argument is passed in-out |
 | T-228 | `match_missing_case.sndl` | A `match` that misses a case |
@@ -1137,8 +1138,10 @@ Each breaks one rule, which its text names.
 | T-1202 | `opaque_mixed.sndl` | Two opaque types over one representation |
 | T-729 | `open_data_no_fallback/` | A match with no fallback on the open data of another package |
 | T-679 | `open_type.sndl` | Nothing fixes the type of a name: the exit comes from the lines after the call |
+| T-1408 | `operation_and_core_function/` | An operation of an imported effect with the name of a function of core, where both fit the call |
 | T-877 | `operation_in_out.sndl` | An operation declares an in-out parameter |
 | T-999 | `operation_need_in_result.sndl` | An operation given by its name brings its need into the rest of a result |
+| T-1400 | `operation_needs_effect.sndl` | The `needs` of an operation holds givens, and no effect |
 | T-1121 | `operations_clash.sndl` | A bare call that operations of two effects fit |
 | T-244 | `ord_without_eq.sndl` | `derives Ord` on a type with no `Eq` |
 | T-292 | `orelse_nothing_to_handle.sndl` | An `orelse` after an expression that can take no exit |
@@ -1161,6 +1164,8 @@ Each breaks one rule, which its text names.
 | T-822 | `par_two_branches_object.sndl` | Two branches of `par` use one object that keeps state |
 | T-823 | `par_wrapped_fn.sndl` | A branch of `par` calls a borrowed function through a lambda |
 | T-1339 | `parameter_pattern_fails.sndl` | A pattern in the place of a parameter must take every value |
+| T-1405 | `parentheses_effect.sndl` | A dot call that needs an effect keeps its parentheses, also when the effect is worked out |
+| T-1404 | `parentheses_receiver_changes.sndl` | A dot call that changes its receiver keeps its parentheses |
 | T-827 | `parmap_local_fn.sndl` | A function given to `parMap` changes a `var` through a local one |
 | T-248 | `partial_exits.sndl` | A private function that writes one of its exits and not the other |
 | T-477 | `pattern_call_effect.sndl` | A function with an effect in a record pattern |
@@ -1242,6 +1247,7 @@ Each breaks one rule, which its text names.
 | T-386 | `select_no_wait.sndl` | An arm of `select` that is no wait |
 | T-388 | `select_pattern_fails.sndl` | An arm whose pattern can fail |
 | T-620 | `self_other_value.sndl` | Another value passed as `self` |
+| T-1401 | `set_item_no_ord.sndl` | The item of a `Set` in a signature has an `Ord` |
 | T-462 | `shape_no_block.sndl` | `shape<T>` outside a `derive` and a `comptime` block |
 | T-1212 | `shared_no_eq.sndl` | `Shared` has no `Eq` |
 | T-619 | `shared_update_waits.sndl` | The function given to `update` of a `Shared` waits |
@@ -1261,6 +1267,7 @@ Each breaks one rule, which its text names.
 | T-1136 | `step_of_zero.sndl` | A range with a step of zero |
 | T-828 | `stored_lambda_var.sndl` | A lambda that changes a `var` is stored in a list, and a task takes the list |
 | T-1214 | `sum_of_refinement.sndl` | The sum of a refinement is not that type |
+| T-1403 | `tag_unknown.sndl` | A name in the argument of an annotation is a name of the module |
 | T-479 | `template_specifier.sndl` | A format specifier in a template |
 | T-691 | `test_kept_no_handler.sndl` | A kept continuation is resumed in a test with no handler of its effect around |
 | T-638 | `test_no_provider.sndl` | A test calls a function whose effect has no provider in the test, also inside `expectBug` |
@@ -1284,6 +1291,7 @@ Each breaks one rule, which its text names.
 | T-723 | `tuple_of_one.sndl` | A tuple of one element |
 | T-1134 | `two_default_providers.sndl` | An effect with two default providers |
 | T-1014 | `two_fields_same.sndl` | One call changes a field and is lent the same field |
+| T-1407 | `two_modules_one_name/` | A dot call that a generic function of two imported modules fits |
 | T-851 | `two_providers_one_var.sndl` | Two providers assign one `var` |
 | T-1223 | `two_rests.sndl` | A function takes one rest parameter |
 | T-1224 | `type_argument_exits.sndl` | An exit in the type argument of a `List` |

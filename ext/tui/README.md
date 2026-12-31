@@ -453,7 +453,7 @@ Order it? yes
 test "it counts" {
   let u = tui.user(
     [Click("+1"), Hit(Enter)])
-  with Terminal = u.provider
+  with Terminal = u.provider()
   counter()
   assert u.sees("Count: 2")
 }
