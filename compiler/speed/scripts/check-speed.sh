@@ -1,6 +1,7 @@
 #!/bin/sh
 # compiler/speed/scripts/check-speed.sh [--accept]
 # Counts what the compiler does in four fixed jobs,
+# and what a program it built does in a fifth,
 # and fails when one takes more than 2 percent more
 # instructions than the approved count, or more
 # memory than its limit. With --accept the counts of
@@ -12,8 +13,9 @@
 # working tree, built by itself. SNDL names a tool to
 # start from, else out/p9/fp/gen2 of
 # cli/scripts/fixed-point.sh. Valgrind counts the
-# instructions. The four jobs run side by side, for
-# about five minutes. Run from the root.
+# instructions. The compiler's jobs run side by side,
+# for about five minutes, and then the program runs.
+# Run from the root.
 set -e
 START=${SNDL:-out/p9/fp/gen2}
 D=out/speed
@@ -94,6 +96,26 @@ job edit program-cache build -o $D/run/changed $E & d=$!
 bad=0
 for p in $a $b $c1 $d; do wait $p || bad=1; done
 [ $bad = 0 ] || exit 1
+# the program built, at work: it parses its own
+# sources three times over, as one file and without
+# the imports, and prints the tree
+echo "counting the built program"
+LC_ALL=C sh -c 'cat "$1"/*.sndl' - $D/run/program/src/syntax \
+  | grep -v '^import ' > $D/run/once.sndl
+cat $D/run/once.sndl $D/run/once.sndl $D/run/once.sndl > $D/run/input.sndl
+# it ends with 1 when the file has messages, as this
+# one does: names are declared three times
+status=0
+valgrind --tool=cachegrind --cache-sim=no \
+  --cachegrind-out-file=$D/work/run.cachegrind --log-file=$D/work/run.valgrind \
+  $D/run/built ast $D/run/input.sndl > $D/work/run.out 2> $D/work/run.log \
+  || status=$?
+[ $status -le 1 ] && [ $(wc -l < $D/work/run.out) -gt 10000 ] || {
+  echo "speed: the built program failed with $status"
+  head -20 $D/work/run.log; exit 1; }
+sed -n 's/^==[0-9]*== I *refs: *//p' $D/work/run.valgrind | tr -d , \
+  > $D/numbers/run.instructions
+[ -s $D/numbers/run.instructions ] || { echo "speed: run has no count"; exit 1; }
 wc -c < $D/run/hello > $D/numbers/hello.bytes
 wc -c < $D/run/built > $D/numbers/build.bytes
 for f in $D/numbers/*; do echo "$(basename $f) $(cat $f)"; done
