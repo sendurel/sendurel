@@ -624,6 +624,7 @@ The page is that of the reference.
 | U19 | `use` of a value that is no resource | [Resources][res] |
 | U20 | a second use of the value of an `@inplace` variable, which would copy it | [Memory model][mem] |
 | U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used; an item stored into an array while a slice of it with a name is still used | [State and borrowing][bor] |
+| U22 | a function that gives back a borrow of what it owns or made, or a name for a borrow of a value that has none | [State and borrowing][bor] |
 
 ### Warnings: W
 
@@ -1054,6 +1055,15 @@ may lend:
   for the next round. A change in a local function
   runs where the function is used. Through a slice
   an item may be stored.
+- U22: a call whose result is a borrow counts as a
+  local with no name (`uGives`, urec.sndl). `made`
+  has the arguments that the call is lent, and the
+  local reaches what they reach, so U02, U10 and
+  U21 hold for it as for a borrow with a name. In
+  the body of such a function each value that it
+  gives back (`blend.sndl`) must reach parameters
+  only that are lent to it (`fromParam`,
+  ureach.sndl).
 - U04: a kept function or a clause of an object
   gives away nothing that it captured.
 
