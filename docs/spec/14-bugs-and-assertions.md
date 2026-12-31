@@ -38,7 +38,7 @@ let b = expectBug { xs[9] }
 assert b.kind is IndexOutOfRange
 ```
 
-`b.trace` is a list of `Site`, the record of core with `file`, `line`, `column` and `function`, the innermost call first. A `Site` has no `Show`, so a program that prints a trace writes out the fields. `supervise` needs `Async`, since it runs a task. `restart` takes no limit and no delay: a limit is written with a counter around `supervise`.
+`b.trace` is a list of `Site`, the record of core with `file`, `line`, `column` and `function`, the innermost call first. It has at most 16 calls. In a compiled program a small function may be a part of its caller, and then one `Site` stands for both. A `Site` has no `Show`, so a program that prints a trace writes out the fields. `supervise` needs `Async`, since it runs a task. `restart` takes no limit and no delay: a limit is written with a counter around `supervise`.
 
 ```
 for s in b.trace
