@@ -753,7 +753,9 @@ compiler/machine/scripts/check-memory.sh
   `cabi.sndl`.
 - `check-cabi.sh` checks the calling
   conventions of C against the C compiler of
-  each target, with `c-probe.c`.
+  each target, with `c-probe.c` and with
+  random structs by value from
+  `struct-probe.py`.
 - `check-redo.sh` runs search, kept
   continuations and `pull` where the open calls
   of a block are done again.

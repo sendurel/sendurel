@@ -975,6 +975,10 @@ k.release()
 @layout(C)
 data Timeval = (sec: CLong, usec: CLong)
 
+// one by value
+extern "C"
+  fn later(t: Timeval): Timeval
+
 // a function that C calls
 export "C" fn answer(): CInt = 42
 ```

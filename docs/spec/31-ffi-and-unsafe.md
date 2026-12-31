@@ -55,7 +55,7 @@ let rc = unsafe sqlite3_open(path, !db)
 ```
 
 - **`lib "NAME"`** names the library. A package of kind `native` among the dependencies provides it. With no `lib`, the functions are those of the C library of the target. [Builds and targets](../toolchain/06-builds-and-targets.md) has the linking.
-- **What crosses:** numbers, `Bool`, `Ptr<T>`, and a `CStr` as a parameter. A `Bool` is one byte, 0 or 1. Any other type in a declaration is an error.
+- **What crosses:** numbers, `Bool`, `Ptr<T>`, data with C's layout, and a `CStr` as a parameter. A `Bool` is one byte, 0 or 1. Any other type in a declaration is an error.
 - **An out-parameter is in-out.** C gets the address of a raw word, and the word is copied back after the call. It is written as any in-out parameter, and passed with `!`.
 - **`@symbol("name")`** gives the C name when the Sendurel name differs, so a wrapper can keep the name its users expect. The name is written exactly, on Windows too: `@symbol("CreateFileW")`.
 - **A name that begins with `sndl_` is a function of the runtime.** Only the runtime and the packages of `std` may declare one. A C library with such a name needs a small wrapper in C.
@@ -167,11 +167,38 @@ let now = unsafe t.load()
 print(now.sec)
 ```
 
-- A struct crosses by pointer. A foreign function that takes or returns one by value is an error.
+- A struct crosses by pointer, or by value as below.
 - The type has one record shape and no type parameters. A field is a number, a `Bool`, a `Ptr<T>` or another type with C's layout.
 - In Sendurel it is an ordinary value. `unsafe p.load()` reads every field from C's layout, and `unsafe p.store(v)` writes them.
 - `sizeOf<T>()` and `alignOf<T>()` give the size and the alignment in bytes.
 - The bytes of an array start at a multiple of 8, which is enough for every field type.
+
+### A struct by value
+
+A type with C's layout is a parameter or a result as a number is, in a foreign function, in one of `export "C"`, and in the function type of a `Ptr`.
+
+```
+@layout(C)
+data Vector2 = (x: F32, y: F32)
+@layout(C)
+data Color = (r: U8, g: U8,
+              b: U8, a: U8)
+
+extern "C" lib "raylib"
+  @symbol("DrawCircleV")
+  fn circle(center: Vector2,
+            radius: F32, color: Color)
+  @symbol("GetMousePosition")
+  fn mouse(): Vector2
+
+unsafe circle(unsafe mouse(), 8.0,
+  Color(255, 128, 0, 255))
+```
+
+- The compiler puts each part where C takes it on the target: in registers, on the stack, or in a copy whose address is passed. The source says nothing of it.
+- C gets a copy. A struct that C writes is a `Ptr<T>`, and never an in-out parameter.
+- An argument after `...` is never a struct.
+- On `windows-arm64`, a struct of 9 to 16 bytes that comes after seven words, in a function with `...`, goes half in a register and half on the stack, as the convention says. A function compiled by MSVC or clang does not read it there. Pass such a struct by pointer.
 
 ## Variadic functions
 
@@ -312,4 +339,4 @@ extern "C" blocking
   fn sleep(seconds: CUInt): CUInt
 ```
 
-Not in the language: a struct by value, a union, a bit field and a fixed array inside a struct; loading a library by name at run time.
+Not in the language: a union, a bit field and a fixed array inside a struct; loading a library by name at run time.
