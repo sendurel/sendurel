@@ -187,7 +187,9 @@ with Async = deterministic(seed: 42)
 
 `greenThreads()` is the default provider of `Async`, so a `main` that runs tasks installs nothing. It runs the tasks on the thread of the program, first in, first out.
 
-- A task gives way only at a suspension point. A round of a loop may be one: the scheduler may let another task run there, so a program does not count on a loop that runs whole. It need not do so, and `greenThreads()` and `threadPool` give way at a round only for an interrupt. So a loop that only computes can hold up the other tasks of its thread; `background` is the way out.
+- A task gives way only at a suspension point. A round of a loop may be one: the scheduler may let another task run there, so a program does not count on a loop that runs whole. It need not do so. `greenThreads()` and `threadPool` do it once the task has run for 10 ms and another task of its thread is ready. Native programs for Linux on x64 have these turns; elsewhere a round gives way only for an interrupt, and a loop that only computes holds up the other tasks of its thread.
+- No round gives way under `deterministic`, so a test keeps its order. None does in a clause of a provider that keeps state, in the function given to `update`, or in the block of a `lazy` value. Nor does one in the block of a `handle` whose clauses keep `resume` or resume more than once.
+- A recursion with no loop and a long call of C hold up the other tasks of their thread; `background` is the way out.
 - A read of the console, of standard input or of a pipe is a suspension point, and so is the wait for a program started with `run`: the other tasks go on meanwhile. A read of a file on a disk does not wait.
 
 `threadPool(n)` runs the tasks on `n` threads of the system, the main thread among them. A new task waits on the thread that made it. A thread with nothing to run takes over a task that waits for its first turn on a busy thread, so the work spreads over the threads. Once a task has started, it stays on its thread.
