@@ -632,7 +632,17 @@ and copied as nothing.
 - An index of a list or of `Bytes`, and the
   size of a list, a set, a map or `Bytes`, are
   read in place (`quickCall`). An index out of
-  range calls the function of the runtime.
+  range calls the function of the runtime. A push
+  to a list with one holder and room for one item
+  more is written in place too (`quickPush`).
+- `boxes.sndl` runs before the counts. A pair, or a
+  record of a few numbers, that comes in a box and
+  is handed on as one word is held as its box. So a
+  function that reads items of a list and passes
+  them on makes no box.
+- A given made from givens and types that are fixed
+  data is fixed data itself, one object for the
+  whole program (`fixedGiven`).
 - A pair that a unit gives back as one word (a
   lambda's result, a word of a type variable)
   is boxed with the counts the pair has.

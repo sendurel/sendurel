@@ -1,0 +1,334 @@
+// compiler/machine/src/machine/boxes.sndl
+// A small record that stays in its box. A pair, and
+// a record of a few numbers, is held as its words.
+// An item of a list, an argument of a function value
+// and a word of generic code are one word, so there
+// the record is an object, its box. Code that reads
+// an item only to hand it on
+//
+//   let x = xs[i]
+//   if before(x, y) then out .= push(x)
+//
+// would take the box apart, and make a new one at
+// each place that wants one word. Here such a value
+// is held as the box it came in: its class becomes
+// `ptr`, and its counts are those of any object.
+//
+// The value must come as a box: an item of a list, a
+// field of a longer record, a parameter of a lambda
+// or of a clause, or the result of a call that gives
+// one word. A parameter of a function that a loop
+// hands on is given as a box too, so that the caller
+// makes it once. Each use must take a box, or read a
+// field.
+//
+// It runs before the counts are placed. After them, a
+// store of such a value into an item of a list puts
+// the box there (`boxedPuts`): the `take` before it
+// takes the old one out.
+
+import sndl/form
+import sndl/form {
+  Atom, FArg, FClass, FLine, FType, FUnit, PStep, Place, Val,
+}
+import sndl/passes
+
+/// A unit with each such value held as its box.
+/// `caught` has the values that a unit inside it
+/// reads.
+pub fn keptBoxes(p: Prog, mi: Int, u: FUnit, caught: Set<Int>): FUnit =
+  var cand: Set<Int> = Set.empty
+  for (n, v) in u.vals.indexed
+    if isSmall(p, mi, v.ty, v.cls) and not caught.has(n) then cand .= add(n)
+  if cand.isEmpty then return u
+  // the values that come in a box, and those that
+  // are another name of one
+  var made: Set<Int> = Set.empty
+  var names: List<(Int, Int)> = []
+  // those with a use
+  var wanted: Set<Int> = Set.empty
+  if isBoxedConv(u) then
+    for q in u.params
+      if not q.isSlot then made .= add(q.n)
+  // a function that hands a parameter on in a loop
+  // is given it in its box, made once
+  let given = u.kind == form.UFn and u.parent < 0 and p.mods[mi].pkg != rtPkg
+  for (b, blk) in u.blocks.indexed
+    for l in blk.lines
+      match l
+        LBind(_, v, VAtom(AVal(x)), _, _) =>
+          if v >= 0 then
+            names .= push((v, x))
+            continue
+        LBind(_, v, x, _, _) =>
+          if v >= 0 and cand.has(v) and comesBoxed(p, mi, u, x) then
+            made .= add(v)
+        LFor(body, src, _, _, _, _) =>
+          if form.blockOf(u, body) is Some(b) then
+            let ps = u.blocks[b].params
+            if isListAtom(p, mi, u, src) and not ps.isEmpty then
+              made .= add(ps[0].val)
+        _ => ()
+      let takes = boxTakers(p, mi, u, l)
+      let reads = fieldRead(l)
+      var left = takes + reads
+      for a in form.lineAtoms(l)
+        match a
+          AVal(x) =>
+            if not cand.has(x) then continue
+            let i = left.indexOf(x) orelse -1
+            if i < 0 then cand .= remove(x)
+            else left = left[..i] + left[i + 1..]
+          _ => ()
+      for x in takes
+        wanted .= add(x)
+        if given and u.params.any(q => not q.isSlot and q.n == x)
+            and not made.has(x) and inLoop(u, b) then
+          made .= add(x)
+      // a field is read out of the box where it is
+      for x in reads
+        if readsAll(u, x) then continue
+        wanted .= add(x)
+  // a name and what it names are held alike
+  var again = true
+  while again
+    again = false
+    for (v, x) in names
+      if made.has(x) and not made.has(v) and cand.has(x) and cand.has(v) then
+        made .= add(v)
+        again = true
+      if cand.has(v) != cand.has(x) then
+        cand .= remove(v)
+        cand .= remove(x)
+        again = true
+      if cand.has(x) and wanted.has(v) != wanted.has(x) then
+        wanted .= add(v)
+        wanted .= add(x)
+        again = true
+    for x in cand
+      if not made.has(x) then cand .= remove(x)
+  var vals = u.vals
+  var changed = false
+  for x in cand
+    if not wanted.has(x) then continue
+    vals[x] = vals[x] with (cls: CPtr)
+    changed = true
+  if changed then u with (vals: vals) else u
+
+// Whether a block is run again after itself.
+fn inLoop(u: FUnit, b: Int): Bool =
+  var seen: Set<Int> = Set.empty
+  var todo = [b]
+  while not todo.isEmpty
+    let k = todo[todo.size - 1]
+    todo = todo[..todo.size - 1]
+    for l in u.blocks[k].lines
+      let (to, _) = passes.lineGoes(l)
+      for t in to
+        if form.blockOf(u, t) is Some(n) then
+          if n == b then return true
+          if not seen.has(n) then
+            seen .= add(n)
+            todo .= push(n)
+  false
+
+// Whether a value is held as the words of a tuple or
+// of a record with one case.
+fn isSmall(p: Prog, mi: Int, t: FType, c: FClass): Bool =
+  match c
+    CPair(_, _) => ()
+    CWide(_) => ()
+    _ => return false
+  match t
+    TTuple(_) => true
+    TBorrow(x) => isSmall(p, mi, x, c)
+    TNamed(sy, _, _) =>
+      let syms = p.mods[mi].syms
+      if sy < 0 or sy >= syms.size then return false
+      let d = declNo(p, syms[sy])
+      if d < 0 then return false
+      let h = heldAs(p.decls[d].d, c)
+      h == HPair or h == HWide
+    _ => false
+
+fn isListAtom(p: Prog, mi: Int, u: FUnit, a: Atom): Bool =
+  match a
+    AVal(n) =>
+      if n < 0 or n >= u.vals.size then return false
+      let t = match u.vals[n].ty
+        TBorrow(x) => x
+        x => x
+      match t
+        TNamed(sy, _, _) =>
+          let syms = p.mods[mi].syms
+          sy >= 0 and sy < syms.size and syms[sy].pkg == "std/core"
+            and syms[sy].name == "List"
+        _ => false
+    _ => false
+
+// Whether a value of two words or more comes as the
+// box of it.
+fn comesBoxed(p: Prog, mi: Int, u: FUnit, v: Val): Bool =
+  match v
+    VDot(_, "index", args) =>
+      args.size == 2 and isListAtom(p, mi, u, args[0].a)
+    VOp("index", _, args) => args.size == 2 and isListAtom(p, mi, u, args[0])
+    // a field of a longer record is one word
+    VField(AVal(r), _) => hasFields(p, mi, u.vals[r].ty)
+    // a function value gives one word
+    VCall(AVal(_), _) => true
+    VCall(ASym(sy), _) =>
+      match target(p, mi, sy)
+        TgUnit(cu) => words(unitAt(p, cu).cls) == 1
+        _ => false
+    _ => false
+
+// Whether a type is a tuple or a record of two fields
+// or more.
+fn hasFields(p: Prog, mi: Int, t: FType): Bool =
+  match t
+    TBorrow(x) => hasFields(p, mi, x)
+    TTuple(items) => items.size > 1
+    TNamed(sy, _, _) =>
+      let syms = p.mods[mi].syms
+      if sy < 0 or sy >= syms.size then return false
+      let d = declNo(p, syms[sy])
+      if d < 0 then return false
+      let cs = p.decls[d].d.cases
+      cs.size == 1 and cs[0].fields.size > 1
+    _ => false
+
+// The values that a line takes as one word each.
+fn boxTakers(p: Prog, mi: Int, u: FUnit, l: FLine): List<Int> =
+  match l
+    LBind(_, _, v, _, _) => valTakers(p, mi, u, v)
+    LCall(v, _, _, _) => valTakers(p, mi, u, v)
+    // an item of a list
+    LPut(pl, AVal(x), _) =>
+      if pl.path.isEmpty then return []
+      if pl.path[pl.path.size - 1] is PIndex(_) then [x] else []
+    // the result of a unit that gives one word
+    LJump(to, vals, _) =>
+      if to < 0 or to >= u.labels.size or u.labels[to].kind != form.LkDone
+          or not isBoxedConv(u) and words(u.cls) != 1 then return []
+      valsOf(vals)
+    _ => []
+
+fn valTakers(p: Prog, mi: Int, u: FUnit, v: Val): List<Int> =
+  match v
+    VOp(w, _, args) =>
+      if ["list", "push", "tuple", "cons"].has(w) then valsOf(args) else []
+    VCall(AVal(_), args) => valsOf(args.map(a => a.a))
+    VCall(ASym(sy), args) =>
+      match target(p, mi, sy)
+        TgUnit(cu) => argsInBox(p, cu, args)
+        TgBuiltin(k) =>
+          let cu = p.unitIx.get(k) orelse return []
+          argsInBox(p, cu, args)
+        _ => []
+    // an operation takes one word each
+    VDot(_, _, args) => valsOf(args.map(a => a.a))
+    _ => []
+
+fn valsOf(as: List<Atom>): List<Int> =
+  var out: List<Int> = []
+  for a in as
+    if a is AVal(x) then out .= push(x)
+  out
+
+// The arguments for parameters of one word.
+fn argsInBox(p: Prog, cu: Int, args: List<FArg>): List<Int> =
+  let k = unitAt(p, cu)
+  let at = paramPlaces(k, args)
+  var out: List<Int> = []
+  for (i, a) in args.indexed
+    if at[i] < 0 or k.params[at[i]].isSlot then continue
+    if words(k.vals[k.params[at[i]].n].cls) != 1 then continue
+    if a.a is AVal(x) then out .= push(x)
+  out
+
+// Whether the lines read as many fields of a record
+// of three numbers or more as it has: its words are
+// then as cheap.
+fn readsAll(u: FUnit, x: Int): Bool =
+  let size = match u.vals[x].cls
+    CWide(cs) => cs.size
+    _ => return false
+  var reads = 0
+  for blk in u.blocks
+    for l in blk.lines
+      if fieldRead(l).has(x) then reads += 1
+  reads >= size
+
+fn fieldRead(l: FLine): List<Int> =
+  match l
+    LBind(_, _, VField(AVal(x), _), _, _) => [x]
+    _ => []
+
+// ---- a box stored as an item ----
+
+/// The program with each box stored into an item of
+/// a list as the word it is, not as its words: the
+/// place is the one that holds the box, `xs[i].$box`,
+/// in the `put` and in the `take` that empties it.
+pub fn boxedPuts(p: Prog): Prog =
+  var mods = p.mods
+  for (mi, m) in p.mods.indexed
+    var us = m.units
+    var changed = false
+    for (n, u) in m.units.indexed
+      if not u.vals.any(v => v.cls == CPtr and isBoxOf(p, mi, v.ty)) then
+        continue
+      var blocks = u.blocks
+      for (b, blk) in u.blocks.indexed
+        for (i, l) in blk.lines.indexed
+          match l
+            LPut(pl, AVal(x), at) =>
+              if u.vals[x].cls != CPtr or not isBoxOf(p, mi, u.vals[x].ty)
+                  or pl.path.isEmpty
+                  or not (pl.path[pl.path.size - 1] is PIndex(_)) then
+                continue
+              let k = takeOf(blk.lines, i, pl)
+              if k < 0 then continue
+              let to = Place(pl.slot, pl.path + [PField(form.boxStep)])
+              var ls = blocks[b].lines
+              ls[i] = LPut(to, AVal(x), at)
+              match ls[k]
+                LBind(how, v, _, xs, at2) =>
+                  ls[k] = LBind(how, v, VTake(to), xs, at2)
+                  if v >= 0 and onlyReleased(us[n], v) then
+                    var vals = us[n].vals
+                    vals[v] = vals[v] with (cls: CPtr)
+                    us[n] = us[n] with (vals: vals)
+                _ => ()
+              blocks[b] = blocks[b] with (lines: ls)
+              changed = true
+            _ => ()
+      us[n] = us[n] with (blocks: blocks)
+    if changed then mods[mi] = m with (units: us)
+  p with (mods: mods)
+
+// Whether the values of a type are the words of a
+// small record.
+fn isBoxOf(p: Prog, mi: Int, t: FType): Bool =
+  isSmall(p, mi, t, typeClsOf(p, mi, t))
+
+// The line that takes the value out of a place
+// before line `i` fills it, or -1.
+fn takeOf(ls: List<FLine>, i: Int, pl: Place): Int =
+  var k = i - 1
+  while k >= 0
+    match ls[k]
+      LBind(_, _, VTake(x), _, _) => if x == pl then return k
+      LPut(x, _, _) => if x == pl then return -1
+      _ => ()
+    k -= 1
+  -1
+
+// Whether the lines only drop a value.
+fn onlyReleased(u: FUnit, v: Int): Bool =
+  for blk in u.blocks
+    for l in blk.lines
+      if l is LRelease(_, _) then continue
+      if form.lineAtoms(l).has(AVal(v)) then return false
+  true
