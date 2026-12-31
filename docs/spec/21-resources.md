@@ -245,6 +245,7 @@ fn save(db: &Db, u: User)
 - **It is bound with `use`,** as any resource. A normal end is the end of the block, and a `return`, a `break` or a `continue` that leaves it. Each path is checked.
 - **A function that takes the value over finishes it,** as `tx.commit()`. So does a `return` of the value, a task or a channel that gets it, and a value that holds it. An observation and a `&Tx` only lend it.
 - **On a named exit, a bug and a cancel** the `use` closes the value. So `tx.insert(u)`, which may take an exit, needs no word of its own.
+- **`close` by name is for the module of the type.** A function of that module ends the value with it. Any other module has to say which way it means, and the message names the public functions of the type's module that take the value.
 - A collection of them must be finished as well: `txs.consume(tx => tx.commit())`.
 - A type variable marked `pinned` may stand for such a value. So the body of the function passes each `T` on, on every normal way.
 
