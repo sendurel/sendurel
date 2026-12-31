@@ -439,6 +439,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-381 | `collection_close.sndl` | A collection of resources and a record of two close last item first |
 | T-441 | `collection_close_bug.sndl` | A bug in one item's close does not leave the others open |
 | T-440 | `collection_close_wide.sndl` | Results, pairs and nested collections of resources close |
+| T-1611 | `consume.sndl` | `consume` hands each item of a list over, and closes the rest when its block leaves early |
 | T-1271 | `copy_on_change.sndl` | A capacity changes no result, and a held value is copied |
 | T-251 | `defer_order.sndl` | `defer` with `use`: the order of cleanup on a return, an exit and a bug |
 | T-1702 | `each_gives.sndl` | `Each` gives its items away, and takes the value that is walked |
