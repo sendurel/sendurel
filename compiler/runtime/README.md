@@ -21,6 +21,8 @@ All are in `src/runtime/`.
 | `abi_arm64.sndl` | the page size on ARM64 |
 | `abi_x64.sndl` | the page size on x64 |
 | `aes.sndl` | AES-GCM for std/crypto |
+| `aes_arm64.sndl` | its blocks in assembly on ARM64 |
+| `aes_x64.sndl` | the same on x64 |
 | `answer.sndl` | one handler over a whole effect, for mocks |
 | `arith.sndl` | number operators as functions |
 | `array.sndl` | arrays and slices |
@@ -41,6 +43,8 @@ All are in `src/runtime/`.
 | `format.sndl` | format specifiers |
 | `gen.sndl` | collectors of generators, float "near" |
 | `group.sndl` | groups of tasks: `par`, `race`, `scope` |
+| `hash_arm64.sndl` | SHA and CRC in assembly on ARM64 |
+| `hash_x64.sndl` | the same on x64 |
 | `heap.sndl` | blocks of small objects |
 | `host.sndl` | the system, but for files (not Windows) |
 | `host_windows.sndl` | the same on Windows |
@@ -50,6 +54,8 @@ All are in `src/runtime/`.
 | `interrupt.sndl` | Ctrl+C, the terminate signal, `quit` |
 | `io.sndl` | console, `bug`, arguments, test lines |
 | `kernels.sndl` | std/math's sums over `Float` lists |
+| `kernels_arm64.sndl` | their loops in assembly on ARM64 |
+| `kernels_x64.sndl` | the same on x64 |
 | `list.sndl` | lists and ranges |
 | `live.sndl` | objects left alive by a test |
 | `lock.sndl` | locks between threads, made-once values |
@@ -63,6 +69,7 @@ All are in `src/runtime/`.
 | `search.sndl` | the search for a byte and for a text |
 | `seq.sndl` | `Seq`, `Eq`, `Ord`, `Show`, hashes |
 | `signals.sndl` | signals read from a list |
+| `tables.sndl` | the tables of numbers of the assembly |
 | `text.sndl` | text and how values are shown |
 | `thread.sndl` | threads, and probes used by tests |
 | `timer.sndl` | timers and `sleep` |
@@ -78,10 +85,10 @@ All are in `src/runtime/`.
 `unicode.sndl`, and `NOTICE` has the license of
 its data. A set or a map of up to 64 items is a
 sorted list, a larger one a tree of such lists;
-the head of `map.sndl` has the form. The
-routines behind `aes.sndl`, `cpu.sndl` and
-`kernels.sndl` are in files of the machine
-level.
+the head of `map.sndl` has the form.
+
+A routine in assembly is a function of an
+`extern` with an `asm(...)`.
 
 ## Environment variables
 
