@@ -530,7 +530,7 @@ The page is that of the reference.
 | B28 | a name after a type that the type does not have | [Data and codata][data] |
 | B29 | a `derives` that finds no given for a field | [Compile time][ct] |
 | B30 | `resume` outside a clause of a handler | [Handlers][hand] |
-| B31 | `with` for an interface that has givens, or for a type variable | [Effects][eff] |
+| B31 | `with` for an interface that has givens | [Effects][eff] |
 | B32 | a number beside an operator, where no given or several fit the other operand | [Literals][lit] |
 | B33 | a use of what is marked `@obsolete` with `error: true` | [API evolution][api] |
 | B34 | `nameOf` of what has no name | [Compile time][ct] |
@@ -587,7 +587,7 @@ The page is that of the reference.
 | X09 | an exit that leaves a `defer` | [Resources][res] |
 | X10 | a clause of an object or a given that takes an exit or an effect its operation does not declare | [Objects][obj] |
 | X11 | a function that does more than the function type of its place names, or a `return`, a `break` or a `continue` that leaves a block that is kept | [Function values][fv] |
-| X12 | a `with` or `handle` around a call of a parameter, for an effect that the parameter's type does not name | [Effects][eff] |
+| X12 | a `with` or `handle` around a call of a parameter, for an effect or a type variable that the parameter's type does not name | [Effects][eff] |
 | X13 | one effect needed at two type arguments | [Effects][eff] |
 | X14 | a clause that binds the value of an exit whose type is still being worked out | [Functions and exits][fn] |
 | X15 | a `for` over a call that yields and gives a value too | [Handlers][hand] |
@@ -967,6 +967,19 @@ passes its operation on, and stays as a level
 because the operation has an exit. `passOnOf`
 (`passon.sndl`) decides it, and the lowering asks
 the same function for the clauses it leaves out.
+
+A `with` for a type variable `A` installs an
+effect that the caller chooses. Its provider needs
+the given `Effect<A>`, B05 when it has none. In
+the frames of a call `A` is held as an effect is:
+X02 is for a block that needs `A` where no `with`
+around the call installs it, and X12 for a block
+whose type does not name `A`.
+
+```
+fn run<A>(body: {Int needs A}): Int =
+  body()   // X02
+```
 
 W09 is a `note` after a call. Its text is never
 shown, since an exit has no trace.
