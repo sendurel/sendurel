@@ -34,7 +34,7 @@ let b = unsafe p.offset(2).load()
 let c = unsafe crc32(0, a.ptr, 16)
 ```
 
-- These need it: a call of a foreign function, `a.ptr`, the functions `load`, `store`, `offset`, `cast` and `Ptr.at`, `Bytes.fromPtr` and `Str.fromCStr`. Without it the call is an error.
+- These need it: a call of a foreign function, a call through a `Ptr`, `bindLate`, `a.ptr`, the functions `load`, `store`, `offset`, `cast` and `Ptr.at`, `Bytes.fromPtr` and `Str.fromCStr`. Without it the call is an error.
 - One `unsafe` covers its whole operand: the call, its receiver and its arguments.
 - It is not a reserved word: it is the prefix only where an operand follows it on its line, and elsewhere it is a name.
 - `unsafe` needs a grant in the build manifest, and so does a function of an `extern`. The grants are the trace of foreign code through the tree of dependencies. [Packages](../toolchain/03-packages.md) has them.
@@ -191,6 +191,54 @@ let n = unsafe snprintf(to, 200,
 - A literal there is an `Int` or a `Float`. Where C reads another width, give a value of that type.
 - A declaration with fixed parameters for such a function is wrong on some targets, so `...` is always written.
 
+## A function found at run time
+
+Some functions of C are known only when the program runs: a library gives their addresses, or a struct holds them. There are two ways to call one.
+
+**A pointer is called.** A `Ptr` of a function type is called as a function is, inside `unsafe`.
+
+```
+let abs = unsafe find("abs")
+  .cast<(CInt) -> CInt>()
+let n = unsafe abs(-5)
+
+@layout(C)
+data Api = (
+  size: CInt,
+  log: Ptr<(CStr) -> CInt>,
+)
+let api = unsafe p.load()
+let _ = unsafe api.log("started")
+```
+
+- The type has what a declaration has: numbers, `Bool`, `Ptr<T>`, `CStr` parameters, and `...` as the last parameter. `CStr` and `...` stand only in a function type written directly in `Ptr<...>` or `cast<...>`.
+- It has no in-out parameter: take a `Ptr<T>`. It has no exits and no `needs`.
+- The type is what the program says it is. Nothing checks it against the function at the address.
+- A call through a null pointer is a `bug`. No other address is checked.
+- Such a call is never `blocking`, and gives no `@lastError`. A `late` block has both.
+
+**A `late` block is filled at run time.** It declares its functions as any `extern` does, and `late "NAME"` in the place of `lib` says that the program finds them.
+
+```
+extern "C" late "gl"
+  fn glClear(mask: CUInt)
+  fn glGetString(name: CUInt): Ptr<U8>
+
+let missing = unsafe bindLate("gl",
+  name => unsafe getProc(name))
+for name in missing
+  print("no function {name}")
+unsafe glClear(0x4000)
+```
+
+- `bindLate` asks its function for the address of each function of the table, by its name in C. It gives the names that came back null.
+- All that a declaration may have holds here: `CStr`, in-out parameters, `...`, `@symbol`, `@lastError` and `blocking`.
+- A call of a function that was not found, or before `bindLate` ran, is a `bug` that names the function.
+- The name of the table is a literal, of letters, digits, `_`, `-` and `.`. Several blocks may name one table.
+- A table belongs to its package, and is one for the process. `bindLate` of another package does not see it. A second `bindLate` asks for each function again.
+- Fill a table before other threads call its functions.
+- Nothing is linked for a `late` block, and it needs no package of kind `native`.
+
 ## Functions that C calls
 
 C may call back into a function it was given. Only a top-level `export "C"` function can be given.
@@ -212,9 +260,9 @@ unsafe qsort(xs.ptr, 5, 4, byValue)
 - The name of an `export "C"` function, used as a value, is its address: a `Ptr` of its function type.
 - It captures nothing. Its state travels in the pointer that the C function takes and passes back.
 - Its parameters and result are types that cross, with no `CStr`, no out-parameter and no `...`.
-- It is also an ordinary function, and Sendurel code may call it. A `Ptr` of a function type cannot be called from Sendurel.
+- It is also an ordinary function, and Sendurel code may call it.
 - Two exported functions of one C name in a program are an error, and so is the name `main`. So is the name of a function that the runtime calls, such as `write`: `@symbol` gives the function another name in C.
-- `export "C"` stands before one function. It takes no `lib` and no `blocking`, which are for an `extern`. A function of an `extern` has no body, and every other function has one, but below `@builtin`.
+- `export "C"` stands before one function. It takes no `lib`, no `late` and no `blocking`, which are for an `extern`. A function of an `extern` has no body, and every other function has one, but below `@builtin`.
 - A dependency with an `export "C"` needs the grant `native`, as one with an `extern` does.
 - Four limits hold inside it, because a continuation cannot be captured across a foreign frame and nothing can unwind one: no exit leaves it, no effect leaves it unhandled, it cannot suspend, and a `bug` in it ends the process. So its signature has no exits and no `needs`.
 - C calls it on the thread that made the foreign call. A call on a thread that C started ends the process with a message.
@@ -233,4 +281,4 @@ extern "C" blocking
   fn sleep(seconds: CUInt): CUInt
 ```
 
-Not in version 0.1: a call of a C function through a pointer found at run time; a struct by value, a union, a bit field and a fixed array inside a struct; a closure as a callback, and a callback on a thread that C started; loading a library by name at run time.
+Not in the language: a struct by value, a union, a bit field and a fixed array inside a struct; a closure as a callback, and a callback on a thread that C started; loading a library by name at run time.

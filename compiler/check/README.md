@@ -557,6 +557,8 @@ The page is that of the reference.
 | B62 | a lambda over several lines that is not the last argument | [Function values][fv] |
 | B63 | a clause that names `self` where its observation does not, or leaves it out where the observation takes the object over | [Objects][obj] |
 | B64 | a dot call without parentheses of a function that changes its receiver or needs an effect | [Calling functions][call] |
+| B59 | a call through a `Ptr` of a type that no function of C has | [FFI][ffi] |
+| B60 | a `bindLate` whose table is no literal, or none of the package | [FFI][ffi] |
 
 ### Compile time: D
 
