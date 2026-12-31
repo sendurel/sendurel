@@ -1,0 +1,265 @@
+// ext/msgpack/src/msgpack/stream.sndl
+// Reading MessagePack from a reader as its
+// bytes come. The window holds what was read
+// and not yet taken. It is walked one head at a
+// time, and a part that is whole goes to the
+// reader of bytes in memory, which checks it.
+
+import std/io { IoError, Reader }
+
+/// The most bytes that [values] holds for one
+/// value, and [events] for one text or binary,
+/// unless a program says another: 16 MiB.
+pub let maxPart: Int = 16_777_216
+
+/// A step in reading MessagePack: the start and
+/// the end of an array or a map, and a value
+/// that holds no others.
+pub data Event =
+  | StartItems
+  | EndItems
+  | StartFields
+  | EndFields
+  | Value(Msgpack)
+  derives Eq
+
+data Kind = | ArrayPart | MapPart
+  derives Eq
+
+// an open part, and how many items are to come
+data Open = (kind: Kind, left: Int)
+
+// what one step over the window has found
+data Unit =
+  | Scalar
+  | Opens(kind: Kind, count: Int)
+  | Short
+
+// `base` is where the window starts in all the
+// bytes
+data Window =
+  (b: Bytes, at: Int, base: Int, last: Bool,
+   limit: Int, open: List<Open>)
+
+fn tooLong(s: Window, from: Int): Never
+    | bad: ParseError =
+  wrong(s.base + from,
+    "a value is longer than {s.limit} bytes")
+
+fn cut(s: Window): Never | bad: ParseError =
+  wrong(s.base + s.b.size, "the bytes end early")
+
+// the number in the `width` bytes from `i`, or
+// -1 when not all are there. No width is more
+// than 4, so it is never below zero
+fn count(s: Window, i: Int, width: Int): Int =
+  if i + width > s.b.size then return -1
+  var n = 0
+  for j in i..i + width
+    n = (n << 8) | s.b[j].toInt
+  n
+
+// a value of `size` bytes from `s.at` on
+fn whole(s: Window, size: Int): (Unit, Int)
+    | bad: ParseError =
+  if size > s.limit then tooLong(s, s.at)
+  if s.at + size > s.b.size then (Short, 0)
+  else (Scalar, s.at + size)
+
+// a value with a length of `width` bytes after
+// its first byte, and `extra` bytes besides
+fn run(s: Window, width: Int, extra: Int)
+    : (Unit, Int) | bad: ParseError =
+  let n = count(s, s.at + 1, width)
+  if n < 0 then return (Short, 0)
+  whole(s, 1 + width + extra + n)
+
+fn opens(s: Window, kind: Kind, n: Int,
+         width: Int): (Unit, Int) =
+  if n < 0 then return (Short, 0)
+  let count = if kind == ArrayPart then n
+    else 2 * n
+  (Opens(kind, count), s.at + 1 + width)
+
+// one step: what stands at `s.at`, and where it
+// ends
+fn step(s: Window): (Unit, Int)
+    | bad: ParseError =
+  if s.at >= s.b.size then return (Short, 0)
+  if s.open.size >= maxDepth then
+    wrong(s.base + s.at, "nested too deep")
+  let first = s.b[s.at].toInt
+  if first < 0x80 or first >= 0xE0 then
+    return whole(s, 1)
+  if first < 0x90 then
+    return opens(s, MapPart, first & 15, 0)
+  if first < 0xA0 then
+    return opens(s, ArrayPart, first & 15, 0)
+  if first < 0xC0 then
+    return whole(s, 1 + (first & 31))
+  match first
+    0xC4 | 0xD9 => run(s, 1, 0)
+    0xC5 | 0xDA => run(s, 2, 0)
+    0xC6 | 0xDB => run(s, 4, 0)
+    // the kind of an extension is one byte more
+    0xC7 => run(s, 1, 1)
+    0xC8 => run(s, 2, 1)
+    0xC9 => run(s, 4, 1)
+    0xCC | 0xD0 => whole(s, 2)
+    0xCD | 0xD1 | 0xD4 => whole(s, 3)
+    0xD5 => whole(s, 4)
+    0xCA | 0xCE | 0xD2 => whole(s, 5)
+    0xD6 => whole(s, 6)
+    0xCB | 0xCF | 0xD3 => whole(s, 9)
+    0xD7 => whole(s, 10)
+    0xD8 => whole(s, 18)
+    0xDC => opens(s, ArrayPart,
+      count(s, s.at + 1, 2), 2)
+    0xDD => opens(s, ArrayPart,
+      count(s, s.at + 1, 4), 4)
+    0xDE => opens(s, MapPart,
+      count(s, s.at + 1, 2), 2)
+    0xDF => opens(s, MapPart,
+      count(s, s.at + 1, 4), 4)
+    // the others are one byte, or no byte that
+    // MessagePack has, which the reader says
+    _ => (Scalar, s.at + 1)
+
+// reads on. The bytes before `keep` are not
+// needed, and are dropped when they are half of
+// the window or more
+fn fill(s: !Window, r: &Reader, keep: !Int)
+    | io: IoError
+    | bad: ParseError =
+  if s.b.size - keep > s.limit then tooLong(s, keep)
+  if keep * 2 >= s.b.size then
+    s.b = s.b[keep..]
+    s.base += keep
+    s.at -= keep
+    keep = 0
+  let part = r.read(65536)
+    on end =>
+      s.last = true
+      return
+  s.b = s.b + part
+
+// the value that the bytes from `from` to `to`
+// spell
+fn scalar(s: Window, from: Int, to: Int): Msgpack
+    | bad: ParseError =
+  var i = 0
+  let part = s.b[from..to]
+  value(part, !i, s.open.size + 1)
+    on bad(e) =>
+      let said = match e
+        Invalid(m, at) =>
+          ParseError.Invalid(m, s.base + from + at)
+        Empty => ParseError.Empty
+      exit bad(said)
+
+// whether the parts around the value that ended
+// have ended too, the inner first
+fn ends(s: !Window): List<Kind> =
+  var done: List<Kind> = []
+  loop
+    if s.open.isEmpty then break
+    let i = s.open.size - 1
+    let top = s.open[i]
+    if top.left > 1 then
+      s.open[i] = top with (left: top.left - 1)
+      break
+    s.open = s.open.take(i)
+    done .= push(top.kind)
+  done
+
+// takes one step into the state: the parts that
+// it opens or ends
+fn take(s: !Window, unit: Unit): List<Kind> =
+  match unit
+    Scalar => ends(!s)
+    Opens(kind, count) =>
+      // an array or a map of no items has ended
+      if count == 0 then return [kind] + ends(!s)
+      s.open .= push(Open(kind, count))
+      []
+    Short => []
+
+/// Reads values that stand one after another
+/// from a reader, as its bytes come. One value
+/// is held at a time.
+///
+/// @param(r) The reader, borrowed.
+/// @param(limit) The most bytes of one value.
+/// @exit(io) The reader failed.
+/// @exit(bad) The bytes are not MessagePack,
+///   they end inside a value, or a value is
+///   longer than the limit. The error has the
+///   offset from the start.
+/// @needs(Yield) Gives each value.
+pub fn values(r: &Reader,
+              limit: PositiveInt = maxPart)
+    | io: IoError
+    | bad: ParseError
+    needs Yield<Msgpack> =
+  var s = Window(b"", 0, 0, false, limit, [])
+  // where the value that is being walked starts
+  var from = 0
+  loop
+    let (unit, end) = step(s)
+    if unit is Short then
+      if s.last then
+        if from == s.b.size then return
+        cut(s)
+      fill(!s, &r, !from)
+      continue
+    if end - from > s.limit then tooLong(s, from)
+    s.at = end
+    let _ = take(!s, unit)
+    if not s.open.isEmpty then continue
+    yield(scalar(s, from, end))
+    from = end
+
+/// Reads the events of values from a reader as
+/// its bytes come, so that an array larger than
+/// the memory can be read. No tree is built,
+/// and only one text or binary is held.
+///
+/// A map comes as `StartFields`, then each key
+/// and its value, then `EndFields`. A key that
+/// is there twice is not looked for.
+///
+/// @param(r) The reader, borrowed.
+/// @param(limit) The most bytes of one value
+///   that holds no others.
+/// @exit(io) The reader failed.
+/// @exit(bad) The bytes are not MessagePack,
+///   they end inside a value, or a part is
+///   longer than the limit. The events before
+///   it have come by then.
+/// @needs(Yield) Gives each event.
+pub fn events(r: &Reader,
+              limit: PositiveInt = maxPart)
+    | io: IoError
+    | bad: ParseError
+    needs Yield<Event> =
+  var s = Window(b"", 0, 0, false, limit, [])
+  loop
+    let (unit, end) = step(s)
+    if unit is Short then
+      if s.last then
+        if s.at == s.b.size and s.open.isEmpty then
+          return
+        cut(s)
+      var keep = s.at
+      fill(!s, &r, !keep)
+      continue
+    match unit
+      Scalar => yield(Value(scalar(s, s.at, end)))
+      Opens(kind, _) =>
+        yield(if kind == ArrayPart then StartItems
+          else StartFields)
+      _ => ()
+    s.at = end
+    for kind in take(!s, unit)
+      yield(if kind == ArrayPart then EndItems
+        else EndFields)
