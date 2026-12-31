@@ -77,6 +77,13 @@ echo 'pub fn two(): Int = 2' > geo/src/geo.sndl
 printf 'import a/geo\ntest "t" {\n  assert geo.two() == 2\n}\n' > geo/tests/geo.sndl
 expect "a module in one file" 1 "belongs in \`src/geo/\`" check geo
 
+# the name after the last dot is no prefix
+mkdir -p geo/src/geo/area
+mv geo/src/geo.sndl geo/src/geo/
+echo 'pub fn three(): Int = 3' > geo/src/geo/area/a.sndl
+printf 'import geo.area\nfn f(): Int = area.three()\n' > geo/src/geo/use.sndl
+expect "the prefix of a submodule" 1 "add \`as area\`" check geo
+
 # `check` of a package reads its tests too
 printf 'test "bad" {\n  assert nope\n}\n' > ws/one/tests/bad.sndl
 expect "check reads tests/" 1 "tests/bad.sndl:2" check ws/one
