@@ -84,6 +84,12 @@
 # read itself. It is right when `ldar` comes before
 # each read of the value in the code for ARM64.
 #
+# The words of a scheduler that the timer of the
+# turns reads with no lock are stored by `rtTell`, a
+# plain store. x64 keeps the order of stores, and
+# the race check makes an atomic step of it. So it
+# does not say that ARM64 is right there.
+#
 # TARGET=windows-x64 (in WSL) runs the programs on
 # Windows, with no choice of processors and no
 # stacks of a hang. TARGET=linux-arm64
@@ -161,6 +167,9 @@ class Case:
 def allCases():
     fs = [f for f in sorted(glob.glob(CASES + "*.sndl"))
         if os.path.basename(f).startswith("threads") or "threadPool" in open(f).read()]
+    # what only Linux on x64 has
+    if TARGET not in ("", "linux-x64", "linux-x64-musl", "linux-x64-glibc"):
+        fs = [f for f in fs if "// x64: only\n" not in open(f).read()]
     fs += [d for d in sorted(glob.glob(CASES + "*.pkg"))
         if os.path.exists(d + "/expected.out")
         and (os.path.basename(d).startswith("threads") or any("threadPool" in open(f).read()
@@ -349,6 +358,10 @@ def markedRuntime(dir):
         # thread by a step of machine/rt.sndl
         s = s.replace("pub fn rtFarEnd(rec: Int) = rtFarCells(rec)\n",
             "pub fn rtFarEnd(rec: Int) =\n  rtFarCells(rec)\n  raceBefore(baseOf(rec) - 64)\n")
+        # what the timer of the turns reads with no
+        # lock: a plain store, which x64 keeps in order
+        s = s.replace("pub fn rtTell(p: Int, v: Int) = sndl_store(p, v)\n",
+            "pub fn rtTell(p: Int, v: Int) = race_store(p, v)\n")
         open(f, "w").write(s)
     text = marks()
     for op, more in (("load", ""), ("store", ", v: Int"), ("add", ", d: Int"),
