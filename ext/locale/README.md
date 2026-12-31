@@ -187,6 +187,18 @@ pub fn formatDateTime(t: DateTime,
 | `Medium` | `Dec 24, 2026` | `2026. dec. 24.` |
 | `Short` | `12/24/26` | `2026. 12. 24.` |
 
+```
+pub data DateParts =
+  | YearMonth
+  | MonthDay
+  | WeekdayMonthDay
+  | YearOnly
+pub fn formatDateParts(d: Date,
+    parts: DateParts,
+    length: Length = Long, ...): Str
+```
+
+- `formatDateParts` writes some parts of a date, such as "December 2026" or "Thu, Dec 24". `Long` has the names written out, `Medium` abbreviated and `Short` numbers, and `Full` is `Long`.
 - The types are the ones of `std/time`. The last two also take an `OffsetDateTime`, and write its offset where `time` is `Full` or `Long`.
 - An instant has no date before it has a zone: `t.inZone(home)` of `ext/zones` gives one.
 - All dates are of the Gregorian calendar.
