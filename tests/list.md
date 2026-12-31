@@ -67,6 +67,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-087 | `channels.sndl` | A producer and a consumer over a channel |
 | T-1245 | `close_while_waiting.sndl` | A channel that closes while a task waits on it |
 | T-1246 | `end_of_branches.sndl` | How `par`, `race` and a cancel end |
+| T-1600 | `hand_over.sndl` | A value before the block of `spawn`, `start` or `background` is handed over: the task owns it, and a resource is closed once |
 | T-864 | `one_state_one_branch.sndl` | Two objects in two branches, by element, by function and by parameter, and the halves of `split` |
 | T-083 | `par_bindings.sndl` | Par with two bindings |
 | T-084 | `par_exit.sndl` | One branch of par takes an exit and the other is canceled |
@@ -1116,6 +1117,7 @@ Each breaks one rule, which its text names.
 | T-1190 | `insertion_empty.sndl` | An empty insertion |
 | T-722 | `insertion_only_string.sndl` | An insertion that holds only a string |
 | T-1000 | `jump_out_of_operation.sndl` | A block given to an operation leaves by no `return` where the operation has only the needs of the block |
+| T-1605 | `kept_captures_pinned.sndl` | A kept function captures no pinned value |
 | T-850 | `kept_fn_assigns_var.sndl` | A kept function that only assigns a `var` captures it |
 | T-971 | `kept_function_needs.sndl` | What a function that an object keeps needs is needed where the object is made |
 | T-821 | `kept_local_fn_var.sndl` | A local function that changes a `var` is returned as a plain function |
@@ -1182,6 +1184,7 @@ Each breaks one rule, which its text names.
 | T-1019 | `number_in_branch_range.sndl` | A number in a branch does not fit the type the place asks for |
 | T-1020 | `number_past_int.sndl` | A number with no other type is an `Int`, and must fit it |
 | T-567 | `number_type_called.sndl` | A number type called as a function |
+| T-1606 | `object_captures_pinned.sndl` | An object holds a pinned value when its type is marked `@pinned` |
 | T-1406 | `object_taken_over_used.sndl` | An observation that names `self` moves its object |
 | T-344 | `obsolete_error/` | A use of a declaration marked obsolete with error: true |
 | T-1145 | `obsolete_type_error/` | A use of a type marked obsolete with `error: true` |
@@ -1224,6 +1227,7 @@ Each breaks one rule, which its text names.
 | T-248 | `partial_exits.sndl` | A private function that writes one of its exits and not the other |
 | T-477 | `pattern_call_effect.sndl` | A function with an effect in a record pattern |
 | T-478 | `pattern_call_uncovered.sndl` | A match whose one arm names a function that has an exit |
+| T-1616 | `pattern_drops_resource.sndl` | A resource that a pattern took out is closed or passed on |
 | T-1141 | `pattern_insertion.sndl` | A text with an insertion as a pattern |
 | T-876 | `pattern_name_assigned.sndl` | A name that a pattern binds is no `var` |
 | T-1323 | `pattern_name_twice.sndl` | A name stands twice in one pattern |
@@ -1321,9 +1325,13 @@ Each breaks one rule, which its text names.
 | T-1369 | `slice_store_no_mark.sndl` | An array goes to a slice that stores with no mark at the call |
 | T-873 | `slice_to_generic.sndl` | A slice is given to a generic function, whose body may use it in two branches |
 | T-1025 | `some_of_exit.sndl` | A test for `Some` on a call that takes the exit `none` |
+| T-1601 | `spawn_captures_resource.sndl` | The block of a task captures no resource: it is handed over |
+| T-1602 | `spawn_drops_handed.sndl` | The block of a task owns the resource it was handed |
+| T-1603 | `spawn_hands_pinned.sndl` | A pinned value is not handed to a task |
 | T-836 | `spawn_inout.sndl` | A spawned task uses an in-out parameter |
 | T-835 | `spawn_local_fn_reads.sndl` | A task calls a local function that reads a `var`, while the block around it changes it |
 | T-834 | `spawn_local_fn_var.sndl` | A task calls a local function that changes a `var`, and a second task does too |
+| T-1604 | `spawn_used_after_handed.sndl` | A value handed to a task has left its owner |
 | T-243 | `spawn_with_exit.sndl` | A spawned block that can still take an exit |
 | T-1433 | `start_handler.sndl` | A handler around `start`: the task does not reach it |
 | T-1434 | `start_not_owned.sndl` | The task that `start` gives is a resource, and is not dropped |
