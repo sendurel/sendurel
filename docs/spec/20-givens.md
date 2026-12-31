@@ -45,6 +45,22 @@ data LegacyOrder =
 - A function that is generic in the type lists the given in its `needs` clause, as `needs Show<T>`. The caller supplies it from the type, with nothing to write.
 - A call whose given does not exist is a compile error that names it: `show(x)` for a type with no `Show`, or `a == b` on a data type with no `Eq`.
 
+**A given with nothing to write ends after its interface.** This is so when every operation has a default, or when the interface has only laws and needs.
+
+```
+codata Number<T>
+    needs Add<T, T => T>,
+      Mul<T, T => T>,
+      IntLiteral<T> =
+  law unit(a: T) = a * 1 == a
+
+given Number<Int>
+```
+
+- The type must have each given that the interface needs.
+- What an interface needs comes with it. A function that `needs Number<T>` may use `+`, `*` and a literal on a `T`.
+- A need that two interfaces bring is one need: `needs Real<T>, Field<T>` has one `Number<T>`.
+
 **A value of an interface type.** An interface is a codata type, so a value of it can be written as a type, built as an object and returned. It is an ordinary value. It is passed as an argument and its operations are called with a dot. It is never installed, and the lookup of givens never finds it.
 
 ```
