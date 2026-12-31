@@ -166,6 +166,8 @@ math.ieeeLess(1.0, nan) // false
 
 They are for code that must answer as a machine does: an interpreter, a compiler that folds constants.
 
+Each of the six is there in generic code too, with `Real<T>`: `ieeeLess(a, b)` on two `T` is false when either is a NaN.
+
 ## Nearly equal
 
 ```
@@ -210,6 +212,7 @@ pub fn nextPowerOfTwo(n: Int): Int
 
 - `gcd` is the greatest common divisor, never negative. `gcd(0, 0)` is 0. The smallest `Int` with itself or with zero is a `bug`, since that divisor does not fit.
 - `lcm` is the least common multiple, never negative. `lcm` with a zero is 0. A result that does not fit is a `bug`, as in any arithmetic.
+- `gcd` and `lcm` take two whole numbers of any other type too, with `Integer<T>`.
 - `isqrt(n)` is the largest integer whose square is at most `n`. A negative `n` is a `bug`.
 - `powMod(base, exp, m)` is `base ** exp % m` without the large power. `m` must be above zero and `exp` zero or more, or it is a `bug`. No step of it overflows.
 - `gcdExtended(a, b)` is `(g, x, y)` with `a * x + b * y == g`, and `g` never negative. Of the many `x` and `y` it gives those of the extended Euclidean algorithm: `x` is at most `b / g` in size and `y` at most `a / g`. `gcdExtended(0, 0)` is `(0, 0, 0)`. A `g` that does not fit is a `bug`.
@@ -436,6 +439,29 @@ pub fn sinCos(x: F32): (F32, F32)
 let x: F32 = 2.0
 math.sqrt(x)    // 1.4142135
 ```
+
+## Generic code
+
+`Floating<T>` is the interface of a number with roots, powers and angles. `Float` and `F32` have it.
+
+```
+pub codata Floating<T>
+    needs Field<T>, Real<T>,
+    FloatLiteral<T>
+```
+
+```
+import std/math { Floating, sqrt }
+
+fn length<T>(xs: List<T>): T
+    needs Floating<T> =
+  sqrt(xs.map(x => x * x).sum)
+```
+
+- It has every function that this package has for both types: those of the list under F32, `floor` and `isClose`. In generic code `isClose` is given both tolerances.
+- A new type writes `sqrt`, `exp`, `ln`, `sin`, `cos`, `atan` and `floor`. The others have default bodies made of these. For a type as exact as a `Float` they are right to a few units in the last place.
+- `divFloor(a, b)` is `floor(a / b)`, and `remFloor(a, b)` the rest, with the sign of `b`.
+- On a `Float` or an `F32` a call takes the function for that type, as it does with no interface.
 
 ## More
 
