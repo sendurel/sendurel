@@ -438,6 +438,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1271 | `copy_on_change.sndl` | A capacity changes no result, and a held value is copied |
 | T-251 | `defer_order.sndl` | `defer` with `use`: the order of cleanup on a return, an exit and a bug |
 | T-1702 | `each_gives.sndl` | `Each` gives its items away, and takes the value that is walked |
+| T-1609 | `generic_close.sndl` | A generic function closes what a value of its type variable holds, whatever the type is |
 | T-079 | `in_out.sndl` | Pop through an in-out argument and through a dot call |
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
 | T-1272 | `in_out_order.sndl` | The order of a change in-out, and two places of one variable |
