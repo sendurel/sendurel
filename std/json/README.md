@@ -151,6 +151,7 @@ pub fn isNull(j: Json): Bool
 - `doc["key"]` reads a field of an object, and `doc[2]` an item of a list. Both take `none` for a key or a place that is not there, and for a document of another kind.
 - So a missing step at any depth falls through to one `else`.
 - `doc with ["key": v]` stores a field. It gives a changed document, and is a `bug` on a document that is not an object.
+- `doc with ["a": ["b": v]]` goes into the part under `"a"` and keeps the rest of it. It is a `bug` when `"a"` is not there.
 - `match` on the cases does the rest.
 
 ```
