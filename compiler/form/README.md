@@ -54,10 +54,11 @@ print(form.moduleText(r.module))
   and every module it reaches: one `FModule`
   per source file, linked by `symKey`.
 - `keepWhen(db, modules, testing)` leaves one
-  declaration of each pair under `@when`, for
-  the system the unit was checked for, and
-  gives a message for a condition it cannot
-  work out. Every build and the interpreter
+  declaration of each name under `@when`, for
+  the system the unit was checked for: the
+  version that holds, or the default. It gives
+  a message for a condition it cannot work
+  out. Every build and the interpreter
   run it after the lowering.
 - A `comptime` block, wherever it stands, is a
   unit of kind `global` of its own at the top

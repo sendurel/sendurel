@@ -594,7 +594,7 @@ fn f(b: Box): Box =
 ## What is not lowered
 
 - The forms the checker leaves untyped: core makes them `Unsupported`.
-- `@when`: core lowers every declaration of a pair, and the compiler keeps one for the build after the lowering.
+- `@when`: core lowers every declaration of a name, and the compiler keeps one for the build after the lowering. For the interpreter and compile time it keeps the one with no condition where there is one.
 - A `comptime` block stays `EComptime`, wherever it stands; the form makes it a unit the compiler runs.
 - The effects a function needs: its hidden givens are there, its effects are not listed.
 - `unique` and `resource` on a data type.
