@@ -46,6 +46,7 @@ fn main() =
   print(xs)
 ```
 
+- Each line with a mistake is marked `// error`, and the check wants a message at that line. A mark in a comment of its own is about the next line of code.
 - The line `// expect:` has the part of the message that the program is about. The whole message is kept in `tests/reject/baselines/`, and `sndl test tests/reject` compares with it. `--accept` writes it.
 - The file breaks one rule and holds nothing else that could fail. A few break the same rule in several places.
 - It has no `test` blocks.

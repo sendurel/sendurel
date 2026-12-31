@@ -18,6 +18,9 @@ CASES = "compiler/check/tests/cases.d"
 KINDS = ("decls", "bodies", "exits", "unique")
 EXACT = re.compile(r"// expect: \[(\w+)\] (.*)$")
 LOOSE = re.compile(r"^// expect: (.*)$")
+# a line of a program that must not compile that has
+# a mistake of its own
+MARK = re.compile(r"// error\b")
 # the messages kept are those for one system, as a
 # file may be built for some systems alone
 SYSTEM = "linux-x64-musl"
@@ -153,6 +156,22 @@ def exact_problems(unit, code, messages):
     return out
 
 
+def marked(unit):
+    # the lines marked `// error`; a mark in a comment
+    # of its own is about the next line of code
+    pending = None
+    for f, i, l in lines_of(unit):
+        alone = l.strip().startswith("//")
+        if pending and not alone:
+            yield (f, i)
+            pending = None
+        if MARK.search(l):
+            if l.strip().startswith("// error"):
+                pending = f
+            else:
+                yield (f, i)
+
+
 def loose_problems(unit, code, messages):
     wanted = [m.group(1).strip() for _, _, l in lines_of(unit)
               for m in [LOOSE.match(l)] if m]
@@ -160,6 +179,12 @@ def loose_problems(unit, code, messages):
            if not any(w in l for l in messages)]
     if not wanted:
         out.append("no `// expect:` line")
+    # one message would meet the line `// expect:`
+    # though the other mistakes are accepted
+    said = {(slashed(m.group(1)), int(m.group(2)))
+            for m in map(MESSAGE.match, messages) if m}
+    out += ["no message at %s:%d, marked `// error`" % at
+            for at in marked(unit) if at not in said]
     if code != 1:
         out.append("exit %d, not 1" % code)
     return out
