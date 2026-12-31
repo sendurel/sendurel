@@ -72,6 +72,7 @@ fn fold(op: Op): Value =
 
 - It is for a declaration whose body is not ready, as many functions of the library are. The signature is checked, and callers compile.
 - There is no new syntax. A function still needs a body, so a forgotten one is still an error.
+- Each use is a warning, which names the type that is expected there. So a program with a hole still builds and runs, and the hole is not forgotten.
 - A test expects it with `expectBug`, and a tool can list every use by its name.
 - It takes an optional text, which is added to the message.
 - A `pub` function of a published package that still holds one is a warning.
