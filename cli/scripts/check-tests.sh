@@ -756,6 +756,28 @@ run test parts.sndl
 expect "the part that failed" \
 '  in the step "pay 2"
   in the setup of its fixtures' "$(grep '^  in ' $D/log)"
+# a test with a limit of its own
+mkdir -p $D/own
+cat > $D/own/own.sndl <<'X'
+import std/test { timeLimit }
+
+@timeLimit(1)
+test "loops" {
+  var n = 0
+  while true
+    n = if n > 5 then 0 else n + 1
+}
+
+test "after" { assert true }
+X
+cd $D/own || exit 1
+run test own.sndl
+expect "a limit that a test sets itself" \
+"fail       loops: it ran longer than 1 s
+pass       after
+tests: 2 blocks, 1 passed, 1 failed, 0 not built, \
+0 skipped, 0 failed as expected
+exit 1" "$(cat $D/log; echo "exit $code")"
 cd /
 rm -rf $D
 exit $bad
