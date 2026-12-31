@@ -12,6 +12,8 @@
 # - wants the disassembler to read the bytes
 #   back as llvm-mc --disassemble does, and
 #   the form it reads to give the same bytes;
+# - reads the text of the corpus again, and wants
+#   the same bytes;
 # - assembles whole functions with labels,
 #   alignment and relocations, and wants the
 #   bytes and relocations of llvm-mc's object.
@@ -68,6 +70,10 @@ paste "$tmp/ourdis" "$tmp/mcdis" | awk -F'\t' '
     "read back %d, failed %d\n", same, bad, back, badr
     exit (bad + badr > 0) }'
 e2=$?
+# the text read again
+"$M" parse > "$tmp/parse" || exit 2
+tail -1 "$tmp/parse"
+[ "$(wc -l < "$tmp/parse")" -eq 1 ] || { head -20 "$tmp/parse"; e2=1; }
 # whole functions
 e3=0
 for f in small rand1 rand2 rand3 rand42; do

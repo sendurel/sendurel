@@ -7,6 +7,8 @@
 # - writes the text of a corpus made from every
 #   form of the table, and wants llvm-mc to
 #   assemble each line to the same word;
+# - reads the text of the corpus again, and wants
+#   the same words;
 # - assembles a function with labels, branches
 #   and alignment, and wants llvm-mc's words.
 S=${SNDL:-out/p9/sndl}
@@ -36,6 +38,9 @@ paste "$tmp/corpus" "$tmp/want" | awk -F'\t' '
       if (bad <= 20) print "WORD " $1 " ours " $2 " llvm " $3 } }
   END { printf "encode: %d same words, %d different\n", same, bad
     exit (bad > 0) }' || exit 1
+"$M" parse > "$tmp/parse" || exit 2
+tail -1 "$tmp/parse"
+[ "$(wc -l < "$tmp/parse")" -eq 1 ] || { head -20 "$tmp/parse"; exit 1; }
 "$M" asm > "$tmp/f.s" && "$M" words > "$tmp/ours" || exit 1
 words "$tmp/f.s" > "$tmp/want" || { cat "$tmp/want"; exit 1; }
 cmp -s "$tmp/ours" "$tmp/want" || {
