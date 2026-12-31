@@ -176,7 +176,7 @@ exports = ["billing", "billing.tax"]
 
 **The describing keys,** such as `description` and `license`, say what a package is, for the registry, the document site and `sndl audit`. The compiler reads none of them. [The manifest](04-manifest.md) lists them.
 
-**Default imports** are listed in the manifest and apply to every file of the package, in the way global usings do in C#. Not in version 0.1: a build refuses the key, as [The manifest](04-manifest.md) says.
+**Default imports** are listed in the manifest and apply to every file of the package, in the way global usings do in C#. [The manifest](04-manifest.md) has the rule.
 
 ```
 [imports]
@@ -261,7 +261,7 @@ exports = ["checks"]
 - Another package may use its exports in its tests only, through `[dev-dependencies]`.
 - It cannot be published. Helpers meant for everyone are a `library`.
 
-**App interface.** An `app` declares whether it runs in a terminal, as a windowed program or as a background service. Version 0.1 builds `console` alone, and refuses the others and `[app.linux]`.
+**App interface.** An `app` declares whether it runs in a terminal, as a windowed program or as a background service. The tool builds `console` alone, and refuses the others, under `[app]` and under `[app.TARGET]`.
 
 ```
 [package]
