@@ -186,6 +186,27 @@ scope s
   c.next()
 ```
 
+**A channel of resources is made by a scope.** Somebody has to close what nobody received. So `channel<Conn>(16)` is refused, and `s.channel<Conn>(16)` gives a channel that belongs to the scope `s`.
+
+```
+scope s
+  let ch = s.channel<Conn>(16)
+  for i in 1..=4
+    s.spawn {
+      loop
+        use c = ch.receive() orelse break
+        respond(c)
+    }
+  loop
+    ch.send(l.accept()) orelse break
+```
+
+- It is a plain `Channel<Conn>`, used as any other. Its item may be of any type that is not pinned.
+- When the scope is over, by any way, it closes the channel, and then each value that is still in it, the last sent first. A handle that is kept longer finds the channel closed.
+- `receive` gives a resource, so its result is bound with `use` or passed on.
+- `send` takes the resource over. When the channel is closed, or the task is canceled while it waits, the resource is closed in the sender's task.
+- In a `select`, a resource to send is a name. It is moved only in the arm that wins.
+
 **`select` waits for one of several channel operations** and does exactly one of them. The others never happen.
 
 ```
