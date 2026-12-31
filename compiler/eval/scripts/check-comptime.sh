@@ -1,8 +1,8 @@
 #!/bin/sh
 # compiler/eval/scripts/check-comptime.sh
 # Runs `test` of the tool on each program under
-# scripts/comptime/, which compile time refuses,
-# and looks for each line `// error: <text>` of
+# scripts/comptime/, a test block of which compile
+# time refuses, and looks for each line `// error: <text>` of
 # the program in what the tool writes. Prints one
 # line of totals. Run from the root of the
 # repository, after building out/p3/eval.
