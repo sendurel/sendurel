@@ -33,8 +33,33 @@ def check(name, ok, seen=""):
     BAD += not ok
 
 
+# What a shell does for one program: a group of its own on
+# the terminal, a line when it stops, and on it goes.
+JOB = """
+import os, signal, sys, termios
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+before = termios.tcgetattr(0)
+pid = os.fork()
+if pid == 0:
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+    os.execv(sys.argv[1], sys.argv[1:])
+while True:
+    _, st = os.waitpid(pid, os.WUNTRACED)
+    if not os.WIFSTOPPED(st):
+        sys.exit(os.waitstatus_to_exitcode(st) % 256)
+    os.tcsetpgrp(0, os.getpid())
+    same = termios.tcgetattr(0) == before
+    os.write(1, b"[stopped %d %d]" % (os.WSTOPSIG(st), same))
+    os.tcsetpgrp(0, pid)
+    os.kill(pid, signal.SIGCONT)
+"""
+
+
 class Run:
-    def __init__(self, *args, env=None, rows=30, columns=100):
+    def __init__(self, *args, env=None, rows=30, columns=100,
+                 piped=None, job=False):
         self.master, self.slave = pty.openpty()
         self.resize(rows, columns)
         self.before = termios.tcgetattr(self.slave)
@@ -45,11 +70,19 @@ class Run:
         full.update({"TERM": "xterm-256color"}, **(env or {}))
         self.out = b""
         cmd = shlex.split(os.environ.get("RUNNER", ""))
+        if job:
+            cmd = [sys.executable, "-c", JOB] + cmd
+        # with `piped` no stream but the errors is the terminal
         self.p = subprocess.Popen(
-            cmd + [sys.argv[1], *args], stdin=self.slave,
-            stdout=self.slave, stderr=self.slave, env=full,
+            cmd + [sys.argv[1], *args],
+            stdin=self.slave if piped is None else subprocess.PIPE,
+            stdout=self.slave if piped is None else subprocess.PIPE,
+            stderr=self.slave, env=full,
             start_new_session=True,
-            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+            preexec_fn=lambda: fcntl.ioctl(2, termios.TIOCSCTTY, 0))
+        if piped is not None:
+            self.p.stdin.write(piped)
+            self.p.stdin.close()
 
     def resize(self, rows, columns):
         fcntl.ioctl(self.master, termios.TIOCSWINSZ,
@@ -320,6 +353,71 @@ code = r.end()
 check("a hidden line", code == 0 and r.out.count(b"secret") == 1
       and r.out.count(b"open") == 2 and b"then open" in r.out, r.out)
 check("a hidden line: the modes are as before", r.modes() == r.before)
+
+r = Run("hiddenpiped", piped=b"data\n")
+check("a hidden line beside a pipe: asks", r.wait(b"Password: "), r.out)
+check("a hidden line beside a pipe: not shown",
+      not r.modes()[3] & termios.ECHO)
+r.send(b"secret\n")
+got = r.p.stdout.read()
+check("a hidden line beside a pipe", r.end() == 0
+      and got == b"got secret, piped data\n" and b"secret" not in r.out,
+      (got, r.out))
+check("a hidden line beside a pipe: the modes are as before",
+      r.modes() == r.before)
+
+r = Run("piped", piped=b"data\n")
+check("beside a pipe: it starts", r.wait(b"ready"), r.out)
+r.send(b"x\x1b")
+check("beside a pipe: reads keys", r.wait(b"Typed(c: 'x')")
+      and r.wait(b"Press(key: Escape"), r.out[-300:])
+r.resize(41, 121)
+check("beside a pipe: tells a new size",
+      r.wait(b"Size(rows: 41, columns: 121)"), r.out[-300:])
+r.send(b"q")
+got = r.p.stdout.read()
+ends("beside a pipe", r, 0)
+check("beside a pipe: the streams stay", got == b"piped data\n", got)
+
+r = Run("keys", piped=b"")
+check("no terminal for a pipe without `evenPiped`", r.end() == 5, r.out)
+
+r = Run("stop", job=True)
+r.wait(b"ready")
+r.send(b"\x1a")
+check("Ctrl+Z stops it, with the modes as before",
+      r.wait(b"\x1b[?1049l[stopped ")
+      and r.wait(b" 1]"), r.out[-300:])
+check("it goes on", r.wait(b"Resized(size: Size(rows: 30, columns: 100))")
+      and b"\x1b[?1049h" in r.out.split(b"[stopped")[-1], r.out[-300:])
+check("keys are not held after it", not r.modes()[3] & termios.ICANON)
+r.send(b"q")
+ends("after a stop", r, 0)
+
+r = Run("releases")
+r.wait(b"ready")
+check("asks for keys let go", b"\x1b[>31u" in r.out, r.out)
+r.send(b"\x1b[119;;119u\x1b[119;1:3u")
+check("a key let go", r.wait(b"Release(key: Typed(c: 'w')"), r.out[-300:])
+r.send(b"\x1b[99;5u")
+ends("Ctrl+C with keys let go", r, 130)
+
+r = Run("redraw")
+r.wait(b"q ends")
+r.out = b""
+r.send(b"x")
+check("draws only what changed",
+      r.wait(b"\x1b[?2026h\x1b[0m\x1b[1;5H1\x1b[4;9H\x1b[?2026l"), r.out)
+r.send(b"q")
+ends("drawing what changed", r, 0)
+
+r = Run("bell")
+r.end()
+check("a bell and a notification with no `open`",
+      r.out == b"\x07\x1b]9;built\x07", r.out)
+r = Run("bell", piped=b"")
+got = r.p.stdout.read()
+check("a pipe gets no bell", got == b"", got)
 
 print("check-pty:", "ok" if not BAD else f"{BAD} failed")
 sys.exit(BAD != 0)
