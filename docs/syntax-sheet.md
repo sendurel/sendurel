@@ -965,6 +965,12 @@ extern "C" late "gl"
 let missing = unsafe bindLate("gl",
   name => unsafe getProc(name))
 
+// a value that C carries as its user pointer
+let k = Kept<keep Int -> Int>(n => n + 1)
+unsafe onEvent(event, k.ptr)
+let g = unsafe Kept.at<Int -> Int>(user)
+k.release()
+
 // a data type with the layout of C
 @layout(C)
 data Timeval = (sec: CLong, usec: CLong)
