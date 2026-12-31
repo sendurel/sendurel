@@ -23,6 +23,7 @@ import std/json
 | [encoding](../std/encoding/README.md) | Bytes as text: hex, Base32, Base64, percent encoding; numbers as bytes in `encoding.binary` |
 | [fs](../std/fs/README.md) | Files, directories and paths |
 | [graphs](../std/graphs/README.md) | A graph, walks, a topological order, cheapest paths |
+| [http](../std/http/README.md) | The headers of HTTP: checked names and values, and their lines |
 | [io](../std/io/README.md) | Readers and writers of bytes |
 | [json](../std/json/README.md) | Reading and writing JSON |
 | [log](../std/log/README.md) | Logging with levels, fields and named loggers; files that rotate |
