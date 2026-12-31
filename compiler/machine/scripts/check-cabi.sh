@@ -7,7 +7,10 @@
 # one that uses 600 KB of stack, and
 # compiler/machine/tests/cabi.d/probe.sndl calls
 # them, on the main stack and in tasks. Its output
-# must be probe.out beside it.
+# must be probe.out beside it. Then struct-probe.py
+# writes N functions (300) from SEED (1), with random
+# structs by value as parameters and results, called
+# in both directions.
 # Targets, all of them without a name:
 # - linux-x64: a shared library of gcc;
 # - linux-arm64: one of aarch64-linux-gnu-gcc,
@@ -21,12 +24,17 @@
 # MACHINE is the `sndl` tool. Run from the root.
 M=$(realpath "${MACHINE:-out/p9/sndl}")
 export SNDL_HOME=${SNDL_HOME:-$(pwd)}
-P=compiler/machine/scripts/c-probe.c
-X=compiler/machine/tests/cabi.d
+S=compiler/machine/scripts
 D=$(mktemp -d)
 bad=0
 mkdir -p "$D/c" "$D/app/src/app"
-cp $X/probe.sndl "$D/app/src/app/app.sndl"
+mkdir "$D/random" "$D/fixed"
+cp $S/c-probe.c "$D/fixed/probe.c"
+# the names of its functions, for macho-run.c
+sed -n 's/^API [^(]*[ *]\([A-Za-z0-9]*\)(.*/  X(\1) \\/p' $S/c-probe.c \
+  | sed '1i #define PROBES(X) \\' > "$D/fixed/probe.h"
+cp compiler/machine/tests/cabi.d/probe.* "$D/fixed/"
+python3 $S/struct-probe.py "${SEED:-1}" "${N:-300}" "$D/random" || exit 1
 cat > "$D/c/package.toml" <<'T'
 [package]
 name    = "demo/cprobe"
@@ -64,18 +72,23 @@ check() {
   if [ -s "$D/log" ] && [ ! -f "$2" ]; then
     echo "FAIL  $1: does not build"; sed 's/^/  /' "$D/log"; bad=1; return
   fi
-  t=$1; f=$2; shift 2
+  what="$1 $K"; f=$2; shift 2
   (cd "$D" && "$@" "$f") > "$D/out" 2> "$D/err"
   got=$?
   tr -d '\r' < "$D/out" > "$D/out1"
-  if [ $got = 0 ] && cmp -s "$D/out1" $X/probe.out; then echo "pass  $t"
+  if [ $got = 0 ] && cmp -s "$D/out1" $X/probe.out; then echo "pass  $what"
   else
-    echo "FAIL  $t: exit $got"; bad=1
+    echo "FAIL  $what: exit $got"; bad=1
     diff $X/probe.out "$D/out1" | sed 's/^/  /'; head -5 "$D/err"
   fi
 }
 # shellcheck disable=SC2048  # targets have no spaces
 for t in ${*:-linux-x64 linux-arm64 macos-arm64 windows-x64}; do
+  for K in fixed random; do
+  X=$D/$K
+  P=$X/probe.c
+  rm -f "$D/x64" "$D/arm64" "$D/mac" "$D/win.exe"
+  cp "$X/probe.sndl" "$D/app/src/app/app.sndl"
   case $t in
   linux-x64)
     gcc -O2 -shared -fPIC -o "$D/libcprobe.so" $P
@@ -89,14 +102,16 @@ for t in ${*:-linux-x64 linux-arm64 macos-arm64 windows-x64}; do
       -E LD_LIBRARY_PATH="$D/arm" ;;
   macos-arm64)
     clang -target arm64-apple-macos11 -O2 -fno-stack-protector \
+      -fno-vectorize -fno-slp-vectorize -mllvm -aarch64-neon-syntax=generic \
       -S -o "$D/mac.s" $P
     # gas reads it without the comments and the
     # directives of Mach-O
     sed -e 's/;.*//' -e 's/^[[:space:]]*\.section.*/.text/' \
       -e '/^[[:space:]]*\.\(build_version\|subsections\|cfi\|loh\)/d' \
       "$D/mac.s" > "$D/probe.s"
-    aarch64-linux-gnu-gcc -static -O1 -w -DPROBE -o "$D/macho-run" \
-      compiler/machine/scripts/macho-run.c "$D/probe.s" -lm
+    aarch64-linux-gnu-gcc -static -O1 -w -DPROBE="\"$X/probe.h\"" \
+      -o "$D/macho-run" \
+      $S/macho-run.c "$D/probe.s" -lm
     build $t "$D/mac"
     check $t "$D/mac" qemu-aarch64 "$D/macho-run" ;;
   windows-x64)
@@ -107,6 +122,7 @@ for t in ${*:-linux-x64 linux-arm64 macos-arm64 windows-x64}; do
     check $t "$D/win.exe" ${WINE:-wine} ;;
   *) echo "no target $t"; bad=1 ;;
   esac
+  done
 done
 rm -r "$D"
 exit $bad
