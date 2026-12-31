@@ -26,6 +26,7 @@ pub fn u32(b: Bytes, at: Int,
            order: ByteOrder): U32
 pub fn u64(b: Bytes, at: Int,
            order: ByteOrder): U64
+// i16, i32, i64, f32 and f64 alike
 
 pub fn bytes(x: U16, order: ByteOrder)
     : Bytes
@@ -33,11 +34,12 @@ pub fn bytes(x: U32, order: ByteOrder)
     : Bytes
 pub fn bytes(x: U64, order: ByteOrder)
     : Bytes
+// and I16, I32, Int, F32 and Float
 ```
 
 - `u32(b, at, order)` reads four bytes from the offset `at`. Bytes past the end are a `bug`.
 - `x.bytes(order)` gives the bytes of the number, two, four or eight.
-- A signed number goes through `wrapI32` and `wrapU32` of core, and a float through its `bits`.
+- `i16`, `i32` and `i64` read a signed number in two's complement, and `f32` and `f64` a float. `i64` gives an `Int`.
 
 ```
 let magic = head.u32(0, LittleEndian)
