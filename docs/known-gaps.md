@@ -79,7 +79,6 @@ What the compiler is known to get wrong or not to build, with the program that s
 | A dot call where two imported modules each have a generic function of that name, told apart only by their `needs` | The first one is taken, with no word | A compile error that names both |
 | A provider with a `var` of its own, used by its name after the `with` that took it | It is accepted, and both reach one state | It has moved, so it is a compile error |
 | The trace of a `Bug` | `b.trace` is always empty | The calls, the innermost first |
-| An exit that leaves a `test` | The report says `exit odd`, without its value | It says the value too |
 | A map literal with one key twice, as `["a": 1, "a": 2]` | The last one counts, with no word | The reference does not say. In an update it is a compile error |
 | An effect with a rest variable, as `effect Twice<T, ..E>` | It can be declared, and `with Twice = doubled<Int ..Console>()` is refused with R02 and B01 | It is installed, as a codata type with a rest is used |
 | More than 16,384 kept continuations at one time | The program stops with the bug "the stack is full", since each keeps 64 KB of address space. With `SNDL_STACK_MB` raised, Linux allows about 32,000 | They take the memory that they use, and the message names them |
