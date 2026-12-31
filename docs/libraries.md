@@ -30,7 +30,7 @@ import std/json
 | [math](../std/math/README.md) | Functions on numbers |
 | [net](../std/net/README.md) | IP addresses and ranges, a host with a port, URIs |
 | [numerics](../std/numerics/README.md) | Number types: integers of 128 bits, integers, floats and decimals of any size, fractions, complex numbers, 16-bit floats |
-| [os](../std/os/README.md) | Arguments, the environment, processes, the standard streams |
+| [os](../std/os/README.md) | Arguments, the environment, processes, the standard streams, libraries loaded by name |
 | [random](../std/random/README.md) | Random numbers behind an effect |
 | [search](../std/search/README.md) | Search as an effect: first, all, by depth, by breadth, cheapest first |
 | [semver](../std/semver/README.md) | Versions by Semantic Versioning: reading, order, compatible ranges |

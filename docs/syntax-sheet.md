@@ -962,8 +962,9 @@ let n = unsafe f("%d", 1)
 extern "C" late "gl"
   fn glClear(mask: CUInt)
 
+let lib = unsafe Library.open("libGL.so.1")
 let missing = unsafe bindLate("gl",
-  name => unsafe getProc(name))
+  name => lib.find(name))
 
 // a value that C carries as its user pointer
 let k = Kept<keep Int -> Int>(n => n + 1)
