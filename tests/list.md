@@ -270,6 +270,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-887 | `in_out_small_helper.sndl` | `x .= f(..)` on an in-out list with a small function: the list is changed in place where nothing can stop, and other holders keep their value |
 | T-255 | `keep_function.sndl` | Kept functions in a table of routes, with an `alias` for the handler type |
 | T-1343 | `lambda_gives_object.sndl` | The exits of an object's clauses are not those of the function |
+| T-2100 | `lambda_over_pairs.sndl` | A lambda of two parameters where the call passes a pair |
 | T-1259 | `lambda_rules.sndl` | `return` ends a lambda, a lambda may stand before the argument that fixes its type, and the order of the calls |
 | T-256 | `lazy_rest.sndl` | A `lazy` value whose block has an exit and needs an effect |
 | T-1741 | `lent_place_open_value.sndl` | A place that is lent a value takes one whose type is not known yet: a name in a lambda, the result of a generic call, an empty list |
