@@ -294,7 +294,7 @@ c.next()
 - A call is not given the place and the name together, as it is not given one value twice.
 - After the last use the place is free again. A use far below can turn an earlier line into an error, so the message names both lines. The other arms of an `if` or a `match` are not on the way, nor is what follows a `return`. A use in a loop counts for the next round.
 - A borrow of a resource may have a name too: `let d = &house.door`. The name owns nothing, so nothing is closed by it.
-- Only `let` names a borrow. A `var` does not.
+- Only `let` names a borrow or a slice. A `var` does not: `var p = &a[1..]` is a compile error.
 
 ```
 let c = &s.child
