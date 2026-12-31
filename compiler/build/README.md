@@ -87,7 +87,8 @@ pub data Finding =
   (sources: Sources,
    manifest: Str = "",
    locked: Bool = false,
-   ext: Str = "")
+   ext: Str = "",
+   renew: Str = "")
 
 pub fn findPackages(target: Str,
     f: Finding): Map<Str, Str>
@@ -97,11 +98,12 @@ pub fn members(dir: Str): List<Str>
     | bad: Str needs Fs
 ```
 
-- `findPackages` reads the manifest of the target's package and of every package it depends on, fetches those from git repositories that are not in the cache, and gives the folder of each. It writes `package.lock` when it changes, beside the manifest or beside the `workspace.toml` the package is a member of.
-- A program file is a package of its own: its manifest is its `//:` lines, and its lockfile stands beside it, as `count.sndl.lock` (`program.sndl`). The lockfile is written when a line names a package by git or grants something.
+- `findPackages` reads the manifest of the target's package and of every package it depends on, fetches those from git repositories that are not in the cache, unpacks those from archives into it, and gives the folder of each. It writes `package.lock` when it changes, beside the manifest or beside the `workspace.toml` the package is a member of.
+- A program file is a package of its own: its manifest is its `//:` lines, and its lockfile stands beside it, as `count.sndl.lock` (`program.sndl`). The lockfile is written when a line names a package by git or by an archive, or grants something.
 - `manifest` is a text to take in place of the target's own `package.toml`, or of the whole program file, which `sndl add` tries before it writes.
 - `locked` makes a `package.lock` that would change an error, for a build on a server.
 - `ext` is the folder of the extras that come with the toolchain, or `""` for none.
+- `renew` names the package whose pinned archive is not kept, as `sndl add --url` asks, or is `""`.
 - `members` gives the folders of the packages of a workspace.
 
 A commit is kept under the cache, its files as git holds them:
@@ -113,14 +115,46 @@ A commit is kept under the cache, its files as git holds them:
 
 `<name>` is the last part of the address, and `<hash>` a hash of all of it. The file `.hash` is written last, so a commit is there when it is. Pruning leaves these alone. [The manifest page](../../docs/toolchain/04-manifest.md), "Dependencies by git", has the rules.
 
+## Archives of packages
+
+```
+pub fn packingOf(dir: Str): Packing
+    | bad: List<Str> needs Fs
+pub fn packedManifest(p: Packing,
+    effects: List<Str>,
+    grants: List<Str>): Str
+pub fn packFiles(
+    files: List<(Str, Bytes)>): Bytes
+    | bad: Str
+pub fn filesIn(data: Bytes)
+    : List<(Str, Bytes)> | bad: Str
+pub fn archiveHash(data: Bytes): Str
+```
+
+- `packingOf` gathers what goes into the archive of a package, and gives each reason it cannot be packed.
+- `packFiles` makes the archive, and `filesIn` reads one. `filesIn` refuses what the tool does not write.
+- `readArchive` takes one from its file into the cache. It refuses an address of the web.
+
+```
+<cache>/archives/<hash>.sndlib
+<cache>/packages/<name>-<version>-<hash>/
+<cache>/packages/<name>-<version>-<hash>.hash
+```
+
+`<name>` is the group and the name of the package, as `acme.billing`. The file `.hash` is written last, so a package is there when it is. Pruning leaves these alone. [The manifest page](../../docs/toolchain/04-manifest.md), "Dependencies by an archive", has the rules, and [Packages](../../docs/toolchain/03-packages.md), "Published form", the layout.
+
 ## Libraries of C
 
 `foreign.sndl` finds the library of each function that an `extern "C"` declares. The files of the program say `lib "z"`, and a package of kind `native` with `lib = "z"` says what the library's file is called. The package of the file must list that package under `[dependencies]`.
 
 - A function with no `lib` is one of the target's C library.
 - A DLL that every Windows has, as `user32`, needs no package. `windowsLibraries` of [`sndl/link`](../link/README.md) lists them.
-- A shared library is one of the system (`provider = "system"`). The build does not read its file. A self-contained program for Linux cannot load one, so it needs a target with glibc.
-- A static library is a file of its package, `native/<target>/lib<name>.a`, and goes into the program. Only a program for Linux links one. The static libraries of the packages it depends on come with it.
+- The way of a library on the target, `manifest.wayFor`, says what it is: static or shared, of the package or of the system.
+- A shared library of the system (`provider = "system"`) is named by the key `system`. The build does not read its file. A self-contained program for musl cannot load one.
+- A static library is a file of its package, `native/<target>/lib<name>.a`, or `<name>.lib` for Windows, and goes into the program. The static libraries of the packages it depends on come with it. `neededOf` checks the libraries of `needs` and gives them as the program names them: a file of glibc, a DLL that every Windows has, a full path or the file of a framework of macOS.
+- A shared library of the package, `native/<target>/lib<name>.so`, `<name>.dll` or `lib<name>.dylib`, is read for the names it gives (`link.sharedNames`), so a declared function that it lacks is an error. `putBeside` copies the file into the folder of the program after the link, and the program looks there first: one for macOS asks for it at `@executable_path/`. It is for a program that loads libraries, so not for a self-contained one for musl.
+- A build is self-contained unless the manifest of the program says `link = "system"`, which `targetFor` reads into `Target.system`. A self-contained build names only the libraries of the system that every machine of the target has: `partOfSystem`. A build on the system takes any, and the system's copy of a carried library where its package names one. For a musl target it makes a program that loads the machine's musl: `loadsMusl`.
+- The index of a build keeps the carried files and the needed libraries, so a build that only links puts the files beside the program again.
 - One name of C is one function in a program, so two libraries with one name are an error. So is a name that the runtime calls, when it comes from another library or from an `export "C"`.
 
 A message about a library has the rule `LIB`. [The manifest page](../../docs/toolchain/04-manifest.md), "[native]", has the keys.

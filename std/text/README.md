@@ -67,7 +67,7 @@ pub fn backtrackingRegex(pattern: Str): Regex
 - A backslash before a sign takes the sign itself: `\.` is a point.
 - A switch such as `(?i)` holds from where it stands to the end of its group.
 - A class may stand in a set: `[\w.-]`.
-- A count is at most 1000. A pattern that is too large, such as a large count of a large count, takes `bad`.
+- A count is at most 1000, and groups stand at most 1000 deep in one another. A pattern that is too large, such as a large count of a large count, takes `bad`.
 - In a text literal a backslash is written twice, and a brace has one before it.
 
 ```

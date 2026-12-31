@@ -74,7 +74,7 @@ The runtime has no public interface. Programs use it through core.
 | `search` | The search effect: `choose`, `require`, `search.first`, `search.all` |
 | `test` | Mocks, fixtures, property tests |
 | `math` | Big integers, rationals, complex numbers, linear algebra |
-| `crypto` | Hashes, checksums, authenticated encryption, keys from secrets, bytes for a key, a type for secrets |
+| `crypto` | Hashes, checksums, authenticated encryption, signatures, key agreement, keys from secrets and passwords, bytes for a key, a type for secrets |
 | `io` | Reader and writer interfaces, buffering, in-memory streams |
 | `cli` | Command-line arguments, flags, help text, exit codes |
 | `encoding` | Base64, hex, URL encoding, numbers as bytes |

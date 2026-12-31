@@ -556,7 +556,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1352 | `open_case_argument.sndl` | A case that leaves a type open takes it from the parameter it is given to |
 | T-632 | `operator_needs.sndl` | The operators of the number types through a need: a generic function that takes `Add<T, T => T>` and the others, on each number type |
 | T-003 | `records.sndl` | A record built by position and by name, and its fields read |
-| T-012 | `self_forward_all.sndl` | ..inner(self: self) beside plain ..inner on the same objects |
+| T-012 | `self_forward_all.sndl` | ..inner as self beside plain ..inner on the same objects |
 | T-627 | `self_many_words.sndl` | An object that captures many values is passed another `self`, once and again |
 | T-011 | `self_passed_on.sndl` | A wrapper that passes itself on, so the inner default sees the wrapper |
 | T-009 | `self_reference.sndl` | One observation that uses another through self |

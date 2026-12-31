@@ -31,10 +31,15 @@ pub fn Bytes.fromPtr(p: Ptr<U8>, n: Int)
 pub fn read<pinned T, U, ..R>(a: &[T],
     i: Int, f: &T -> U ..R)
     : U ..R | none
+pub fn sort<T, ..R>(a: &[T],
+    order: SortOrder = Ascending,
+    less: (T, T) -> Bool ..R = less)
+    : () ..R
 ```
 
 - `read` lends the element at `i` to `f`, as a borrow. A missing index is the exit `none`.
 
+- `sort` puts the elements in order, in place. It takes what the `sort` of a [list](list.md) takes, and is stable too. It works in a copy, so an exit of `less` leaves the slice as it was.
 - `copyFrom` copies `src` to the start of `a`. A `src` longer than `a` is a `bug`.
 - `split` gives two slices that do not overlap. `at` outside the array is a `bug`.
 - `ptr` is for foreign code, and is used inside `unsafe`. The array lives to the end of the scope of its binding, so the address is good until then.

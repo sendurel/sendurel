@@ -11,8 +11,18 @@
 // target's C library.
 //
 // A static library is a file of its package,
-// `native/<target>/lib<name>.a`, and goes into the
-// program. It is one for Linux.
+// `native/<target>/lib<name>.a`, or `<name>.lib`
+// for Windows, and goes into the program. A
+// shared library that the package carries,
+// `lib<name>.so`, `<name>.dll` or `lib<name>.dylib`
+// there, is read for its names and put beside a
+// program that loads libraries: any but a
+// self-contained one for musl.
+//
+// A build is self-contained unless the manifest
+// of the program says `link = "system"`: it then
+// names only the libraries of the system that
+// every machine of the target has.
 
 import std/fs
 import std/fs { Fs, path }
@@ -41,19 +51,39 @@ data NativePack = (name: Str, toml: Str, native: Native, uses: List<Str>)
 /// - `errors`: the messages for functions with no
 ///   library;
 /// - `inputs`: the lines of an index for the files
-///   read.
+///   read;
+/// - `carried`: the files of the shared libraries
+///   that go beside the program;
+/// - `needs`: the libraries of the system that the
+///   static libraries call.
 pub data CLibs = (
   functions: List<Foreign>,
   archives: List<Str>,
   notices: List<Notice>,
   errors: List<Str>,
   inputs: List<Str>,
+  carried: List<Str> = [],
+  needs: List<Str> = [],
 )
 
-// The library of an `extern`: its shared file,
-// "" for the C library, or its static one, with
-// the names in it.
-data Found = (file: Str, static: Bool, names: Set<Str>)
+// The library of an `extern`: the file a program
+// names, "" for the C library, or the file of a
+// static one. `names` are those in a library that
+// was read, a static or a carried one: `read`.
+data Found = (file: Str, static: Bool, names: Set<Str>,
+              read: Bool = false)
+
+// The libraries that packages carry, as a build
+// meets them: the static ones and the shared
+// ones, by their packages, the files of the
+// shared ones, and what the static ones need of
+// the system.
+data Held = (
+  statics: Map<Str, Found>,
+  shared: Map<Str, Found>,
+  files: Map<Str, Str>,
+  needs: List<Str>,
+)
 
 // The manifests read so far, by their files, and
 // the lines of an index's inputs for them.
@@ -69,8 +99,8 @@ pub fn foreignOf(db: Db, o: Options): CLibs needs Fs =
   var rd = Read([:], [])
   var packs: List<NativePack> = []
   var looked = false
-  // the static libraries, by their package
-  var statics: Map<Str, Found> = [:]
+  var held = Held([:], [:], [:], [])
+  let t = o.target
   for (fi, f) in db.files.indexed
     for d in f.tree.decls
       let x = match d
@@ -85,7 +115,7 @@ pub fn foreignOf(db: Db, o: Options): CLibs needs Fs =
             looked = true
             packs = nativePacks(o, !rd)
           library = libraryOf(db, o, fi, testName(e), packs, !rd,
-            !statics) on bad(t) =>
+            !held) on bad(t) =>
             errors .= push(messageAt(db, fi, e.range, t))
             continue
       for g in x.fns
@@ -94,9 +124,10 @@ pub fn foreignOf(db: Db, o: Options): CLibs needs Fs =
         clash(o, name, library.file, had) on bad(t) =>
           errors .= push(messageAt(db, fi, g.name.range, t))
           continue
-        if library.static and not library.names.has(name) then
+        if library.read and not library.names.has(name) then
+          let kind = if library.static then "static" else "shared"
           errors .= push(messageAt(db, fi, g.name.range,
-            "`{name}` is not in the static library {library.file}"))
+            "`{name}` is not in the {kind} library {library.file}"))
           continue
         if had.has(name) then continue
         had = had with [name: (library.file, place)]
@@ -110,9 +141,12 @@ pub fn foreignOf(db: Db, o: Options): CLibs needs Fs =
       errors .= push(messageAt(db, e.file, Range(e.at, e.at), t))
   var owed: List<Notice> = []
   var archives: List<Str> = []
-  for pkg in statics.keys.sort
-    let f = statics.get(pkg) orelse continue
-    archives .= push(f.file)
+  var carried: List<Str> = []
+  let statics = held.statics
+  for pkg in (statics.keys + held.shared.keys).sort
+    if statics.has(pkg) then
+      archives .= push((statics.get(pkg) orelse continue).file)
+    else carried .= push(held.files.get(pkg) orelse continue)
     for p in packs
       if p.name != pkg then continue
       let root = dirOf(p.toml)
@@ -121,7 +155,7 @@ pub fn foreignOf(db: Db, o: Options): CLibs needs Fs =
       // found
       for n in if files.isEmpty then [""] else files
         owed .= push(Notice(pkg, versionAt(root), n))
-  CLibs(out, archives, owed, errors, rd.inputs)
+  CLibs(out, archives, owed, errors, rd.inputs, carried, held.needs)
 
 fn messageAt(db: Db, fi: Int, at: Range, t: Str): Str =
   check.renderDiag(db, Diag(fi, source.error(at, t, "LIB")))
@@ -210,7 +244,7 @@ fn nativePacks(o: Options, rd: !Read): List<NativePack> needs Fs =
 // A static one joins `statics`.
 fn libraryOf(db: Db, o: Options, fi: Int, lib: Str,
              packs: List<NativePack>, rd: !Read,
-             statics: !Map<Str, Found>): Found | bad: Str needs Fs =
+             held: !Held): Found | bad: Str needs Fs =
   let md = db.mods[db.files[fi].module]
   let toml = check.manifestFileOf(onDisk(o.std, db.files[fi].path))
   let of = packs.filter(p => p.native.lib == lib)
@@ -244,61 +278,187 @@ fn libraryOf(db: Db, o: Options, fi: Int, lib: Str,
       + "package of kind `native` whose [native] says lib = \"{lib}\"; "
       + "write a line for that package under [dependencies] in {toml}")
   let p = of[0]
-  let n = p.native
   let t = o.target
-  if n.link == "static" then
-    return staticOf(o, p, packs, !rd, !statics) on bad(e) => exit bad(e)
-  if n.provider != "system" then
-    exit bad("the package `{p.name}` carries `{lib}` as a shared library, "
-      + "which this version does not put beside a program: use "
-      + "provider = \"system\", or link = \"static\" for Linux")
-  if t.os == "Linux" and t.libc == link.Musl then
+  let w = manifest.wayFor(p.native, t.name)
+  // a build on the system takes the system's copy
+  // where the package names one
+  if t.system and w.system != "" then return Found(w.system, false, Set([]))
+  if w.link == "static" then
+    return staticOf(o, p, packs, !rd, !held) on bad(e) => exit bad(e)
+  if w.provider == "bundled" then
+    return carriedOf(o, p, w, !rd, !held) on bad(e) => exit bad(e)
+  if w.system == "" then
+    exit bad("the package `{p.name}` has no library for {t.name}: no "
+      + "[native.{t.os.lower}] in {p.toml} says `system`, the name of "
+      + "the system's file")
+  if t.os == "Linux" and t.libc == link.Musl and not t.system then
     exit bad("the library `{lib}` of the package `{p.name}` is a shared "
       + "library of the system, and a self-contained program cannot load "
       + "one: {if o.testing then "test" else "build"} with --target "
-      + "linux-{t.arch.lower}-glibc, or use a native package with a static "
-      + "library")
-  let file = manifest.libraryFile(n, t.os.lower, t.arch.lower) on none =>
-    exit bad("the package `{p.name}` has no library for {t.name}: its "
-      + "[native.{t.os.lower}] is missing in {p.toml}")
-  Found(file, false, Set([]))
+      + "linux-{t.arch.lower}-glibc, use a native package with a static "
+      + "library, or " + ownLine(o))
+  if not t.system and not partOfSystem(t, w.system) then
+    exit bad("the library `{lib}` of the package `{p.name}` is "
+      + "{w.system}, which somebody must install on the machine that runs "
+      + "the program, and a self-contained build takes no such library: "
+      + ownLine(o))
+  Found(w.system, false, Set([]))
 
-// The static library of a package for the target.
-// It joins `statics`, and so does each static
-// library of a package that the package depends
-// on.
-fn staticOf(o: Options, p: NativePack, packs: List<NativePack>, rd: !Read,
-            statics: !Map<Str, Found>): Found | bad: Str needs Fs =
-  if statics.has(p.name) then
-    return statics.get(p.name) orelse exit bad("no library")
-  let n = p.native
+// The line that makes a build one on the system,
+// for a message.
+fn ownLine(o: Options): Str needs Fs =
+  let base = check.baseOf(o.input)
+  "write link = \"system\" under [build.{o.target.os.lower}] in "
+    + tomlIn(base)
+
+// Whether a shared library is a part of the
+// target's system, so that every machine of the
+// target has it: a DLL of Windows that the linker
+// knows, a path under `/usr/lib/` or `/System/` of
+// macOS, and a file of glibc itself.
+fn partOfSystem(t: Target, file: Str): Bool =
+  if t.os == "Windows" then
+    let low = file.lower
+    return low.endsWith(".dll")
+      and link.windowsLibraries.has(low[0..low.byteSize - 4])
+  if t.os == "MacOs" then
+    return file.startsWith("/usr/lib/") or file.startsWith("/System/")
+  link.glibcLibraries.has(file)
+
+// The file of a carried library of a package for
+// the target, by its name there: in the folder of
+// the target's full name, or else in the one that
+// serves both C libraries of Linux. Both folders
+// join the inputs, so a file that is added later
+// counts. `none` gives the two places looked at.
+fn carriedFile(o: Options, p: NativePack, name: Str, rd: !Read)
+    : (Str, Bytes) | none: (Str, Str) needs Fs =
   let t = o.target
-  if n.provider != "bundled" then
-    exit bad("the package `{p.name}` takes `{n.lib}` from the system as a "
-      + "static library, and a build reads no library of its machine: use "
-      + "provider = \"bundled\" and put the file in the package")
-  if t.os != "Linux" then
-    exit bad("the package `{p.name}` holds `{n.lib}` as a static library, "
-      + "which this version links only for Linux, and the target is "
-      + "{t.name}: use link = \"shared\" there")
-  let name = manifest.libraryFile(n, "linux", t.arch.lower) on none =>
-    "lib{n.lib}.a"
   let dir = dirOf(p.toml)
   let base = (if dir == "." then "" else dir + "/") + "native"
   let first = "{base}/{t.name}/{name}"
-  let second = "{base}/linux-{t.arch.lower}/{name}"
+  let second = "{base}/{t.os.lower}-{t.arch.lower}/{name}"
   let file = if exists(path(first)) then first else second
-  // a file that is added there later counts
   for d in [base, parentOf(first)]
     rd.inputs = rd.inputs.push("dir\t" + listingHash(d) + "\t" + esc(d))
-  let b = fs.readBytes(path(file)) on io(e) =>
-    exit bad("the package `{p.name}` has no static library for {t.name}: "
-      + "there is no {first}, and no {second}")
+  let b = fs.readBytes(path(file)) on io(e) => exit none((first, second))
   rd.inputs = rd.inputs.push("bytes\t" + hashBytes(b) + "\t" + esc(file))
+  (file, b)
+
+// The end of a message for a carried file that is
+// in neither place.
+fn noFile(places: (Str, Str)): Str =
+  if places.0 == places.1 then "there is no {places.0}"
+  else "there is no {places.0}, and no {places.1}"
+
+// The shared library that a package carries for
+// the target. It is read for the names it gives,
+// and joins `held`: the build puts its file
+// beside the program.
+fn carriedOf(o: Options, p: NativePack, w: manifest.Way, rd: !Read,
+             held: !Held): Found | bad: Str needs Fs =
+  if held.shared.has(p.name) then
+    return held.shared.get(p.name) orelse exit bad("no library")
+  let n = p.native
+  let t = o.target
+  if t.os == "Linux" and t.libc == link.Musl and not t.system then
+    exit bad("the package `{p.name}` carries `{n.lib}` as a shared "
+      + "library, and a self-contained program for {t.name} is one static "
+      + "file that loads no library: "
+      + "{if o.testing then "test" else "build"} with --target "
+      + "linux-{t.arch.lower}-glibc, use a native package with a static "
+      + "library, or " + ownLine(o))
+  let name = if w.file != "" then w.file
+    else if t.os == "Windows" then "{n.lib}.dll"
+    else if t.os == "MacOs" then "lib{n.lib}.dylib"
+    else "lib{n.lib}.so"
+  let (file, b) = carriedFile(o, p, name, !rd) on none(places) =>
+    exit bad("the package `{p.name}` has no shared library for {t.name}: "
+      + noFile(places))
+  let names = link.sharedNames(b, t.link) on bad(e) =>
+    exit bad("{file}: {e.text}")
+  // the loader looks for the file's own name; the
+  // one of macOS is told to look beside the
+  // program
+  let own = fs.name(path(file))
+  let asked = if t.os == "MacOs" then "@executable_path/" + own else own
+  let f = Found(asked, false, Set(names), read: true)
+  for (other, g) in held.shared
+    if g.file == f.file then
+      exit bad("the packages `{other}` and `{p.name}` both carry a file "
+        + "{f.file}, and one folder holds the program and its libraries")
+  held.shared = held.shared with [p.name: f]
+  held.files = held.files with [p.name: file]
+  f
+
+// The libraries of the system that the static
+// library of a package needs, as a program for
+// the target names each: a file of glibc, a DLL
+// that every Windows has, or on macOS a full path
+// or the file of a framework. With musl the C
+// library is inside the program, and nothing of
+// the system is named.
+fn neededOf(o: Options, p: NativePack, needs: List<Str>)
+    : List<Str> | bad: Str needs Fs =
+  let t = o.target
+  var out: List<Str> = []
+  if t.os == "Linux" and t.libc == link.Musl and not t.system then
+    return out
+  for n in needs
+    var x = n
+    if t.os == "Windows" then
+      let low = n.lower
+      let bare = if low.endsWith(".dll") then low[0..low.byteSize - 4]
+        else low
+      if not link.windowsLibraries.has(bare) then
+        exit bad("the static library of the package `{p.name}` needs "
+          + "`{n}`, which is no DLL that every Windows has: a DLL of "
+          + "another kind is a carried library of a package of its own")
+      x = bare + ".dll"
+    else if t.os == "MacOs" then
+      if n.endsWith(".framework") and not n.contains("/") then
+        let name = n[0..n.byteSize - 10]
+        x = "/System/Library/Frameworks/{n}/{name}"
+      else if not n.startsWith("/") then
+        exit bad("the static library of the package `{p.name}` needs "
+          + "`{n}`: on macOS that is a full path, as /usr/lib/libz.1.dylib, "
+          + "or the name of a framework, as Security.framework")
+    if not t.system and not partOfSystem(t, x) then
+      exit bad("the static library of the package `{p.name}` needs "
+        + "{x}, which somebody must install on the machine that runs "
+        + "the program, and a self-contained build takes no such "
+        + "library: " + ownLine(o))
+    out .= push(x)
+  out
+
+// The static library of a package for the target.
+// It joins `held`, and so does each static
+// library of a package that the package depends
+// on, and what they need of the system.
+fn staticOf(o: Options, p: NativePack, packs: List<NativePack>, rd: !Read,
+            held: !Held): Found | bad: Str needs Fs =
+  if held.statics.has(p.name) then
+    return held.statics.get(p.name) orelse exit bad("no library")
+  let n = p.native
+  let t = o.target
+  let w = manifest.wayFor(n, t.name)
+  if w.provider != "bundled" then
+    exit bad("the package `{p.name}` takes `{n.lib}` from the system as a "
+      + "static library, and a build reads no library of its machine: use "
+      + "provider = \"bundled\" and put the file in the package")
+  let name = if w.file != "" then w.file
+    else if t.os == "Windows" then "{n.lib}.lib" else "lib{n.lib}.a"
+  let (file, b) = carriedFile(o, p, name, !rd) on none(places) =>
+    exit bad("the package `{p.name}` has no static library for {t.name}: "
+      + noFile(places))
   let names = link.archiveIndex(b) on bad(e) => exit bad("{file}: {e.text}")
-  let f = Found(file, true, Set(names))
-  statics = statics with [p.name: f]
+  for x in neededOf(o, p, w.needs) on bad(e) => exit bad(e)
+    if not held.needs.has(x) then held.needs = held.needs.push(x)
+  let f = Found(file, true, Set(names), read: true)
+  held.statics = held.statics with [p.name: f]
   for q in packs
-    if p.uses.has(q.name) and q.native.link == "static" then
-      let _ = staticOf(o, q, packs, !rd, !statics) on bad(e) => exit bad(e)
+    if not p.uses.has(q.name) then continue
+    let qw = manifest.wayFor(q.native, t.name)
+    if qw.link == "static" and not (t.system and qw.system != "") then
+      let _ = staticOf(o, q, packs, !rd, !held) on bad(e) => exit bad(e)
   f

@@ -1,0 +1,296 @@
+// compiler/build/src/build/pack.sndl
+// What `sndl pack` puts into the archive of a package,
+// and what it refuses. The checks that need the
+// checker are the tool's (cli/src/cli/pack.sndl).
+
+import std/fs
+import std/fs { FileKind, Fs, path }
+import sndl/manifest
+import sndl/manifest { Dependency, Kind, Manifest }
+
+/// What goes into the archive of a package: its
+/// manifest as the archive has it, and every other
+/// file by its path.
+pub data Packing = (manifest: Manifest, files: List<(Str, Bytes)>)
+
+/// The files of the package in a folder, for its
+/// archive: the readme, the license and notice files,
+/// `src/` without the files of tests, `docs/` and what
+/// `[publish] files` names.
+///
+/// The manifest stands alone: a license of the
+/// workspace is written out, a line with a version and
+/// a path keeps the version, and the lines for the
+/// tests are left out, as the tests are.
+///
+/// @exit(bad) The package cannot be published. Each
+///   text is one reason.
+pub fn packingOf(dir: Str): Packing | bad: List<Str> needs Fs =
+  let here = absoluteOf(slashed("{workDir()}"), dir)
+  let text = textAt(here + "/package.toml", "package.toml")
+    on bad(t) => exit bad([t])
+  let m = manifestIn(text, "package.toml") on bad(t) => exit bad([t])
+  var faults = manifestFaults(m)
+  var g: Gathered = Gathered([:], [])
+  var about = m.package.about
+
+  // a member takes its license from the workspace
+  if about.license == Some("workspace") then
+    let space = workspaceOf(here) on bad(t) => exit bad([t])
+    match space
+      Some((root, w, _)) =>
+        about = about with (license: w.license,
+          licenseFiles: joined(about.licenseFiles, w.licenseFiles))
+        for f in w.licenseFiles
+          takeFile(root, f, !g)
+      None => about = about with (license: None)
+  if about.license == None then
+    faults .= push("package.toml has no `license`")
+
+  let entries = list(path(here)) on io(e) =>
+    exit bad(["{dir}: the folder cannot be read"])
+  for e in entries.map(e => fs.name(e)).sort
+    if isLicenseName(e) or isNoticeName(e) then takeFile(here, e, !g)
+  for f in m.package.about.licenseFiles
+    takeFile(here, f, !g)
+  match about.readme
+    Some(f) => takeFile(here, f, !g)
+    None =>
+      if exists(path(here + "/README.md")) then takeFile(here, "README.md", !g)
+  if m.package.kind == Library then takeUnder(here, "src", !g)
+  let docs = match m.publish.docs
+    Some(b) => b
+    None => exists(path(here + "/docs"))
+  if docs then takeUnder(here, "docs", !g)
+  for f in m.publish.files
+    let p = trimmedPath(f)
+    let top = p.split("/")[0]
+    if ["tests", "bench", "package.toml", "package.lock"].has(top) then
+      faults .= push("[publish] files names `{f}`, which is never in an "
+        + "archive")
+    else if not isPlainPath(p) then
+      faults .= push("[publish] files names `{f}`, which is not a path in "
+        + "the package")
+    else takeEither(here, p, !g)
+  faults = faults + g.faults
+
+  let files = g.files.keys.map(k => (k, g.files.get(k) orelse b""))
+  faults = faults + caseFaults(g.files.keys)
+    + licenseFaults(about.license, files) + embedFaults(files)
+  if m.package.kind == NativeFiles then
+    faults = faults + nativeFaults(m, here)
+  if not faults.isEmpty then exit bad(faults)
+
+  var lines: Map<Str, Dependency> = [:]
+  for (name, d) in m.dependencies
+    lines = lines with [name: if d.version == None then d
+      else d with (path: None)]
+  let alone = m with (package: m.package with (about: about),
+    dependencies: lines, devDependencies: [:],
+    publish: m.publish with (effects: [], grants: []))
+  Packing(alone, files)
+
+/// The text of the manifest in an archive. `effects`
+/// and `grants` are what a user's line needs: a help
+/// for the reader, which no build trusts.
+pub fn packedManifest(p: Packing, effects: List<Str>, grants: List<Str>)
+    : Str =
+  let m = p.manifest
+  "# package.toml: written by sndl pack\n" + manifest.write(m with (
+    publish: m.publish with (effects: effects, grants: grants)))
+
+// ---- the files ----
+
+data Gathered = (files: Map<Str, Bytes>, faults: List<Str>)
+
+// `a/b` for `./a/b/`.
+fn trimmedPath(p: Str): Str =
+  p.split("/").filter(x => x != "" and x != ".").join("/")
+
+fn kindOfPath(full: Str): Option<FileKind> needs Fs =
+  let i = linkInfo(path(full)) on io(e) => return None
+  Some(i.kind)
+
+// Takes one file, given by its path under `root`.
+fn takeFile(root: Str, name: Str, g: !Gathered) needs Fs =
+  let p = trimmedPath(name)
+  if not isPlainPath(p) then
+    g.faults .= push("`{name}` is not a path that an archive can hold")
+    return
+  match kindOfPath(root + "/" + p)
+    Some(Regular) => ()
+    Some(Link) =>
+      g.faults .= push("`{p}` is a link, which no archive holds")
+      return
+    Some(_) =>
+      g.faults .= push("`{p}` is not a file")
+      return
+    None =>
+      g.faults .= push("`{p}` is not there")
+      return
+  let b = fs.readBytes(path(root + "/" + p)) on io(e) =>
+    g.faults .= push("`{p}` cannot be read")
+    return
+  let old = g.files.get(p) orelse b
+  if old != b then
+    g.faults .= push("the workspace and the package have two files `{p}`")
+  g.files = g.files with [p: b]
+
+// Takes every file under a folder. One whose name
+// begins with a dot is left out, and under `src/` one
+// of tests.
+fn takeUnder(root: Str, dir: Str, g: !Gathered) needs Fs =
+  let entries = list(path(root + "/" + dir)) on io(e) =>
+    g.faults .= push("the folder `{dir}` cannot be read")
+    return
+  for n in entries.map(e => fs.name(e)).sort
+    let p = dir + "/" + n
+    if n.startsWith(".")
+        or (p.startsWith("src/") and n.endsWith(".test.sndl")) then
+      continue
+    takeEither(root, p, !g)
+
+fn takeEither(root: Str, p: Str, g: !Gathered) needs Fs =
+  match kindOfPath(root + "/" + p)
+    Some(Directory) => takeUnder(root, p, !g)
+    _ => takeFile(root, p, !g)
+
+// ---- what is refused ----
+
+fn manifestFaults(m: Manifest): List<Str> =
+  var out: List<Str> = []
+  let p = m.package
+  if p.name.startsWith("std/") then
+    out .= push("a package of `std` comes with the toolchain")
+  match p.kind
+    Library => ()
+    NativeFiles => ()
+    App => out .= push("an app is not published as a package; only a "
+      + "library or a native package is")
+    _ => out .= push("a package of this kind cannot be published; only a "
+      + "library or a native package can")
+  if p.about.description == None then
+    out .= push("package.toml has no `description`")
+  if not m.publish.source then
+    out .= push("[publish] says `source = false`, and this version packs "
+      + "no package without its source")
+  for (name, d) in m.dependencies
+    if name.startsWith("std/") or d.version != None then continue
+    if d.path is Some(_) then
+      out .= push("the line of `{name}` has a `path` and no `version`, "
+        + "which means nothing in an archive")
+    if d.url is Some(u) then
+      if not isWeb(u) then
+        out .= push("the line of `{name}` names a file of this machine")
+  out
+
+// What a native package must pass. The files of a
+// library come with their source, a key this version
+// does not read yet.
+fn nativeFaults(m: Manifest, dir: Str): List<Str> needs Fs =
+  let bundled = match m.native
+    // `[native]`, or a section for one target
+    Some(n) => n.provider == "bundled"
+      or n.targets.values.any(t => t.provider == "bundled")
+    None => false
+  if bundled then
+    ["a native package that holds its library cannot be packed yet: only "
+      + "one with `provider = \"system\"`"]
+  else if exists(path(dir + "/native")) then
+    ["the library is one of the system, and there are files under `native`"]
+  else []
+
+// Two paths that some system holds as one.
+fn caseFaults(names: List<Str>): List<Str> =
+  var seen: Map<Str, Str> = [:]
+  var out: List<Str> = []
+  for n in names
+    let other = seen.get(n.lower) orelse ""
+    if other != "" then
+      out .= push("`{other}` and `{n}` differ in case alone, and are one "
+        + "file on some systems")
+    seen = seen with [n.lower: n]
+  out
+
+// ---- licenses ----
+
+/// The licenses an SPDX expression names, each with
+/// its exception, in lower case: `mit` and
+/// `apache-2.0 with llvm-exception`.
+pub fn licensesIn(expression: Str): List<Str> =
+  let words = expression.lower.replace("(", " ").replace(")", " ")
+    .replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ")
+    .filter(w => w != "")
+  var out: List<Str> = []
+  var i = 0
+  while i < words.size
+    let w = words[i]
+    i += 1
+    if w == "and" or w == "or" then continue
+    if w == "with" and i < words.size and not out.isEmpty then
+      let last = out[out.size - 1] + " with " + words[i]
+      out = out.take(out.size - 1).push(last)
+      i += 1
+      continue
+    out .= push(w)
+  out
+
+/// The license a file names on its first lines, after
+/// the mark of a comment, or "".
+pub fn licenseLine(text: Str): Str =
+  // built from two, so that this file names none
+  let key = "SPDX-License-" + "Identifier:"
+  for l in text.split("\n").take(20)
+    let at = l.indexOf(key) orelse continue
+    if l[0..at].chars.any(c => c.isLetter or c.isDigit) then continue
+    return l[at + key.byteSize..].replace("*/", "").replace("-->", "").trim
+  ""
+
+// The files whose license is not in the manifest's.
+fn licenseFaults(license: Option<Str>, files: List<(Str, Bytes)>)
+    : List<Str> =
+  let have = match license
+    Some(l) => licensesIn(l)
+    None => return []
+  var out: List<Str> = []
+  for (name, data) in files
+    let text = data.decode orelse continue
+    for l in licensesIn(licenseLine(text))
+      if not have.has(l) then
+        out .= push("`{name}` is under `{l}`, which `license` does not name")
+  out
+
+// ---- files that the code reads ----
+
+/// The paths that a source text gives to `embed`,
+/// `embedHash` and `embedDir`, comments left out.
+pub fn embedded(text: Str): List<Str> =
+  var out: List<Str> = []
+  for l in text.split("\n")
+    if l.trim.startsWith("//") then continue
+    // `embed("a")`, or with a type, `embed<Str>("a")`
+    for p in l.split("embed").drop(1)
+      var rest = p
+      for more in ["Hash", "Dir"]
+        if rest.startsWith(more) then rest = rest[more.byteSize..]
+      if rest.startsWith("<") then
+        let close = rest.indexOf(">") orelse continue
+        rest = rest[close + 1..]
+      if not rest.startsWith("(\"") then continue
+      let end = rest[2..].indexOf("\"") orelse continue
+      if not rest[2..2 + end].contains("\{") then
+        out .= push(rest[2..2 + end])
+  out
+
+// A file the code embeds has to be in the archive.
+fn embedFaults(files: List<(Str, Bytes)>): List<Str> =
+  var out: List<Str> = []
+  for (name, data) in files
+    if not name.endsWith(".sndl") or not name.startsWith("src/") then continue
+    let text = data.decode orelse continue
+    for e in embedded(text)
+      let p = trimmedPath(e)
+      if files.any(f => f.0 == p or f.0.startsWith(p + "/")) then continue
+      out .= push("`{name}` embeds `{e}`, which is not in the archive: "
+        + "name it in [publish] files")
+  out

@@ -202,7 +202,9 @@ sndl test [input...]
 sndl fmt [--check] [input...]
 sndl add [group/name] --git <address>
 sndl add [group/name] --path <folder>
+sndl add [group/name] --url <file>
 sndl add ext/<name>
+sndl pack [folder]
 sndl clean [input]
 sndl config
 sndl version

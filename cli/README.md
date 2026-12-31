@@ -25,9 +25,11 @@ sndl fmt [--check] [input...]
 sndl add [group/name] --git <address>
   [--tag <tag> | --rev <commit>]
 sndl add [group/name] --path <folder>
+sndl add [group/name] --url <file>
 sndl add ext/<name>
 sndl add <group/name> --allow <effect,...>
 sndl add ... --file <file>
+sndl pack [folder]
 sndl clean [input]
 sndl config [key]
 sndl config set <key> <value>
@@ -53,7 +55,8 @@ sndl help
 - A package of kind `test` is checked by `build`, which makes nothing, and refused by `run`.
 - `fmt` puts source files in the one layout and prints the names of those it changed. With `--check` it changes nothing, and exits with 1 when a file would change. An input is a folder, with every file under it, or a file.
 - `add` writes a dependency into `package.toml` of the working folder. It finds the package first, and writes nothing when that fails. `--allow` and `--grant` name what the package may do, `--version` the versions the line takes, and `--dev` writes it under `[dev-dependencies]`. The options are on the Tooling page, under "Adding a dependency".
-- `clean` removes `out/`. Of a folder that `SNDL_OUT` names it removes only what the tool makes, `bin`, `debug`, `test` and `received`, and the folder itself when nothing else is in it.
+- `pack` writes the archive of a package to `out/pack/<group>.<name>-<version>.sndlib` and prints its hash. The Packages page has what it holds, under "Published form".
+- `clean` removes `out/`. Of a folder that `SNDL_OUT` names it removes only what the tool makes, `bin`, `debug`, `pack`, `test` and `received`, and the folder itself when nothing else is in it.
 - `version` prints the version, the commit and the system. `help` prints the commands and the options, as `--help` after a command does.
 
 `--target <name>` builds for another system. The names are those of the Packages page:
@@ -70,7 +73,7 @@ macos-arm64
 
 `linux-x64` alone is `linux-x64-musl`, and `linux-arm64` is `linux-arm64-musl`. A program for Windows ends in `.exe`. On Windows the default is `windows-x64` or `windows-arm64`, by the processor, and on macOS `macos-arm64`. `run` and `test` refuse a target the machine cannot run.
 
-Before it reads the source, a command finds the packages the target depends on: it fetches those from git that are not in the cache and updates `package.lock`. With `--offline` it fetches nothing, and a package that is missing is an error. With `--locked` it stops when `package.lock` is missing or would change, for a build on a server.
+Before it reads the source, a command finds the packages the target depends on: it fetches those from git that are not in the cache, reads those from archives, and updates `package.lock`. With `--offline` it fetches nothing, and a package that is missing is an error. With `--locked` it stops when `package.lock` is missing or would change, for a build on a server.
 
 `--no-cache` makes every object again. `--verbose` says how many objects a build made and how many it took from the cache, and how many forms of modules it lowered and read. `--times` prints how long each part of a build took.
 
@@ -119,6 +122,8 @@ cd sendurel-0.1.0
 `cli/scripts/check-packages.sh` checks dependencies by git, the lockfile, workspaces and `sndl add`, on repositories it makes in a temporary folder. It needs git and no network.
 
 `cli/scripts/check-program.sh` checks program files: the body and its exit code, the manifest in the file, its lockfile, `#!`, `sndl <file>`, `add --file` and `new --from`. It needs git and no network.
+
+`cli/scripts/check-archives.sh` checks `sndl pack` and dependencies by the file of an archive. It needs python3, and no network.
 
 `cli/scripts/check-ext.sh` checks the extended packages on a toolchain it makes with two of them: the line with a version alone, the messages, `sndl add ext/<name>`, the notice, and the same bytes wherever the toolchain is.
 

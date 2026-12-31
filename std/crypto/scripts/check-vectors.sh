@@ -1,9 +1,10 @@
 #!/bin/sh
 # std/crypto/scripts/check-vectors.sh <folder>
 #   [count] [seed]
-# Checks crypto.cipher and crypto.kdf against every
-# vector of Wycheproof and of NIST that fits, and
-# against `count` random cases made with OpenSSL (3000).
+# Checks std/crypto against every vector of Wycheproof,
+# NIST, the RFCs and the authors of Ed25519 and BLAKE3
+# that fits, and against `count` random cases made with
+# OpenSSL (3000).
 # scripts/vectors.py says where each comes from. The
 # files are downloaded to <folder> when they are not
 # there. Runs with the processor's instructions and
@@ -29,14 +30,19 @@ fi
 if [ ! -d "$D/nist" ]; then
   python3 -m pip download -q --no-deps -d "$D" cryptography_vectors==46.0.3
   mkdir -p "$D/nist.new"
-  unzip -q -j "$D"/cryptography_vectors-46.0.3-*.whl \
-    'cryptography_vectors/ciphers/AES/GCM/*' -d "$D/nist.new"
+  unzip -q "$D"/cryptography_vectors-46.0.3-*.whl -d "$D/nist.new"
   mv "$D/nist.new" "$D/nist"
 fi
+if [ ! -f "$D/blake3.json" ]; then
+  curl -sSfL -o "$D/blake3.json" \
+    "https://raw.githubusercontent.com/BLAKE3-team/BLAKE3/1.8.2/test_vectors/test_vectors.json"
+fi
 P=std/crypto/scripts/vectors.py
-python3 -I $P "$D/wycheproof-$W" "$D/nist" > "$D/kept.txt"
+python3 -I $P "$D/wycheproof-$W" "$D/nist/cryptography_vectors" \
+  "$D/blake3.json" > "$D/kept.txt"
 cmp "$D/kept.txt" std/crypto/data/vectors.txt
-python3 -I $P --all "$D/wycheproof-$W" "$D/nist" > "$D/all.txt"
+python3 -I $P --all "$D/wycheproof-$W" "$D/nist/cryptography_vectors" \
+  "$D/blake3.json" > "$D/all.txt"
 python3 -I $P --random "$COUNT" "$SEED" > "$D/random.txt"
 cp std/crypto/scripts/check_vectors.sndl "$D/vectors/src/app/main.sndl"
 cd "$D/vectors"

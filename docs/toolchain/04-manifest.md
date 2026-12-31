@@ -65,7 +65,6 @@ kind = "c-library"     [package]
 toolchain              [package]
 [imports]              with an entry
 [vars]                 with a variable
-link = "system"        [build]
 entry, stopTimeout     [app]
 interface              [app], but "console"
 [app.TARGET]
@@ -141,7 +140,7 @@ license-files = ["LICENSE-MIT"]
 | `readme` | text | The page a registry shows first |
 | `license-files` | list of texts | License files with other names |
 
-- `description` and `license` are required to publish. No key is needed to build.
+- `description` and `license` are required by `sndl pack`. No key is needed to build.
 - `license` is an expression such as `MIT OR Apache-2.0`.
 - `readme` is `README.md` when the key is absent.
 - `license` names every license in the package, joined with `AND`, the licenses of third-party code included. A long expression may span lines.
@@ -186,14 +185,17 @@ The key is the package's name. The value is a version, or a table with these key
 | `git` | text | The address of its git repository |
 | `tag` | text | With `git`: the tag to build |
 | `rev` | text | With `git`: the commit to build, by its whole name: 40 digits, or 64 in a repository of SHA-256 |
+| `url` | text | The path of its archive, a file `.sndlib` |
 | `allow` | list of texts | The effects it may use |
 | `grant` | list of texts | What it may do beyond checking |
 
 - A bare text is the same as `{ version = "..." }`.
 - **`version`** accepts the same major number, at or above what is written: `"1.0"` takes 1.0.0 up to, not including, 2.0.0. Before 1.0 the minor number counts as the major: `"0.9"` takes 0.9.0 up to 0.10.0. The lockfile pins the one picked.
 - **`path`** is the folder of the package, relative to this manifest. The tool reads the manifest there, in turn, and builds the package from its source.
-- A line may have both `version` and `path`. The build uses `path`, and the published package keeps `version`. A package with a `path` line that has no `version` cannot be published.
+- A line may have both `version` and `path`. The build uses `path`, and the published package keeps `version`. A package with a `path` line that has no `version` cannot be packed.
 - **`git`** fetches the package from a git repository, at a `tag` or a `rev`, one of the two. A branch is not accepted: the build says exactly which code it took. The lockfile pins the commit. "Dependencies by git", below, has the rest.
+- **`url`** takes the package from one archive, a file. The lockfile pins the hash of the archive. "Dependencies by an archive", below, has the rest.
+- `path`, `git` and `url` exclude each other.
 - **`allow`** caps the effects the package may use. If it starts needing another in an update, the build fails.
 - A dependency with no `allow` may use no effect. A package that needs one fails the build until the line names it. The lockfile records what the lines allow each package.
 - An effect counts when the toolchain supplies a provider for it, as `Fs`, `Clock`, `Random`, `Entropy` or `Console`. A package uses one when a function of it needs it, or when its code reaches such a provider, as `fs.hostFs`, itself or through a function it calls. An effect whose provider only a caller can write, as `Yield` or an effect the package declares, needs no line.
@@ -263,7 +265,31 @@ exports = ["syntax"]
 - The lockfile pins the commit. A tag that is moved later changes nothing until the line changes.
 - With `version` beside `git`, the version of the package found must be one it accepts.
 
-**One name is one package in a build.** What a package you depend on asks for is fetched too. When two of them ask for a different tag or commit of one package, the build stops and names both. A line for the package in your own `[dependencies]` settles it: the lines of your own manifest win over those of the packages it uses. That line may also be a `path`, to work on a package in place.
+### Dependencies by an archive
+
+```
+[dependencies]
+"acme/csv" = {
+  url = "../dist/acme.csv-1.2.0.sndlib" }
+```
+
+The archive is a file that `sndl pack` wrote. [Packages](03-packages.md), "Published form", has what it holds. `sndl add` writes such a line.
+
+- The address is the path of the file, relative to this manifest.
+- An address of the web is not supported yet, and a build refuses it. Fetching from `https://` comes when the standard library has it.
+- The first command that needs the package writes the hash of the archive into `package.lock`. From then on an archive with another hash stops the build. The line itself holds no hash.
+- `sndl add acme/csv --url <file>` takes the archive as it is now, and pins it anew.
+- With `version` beside `url`, the version of the package found must be one it accepts.
+- An archive that is damaged, or is no archive of a package, is refused, and nothing of it is used.
+- Each build reads the file while it is there, so a change of it is seen. Without it, the build takes the package from the cache.
+- Only a package in a folder may have such a line. One that is itself from an archive or from git may not.
+
+```
+the address `https://example.org/csv.sndlib`
+is not supported yet: [...]
+```
+
+**One name is one package in a build.** What a package you depend on asks for is fetched too. When two of them ask for a different tag, commit or archive of one package, the build stops and names both. A line for the package in your own `[dependencies]` settles it: the lines of your own manifest win over those of the packages it uses. That line may also be a `path`, to work on a package in place.
 
 ```
 two different packages `acme/csv` are
@@ -271,7 +297,7 @@ asked for: [...] a line for it in your own
 [dependencies] settles it
 ```
 
-**A version alone** names a package of a registry. There is none yet, so such a line is an error, but for a package of the group `ext`.
+**A version alone** names a package of a registry. None is there, so such a line is an error, but for a package of the group `ext`.
 
 **A package of `ext`** is named by a version alone. The extended packages come with the toolchain, in the folder `ext/` beside `std/`, and the tool takes the package from there. The version must fit the one that is there.
 
@@ -367,17 +393,19 @@ license = "Zlib"
 
 [native]
 lib      = "z"
-link     = "shared"
-provider = "system"
-
-[native.linux]
-file = "libz.so.1"
+link     = "static"
+provider = "bundled"
+source   = "https://example.org/z.tar.gz"
 
 [native.windows]
-file = "zlib1.dll"
+link     = "shared"
+provider = "system"
+system   = "zlib1.dll"
 
 [native.macos]
-file = "/usr/lib/libz.1.dylib"
+link     = "shared"
+provider = "system"
+system   = "/usr/lib/libz.1.dylib"
 ```
 
 | Key | Type | Says |
@@ -385,23 +413,40 @@ file = "/usr/lib/libz.1.dylib"
 | `lib` | text | The name `extern "C" lib` uses |
 | `link` | text | `static` or `shared` |
 | `provider` | text | `bundled` or `system` |
+| `source` | text | Where the carried files came from |
+| `hash` | text | The hash of what is at `source` |
 
-- The three keys are required, and a package of another kind has no `[native]`.
-- Two pairs link: a `shared` library of the `system`, and a `static` one that is `bundled`. The other two are errors.
+- `lib`, `link` and `provider` are required, and a package of another kind has no `[native]`.
+- `link` and `provider` together are the way the library links. The pair of `[native]` is for each target that gives none of its own.
+- Three ways link: a `static` library that is `bundled`, a `shared` one that is `bundled`, and a `shared` one of the `system`. A static library of the system is an error.
 - One native package provides a library in a build. Two that name the same `lib` are an error, so two bindings share one copy and one version.
 - The version is the library's own. A rebuild from the same source adds build data: `3.4.1+2`.
 - A package that binds the library needs the grant `native` from its users. The native package has no code to grant.
+- The build does not read `source` and `hash`.
 
-**`[native.TARGET]`** names the library's file on a system. `TARGET` is `linux`, `windows` or `macos`, or one with the processor, such as `linux-arm64`; the longer name wins.
+**`[native.TARGET]`** says what differs on a target. `TARGET` is `linux`, `windows` or `macos`, one with the processor, such as `linux-arm64`, or the full name of a Linux target, such as `linux-x64-musl`. The longest name wins.
 
 | Key | Type | Says |
 | --- | --- | --- |
-| `file` | text | The library's file on that system |
+| `link` | text | `static` or `shared`, for this target |
+| `provider` | text | `bundled` or `system`, for this target |
+| `file` | text | The carried file's name in the folder of the target |
+| `system` | text | The name the system's loader looks for |
+| `needs` | list of text | Libraries of the system that the carried one calls |
+| `source` | text | Where the files of this target came from |
+| `hash` | text | The hash of what is at `source` |
 
-- **A shared library of the system** has no files in the package, so each system it serves needs its `file`: the name the system's loader looks for. On macOS it is a full path. A target with no entry is an error of the build. A program owes no notice for the library.
-- **A static library** is in the package, at `native/<target>/lib<NAME>.a`. `<target>` is the full name, such as `linux-x64-musl`. With no such folder, `native/linux-x64/` serves both C libraries of that processor. A `file` replaces `lib<NAME>.a`; it may name folders below the target's, and no others.
-- The license and notice files of a static library's package go into the notices file of a program that links it.
-- A static library links on Linux only. On Windows and macOS the build says so.
+- A section that gives `link` gives `provider` too. The pair comes from the longest section that has one, then from `[native]`.
+- `file` is for a file that the package carries. It counts from the section that gives the way and from the longer ones.
+- `system` and `needs` each come from the longest section that has the key.
+
+**A carried library** is in the package, one file in the folder of its target:
+
+| | Static | Shared |
+| --- | --- | --- |
+| Linux | `lib<NAME>.a` | `lib<NAME>.so` |
+| macOS | `lib<NAME>.a` | `lib<NAME>.dylib` |
+| Windows | `<NAME>.lib` | `<NAME>.dll` |
 
 ```
 ext/zlib/
@@ -411,7 +456,39 @@ ext/zlib/
     linux-x64-musl/libz.a
     linux-x64-glibc/libz.a
     linux-arm64/libz.a
+    macos-arm64/libz.a
+    windows-x64/z.lib
+    windows-arm64/z.lib
 ```
+
+- The folder is `native/<target>/`, by the full name, such as `linux-x64-musl`. With no such file, `native/linux-x64/` serves both C libraries of that processor.
+- A `file` replaces the usual name. It may name folders below the target's, and no others.
+- The license and notice files of the package go into the notices file of a program that links a carried library.
+- A static library links into every program. It is an archive of objects in the target's own format: ELF, COFF or Mach-O. An archive that MinGW made, `libz.a` with COFF inside, is named with `file`.
+- A shared library goes beside a program that loads libraries: any but a self-contained one for musl. A program for Windows needs no import library, since the build reads the DLL. A library for macOS is of arm64 alone, not a universal file.
+
+**A library of the system** has no files in the package. `system` is the name the system's loader looks for, and on macOS a full path. A target whose way is the system's and that has no `system` is an error of the build. A program owes no notice for the library.
+
+A section may have `system` beside a carried file. A build on the system, with `link = "system"` under `[build]`, then names the system's copy and leaves the carried file out.
+
+**`needs`** lists the shared libraries of the system that a static library calls:
+
+```
+[native.linux]
+needs = ["libm.so.6", "libdl.so.2"]
+
+[native.windows]
+needs = ["kernel32", "ws2_32"]
+
+[native.macos]
+needs = ["Security.framework",
+  "/usr/lib/libz.1.dylib"]
+```
+
+- **On Linux** an entry is the name the loader looks for. A program for glibc names them. With musl the list is not read: the C library is inside the program, or is the one file of the machine's musl.
+- **On Windows** an entry is one of the DLLs that every Windows has, by its name without `.dll`. The linker knows the names that each gives. A function of the C library needs no entry. A function of a DLL that the list lacks is an error of the build, which names the DLL.
+- **On macOS** an entry is a full path, or the name of a framework of the system, as `Security.framework`. The program loads each, and a name is looked for in all of them when the program starts.
+- A self-contained build takes only what is a part of the system: the files of glibc itself, a DLL of Windows, a path under `/usr/lib/` or `/System/` of macOS. Another one needs `link = "system"`.
 
 Builds and targets, "Native libraries", has the rest.
 
@@ -436,7 +513,7 @@ signReturns = false
 
 | Key | Values | Says |
 | --- | --- | --- |
-| `link` | `self-contained`, `system` | One file that needs nothing, or a program over the system's libraries |
+| `link` | `self-contained`, `system` | A program that needs nothing installed, or one over the system's libraries |
 | `signReturns` | `true`, `false` | Whether functions sign the return addresses they put on the stack |
 | `shadowStack` | `true`, `false` | Whether the program asks the system for a shadow stack |
 | `symbols` | `true`, `false` | Whether the program's file holds the names of its functions |
@@ -508,22 +585,34 @@ restart     = "on-failure"
 
 ## [publish]
 
-What the archive of a published library holds. Publishing is planned, not in version 0.1, and these keys may change with it. [The roadmap](../roadmap.md) says when.
+What the archive of a package holds, as `sndl pack` writes it.
 
 ```
 [publish]
-source = true
-docs   = true
-files  = ["data/samples"]
+docs  = true
+files = ["data"]
 ```
 
 | Key | Type | Default | Adds |
 | --- | --- | --- | --- |
-| `source` | true or false | false | `src/` |
+| `source` | true or false | true | `src/` |
 | `docs` | true or false | true when `docs/` exists | `docs/` |
-| `files` | list of texts | empty | Other paths |
+| `files` | list of texts | empty | Other paths, each a file or a folder |
 
-The manifest, the readme and the license files are always in. Tests and benchmarks never are. [Packages](03-packages.md), "Published form", has the archive.
+- The manifest, the readme and the license files are always in. Tests and benchmarks never are.
+- A file that the code reads with `embed` must be named in `files`, itself or by its folder. `pack` names each one that is not.
+- `source = false` is refused by `pack`: a package is published with its source.
+
+Two more keys stand in the manifest of an archive. `pack` writes them, and an author does not:
+
+| Key | Type | Says |
+| --- | --- | --- |
+| `effects` | list of texts | The effects the package uses |
+| `grants` | list of texts | The grants it needs |
+
+They tell a reader what to write into `allow` and `grant`. No build trusts them: the checker finds the uses in the code.
+
+[Packages](03-packages.md), "Published form", has the archive.
 
 ## Files beside the manifest
 
@@ -595,19 +684,20 @@ dependencies = ["acme/csv"]
 | `git` | text | Its repository, for a git dependency |
 | `tag` | text | With `git`: the tag the manifest names |
 | `commit` | text | With `git`: the commit built |
+| `url` | text | The path of its archive, from the lockfile |
 | `hash` | text | The hash of its content |
 | `effects` | list of texts | The effects it was approved to use |
 | `grants` | list of texts | The grants it was given |
 | `dependencies` | list of texts | The packages it uses |
 
-- A package with neither `path` nor `git` comes from a registry, or is an extended package that came with the toolchain. An extended package has no `hash`: the pinned toolchain fixes its content.
-- For a package from a registry, `hash` is BLAKE3 over its published archive, written `blake3:` and hex. The cache of the compiled form hashes with BLAKE3 too.
+- A package with none of `path`, `git` and `url` comes from a registry, or is an extended package that came with the toolchain. An extended package has no `hash`: the pinned toolchain fixes its content.
+- For a package from an archive, `hash` is BLAKE3 over the bytes of the archive, written `blake3:` and hex. The tool `b3sum` prints the same digits.
 - For a package from a repository, `hash` is over the files of the commit: BLAKE3 over one line for each file, in the order of the paths, with the file's own BLAKE3 in hex, two blanks and the path. The tool `b3sum` prints such lines. Files with another hash stop the build.
 - A package from a folder has no `hash`: it is built from its source.
 - `effects` and `grants` are what the lines of your own manifest allow and grant: to the package a line names, and to every package that one uses.
-- The tool writes the file when a package of the build comes from a repository. A build of folders only has nothing to pin, and gets no lockfile.
+- The tool writes the file when a package of the build comes from a repository or an archive. A build of folders only has nothing to pin, and gets no lockfile.
 - The packages of `[dev-dependencies]` are in it too.
-- Commit the file. `check`, `build`, `run`, `test` and `add` update it when the manifest changes, and print each commit they pin.
+- Commit the file. `check`, `build`, `run`, `test` and `add` update it when the manifest changes, and print each commit and each hash they pin.
 - A name is locked once.
 
 ## A whole manifest

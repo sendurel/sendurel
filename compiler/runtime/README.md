@@ -34,6 +34,7 @@ All are in `src/runtime/`.
 | `cpu_arm64.sndl` | that check on ARM64 |
 | `cpu_x64.sndl` | that check on x64 |
 | `derived.sndl` | derived `Eq`, `Ord`, `Hash`, `Show` |
+| `digits.sndl` | hex, base32, base64, Adler-32, by words |
 | `entries.sndl` | the sorted list of a folder's entries |
 | `facts.sndl` | facts of the machine for std/os |
 | `foreign.sndl` | what calls from C and to C need |
@@ -59,6 +60,7 @@ All are in `src/runtime/`.
 | `procs_linux.sndl` | processors and machine facts on Linux |
 | `sched.sndl` | the scheduler and the threads' pool |
 | `scope.sndl` | handlers of a block given to an operation |
+| `search.sndl` | the search for a byte and for a text |
 | `seq.sndl` | `Seq`, `Eq`, `Ord`, `Show`, hashes |
 | `signals.sndl` | signals read from a list |
 | `text.sndl` | text and how values are shown |

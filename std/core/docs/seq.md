@@ -74,6 +74,30 @@ pub fn fold<C, T, A, ..R>(
     c: C, start: A,
     f: (A, T) -> A ..R): A ..R
     needs Seq<C => T>
+pub fn scan<C, T, A, ..R>(
+    c: C, start: A,
+    f: (A, T) -> A ..R): List<A> ..R
+    needs Seq<C => T>
+pub fn partition<C, T, ..R>(
+    c: C, p: T -> Bool ..R)
+    : (List<T>, List<T>) ..R
+    needs Seq<C => T>
+pub fn takeWhile<C, T, ..R>(
+    c: C, p: T -> Bool ..R)
+    : List<T> ..R
+    needs Seq<C => T>
+pub fn dropWhile<C, T, ..R>(
+    c: C, p: T -> Bool ..R)
+    : List<T> ..R
+    needs Seq<C => T>
+pub fn maxBy<C, T, K, ..R>(
+    c: C, key: T -> K ..R): T ..R
+    | empty
+    needs Seq<C => T>, Ord<K>
+pub fn minBy<C, T, K, ..R>(
+    c: C, key: T -> K ..R): T ..R
+    | empty
+    needs Seq<C => T>, Ord<K>
 ```
 
 The function passed in may take exits and need effects. The rest variable `..R` carries them to the caller.
@@ -82,11 +106,23 @@ The function passed in may take exits and need effects. The rest variable `..R` 
 - An exit of `f` stops the walk and leaves the whole call under its name. What was built so far is dropped.
 - `all` and `any` stop at the first answer that decides. `all` of nothing is true, and `any` of nothing is false.
 - `find` gives the first element that `p` accepts.
+- `scan` is a `fold` that keeps every step. The result has one value for each element, and `start` is not in it.
+- `partition` gives the elements that pass, then those that do not.
+- `takeWhile` gives the elements before the first one that fails, and stops the walk there. `dropWhile` gives that one and all after it.
+- `maxBy` and `minBy` give the element with the largest or the smallest key, the first one of equals. They call `key` once for each element.
 
 ```
 fn parseAll(xs: List<Str>)
     : List<Int> | bad: ParseError =
   xs.map(x => parseInt(x))
+```
+
+```
+[3, 1, 4].scan(0, (a, x) => a + x)
+// [3, 4, 8]
+let (even, odd) =
+  xs.partition(n => n % 2 == 0)
+words.maxBy(.byteSize) orelse ""
 ```
 
 The ones that take no function:
@@ -113,7 +149,7 @@ pub fn take<C, T>(c: C, n: NonNegInt)
 - `indexed` pairs each element with its place, from 0.
 - `sum` of nothing is the neutral value: `[].sum` is `0` for `Int`.
 - `take(n)` gives the first `n` elements as a list, and stops the walk there, so it ends on an endless `Seq`. A count below zero is a `bug`.
-- `max` and `min` are for a collection. Of two values, the larger is `larger(a, b)`, in [compare](compare.md).
+- `max` and `min` here are for a collection. Of two numbers there are `max(a, b)` and `min(a, b)`, in [number](number.md), and of two values of any type `larger(a, b)` and `smaller(a, b)`, in [compare](compare.md).
 
 ```
 for (i, line) in lines.indexed

@@ -227,18 +227,18 @@ loud(plain()).greet   // "hello, WORLD"
 - Only `self` can be passed as `self`, and only from inside a clause. A wrapper gets the power a subclass has, and no other caller does.
 - Without that limit any caller could supply a `self` of its own. `withdraw` above checks `self.balance`, and a false `self` would pass the check.
 
-`..inner(self: self)` does the same for every observation the wrapper does not define.
+`..inner as self` does the same for every observation the wrapper does not define.
 
 ```
 fn loud(inner: Greeter): Greeter =
   .name => inner.name.upper
-  ..inner(self: self)
+  ..inner as self
 
 loud(plain()).greet   // "hello, WORLD"
 ```
 
 - `..inner` stays the plain form. The inner object remains itself, which is what a decorator wants.
-- `..inner(self: self)` is the form that behaves like inheritance. It brings the same risk: when the author of the inner object changes which observations it calls on itself, the wrapper's behavior changes, and no signature shows it.
+- `..inner as self` is the form that behaves like inheritance. It brings the same risk: when the author of the inner object changes which observations it calls on itself, the wrapper's behavior changes, and no signature shows it.
 
 **A wrapper that restricts.** A wrapper that takes something away writes out every clause and leaves `..inner` out.
 

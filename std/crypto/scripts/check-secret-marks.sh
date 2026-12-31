@@ -2,15 +2,19 @@
 # std/crypto/scripts/check-secret-marks.sh <folder>
 # Looks for a branch or an address that depends on a
 # secret in the machine code of crypto.cipher,
-# crypto.kdf, hmac and blake3Keyed, for x86-64.
+# crypto.kdf, crypto.exchange, crypto.signature, hmac
+# and blake3Keyed, for x86-64.
 # scripts/secret_marks.sndl runs them on bytes that
 # were never written, and valgrind says where the
 # time depends on one.
 #
 # The check fails when valgrind finds a place, but for
 # the two in `open` that ask whether the tag is right,
-# and when it does not find the branch and the table
-# that are there to be found.
+# the one in `agree` that asks whether the secret is
+# zeros, and the ones in the three functions of Argon2id
+# that choose a block of the memory by what is in it, as
+# RFC 9106 says. It fails too when it does not find the
+# branch and the table that are there to be found.
 #
 # It runs with the processor's instructions and with
 # SNDL_CPU=plain. It says nothing about an instruction
@@ -53,6 +57,13 @@ found() {
 for cpu in "" plain; do
   found 0 "$cpu"
   found 2 "$cpu" open
+  found 1 "$cpu" agree
+  SNDL_CPU=$cpu valgrind -q --error-limit=no out/bin/app argon2id > seen 2>&1
+  if grep " at 0x" seen | grep -qvE "crypto.kdf:(source|segment|mixed) "; then
+    cat seen
+    echo "check-secret-marks: another place in Argon2id"
+    exit 1
+  fi
 done
 found 1 "" branch
 found 2 "" table

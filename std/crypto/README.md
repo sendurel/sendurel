@@ -1,6 +1,6 @@
 # crypto
 
-Hashes, encryption, bytes nobody can guess, and a type for secrets.
+Hashes, encryption, signatures, keys, bytes nobody can guess, and a type for secrets.
 
 ```
 import std/crypto
@@ -26,18 +26,25 @@ Functions are called with the prefix, as `crypto.sha256(data)`. Types, effects a
 | --- | --- |
 | `crypto` | Hashes, checksums, `Entropy` and `Secret`: this page |
 | [crypto.cipher](docs/cipher.md) | `seal` and `open`: AES-GCM and ChaCha20-Poly1305 |
-| [crypto.kdf](docs/kdf.md) | Keys from other secrets: HKDF and PBKDF2 |
+| [crypto.kdf](docs/kdf.md) | Keys from other secrets: HKDF, Argon2id and PBKDF2 |
+| [crypto.password](docs/password.md) | A password kept for a login |
+| [crypto.exchange](docs/exchange.md) | Two sides agree on a secret: X25519 |
+| [crypto.signature](docs/signature.md) | Signatures: Ed25519 |
 
 **No expert outside the project has reviewed the code of this package.** It gives the published results. The page of `crypto.cipher` says what was checked and what is not guaranteed.
 
-There are no signatures, no key exchange and no TLS here yet.
+There is no TLS here yet.
 
 ## Hashes
 
 ```
 pub fn sha256(data: Bytes): Bytes
+pub fn sha384(data: Bytes): Bytes
 pub fn sha512(data: Bytes): Bytes
+pub fn sha3(data: Bytes,
+            size: Sha3Size = 32): Bytes
 pub fn sha1(data: Bytes): Bytes
+pub fn md5(data: Bytes): Bytes
 pub fn blake3(data: Bytes,
               size: NonNegInt = 32): Bytes
 pub fn blake3Keyed(key: Bytes, data: Bytes,
@@ -48,8 +55,10 @@ pub fn hmac(key: Bytes, data: Bytes,
 pub fn sameBytes(a: Bytes, b: Bytes): Bool
 ```
 
-- `sha256` gives 32 bytes and `sha512` gives 64.
+- `sha256` gives 32 bytes, `sha384` gives 48 and `sha512` gives 64.
+- `sha3` is SHA3-256, or with a `size` of 28, 48 or 64 bytes SHA3-224, SHA3-384 or SHA3-512. Each size is a hash of its own, so a shorter one is not the start of a longer. `Sha3Size` is an `Int` with one of the four values. Another number written at the call is a compile error, and one worked out by the program is a `bug`.
 - `sha1` gives 20 bytes. **SHA-1 is broken:** two inputs with the same hash can be made. It is here for the formats that name it, such as git and WebSocket. Never use it for a signature or a password.
+- `md5` gives 16 bytes. **MD5 is broken** more badly: two inputs with the same hash are made in seconds. It is here for the old formats that name it, such as FLAC.
 - `blake3` gives `size` bytes, 32 by default. More bytes go on from the same output: the first 32 of a longer one are the hash.
 - `blake3Keyed` takes a key of 32 bytes. Another size is a `bug`, and so is a negative `size`.
 - `hmac` is HMAC with SHA-256, or with SHA-512 for `hash: Sha512`. `HashKind` is core's. The key has any size.
@@ -68,10 +77,19 @@ if not crypto.sameBytes(tag, sent) then
 A large file need not be in memory whole to be hashed.
 
 ```
-pub fn sha1Hasher(): Hasher
 pub fn sha256Hasher(): Hasher
+pub fn sha384Hasher(): Hasher
 pub fn sha512Hasher(): Hasher
+pub fn sha3Hasher(
+    size: Sha3Size = 32): Hasher
 pub fn blake3Hasher(): Hasher
+pub fn sha1Hasher(): Hasher
+pub fn md5Hasher(): Hasher
+
+pub fn hmacHasher(key: Bytes,
+    hash: HashKind = Sha256): Hasher
+pub fn blake3KeyedHasher(key: Bytes)
+    : Hasher
 
 pub unique codata Hasher =
   .add(data: Bytes)
@@ -92,7 +110,9 @@ fn hashOf(file: Path): Bytes
 
 - `digest` gives the same bytes as `sha256` and its like for the whole, however the data was cut.
 - `digest` changes nothing. More may be added after it, and the next `digest` covers all of it.
-- HMAC and a keyed BLAKE3 have no form in pieces.
+- `hmacHasher` gives what `hmac` gives, and `blake3KeyedHasher` what `blake3Keyed` gives. Compare a code that was sent with `sameBytes`.
+- The two hashers of BLAKE3 give 32 bytes.
+- The state of a hasher with a key is not wiped at its end.
 
 ## Checksums
 
@@ -122,14 +142,14 @@ Many processors have instructions for SHA, for a CRC and for AES. A program asks
 | Function | x86-64 | ARM64 |
 | --- | --- | --- |
 | `sha1`, `sha256` | The SHA instructions | The SHA instructions |
-| `sha512` | A routine on plain registers | The SHA-512 instructions |
+| `sha384`, `sha512` | A routine on plain registers | The SHA-512 instructions |
 | `crc32` | A table, 8 bytes at a time | The CRC instructions |
 | `crc32c` | The `crc32` instruction | The CRC instructions |
 | AES-GCM in [crypto.cipher](docs/cipher.md) | AES-NI and `pclmulqdq` | The AES instructions and `pmull` |
 
 - The environment variable `SNDL_CPU=plain` turns the instructions off for a run. It is for testing the code in Sendurel, and to find a fault again.
 - The interpreter, and so compile-time code, always runs the code in Sendurel.
-- `blake3`, `adler32` and ChaCha20-Poly1305 have no instructions of their own. `hmac`, `hkdf` and `pbkdf2` gain from the hash under them.
+- `adler32` sums 8 bytes in one word on every processor. `md5`, `sha3`, `blake3`, ChaCha20-Poly1305, X25519 and Argon2id have no instructions of their own. `hmac`, `hkdf`, `pbkdf2` and Ed25519 gain from the hash under them.
 
 ## Entropy
 
@@ -205,4 +225,4 @@ The list of each module is empty, so `import std/crypto { * }` brings nothing.
 ## Code and data of others
 
 - `NOTICE` has the license of BearSSL, which part of the ciphers follows.
-- The test vectors in `data/vectors.txt` are from Wycheproof, under the license in `data/vectors-LICENSE`, and from the files NIST publishes. No program holds them.
+- The test vectors in `data/vectors.txt` are from Wycheproof, under the license in `data/vectors-LICENSE`, from the files NIST publishes, from the RFCs, and from the authors of Ed25519 and BLAKE3. No program holds them.

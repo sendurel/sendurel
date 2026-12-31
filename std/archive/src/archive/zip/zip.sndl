@@ -8,7 +8,7 @@ import std/archive
 import std/archive {
   ArchiveError, EntryKind, Item, Limits,
   bytesFile, clearLink, dateOf,
-  daysOf, defaultLimits, le16, le32, le64, modeBits, place,
+  daysOf, defaultLimits, diskName, folderModes, le16, le32, le64, modeBits, place,
   putLe, readOnlyFs, safeName }
 import std/compress
 import std/compress {
@@ -88,6 +88,8 @@ pub resource codata Archive =
   /// after the archive is closed: it opens
   /// the file again for each entry.
   .fs(): Fs
+  /// The limits the archive was opened with.
+  .limits(): Limits
   .close()
 
 // what the archive's list says of an entry
@@ -142,6 +144,7 @@ pub fn open(p: Path,
     readOnlyFs(records.map(r => item(r.entry)), name =>
       fromFile(outer, p, name, byName,
         records, methods, limits))
+  .limits() => limits
   .close() => f.close()
 
 /// Opens a zip archive in a file as a file
@@ -265,6 +268,7 @@ pub fn read(data: Bytes,
     readOnlyFs(records.map(r => item(r.entry)), name =>
       fromBytes(data, name, byName, records,
         methods, limits))
+  .limits() => limits
   .close() => ()
 
 /// Unpacks every entry of an archive under
@@ -278,7 +282,10 @@ pub fn read(data: Bytes,
 /// two files with one name the later one is
 /// written. Two names that are one only
 /// because they are not UTF-8 stop the work
-/// before any entry is written.
+/// before any entry is written, and so does a
+/// file above the limit of one entry. A
+/// directory gets its mode, and its owner may
+/// always read, write and enter it.
 ///
 /// @param(ar) The archive, borrowed.
 /// @param(to) The folder.
@@ -286,7 +293,8 @@ pub fn read(data: Bytes,
 /// @exit(bad) An entry is broken or its
 ///   name is not safe. `Unsupported` for two
 ///   names that are not UTF-8 and read as
-///   one.
+///   one. `TooLarge` for a file above the
+///   limit of one entry.
 /// @needs(Fs) Writes the files.
 pub fn extract(ar: &Archive, to: Path)
     | io: IoError
@@ -296,8 +304,14 @@ pub fn extract(ar: &Archive, to: Path)
   if two != "" then
     exit bad(Unsupported(
       "a way to keep apart two names that are not UTF-8: {two}"))
+  let most = ar.limits().entry
+  for e in ar.entries()
+    if e.size > most then exit bad(TooLarge(most))
   fs.makeDir(to)
   with Fs = fs.rooted(to)
+  // the directories, whose modes are set when
+  // all is written
+  var folders: List<(Path, Int)> = []
   // where the last file of each name is: `open`
   // gives that one, and an archive with one name
   // many times is not to write it as often
@@ -308,10 +322,13 @@ pub fn extract(ar: &Archive, to: Path)
   for (i, e) in ar.entries().indexed
     if not (e.kind is EntryKind.Regular) then
       place(to, item(e), b"")
+      if e.kind is EntryKind.Directory and e.mode != 0 then
+        let name = safeName(e.name) orelse continue
+        folders .= push((fs.join(to, name), e.mode))
       continue
     if (last.get(e.name) orelse i) != i then continue
     let r = ar.open(e.name) on missing => continue
-    let target = fs.join(to, safeName(e.name))
+    let target = fs.join(to, diskName(e.name))
     fs.makeDir(fs.parent(target) orelse to)
     clearLink(target)
     writeFile(target, &r)
@@ -321,6 +338,7 @@ pub fn extract(ar: &Archive, to: Path)
     if e.mode != 0 then
       fs.setMode(target,
         fs.Mode.fromBits(e.mode & modeBits))
+  folderModes(folders)
 
 // A name of the list that two entries share
 // and that has the mark for a byte that is not
@@ -399,6 +417,10 @@ fn nameIndex(records: List<Record>)
 
 // ---- the list at the end
 
+// whether bytes start an entry of the list
+fn isList(b: Bytes): Bool =
+  b.size == 4 and le32(b, 0) == centralMark
+
 fn listOf<..R>(
     get: (Int, Int) -> Bytes ..R,
     size: Int, limits: Limits)
@@ -421,6 +443,9 @@ fn listOf<..R>(
   var count = le16(tail, at + 10)
   var listSize = le32(tail, at + 12)
   var listAt = le32(tail, at + 16)
+  // how far the archive starts into the file:
+  // its own numbers count from there
+  var shift = 0
   if le16(tail, at + 4) != 0
       and le16(tail, at + 4) != 0xFFFF then
     exit bad(Unsupported("an archive in several parts"))
@@ -434,10 +459,18 @@ fn listOf<..R>(
       else get(endAt - 20, 20)
     if loc.size == 20
         and le32(loc, 0) == locatorMark then
-      let bigAt = le64(loc, 8)
-      let big =
+      var bigAt = le64(loc, 8)
+      var big =
         if bigAt < 0 or bigAt > endAt then b""
         else get(bigAt, 56)
+      // with bytes before the archive it is
+      // not where the locator says, but just
+      // before the locator
+      if (big.size != 56
+          or le32(big, 0) != end64Mark)
+          and bigAt >= 0 and bigAt < endAt - 76 then
+        big = get(endAt - 76, 56)
+        shift = endAt - 76 - bigAt
       if big.size != 56
           or le32(big, 0) != end64Mark then
         exit bad(Corrupt("a zip64 end record that is not there"))
@@ -453,6 +486,17 @@ fn listOf<..R>(
       or listSize > endAt - listAt
       or count * 46 > listSize then
     exit bad(Corrupt("a list of entries that is not inside the archive"))
+  // a list that is not where it is said to be
+  // is just before the end record, and what
+  // was put before the archive moved it
+  if shift == 0 and count > 0
+      and listAt + listSize < endAt
+      and not isList(get(listAt, 4))
+      and isList(get(endAt - listSize, 4)) then
+    shift = endAt - listSize - listAt
+  if shift > endAt - listSize - listAt then
+    exit bad(Corrupt("a list of entries that is not inside the archive"))
+  listAt += shift
   let list = get(listAt, listSize)
   if list.size != listSize then
     exit bad(Corrupt("the archive cannot be read"))
@@ -498,10 +542,12 @@ fn listOf<..R>(
           offset = le64(list, q)
       x += 4 + n
     if full < 0 or packed < 0 or offset < 0
-        or offset > listAt or packed > listAt
-        or offset + 30 + nameSize + packed > listAt
+        or offset > listAt - shift or packed > listAt
+        or offset + shift + 30 + nameSize + packed
+        > listAt
         then
       exit bad(Corrupt("an entry that is not inside the archive"))
+    offset += shift
     if full > limits.total - total then
       exit bad(TooLarge(limits.total))
     total += full

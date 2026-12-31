@@ -1,0 +1,187 @@
+// compiler/link/src/link/machoelf.sndl
+// A Mach-O object of ARM64 as an ELF object, so
+// that a member of a static library for macOS,
+// which a C compiler wrote, links as the objects
+// of the proper compiler do. The loaded sections
+// become sections of ELF; a name loses the `_`
+// of C; each relocation becomes one of ELF with
+// its addend. The tables for unwinding and the
+// debug information are left out.
+
+import sndl/elf
+import sndl/macho
+
+/// Whether bytes start as a Mach-O file of 64
+/// bits does.
+fn isMacho(b: Bytes): Bool =
+  b.size >= 4 and num(b, 0, 4) == 0xfeedfacf
+
+// The section of ELF for one of Mach-O: its name
+// and flags, or "" for one that is left out.
+fn elfSection(s: macho.Section): (Str, Int) | bad: Str =
+  let fl = bits(s.flags)
+  let kind = fl & 0xff
+  if s.segment == "__DWARF" or s.segment == "__LD"
+      or s.name == "__eh_frame" or fl & 0x02000000 != 0 then
+    return ("", 0)
+  if kind >= 0x11 and kind <= 0x15 then
+    exit bad("{s.segment},{s.name} holds a variable of a thread, which is "
+      + "not linked from a static library for macOS")
+  if kind == 0xa then
+    exit bad("{s.segment},{s.name} holds code for the end of the program, "
+      + "which is not linked")
+  if kind == 9 then return (".init_array", 3)
+  if kind == 1 or kind == 0xc then return (".bss", 3)
+  if fl & 0x80000000 != 0 or (s.segment == "__TEXT" and s.name == "__text")
+      then return (".text", 6)
+  if s.segment == "__TEXT" then return (".rodata", 2)
+  if s.segment == "__DATA_CONST" or s.name == "__const" then
+    return (".data.rel.ro", 3)
+  (".data", 3)
+
+// A number of `n` bytes at `at`, with its sign.
+fn signed(b: Bytes, at: Int, n: Int): Int =
+  let x = num(b, at, n)
+  if n == 4 and x >= 0x80000000 then x - 0x100000000 else x
+
+/// The ELF object of a Mach-O object of ARM64, as
+/// bytes.
+///
+/// @exit(bad) The bytes are no such object, or
+///   hold what is not linked: a variable of a
+///   thread, a common symbol, a relocation of a
+///   kind that has no like in ELF.
+fn elfOfMacho(b: Bytes): Bytes | bad: Str =
+  let f = macho.read(b) on bad(e) => exit bad(e.text)
+  if f.kind != macho.mhObject or f.cpu != macho.cpuTypeArm64 then
+    exit bad("not an object of Mach-O for arm64")
+  let secs = macho.sections(f)
+  // the part of each section, from 1, or 0
+  var partOf = List.repeat(0, secs.size + 1)
+  var of: List<Int> = []
+  var names: List<Str> = []
+  var flags: List<Int> = []
+  for (i, s) in secs.indexed
+    let (name, fl) = elfSection(s) on bad(t) => exit bad(t)
+    if name == "" then continue
+    of .= push(i)
+    names .= push(name)
+    flags .= push(fl)
+    partOf[i + 1] = of.size
+  // the symbols: one for each part first, then
+  // those of the object
+  var syms: List<elf.Symbol> = []
+  for p in 0..of.size
+    syms .= push(elf.Symbol("", 0, 0, elf.stbLocal, elf.sttSection, 0,
+      (p + 1).wrapU32))
+  let nl = macho.symbols(f)
+  var symOf = List.repeat(0, nl.size)
+  for (i, s) in nl.indexed
+    let k = bits(s.kind)
+    if k & bits(macho.nStab) != 0 then continue
+    let kind = k & bits(macho.nType)
+    let ext = k & bits(macho.nExt) != 0
+    let name = if s.name.startsWith("_") then s.name[1..s.name.byteSize]
+      else s.name
+    let desc = bits(s.desc)
+    if kind == bits(macho.nSect) then
+      let sec = bits(s.section)
+      if sec < 1 or sec > secs.size or partOf[sec] == 0 then continue
+      let p = partOf[sec]
+      let bind = if not ext then elf.stbLocal
+        else if desc & bits(macho.nWeakDef) != 0 then elf.stbWeak
+        else elf.stbGlobal
+      symOf[i] = syms.size + 1
+      syms .= push(elf.Symbol(name,
+        (bits(s.value) - bits(secs[sec - 1].addr)).wrapU64, 0, bind,
+        if flags[p - 1] == 6 then elf.sttFunc else elf.sttObject, 0,
+        p.wrapU32))
+    else if kind == bits(macho.nUndf) and ext then
+      if bits(s.value) != 0 then
+        exit bad("{s.name} is a common symbol; build the library with "
+          + "-fno-common")
+      symOf[i] = syms.size + 1
+      syms .= push(elf.Symbol(name, 0, 0,
+        if desc & bits(macho.nWeakRef) != 0 then elf.stbWeak
+        else elf.stbGlobal, elf.sttNotype, 0, elf.shnUndef))
+    else if kind == bits(macho.nAbs) then
+      symOf[i] = syms.size + 1
+      syms .= push(elf.Symbol(name, s.value, 0,
+        if ext then elf.stbGlobal else elf.stbLocal, elf.sttNotype, 0,
+        elf.shnAbs))
+    else exit bad("{s.name} is a symbol of a kind that is not linked")
+  var parts: List<elf.Part> = []
+  for (p, si) in of.indexed
+    let s = secs[si]
+    let what = "{s.segment},{s.name}"
+    var rs: List<elf.Rela> = []
+    // the addend that a relocation gives the next
+    // one, and the symbol that the next one's
+    // value is counted from
+    var add = 0
+    var from = -1
+    for r in s.relocations
+      let kind = bits(r.kind)
+      let n = bits(r.symbol)
+      if kind == bits(macho.arm64RelocAddend) then
+        add = if n >= 0x800000 then n - 0x1000000 else n
+        continue
+      if kind == bits(macho.arm64RelocSubtractor) then
+        if not r.external or n >= nl.size then
+          exit bad("{what}: a relocation is broken")
+        from = n
+        continue
+      let off = bits(r.address)
+      var to = 0
+      if r.external then
+        if n >= nl.size or symOf[n] == 0 then
+          exit bad("{what}: a relocation names a symbol that is left out")
+        to = symOf[n]
+      else
+        if n < 1 or n > secs.size or partOf[n] == 0 then
+          exit bad("{what}: a relocation names a section that is left out")
+        to = partOf[n]
+      var ek = 0
+      if kind == bits(macho.arm64RelocUnsigned) then
+        let len = 1 << bits(r.length)
+        if (len != 4 and len != 8) or off + len > s.data.size then
+          exit bad("{what}: a relocation is broken")
+        add = signed(s.data, off, len)
+        if not r.external then add -= bits(secs[n - 1].addr)
+        if from >= 0 then
+          // the distance of two names: counted from
+          // the place itself, when the second name
+          // is in this section
+          let a = nl[from]
+          if bits(a.kind) & bits(macho.nType) != bits(macho.nSect)
+              or bits(a.section) != si + 1 then
+            exit bad("{what}: the distance of two names that are not in "
+              + "one section is not linked")
+          add += off - (bits(a.value) - bits(s.addr))
+          ek = if len == 8 then akPrel64 else akPrel32
+          from = -1
+        else if len == 8 then ek = akAbs64
+        else exit bad("{what}: an address of 4 bytes is not linked")
+      else
+        if off + 4 > s.data.size then
+          exit bad("{what}: a relocation is broken")
+        let w = num(s.data, off, 4)
+        if kind == bits(macho.arm64RelocBranch26) then
+          ek = if w & 0x80000000 != 0 then akCall26 else akJump26
+        else if kind == bits(macho.arm64RelocPage21) then ek = akAdrPage
+        else if kind == bits(macho.arm64RelocPageoff12) then
+          if w & 0x1f000000 == 0x11000000 then ek = akAddLow
+          else ek = loadKind(w) on bad(t) => exit bad("{what}: {t}")
+        else if kind == bits(macho.arm64RelocGotLoadPage21) then
+          ek = akGotPage
+        else if kind == bits(macho.arm64RelocGotLoadPageoff12) then
+          ek = akGotLow
+        else exit bad("{what}: relocation {kind} is not linked")
+      rs .= push(elf.Rela(off.wrapU64, to.wrapU32, ek.wrapU32, add.wrapI64))
+      add = 0
+    let none = names[p] == ".bss"
+    parts .= push(elf.Part(names[p],
+      if none then elf.shtNobits else elf.shtProgbits,
+      flags[p].wrapU64, (1 << bits(s.align)).wrapU64,
+      if none then b"" else s.data, s.size, rs))
+  elf.write(elf.object(parts, syms, elf.emAarch64))

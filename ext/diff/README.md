@@ -34,6 +34,7 @@ fn main() =
 | Module | What it holds |
 | --- | --- |
 | `diff` | The differences of lists, lines, words and characters |
+| `diff.merge` | Two changed copies put together by their base |
 | `diff.patch` | Patches: made, written, read, applied, reversed |
 
 ## Differences
@@ -76,6 +77,27 @@ diffWords("x = old(1)", "x = new(1)")
 The algorithm is that of Myers, in linear space. The result is a shortest one, except where two long inputs differ very much: then a search stops early, and the result may be longer than need be. So the time grows about as the size times its square root, not as its square.
 
 `minimal: true` never stops early. It is for when the shortest result is worth any time.
+
+## Merging
+
+```
+pub data Part<T> =
+  | Agreed(items: List<T>)
+  | Conflict(ours: List<T>, base: List<T>,
+      theirs: List<T>)
+pub data Merged = (text: Str, conflicts: Int)
+
+pub fn merge<T>(base: List<T>, ours: List<T>,
+    theirs: List<T>): List<Part<T>>
+    needs Eq<T>, Ord<T>
+pub fn mergeLines(base: Str, ours: Str,
+    theirs: Str, oursName: Str = "ours",
+    theirsName: Str = "theirs"): Merged
+```
+
+- A place that one side changed gets that change. So does one that both changed in one way.
+- Changes of the two sides that overlap or touch are one place. It is a conflict when the sides differ there.
+- `mergeLines` writes a conflict between the marks `<<<<<<<`, `=======` and `>>>>>>>`, as git does.
 
 ## Patches
 

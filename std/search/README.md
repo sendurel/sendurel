@@ -105,10 +105,33 @@ for (km, way) in ways()
 
 The first way found is a shortest one. This is Dijkstra's algorithm without the set of places already seen.
 
+With circles in the graph, each way to a place is tried again. A set of the places seen tries each place once:
+
+```
+fn walk(at: Str, to: Str,
+        seen: !Set<Str>): Str
+    needs Search, Cost =
+  if at == to then return at
+  let (next, km) = choose(roads(at))
+  cost(km)
+  // wait until nothing is cheaper
+  let _ = choose([()])
+  require not seen.has(next)
+  seen .= add(next)
+  walk(next, to, !seen)
+
+var seen: Set<Str> = Set(["a"])
+for (km, end) in search.cheapestFirst {
+  walk("a", "e", !seen)
+}
+  print("{km} km to {end}")
+  break
+```
+
 ## Limits
 
 - There is no limit on the depth of a branch or on the number of branches. `take` and a `break` limit the solutions only.
-- No search remembers the places it has seen. A program keeps a set of them in a `var` outside the block.
+- No search remembers the places it has seen. A program keeps a set of them in a `var` outside the block, as above. In `cheapestFirst`, a branch first waits its turn with `choose([()])`, after its `cost`, so that the first to reach a place is the cheapest.
 - A step of `breadthFirst` or `cheapestFirst` takes longer the more choices its branch has made. A search with hundreds of choices on one way is faster depth first.
 - A search runs on one thread.
 

@@ -45,7 +45,7 @@ A small set of types is known to the compiler and implemented by intrinsics. Eve
 - Arithmetic that should wrap is written with `+%`, `-%` and `*%`. They keep the low bits of the result and never raise a `bug`. `+`, `-` and `*` stay checked.
 - `2.sec` and `1.mb` are ordinary functions called with a dot. `2.sec` returns a `Duration`, a library type, and `1.mb` an `Int` of bytes.
 - `Str` is opaque data over `Array<U8>`, with valid UTF-8 as its invariant. No single character is read by index. A `Str` has no plain `size`: `s.charSize` is the number of characters, counted as Unicode code points, and `s.byteSize` the number of bytes. Text is read through `.chars`, `.bytes` or, with `std/text`, `.graphemes`. A position in text is a byte offset, and `s[a..b]` slices by byte offset. Text and bytes has the details.
-- A built-in type is called only where it builds a value: `Str(chars)`, `Bytes(xs)`, `Set(xs)`, `Shared(x)`, `List<T>(capacity: n)` and `Array`. Any other call of one, such as `U8(5)` or `Str()`, is a compile error.
+- A built-in type is called only where it builds a value: `Str(chars)`, `Bytes(xs)`, `Set(xs)`, `Shared(x)`, `List<T>(capacity: n)`, `Bytes(capacity: n)` and `Array`. Any other call of one, such as `U8(5)` or `Str()`, is a compile error.
 - A list literal builds an `Array` instead when the expected type is an array.
 - A type argument can be a value, as the size in `Array<T, N>`. A range is never a type argument.
 - `Array<T>` and `Array<T, N>` are two types, and one does not fit the other. A slice passes a sized array where the size is not known, with no copy. It goes one way only: a slice is not a `List`, an `Array` or `Bytes`, and `.toList` copies its items into a list.
@@ -130,5 +130,7 @@ This is not the comparison a processor does. IEEE 754 makes a NaN unequal to its
 Integers of 128 bits and floats of 16 bits are not primitive. `I128` and `U128` are library types in `std/numerics`, with givens for the operators and for whole-number literals. Each is two words, and the compiler writes their sums, products and compares as instructions. `F16` will be a library type there too.
 
 Saturating arithmetic stops at the largest or the smallest value of the type. It has no operators, only the functions `saturatingAdd`, `saturatingSub` and `saturatingMul` of core: `a.saturatingAdd(b)`.
+
+Checked arithmetic takes the exit `overflow` where an operator is a `bug`: `checkedAdd`, `checkedSub` and `checkedMul` of core.
 
 The wrapping operators `+%`, `-%` and `*%` go through the interfaces `WrapAdd`, `WrapSub` and `WrapMul` of core, so a type of a library can define them. Operators has the list.

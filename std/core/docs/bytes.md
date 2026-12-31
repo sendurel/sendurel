@@ -8,6 +8,7 @@ let data = Bytes([0x47, 0x45, 0x54])
 ```
 
 - `b"..."` is the literal. `Bytes(xs)` builds one from a `List<U8>`.
+- `Bytes(capacity: n)` is empty, with room for `n` bytes, so that adding them moves nothing. It is a hint: it changes no result.
 - `data[i]` gives a `U8`, and `data[a..b]` a `Bytes`. An index out of range is a `bug`.
 - `data with [i: v]` gives a copy with one byte changed.
 - `a + b` joins two.

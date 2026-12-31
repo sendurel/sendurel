@@ -66,7 +66,7 @@ pub let tagSize: Int = 16
 - A `Key` knows its cipher, so a key for one is not used with another by accident.
 - It holds a `Secret`: it cannot be printed, encoded or compared, and its bytes are wiped at its end.
 - `keySize` gives the bytes in a key, 16 or 32. A nonce has `nonceSize` bytes and a tag `tagSize`, for every cipher.
-- `keyOf` takes bytes that were kept, or that come from [crypto.kdf](kdf.md). **A password is not a key.** Make one from it with `pbkdf2`.
+- `keyOf` takes bytes that were kept, or that come from [crypto.kdf](kdf.md). **A password is not a key.** Make one from it with `argon2id`.
 - `revealKey` lends the bytes, to keep them somewhere safe.
 - **Make a new key before one has sealed 2^32 messages,** about four billion. The nonces are random and 12 bytes long, and past that number two could be the same.
 

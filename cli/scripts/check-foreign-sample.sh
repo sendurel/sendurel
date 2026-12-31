@@ -94,9 +94,14 @@ names macos-arm64 /usr/lib/libz.1.dylib
 
 # ---- what is refused ----
 
-refuses "a self-contained program" linux-x64-musl $T/app \
-  "a self-contained program cannot load one"
+names linux-x64-musl /lib/ld-musl-x86_64.so.1
 copied $D/r
+sed -i '/^\[build\]/,+1d' $D/r/app/package.toml
+refuses "a self-contained program" linux-x64-musl $D/r/app \
+  "a self-contained program cannot load one"
+refuses "a library to install, self-contained" $glibc $D/r/app \
+  "a self-contained build takes no such library"
+cp $T/app/package.toml $D/r/app/package.toml
 for g in native unsafe; do
   other=unsafe; [ $g = unsafe ] && other=native
   sed "s/grant = .*]/grant = [\"$other\"]/" $T/app/package.toml \
@@ -128,6 +133,8 @@ link     = "static"
 provider = "bundled"
 Y
   sed -i 's#\.\./zlib-system#../zlib-static#' $1/zlib/package.toml
+  # a static library needs no build on the system
+  sed -i '/^\[build\]/,+1d' $1/zlib/package.toml $1/app/package.toml
 }
 # static_runs <target> <libz.a>
 static_runs() {

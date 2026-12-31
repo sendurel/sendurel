@@ -90,7 +90,10 @@ pub data Options =
    maxDepth: Int,
    maxSteps: Int,
    maxMistakes: Int,
-   draft: Draft)
+   draft: Draft,
+   ownFormats: Map<Str, FormatCheck>)
+
+pub alias FormatCheck = keep Str -> Bool
 
 pub data Draft =
   | Draft7 | Draft2019 | Draft2020
@@ -101,7 +104,8 @@ pub let defaults: Options =
     maxDepth: 1_000,
     maxSteps: 10_000_000,
     maxMistakes: 100,
-    draft: Draft2020)
+    draft: Draft2020,
+    ownFormats: [:])
 ```
 
 | Field | Meaning |
@@ -112,6 +116,7 @@ pub let defaults: Options =
 | `maxSteps` | How much work one check may do, about one step for each schema and value it meets |
 | `maxMistakes` | How many mistakes are told, causes included |
 | `draft` | What a schema with no `$schema` is read as |
+| `ownFormats` | Checks of `format` of a program's own, by name |
 
 A limit below 1 is a `bug`.
 
@@ -121,7 +126,7 @@ The time of a pattern grows with the length of the text and with the size of the
 
 ## Formats
 
-With `formats: true` these are checked, and any other name refuses nothing:
+With `formats: true` these are checked, and those of `ownFormats`. Any other name refuses nothing:
 
 ```
 date-time  date  time  duration
@@ -132,6 +137,7 @@ json-pointer  relative-json-pointer
 ```
 
 - `idn-email` and `idn-hostname` are not checked.
+- A format of a program's own is a function in `ownFormats`. One with a built-in name goes before the built-in one.
 - A `hostname` with a label in Punycode, `xn--…`, is checked for its letters and lengths, and the label is not decoded.
 
 ## Patterns
@@ -144,7 +150,7 @@ The patterns of a schema are those of JavaScript, and `std/text` runs them. Each
 - A `{` that starts no count, as in `a{b`. It is written `\{`.
 - A pattern that grows too large, as counts inside counts do.
 
-A few patterns that JavaScript refuses are taken here, such as `a*+` and a lone `}`.
+A few patterns that JavaScript refuses are taken here, such as `a*+` and a lone `}`. The format `regex` refuses them.
 
 ## The schema of a data type
 

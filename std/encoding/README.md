@@ -94,7 +94,7 @@ pub fn urlDecode(s: Str): Str
 
 - `urlEncode` makes a text safe as one part of a URL: a segment of the path, or a name or a value of the query. It keeps letters and digits of ASCII and the four signs `-`, `.`, `_` and `~`. Every other byte of the UTF-8 becomes `%` and two upper-case digits.
 - A space becomes `%20`, and `/`, `?`, `&` and `=` are encoded too. So it is not for a whole URL.
-- `urlDecode` reads `%` and two digits of either case, and leaves a `+` as it is. It takes `bad` for a `%` without two digits, and for bytes that are not UTF-8.
+- `urlDecode` reads `%` and two digits of either case, and leaves a `+` as it is. It takes `bad` for a `%` without two digits, and for bytes that are not UTF-8, with the offset in the encoded text.
 
 ```
 urlEncode("a b/c")  // "a%20b%2Fc"

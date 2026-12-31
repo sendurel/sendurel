@@ -17,7 +17,14 @@ MACHINE = os.environ.get("MACHINE", "out/p6/machine")
 EVCACHE = os.environ.get("EVCACHE", "out/p6/evcache")
 MCACHE = os.environ.get("MCACHE", "")
 LIMIT = int(os.environ.get("LIMIT", "300"))
-JOBS = int(os.environ.get("JOBS", "0")) or max(1, (os.cpu_count() or 2) - 1)
+JOBS = int(os.environ.get("JOBS", "0"))
+# the free memory a program that runs beside others
+# is given, in MiB
+JOB_MIB = 768
+# how many files one run of the machine takes: it
+# lowers the runtime once for all of them, and gets
+# slower with each, as its free memory scatters
+BATCH = int(os.environ.get("BATCH", "8"))
 RUN_OUT = os.environ.get("SNDL_RUN_OUT", "out/p6/check-run-test")
 # TARGET=windows-x64 builds the machine's runners
 # for Windows (check-windows.sh --suite)
@@ -26,6 +33,30 @@ TARGET = os.environ.get("TARGET", "")
 KEPT = "tests/outcomes/native.txt"
 # the files known to end with live objects
 LIVE = "compiler/machine/tests/live-objects.txt"
+
+
+def free_mib():
+    # the memory that programs can still take, or
+    # None where the system has no /proc/meminfo
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            m = re.search(r"^MemAvailable:\s+(\d+) kB", f.read(), re.M)
+    except OSError:
+        return None
+    return int(m.group(1)) // 1024 if m else None
+
+
+def jobs():
+    # how many programs run side by side: JOBS, else
+    # the processors but one, or fewer when little
+    # memory is free now
+    if JOBS:
+        return JOBS
+    n = (os.cpu_count() or 2) - 1
+    mib = free_mib()
+    if mib is not None:
+        n = min(n, mib // JOB_MIB)
+    return max(1, n)
 
 
 def is_pkg(d):
@@ -82,8 +113,8 @@ def groups():
     return gs
 
 
-def run(cmd, limit, env=None):
-    # the output, and how it ended: "" when it ended
+def run(cmd, limit, env=None, errors=True):
+    # the output, with stderr last or not, and how it ended: "" when it ended
     # by itself, "timed out", or "crashed" (a signal).
     # The command runs in a group of its own, and a
     # limit stops the whole group: a runner left
@@ -101,10 +132,10 @@ def run(cmd, limit, env=None):
         except ProcessLookupError:
             pass
         out, err = p.communicate()
-        return (out or "") + (err or ""), "timed out"
+        return (out or "") + (err or "" if errors else ""), "timed out"
     rc = p.returncode
     how = "crashed" if rc < 0 or rc > 2 else ""
-    return out + err, how
+    return out + (err if errors else ""), how
 
 
 def tool_id(tool, known={}):
@@ -134,39 +165,89 @@ def cached(d, g, tool, make):
     return text
 
 
-def one_by_one(tool, targets, env=None, target=""):
-    # the output of each target, in their order; JOBS
-    # of them run side by side
+def section(t, text, how):
+    # what `text` says of the target `t`, with the
+    # lines that name it
+    text = "@@ %s\n%s" % (t, text)
+    if t.endswith(".sndl"):
+        text = "== %s\n%s" % (t, text)
+    if how:
+        text += "\n!! %s | %s\n" % (how, t)
+    return text
+
+
+def one_by_one(tool, targets, target=""):
+    # the output of each target, in their order, each
+    # in a run of its own; jobs() run side by side
     pre = ["--target", target] if target else []
 
     def one(t):
-        if env is None:
-            text, how = run([tool, "test"] + pre + [t], LIMIT)
-        else:
-            # a runner in a folder of its own
-            folder, name = os.path.split(env["SNDL_RUN_OUT"])
-            os.makedirs(folder or ".", exist_ok=True)
-            with tempfile.TemporaryDirectory(
-                    prefix="check-run-", dir=folder or ".") as d:
-                out = os.path.join(d, name).replace(os.sep, "/")
-                text, how = run([tool, "test"] + pre + [t], LIMIT,
-                                dict(env, SNDL_RUN_OUT=out))
-        text = "@@ %s\n%s" % (t, text)
-        if t.endswith(".sndl"):
-            text = "== %s\n%s" % (t, text)
-        if how:
-            text += "\n!! %s | %s\n" % (how, t)
-        return text
+        return section(t, *run([tool, "test"] + pre + [t], LIMIT))
 
-    with ThreadPoolExecutor(JOBS) as pool:
+    with ThreadPoolExecutor(jobs()) as pool:
         return "\n".join(pool.map(one, targets))
+
+
+def split_batch(text, batch):
+    # target -> what the machine printed after its
+    # line `== <target>`, for each that came to its
+    # line of totals. The targets come in the order of
+    # the batch
+    out = {}
+    at = 0
+    cur = None
+    for l in text.splitlines(keepends=True):
+        if at < len(batch) and l.rstrip() == "== " + batch[at]:
+            cur = batch[at]
+            # the machine alone names a package, and
+            # `section` a file
+            out[cur] = "" if cur.endswith(".sndl") else l
+            at += 1
+        elif cur is not None:
+            out[cur] += l
+    return {t: o for t, o in out.items()
+            if re.search(r"^tests: ", o, re.M)}
+
+
+def in_batches(tool, targets, env, target=""):
+    # as one_by_one, with BATCH targets in one run of
+    # the machine. A target with no line of totals, as
+    # one that was not built, that crashed or that came
+    # after such a one, runs alone and is judged by
+    # that run
+    pre = ["--target", target] if target else []
+    folder, name = os.path.split(env["SNDL_RUN_OUT"])
+    os.makedirs(folder or ".", exist_ok=True)
+
+    def test(ts, errors):
+        # a runner in a folder of its own
+        with tempfile.TemporaryDirectory(
+                prefix="check-run-", dir=folder or ".") as d:
+            out = os.path.join(d, name).replace(os.sep, "/")
+            return run([tool, "test"] + pre + ts, LIMIT,
+                       dict(env, SNDL_RUN_OUT=out), errors)
+
+    def some(ts):
+        got = {}
+        if len(ts) > 1:
+            text, how = test(ts, False)
+            if not how:
+                got = split_batch(text, ts)
+        return "\n".join(section(t, got[t], "") if t in got
+                         else section(t, *test([t], True)) for t in ts)
+
+    # a small group is shared by all the runs
+    n = jobs()
+    size = min(BATCH, (len(targets) + n - 1) // n)
+    parts = [targets[i:i + size] for i in range(0, len(targets), size)]
+    with ThreadPoolExecutor(n) as pool:
+        return "\n".join(pool.map(some, parts))
 
 
 def files_of(target):
     # what the machine runs for a target: each file
     # under a package's tests/ alone, as `machine test`
-    # does in one process, which gets slower with each
-    # file; else the target itself
+    # does; else the target itself
     out = []
     if not target.endswith(".sndl"):
         for dirpath, _, filenames in os.walk(target + "/tests"):
@@ -361,10 +442,11 @@ def main(args):
     env = dict(os.environ)
     env["SNDL_RUN_OUT"] = RUN_OUT
     # freed memory is filled, so a use of it shows,
-    # and each block, and the end, say what is live
-    env["SNDL_POISON"] = "1"
-    env["SNDL_LIVE"] = "1"
-    env["SNDL_LIVE_BLOCKS"] = "1"
+    # and each block, and the end, say what is live. The
+    # variables are for the runners alone: with
+    # SNDL_POISON the machine would keep 1 GB that it
+    # freed
+    env["SNDL_TEST_ENV"] = "SNDL_POISON=1 SNDL_LIVE=1 SNDL_LIVE_BLOCKS=1"
     live = {}
     ran = {f: False for _, ts in groups() for t in ts for f in files_of(t)}
 
@@ -385,7 +467,7 @@ def main(args):
                                  lambda: one_by_one(EVAL, targets)))
         files = [f for t in targets for f in files_of(t)]
         mtext = cached(MCACHE, g, MACHINE,
-                       lambda: one_by_one(MACHINE, files, env, TARGET))
+                       lambda: in_batches(MACHINE, files, env, TARGET))
         mc, mstop = parse(mtext)
         # a file of a package that has test blocks and
         # printed none is named, as a target is

@@ -119,7 +119,7 @@ let t = template.parse(
 - A name that is not there is a mistake, so a misspelled name is found. A `?` after a name, a field or an item lets it be missing: it is then nothing.
 - `None` is there and is nothing. Nothing is written as an empty text.
 - A list, a record or a `Bytes` has no text of its own and is a mistake in an insertion. `join`, `json` or a loop writes it.
-- A case with no fields is its name as a text. The fields of another are under its name, as `shape.Circle.r`, and the name of any other case is nothing.
+- A case with no fields is its name as a text. The fields of another are under its name, as `shape.Circle.r`, and the name of any other case is nothing. So a name that starts with a capital, asked of a text, is nothing and not a mistake.
 - Literals are `"text"`, `12`, `-1.5`, `true` and `false`. In a text, `\"`, `\\`, `\n` and `\t` are escapes.
 - `{{ "{{" }}` writes two braces.
 
@@ -165,7 +165,7 @@ No items.
 
 - The text sees the names of the place where it is included, the names of loops too.
 - A text may include itself, as for a tree. More than 100 deep is a mistake.
-- Blocks and parentheses nest at most 100 deep too, and each `else if` counts as one level.
+- Blocks and parentheses nest at most 100 deep too. A chain of `else if` is one level.
 - A page in a layout is filled first, and goes into the layout as a value: `{{ content | raw }}`.
 
 ## Lines and comments

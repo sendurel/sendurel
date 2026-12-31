@@ -45,7 +45,8 @@ fields, with tabs between:
   rs rm rh rd rw ro rq ry   times from now, from
       seconds to years: a word such as `-1=tegnap`,
       and `+` or `-`, the case and the pattern
-  HUF   a currency: symbol, narrow symbol
+  HUF   a currency: symbol, narrow symbol, and
+      its own decimal and group signs if it has them
 data/names/<xx>.txt has names of languages, scripts
 and regions by code, in the same parts, and
   Europe/Vienna   a time zone: its city, and the three
@@ -180,7 +181,10 @@ def read(tag):
     for code, m in main("numbers-full", "currencies")["numbers"]["currencies"].items():
         symbol = m.get("symbol", code)
         narrow = m.get("symbol-alt-narrow", symbol)
-        lines[code] = [] if (symbol, narrow) == (code, code) else [symbol, narrow]
+        line = [] if (symbol, narrow) == (code, code) else [symbol, narrow]
+        if "decimal" in m or "group" in m:
+            line = [symbol, narrow, m.get("decimal", ""), m.get("group", "")]
+        lines[code] = line
     return lines
 
 

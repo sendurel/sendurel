@@ -350,6 +350,7 @@ pub let defaultLimits: Limits
 ```
 
 - `Package` is a mistake of the archive: the file is no package, is damaged, or is above a limit of `std/archive`. `Corrupt` is one in a part of it, with the name of the part.
+- A file with more than 65,536 number formats is refused, whatever the limits say.
 - `package` has the limits of the archive: 256 MiB for one part, 2 GiB for all, 65,535 parts. A sheet is read in steps, so only the limit of all holds for it.
 - `cells` is the most cells of one sheet, 10 million. The blank cells before the last one of a row count, so a cell far to the right costs what it takes in memory. It is also the most texts that the sheets share.
 - `text` is the most bytes of text in one sheet, and in the texts that the sheets share: 256 MiB. It counts while a text comes. One tag or one unbroken text is at most 16 MiB, the limit of `std/xml`.

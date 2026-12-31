@@ -22,9 +22,13 @@ pub fn last<T>(xs: List<T>): T | empty
 pub fn indexOf<T>(xs: List<T>, x: T): Int
     | none
     needs Eq<T>
+pub fn binarySearch<T>(xs: List<T>, x: T)
+    : Int | none
+    needs Ord<T>
 ```
 
 - `at` is the index that takes an exit: `none` when `i` is out of range.
+- `indexOf` walks the list. `binarySearch` halves it, so the list must be in ascending order, as `sort` gives it. Both give the first of several equal items.
 - `first` is in [seq](seq.md).
 
 ```
@@ -68,9 +72,19 @@ pub fn groupBy<T, K, ..R>(xs: List<T>,
     key: T -> K ..R)
     : Map<K, List<T>> ..R
     needs Ord<K>
+pub fn insertAt<T>(xs: List<T>, i: Int,
+    x: T): List<T>
+pub fn removeAt<T>(xs: List<T>, i: Int)
+    : List<T>
+pub fn chunks<T>(xs: List<T>,
+    size: PositiveInt): List<List<T>>
+pub fn windows<T>(xs: List<T>,
+    size: PositiveInt): List<List<T>>
 ```
 
 - `push` adds at the end.
+- `insertAt` puts `x` at the index `i`, and `removeAt` leaves out the item there. The items after it move by one. `insertAt` at the size adds at the end. Another index out of range is a `bug`.
+- `chunks` cuts the list into blocks, and the last one may be shorter. `windows` gives every run of neighbors of one size, and none when the list is shorter than that. A size below one is a `bug`.
 - `take` and `drop` with a count past the end take or drop everything. A count below zero is a `bug`.
 - `distinct` keeps the first of each, in the order of the input.
 - `zip` stops at the end of the shorter list.
@@ -79,6 +93,14 @@ pub fn groupBy<T, K, ..R>(xs: List<T>,
 ```
 var out: List<Str> = []
 out .= push("a")
+```
+
+```
+[1, 2, 3, 4, 5].chunks(2)
+// [[1, 2], [3, 4], [5]]
+[1, 2, 3, 4].windows(2)
+// [[1, 2], [2, 3], [3, 4]]
+[1, 3].insertAt(1, 2)    // [1, 2, 3]
 ```
 
 ## Changing in place
@@ -112,6 +134,10 @@ pub fn sortBy<T, K, ..R>(
     order: SortOrder = Ascending,
     less: (K, K) -> Bool ..R = less)
     : List<T> ..R
+pub fn sortedPlaces<T, ..R>(xs: List<T>,
+    order: SortOrder = Ascending,
+    less: (T, T) -> Bool ..R = less)
+    : List<Int> ..R
 ```
 
 A comparer says what smaller means, and a direction says which end comes first.
@@ -128,6 +154,26 @@ hand.sortBy(.rank, Descending)
 vs.sort(Descending, less: newer)
 names.sort(less: collator(hu))
 ```
+
+**Several keys** are one key that is a tuple. Its first part decides, then the next one. `Reversed`, of [compare](compare.md), turns the order of one part round.
+
+```
+// the oldest first, and by name in one age
+people.sortBy(p =>
+  (Reversed(p.age), p.name))
+```
+
+`sortedPlaces` gives the indexes of the items in the order that sorts them. NumPy calls it `argsort`. Lists of one size are put in one order with it.
+
+```
+let ages = [31, 25, 40]
+let names = ["ann", "bob", "cy"]
+ages.sortedPlaces  // [1, 0, 2]
+ages.sortedPlaces.map(i => names[i])
+// ["bob", "ann", "cy"]
+```
+
+An array or a slice is sorted in place by its own `sort`, in [array](array.md).
 
 ## Building
 
@@ -161,5 +207,6 @@ A list is one block of memory.
 - `size`, `xs[i]`, `last`, `popLast` and `push` on a `var` take the same time whatever the size.
 - `pop` and the pattern `x :: rest` do not copy the rest, so a loop that takes a list apart from the front is linear.
 - `x :: xs` copies `xs`. A loop that builds a list from the front takes the square of its size: add at the end with `push`, and `reverse` once.
-- `has` and `indexOf` walk. For many questions make a set.
+- `has` and `indexOf` walk. For many questions make a set, or sort once and use `binarySearch`.
+- `insertAt` and `removeAt` copy the list.
 - A sort takes `n log n` comparisons.

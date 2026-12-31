@@ -22,9 +22,12 @@
 # delete the file to run its group again. Without
 # an eval build (EVAL=path, default out/p3/eval)
 # its column is left out.
-# The machine runs each file of a package alone,
-# JOBS=n of them side by side (the cores but one).
-# LIMIT=s is the time limit of one file (300);
+# The machine runs BATCH=n files (8) in one run,
+# and lowers the runtime once for them; a file that
+# does not end as it should runs again alone. JOBS=n
+# runs go side by side: the cores but one, or fewer
+# when less than 768 MiB is free for each.
+# LIMIT=s is the time limit of one run (300);
 # MACHINE=path runs another build of the machine;
 # MCACHE=dir keeps its outputs as the caches do;
 # TARGET=windows-x64 builds its runners for

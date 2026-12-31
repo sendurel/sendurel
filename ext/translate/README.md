@@ -224,7 +224,8 @@ A file is in the form that the W3C's draft of message resources describes. The d
 - The file starts with `@locale`, its language, and a line `---`.
 - `name = text` is one text. Lines after it that are indented belong to it. The blanks at both ends of a line are left out.
 - `[errors]` starts a section: the names after it have `errors.` in front.
-- A line with `#` is a note for the translator, and one with `@` a property such as `@note`. Both are read and left out.
+- A line with `#` is a note for the translator, and one blank after the `#` is not part of it. One with `@` is a property such as `@note`: a name, and after a blank its value. Both are read and left out of the texts.
+- A byte order mark before the text is passed over.
 - A backslash at the end of a line joins it with the next one. A backslash before a blank keeps it. `\n`, `\t`, `\r`, `\x41`, `\u00e9` and `\U01F600` are characters.
 - A text with an equals sign, a `#` or an `@` inside needs nothing special.
 

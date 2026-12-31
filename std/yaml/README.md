@@ -117,7 +117,7 @@ pub fn inline(y: Yaml): Str
 - `parse` reads one document. An empty text is `Null`, and a second document is `bad`. `parseAll` reads each document that `---` divides. The error has the byte offset of the mistake.
 - A map is a `Map`, so its keys are in order. A key that is there twice is `bad`.
 - **A key is a text, as it was written:** `1: a` has the key `"1"`, and `true: a` the key `"true"`. A key that is a list or a map is `bad`, and only the events show it.
-- **A closing bracket may stand at the column of its key,** or of its dash. This is a step from YAML 1.2, which wants every line of a value in brackets further in than its key. Many files have the bracket there, and other readers take it. Everything else in the brackets is further in, or the text is `bad`.
+- **A closing bracket may stand at the column of its key,** or of a dash before the key on its line. This is a step from YAML 1.2, which wants every line of a value in brackets further in than its key. Many files have the bracket there, and other readers take it. Everything else in the brackets is further in, or the text is `bad`.
 
 ```
 ports: [
