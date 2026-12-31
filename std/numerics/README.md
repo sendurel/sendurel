@@ -29,7 +29,6 @@ pub fn hex(b: BigInt): Str
 pub fn bin(b: BigInt): Str
 pub fn oct(b: BigInt): Str
 pub fn toInt(b: BigInt): Int | overflow
-pub fn toFloat(b: BigInt): Float
 
 pub fn abs(b: BigInt): BigInt
 pub fn gcd(a: BigInt, b: BigInt): BigInt
@@ -127,7 +126,6 @@ pub fn tryU128(x: Int): U128 | overflow
 pub fn wrapU128(x: Int): U128
 pub fn toInt(x: U128): Int
 pub fn toU64(x: U128): U64
-pub fn toFloat(x: U128): Float
 pub fn big(x: U128): BigInt
 
 pub fn parseU128(s: Str): U128
@@ -192,7 +190,6 @@ pub fn floor(r: Rational): BigInt
 pub fn ceil(r: Rational): BigInt
 pub fn round(r: Rational): BigInt
 pub fn truncate(r: Rational): BigInt
-pub fn toFloat(r: Rational): Float
 ```
 
 - A fraction is kept in lowest terms, with the denominator above zero. So `rational(6, -8)` is `-3/4`, and two equal fractions are the same value.
@@ -272,11 +269,9 @@ pub opaque data F16
 
 pub fn toF16(x: Float): F16
 pub fn toF16(x: F32): F16
-pub fn toFloat(h: F16): Float
 pub fn toF32(h: F16): F32
 pub fn bits(h: F16): U16
 pub fn f16FromBits(b: U16): F16
-pub fn isNaN(h: F16): Bool
 pub fn isInfinite(h: F16): Bool
 pub fn abs(h: F16): F16
 ```
@@ -322,7 +317,6 @@ pub fn floor(x: BigFloat): BigInt
 pub fn ceil(x: BigFloat): BigInt
 pub fn round(x: BigFloat): BigInt
 pub fn truncate(x: BigFloat): BigInt
-pub fn toFloat(x: BigFloat): Float
 pub fn toRational(x: BigFloat): Rational
 ```
 
@@ -382,7 +376,6 @@ pub fn truncate(a: BigDecimal): BigInt
 
 pub fn fixed(a: BigDecimal,
              digits: NonNegInt): Str
-pub fn toFloat(a: BigDecimal): Float
 pub fn toDecimal(a: BigDecimal): Decimal
 pub fn tryDecimal(a: BigDecimal): Decimal
     | overflow
@@ -416,6 +409,23 @@ share.round(2, Up)       // 0.34
 "{share:.2}"             // 0.33
 "{one:.2}"               // 1.00
 ```
+
+## Generic code
+
+The types have the interfaces of core for numbers, so a generic function takes them as it takes an `Int` or a `Float`.
+
+| Type | Interfaces |
+| --- | --- |
+| `BigInt`, `I128`, `U128` | `Integer` |
+| `Rational`, `BigFloat`, `F16` | `Field` and `Real` |
+| `Complex` | `Field` |
+| `BigDecimal` | `Real` |
+
+- `toFloat` is the one of `Real`, and so is the `isNaN` of an `F16`.
+- `convert` from a `Float` keeps its value as far as the type can. A whole type drops the fraction.
+- A `BigDecimal` has no `/`, so it is no `Field`. A `Complex` has no order, so it is not `Real`.
+- None has `Floating` of `std/math`.
+- A whole literal beside a number of each type is read as one: `z * 2`. An `F16` takes one with a point too.
 
 ## Prelude
 
