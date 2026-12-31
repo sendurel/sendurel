@@ -182,9 +182,11 @@ and the run. The checker needs no value of a
 `comptime` block, only its type, so the blocks
 run after checking, on the form.
 
-- `@when`: of the declarations of one name
-  under `@when`, the one whose condition holds
-  for the build is kept. The build is for the
+- `@when`: of the declarations of one name, the
+  one whose condition holds for the build is
+  kept, or else the one with no condition. The
+  interpreter and the blocks keep that one where
+  there is one. The build is for the
   system the unit was checked for, a console app,
   debug or release as `debug` says, and a test
   run when `testing`. The others lose their
