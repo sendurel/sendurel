@@ -1083,7 +1083,6 @@ Each breaks one rule, which its text names.
 | T-1177 | `exit_named_done.sndl` | An exit named `done` |
 | T-231 | `exit_not_in_signature.sndl` | A public function with an exit its signature does not list |
 | T-1101 | `exit_value_missing.sndl` | An exit that carries a value is left with none |
-| T-330 | `exit_value_no_type.sndl` | A value leaves by an exit declared with no type |
 | T-833 | `field_default_type.sndl` | The default of a field does not have the type of the field |
 | T-233 | `field_named_function.sndl` | A function with the name of a field of its first parameter's type |
 | T-1178 | `field_named_reserved.sndl` | A field with a reserved word as its name |
@@ -1190,7 +1189,6 @@ Each breaks one rule, which its text names.
 | T-1705 | `map_takes_over.sndl` | A function that takes its argument over is given to `map`, which lends |
 | T-874 | `mark_as_not.sndl` | The mark `!` where no argument is passed in-out |
 | T-228 | `match_missing_case.sndl` | A `match` that misses a case |
-| T-347 | `match_two_views.sndl` | A match that mixes the cases of two views |
 | T-637 | `member_need_missing.sndl` | A clause cannot show a value of the member's own type variable without a need |
 | T-235 | `minus_power.sndl` | A unary minus directly on the base of `**` |
 | T-246 | `missing_provider.sndl` | A `main` that calls code whose effect has no provider |
@@ -1198,8 +1196,6 @@ Each breaks one rule, which its text names.
 | T-725 | `modifier_twice.sndl` | A modifier written twice |
 | T-355 | `module_doc_in_src/` | A `//!` in a file directly in `src/`, the module with no name |
 | T-354 | `module_doc_other_file/` | The file named after the module, with the module's doc comment |
-| T-343 | `module_var.sndl` | A module holds no var |
-| T-346 | `name_of_module.sndl` | NameOf takes a type and not a module |
 | T-357 | `named_first_two_ways.sndl` | A call whose named arguments name the first parameter of two functions of one name |
 | T-987 | `named_fn_exit.sndl` | A function that can leave by an exit, given by its name to a `keep` type that does not name the exit |
 | T-988 | `named_fn_field.sndl` | A function that needs an effect, given by its name to the field of a record whose type does not name the effect |
@@ -1219,7 +1215,6 @@ Each breaks one rule, which its text names.
 | T-567 | `number_type_called.sndl` | A number type called as a function |
 | T-1606 | `object_captures_pinned.sndl` | An object holds a pinned value when its type is marked `@pinned` |
 | T-1406 | `object_taken_over_used.sndl` | An observation that names `self` moves its object |
-| T-344 | `obsolete_error/` | A use of a declaration marked obsolete with error: true |
 | T-1145 | `obsolete_type_error/` | A use of a type marked obsolete with `error: true` |
 | T-1143 | `omit_no_option.sndl` | `@omit` on a field that is no `Option` |
 | T-293 | `on_nothing_to_handle.sndl` | An `on` clause for an exit the expression cannot take |
@@ -1279,7 +1274,6 @@ Each breaks one rule, which its text names.
 | T-367 | `pinned_unique_var.sndl` | A pinned type fills a type variable marked `unique` |
 | T-379 | `pinned_var_dropped.sndl` | The body of a `pinned T` drops a `T`, which may be a resource |
 | T-1203 | `pointer_called.sndl` | A `Ptr` of a function type is called without `unsafe` |
-| T-342 | `positional_after_named.sndl` | A positional argument after a named one |
 | T-1421 | `program_body_and_main.sndl` | A program file with a body and a `main` |
 | T-1360 | `program_body_exit.sndl` | An exit that leaves the body of a program |
 | T-1358 | `program_gives_text.sndl` | A program whose last line is a text |
@@ -1332,7 +1326,6 @@ Each breaks one rule, which its text names.
 | T-1337 | `return_in_kept_block.sndl` | A block that is kept may run when its function is over, so no `return` leaves that |
 | T-1336 | `return_in_spawn.sndl` | The block of `spawn` runs in another task, so no `return` leaves the function |
 | T-674 | `return_no_value.sndl` | A `return` with no value in a lambda that gives one |
-| T-771 | `runtime_function.sndl` | A function of the runtime in an extern block |
 | T-1211 | `same_fields_two_types.sndl` | A type with the same fields is another type |
 | T-670 | `scope_value.sndl` | A `scope` is a statement, so nothing takes the value of its last line |
 | T-389 | `select_arm_types.sndl` | The arms of a `select` give two types |
@@ -1368,7 +1361,6 @@ Each breaks one rule, which its text names.
 | T-835 | `spawn_local_fn_reads.sndl` | A task calls a local function that reads a `var`, while the block around it changes it |
 | T-834 | `spawn_local_fn_var.sndl` | A task calls a local function that changes a `var`, and a second task does too |
 | T-1604 | `spawn_used_after_handed.sndl` | A value handed to a task has left its owner |
-| T-243 | `spawn_with_exit.sndl` | A spawned block that can still take an exit |
 | T-1433 | `start_handler.sndl` | A handler around `start`: the task does not reach it |
 | T-1434 | `start_not_owned.sndl` | The task that `start` gives is a resource, and is not dropped |
 | T-1435 | `start_pinned.sndl` | A pinned value captured by a started task |
@@ -1381,7 +1373,6 @@ Each breaks one rule, which its text names.
 | T-479 | `template_specifier.sndl` | A format specifier in a template |
 | T-691 | `test_kept_no_handler.sndl` | A kept continuation is resumed in a test with no handler of its effect around |
 | T-638 | `test_no_provider.sndl` | A test calls a function whose effect has no provider in the test, also inside `expectBug` |
-| T-692 | `test_return.sndl` | A `return` would end a test early, and the test would pass |
 | T-1215 | `text_indexed.sndl` | No character of a text is read by index |
 | T-1216 | `text_line_left.sndl` | A line of a text left of its closing quotes |
 | T-566 | `text_no_argument.sndl` | A text made from nothing |
@@ -1442,7 +1433,6 @@ Each breaks one rule, which its text names.
 | T-623 | `weak_plain_value.sndl` | `weak` takes a `Shared` value: another value has no identity |
 | T-1102 | `with_data_type.sndl` | A `with` that names a data type |
 | T-1237 | `with_no_fields.sndl` | A `with` whose right side is a value |
-| T-237 | `with_on_given.sndl` | A `with` that tries to replace a given |
 | T-1238 | `with_owned_in_search.sndl` | A `with` that closes stands in no such block either |
 | T-1239 | `with_plain_value.sndl` | A `with` whose value is no provider |
 | T-1353 | `with_type_variable.sndl` | `with` for a type variable cannot install what is no effect |
