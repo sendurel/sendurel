@@ -395,6 +395,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1018 | `number_in_branch.sndl` | A number in a branch takes the type the place asks for |
 | T-031 | `ranges.sndl` | A..b and a..=b, and a range that is empty |
 | T-262 | `raw_delimiter.sndl` | Raw literals with their own delimiter, holding quotes and braces |
+| T-1417 | `slice_from_array_only.sndl` | A slice at a parameter that is not the first is taken from an array: the items of a list or of `Bytes` are copied into one first |
 | T-612 | `store_past_end.sndl` | A store past the end of a list, of bytes or of an array is a bug of the kind `IndexOutOfRange`, and what it was given is not lost |
 | T-026 | `str_functions.sndl` | Trim, split, join, upper and stripPrefix |
 | T-023 | `str_insertion.sndl` | Expressions inserted into a string, and an escaped brace |
@@ -920,6 +921,8 @@ Each breaks one rule, which its text names.
 | T-1155 | `brace_first_statement.sndl` | A statement on the line of a brace whose block goes on below |
 | T-1338 | `break_in_kept_block.sndl` | A block that is kept may run when the loop is over, so no `break` leaves that |
 | T-1119 | `break_no_loop.sndl` | A `break` with no loop around it |
+| T-1414 | `bytes_for_slice.sndl` | `Bytes` where a slice is expected, at a parameter that is not the first: a slice is taken from an array |
+| T-1416 | `bytes_for_slice_store.sndl` | `Bytes` where a function stores through a slice |
 | T-1156 | `bytes_not_ascii.sndl` | A letter outside ASCII in a bytes literal |
 | T-1157 | `call_no_prelude/` | `*` from a module of another package with no prelude |
 | T-1158 | `call_not_imported/` | A function of another module is imported before a dot call |
@@ -1030,7 +1033,7 @@ Each breaks one rule, which its text names.
 | T-1184 | `import_named_no_prefix.sndl` | Naming items does not bring in the module |
 | T-345 | `import_same_prefix/` | Two imports with the same prefix |
 | T-504 | `import_unknown_name.sndl` | An import of a name the module does not declare |
-| T-881 | `in_out_and_lent.sndl` | A call that is passed a list in-out is also lent a slice of it |
+| T-881 | `in_out_and_lent.sndl` | A call that is passed a list in-out is also lent a part of it |
 | T-885 | `in_out_and_named_function.sndl` | A function given by its name uses a variable that is passed in-out to the same call |
 | T-878 | `in_out_function_type.sndl` | A function whose parameter is in-out where a plain one is expected |
 | T-1185 | `in_out_in_kept.sndl` | A kept function captures an in-out parameter |
@@ -1069,6 +1072,8 @@ Each breaks one rule, which its text names.
 | T-998 | `lazy_rest_unwritten.sndl` | What a lazy value does leaves by a rest that the private function which reads it does not write |
 | T-863 | `lent_to_its_user.sndl` | A local function uses an object, and is lent the same one |
 | T-853 | `lent_twice_two_loops.sndl` | The elements of two loops over one list are lent in one call |
+| T-1413 | `list_for_slice.sndl` | A list where a slice is expected, at a parameter that is not the first: a slice is taken from an array |
+| T-1415 | `list_for_slice_store.sndl` | A list where a function stores through a slice: the store would change a value that another name holds too |
 | T-1197 | `list_pattern_text.sndl` | A list pattern for a text |
 | T-382 | `list_read_moves_item.sndl` | The block of a list's `read` moves out the element it borrows |
 | T-682 | `list_two_rests.sndl` | A list pattern with two rests |

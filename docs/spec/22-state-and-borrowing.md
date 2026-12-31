@@ -270,6 +270,7 @@ par
 `split` lends two views that do not overlap, so both halves can be changed in parallel safely.
 
 - An array can be changed through a slice of it, so a slice counts as the array it views, also when its items are plain. Two slices of one array, or a slice and its array, are not used in two branches. The halves of one `split` are the exception, where a pattern binds them: `let (left, right) = ...`.
+- A slice is taken from an array. A list or `Bytes` does not pass where a slice is expected: `b.toArray` copies the bytes into an array, and `let a: Array<T> = [..xs]` the items of a list.
 - One slice is not lent twice in one call. `copyFrom` of core takes two slices that overlap.
 - A slice is a borrow like any other: no kept function, object or task captures it, and it fills no type variable, as in `[&buf[0..2]]`. The functions of core over a `Seq` do take one, such as `map` and `sum`.
 - It is the one borrow that is bound to a name. `let x = &c`, where `c` is not plain, is an error: write `&c` where the call is.
