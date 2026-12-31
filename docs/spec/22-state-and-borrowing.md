@@ -269,12 +269,12 @@ let xs = drain(&c, 3)  // lend
 let y  = c.next()      // still mine
 ```
 
-A borrow is second-class. It can be lent on to another call and bound with `let`, and nothing more. It is not moved to another name or to a parameter that takes it over, stored, returned, or given as the value of an exit. A kept function, an object and a spawned block cannot capture it. That removes the need for lifetime annotations.
+A borrow is second-class. It can be lent on to another call, bound with `let`, and given back by a function that was lent what it is made from. It is not moved to another name or to a parameter that takes it over, stored, returned as the value itself, or given as the value of an exit. A kept function, an object and a spawned block cannot capture it. That removes the need for lifetime annotations.
 
 ```
 fn grab(c: &Counter): Counter =
   c   // error: a borrow
-      // is not returned
+      // is not the value
 ```
 
 **A borrow may have a name.** `let c = &place` gives the place a second name. The place is a variable, or a field or an item of one.
@@ -285,11 +285,12 @@ c.next()
 c.next()
 ```
 
-- The name is a borrow like any other. It is lent on, and it is not moved, stored, returned or captured by a kept function.
+- The name is a borrow like any other. It is lent on, and it is not moved, stored or captured by a kept function.
 - The name holds its place until it is used for the last time. Till then the place gets no new value, does not move and is not passed in-out, by its own name or as a part of what holds it. Nor does a part of the place.
 - The places apart from it stay free: `s.n += 1`.
 - A call is not given the place and the name together, as it is not given one value twice.
 - After the last use the place is free again. A use far below can turn an earlier line into an error, so the message names both lines. The other arms of an `if` or a `match` are not on the way, nor is what follows a `return`. A use in a loop counts for the next round.
+- A borrow of a resource may have a name too: `let d = &house.door`. The name owns nothing, so nothing is closed by it.
 - Only `let` names a borrow. A `var` does not.
 
 ```
@@ -300,7 +301,35 @@ c.next()
 s.child = counter(0)   // fine: `c` is done
 ```
 
-A borrow fills no type variable either: `List<&Counter>` is an error. Nor is it the type of a result: `fn first(cs: &List<Counter>): &Counter` is an error. The one exception is `split` of core, whose two slices do not overlap. An alias does not hide a borrow: a name for `&Counter` or for a function type without `keep` counts as the type itself.
+**A function may give back a borrow** of what it is lent. Its result has the type `&T`, or is a slice.
+
+```
+unique data Pair =
+  (left: Counter, right: Counter)
+
+fn leftOf(p: &Pair): &Counter = p.left
+
+var p = Pair(counter(0), counter(5))
+let c = leftOf(&p)
+c.next()
+p.left = counter(9)   // fine: `c` is done
+```
+
+- What is given back is made from a parameter that the function is lent, with `&` or `!`, or from a slice. A borrow of a local, of a parameter that the function owns, or of a value made in the body is an error, since it is gone when the caller gets it.
+- The call holds every argument that it is lent, until the last use of the result. The signature does not say which one the result comes from, so a call with two lent arguments holds both.
+- The result may be used at once, `leftOf(&p).next()`, or get a name with `let`. The value it is made from then has a name too: `let c = leftOf(&makePair())` is an error.
+- A call is not given the result together with what it is made from.
+- `orelse` may stand between two such borrows, or between one and a `return`.
+- Only a function declared at the top of a module does this. A lambda, a local function and an operation of a codata type do not, but for the given of `Index`, which may lend an item.
+- `&T` of a plain type is the value itself, so `at(&[5, 6], 1)` of a `fn at<unique T>(xs: &List<T>, i: Int): &T` is an `Int`.
+
+```
+fn fresh(p: &Pair): &Counter =
+  let c = counter(1)
+  c   // error: `c` ends here
+```
+
+A borrow fills no type variable: `List<&Counter>` is an error. There are two exceptions, which store nothing: the item of a generator that lends, `Yield<&Counter>`, and the item of an `Index`. A tuple holds no borrow either, but for the two slices of core's `split`. An alias does not hide a borrow: a name for `&Counter` or for a function type without `keep` counts as the type itself.
 
 **Slices.** A slice is a borrowed view of part of an array: a pointer and a length, with no copy. It follows the borrowing rules, so it cannot be stored or outlive the call. There are two kinds. `&[T]` reads. `![T]` reads and stores.
 

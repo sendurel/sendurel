@@ -537,6 +537,14 @@ let ids = words.map(w => intern(!table, w))
 let xs = drain(&c, 3)   // lend
 let ch = &s.child       // a name for a borrow
 
+// a function gives back a borrow of
+// what it is lent
+fn leftOf(p: &Pair): &Counter = p.left
+let c = leftOf(&p)      // holds `p`
+// a generator that lends what it yields
+fn each(b: &Bag)
+    needs Yield<&Counter> = ...
+
 let buf = Array<U8>(64)  // zeros
 buf[0] = 7               // no var needed
 let names = Array<Str>(3, fill: "")

@@ -421,6 +421,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | --- | --- | --- |
 | T-275 | `assign_after_lend.sndl` | In `x.f = g(!x)` the right side runs first and both changes hold |
 | T-078 | `borrow.sndl` | A borrow with &, and a slice of a buffer |
+| T-1703 | `borrow_result.sndl` | A function gives back a borrow of what it is lent |
 | T-1362 | `borrow_with_a_name.sndl` | `let c = &place` names a borrow, which holds its place until its last use |
 | T-1430 | `call_other_fields.sndl` | A lambda, a block or a local function of a call uses the fields that the call does not hold |
 | T-520 | `capture_resource.sndl` | A resource that an object of a resource type captures moves into the object: the function that made it no longer closes it, and the object's `close` does, once. The parts of a tuple bound with `use` are each a binding of their own |
@@ -439,6 +440,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
 | T-1272 | `in_out_order.sndl` | The order of a change in-out, and two places of one variable |
 | T-1426 | `in_out_same_item.sndl` | Two in-out arguments that are one item of a collection: a bug at the call when the item is not plain |
+| T-1704 | `index_item_lent.sndl` | An `Index` that lends a unique item |
 | T-1364 | `index_lends.sndl` | `Index` lends its collection, so a unique type takes `s[i]` |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
 | T-077 | `object_var.sndl` | A counter object that captures a var |
@@ -946,6 +948,15 @@ Each breaks one rule, which its text names.
 | T-1363 | `borrow_holds_place.sndl` | The place of a borrow with a name gets no new value, does not move and is not passed in-out while the name is still used |
 | T-1154 | `borrow_in_kept.sndl` | A kept function captures a borrow |
 | T-227 | `borrow_in_spawn.sndl` | A borrow captured by a spawned task |
+| T-1716 | `borrow_result_in_out.sndl` | The borrow a call gave, and its place in-out, in one call |
+| T-1709 | `borrow_result_local.sndl` | A function gives back a borrow of its own local |
+| T-1711 | `borrow_result_made.sndl` | A function gives back a new value as a borrow, with `return` |
+| T-1717 | `borrow_result_no_name.sndl` | A name for a borrow of a value that has none |
+| T-1710 | `borrow_result_owned.sndl` | A function gives back a borrow of a parameter that it owns |
+| T-1714 | `borrow_result_owner.sndl` | A borrow that a call gives back is given on as the value |
+| T-1712 | `borrow_result_stored.sndl` | A place changes while the borrow a call gave is used |
+| T-1715 | `borrow_result_twice.sndl` | The borrow a call gave, and what it is made from, in one call |
+| T-1713 | `borrow_result_var.sndl` | A borrow that a call gives back goes into a `var` |
 | T-869 | `borrow_with_a_name.sndl` | A borrow of an object is bound to a `var` |
 | T-1155 | `brace_first_statement.sndl` | A statement on the line of a brace whose block goes on below |
 | T-1338 | `break_in_kept_block.sndl` | A block that is kept may run when the loop is over, so no `break` leaves that |
@@ -1075,6 +1086,7 @@ Each breaks one rule, which its text names.
 | T-888 | `in_out_to_its_user.sndl` | A list is passed in-out to a local function that uses it by its name |
 | T-882 | `in_out_twice.sndl` | A variable is passed in-out twice in one call |
 | T-1365 | `index_keeps_collection.sndl` | The operation of `Index` is lent its collection, and cannot keep it |
+| T-1719 | `index_makes_borrow.sndl` | An `Index` that lends a value it makes |
 | T-383 | `inline_and_noinline.sndl` | `@inline` and `@noinline` on one function |
 | T-384 | `inline_calls_itself.sndl` | An `@inline` function that calls itself |
 | T-507 | `inline_in_out.sndl` | An `@inline` function with an in-out parameter |
@@ -1253,7 +1265,7 @@ Each breaks one rule, which its text names.
 | T-1209 | `rest_by_name.sndl` | A rest parameter is not passed by name |
 | T-991 | `rest_dropped.sndl` | A public function that calls a parameter with `..R` and writes no `..R` after its result |
 | T-1137 | `rest_in_out.sndl` | A rest parameter that is in-out |
-| T-854 | `result_is_borrow.sndl` | A function gives a borrow back |
+| T-854 | `result_is_borrow.sndl` | A function that is lent nothing gives a borrow back |
 | T-665 | `result_not_kept.sndl` | A function that is given back is kept, so its type says `keep` |
 | T-668 | `resume_captured.sndl` | A kept function may not call `resume(v)` |
 | T-1110 | `resume_in_loop_unmarked.sndl` | An operation with no `@multishot` is resumed in a loop |
@@ -1286,6 +1298,7 @@ Each breaks one rule, which its text names.
 | T-1371 | `slice_reads_marked.sndl` | `!` before a slice that reads makes none that stores |
 | T-1368 | `slice_reads_store.sndl` | An item is stored through a slice that reads |
 | T-1437 | `slice_reads_to_store.sndl` | A slice that reads is given where one that stores is expected |
+| T-1718 | `slice_result_local.sndl` | A function gives back a slice of its own array |
 | T-1373 | `slice_store_beside.sndl` | An item of an array is stored while a slice of it with a name is still used |
 | T-1369 | `slice_store_no_mark.sndl` | An array goes to a slice that stores with no mark at the call |
 | T-873 | `slice_to_generic.sndl` | A slice is given to a generic function, whose body may use it in two branches |
