@@ -43,6 +43,15 @@ data WDef = (obj: Int, sym: Int)
 let wBase: Int = 0x140000000
 let scnRemove: Int = 0x800
 let scnInfo: Int = 0x200
+// a section that several objects may define
+let scnComdat: Int = 0x1000
+// the class of a name that may stay undefined
+let classWeak: U8 = 105
+
+fn knows(table: List<SystemName>, name: Str): Bool =
+  for s in table
+    if s.name == name then return true
+  false
 let dllHighEntropy: U16 = 0x20
 
 // the bits of a section's characteristics
@@ -149,7 +158,8 @@ fn relocateArm(buf: !List<U8>, at: Int, kind: Int, sv: Int, p: Int)
 /// comes from the table of system names or
 /// from the job's functions of C, and its DLL
 /// is imported.
-pub fn windowsImage(job: Job, objects: List<Bytes>)
+pub fn windowsImage(job: Job, objects: List<Bytes>,
+                    libs: List<Library> = [])
     : Bytes | bad: LinkError =
   if job.entry == "" then
     exit bad(LinkError("a program for Windows needs an entry", []))
@@ -158,15 +168,28 @@ pub fn windowsImage(job: Job, objects: List<Bytes>)
   // the bytes of a stub of an imported function
   let stubSize = if arm then 16 else 8
   var all: List<Bytes> = [if arm then windowsStartArm() else windowsStart()]
+  var called: List<Str> = ["start.obj"]
   for o in objects
     all .= push(o)
+    called .= push("object {all.size - 1}")
+  // the objects from here on are members of static
+  // libraries
+  let members = all.size
+  var shelves: List<Shelf> = []
+  for l in libs
+    shelves .= push(shelfOf(l.name, l.data, true) on bad(e) => exit bad(e))
+  var taken: Set<(Int, Int)> = Set([])
   // the objects and the names they define
   var objs: List<WObj> = []
   var defs: Map<Str, WDef> = [:]
   var own: List<Bool> = []
+  // the sections that a member defines again,
+  // which the format lets it (COMDAT): the first
+  // stays, by their place as (object, section)
+  var again: Set<(Int, Int)> = Set([])
   var oi = 0
   while oi < all.size
-    let name = if oi == 0 then "start.obj" else "object {oi}"
+    let name = called[oi]
     let f = objectFile(all[oi]) on bad(e) =>
       exit bad(LinkError("{name}: {e}", []))
     if f.dos.size > 0 or f.machine != machine then
@@ -183,27 +206,77 @@ pub fn windowsImage(job: Job, objects: List<Bytes>)
       symOf[recs[si]] = si
       let s = syms[si]
       if s.storage == pe.classExternal and bits(s.section) != 0 then
-        if defs.has(s.name) then
-          exit bad(LinkError("{s.name} is defined twice", []))
-        defs = defs with [s.name: WDef(oi, si)]
+        let sec = bits(s.section)
+        if not defs.has(s.name) then
+          defs = defs with [s.name: WDef(oi, si)]
+        else if sec > 0 and sec <= f.sections.size and
+            bits(f.sections[sec - 1].characteristics) & scnComdat != 0 then
+          again .= add((oi, sec - 1))
+        else
+          let d = defs.get(s.name) orelse WDef(0, 0)
+          exit bad(LinkError("{s.name} is defined twice, in {called[d.obj]} "
+            + "and in {name}", []))
+      else if s.storage == classWeak then
+        exit bad(LinkError("{name}: {s.name} is a weak name, which is not "
+          + "linked for Windows", []))
       else if s.storage == pe.classExternal
           and bits(s.value) != 0 then
         exit bad(LinkError("{name}: {s.name} is a common symbol, which is not linked", []))
       si += 1
+    // the sections that belong to one defined
+    // again go with it
+    var si2 = 0
+    while si2 < syms.size
+      let s = syms[si2]
+      let sec = bits(s.section)
+      if s.storage == pe.classStatic and s.aux.size >= 18 and sec > 0
+          and sec <= f.sections.size and num(s.aux, 14, 1) == 5
+          and again.has((oi, num(s.aux, 12, 2) - 1)) then
+        again .= add((oi, sec - 1))
+      si2 += 1
     objs .= push(WObj(name, f, syms, symOf, [], []))
     own .= push(isElf(all[oi]))
     oi += 1
+    if oi < all.size then continue
+    // each name that is used and not defined may
+    // take a member of a library, the first
+    // library that has it
+    for o in objs
+      for s in o.syms
+        if s.storage != pe.classExternal or bits(s.section) != 0
+            or bits(s.value) != 0 or defs.has(s.name) then continue
+        // the compiler asks for a function of C by
+        // its slot
+        let n = if s.name.startsWith("__imp_")
+          then s.name[6..s.name.byteSize] else s.name
+        if defs.has(n) then continue
+        var li = 0
+        while li < shelves.size and not shelves[li].names.has(n)
+          li += 1
+        if li == shelves.size then continue
+        let at = shelves[li].names.get(n) orelse -1
+        if at < 0 or taken.has((li, at)) then continue
+        taken .= add((li, at))
+        let (member, data) = libraryMember(shelves[li], at)
+          on bad(e) => exit bad(e)
+        all .= push(data)
+        called .= push("{shelves[li].name}({member})")
   // what nothing reaches is left out
-  let kept = keptCoff(objs, own, defs,
+  var kept = keptCoff(objs, own, defs,
     defs.get(job.entry) orelse WDef(-1, 0))
+  for (o, sec) in again
+    kept.live[kept.secAt[o] + sec] = false
 
   // the names no object defines: a slot of the
   // table of imports for `__imp_name`, a stub
   // for `name`
-  let table = namesOf(job) on bad(e) => exit bad(e)
+  var table = namesOf(job) on bad(e) => exit bad(e)
   var slotNames: List<Str> = []
   var stubNames: List<Str> = []
   var missing: List<Str> = []
+  // the names asked for by a slot that an object
+  // defines: each gets a slot of the program's own
+  var ownSlots: List<Str> = []
   for (oi, o) in objs.indexed
     for (si, s) in o.syms.indexed
       if not kept.used[kept.symAt[oi] + si]
@@ -213,9 +286,17 @@ pub fn windowsImage(job: Job, objects: List<Bytes>)
       let plain = not s.name.startsWith("__imp_")
       let n = if plain then s.name
         else s.name[6..s.name.byteSize]
-      let known = find(table, n) on none =>
-        if not missing.has(s.name) then missing .= push(s.name)
+      if defs.has(n) then
+        if not ownSlots.has(n) then ownSlots .= push(n)
         continue
+      if not knows(table, n) then
+        // a name that a member of a library uses
+        // and nobody has is one of the C library
+        if oi >= members then
+          table .= push(SystemName(n, cLibrary(job.target), ""))
+        else
+          if not missing.has(s.name) then missing .= push(s.name)
+          continue
       if not slotNames.has(n) then slotNames .= push(n)
       if plain and not stubNames.has(n) then stubNames .= push(n)
   if missing.size > 0 then
@@ -276,7 +357,15 @@ pub fn windowsImage(job: Job, objects: List<Bytes>)
   // the mark for shadow stacks: an entry of the
   // debug table, then its four bytes, in the
   // data that is read only
-  let roAt = index.get(".rdata") orelse -1
+  var roAt = index.get(".rdata") orelse -1
+  var ownAt = 0
+  if not ownSlots.isEmpty then
+    if roAt < 0 then
+      roAt = outs.size
+      outs .= push(WOut(".rdata", 0x40000040, 0, 0, 2))
+      index = index with [".rdata": roAt]
+    ownAt = alignUp(outs[roAt].size, 8)
+    outs[roAt] = outs[roAt] with (size: ownAt + 8 * ownSlots.size)
   var markAt = -1
   if job.shadow and not arm and roAt >= 0 then
     markAt = alignUp(outs[roAt].size, 4)
@@ -328,7 +417,8 @@ pub fn windowsImage(job: Job, objects: List<Bytes>)
     while si < o.syms.size
       var s = o.syms[si]
       var from = o
-      if s.storage == pe.classExternal and bits(s.section) == 0 then
+      if s.storage == pe.classExternal and (bits(s.section) == 0
+          or again.has((oi, bits(s.section) - 1))) then
         let d = defs.get(s.name) orelse WDef(-1, 0)
         if d.obj >= 0 then
           from = objs[d.obj]
@@ -337,8 +427,13 @@ pub fn windowsImage(job: Job, objects: List<Bytes>)
           v[si] = 0
         else if s.name.startsWith("__imp_") then
           let n = s.name[6..s.name.byteSize]
-          v[si] = bits(pe.slot(imp, n) orelse 0)
-          so[si] = place[idataAt]
+          let x = ownSlots.indexOf(n) orelse -1
+          if x >= 0 then
+            v[si] = outs[roAt].rva + ownAt + 8 * x
+            so[si] = place[roAt]
+          else
+            v[si] = bits(pe.slot(imp, n) orelse 0)
+            so[si] = place[idataAt]
         else
           let n = stubNames.indexOf(s.name) orelse 0
           v[si] = textRva + stubsAt + stubSize * n
@@ -394,6 +489,17 @@ pub fn windowsImage(job: Job, objects: List<Bytes>)
         buf[at + 6] = 0xcc.toU8
         buf[at + 7] = 0xcc.toU8
         j += 1
+    if k == roAt then
+      for (x, n) in ownSlots.indexed
+        let d = defs.get(n) orelse WDef(0, 0)
+        let from = objs[d.obj]
+        let y = from.syms[d.sym]
+        let sec = bits(y.section)
+        if sec <= 0 or sec >= from.out.size or from.out[sec] < 0 then
+          exit bad(LinkError("{n} is defined in a section that is left out", []))
+        set(!buf, ownAt + 8 * x, wBase + outs[from.out[sec]].rva
+          + from.at[sec] + bits(y.value), 8)
+        based .= push(u.rva + ownAt + 8 * x)
     for c in chunks
       if c.out != k then continue
       let o = objs[c.obj]
