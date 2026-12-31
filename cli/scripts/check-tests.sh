@@ -722,6 +722,40 @@ cd $D/law || exit 1
 run test law.sndl
 grep -q 'these values are made from the fields of `P`' $D/log
 expect "a broken law names opaque" 0 $?
+# the report names the part of a test that failed
+mkdir -p $D/parts
+cat > $D/parts/parts.sndl <<'X'
+import std/test { step, fixture, uses }
+
+effect Db =
+  .get(): Int
+
+@fixture
+fn broken(): Db =
+  if 1 > 0 then bug("no database")
+  .get() => 1
+
+test "steps" {
+  step("add") { assert 1 == 1 }
+  step("pay {1 + 1}") {
+    step("card") { assert 1 == 1 }
+    assert 1 == 2
+  }
+}
+
+test "after a step" {
+  step("add") { assert 1 == 1 }
+  assert 1 == 2
+}
+
+@uses(broken)
+test "setup" { assert get() == 1 }
+X
+cd $D/parts || exit 1
+run test parts.sndl
+expect "the part that failed" \
+'  in the step "pay 2"
+  in the setup of its fixtures' "$(grep '^  in ' $D/log)"
 cd /
 rm -rf $D
 exit $bad
