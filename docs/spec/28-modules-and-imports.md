@@ -52,7 +52,7 @@ import billing.tax { * }
 ```
 
 - The module always comes first. An editor can then complete the names that follow.
-- An import with no braces brings in the module. Its prefix is the path as written, without the group: `random`, `billing.tax`.
+- An import brings in the module. Its prefix is the path as written, without the group: `random`, `billing.tax`. An import with braces gives the prefix too, unless the file already has a function or a value of that name.
 - An import brings in one module. `import billing` gives the directory `billing` and not its child `billing.tax`, which needs a line of its own.
 - `as` after the path gives the module another prefix.
 - A type and its cases are reached through the prefix too, in a value and in a pattern. The type may be left out before a case.
@@ -67,7 +67,7 @@ match l
   _              => "other"
 ```
 
-- Braces import items by name, and they are then used without a prefix. `as` inside the braces gives one item another name.
+- Braces import items by name, and they can then be used without a prefix. `as` inside the braces gives one item another name.
 - A long list is written over several lines.
 
 ```
@@ -271,10 +271,9 @@ import std/log { *, minLevel }
 
 - A plain import never adds a bare name to the scope. Every bare name in a file's scope traces back to braces.
 - A call found through the type is a second step, apart from the scope. `total(invoice)` works after a plain import, because a call also looks in the module of its first argument's type.
-- Naming items does not bring in the module. To use bare names and the prefix together, write both lines.
+- Naming items brings the prefix of the module too, with `*` as with names. One line gives both.
 
 ```
-import std/log
 import std/log { *, minLevel }
 
 error("disk full")

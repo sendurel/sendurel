@@ -332,6 +332,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1264 | `literal_first.sndl` | A literal as the first argument takes the only candidate, or its default |
 | T-398 | `monoid_near.sndl` | `nearSum` of a `Monoid`: false for a type that adds exactly, whether two sums differ by rounding only for `Float`, `F32` and `Decimal`, and through a given of the program and a type variable |
 | T-1265 | `named_given_brings_eq.sndl` | An `Ord` by a name brings the `Eq` of that name |
+| T-2102 | `named_import_prefix.sndl` | An import with braces brings the prefix of its module too |
 | T-1266 | `names_beside_locals.sndl` | A field beside a generic function, and a local beside a name |
 | T-905 | `one_name_two_modules.sndl` | Two modules of one package each have a type of the same name |
 | T-963 | `own_generic_wins.sndl` | A generic function of the program wins over a library's of its name |
@@ -1101,7 +1102,6 @@ Each breaks one rule, which its text names.
 | T-505 | `import_case_alone.sndl` | An import of an operation without its effect |
 | T-1023 | `import_missing_hint.sndl` | A function of a module that is not imported: the message names the module |
 | T-1138 | `import_name_twice.sndl` | Two imports that bring one name for two functions |
-| T-1184 | `import_named_no_prefix.sndl` | Naming items does not bring in the module |
 | T-345 | `import_same_prefix/` | Two imports with the same prefix |
 | T-504 | `import_unknown_name.sndl` | An import of a name the module does not declare |
 | T-881 | `in_out_and_lent.sndl` | A call that is passed a list in-out is also lent a slice of it |
