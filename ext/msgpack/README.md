@@ -116,6 +116,42 @@ pub let maxDepth: Int = 128
 - Arrays and maps nest at most `maxDepth` deep.
 - A text is checked to be UTF-8, and a map with the same key twice is `bad`; `0.0` and `-0.0` are one key. An old program that writes its bytes as a text, from before the format had bytes, is refused when they are not UTF-8.
 
+## Reading from a reader
+
+```
+pub data Event =
+  | StartItems
+  | EndItems
+  | StartFields
+  | EndFields
+  | Value(Msgpack)
+
+pub fn values(r: &Reader,
+    limit: PositiveInt = maxPart)
+    | io: IoError
+    | bad: ParseError
+    needs Yield<Msgpack>
+pub fn events(r: &Reader,
+    limit: PositiveInt = maxPart)
+    | io: IoError
+    | bad: ParseError
+    needs Yield<Event>
+pub let maxPart: Int = 16_777_216
+```
+
+- `values` yields the values that stand one after another, as their bytes come. It holds one value at a time.
+- `events` builds no tree, so one array or map may be larger than the memory. A map comes as `StartFields`, then each key and its value, then `EndFields`. A key that is there twice is not looked for.
+- `limit` is the most bytes of one value for `values`, and of one value that holds no others for `events`. Without it, one length in a few bytes could take the rest of the reader into memory.
+- A mistake is found when the reading gets there: what came before it has come by then. The error has the offset from the start.
+
+```
+var total = 0
+for e in msgpack.events(&stream)
+  match e
+    Value(Whole(n)) => total += n
+    _ => ()
+```
+
 ## Walking a Msgpack
 
 ```
