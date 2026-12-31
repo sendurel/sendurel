@@ -92,13 +92,15 @@ for x in xml.elements(&file, "line")
 pub data Options =
   (codec: CodecOptions, indent: Int,
    declared: Bool, space: Str,
-   spaces: List<(Str, Str)>)
+   spaces: List<(Str, Str)>,
+   entities: Int = 0)
 pub let defaults: Options
 ```
 
 - `codec` is core's `CodecOptions`. Core's codec page has them.
 - `indent` of 0 writes one line. `declared` writes the declaration first, as a file has it.
 - `space` is the namespace of the elements that are written.
+- `entities` is the limit of [declared entities](#declared-entities) when `decode` reads a text.
 - `spaces` gives prefixes for the names of fields: with `("r", rel)`, the field `@r:id` is the attribute `id` of the namespace `rel`, whatever prefix the text has for it.
 - An element of a namespace that is not in `spaces` goes by its local name alone, and an attribute by both: `@{urn:x}id`.
 
@@ -106,13 +108,35 @@ pub let defaults: Options
 
 A text may come from anyone.
 
-- Nothing is fetched. A `DOCTYPE` is read past: no entity, default or file that it names is used.
-- Only the five entities of XML are known, `&lt;`, `&gt;`, `&amp;`, `&quot;` and `&apos;`, and references by number. Any other is `bad`. So what is read is never larger than the text.
+- Nothing is fetched. A `DOCTYPE` is read past: no default or file that it names is used.
+- The five entities of XML are known, `&lt;`, `&gt;`, `&amp;`, `&quot;` and `&apos;`, and references by number. Any other is `bad`, unless the call allows declared entities. So what is read is never larger than the text, or than the text and the limit.
 - Elements nest at most `xml.maxDepth` deep, which is 256. Deeper is `bad`.
 - A namespace has at most 4,096 bytes.
 - The size of a text is the program's to limit. `events` and `elements` limit the size of one tag, comment or text.
 
-What stands inside a `DOCTYPE` is not checked. Everything else that the standard calls not well-formed is `bad`.
+What stands inside a `DOCTYPE` is not checked, but for the declarations of entities when they are read. Everything else that the standard calls not well-formed is `bad`.
+
+## Declared entities
+
+A `DOCTYPE` may declare entities of its own, as old SVG files do. They are read when a call sets a limit.
+
+```
+let text = """
+  <!DOCTYPE p [<!ENTITY co "Acme">]>
+  <p>&co;</p>
+  """
+let p = xml.parse(text, entities: 10000)
+  on bad(e) => return
+p.text    // "Acme"
+```
+
+- `entities` is the most bytes that all the uses in one text may stand for. Each use counts its replacement text and one byte more, also the uses inside an entity. Past the limit the text is `bad`, so a few lines cannot fill the memory.
+- 0, the default, reads none.
+- `parse`, `document`, `textEvents`, `events` and `elements` take it, and `decode` by its options.
+- An entity may use others, at most 32 deep. One that holds itself is `bad`.
+- An entity stands for text. A use of one that holds markup, a `<`, is `bad`.
+- An external entity, `SYSTEM` or `PUBLIC`, is never read, and a use of it is `bad`.
+- Parameter entities are not read, and no declaration after a use of one is.
 
 ## An element
 
@@ -131,7 +155,8 @@ pub data Attr = (name: Name, value: Str)
 pub data Name =
   (local: Str, space: Str, prefix: Str)
 
-pub fn parse(text: Str): Xml
+pub fn parse(text: Str,
+    entities: NonNegInt = 0): Xml
     | bad: ParseError
 ```
 
@@ -174,6 +199,26 @@ fn titles(doc: Xml): List<Str> =
     b.child("title").text orelse ""
   }
 ```
+
+## Paths
+
+```
+pub fn query(x: Xml, path: Str)
+    : List<Xml>
+```
+
+`query` gives the elements that a path leads to, in the order of the text.
+
+```
+let ids = doc.query("book/author[@id]")
+  .map(a => a.attr("id") orelse "")
+```
+
+- A step is a name, or `*` for any element. `/` goes one level down, from the element asked.
+- `[@id]` keeps the elements that have the attribute, and `[@id='7']` those whose value is that. Several may follow one step.
+- The names have no prefix. An element is found in any namespace, and an attribute only with none.
+- That is all of it: no `//`, no places and no text tests. `descendant` searches at any depth.
+- A path of another form is a `bug`. A value from outside is not to be put into a path: compare it with `attr`.
 
 ## Making and changing an element
 
@@ -224,7 +269,8 @@ pub data Document =
    after: List<Node>, declared: Bool,
    standalone: Option<Bool>)
 
-pub fn document(text: Str): Document
+pub fn document(text: Str,
+    entities: NonNegInt = 0): Document
     | bad: ParseError
 pub fn render(d: Document): Str
 pub fn wrap(root: Xml): Document
@@ -236,7 +282,7 @@ pub fn decodeBytes(data: Bytes): Str
 - `render` writes a text for a file in UTF-8. The declaration, and each part around the root, is on a line of its own.
 - `wrap` puts a declaration before a root and nothing else.
 - What is not kept: the blanks inside a tag, which quote a value has, how a character was written, and the blanks around the root.
-- `decodeBytes` gives the text of a file by its byte order mark or its declaration. It knows UTF-8, UTF-16, ISO-8859-1 and Windows-1252. `parse` and `document` do not look at the encoding that a declaration names.
+- `decodeBytes` gives the text of a file by its byte order mark or its declaration. It knows UTF-8, UTF-16, ISO-8859-1, ISO-8859-2, Windows-1250 and Windows-1252. A byte that Windows-1250 leaves empty is `bad`. `parse` and `document` do not look at the encoding that a declaration names.
 
 ```
 let data = readBytes(path)
@@ -255,17 +301,20 @@ pub data Event =
   | End(Name)
   | Part(Node)
 
-pub fn textEvents(text: Str)
+pub fn textEvents(text: Str,
+    entities: NonNegInt = 0)
     | bad: ParseError
     needs Yield<Event>
 pub fn events(r: &Reader,
-    limit: PositiveInt = maxPart)
+    limit: PositiveInt = maxPart,
+    entities: NonNegInt = 0)
     | io: IoError
     | bad: ParseError
     needs Yield<Event>
 pub fn elements(r: &Reader, name: Str,
     space: Str = "",
-    limit: PositiveInt = maxPart)
+    limit: PositiveInt = maxPart,
+    entities: NonNegInt = 0)
     | io: IoError
     | bad: ParseError
     needs Yield<Xml>
@@ -284,6 +333,32 @@ var total = 0
 for row in xml.elements(&file, "row")
   total += row.children("c").size
 ```
+
+## Writing events
+
+```
+pub fn writeEvents<..R>(w: &Writer,
+    body: {() ..R needs Yield<Event>})
+    : () ..R
+    | io: IoError
+```
+
+`writeEvents` writes each event as the block yields it, so a large text is written with no tree. A large file is changed like this:
+
+```
+xml.writeEvents(&out) {
+  for ev in xml.events(&file)
+    match ev
+      Part(Comment(_)) => ()
+      _ => yield(ev)
+}
+```
+
+- A `Part` may also be an `Element`, which is written with all it holds.
+- The text is the one `encode` gives for the same tree. A comment, an instruction or a `Doctype` around the root has a line of its own.
+- No declaration is written. Write it first, when the file has one.
+- Each event is one write. `io.buffered` gathers them. The writer is not flushed.
+- Events that make no XML are a `bug`: an end that does not fit, a second root, a text outside it, no root, or an element open when the block ends.
 
 ## Prelude
 
