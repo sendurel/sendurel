@@ -234,6 +234,23 @@ src/hello/main.sndl:9:17: expected `Int`,
 
 It has the file, the line and the column, the text and a code.
 
+When a name is not known and one that is known is close to it, the message asks for that one:
+
+```
+src/hello/main.sndl:9:3: no function
+  `pritn` is known here: did you mean
+  `print`? [B03]
+```
+
+A mistake that has two places, as a name declared twice, has a line below for the other one:
+
+```
+src/hello/main.sndl:6:6: the type `Item`
+  is declared twice in the program [R01]
+  first declared here
+  src/hello/main.sndl:3:6
+```
+
 ## Where things are
 
 - `out/` beside the package holds what a build makes. It is not committed.

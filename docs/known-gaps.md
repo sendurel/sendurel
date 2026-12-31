@@ -76,7 +76,6 @@ What the compiler is known to get wrong or not to build, with the program that s
 | An effect with a rest variable, as `effect Twice<T, ..E>` | It can be declared, and `with Twice = doubled<Int ..Console>()` is refused with R02 and B01 | It is installed, as a codata type with a rest is used |
 | More than 16,384 kept continuations at one time | The program stops with the bug "the stack is full", since each keeps 64 KB of address space. With `SNDL_STACK_MB` raised, Linux allows about 32,000 | They take the memory that they use, and the message names them |
 | A value of the library's types, as a `Heap`, in a `var` that the clauses of an object change, as `agenda .= push(x)` | The value is copied at each change: 40,000 pushes take 1.0 s, and 2 ms on a local `var`. `sndl run --copies` names the line | It is changed in place |
-| A mistake in a doc example of a package that has files under `tests/` | `sndl test` says "not built" and "core: a hole of the checker" | It gives the checker's message with its line |
 | An item read from a list that is a module value, in a loop | Twice as slow as from a local list | About the same time |
 | A number literal through a generic function or as an operand of a further operator, as `f(id(1))` for a `U8` parameter, or `(1 << n) - 1` for a `U64` | The literal is an `Int`, so it is refused with B01 or B03 | It takes the type asked for |
 | A generator that yields a value with an `Array` in it, as `needs Yield<Buf>` | It is refused with R09, since the `T` of `Yield` takes a plain type | The reference does not say |

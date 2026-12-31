@@ -233,13 +233,18 @@ fn lengthText(name: Str, args: List<Str>): Str =
 fn colSig(bx: BX, ev: Env, t: Ty, rows: List<List<Pat>>): CSig =
   var first = wild(Range(0, 0))
   var found = false
+  var refused = false
+  let tt = expand(bx.db, stripMarks(zonk(ev, t)))
   for r in rows
     let k = headKey(r[0])
-    if k != "" and k != "~" then
-      if not found then first = unwrap(r[0])
-      found = true
-  if not found then return CSig([], false)
-  let tt = expand(bx.db, stripMarks(zonk(ev, t)))
+    if k == "" or k == "~" then continue
+    if lacksCase(bx, ev, tt, unwrap(r[0])) then
+      refused = true
+      continue
+    if not found then first = unwrap(r[0])
+    found = true
+  // cases that the type lacks alone: the rest is open
+  if not found then return CSig([], false, if refused then "refused" else "")
   match first.kind
     PTuple(items) =>
       var parts: List<Ty> = []
@@ -264,6 +269,18 @@ fn colSig(bx: BX, ev: Env, t: Ty, rows: List<List<Pat>>): CSig =
       if e.what != WData or e.kids.size != 1 then return CSig([], false)
       dataSig(bx, ev, tt, bx.db.entries[e.kids[0]].name)
     _ => CSig([], false)
+
+// Whether a pattern names a case that the type does not
+// have, which B21 says: it takes no value.
+fn lacksCase(bx: BX, ev: Env, tt: Ty, p: Pat): Bool =
+  let PCase(name, _, _) = p.kind orelse return false
+  let r = outerRef(bx.db, tt)
+  if name.text.startsWith("#") or r < 0 or isCallType(bx, r) then
+    return false
+  let e = bx.db.entries[r]
+  let n = caseName(name.text)
+  e.what == WData and not (e.name == "Captured" and e.module == 0)
+    and caseOfType(bx, r, n) < 0 and casesInScope(bx, ev, n).isEmpty
 
 fn listSig(bx: BX, tt: Ty): CSig =
   var elem: Ty = YHole
@@ -385,7 +402,13 @@ fn missing(bx: BX, ev: !Env, rows0: List<List<Pat>>, tys: List<Ty>)
     return None
   if sig.cons.isEmpty and anyNotOpen(keys) then return None
   if missing(bx, !ev, defaults(rows), rest) is Some(ws) then
+    // what no pattern names: a value of the type, or
+    // `_` where it has none to show
     var head = "_"
+    if sig.cons.isEmpty and anyLiteral(rows) and isLiteralTy(bx, ev, tys[0])
+        then
+      head = otherValue(rows)
+      if ev.covLit == "" then ev.covLit = showTy(bx, ev, tys[0])
     if sig.finite then
       for c in sig.cons
         if head == "_" and not keys.has(c.key) then
@@ -393,6 +416,47 @@ fn missing(bx: BX, ev: !Env, rows0: List<List<Pat>>, tys: List<Ty>)
       if head == "_" and sig.later != "" then ev.covOpen = sig.later
     return Some([head] + ws)
   None
+
+// Whether a type is one whose values are literals:
+// a number, a text, a character or bytes.
+fn isLiteralTy(bx: BX, ev: Env, t: Ty): Bool =
+  let h = stripMarks(headOfTy(ev, t))
+  let r = outerRef(bx.db, h)
+  numberKind(bx, h) > 0 or numericOf(ev, h) > 0 or r >= 0
+    and [bx.strTy, bx.charTy, bx.bytesTy].any(x => outerRef(bx.db, x) == r)
+
+// Whether a column has a pattern that is a literal
+// or a range.
+fn anyLiteral(rows: List<List<Pat>>): Bool =
+  rows.any(r => literalText(r[0]) != "")
+
+fn literalText(p: Pat): Str =
+  match unwrap(p).kind
+    PLit(neg, lit) =>
+      match lit.kind
+        EInt(t) => if neg then "-" + t else t
+        EFloat(t) => if neg then "-" + t else t
+        EChar(_, _) => "'"
+        EText(_, _) => "\""
+        EBytes(_, _) => "\""
+        _ => ""
+    PRange(_, _, lo, _) => literalText(lo)
+    _ => ""
+
+// A value that no literal of the column names: a
+// number is counted up from 0. Of a range only the
+// ends are read, so a column with one has no value
+// to show.
+fn otherValue(rows: List<List<Pat>>): Str =
+  let texts = rows.map(r => literalText(r[0]))
+  if rows.any(r => unwrap(r[0]).kind is PRange(_, _, _, _)) then return "_"
+  if texts.any(t => t.startsWith("\"") or t.startsWith("'")
+      or t.contains(".") or t.contains("_")) then
+    return "_"
+  var n = 0
+  while texts.has("{n}")
+    n += 1
+  "{n}"
 
 fn wildTexts(n: Int): List<Str> =
   var out: List<Str> = []
@@ -520,6 +584,9 @@ fn reached(bx: BX, ev: !Env, ab: Above, p: Pat, st: Ty): Bool =
 /// B07 and W01 for the arms of a match.
 pub fn coverMatch(bx: BX, ev: !Env, r: Range, st: Ty, arms: List<Arm>) =
   if arms.isEmpty then return
+  // a value that was refused has no cases to compare,
+  // and neither has a case that its type lacks
+  if isHoleTy(ev, st) then return
   ev.covSteps = 0
   var ab = Above([])
   for a in arms
@@ -532,6 +599,7 @@ pub fn coverMatch(bx: BX, ev: !Env, r: Range, st: Ty, arms: List<Arm>) =
   let rows = ab.rows
   ev.covSteps = 0
   ev.covOpen = ""
+  ev.covLit = ""
   var gap = missing(bx, !ev, rows, [st])
   if gap is Some(_) and ev.covOpen != "" then
     // whether a case of today is missing too
@@ -545,8 +613,20 @@ pub fn coverMatch(bx: BX, ev: !Env, r: Range, st: Ty, arms: List<Arm>) =
         + "add one, so add an arm with `_`")
   if gap is Some(ws) then
     let shown = if ws.isEmpty then "_" else ws[0]
-    bmsg(!ev, r.start, "B07", "the match does not cover the case "
-      + "{q(shown)}: add an arm for it, or `_`")
+    if ev.covLit != "" then
+      let what = if shown.contains("_") then "every value"
+        else "every value, as {q(shown)}"
+      bmsg(!ev, r.start, "B07", "the match does not cover {what}: literals "
+        + "alone never cover {q(ev.covLit)}, so add an arm with `_` or a "
+        + "name")
+    else if shown == "_" then
+      // each arm can fail for a value, as one that calls
+      // a function
+      bmsg(!ev, r.start, "B07", "the match does not cover every value: each "
+        + "arm can fail to match, so add an arm with `_` or a name")
+    else
+      bmsg(!ev, r.start, "B07", "the match does not cover the case "
+        + "{q(shown)}: add an arm for it, or `_`")
 
 /// What the arms of a `match` of a captured value
 /// take, for the check once the exits of the block
