@@ -13,7 +13,7 @@ xs.map(x =>
 users.filter(.age >= 18)
 ```
 
-`(a, b) => ...` takes two arguments. A lambda that takes one pair writes the pattern in parentheses of its own, as `map` above does, since `map` passes each pair as one value. A type follows the same rule: `(A, B) -> C` is a function of two arguments, and `((A, B)) -> C` is a function of one pair.
+`(a, b) => ...` takes two arguments. Where the call passes one tuple of as many parts, the same lambda takes the tuple apart, as in `xs.indexed.map((i, x) => i * x)`. The pattern may also stand in parentheses of its own, as `((i, x)) => ...`, which always takes one value. A type keeps the two apart: `(A, B) -> C` is a function of two arguments, and `((A, B)) -> C` is a function of one pair.
 
 **A lambda takes its parameter types from the call.** The compiler reads the other arguments of a call first, and each lambda after them. So a lambda writes no types, wherever it stands among the arguments. The arguments still run in the order they are written.
 
