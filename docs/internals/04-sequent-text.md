@@ -489,6 +489,7 @@ The handled block and each clause are units. One line starts the handler:
 
 - The text of the line is the mode, `tail`, `co`, `multi` or `for`, then the key of each operation that a clause handles, in the order of the units, then `done` when a `done` clause follows, and `on:x` for each `on` clause of the exit `x`.
 - `tail` says that each clause always ends with its one `resume`, and leaves in no other way, so it can run as a call. A clause that can leave by an exit or a `return`, or that has a `defer` or a `use` to run after its `resume`, makes the handle `co`. `multi` says that a clause may resume more than once or keeps `resume`.
+- `last:0` in a `co` handle names a clause, by its place among the operations, that does nothing after its `resume`: `"co ::Ask.ask last:0"`. It may also end without one. Native code ends such a clause before the block goes on.
 - The word `lent` follows `tail` or `co` when a clause may use a variable that the block has in-out: `"tail lent ::Ask.ask"`. Native code then keeps what the addresses of the block point into while the block waits.
 - A `for` whose body may use a variable that its generator has in-out is a handler too, with the mode `for`: `"for std/core:core:Yield.yield"`. Its atoms are the generator and the body. The end of the body goes on with the generator, and no `resume` is called. Native code treats it as `lent`.
 - The atoms are the units: the block, a clause per operation, then `done` and the `on` clauses.

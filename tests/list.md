@@ -204,6 +204,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-326 | `resume_copy.sndl` | `k.copy()` gives a second continuation |
 | T-608 | `resume_generic.sndl` | A block that waits inside a generic function, which holds values of its type, resumed more than once |
 | T-325 | `resume_kept.sndl` | `resume` kept as a value and resumed later |
+| T-1356 | `resume_last_in_branches.sndl` | A clause may end with `resume` in some branches of an `if` and a `match`, and without it in others |
 | T-065 | `resume_many.sndl` | A handler that resumes once per choice and collects every result |
 | T-064 | `resume_never.sndl` | A handler that stops the computation instead of resuming |
 | T-063 | `resume_once.sndl` | A state handler that resumes once per operation |

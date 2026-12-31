@@ -684,13 +684,16 @@ tail    each clause ends in its one
         resume: the clause's value
         goes back to the operation
 co      a clause resumes at most
-        once, not at its end
+        once, and one may do more
+        after it, or end without it
 multi   a clause can resume more
         than once, or keeps resume
         as a value
 ```
 
-A clause that does not resume, `.ask() => 0`, is `co`. A clause that resumes twice is `multi`:
+A clause with a `resume` in each branch of an `if` or a `match` resumes at most once: one branch runs. A clause that does not resume, `.ask() => 0`, is `co`.
+
+In a `co` handle, native code asks of each clause whether its `resume` is the last thing it does. Such a clause ends before the block goes on, so any number of operations takes no memory. A clause with work after its `resume` waits for it, and each one that waits takes memory. A clause that resumes twice is `multi`:
 
 ```
 // src/coin.sndl
