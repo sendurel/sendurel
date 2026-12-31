@@ -1,0 +1,306 @@
+// compiler/machine/src/machine/slices.sndl
+// A slice in the frame. A slice is an object of
+// four words: its header, the array, the first item
+// and the size. One that does not leave its unit
+// needs no memory of the heap and no count: its
+// words are a slot of the frame, and its header
+// says that no count is kept, as that of a
+// constant does.
+//
+//   $s2 = slice k, 1        hold k
+//   $s3 = @total($s2)  =>   $s2 = slice "frame" !$w0, k, 1
+//   release $s2             $s3 = @total($s2)
+//                           release k
+//
+// A slice on the heap holds the array. For one in
+// the frame the unit does it: a count of the slice
+// becomes one of its array. An array that a
+// parameter lends needs none, since the caller
+// holds it.
+//
+// A slice stays on the heap when something may keep
+// it after the unit is done, or after the round of a
+// loop:
+//
+// - a line keeps it: it is stored, put in a value,
+//   taken by a closure, passed to a label, or given
+//   to an operation of an effect;
+// - it is lent to a call that gives back a borrow,
+//   which may be the slice.
+//
+// It runs on the lines with their counts, after
+// `inline`, and before the passes that take counts
+// away (reads.sndl).
+
+import sndl/form
+import sndl/form { Atom, FClass, FLine, FModule, FType, FUnit, FVar, Place, Val }
+import sndl/passes
+import sndl/passes { Policy }
+
+/// The program with the slices that stay in their
+/// unit made in its frame.
+pub fn frameSlices(p: Prog): Prog =
+  if not countsOn then return p
+  var mods: List<FModule> = []
+  for (mi, m) in p.mods.indexed
+    var us: List<FUnit> = []
+    for u in m.units
+      us .= push(if u.blocks.any(b => b.lines.any(l => sliceMade(u, l) >= 0))
+        then unitSlices(p, mi, u) else u)
+    mods .= push(m with (units: us))
+  p with (mods: mods)
+
+// The value of a line that makes a slice, or -1.
+fn sliceMade(u: FUnit, l: FLine): Int =
+  match l
+    LBind(_, v, VOp("slice", _, args), xs, _) =>
+      if v < 0 or args.isEmpty or not form.exitsEmpty(xs)
+          or not (u.vals[v].ty is TBorrow(_)) then return -1
+      match args[0]
+        AVal(_) => v
+        ASym(_) => v
+        _       => -1
+    _ => -1
+
+// The slices of a unit: `of` has for each value that
+// is a slice in the frame, or another name for one,
+// the value that was made; `on` has the atom that
+// each one made is a slice of.
+data Found = (of: Map<Int, Int>, on: Map<Int, Atom>)
+
+fn unitSlices(p: Prog, mi: Int, u: FUnit): FUnit =
+  let f = findSlices(p, mi, u)
+  if f.on.isEmpty then return u
+  let slots = slotsFor(p.mods[mi], u, f)
+  var most = 0
+  for (_, k) in slots
+    if k >= most then most = k + 1
+  var vars = u.slots
+  let word = CInt(8, true)
+  for k in 0..most
+    vars .= push(FVar("$slice{k}", TUnknown, CWide([word, word, word, word])))
+  let pol = machinePolicy(p, mi, u)
+  var blocks = u.blocks
+  for (b, blk) in u.blocks.indexed
+    var out: List<FLine> = []
+    // the counts that this pass wrote and that wait
+    // for a `release` in the block
+    var mine: Map<Int, Int> = [:]
+    var gone: Set<Int> = Set.empty
+    for l in blk.lines
+      match l
+        LBind(how, v, VOp("slice", t, args), xs, at) =>
+          if f.on.has(v) then
+            let x = holderOf(u, f, v)
+            if x >= 0 then
+              mine = mine with [x: out.size]
+              out .= push(LHold(AVal(x), at))
+            let place = APlace(Place(u.slots.size + (slots.get(v) orelse 0), []))
+            out .= push(LBind(how, v, VOp("slice",
+              if t == "" then "frame" else "frame " + t, [place] + args), xs, at))
+            continue
+          // the way of an exit has its own `release`
+          if not (l is LJoin(_, _)) and not form.lineLabels(l).isEmpty then
+            mine = [:]
+          for x in keptHere(p.mods[mi], pol, l)
+            mine .= remove(x)
+          out .= push(l)
+        LHold(AVal(x), at) =>
+          let v = f.of.get(x) orelse -1
+          let y = if v < 0 then x else holderOf(u, f, v)
+          if y >= 0 then out .= push(LHold(AVal(y), at))
+        LRelease(AVal(x), at) =>
+          let v = f.of.get(x) orelse -1
+          let y = if v < 0 then x else holderOf(u, f, v)
+          if y < 0 then continue
+          // a count taken and given back, and the value
+          // only read between
+          let i = mine.get(y) orelse -1
+          if i >= 0 then
+            gone .= add(i)
+            mine .= remove(y)
+          else out .= push(LRelease(AVal(y), at))
+        _ =>
+          if not (l is LJoin(_, _)) and not form.lineLabels(l).isEmpty then
+            mine = [:]
+          for x in keptHere(p.mods[mi], pol, l)
+            mine .= remove(x)
+          out .= push(l)
+    if not gone.isEmpty then
+      var left: List<FLine> = []
+      for (i, l) in out.indexed
+        if not gone.has(i) then left .= push(l)
+      out = left
+    blocks[b] = blk with (lines: out)
+  u with (slots: vars, blocks: blocks)
+
+// The values whose count a line may take over.
+fn keptHere(m: FModule, pol: Policy, l: FLine): List<Int> =
+  if form.isJump(l) then return passes.lineUses(m, l)
+  var out: List<Int> = []
+  for a in passes.keptAtoms(m, pol, l)
+    if a is AVal(x) then out .= push(x)
+  out
+
+// The value that holds the array of the slice `v`,
+// when the unit counts it, else -1.
+fn holderOf(u: FUnit, f: Found, v: Int): Int =
+  let on = f.on.get(v) orelse return -1
+  match on
+    AVal(x) =>
+      let w = f.of.get(x) orelse -1
+      if w >= 0 then holderOf(u, f, w)
+      else if lentHere(u, x, 8) then -1
+      else x
+    _ => -1
+
+// Whether the caller holds value `x`: a parameter
+// that is lent, or a field of one.
+fn lentHere(u: FUnit, x: Int, deep: Int): Bool =
+  if deep == 0 then return false
+  for fp in u.params
+    if not fp.isSlot and fp.n == x then return passes.paramLent(u, x)
+  for b in u.blocks
+    for l in b.lines
+      match l
+        LBind(_, v, VField(AVal(r), _), _, _) =>
+          if v == x then return lentHere(u, r, deep - 1)
+        _ => ()
+  false
+
+// ---- which slices stay ----
+
+fn findSlices(p: Prog, mi: Int, u: FUnit): Found =
+  var of: Map<Int, Int> = [:]
+  var on: Map<Int, Atom> = [:]
+  for b in u.blocks
+    for l in b.lines
+      let v = sliceMade(u, l)
+      if v < 0 then continue
+      match l
+        LBind(_, _, VOp(_, _, args), _, _) =>
+          of = of with [v: v]
+          on = on with [v: args[0]]
+        _ => ()
+  // other names for one
+  var more = true
+  while more
+    more = false
+    for b in u.blocks
+      for l in b.lines
+        match l
+          LBind(_, w, VAtom(AVal(x)), _, _) =>
+            if w >= 0 and not of.has(w) and of.has(x) then
+              of = of with [w: of.get(x) orelse x]
+              more = true
+          _ => ()
+  let pol = machinePolicy(p, mi, u)
+  var out: Set<Int> = Set.empty
+  for b in u.blocks
+    for l in b.lines
+      for x in leaving(p, mi, u, pol, l)
+        if of.has(x) then out .= add(of.get(x) orelse x)
+  if out.isEmpty then return Found(of, on)
+  var of2: Map<Int, Int> = [:]
+  for (x, v) in of
+    if not out.has(v) then of2 = of2 with [x: v]
+  var on2: Map<Int, Atom> = [:]
+  for (v, a) in on
+    if not out.has(v) then on2 = on2 with [v: a]
+  Found(of2, on2)
+
+// The values that may live on after a line that uses
+// them, or that it uses in a way not known here.
+fn leaving(p: Prog, mi: Int, u: FUnit, pol: Policy, l: FLine): List<Int> =
+  let m = p.mods[mi]
+  match l
+    LHold(_, _) => []
+    LRelease(_, _) => []
+    LBind(how, w, v, _, _) =>
+      if v is VAtom(AVal(x)) then
+        return if how is BDrop or w < 0 then [x] else []
+      if w >= 0 and holdsLent(p, mi, u.vals[w].ty) and not (v is VOp(_, _, _))
+          then return passes.lineUses(m, l)
+      valLeaves(p, mi, u, pol, v)
+    LCall(v, done, xs, _) =>
+      if not xs.entries.all(e => plainWay(p, mi, u, e.to))
+          or not plainWay(p, mi, u, done) then
+        return passes.lineUses(m, l)
+      valLeaves(p, mi, u, pol, v)
+    LFor(_, AVal(x), _, _, _, _) =>
+      passes.lineUses(m, l).filter(y => y != x)
+        + (if pol.elemFresh(AVal(x)) then [x] else [])
+    _ => passes.lineUses(m, l)
+
+// Whether what a call gives at a label is no borrow.
+fn plainWay(p: Prog, mi: Int, u: FUnit, label: Int): Bool =
+  match form.blockOf(u, label)
+    Some(b) => not form.paramVals(u.blocks[b].params)
+      .any(x => holdsLent(p, mi, u.vals[x].ty))
+    None => not holdsLent(p, mi, u.result)
+
+fn valLeaves(p: Prog, mi: Int, u: FUnit, pol: Policy, v: Val): List<Int> =
+  let known = match v
+    VOp(w, _, _) => w == "slice" or w == "len" or w == "index"
+    VCall(_, _)  => true
+    VDot(r, _, _) =>
+      not effectAtom(p, mi, u, r) and not hostObjectAtom(p, mi, u, r)
+    VArith(_, _, _)  => true
+    VCmp(_, _, _, _) => true
+    _ => false
+  let flags = pol.keeps(v)
+  var out: List<Int> = []
+  for (i, a) in form.valAtoms(v).indexed
+    match a
+      AVal(x) =>
+        if not known or i >= flags.size or flags[i] then out .= push(x)
+      AUnit(n) => out = out + passes.capturedOf(p.mods[mi], n)
+      _ => ()
+  out
+
+/// Whether a value of a type may be a borrow, or
+/// have one in it.
+pub fn holdsLent(p: Prog, mi: Int, t: FType): Bool =
+  match t
+    TBorrow(_)    => true
+    TTuple(items) => items.any(x => holdsLent(p, mi, x))
+    _             => false
+
+// ---- the slots ----
+
+// The slot of each slice, from 0. Two that are used in
+// one block only, one after the other, share a slot.
+fn slotsFor(m: FModule, u: FUnit, f: Found): Map<Int, Int> =
+  // the block of each slice and the lines where it is
+  // made and used last, or -1 when others use it
+  var home: Map<Int, Int> = [:]
+  var last: Map<Int, Int> = [:]
+  for (b, blk) in u.blocks.indexed
+    for (i, l) in blk.lines.indexed
+      for x in passes.lineUses(m, l) + form.lineVals(l)
+        let v = f.of.get(x) orelse -1
+        if v >= 0 then
+          let at = home.get(v) orelse b
+          home = home with [v: if at == b then b else -1]
+          last = last with [v: i]
+  var out: Map<Int, Int> = [:]
+  var n = 0
+  for (v, b) in home
+    if b < 0 then
+      out = out with [v: n]
+      n += 1
+  let first = n
+  for (b, blk) in u.blocks.indexed
+    // by slot, the line after which it is free
+    var free: List<Int> = []
+    for (i, l) in blk.lines.indexed
+      let v = sliceMade(u, l)
+      if v < 0 or not f.on.has(v) or (home.get(v) orelse -1) != b then continue
+      let end = last.get(v) orelse blk.lines.size
+      var k = 0
+      while k < free.size and free[k] >= i
+        k += 1
+      if k == free.size then free .= push(end)
+      else free[k] = end
+      out = out with [v: first + k]
+  out
