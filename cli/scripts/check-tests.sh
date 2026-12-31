@@ -662,6 +662,47 @@ fail       a case (5, 2): exit odd(5)
 tests: 5 blocks, 1 passed, 4 failed, 0 not built, \
 0 skipped, 0 failed as expected
 exit 1" "$(ran)"
+
+# a mistake in a declaration of a dependency is the
+# message, not what follows from it
+mkdir -p $D/geo/src/geo $D/user/tests
+cat > $D/geo/package.toml <<'X'
+[package]
+name    = "acme/geo"
+version = "0.1.0"
+license = "Apache-2.0"
+kind    = "library"
+exports = ["geo"]
+X
+cat > $D/geo/src/geo/geo.sndl <<'X'
+pub data P = (n: Strin)
+
+pub fn make(): P = P(1)
+X
+cat > $D/user/package.toml <<'X'
+[package]
+name    = "acme/user"
+version = "0.1.0"
+license = "Apache-2.0"
+kind    = "library"
+
+[dependencies]
+"acme/geo" = { path = "../geo" }
+X
+cat > $D/user/tests/a.sndl <<'X'
+import acme/geo
+
+test "the field" {
+  assert geo.make().n == 1
+}
+X
+cd $D/user || exit 1
+run test
+expect "the message of a dependency" \
+"../geo/src/geo/geo.sndl:1:18: in the package \`acme/geo\`: no type \
+\`Strin\` is known here: it is not declared in the module, imported, or \
+in core [R02]
+exit 1" "$(grep 'R02' $D/log; echo "exit $code")"
 cd /
 rm -rf $D
 exit $bad
