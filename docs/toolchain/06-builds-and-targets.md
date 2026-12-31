@@ -39,7 +39,7 @@ A file marked `@file:when(...)` is compiled only for matching targets. It is the
 
 The example shows the form for an effect with a default provider. `Fs` itself has none: `main` is given `Env` and `Console` only, and installs `Fs` with `with`, as Packages says. The host's provider is the value `fs.hostFs`, marked `@builtin`, so the compiler supplies it for each target.
 
-**Any declaration can differ by target** the same way. Files marked `@file:when` may each declare the same name, a value, a function or a type. Each target compiles exactly one of them, and every one has the same type. The checker checks the set of each target: none or two for one target is a compile error.
+**Any declaration can differ by target** the same way. Files marked `@file:when` may each declare the same name, a value, a function or a type. Each target compiles exactly one of them, and every one has the same type. Two whose conditions hold for one target are a compile error, and so is none.
 
 ```
 // src/term/unix.sndl
@@ -52,6 +52,21 @@ pub let lineEnd: Str = "\n"
 
 pub let lineEnd: Str = "\r\n"
 ```
+
+**A declaration with no condition is the default** beside its versions. A target takes the version whose condition holds, and the default where none does.
+
+```
+fn turned(x: U32): U32 = plain(x)
+
+@when(build.target.arch == X64)
+fn turned(x: U32): U32 =
+  unsafe bswap(x)
+```
+
+- The interpreter and compile time always take the default. So a function in assembly has a twin in Sendurel that both can run.
+- The versions may stand beside the default or in files marked `@file:when` of its module.
+- They have one signature: the same parameters, result, exits, effects and `pub`. A call may reach any of them.
+- It holds for functions of Sendurel, and for a value whose versions are in files of their own. A function of an `extern`, a given and a test have no default.
 
 - Application code uses `Fs` and never mentions the operating system.
 - A capability that exists on one platform only, such as the Windows registry, is an effect whose provider file exists only there. Using it elsewhere is a compile error unless a fallback provider is supplied.
