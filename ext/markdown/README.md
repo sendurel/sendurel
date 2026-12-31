@@ -26,7 +26,7 @@ A program lists it in its manifest:
 
 ```
 [dependencies]
-"ext/markdown" = "0.1"
+"ext/markdown" = "0.2"
 ```
 
 ## Reading

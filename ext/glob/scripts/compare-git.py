@@ -89,7 +89,7 @@ def main():
         with open(os.path.join(app, "package.toml"), "w") as f:
             f.write('[package]\nname = "local/app"\nversion = "0.1.0"\n'
                     'kind = "app"\n\n[dependencies]\n"std/fs" = "0.1"\n'
-                    '"ext/glob" = { version = "0.1", allow = ["Fs"] }\n')
+                    '"ext/glob" = { version = "0.2", allow = ["Fs"] }\n')
         with open(os.path.join(app, "src", "app", "main.sndl"), "w") as f:
             f.write(APP)
         build = dict(os.environ, SNDL_CONFIG="",

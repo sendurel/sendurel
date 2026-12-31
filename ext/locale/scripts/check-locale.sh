@@ -43,7 +43,7 @@ version = "0.1.0"
 kind    = "app"
 
 [dependencies]
-"ext/locale" = "0.1"
+"ext/locale" = "0.2"
 "std/fs" = "0.1"
 "std/time" = "0.1"
 Q

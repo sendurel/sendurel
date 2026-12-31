@@ -5,7 +5,7 @@ Programs that fill the terminal: buttons, fields, lists and dialogs, for the key
 ```
 # package.toml
 [dependencies]
-"ext/tui" = { version = "0.1",
+"ext/tui" = { version = "0.2",
   allow = ["Fs", "Async", "Console",
            "Env"] }
 ```

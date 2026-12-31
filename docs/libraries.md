@@ -53,7 +53,7 @@ The group `ext`: official packages that are useful to many programs but not to m
 
 ```
 [dependencies]
-"ext/markdown" = "0.1"
+"ext/markdown" = "0.2"
 ```
 
 | Package | What it has |

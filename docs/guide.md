@@ -60,14 +60,14 @@ It prints:
 `ext/text` may use no effect;
   `sndl add ext/text --allow <effect,...>`
   changes that
-ext/text = "0.1"
+ext/text = "0.2"
 ```
 
 The first message is no error. A package may read no file and use no other effect until you allow it, and `ext/text` needs none. `add` writes the line into `package.toml`, with the version your toolchain has:
 
 ```
 [dependencies]
-"ext/text" = "0.1"
+"ext/text" = "0.2"
 ```
 
 ```

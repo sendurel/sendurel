@@ -19,7 +19,7 @@ version = "0.1.0"
 kind    = "app"
 
 [dependencies]
-"ext/emoji" = "0.1"
+"ext/emoji" = "0.2"
 P
 cp ext/emoji/scripts/check_emoji.sndl "$T/src/app/main.sndl"
 cd "$T"
