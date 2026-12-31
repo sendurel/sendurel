@@ -34,6 +34,20 @@ for frame in frames(3)
   total += frame[0]
 ```
 
+A generator lends what it yields when its effect says so, `Yield<&T>`. The body of the `for`, or the clause of the handler, then gets a borrow, and the value stays where it is.
+
+```
+fn each(b: &Bag)
+    needs Yield<&Counter> =
+  for c in b.items
+    yield(c)
+
+for c in each(&b)
+  print(c.next())
+```
+
+A borrow is not kept, so `toList { each(&b) }` is an error. `&` on a plain type passes the value, so a generator of `Yield<&Int>` counts as one of `Yield<Int>`.
+
 An exit of the generator leaves at the `for` line, as an exit of a call in that place does. A `capture`, `on` or `orelse` around the `for` handles it.
 
 ```
