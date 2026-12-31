@@ -466,7 +466,7 @@ The page is that of the reference.
 | R35 | `resource` before a type that is no effect | [Resources][res] |
 | R36 | a type that a function of C does not take or give, or a body on one | [FFI][ffi] |
 | R37 | an `export "C"` function that C cannot call | [FFI][ffi] |
-| R38 | a type marked `@layout(C)` that has no layout in C | [FFI][ffi] |
+| R38 | a type marked `@layout(C)` or `@layout(CUnion)` that has no layout in C | [FFI][ffi] |
 | R39 | `CStr` anywhere but as a parameter of a foreign function | [FFI][ffi] |
 | R40 | `@systemError` for a target that is not Windows, or beside `@lastError` | [FFI][ffi] |
 | R41 | an in-out parameter of an operation | [State and borrowing][bor] |
@@ -554,12 +554,14 @@ The page is that of the reference.
 | B56 | a step `by(0)` with the zero written as a literal | [Blocks and control flow][blk] |
 | B57 | a name twice in one pattern | [Patterns][pat] |
 | B58 | two clauses for one observation or operation | [Objects][obj] |
+| B59 | a call through a `Ptr` of a type that no function of C has | [FFI][ffi] |
+| B60 | a `bindLate` whose table is no literal, or none of the package | [FFI][ffi] |
 | B62 | a lambda over several lines that is not the last argument | [Function values][fv] |
 | B63 | a clause that names `self` where its observation does not, or leaves it out where the observation takes the object over | [Objects][obj] |
 | B64 | a dot call without parentheses of a function that changes its receiver or needs an effect | [Calling functions][call] |
-| B59 | a call through a `Ptr` of a type that no function of C has | [FFI][ffi] |
-| B60 | a `bindLate` whose table is no literal, or none of the package | [FFI][ffi] |
 | B65 | a `Kept` of a type that is not written out | [FFI][ffi] |
+| B66 | a union not built from one member, or a member changed alone | [FFI][ffi] |
+| B67 | a `p.field` that does not name a field of data with C's layout | [FFI][ffi] |
 
 ### Compile time: D
 
