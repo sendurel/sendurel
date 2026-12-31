@@ -166,10 +166,12 @@ linuxImage(job: Job,
     libs: List<Library> = [])
     : Bytes | bad: LinkError
 windowsImage(job: Job,
-    objects: List<Bytes>)
+    objects: List<Bytes>,
+    libs: List<Library> = [])
     : Bytes | bad: LinkError
 macosImage(job: Job,
-    objects: List<Bytes>)
+    objects: List<Bytes>,
+    libs: List<Library> = [])
     : Bytes | bad: LinkError
 libcFiles(pie: Bool,
     arch: Str = "x64", home: Str = "")
@@ -239,7 +241,7 @@ machoOf(b: Bytes)
 - `muslKit` reads the folder that the variable `SNDL_MUSL` names, or `vendor/musl/<arch>` of the toolchain (`home`, or `SNDL_HOME`) or of the repository. It holds musl's `libc.a`, `crt1.o`, `rcrt1.o`, `crti.o` and `crtn.o` for that processor.
 - `carriedPath` finds a path of the repository from the working folder or a folder above it. `carriedMusl` is the path of musl.
 - `archiveIndex` reads only the index of an archive, of 4 or 8 bytes for an offset. An archive with no index, or a thin one, is an error.
-- `sharedNames` gives the names that a shared library of Linux defines for other files, from its `.dynsym`. A file that is no shared library for the target's processor is an error.
+- `sharedNames` gives the names that a shared library defines for other files: from the `.dynsym` of a `.so`, the table of exports of a DLL, or the table of symbols of a `.dylib`, whose names come without their `_` (`given.sndl`). A file that is no shared library for the target's processor is an error, and so is a universal file of macOS.
 - `glibcLibraries` are the shared libraries that are glibc's own, and `windowsLibraries` the DLLs that every Windows has. A program that names one of them needs nothing installed.
 - `link` with lld writes the inputs of the plan into the folder `<output>.link`, runs lld, and removes the folder when the link succeeds.
 - The program run is the one the variable `SNDL_LLD` names, given `-flavor gnu`, `link` or `darwin` first. With no such variable it is `ld.lld`, `lld-link` or `ld64.lld` on the path.
