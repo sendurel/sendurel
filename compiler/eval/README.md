@@ -424,10 +424,12 @@ sndl build -o out/p3/eval \
   lines `// run: <fn> [args] => <text>`.
   `scripts/check-cases.sh` runs them with the
   tool.
-- `scripts/comptime/*.sndl`: programs that
-  compile time refuses, each with lines
+- `scripts/comptime/*.sndl`: what compile time
+  says inside `test`, with lines
   `// error: <text>` the tool must write.
-  `scripts/check-comptime.sh` runs them.
+  `scripts/check-comptime.sh` runs them. The
+  programs that compile time refuses stand in
+  `tests/reject/`.
 - `tests/check-suite.sh --eval`, at the root, runs
   every test block of `std/*` and `tests/` with
   the tool, and compares the outcomes with the
