@@ -521,6 +521,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | Id | File | What it shows |
 | --- | --- | --- |
 | T-760 | `cases.sndl` | Tests with parameters: each row of `@cases` is a test of its own, named with its row, and `from:` takes the rows from a function |
+| T-1411 | `cases_derive.sndl` | A type that derives an interface, right after the imports of a file with a test that has cases |
 | T-695 | `fixtures.sndl` | A fixture is made for each test that uses it, after the fixtures it uses itself, and once for a test |
 | T-697 | `fixtures_kept.sndl` | A fixture kept for a module or for the run is made once, by the first test that uses it, and sees only the fixtures that it uses itself |
 | T-773 | `fixtures_owned.sndl` | A fixture whose provider owns a resource closes it: `per: Test` at the end of each test, also of one that fails, skips or leaves; a kept one after the last test. What is kept closes after this file's tests, so tests/lang/data/testing/kept_owned looks at that |
