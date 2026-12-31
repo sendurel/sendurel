@@ -64,8 +64,8 @@ pub data Manifest = (
 ```
 
 - `[package]` is `Package`: the name, the version, the `Kind`, the exports, the toolchain, and the describing keys in `About`.
-- A line of `[dependencies]` is a `Dependency`: a `VersionRange` of versions, a path, a `Git` with a `Tag` or a `Rev`, the effects it may use and its grants. `allow` is `None` when the line has none.
-- A line is checked: it has a version, a path or git; not both path and git; git with a tag or a rev, one of the two; grants among the five.
+- A line of `[dependencies]` is a `Dependency`: a `VersionRange` of versions, a path, a `Git` with a `Tag` or a `Rev`, the `url` of an archive, the effects it may use and its grants. `allow` is `None` when the line has none.
+- A line is checked: it has a version, a path, git or a url; not two of path, git and url; git with a tag or a rev, one of the two; grants among the five.
 - `[vars]` gives each a `Var`, with its type from its value or from `type`.
 - `[native]` is `Native`: the library's name, `static` or `shared`, and `bundled` or `system`. A package of kind `native` has it, and no other does. `libraryFile` gives the file of `[native.TARGET]`: for a shared library of the system or a static one of the package.
 - `[app]` is `AppSettings`, with `[app.TARGET]` in `targets` and `[app.service]` in `service`. It is a mistake on a package that is not an app.
@@ -165,6 +165,7 @@ pub data Origin =
   | Folder(path: Str)
   | Repo(url: Str, commit: Str,
          tag: Option<Str>)
+  | Archive(url: Str)
 
 pub fn parseLock(text: Str): Lock
     | bad: ManifestError
@@ -174,7 +175,7 @@ pub fn find(l: Lock, name: Str)
 pub let lockFormat: Int
 ```
 
-- `parseLock` refuses a format other than `lockFormat`, which is 1, and a package locked twice.
+- `parseLock` refuses a format other than `lockFormat`, which is 1, a package locked twice, and a `url` with no `hash`.
 - `writeLock` writes the packages in the order of their names.
 
 ## Checks

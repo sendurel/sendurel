@@ -87,7 +87,8 @@ pub data Finding =
   (sources: Sources,
    manifest: Str = "",
    locked: Bool = false,
-   ext: Str = "")
+   ext: Str = "",
+   renew: Str = "")
 
 pub fn findPackages(target: Str,
     f: Finding): Map<Str, Str>
@@ -97,11 +98,12 @@ pub fn members(dir: Str): List<Str>
     | bad: Str needs Fs
 ```
 
-- `findPackages` reads the manifest of the target's package and of every package it depends on, fetches those from git repositories that are not in the cache, and gives the folder of each. It writes `package.lock` when it changes, beside the manifest or beside the `workspace.toml` the package is a member of.
-- A program file is a package of its own: its manifest is its `//:` lines, and its lockfile stands beside it, as `count.sndl.lock` (`program.sndl`). The lockfile is written when a line names a package by git or grants something.
+- `findPackages` reads the manifest of the target's package and of every package it depends on, fetches those from git repositories that are not in the cache, unpacks those from archives into it, and gives the folder of each. It writes `package.lock` when it changes, beside the manifest or beside the `workspace.toml` the package is a member of.
+- A program file is a package of its own: its manifest is its `//:` lines, and its lockfile stands beside it, as `count.sndl.lock` (`program.sndl`). The lockfile is written when a line names a package by git or by an archive, or grants something.
 - `manifest` is a text to take in place of the target's own `package.toml`, or of the whole program file, which `sndl add` tries before it writes.
 - `locked` makes a `package.lock` that would change an error, for a build on a server.
 - `ext` is the folder of the extras that come with the toolchain, or `""` for none.
+- `renew` names the package whose pinned archive is not kept, as `sndl add --url` asks, or is `""`.
 - `members` gives the folders of the packages of a workspace.
 
 A commit is kept under the cache, its files as git holds them:
@@ -112,6 +114,34 @@ A commit is kept under the cache, its files as git holds them:
 ```
 
 `<name>` is the last part of the address, and `<hash>` a hash of all of it. The file `.hash` is written last, so a commit is there when it is. Pruning leaves these alone. [The manifest page](../../docs/toolchain/04-manifest.md), "Dependencies by git", has the rules.
+
+## Archives of packages
+
+```
+pub fn packingOf(dir: Str): Packing
+    | bad: List<Str> needs Fs
+pub fn packedManifest(p: Packing,
+    effects: List<Str>,
+    grants: List<Str>): Str
+pub fn packFiles(
+    files: List<(Str, Bytes)>): Bytes
+    | bad: Str
+pub fn filesIn(data: Bytes)
+    : List<(Str, Bytes)> | bad: Str
+pub fn archiveHash(data: Bytes): Str
+```
+
+- `packingOf` gathers what goes into the archive of a package, and gives each reason it cannot be packed.
+- `packFiles` makes the archive, and `filesIn` reads one. `filesIn` refuses what the tool does not write.
+- `readArchive` takes one from its file into the cache. It refuses an address of the web.
+
+```
+<cache>/archives/<hash>.sndlib
+<cache>/packages/<name>-<version>-<hash>/
+<cache>/packages/<name>-<version>-<hash>.hash
+```
+
+`<name>` is the group and the name of the package, as `acme.billing`. The file `.hash` is written last, so a package is there when it is. Pruning leaves these alone. [The manifest page](../../docs/toolchain/04-manifest.md), "Dependencies by an archive", has the rules, and [Packages](../../docs/toolchain/03-packages.md), "Published form", the layout.
 
 ## Libraries of C
 
