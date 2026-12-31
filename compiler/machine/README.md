@@ -150,6 +150,16 @@ A build in parts has one object for each module:
   list that the slice alone holds, keeps its
   items where they are (`rtListSliceOwn`):
   core's `popLast` takes no copy.
+- A slice of an array is an object of four
+  words. One that is only lent, as in
+  `sum(&a[1..])`, is a slot of the frame with
+  no count (`slices.sndl`). The unit counts
+  the array instead. A slice that something
+  may keep is on the heap: one in a closure,
+  a value or a `var`, or lent to a call that
+  gives back a borrow. A clause of an
+  operation gets a copy on the heap
+  (`rtArrKeep`).
 - Data is reached relative to `rip`. A
   program is PIE, linked with relro and now,
   with a stack that is not executable.

@@ -405,6 +405,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-031 | `ranges.sndl` | A..b and a..=b, and a range that is empty |
 | T-262 | `raw_delimiter.sndl` | Raw literals with their own delimiter, holding quotes and braces |
 | T-1417 | `slice_from_array_only.sndl` | A slice of small numbers at a parameter that is not the first is taken from an array: the items of a list or of `Bytes` are copied into one first |
+| T-1720 | `slice_in_frame.sndl` | A slice that is only lent lives in the frame of the function that makes it, and stays right through calls, operations, `resume` twice, tasks and a loop |
 | T-1367 | `slice_two_kinds.sndl` | `&[T]` reads and `![T]` stores: the call says which, a part is lent on, slices that read stand side by side, and two parts go into one call when their bounds keep them apart |
 | T-612 | `store_past_end.sndl` | A store past the end of a list, of bytes or of an array is a bug of the kind `IndexOutOfRange`, and what it was given is not lost |
 | T-026 | `str_functions.sndl` | Trim, split, join, upper and stripPrefix |
