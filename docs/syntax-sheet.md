@@ -975,6 +975,18 @@ k.release()
 @layout(C)
 data Timeval = (sec: CLong, usec: CLong)
 
+// an array in a struct
+@layout(C)
+data Pad = (n: CInt, axes: Array<F32, 6>)
+
+// a union, built from one member
+@layout(CUnion)
+data Event = (kind: U32, time: Timeval)
+let e = Event(kind: 1)
+
+// the address of a field
+let sec = unsafe p.field(.time.sec)
+
 // one by value
 extern "C"
   fn later(t: Timeval): Timeval
