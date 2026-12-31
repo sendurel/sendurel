@@ -137,6 +137,17 @@ expect "a section it does not take" 1 "takes no [publish]" run pub.sndl
 printf '//: [package]\n//: name = "tidy"\n//: version = "2.0.0"\n\nprint("t")\n' \
   > named.sndl
 expect "its name" 0 "out/bin/tidy" build named.sndl
+# a file with the line endings of Windows
+cr=$(printf '\r')
+sed "s/\$/$cr/" named.sndl > ends.sndl
+expect "a manifest with carriage returns" 0 "t" run ends.sndl
+expect "add in such a file" 0 "path = \"lib\"" \
+  add acme/lib --path lib --file ends.sndl
+if grep -qv "$cr\$" ends.sndl; then
+  bad=1; echo "FAIL  each line still ends with one"
+else echo "pass  each line still ends with one"; fi
+expect "it runs after it" 0 "t" run ends.sndl
+expect "check takes it" 0 "0 errors, 0 warnings" check ends.sndl
 printf 'print("a")\n//: [package]\n' > late.sndl
 expect "a manifest line below the code" 1 "above the first line" \
   check late.sndl
