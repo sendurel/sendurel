@@ -113,7 +113,7 @@ pub fn readText(r: &Reader): Str
     | io: IoError
     | bad: ParseError
 pub fn lines(r: &Reader,
-    limit: Option<PositiveInt> = None)
+    limit: NonNegInt = 0)
     | io: IoError
     | bad: ParseError
     needs Yield<Str>
@@ -124,7 +124,7 @@ pub fn lines(r: &Reader,
 - `readText` reads to the end and decodes UTF-8. It takes `bad` when the bytes are not UTF-8.
 - `lines` is a generator. It yields each line without its break, and accepts a carriage return before the line feed. A last line with no break is yielded too.
 - `lines` does not read everything first. It yields a line when it has one.
-- `lines(Some(n))` takes `io` with `Invalid` for a line of more than `n` bytes, its break not counted. Give a limit for input from a stranger: a line that never ends would take all the memory.
+- `lines(n)` takes `io` with `Invalid` for a line of more than `n` bytes, its break not counted. 0, the default, is no limit. Give a limit for input from a stranger: a line that never ends would take all the memory.
 
 ```
 for line in r.lines()
