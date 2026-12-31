@@ -607,6 +607,17 @@ scope s
         work(j)
     }
 
+// a channel of resources: the scope closes
+// what is left
+scope s
+  let ch = s.channel<Conn>(16)
+  s.spawn {
+    loop
+      use c = ch.receive() orelse break
+      respond(c, routes)
+  }
+  ch.send(l.accept()) orelse ()
+
 shield {
   charge(order)
   tx.commit()
