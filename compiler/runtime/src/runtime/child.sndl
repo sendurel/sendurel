@@ -13,8 +13,10 @@ pub effect RtChild =
   .output(): Int
   .errors(): Int
   .wait(): Int
+  .endedBy(): Int | none
   .stop()
   .kill()
+  .resize(rows: Int, columns: Int)
   .close()
 
 // What the object of a child has, in a block of
@@ -22,13 +24,64 @@ pub effect RtChild =
 // exit code or -1 while it is not known, and this
 // program's ends of its three streams or -1 where
 // the stream is no pipe. Windows has the handle of
-// the process too.
+// the process too. After them: the signal that ended
+// it or 0; what the group is, 0 for this program's
+// (on Windows the handle of its job, else 1); whether
+// it runs in a terminal, whose one end is then in
+// `cIn` and `cOut`; and the child made before it that
+// is still open (sChildren of sched.sndl).
 fn cPid(): Int = 0
 fn cCode(): Int = 8
 fn cIn(): Int = 16
 fn cOut(): Int = 24
 fn cErr(): Int = 32
 fn cHandle(): Int = 40
+fn cSignal(): Int = 48
+fn cGroup(): Int = 56
+fn cTerminal(): Int = 64
+fn cNext(): Int = 72
+fn cSize(): Int = 80
+
+// Puts a child in the list of those that are open.
+fn listChild(c: Int) =
+  let head = rtSharedState() + sChildren()
+  schedIn()
+  sndl_store(c + cNext(), sndl_load(head))
+  sndl_store(head, c)
+  schedOut()
+
+fn unlistChild(c: Int) =
+  schedIn()
+  var at = rtSharedState() + sChildren()
+  while sndl_load(at) != 0 and sndl_load(at) != c
+    at = sndl_load(at) + cNext()
+  if sndl_load(at) == c then sndl_store(at, sndl_load(c + cNext()))
+  schedOut()
+
+// The end of the output of the open child with this
+// number, for the input of another one: it is no more
+// this program's. -1 when there is none.
+fn takeOutput(id: Int): Int =
+  schedIn()
+  var c = sndl_load(rtSharedState() + sChildren())
+  while c != 0 and (sndl_load(c + cPid()) != id
+      or sndl_load(c + cOut()) == -1 or sndl_load(c + cTerminal()) != 0)
+    c = sndl_load(c + cNext())
+  let h = if c == 0 then -1 else sndl_load(c + cOut())
+  if c != 0 then sndl_store(c + cOut(), -1)
+  schedOut()
+  h
+
+// Gives it back, when the other one did not start.
+fn putOutput(id: Int, h: Int) =
+  schedIn()
+  var c = sndl_load(rtSharedState() + sChildren())
+  while c != 0 and (sndl_load(c + cPid()) != id
+      or sndl_load(c + cOut()) != -1)
+    c = sndl_load(c + cNext())
+  if c != 0 then sndl_store(c + cOut(), h)
+  schedOut()
+  if c == 0 then closeEnd(h)
 
 // The child as a word, which the caller owns.
 fn childWord(c: Int): Int = childOver(c)
@@ -45,19 +98,33 @@ fn childOver(c: Int): RtChild =
     childWriter(h, inOpen)
   .closeInput() =>
     if inOpen.value then
+      if sndl_load(c + cTerminal()) != 0 then
+        endTyped(c)
+        return
       inOpen.update(_ => false)
       closeEnd(sndl_load(c + cIn()))
   .output() =>
     let h = sndl_load(c + cOut())
     if h == -1 then notPiped(rtLit("output"))
-    fileReader(h, isOpen)
+    childReader(c, cOut(), h, isOpen)
   .errors() =>
     let h = sndl_load(c + cErr())
     if h == -1 then notPiped(rtLit("errors"))
-    fileReader(h, isOpen)
+    childReader(c, cErr(), h, isOpen)
   .wait() => waitEnd(c)
+  .endedBy() =>
+    if not hasEnded(c) then exit none
+    let n = sndl_load(c + cSignal())
+    if n == 0 then exit none
+    n
   .stop() => endChild(c, 15)
   .kill() => endChild(c, 9)
+  .resize(rows, columns) =>
+    if sndl_load(c + cTerminal()) == 0 then
+      let _ = rtBugOf(rtLit("resize"),
+        rtLit(": the program does not run in a terminal"))
+    if not isSize(rows, columns) then sizeBug(rtLit("resize"))
+    sizeTerminal(sndl_load(c + cIn()), rows, columns)
   .close() =>
     // its input ends first, which many programs take
     // as the word to end
@@ -66,6 +133,7 @@ fn childOver(c: Int): RtChild =
       closeEnd(sndl_load(c + cIn()))
     endForClose(c)
     isOpen.update(_ => false)
+    unlistChild(c)
     if sndl_load(c + cOut()) != -1 then closeEnd(sndl_load(c + cOut()))
     if sndl_load(c + cErr()) != -1 then closeEnd(sndl_load(c + cErr()))
     freeChild(c)
@@ -73,12 +141,110 @@ fn childOver(c: Int): RtChild =
 fn notPiped(what: Int) =
   let _ = rtBugOf(what, rtLit(": this stream of the program is not `Piped`"))
 
+// Reads a pipe from a child while the child is open
+// and has not given the pipe to another one.
+fn childReader(c: Int, at: Int, h: Int, isOpen: Shared<Bool>): RtReader =
+  .read(max) =>
+    if not isOpen.value or sndl_load(c + at) != h then exit io(3)
+    if sndl_load(c + cTerminal()) != 0 then
+      let shown = terminalReader(h)
+      shown.read(max)
+    else
+      let inner = rtFdReader(h)
+      inner.read(max)
+
 // The place of the case `SameAsOutput` in `Stdio` of
 // std/os.
 fn sameAsOutput(): Int = 3
 
-fn onlyErrors(what: Int) =
-  let _ = rtBugOf(what, rtLit(": only `errors` can be `SameAsOutput`"))
+// Whether a `Stdio` is `OutputOf`, the one case with a
+// field, and so an object.
+fn isOutputOf(how: Int): Bool = how > 4095
+
+// Whether a stream cannot lead where it is told to: only
+// the errors go where the output goes, and only the
+// input is the output of another child.
+fn wrongStreams(input: Int, output: Int, errors: Int): Bool =
+  (input == sameAsOutput() or output == sameAsOutput()
+    or isOutputOf(output) or isOutputOf(errors))
+
+// The `bug` for it. The words are dropped first.
+fn streamsBug(input: Int, output: Int, errors: Int) =
+  let what = if input == sameAsOutput() then rtLit("input")
+    else if output == sameAsOutput() or isOutputOf(output) then rtLit("output")
+    else rtLit("errors")
+  let same = input == sameAsOutput() or output == sameAsOutput()
+  let rule = if same then rtLit(": only `errors` can be `SameAsOutput`")
+    else rtLit(": only `input` can be `OutputOf`")
+  if isOutputOf(input) then sndl_dec_c(input)
+  if isOutputOf(output) then sndl_dec_c(output)
+  if isOutputOf(errors) then sndl_dec_c(errors)
+  let _ = rtBugOf(what, rule)
+
+// The end of the output that an `OutputOf` names, which is
+// used up, or -1.
+fn outputOf(how: Int): Int =
+  let id = sndl_load(how + 8)
+  sndl_dec_c(how)
+  takeOutput(id)
+
+fn noOutput() =
+  let _ = rtBugOf(rtLit("input: no open child with this number has "),
+    rtLit("an output that is `Piped`"))
+
+// A size that a terminal can have.
+fn isSize(rows: Int, columns: Int): Bool =
+  1 <= rows <= 65535 and 1 <= columns <= 65535
+
+fn sizeBug(what: Int) =
+  let _ = rtBugOf(what,
+    rtLit(": a terminal has 1 to 65535 rows and columns"))
+
+// The `Output` of std/os: the code, the two outputs and
+// the signal that ended the program, or 0.
+fn outputOver(code: Int, out: Int, err: Int, sig: Int): Int =
+  let p = rtAlloc(4, header(kData(), 0) + 65536 * 14)
+  sndl_store(p + 8, code)
+  sndl_store(p + 16, out)
+  sndl_store(p + 24, err)
+  sndl_store(p + 32, optionOf(sig))
+  p
+
+fn optionOf(n: Int): Int = someOf(n)
+
+fn someOf(n: Int): Option<Int> = if n == 0 then None else Some(n)
+
+// What is wrong with how a program is to start, as an
+// `IoError`, or -1. When something is, the words are
+// dropped. `vars` is 0 for a name that is no name, and
+// `bound` for a limit below zero.
+fn wrongStart(program: Int, args: Int, dir: Int, vars: Int,
+              bound: Int): Int =
+  let zero = rtZeroInArgs(program, args)
+    or (vars != 0 and rtZeroInArgs(dir, vars))
+  if vars != 0 and bound != 0 and not zero then return -1
+  dropStart(program, args, dir, vars, bound)
+  if vars == 0 then rtInvalid("a variable needs a name with no `=` in it")
+  else if bound == 0 then rtInvalid("a limit is below zero")
+  else rtZeroInArg()
+
+// The words of a call that starts a program, when it is
+// a `bug`.
+fn dropCall(program: Int, args: Int, dir: Int, set: Int, unset: Int,
+            limits: Int) =
+  sndl_dec_c(program)
+  sndl_dec_c(args)
+  sndl_dec_c(dir)
+  sndl_dec_c(set)
+  sndl_dec_c(unset)
+  sndl_dec_c(limits)
+
+fn dropStart(program: Int, args: Int, dir: Int, vars: Int, bound: Int) =
+  if bound != 0 then sndl_free(bound)
+  sndl_dec_c(program)
+  sndl_dec_c(args)
+  sndl_dec_c(dir)
+  if vars != 0 then sndl_dec_c(vars)
 
 // Waits for the child to end: its exit code. A
 // point: a cancel leaves from here, and the child
@@ -93,7 +259,13 @@ fn waitEnd(c: Int): Int =
 // Ends the child for `close`: it is asked to end,
 // and made to when it still runs 5 seconds later.
 // No cancel lands here.
+//
+// With a group of its own that goes for every program
+// in it, also when the child itself has ended.
 fn endForClose(c: Int) =
+  if sndl_load(c + cGroup()) != 0 then
+    endGroup(c)
+    return
   if hasEnded(c) then return
   endChild(c, 15)
   let last = rtMonotonic() + 5000000000
@@ -111,12 +283,17 @@ fn endForClose(c: Int) =
 // place of its case in `Priority` of std/os: Idle,
 // Low, Normal, High. After it is room for a call of
 // the system, since a copy of the process makes no
-// object.
+// object. Then the group that the program gets: 0
+// this program's, 1 one of its own, 2 one of its own
+// with a terminal. On Windows its job is told in the
+// last word.
 fn bMemory(): Int = 0
 fn bCpu(): Int = 8
 fn bFiles(): Int = 16
 fn bPriority(): Int = 24
 fn bRoom(): Int = 32
+fn bGroup(): Int = 48
+fn bJob(): Int = 56
 
 /// That block of a `RunLimits` of std/os, which is
 /// used up, or 0 when a limit is below zero.
