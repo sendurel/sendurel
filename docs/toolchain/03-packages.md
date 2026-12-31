@@ -199,7 +199,7 @@ tests = ["std/test { * }"]
 | `native` | Linking a native library declared under `[native]` and calling it through `extern`, and giving a function to C with `export "C"` |
 | `unsafe` | Raw pointers and unchecked operations |
 | `builtin` | Declaring with `@builtin` outside `core` and the runtime: binding what the compiler supplies |
-| `asm` | Inline assembly blocks |
+| `asm` | A function of an `extern` whose body is in assembly |
 
 ```
 [dependencies]
@@ -211,13 +211,12 @@ tests = ["std/test { * }"]
   grant = ["unsafe", "asm"] }
 ```
 
-- The compiler finds the uses in the code: `native` is a function of an `extern` or an `export "C"`, `unsafe` the prefix `unsafe` and `builtin` the mark `@builtin`. A package's own code needs no grant: whoever depends on it gives one.
+- The compiler finds the uses in the code: `native` is a function of C in an `extern` or an `export "C"`, `asm` a function of an `extern` whose body is an `asm(...)`, `unsafe` the prefix `unsafe` and `builtin` the mark `@builtin`. A package's own code needs no grant: whoever depends on it gives one.
 - A wrapper around a C library and a package that contains assembly are different risks, and the manifest shows which one a dependency is.
 - `export "C"` needs `native` because its name counts for the whole program: it takes the place of a function of that name in each C library.
 - No package is trusted because of its name. The core library and the runtime declare their grants in their own manifests, like any other package. The distribution file approves them in advance, as described under Distributions.
 - Grants are visible through the whole dependency tree. The application's lockfile records every package and grant, and a new one anywhere in the tree fails the build until it is approved.
-- Inline assembly is not built. It is planned for version 0.2.
-- `asm` code is still written inside `unsafe`, so such a package needs that grant too.
+- A call of a function in assembly stands behind `unsafe`, so a package that calls its own needs that grant too.
 
 **Package kinds**
 
