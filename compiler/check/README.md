@@ -152,6 +152,8 @@ pub fn surfaceText(
 - `surfaceOfTexts` does the same for the texts of
   a module's files, or gives `None` when one does
   not parse. `surfaceOfText` takes one text.
+- `moduleSurfaces` does it for a module of a table,
+  from the trees the table has.
 - `surfaceText` is the text a hash of the surface
   is taken of: each path and text in order, with
   no blank line and no blank at the end of a
@@ -207,6 +209,10 @@ check.checkLoaded(!db, StopAll)
   are not checked, and the lowering leaves the
   module out.
 - `readWhole` reads the files of a module after all.
+- `readSettled` reads a module of the unit itself by
+  its surface, when the caller knows that a check of
+  it gives no message. The module is then `settled`
+  and not `own`; `inUnit` is true for both.
 - `checkLoaded` checks the unit. When a rule or the
   lowering asked for a body that was cut, the table
   has the module in `wants`. The caller then reads

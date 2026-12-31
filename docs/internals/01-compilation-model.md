@@ -289,7 +289,7 @@ A surface has one hash, over the files in order with their paths, less blank lin
 
 Two kinds of body stay in a surface, because the check of another module reads them: that of a function marked `@specialize`, and that of a private function which such a body or the default of a parameter calls.
 
-The checker reads each module of a dependency from its surface in place of its files, once the module is known to be free of errors. A module read so has few bodies to check and none to lower. The key of what the cache keeps of a module holds the module's own text and the surfaces of the modules it reads, so an edit inside a body checks and lowers that module alone. A rule that needs a body that was cut says so, and the unit is then checked again with that module read from its files. The rules on what a dependency reaches (X17 and X22) read facts that the cache keeps from the module's own check. The modules of the unit itself are always read from their files.
+The checker reads each module of a dependency from its surface in place of its files, once the module is known to be free of errors. A module read so has few bodies to check and none to lower. The key of what the cache keeps of a module holds the module's own text and the surfaces of the modules it reads, so an edit inside a body checks and lowers that module alone. A rule that needs a body that was cut says so, and the unit is then checked again with that module read from its files. The rules on what a dependency reaches (X17 and X22) read facts that the cache keeps from the module's own check. A module of the unit itself is read so too, once its check gave no message; the module with `main` is always read from its files, and so is every module of a run of tests.
 
 **Three kinds of continuation**
 
