@@ -57,19 +57,32 @@ class Maker:
     def __init__(self, seed):
         self.r = random.Random(seed)
         self.structs = {}
+        # the arrays in them: the item and the number
+        self.arrays = {}
 
     def fields(self, depth):
         r = self.r
         kind = r.random()
         n = r.choice([1, 2, 2, 3, 3, 4, 4, 5, 6])
         if kind < 0.35:
-            return [r.choice(["f4", "f8"])] * min(n, 5)
+            t = r.choice(["f4", "f8"])
+            if r.random() < 0.3:
+                return [self.array(t, min(n, 5))]
+            return [t] * min(n, 5)
         if kind < 0.45:
             return [r.choice(["f4", "f8"]) for _ in range(n)]
         out = [r.choice(list(LEAF)) for _ in range(n)]
         if depth < 2 and r.random() < 0.4:
             out[r.randrange(len(out))] = self.struct(depth + 1)
+        if r.random() < 0.3:
+            i = r.randrange(len(out))
+            out[i] = self.array(out[i], r.randrange(1, 5))
         return out
+
+    def array(self, t, n):
+        name = f"A{n}{t}"
+        self.arrays[name] = (t, n)
+        return name
 
     def struct(self, depth=0):
         if self.structs and self.r.random() < 0.3:
@@ -85,7 +98,11 @@ class Maker:
     def leaves(self, fs):
         out = []
         for f in fs:
-            out += self.leaves(self.structs[f]) if f in self.structs else [f]
+            if f in self.arrays:
+                t, n = self.arrays[f]
+                out += self.leaves([t]) * n
+            else:
+                out += self.leaves(self.structs[f]) if f in self.structs else [f]
         return out
 
     def of(self, t):
@@ -95,6 +112,10 @@ class Maker:
         """The size and the alignment of a type."""
         if t in LEAF:
             return LEAF[t][2], LEAF[t][2]
+        if t in self.arrays:
+            of, n = self.arrays[t]
+            size, align = self.size(of)
+            return size * n, align
         at, most = 0, 1
         for f in self.structs[t]:
             size, align = self.size(f)
@@ -138,7 +159,17 @@ def main():
         cases.append((args, back, dots))
 
     cn = lambda t: LEAF[t][0] if t in LEAF else t
-    sn = lambda t: LEAF[t][1] if t in LEAF else t
+
+    def sn(t):
+        if t in m.arrays:
+            return f"Array<{sn(m.arrays[t][0])}, {m.arrays[t][1]}>"
+        return LEAF[t][1] if t in LEAF else t
+
+    def parts(t):
+        if t in m.arrays:
+            return [m.arrays[t][0]] * m.arrays[t][1]
+        return m.structs[t]
+
     c = ["// made by struct-probe.py", "#include <stdarg.h>",
          "#ifdef _WIN32", "#define API __declspec(dllexport)",
          "#ifdef __clang__", "int _fltused = 0;", "#endif", "#else",
@@ -171,7 +202,7 @@ def main():
         if t in LEAF:
             return f"v_{t}(s, {k})", k + 1
         out = []
-        for f in m.structs[t]:
+        for f in parts(t):
             x, k = makec(f, k)
             out.append(x)
         return "{" + ", ".join(out) + "}", k
@@ -180,12 +211,37 @@ def main():
         if t in LEAF:
             return f"v{t}(s, {k})", k + 1
         out = []
-        for f in m.structs[t]:
+        for f in parts(t):
             x, k = makes(f, k)
             out.append(x)
+        if t in m.arrays:
+            return "[" + ", ".join(out) + "]", k
         return f"{t}(" + ", ".join(out) + ")", k
 
-    for name, fs in m.structs.items():
+    # each after what it holds
+    order = []
+
+    def visit(t):
+        if t in LEAF or t in order:
+            return
+        for f in parts(t):
+            visit(f)
+        order.append(t)
+
+    for name in list(m.structs):
+        visit(name)
+    for name in order:
+        if name in m.arrays:
+            t, k = m.arrays[name]
+            c.append(f"typedef {cn(t)} {name}[{k}];")
+            c.append(f"IN i64 f_{name}(i64 h, {cn(t)} *x) {{ "
+                     f"for (int i = 0; i < {k}; i++) h = f_{t}(h, x[i]); "
+                     "return h; }")
+            s.append(f"fn f{name}(h: Int, x: &{sn(name)}): Int =\n"
+                     f"  var a = h\n  for i in 0..{k}\n"
+                     f"    a = f{t}(a, x[i])\n  a")
+            continue
+        fs = m.structs[name]
         c.append("typedef struct { " + " ".join(
             f"{cn(f)} m{j};" for j, f in enumerate(fs)) + f" }} {name};")
         c.append(f"IN {name} v_{name}(i64 s, int k) {{ (void)k; {name} x = "
@@ -196,7 +252,7 @@ def main():
         s.append(f"@layout(C)\ndata {name} = (" + ", ".join(
             f"m{j}: {sn(f)}" for j, f in enumerate(fs)) + ")")
         s.append(f"fn v{name}(s: Int, k: Int): {name} = {makes(name, 0)[0]}")
-        s.append(f"fn f{name}(h: Int, x: {name}): Int =\n  "
+        s.append(f"fn f{name}(h: Int, x: &{name}): Int =\n  "
                  + "var a = h\n  " + "\n  ".join(
                      f"a = f{f}(a, x.m{j})" for j, f in enumerate(fs))
                  + "\n  a")

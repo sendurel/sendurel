@@ -119,6 +119,7 @@ if p.isNull then ...
 | `p.offset(n)` | The address `n` items of `T` on | yes |
 | `p.cast<U>()` | The same address as a `Ptr<U>` | yes |
 | `Ptr.at<T>(address)` | A pointer from a `USize` | yes |
+| `p.field(.name)` | The address of a field | yes |
 | `p.address` | The address as a `USize` | no |
 | `p.isNull` | Whether it is zero | no |
 | `nullPtr<T>()` | The zero pointer | no |
@@ -168,10 +169,72 @@ print(now.sec)
 ```
 
 - A struct crosses by pointer, or by value as below.
-- The type has one record shape and no type parameters. A field is a number, a `Bool`, a `Ptr<T>` or another type with C's layout.
+- The type has one record shape and no type parameters. A field is a number, a `Bool`, a `Ptr<T>`, another type with C's layout or an array of these.
 - In Sendurel it is an ordinary value. `unsafe p.load()` reads every field from C's layout, and `unsafe p.store(v)` writes them.
 - `sizeOf<T>()` and `alignOf<T>()` give the size and the alignment in bytes.
 - The bytes of an array start at a multiple of 8, which is enough for every field type.
+
+### An array in a struct
+
+A field `items: Array<T, 16>` is C's `T items[16]`, whose items are inside the struct.
+
+```
+@layout(C)
+data Gamepad = (
+  connected: Bool,
+  buttons: Array<U8, 15>,
+  axes: Array<F32, 6>,
+)
+
+let pad = unsafe p.load()
+print(pad.axes[0])
+```
+
+- The number of items is written out and at least 1. `Array<Array<F32, 4>, 2>` is C's `float m[2][4]`.
+- `load` copies the items into an array of their own, and `store` writes them back.
+- An array is unique, so a type that holds one is too: `store` and a call by value to C take the value over.
+
+### The address of a field
+
+`p.field(.name)` is the address of one field, so that a program reads or writes it alone.
+
+```
+let axes = unsafe p.field(.axes)
+let first = unsafe axes.cast<F32>()
+print(unsafe first.offset(2).load())
+unsafe p.field(.connected).store(true)
+```
+
+- The names are written out, and a path goes into an inner struct: `p.field(.center.x)`. A stored `KeyPath` is refused.
+- The address of an item is that of the array, with `cast` and `offset`.
+
+### Unions
+
+A data type marked `@layout(CUnion)` is a C union: its members are in the same bytes.
+
+```
+@layout(C)
+data Key = (kind: U32, code: CInt)
+@layout(C)
+data Motion = (kind: U32, x: F32,
+               y: F32)
+
+@layout(CUnion)
+data Event = (kind: U32, key: Key,
+  motion: Motion, room: Array<U8, 128>)
+
+let e = unsafe p.load()
+if e.kind == 768 then print(e.key.code)
+unsafe p.store(
+  Event(key: Key(kind: 768, code: 27)))
+```
+
+- A union is built from one member, by its name. The bytes that the member does not fill are zero.
+- `e.key` reads the bytes as that member. Nothing says which member C wrote, so the program finds it out, as C does. It needs no `unsafe`: any bytes are a value of each member.
+- So no member is or holds a `Bool`, whose byte would have to be 0 or 1. Use a `U8`.
+- A member is not changed alone, by assignment, by `with`, by `!` or by a key path. A program builds the union anew, or writes to `p.field(.key)`.
+- A union has no pattern, no defaults, and derives nothing.
+- A union, and a struct that holds one, crosses by pointer only.
 
 ### A struct by value
 
@@ -198,6 +261,7 @@ unsafe circle(unsafe mouse(), 8.0,
 - The compiler puts each part where C takes it on the target: in registers, on the stack, or in a copy whose address is passed. The source says nothing of it.
 - C gets a copy. A struct that C writes is a `Ptr<T>`, and never an in-out parameter.
 - An argument after `...` is never a struct.
+- A struct by value has at most 1,024 bytes. A larger one crosses by pointer.
 - On `windows-arm64`, a struct of 9 to 16 bytes that comes after seven words, in a function with `...`, goes half in a register and half on the stack, as the convention says. A function compiled by MSVC or clang does not read it there. Pass such a struct by pointer.
 
 ## Variadic functions

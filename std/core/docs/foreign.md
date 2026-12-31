@@ -9,7 +9,7 @@ unsafe p.offset(1).store(20)
 print(unsafe p.offset(1).load())
 ```
 
-- `Ptr<T>`, `CStr`, the number types of C, `extern`, `export`, `unsafe` and `@layout(C)` are part of the language.
+- `Ptr<T>`, `CStr`, the number types of C, `extern`, `export`, `unsafe`, `@layout(C)` and `@layout(CUnion)` are part of the language.
 - `ptr`, `load`, `store` and `Bytes.fromPtr` are in [array](array.md).
 - `toArray`, which copies a `Bytes` into an array to lend to C, is in [bytes](bytes.md).
 
@@ -23,12 +23,15 @@ pub fn isNull<T>(p: Ptr<T>): Bool
 pub fn offset<T>(p: Ptr<T>, n: Int)
     : Ptr<T>
 pub fn cast<U, T>(p: Ptr<T>): Ptr<U>
+pub fn field<T, F>(p: Ptr<T>,
+    path: KeyPath<T, F>): Ptr<F>
 pub fn Str.fromCStr(p: Ptr<CChar>): Str
 ```
 
-- `Ptr.at`, `offset`, `cast` and `Str.fromCStr` are used inside `unsafe`.
+- `Ptr.at`, `offset`, `cast`, `field` and `Str.fromCStr` are used inside `unsafe`.
 - `offset` moves by `n` items of `T`, and `n` may be negative.
 - `cast` names the new item type alone: `p.cast<U8>()`.
+- `field` gives the address of a field of a type with C's layout. The path is written out, as `p.field(.center.x)`.
 - `Str.fromCStr` copies the bytes up to the first zero. Bytes that are not UTF-8 become U+FFFD. A null pointer is a `bug`.
 
 ## Functions found at run time
