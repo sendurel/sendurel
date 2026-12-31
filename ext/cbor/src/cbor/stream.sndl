@@ -1,0 +1,327 @@
+// ext/cbor/src/cbor/stream.sndl
+// Reading CBOR from a reader as its bytes come.
+// The window holds what was read and not yet
+// taken. It is walked one head at a time, and
+// a part that is whole goes to the reader of
+// bytes in memory, which checks it.
+
+import std/io { IoError, Reader }
+
+/// The most bytes that [items] holds for one
+/// item, and [events] for one number or text,
+/// unless a program says another: 16 MiB.
+pub let maxPart: Int = 16_777_216
+
+/// A step in reading CBOR: the start and the
+/// end of an array or a map, a tag, and a
+/// value that holds no others.
+pub data Event =
+  | StartItems
+  | EndItems
+  | StartFields
+  | EndFields
+  | Tag(U64)
+  | Value(Cbor)
+  derives Eq, Show
+
+// what an open part is: it ends after a count,
+// or with a break
+data Kind = | ArrayPart | MapPart | TagPart
+  derives Eq
+
+// `left` is -1 with no count, and `had` is how
+// many items have ended in it
+data Open = (kind: Kind, left: Int, had: Int)
+
+// what one step over the window has found
+data Unit =
+  | Scalar
+  | Opens(kind: Kind, count: Int, tag: U64)
+  | Ends
+  | Short
+
+// `base` is where the window starts in all the
+// bytes, and `seen` how far a text in parts
+// has been walked, from `at`
+data Window =
+  (b: Bytes, at: Int, base: Int, seen: Int,
+   last: Bool, limit: Int, open: List<Open>)
+
+fn tooLong(s: Window, from: Int): Never
+    | bad: ParseError =
+  wrong(s.base + from,
+    "an item is longer than {s.limit} bytes")
+
+// the number after the first byte at `i`, and
+// where it ends; -1 when not all of it is there
+fn head(s: Window, i: Int): (U64, Int)
+    | bad: ParseError =
+  if i >= s.b.size then return (0.toU64, -1)
+  let info = s.b[i].toInt & 31
+  if info < 24 then return (info.toU64, i + 1)
+  if info == 31 then return (0.toU64, i + 1)
+  if info > 27 then
+    wrong(s.base + i,
+      "a first byte that CBOR does not have")
+  let end = i + 1 + (1 << (info - 24))
+  if end > s.b.size then return (0.toU64, -1)
+  var n = 0
+  for j in i + 1..end
+    n = (n << 8) | s.b[j].toInt
+  (n.wrapU64, end)
+
+// where the text or bytes that start at `i`
+// with a count end, or -1
+fn runEnd(s: Window, i: Int): Int
+    | bad: ParseError =
+  let (n, from) = head(s, i)
+  if from < 0 then return -1
+  if n > s.limit.toU64 then tooLong(s, i)
+  let end = from + n.toInt
+  if end > s.b.size then -1 else end
+
+// where a text or bytes in parts that start at
+// `s.at` end, or -1. What was walked is not
+// walked again
+fn partsEnd(s: !Window): Int
+    | bad: ParseError =
+  let major = s.b[s.at].toInt >> 5
+  var i = s.at + larger(s.seen, 1)
+  loop
+    if i >= s.b.size then break
+    let first = s.b[i].toInt
+    if first == 0xFF then return i + 1
+    if first >> 5 != major or first & 31 == 31 then
+      wrong(s.base + i, "a part is of another kind")
+    let end = runEnd(s, i)
+    if end < 0 then break
+    i = end
+  s.seen = i - s.at
+  -1
+
+// where the string at `i` ends, or -1
+fn stringEnd(s: !Window, i: Int): Int
+    | bad: ParseError =
+  if s.b[i].toInt & 31 != 31 then return runEnd(s, i)
+  partsEnd(!s)
+
+// one step: what stands at `s.at`, and where it
+// ends
+fn step(s: !Window): (Unit, Int)
+    | bad: ParseError =
+  if s.at >= s.b.size then return (Short, 0)
+  let first = s.b[s.at].toInt
+  let major = first >> 5
+  let info = first & 31
+  if first == 0xFF then
+    closable(s)
+    return (Ends, s.at + 1)
+  if s.open.size >= maxDepth then
+    wrong(s.base + s.at, "nested too deep")
+  if major == 2 or major == 3 then
+    let end = stringEnd(!s, s.at)
+    return if end < 0 then (Short, 0)
+      else (Scalar, end)
+  let (n, end) = head(s, s.at)
+  if end < 0 then return (Short, 0)
+  match major
+    4 | 5 =>
+      let kind = if major == 4 then ArrayPart
+        else MapPart
+      if info == 31 then
+        return (Opens(kind, -1, 0.toU64), end)
+      // twice the count of a map must be an Int
+      if n > (1 << 61).toU64 then
+        wrong(s.base + s.at, "a count is too large")
+      let count = if major == 4 then n.toInt
+        else 2 * n.toInt
+      (Opens(kind, count, 0.toU64), end)
+    6 =>
+      if info == 31 then
+        wrong(s.base + s.at, "a tag with no number")
+      if n != 2.toU64 and n != 3.toU64 then
+        return (Opens(TagPart, 1, n), end)
+      // a large number: the tag and its bytes
+      // are one value
+      if end >= s.b.size then return (Short, 0)
+      if s.b[end].toInt >> 5 != 2 then
+        wrong(s.base + s.at,
+          "a large number is not in bytes")
+      let was = s.at
+      s.at = end
+      let after = stringEnd(!s, end)
+      s.at = was
+      if after < 0 then (Short, 0)
+      else (Scalar, after)
+    _ => (Scalar, end)
+
+// a mistake when a break may not stand here
+fn closable(s: Window) | bad: ParseError =
+  if not canClose(s.open) then
+    wrong(s.base + s.at, "a break with nothing to end")
+
+// an open part with no count, and in a map after
+// a value
+fn canClose(open: List<Open>): Bool =
+  if open.isEmpty then return false
+  let top = open[open.size - 1]
+  top.left < 0
+    and (top.kind != MapPart or top.had % 2 == 0)
+
+// reads on. The bytes before `keep` are not
+// needed, and are dropped when they are half of
+// the window or more
+fn fill(s: !Window, r: &Reader, keep: !Int)
+    | io: IoError
+    | bad: ParseError =
+  if s.b.size - keep > s.limit then tooLong(s, keep)
+  if keep * 2 >= s.b.size then
+    s.b = s.b[keep..]
+    s.base += keep
+    s.at -= keep
+    keep = 0
+  let part = r.read(65536)
+    on end =>
+      s.last = true
+      return
+  s.b = s.b + part
+
+// the value that the bytes from `from` to `to`
+// spell
+fn scalar(s: Window, from: Int, to: Int): Cbor
+    | bad: ParseError =
+  var i = 0
+  let part = s.b[from..to]
+  value(part, !i, s.open.size + 1)
+    on bad(e) =>
+      let said = match e
+        Invalid(m, at) =>
+          ParseError.Invalid(m, s.base + from + at)
+        Empty => ParseError.Empty
+      exit bad(said)
+
+// whether the parts around the item that ended
+// at `s.at` have ended too, the inner first
+fn ends(s: !Window): List<Kind> =
+  var done: List<Kind> = []
+  loop
+    if s.open.isEmpty then break
+    let i = s.open.size - 1
+    var top = s.open[i]
+    top = top with (had: top.had + 1)
+    if top.left > 0 then
+      top = top with (left: top.left - 1)
+    if top.left != 0 then
+      s.open[i] = top
+      break
+    s.open = s.open.take(i)
+    done .= push(top.kind)
+  done
+
+// takes one step into the state: the parts that
+// it opens or ends
+fn take(s: !Window, unit: Unit): List<Kind> =
+  match unit
+    Scalar => ends(!s)
+    Opens(kind, count, _) =>
+      s.open .= push(Open(kind, count, 0))
+      // an array or a map of no items has ended
+      if count != 0 then return []
+      s.open = s.open.take(s.open.size - 1)
+      [kind] + ends(!s)
+    Ends =>
+      let kind = s.open[s.open.size - 1].kind
+      s.open = s.open.take(s.open.size - 1)
+      [kind] + ends(!s)
+    Short => []
+
+/// Reads items that stand one after another, a
+/// CBOR sequence, from a reader as its bytes
+/// come. One item is held at a time.
+///
+/// @param(r) The reader, borrowed.
+/// @param(limit) The most bytes of one item.
+/// @exit(io) The reader failed.
+/// @exit(bad) The bytes are not CBOR, they end
+///   inside an item, or an item is longer than
+///   the limit. The error has the offset from
+///   the start.
+/// @needs(Yield) Gives each item.
+pub fn items(r: &Reader,
+             limit: PositiveInt = maxPart)
+    | io: IoError
+    | bad: ParseError
+    needs Yield<Cbor> =
+  var s = Window(b"", 0, 0, 0, false, limit, [])
+  // where the item that is being walked starts
+  var from = 0
+  loop
+    let (unit, end) = step(!s)
+    if unit is Short then
+      if s.last then
+        if from == s.b.size then return
+        endsEarly(s)
+      fill(!s, &r, !from)
+      continue
+    if end - from > s.limit then tooLong(s, from)
+    s.at = end
+    s.seen = 0
+    let _ = take(!s, unit)
+    if not s.open.isEmpty then continue
+    yield(scalar(s, from, end))
+    from = end
+
+fn endsEarly(s: Window): Never | bad: ParseError =
+  wrong(s.base + s.b.size, "the bytes end early")
+
+/// Reads the events of items from a reader as
+/// its bytes come, so that an array larger than
+/// the memory can be read. No tree is built,
+/// and only one number or text is held.
+///
+/// A map comes as `StartFields`, then each key
+/// and its value, then `EndFields`. A tag comes
+/// before the item that it is on. A key that is
+/// there twice is not looked for.
+///
+/// @param(r) The reader, borrowed.
+/// @param(limit) The most bytes of one number
+///   or text.
+/// @exit(io) The reader failed.
+/// @exit(bad) The bytes are not CBOR, they end
+///   inside an item, or a part is longer than
+///   the limit. The events before it have come
+///   by then.
+/// @needs(Yield) Gives each event.
+pub fn events(r: &Reader,
+              limit: PositiveInt = maxPart)
+    | io: IoError
+    | bad: ParseError
+    needs Yield<Event> =
+  var s = Window(b"", 0, 0, 0, false, limit, [])
+  loop
+    let (unit, end) = step(!s)
+    if unit is Short then
+      if s.last then
+        if s.at == s.b.size and s.open.isEmpty then
+          return
+        endsEarly(s)
+      var keep = s.at
+      fill(!s, &r, !keep)
+      continue
+    if end - s.at > s.limit then tooLong(s, s.at)
+    match unit
+      Scalar => yield(Value(scalar(s, s.at, end)))
+      Opens(kind, _, tag) =>
+        yield(match kind
+          ArrayPart => StartItems
+          MapPart => StartFields
+          TagPart => Tag(tag))
+      _ => ()
+    s.at = end
+    s.seen = 0
+    for kind in take(!s, unit)
+      match kind
+        ArrayPart => yield(EndItems)
+        MapPart => yield(EndFields)
+        TagPart => ()
