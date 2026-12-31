@@ -41,6 +41,11 @@
 # no compiler: the cases that need one (a
 # runner, a build that fails, a package) are
 # left out.
+# On macOS a case `// linux: only` is left out. On
+# Windows (the bash of Git, with the sndl tool) so
+# are these and `// unix: only`, the cases of
+# windows.d/ run too, and windows.txt has what
+# differs there on purpose.
 # Each failure is listed with its first lines.
 # Ends with the totals. Run from the root.
 M=${MACHINE:-out/p6/machine}
@@ -48,7 +53,35 @@ RUNNER=${RUNNER:-}
 LIMIT=${LIMIT:-20}
 export SNDL_RUNNER="$RUNNER"
 X=compiler/machine/tests/native.d
-tmp=$(mktemp -d)
+sys=$(uname -s)
+case "$sys" in
+  MINGW* | MSYS*) win=1 exe=.exe ;;
+  *) win="" exe="" ;;
+esac
+# `timeout` is of GNU, which macOS has not got
+limited() {
+  if command -v timeout > /dev/null; then timeout "$@"
+  else perl -e 'alarm shift; exec @ARGV' "$@"; fi
+}
+# a line of windows.txt: its value, or ""
+override() {
+  [ -n "$win" ] || return 0
+  # windows.txt is written for a machine with no
+  # `sh`, and the bash of Git brings one
+  [ "$1 $2" != "hostfs stdout" ] || return 0
+  sed -n "s#^$1 $2 \(.*\)\$#\1#p" $X/windows.txt | head -1
+}
+# a program of Windows ends its lines with both
+plain() {
+  [ -z "$win" ] || { tr -d '\r' < "$1" > "$1.lf" && mv "$1.lf" "$1"; }
+}
+if [ -n "$win" ]; then
+  # a folder by a name that Windows takes too
+  mkdir -p out
+  tmp=$(mktemp -d out/native.XXXXXX)
+else
+  tmp=$(mktemp -d)
+fi
 total=0; passed=0; failed=0; nobuild=0; leaky=0
 only="$*"
 pick() {
@@ -56,11 +89,14 @@ pick() {
   for w in $only; do [ "$w" = "$1" ] && return 0; done
   return 1
 }
-for f in $X/*.sndl; do
+# shellcheck disable=SC2086
+for f in $X/*.sndl ${win:+$X/windows.d/*.sndl}; do
   name=$(basename "$f" .sndl)
   pick "$name" || continue
-  case "$TARGET" in
-    macos*) grep -q '^// linux: only$' "$f" && continue ;;
+  case "${TARGET:-$sys}" in
+    macos* | Darwin) grep -q '^// linux: only$' "$f" && continue ;;
+    windows* | MINGW* | MSYS*)
+      grep -qE '^// (linux|unix): only$' "$f" && continue ;;
   esac
   # what only this back end has, as the turns of 10 ms
   case "$TARGET" in
@@ -85,17 +121,32 @@ for f in $X/*.sndl; do
   # qemu keeps a large space of its own
   [ -n "$RUNNER" ] && mem=unlimited
   # macOS caps no address space
-  [ "$(uname -s)" = Darwin ] && mem=unlimited
+  [ "$sys" = Darwin ] && mem=unlimited
+  [ -n "$win" ] && mem=unlimited
   topts="${TARGET:+--target $TARGET}"
   case "$(basename "$M")" in
     sndl*) case "$envs" in
-      *SNDL_LIBC=glibc*) case "${TARGET:-linux-x64}" in
-        # only Linux has a choice of C library
-        linux*) topts="--target ${TARGET:-linux-x64}-glibc" ;;
-      esac ;;
+      *SNDL_LIBC=glibc*)
+        # only Linux has a choice of C library, and a
+        # build for no target takes this machine's
+        case "$(uname -m)" in
+          aarch64) host=linux-arm64 ;;
+          *) host=linux-x64 ;;
+        esac
+        [ "$sys" = Linux ] || host=""
+        case "${TARGET:-$host}" in
+          linux*) topts="--target ${TARGET:-$host}-glibc" ;;
+        esac ;;
     esac ;;
   esac
   [ -z "$code" ] && code=0
+  wcode=$(override "$name" exit)
+  [ -z "$wcode" ] || code=$wcode
+  # the shell gives 8 bits of an exit code there
+  [ -z "$win" ] || code=$((code % 256))
+  beside=$(sed -n 's#^// beside: \(.*\)$#\1#p' "$f" | head -1)
+  [ -z "$win" ] || [ -z "$beside" ] ||
+    printf '@echo planted\r\n' > "$tmp/$beside"
   ok=1
   if [ "$runner" -gt 0 ]; then
     # shellcheck disable=SC2086
@@ -103,27 +154,31 @@ for f in $X/*.sndl; do
       2> "$tmp/err0"
     got=$?
   elif [ "$fails" -gt 0 ]; then
-    env $envs $M build $topts -o "$tmp/prog" "$f" > "$tmp/out" 2> "$tmp/err0"
+    env $envs $M build $topts -o "$tmp/prog$exe" "$f" > "$tmp/out" 2> "$tmp/err0"
     got=$?
     code=1
     : > "$tmp/out"
   else
-    if [ -n "$PROGS" ]; then cp "$PROGS/$name" "$tmp/prog"
-    elif ! env $envs $M build $topts -o "$tmp/prog" "$f" > "$tmp/bout" 2> "$tmp/berr"; then
+    if [ -n "$PROGS" ]; then cp "$PROGS/$name" "$tmp/prog$exe"
+    elif ! env $envs $M build $topts -o "$tmp/prog$exe" "$f" > "$tmp/bout" 2> "$tmp/berr"; then
       echo "$name: does not build"
       head -5 "$tmp/berr" | sed 's/^/    /'
       failed=$((failed + 1)); nobuild=$((nobuild + 1))
       continue
     fi
-    [ -n "$KEEP" ] && mkdir -p "$KEEP" && cp "$tmp/prog" "$KEEP/$name"
+    [ -n "$KEEP" ] && mkdir -p "$KEEP" && cp "$tmp/prog$exe" "$KEEP/$name"
     input=/dev/null
     [ -f "$base.in" ] && input="$base.in"
     # shellcheck disable=SC2086
     (ulimit -v $mem
-      env SNDL_LIVE=1 $envs timeout $LIMIT $RUNNER "$tmp/prog" $args) \
+      # shellcheck disable=SC2163
+      export SNDL_LIVE=1 $envs
+      limited $LIMIT $RUNNER "$tmp/prog$exe" $args) \
       < "$input" > "$tmp/out" 2> "$tmp/err0"
     got=$?
   fi
+  plain "$tmp/out"
+  plain "$tmp/err0"
   grep -v '^live objects: ' "$tmp/err0" > "$tmp/err"
   # the program's own count: the first line
   # (`test` adds the machine's own after it)
@@ -139,6 +194,8 @@ for f in $X/*.sndl; do
     echo "$name: exit $got, not $code"
     ok=0
   fi
+  wout=$(override "$name" stdout)
+  [ -z "$wout" ] || expout="$X/$wout"
   if [ -f "$expout" ]; then
     if ! cmp -s "$tmp/out" "$expout"; then
       echo "$name: stdout differs"
@@ -150,12 +207,21 @@ for f in $X/*.sndl; do
     ok=0
   fi
   experr="$base.err"
-  if [ -f "$experr" ]; then
+  werr=$(override "$name" stderr)
+  case "$werr" in
+    "") ;;
+    none) experr="" ;;
+    *) experr="$X/$werr" ;;
+  esac
+  if [ -n "$experr" ] && [ -f "$experr" ]; then
     # how many calls fit in the stack's cap moves
-    # with the size of the system's pages
-    if [ -n "$TARGET" ]; then
-      sed -i 's/and [0-9]* more calls/and N more calls/' "$tmp/err"
-      sed 's/and [0-9]* more calls/and N more calls/' "$experr" > "$tmp/xerr"
+    # with the system and the size of its pages
+    if [ -n "$TARGET" ] || [ "$sys" != Linux ] || [ "$(uname -m)" != x86_64 ]
+    then
+      calls='s/and [0-9]* more calls/and N more calls/'
+      sed "$calls" "$tmp/err" > "$tmp/xgot"
+      mv "$tmp/xgot" "$tmp/err"
+      sed "$calls" "$experr" > "$tmp/xerr"
       experr="$tmp/xerr"
     fi
     if ! cmp -s "$tmp/err" "$experr"; then
@@ -189,7 +255,7 @@ for d in $X/*.pkg; do
     # must not build; the first message names
     # the same place as the expected one
     want=$(head -1 "$d/expected.err" | cut -d' ' -f1)
-    if ! $M build ${TARGET:+--target $TARGET} -o "$tmp/prog" "$d" > /dev/null 2> "$tmp/berr" \
+    if ! $M build ${TARGET:+--target $TARGET} -o "$tmp/prog$exe" "$d" > /dev/null 2> "$tmp/berr" \
       && grep -qF "$want" "$tmp/berr"
     then passed=$((passed + 1))
     else
@@ -199,8 +265,9 @@ for d in $X/*.pkg; do
     fi
     continue
   fi
-  if $M build ${TARGET:+--target $TARGET} -o "$tmp/prog" "$d" > /dev/null 2> "$tmp/berr" \
-    && timeout $LIMIT $RUNNER "$tmp/prog" > "$tmp/out" 2> "$tmp/err" \
+  if $M build ${TARGET:+--target $TARGET} -o "$tmp/prog$exe" "$d" > /dev/null 2> "$tmp/berr" \
+    && limited $LIMIT $RUNNER "$tmp/prog$exe" > "$tmp/out" 2> "$tmp/err" \
+    && plain "$tmp/out" && plain "$tmp/err" \
     && cmp -s "$tmp/out" "$d/expected.out" && [ ! -s "$tmp/err" ]
   then passed=$((passed + 1))
   else
