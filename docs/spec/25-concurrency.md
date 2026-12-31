@@ -172,9 +172,19 @@ scope s
 - `ch.close()` ends the channel. Items already sent can still be received.
 - `for x in ch.drain()` receives until the channel is closed and empty. `drain` is a generator.
 - Sending to a closed channel takes the exit `closed`. So does `receive` on a channel that is closed and empty.
+- **An item may be unique.** `send` moves it, so the sender cannot use it after, and `receive` gives it to one task. The channel stays plain, whatever it carries. A pinned item is refused, since it would leave its task.
+- `ch.trySend(x)` does not wait, and takes a plain item only: a unique one would be lost when it is not sent. A `select` with `sleep(0.sec)` as its last arm does the same and keeps the item.
 - There is no separate sender and receiver. The pair would say more in the types, and costs more to write.
 - A spawned block must handle its own exits. An exit that could leave it is a compile error.
 - A bug in a spawned task ends its scope. The other tasks are canceled, and the bug is raised in the body of the scope where it stands or waits, so it leaves the scope.
+
+```
+let ch = channel<Counter>(4)
+scope s
+  s.spawn { ch.send(counter()) orelse () }
+  let c = ch.receive() orelse return
+  c.next()
+```
 
 **`select` waits for one of several channel operations** and does exactly one of them. The others never happen.
 
