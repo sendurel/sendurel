@@ -1,6 +1,6 @@
 # x64
 
-The instructions of x86-64 and their bytes. The back end builds a function as a list of items, and `assemble` gives its bytes, its relocations and the offset of each item. One table of forms drives the encoder and a small disassembler. It uses no other library of the compiler.
+The instructions of x86-64 and their bytes. The back end builds a function as a list of items, and `assemble` gives its bytes, its relocations and the offset of each item. One table of forms drives the encoder and a small disassembler. It uses `sndl/asmtext` alone, to read text.
 
 ```
 import sndl/x64
@@ -65,7 +65,7 @@ encodeRelocs(i: Insn)
     : (Bytes, List<Reloc>) | bad: Str
 ```
 
-- An item is an instruction, `ILabel(n)`, which puts label `n` here, or `IAlign(n)`, which pads with no-ops to a multiple of `n`. The no-ops are those of llvm-mc.
+- An item is an instruction, `ILabel(n)`, which puts label `n` here, or `IAlign(n)`, which pads with no-ops to a multiple of `n`, or `IBytes(b)`, bytes as they are. The no-ops are those of llvm-mc.
 - A jump to a label is short when it can be. Every jump starts short; one that cannot reach grows, until none grows. The same items give the same bytes.
 - `Code` has the bytes, the relocations, the offset of each label, -1 when not defined, and the offset of each item.
 - `JmpRow` jumps into the row of `RowEnt` right after it, by the number in rax: 0 is the first. A `RowEnt` is a jump to a label that is always 5 bytes. `JmpRow` writes rax, r11 and the flags.
@@ -86,11 +86,35 @@ disassemble(b: Bytes): List<Str>
 - `disassemble` writes one line per instruction, as `llvm-mc --disassemble` does: a jump shows its distance, and memory at `rip` its displacement. A byte that starts no instruction gives `(bad)`.
 - `decodeWith` reads one instruction back as its form and operands.
 
+## Reading text
+
+```
+parse(text: Str, names: Map<Str, Str>)
+    : List<Item> | bad: Str
+```
+
+`parse` gives the items of a text in the syntax that `insnText` writes. An instruction of the table can be written, and no other: the rest is bad, with its line.
+
+```
+  xor eax, eax
+1:
+  add rax, [rdi + rcx*8]  // the sum
+  sub rcx, 1
+  jnz 1b
+  ret
+```
+
+- A label is a number, `1:`, and a jump goes to `1b` or `1f`. `sndl/asmtext` reads the lines, the labels, the numbers and the directives `.byte` and `.balign`.
+- Memory says its size only where the registers do not: `add dword ptr [rdi], 1`.
+- `names` has the operands of the block, each with its symbol: `lea rax, [rip + {k}]` gives the address of `k`.
+- `jz` is `je`, `jc` is `jb`, and so on. `shl rax` is a shift by 1.
+
 ## Checks
 
 `compiler/x64/scripts/check-encode.sh`, from the root, builds the tool of the library and:
 
 - encodes a corpus made from every form of the table, over every register, width and kind of memory, and wants the text and the bytes llvm-mc gives;
+- reads each text again and wants the same bytes;
 - disassembles each and wants the text of `llvm-mc --disassemble`, and the form read back to give the same bytes;
 - assembles whole functions with labels, alignment and relocations, and wants the bytes and relocations of llvm-mc's object.
 
