@@ -246,7 +246,7 @@ sndl add ext/events
 
 `sndl add` writes a line into the `package.toml` of the working folder, keeps its comments, and prints the line. It finds the package first and updates the lockfile, so a line that does not work is not written.
 
-- `--git` takes an address, and `--tag` or `--rev` what to build. With neither, it takes the tag of the highest version, as `v1.2.0` or `1.2.0`.
+- `--git` takes an address, and `--tag` or `--rev` what to build. With neither, it takes the tag of the highest version, as `v1.2.0` or `1.2.0`. A pre-release, as `v2.0.0-rc.1`, is taken only when no tag is a release.
 - `--path` takes a folder, relative to the working folder.
 - `--url` takes the path of an archive, relative to the working folder. It pins the hash of the archive, also when another was pinned before. An address of the web is not supported yet.
 - A name of the group `ext` with neither is an extended package that came with the toolchain. Its line is a version alone, the first two numbers of the one that is there.

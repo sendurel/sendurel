@@ -333,4 +333,52 @@ expect "add by a tag" \
 expect "a tag is built" "long 2.0" "$("$SNDL" run 2> log)"
 has "the tag is pinned at the commit" "$(cat package.lock)" \
   "commit = \"$L2\""
+# versions by Semantic Versioning: two pre-releases
+# and a build in the tags, and a package that has the
+# version of its workspace
+git init -q "$D/sem"
+printf 'members = ["libs/*"]\n[package]\nversion = "1.0.0"\n' \
+  > "$D/sem/workspace.toml"
+package "$D/sem/libs/sem" acme/sem library workspace
+mkdir -p "$D/sem/libs/sem/src/sem"
+echo 'pub let name: Str = "sem"' > "$D/sem/libs/sem/src/sem/sem.sndl"
+for v in 2.0.0-rc.2 2.0.0-rc.10+build.5 1.0.0; do
+  sed -i "s/^version = .*/version = \"$v\"/" "$D/sem/workspace.toml"
+  commit "$D/sem" "$v"
+  git -C "$D/sem" tag "v$v"
+done
+package "$D/sems" acme/sems app 0.1.0-dev+local
+mkdir -p "$D/sems/src/sems"
+printf 'import acme/sem\n\nfn main() = print(sem.name)\n' \
+  > "$D/sems/src/sems/main.sndl"
+cd "$D/sems" || exit 1
+expect "add takes a release before a higher pre-release" \
+  "acme/sem = { git = \"$U/sem\", tag = \"v1.0.0\" }" \
+  "$("$SNDL" add --git "$U/sem" 2> log)"
+has "the version is the workspace's" "$(cat package.lock)" 'version = "1.0.0"'
+"$SNDL" add acme/sem --tag v2.0.0-rc.10+build.5 --version 2.0 > log 2>&1
+expect "a line of 2.0 and a pre-release: refused" 1 $?
+has "and says why" "$(cat log)" "names one, as \`2.0.0-rc.10\`"
+expect "a line that names a pre-release takes a later one" \
+  "acme/sem = { git = \"$U/sem\", tag = \"v2.0.0-rc.10+build.5\", version = \"2.0.0-rc.2\" }" \
+  "$("$SNDL" add acme/sem --tag v2.0.0-rc.10+build.5 \
+    --version 2.0.0-rc.2 2> log)"
+has "the lockfile has the whole version" "$(cat package.lock)" \
+  'version = "2.0.0-rc.10+build.5"'
+expect "it is built" "sem" "$("$SNDL" run 2> log)"
+"$SNDL" check --locked --offline > log 2>&1
+expect "and the lockfile is read again" 0 $?
+git -C "$D/sem" tag -d v1.0.0 > /dev/null
+expect "with no release, add takes the highest pre-release" \
+  "acme/sem = { git = \"$U/sem\", tag = \"v2.0.0-rc.10+build.5\" }" \
+  "$(rm package.lock; package . acme/sems app 0.1.0
+    "$SNDL" add --git "$U/sem" 2> log)"
+package "$D/alone" acme/alone app workspace
+mkdir -p "$D/alone/src/alone"
+echo 'fn main() = ()' > "$D/alone/src/alone/main.sndl"
+cd "$D/alone" || exit 1
+"$SNDL" check > "$D/log" 2>&1
+expect "the version of no workspace: refused" 1 $?
+has "and says so" "$(cat "$D/log")" 'gives a `version` under [package]'
+
 exit $bad

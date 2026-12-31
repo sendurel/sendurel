@@ -10,6 +10,7 @@
 # writes the THIRD-PARTY-NOTICES at the root of the
 # repository, or fails when it is not up to date.
 import os
+import re
 import shutil
 import sys
 
@@ -27,11 +28,24 @@ def copy_package(src, dst):
         for f in files:
             if not f.startswith("."):
                 shutil.copyfile(os.path.join(root, f), os.path.join(at, f))
+    own_version(os.path.join(dst, "package.toml"))
 
 
 def text(path):
     with open(path, encoding="utf-8") as f:
         return f.read().replace("\r\n", "\n").rstrip() + "\n"
+
+
+# an archive has no workspace.toml, so a package that
+# takes the version from there gets it written out
+def own_version(toml):
+    line = re.compile(r'^(version *= *)"workspace"$', re.M)
+    old = text(toml)
+    if line.search(old):
+        shared = re.search(r'^version *= *"(.+)"$', text("workspace.toml"), re.M)
+        if not shared:
+            sys.exit("stage: workspace.toml has no version for " + toml)
+        write(toml, line.sub(r'\g<1>"%s"' % shared[1], old))
 
 
 packages = sorted(p for p in os.listdir("std")

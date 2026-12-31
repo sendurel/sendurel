@@ -15,6 +15,9 @@
 #    gets the name and the version alone.
 # 6. `import ext/<name> { * }` takes the names of
 #    the extra's prelude.
+# 7. An extra has the version of the workspace of
+#    the toolchain's checkout. While that is a
+#    pre-release, `sndl add` names it whole.
 # SNDL=path names the tool (default
 # out/p9/sndl). Run from the root.
 S=$(realpath "${SNDL:-out/p9/sndl}")
@@ -174,6 +177,30 @@ P
 "$S" build > "$tmp/log" 2>&1 || cat "$tmp/log"
 expect "an import with a star takes the prelude of an extended package" "Hello, Bye" \
   "$(out/bin/app 2>&1)"
+
+# 7
+printf 'members = ["ext/*"]\n[package]\nversion = "0.2.0-dev+7"\n' \
+  > "$tmp/one/workspace.toml"
+sed -i 's/^version = .*/version = "workspace"/' "$tmp"/one/ext/*/package.toml
+sed -i 's/"0\.1"/"0.2"/' "$tmp/one/ext/greet/package.toml"
+app "$tmp/g" ''
+cd "$tmp/g" || exit 1
+"$S" add ext/greet > "$tmp/log" 2>&1
+has "sndl add writes the two numbers of a pre-release" \
+  '"ext/greet" = "0.2"' package.toml
+"$S" build > "$tmp/log" 2>&1 || cat "$tmp/log"
+expect "the program builds with it" "Hello, ext" "$(out/bin/app 2>&1)"
+has "the notice has the workspace's version" "ext/greet 0.2.0-dev+7" \
+  out/bin/app.notices.txt
+line() { # <version> <what> <text>
+  sed -i "s/^\"ext\/greet\" = .*/\"ext\/greet\" = \"$1\"/" package.toml
+  "$S" check > "$tmp/log" 2>&1
+  has "$2" "$3" "$tmp/log"
+}
+line 0.2.0-dev "a line may name the pre-release" "check: 0 errors"
+line 0.2.0-rc.1 "a line for a later pre-release" "the one found is 0.2.0-dev+7"
+line 0.2.1 "a line for a later release" "the one found is 0.2.0-dev+7"
+line 0.1 "a line for an earlier one" "the one found is 0.2.0-dev+7"
 
 [ $bad = 0 ] && echo "check-ext: all passed"
 exit $bad
