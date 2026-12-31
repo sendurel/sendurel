@@ -443,7 +443,7 @@ The page is that of the reference.
 | R12 | a need of a given that is an effect, names another type variable, or is not smaller than the head | [Givens][giv] |
 | R13 | two givens that match one type | [Givens][giv] |
 | R14 | a given of an interface that requires another, with no given of that one | [Givens][giv] |
-| R15 | a function with the name of a field, an observation or an operation that its first parameter's type has | [Modules][mod] |
+| R15 | a function with the name of a field, an observation or an operation that its first parameter's type has; not a public one for an opaque type of its own module, whose fields a caller does not see | [Modules][mod] |
 | R16 | a `var` of a module, or a `pub` value that writes no type | [Modules][mod] |
 | R17 | an annotation that is not declared or not imported, that stands in the wrong place, that has wrong arguments or names in them that nothing declares, or that has none and stands twice on one declaration | [Compile time][ct] |
 | R18 | `@multishot` on anything but an operation of an effect | [Saved continuations][saved] |

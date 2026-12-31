@@ -648,6 +648,7 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 | Id | File | What it shows |
 | --- | --- | --- |
 | T-965 | `default_effect/` | The effects of a default are the caller's, also from another module |
+| T-2101 | `function_named_as_field/` | A public function with the name of a field of its opaque type |
 | T-1327 | `import_generic/` | An import of a generic function beside one of the same name for a particular type |
 | T-114 | `imports/` | A package of three modules that uses each import form and a module-level value |
 | T-277 | `module_files/` | A module is a directory: its files share one scope, and each file has its own imports |
