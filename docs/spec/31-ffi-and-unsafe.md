@@ -37,7 +37,7 @@ let c = unsafe crc32(0, a.ptr, 16)
 - These need it: a call of a foreign function, a call through a `Ptr`, `bindLate`, `Kept.at`, `Kept.release`, `a.ptr`, the functions `load`, `store`, `offset`, `cast`, `field` and `Ptr.at`, `Bytes.fromPtr`, `Str.fromCStr`, and `Library.open` of `std/os`. Without it the call is an error.
 - One `unsafe` covers its whole operand: the call, its receiver and its arguments.
 - It is not a reserved word: it is the prefix only where an operand follows it on its line, and elsewhere it is a name.
-- `unsafe` needs a grant in the build manifest, and so does a function of an `extern`. The grants are the trace of foreign code through the tree of dependencies. [Packages](../toolchain/03-packages.md) has them.
+- `unsafe` needs a grant in the build manifest, and so does a function of an `extern`, in C or in assembly. The grants are the trace of foreign code through the tree of dependencies. [Packages](../toolchain/03-packages.md) has them.
 
 ## What a declaration holds
 
@@ -389,6 +389,87 @@ unsafe onEvent(event, k.ptr)
 - While a value is kept, a program whose tasks all wait goes on waiting: C may call a function that wakes one.
 
 Where C passes no pointer back, the function has only what a module holds.
+
+## A function in assembly
+
+A function of an `extern` may have its body in assembly. The body is one `asm(...)`, and its text is the whole routine.
+
+```
+@when(build.target.arch == X64)
+extern "sysv64"
+  fn addOne(x: I64): I64 =
+    asm(r"""
+      lea rax, [rdi + 1]
+      ret
+      """)
+
+@when(build.target.arch == Arm64)
+extern "C"
+  fn addOne(x: I64): I64 =
+    asm(r"""
+      add x0, x0, 1
+      ret
+      """)
+
+let n = unsafe addOne(41)
+```
+
+- **The convention is the one after `extern`.** The arguments come in its registers, the result goes back in its register, and the text ends each way out with `ret`. `"C"` is the convention of the target. On x86-64 `"sysv64"` is that of Linux on every system, so that one text serves Windows too.
+- **Numbers, `Bool` and `Ptr<T>`** cross, each in a register. An `Int` does not, as in any `extern`: write `I64`. Those past the registers of the convention are on the stack, where it puts them.
+- **A call needs `unsafe`,** and a package that others depend on needs the grant `asm` for the function.
+- `lib`, `late` and `blocking` do not stand on such a block, nor `@symbol` or `@inline` on the function.
+- **Only native code runs it.** The interpreter and compile time stop at the call with a bug that names the function.
+
+**The text** is any `Str` known at compile time: a literal, a call of a function that builds it, or `embed("sum.s")`. It has the syntax of Intel on x86-64 and that of ARM on ARM64.
+
+```
+extern "sysv64"
+  // the sum of the n words at p
+  fn sum(p: Ptr<I64>, n: I64): I64 =
+    asm(r"""
+      xor eax, eax
+      1:
+      test rsi, rsi
+      je 2f
+      add rax, [rdi]
+      add rdi, 8
+      sub rsi, 1
+      jmp 1b
+      2:
+      ret
+      """)
+```
+
+- One instruction stands on a line, and `//` begins a comment.
+- A label is a number. `1b` is the last `1:` before, and `1f` the next one.
+- `.byte` puts bytes in place, for an instruction that the assembler does not know. `.balign n` goes on at a multiple of `n`.
+- An instruction the assembler does not know is a compile error with its line.
+
+**A table** is a named argument after the text. It is a `Bytes`, or a `List` of whole numbers of one type, and it starts at a multiple of 64 bytes. The text has its address as `{name}`. In a literal that is not raw, the brace is written `\{`.
+
+```
+let squares: List<U32> = [0, 1, 4, 9]
+
+extern "sysv64"
+  fn square(i: I64): U32 =
+    asm(r"""
+      lea rax, [rip + {t}]
+      mov eax, dword ptr [rax + rdi*4]
+      ret
+      """, t: table(squares))
+```
+
+On ARM64 two instructions read the address: `adrp x3, {t}`, then `add x3, x3, :lo12:{t}`.
+
+**What the compiler checks.** The assembler knows what each instruction changes. These are compile errors:
+
+- a register that the convention keeps is changed and not stored before, or not loaded again before a `ret`. On ARM64 `x18` is never changed;
+- the stack at a `ret` is not where it was, or the text uses more than 4,096 bytes of it;
+- memory below the stack pointer is used;
+- the text calls something, or jumps out of itself;
+- the text does not end at a `ret` or a jump.
+
+What the text does with memory is not checked. That is what the `unsafe` at the call says.
 
 ## Tasks and threads
 
