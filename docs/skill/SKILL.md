@@ -209,7 +209,7 @@ A test file imports what it tests. It sees only `pub` names. `expectBug { xs[9] 
 - Do not write `Result` and `?` for a failure. Write an exit.
 - Do not add a lifetime, a `mut` or a `&` to a signature unless the page of borrowing says so (`docs/spec/22-state-and-borrowing.md`).
 - List a library's modules under `exports` in its `package.toml`. Another package can import no other.
-- Do not invent a package. The packages are the folders of `std/`: core, archive, cli, collections, compress, configuration, crypto, csv, encoding, fs, graphs, http, io, json, log, math, net, numerics, os, random, search, stats, sync, terminal, test, text, time, toml, uuid, xml and yaml. `net` has addresses and URIs and `http` has headers: there are no sockets, no client and no server. There is no `db`.
+- Do not invent a package. The packages are the folders of `std/`: core, archive, cli, collections, compress, configuration, crypto, csv, encoding, fs, graphs, http, io, json, log, math, net, numerics, os, random, search, semver, stats, sync, terminal, test, text, time, toml, uuid, xml and yaml. `net` has addresses and URIs and `http` has headers: there are no sockets, no client and no server. There is no `db`.
 - Do not import a case alone. `NotFound` comes with `import std/io { IoError }`, and `open` with `import std/fs { Fs }`.
 - Do not write `note "..."` after a call. It is a warning: its text is never shown.
 - Do not trust a long example from memory. Check it with `sndl check`.

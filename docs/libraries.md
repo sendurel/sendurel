@@ -33,6 +33,7 @@ import std/json
 | [os](../std/os/README.md) | Arguments, the environment, processes, the standard streams |
 | [random](../std/random/README.md) | Random numbers behind an effect |
 | [search](../std/search/README.md) | Search as an effect: first, all, by depth, by breadth, cheapest first |
+| [semver](../std/semver/README.md) | Versions by Semantic Versioning: reading, order, compatible ranges |
 | [stats](../std/stats/README.md) | Mean, variance, median, quantiles, correlation |
 | [sync](../std/sync/README.md) | Channels, latches, locks, semaphores, atomic values, work in parallel |
 | [terminal](../std/terminal/README.md) | Color, keys, the mouse and the whole screen of a terminal, and a terminal in memory |
