@@ -141,6 +141,7 @@ pub fn kind(t: Toml): Str
 - Each reader gives the value when it is of its kind, and takes the exit `none` when it is not. `float` reads a `Whole` too.
 - `doc["key"]` reads a field of a table, and `doc[2]` an item of a list. Both take `none` for a key or a place that is not there.
 - `doc with ["key": v]` stores a field, and is a `bug` on a value that is not a table.
+- `doc with ["a": ["b": v]]` goes into the part under `"a"` and keeps the rest of it. It is a `bug` when `"a"` is not there.
 - `kind` names the kind of a value, for a message.
 
 ```
