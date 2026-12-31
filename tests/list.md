@@ -1064,6 +1064,8 @@ Each breaks one rule, which its text names.
 | T-1621 | `finish_close_by_name/` | Only the module of a type marked `@finish` calls its `close` by name |
 | T-1617 | `finish_forgotten.sndl` | A value that must be finished is finished on each normal way |
 | T-1618 | `finish_generic.sndl` | A `pinned T` may stand for a value that must be finished, so a generic function passes it on |
+| T-1619 | `finish_holder.sndl` | What holds a value that must be finished is marked `@finish` too, and so is a resource type only |
+| T-1620 | `finish_plain_type.sndl` | `@finish` marks a resource type |
 | T-990 | `fn_items_untyped.sndl` | A list with no type written, of functions that need an effect |
 | T-973 | `fn_of_if_untyped.sndl` | A `let` with no type written, whose value is an `if` of two functions, one with an exit |
 | T-989 | `fn_types_in_list.sndl` | A list of functions that need an effect, given where a list of functions with none is expected |
