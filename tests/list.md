@@ -87,6 +87,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-261 | `as_pattern.sndl` | A pattern that binds a whole value and its parts with `as` |
 | T-811 | `bare_return_clause.sndl` | A clause on the line after `on a => return`, with no value |
 | T-049 | `break_continue.sndl` | Break and continue in nested loops |
+| T-1410 | `bug_trace.sndl` | The trace of a `Bug`: a `Site` for each open call, the innermost first |
 | T-621 | `case_fields.sndl` | Fields of a case named in a pattern, in any order |
 | T-052 | `collecting.sndl` | ToList, toMap and toSet blocks |
 | T-765 | `counting_loops.sndl` | A range written in its loop, at the ends of its type |
