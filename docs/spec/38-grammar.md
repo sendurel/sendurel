@@ -289,6 +289,7 @@ prim    = ["resource"] named
         | "{" [type] {exit} [needs] "}"
         | "[" type "]"
         | "&" "[" type "]"
+        | "!" "[" type "]"
         | "&" prim
         | "!" prim
         | ".." Cap
@@ -327,6 +328,7 @@ alias Grid = Mat<A + 1, 2 * B>
 alias Speed = Qty<Unit(m: 1, s: -1)>
 alias Block = {Int | none needs Log}
 alias Bytes2 = &[U8]
+alias Window = ![U8]
 alias Percent = Int where 0 <= it <= 100
 ```
 

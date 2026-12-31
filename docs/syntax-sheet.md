@@ -541,8 +541,11 @@ let buf = Array<U8>(64)  // zeros
 buf[0] = 7               // no var needed
 let names = Array<Str>(3, fill: "")
 fn checksum(bytes: &[U8]): U32 = ...
-let header = &buf[0..16]
+fn sort(xs: ![Int]) = ...
+let header = &buf[0..16]   // reads
 let body   = &buf[16..]
+let win    = !buf[16..]    // stores
+sort(!nums[..n])           // the call says so
 
 fn pop<T>(xs: !List<T>): T | empty = ...
 

@@ -18,7 +18,7 @@ A small set of types is known to the compiler and implemented by intrinsics. Eve
 | `(A, B)` | Tuples. An element is read by position, as `p.0` and `p.1`, or with a pattern |
 | `A -> B` | Functions, with exits and effects as part of the type |
 | `{T}` | A suspended block |
-| `&T` and `&[T]` | A borrow, and a borrowed slice |
+| `&T`, `&[T]` and `![T]` | A borrow, a borrowed slice that reads, and one that stores |
 | `Array<T>` and `Array<T, N>` | Contiguous storage, sized at run time or in the type |
 | `Ptr<T>` | A raw pointer, usable only in `unsafe` code |
 
@@ -49,7 +49,7 @@ A small set of types is known to the compiler and implemented by intrinsics. Eve
 - A list literal builds an `Array` instead when the expected type is an array.
 - A type argument can be a value, as the size in `Array<T, N>`. A range is never a type argument.
 - `Array<T>` and `Array<T, N>` are two types, and one does not fit the other. A slice passes a sized array where the size is not known, with no copy. It goes one way only: a slice is not a `List`, an `Array` or `Bytes`, and `.toList` copies its items into a list.
-- So the functions of core for arrays take a slice, `&[T]`, which every array passes: `buf.size` and `buf.split(at: 1)` work on an `Array<U8, 4>`, an `Array<U8>` and a slice alike. An array of either form and a slice each have the givens of `Seq`, `Index` and `IndexStore`.
+- So the functions of core for arrays take a slice, which every array passes, `&[T]` where they read and `![T]` where they store: `buf.size` and `buf.split(at: 1)` work on an `Array<U8, 4>`, an `Array<U8>` and a slice alike. An array of either form and a slice each have the givens of `Seq`, `Index` and `IndexStore`.
 
 ```
 let buf: Array<U8, 4> = [1, 2, 3, 4]
