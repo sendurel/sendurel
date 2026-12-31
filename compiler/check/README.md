@@ -79,6 +79,7 @@ pub fn dependencyErrors(db: !Db,
     needs Fs
 pub fn buildErrors(db: !Db): List<Diag>
     needs Fs
+pub fn packageOf(db: Db, d: Diag): Str
 pub fn moduleBodies(db: !Db, m: Int)
     : List<CFileOut>
 pub fn renderDiag(db: Db, d: Diag): Str
@@ -92,10 +93,12 @@ pub fn renderDiag(db: Db, d: Diag): Str
   other file it loads the parse messages and a
   name declared twice (R01).
 - `dependencyModules` gives the modules of the
-  packages the unit depends on, without those of
-  `std/`, and `dependencyErrors` checks such
-  modules as the unit's own are and gives their
-  errors, no warnings. These stop a build too.
+  packages the unit depends on, those of `std/`
+  and core among them, and `dependencyErrors`
+  checks such modules as the unit's own are and
+  gives their errors, no warnings. These stop a
+  build too. `packageOf` names the package a
+  message is in.
 - `buildErrors` gives the errors of both, for a
   build that keeps no cache.
 - `moduleBodies` gives the checked bodies of a

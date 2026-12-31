@@ -218,7 +218,7 @@ The key of a module's forms is a hash of the compiler, the system, the manifests
 
 ## The dependencies
 
-An error of the checker in a dependency stops a build, as one in the unit's own files does. Its warnings are not shown, and a package of `std/` is not checked. The cache keeps an empty file for each module of a dependency that has no error:
+An error of the checker in a dependency stops a build, as one in the unit's own files does, and its message names the package. A package of `std/` is a dependency, and so is core. Warnings of a dependency are not shown. The cache keeps an empty file for each module of a dependency that has no error:
 
 ```
 <cache>/checked/<k0k1>/<key>

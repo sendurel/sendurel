@@ -136,13 +136,15 @@ cp "$W/main.kept" "$W/app/src/app/main.sndl"
 step "for glibc" 43 "--target linux-x64-glibc"
 step "for glibc, no change" 43 "--target linux-x64-glibc"
 # an error of the checker in util stops a build,
-# with the cache as with none, until it is gone
+# with the cache as with none, until it is gone,
+# and the message names the package
 cp "$W/util/src/util/util.sndl" "$W/util.kept"
 printf '\nfn wrong(): Int = "x"\n' >> "$W/util/src/util/util.sndl"
 for c in "" "" --no-cache; do
   cd "$W/app"
   if "$SNDL" build $c -o "$W/bad" > "$W/said" 2>&1 \
-      || ! grep -q 'util.sndl:.*\[B01\]' "$W/said"; then
+      || ! grep -q 'util.sndl:.*in the package `acme/util`.*\[B01\]' \
+        "$W/said"; then
     echo "an error in util: the build $c did not stop for it"
     fails=$((fails + 1))
   else
@@ -152,6 +154,27 @@ for c in "" "" --no-cache; do
 done
 cp "$W/util.kept" "$W/util/src/util/util.sndl"
 step "the error in util gone" 43
+# one in core, which every program reads, stops
+# `build`, `run` and `check` alike, and the message
+# names the package and the place
+L=$W/home/std/core/src/core/list/list.sndl
+cp "$L" "$W/list.kept"
+printf '\nfn wrong(): Int = "x"\n' >> "$L"
+for c in "build" "build --no-cache" run check; do
+  cd "$W/app"
+  # shellcheck disable=SC2086  # a command and its option
+  if "$SNDL" $c > "$W/said" 2>&1 \
+      || ! grep -q 'list.sndl:.*in the package `std/core`.*\[B01\]' \
+        "$W/said"; then
+    echo "an error in core: $c did not stop for it"
+    fails=$((fails + 1))
+  else
+    echo "an error in core: $c stopped"
+  fi
+  cd "$ROOT"
+done
+cp "$W/list.kept" "$L"
+step "the error in core gone" 43
 # pruning: the cache is summed at most once an
 # hour, so the mark of the last sum goes first
 rm -f "$W/cache/pruned"
