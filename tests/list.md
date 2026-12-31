@@ -315,6 +315,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | Id | File | What it shows |
 | --- | --- | --- |
 | T-924 | `alias_condition.sndl` | An alias with a condition is the type it names, and each call checks it |
+| T-1504 | `alias_needs.sndl` | An alias with a condition over a type parameter writes what the condition needs |
 | T-348 | `annotation_prefix.sndl` | Annotations of another module written through its prefix |
 | T-290 | `app_kind.sndl` | The case of `AppKind` is `ConsoleApp`, and `Console` is the effect |
 | T-1262 | `doc_examples.sndl` | `@example`: run, only compiled, and in the file's own comment |
@@ -547,6 +548,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1424 | `deep_givens.sndl` | A given for a type of many levels |
 | T-629 | `default_gives_back.sndl` | The default of a member that gives back, stores or boxes a value of the type variable, for a given, a given with needs and an object |
 | T-008 | `default_impl.sndl` | A default implementation, used once and replaced once |
+| T-1503 | `default_of_operation.sndl` | The default body of an operation, with a pair for its result and with needs of its own |
 | T-007 | `delegation.sndl` | An object that forwards all but one operation with ..inner |
 | T-310 | `derived_givens.sndl` | What a derived Eq, Ord and Show do, case by case |
 | T-271 | `derived_meaning.sndl` | What derived `Ord`, `Show` and `Codec` give for a record and for cases |
@@ -554,23 +556,27 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1346 | `exits_through_private.sndl` | A way out of a private function has its type, also where the file does not write the word for one |
 | T-1010 | `forward_types.sndl` | ..inner between two types: the observations both have |
 | T-662 | `given_open_exit.sndl` | A given whose operation writes an exit in the interface's rest, through a generic function |
+| T-1500 | `given_without_clause.sndl` | A given with nothing to write ends after its interface |
 | T-983 | `givens_inside.sndl` | A list, a tuple, an option, a set and a map compare, hash and show their items by the givens the program wrote |
 | T-1124 | `interface_value.sndl` | An operation called on a value of an interface type |
 | T-006 | `is_binding.sndl` | An is test that binds, in if and in while |
 | T-015 | `lazy_value.sndl` | A lazy block runs once, and only when read |
 | T-690 | `literal_default_type.sndl` | A number literal in a generic argument is an `Int`, also in a given and in the default of a parameter |
 | T-1340 | `literal_in_case.sndl` | A number inside a case takes its type from the parameter |
+| T-1502 | `literal_in_generic_code.sndl` | A literal is an argument where the parameter's type is open |
 | T-635 | `member_needs.sndl` | A clause uses a need that its member brings, `.text<U>(x: U): Str needs Show<U>`: of an object, of a given, with the needs around it |
 | T-634 | `member_type_vars.sndl` | A member with a type variable of its own |
 | T-1345 | `named_key_store.sndl` | `m[k] = v` on a map whose key type names a given |
 | T-1347 | `named_param_function.sndl` | A function that takes a `Str` takes the values of `Str by noCase` |
 | T-908 | `needs_of_interface.sndl` | What an interface needs reaches a function that has only its given |
 | T-1334 | `needs_through_two.sndl` | A need reached through two interfaces |
+| T-1501 | `needs_twice.sndl` | A need that two interfaces bring is one need |
 | T-993 | `number_keys.sndl` | The keys of a set or a map that are numbers written out stand in the order of their type |
 | T-276 | `numbered_cases.sndl` | Cases with a number: a backing type, `value`, `from` and a rest case |
 | T-1278 | `object_callback.sndl` | Objects with state behind a wrapper, and a tail that waits |
 | T-1352 | `open_case_argument.sndl` | A case that leaves a type open takes it from the parameter it is given to |
 | T-632 | `operator_needs.sndl` | The operators of the number types through a need: a generic function that takes `Add<T, T => T>` and the others, on each number type |
+| T-1505 | `own_name_of_an_operation.sndl` | A function may have the name of an operation whose interface the file does not import by name |
 | T-003 | `records.sndl` | A record built by position and by name, and its fields read |
 | T-012 | `self_forward_all.sndl` | ..inner as self beside plain ..inner on the same objects |
 | T-627 | `self_many_words.sndl` | An object that captures many values is passed another `self`, once and again |
@@ -908,8 +914,10 @@ Each breaks one rule, which its text names.
 | --- | --- | --- |
 | T-925 | `alias_condition.sndl` | A number written at a call does not hold for the condition of the parameter |
 | T-1114 | `alias_condition_effect.sndl` | The condition of an alias performs an effect |
+| T-1507 | `alias_condition_needs.sndl` | A public function with a parameter of an alias writes the need of its condition |
 | T-926 | `alias_condition_place.sndl` | An alias with a condition as the item of a list, where nothing checks it |
 | T-859 | `alias_fn_returned.sndl` | An alias names the type of a borrowed function, and it is given back |
+| T-1506 | `alias_needs_no_condition.sndl` | Only an alias with a condition writes what it needs |
 | T-1118 | `alias_of_itself.sndl` | An alias that names itself |
 | T-1146 | `alternatives_extra_name.sndl` | An alternative that binds a name the first one does not |
 | T-475 | `alternatives_names.sndl` | An alternative that does not bind a name of the first one |
@@ -939,6 +947,7 @@ Each breaks one rule, which its text names.
 | T-425 | `become_with_provider.sndl` | A `become` under a `with` installed in the same function |
 | T-424 | `become_with_use.sndl` | A `become` while a `use` is pending |
 | T-813 | `block_exit_no_rest.sndl` | A block that takes an exit, given to a parameter whose type names neither that exit nor a rest `..R`, called under a `handle` that keeps `resume` |
+| T-1508 | `bool_is_no_number.sndl` | `Bool` is no number |
 | T-1153 | `borrow_as_exit.sndl` | A borrow leaves as the value of an exit |
 | T-1363 | `borrow_holds_place.sndl` | The place of a borrow with a name gets no new value, does not move and is not passed in-out while the name is still used |
 | T-1154 | `borrow_in_kept.sndl` | A kept function captures a borrow |
