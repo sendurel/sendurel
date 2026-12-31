@@ -122,6 +122,8 @@ fn main() =
 - A `Task` that is handed out of the block of its scope is not closed there, and the scope waits for the task to end.
 - The block is a kept function that captures what `spawn` may capture: no resource and no borrow. What several services use is a provider that owns the resource, as `Db` above, a channel or a `Shared`. An exit may not leave the block.
 
+The package `std/service` has services with a name, a timer that repeats, restarts, and a limit on the time their cleanups take.
+
 **Tasks and channels** are scoped. A task cannot outlive the `scope` that spawned it. A `scope` that ends normally waits for its tasks first.
 
 ```
