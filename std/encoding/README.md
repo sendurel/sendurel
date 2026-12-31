@@ -180,6 +180,14 @@ urlEncode("á")      // "%C3%A1"
 urlDecode("100%")   // takes bad
 ```
 
+## A float as Python writes it
+
+```
+pub fn pythonFloat(x: Float): Str
+```
+
+`pythonFloat`, of `std/encoding.text`, gives the shortest text of a float in the form of Python's `repr`: `2.0`, `1e+20`, `1.5e-07`, `inf`, `nan`. Use it for files that a Python program, or a test against one, compares byte for byte.
+
 ## Prelude
 
 Both lists are empty: `import std/encoding.text { * }` and `import std/encoding.binary { * }` bring nothing.
