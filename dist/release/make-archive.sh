@@ -64,12 +64,12 @@ if [ ! -f LICENSE ] && [ -z "$DRAFT" ]; then
 fi
 
 # The version is that of `sndl --version`: the one of
-# cli/package.toml, with -dev after it until its release
+# workspace.toml, which every package here has
 VERSION=$(sed -n 's/^let toolVersion: Str = "\(.*\)"$/\1/p' cli/src/cli/main.sndl)
 NAME=sendurel-$VERSION
-grep -q "^version *= *\"${VERSION%-dev}\"\$" cli/package.toml || {
+grep -q "^version *= *\"$VERSION\"\$" workspace.toml || {
   echo "make-archive: cli/src/cli/main.sndl has another toolVersion," \
-    "$VERSION, than cli/package.toml" >&2
+    "$VERSION, than workspace.toml" >&2
   exit 1
 }
 OUT=$ROOT/out/release${KEPT:+/kept}

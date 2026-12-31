@@ -315,7 +315,7 @@ asked for: [...] a line for it in your own
 
 ```
 [dependencies]
-"ext/events" = "0.1"
+"ext/events" = "0.2"
 ```
 
 ```

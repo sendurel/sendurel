@@ -20,7 +20,7 @@ version = "0.1.0"
 kind    = "app"
 
 [dependencies]
-"ext/zones" = "0.1"
+"ext/zones" = "0.2"
 P
 cp ext/zones/scripts/check_zones.sndl "$T/src/app/main.sndl"
 cd "$T"

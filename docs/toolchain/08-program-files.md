@@ -6,7 +6,7 @@ A program can be one file, with no folder, no manifest and no `fn main`. Its lin
 #!/usr/bin/env -S sndl run
 // count.sndl
 //: [dependencies]
-//: "ext/glob" = { version = "0.1",
+//: "ext/glob" = { version = "0.2",
 //:   allow = ["Fs"] }
 
 import std/fs

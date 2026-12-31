@@ -20,7 +20,7 @@ version = "0.1.0"
 kind    = "app"
 
 [dependencies]
-"ext/image" = "0.1"
+"ext/image" = "0.2"
 P
 cp ext/image/scripts/check_draw.sndl "$T/src/app/main.sndl"
 python3 ext/image/scripts/make_draw.py scenes \

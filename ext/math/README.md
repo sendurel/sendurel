@@ -33,7 +33,7 @@ A program that imports `math.distributions` allows the effect `Random`, since th
 
 ```
 [dependencies]
-"ext/math" = { version = "0.1",
+"ext/math" = { version = "0.2",
                allow = ["Random"] }
 ```
 

@@ -170,7 +170,7 @@ def one(job):
 def build(folder):
     os.makedirs(folder + "/src")
     open(folder + "/package.toml", "w").write(
-        '[package]\nname = "ext/values"\nversion = "0.1.0"\nkind = "app"\n\n[dependencies]\n"ext/math" = "0.1"\n')
+        '[package]\nname = "ext/values"\nversion = "0.1.0"\nkind = "app"\n\n[dependencies]\n"ext/math" = "0.2"\n')
     text = open(ROOT + "/tools/ext/special_values.sndl").read()
     open(folder + "/src/main.sndl", "w").write(text)
     env = dict(os.environ, SNDL_HOME=os.environ.get("SNDL_HOME", ROOT))

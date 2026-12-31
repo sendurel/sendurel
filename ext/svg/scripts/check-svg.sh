@@ -23,8 +23,8 @@ version = "0.1.0"
 kind    = "app"
 
 [dependencies]
-"ext/image" = "0.1"
-"ext/svg" = "0.1"
+"ext/image" = "0.2"
+"ext/svg" = "0.2"
 P
 cp ext/svg/scripts/check_svg.sndl \
   "$T/src/app/main.sndl"

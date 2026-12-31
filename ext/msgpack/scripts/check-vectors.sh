@@ -28,7 +28,7 @@ version = "0.1.0"
 kind    = "app"
 
 [dependencies]
-"ext/msgpack" = "0.1"
+"ext/msgpack" = "0.2"
 P
 SNDL_HOME=$R "$S" build > log 2>&1 || { cat log; exit 1; }
 out/bin/app "$D/$FILE"

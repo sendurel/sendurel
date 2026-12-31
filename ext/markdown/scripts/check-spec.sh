@@ -18,7 +18,7 @@ version = "0.1.0"
 kind    = "app"
 
 [dependencies]
-"ext/markdown" = "0.1"
+"ext/markdown" = "0.2"
 P
 cp ext/markdown/scripts/check_spec.sndl "$T/src/app/main.sndl"
 cd "$T"

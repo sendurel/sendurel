@@ -163,7 +163,7 @@ expect "add an extended package" 0 "ext/glob = \"0." \
   add ext/glob --file glob.sndl 2> /dev/null
 cat > some/find.sndl <<'F'
 //: [dependencies]
-//: "ext/glob" = { version = "0.1",
+//: "ext/glob" = { version = "0.2",
 //:   allow = ["Fs"] }
 
 import std/fs

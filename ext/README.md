@@ -8,7 +8,7 @@ The packages of the group `ext`: official, and outside the compatibility promise
 
 ```
 [dependencies]
-"ext/<name>" = "0.1"
+"ext/<name>" = "0.2"
 ```
 
 - An extended package may use `std`, and another extended package by such a line of its own. It does not use a package from outside the toolchain.

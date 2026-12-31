@@ -23,7 +23,7 @@ version = "0.1.0"
 kind    = "app"
 
 [dependencies]
-"ext/xlsx" = { version = "0.1", allow = ["Fs"] }
+"ext/xlsx" = { version = "0.2", allow = ["Fs"] }
 P
 cd "$D/app"
 SNDL_HOME=$R "$S" build > log 2>&1 || { cat log; exit 1; }

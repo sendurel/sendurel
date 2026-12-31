@@ -17,7 +17,7 @@ The package has a function that opens a file, so a program's line for it allows 
 
 ```
 [dependencies]
-"ext/xlsx" = { version = "0.1",
+"ext/xlsx" = { version = "0.2",
                allow = ["Fs"] }
 ```
 
