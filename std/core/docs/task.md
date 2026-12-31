@@ -67,7 +67,7 @@ given Async = greenThreads()
 ```
 
 - The scheduler of programs, and the default provider of `Async`: a `main` that runs tasks writes nothing for it.
-- It runs every task on the thread of the program, first in, first out. A task gives way where it waits.
+- It runs every task on the thread of the program, first in, first out. A task gives way where it waits, and at a round of a loop once it has run for 10 ms (Concurrency has where).
 - `sleep` and `timeout` wait on the clock of the system. A `sleep` never ends early; it may end late. `sleep` is in `std/time`.
 - A read of the console, of standard input or of a pipe waits without holding up the other tasks, and so does the wait for a program started with `run`. A read of a file on a disk does not give way.
 - When every task waits and no timer is set, the program ends with a `bug` that names what waits.

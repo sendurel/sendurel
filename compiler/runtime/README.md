@@ -66,6 +66,7 @@ All are in `src/runtime/`.
 | `text.sndl` | text and how values are shown |
 | `thread.sndl` | threads, and probes used by tests |
 | `timer.sndl` | timers and `sleep` |
+| `turns.sndl` | the timer that ends a turn of 10 ms |
 | `unicode.sndl` | tables of letters (generated) |
 | `unix_linux.sndl` | what differs on Linux |
 | `unix_macos.sndl` | what differs on macOS |

@@ -325,7 +325,7 @@ In the logic, these are restrictions on the structural rules for conclusions: se
 
 - A provider that resumes immediately compiles to a plain call, and to a direct call when the provider is statically known.
 - A provider that resumes later needs the caller's stack segment. On native targets each task gets a small growable stack and capture is a stack switch. Where the host cannot switch stacks, functions that may suspend are compiled to state machines; effect inference identifies them.
-- Preempting tight loops needs compiler-inserted yield checks.
+- Each round of a `loop`, a `while` and a `for` over a range or a generator has a check: a compare of one word with 0. An interrupt and the end of a turn set the word.
 
 **Intrinsics**
 
