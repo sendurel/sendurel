@@ -328,7 +328,7 @@ pub fn get<K, V>(c: !LruCache<K, V>, k: K)
 pub fn peek<K, V>(c: LruCache<K, V>, k: K)
     : V | none
     needs Hash<K>, Eq<K>
-pub fn hasKey<K, V>(c: LruCache<K, V>,
+pub fn contains<K, V>(c: LruCache<K, V>,
     k: K): Bool
     needs Hash<K>, Eq<K>
 pub fn put<K, V>(c: LruCache<K, V>, k: K,
@@ -349,7 +349,7 @@ pub fn capacity<K, V>(c: LruCache<K, V>)
 ```
 
 - A capacity below 1 is a `bug`.
-- `get` counts as a use, so it changes the cache and takes it in-out. `peek` and `hasKey` do not count.
+- `get` counts as a use, so it changes the cache and takes it in-out. `peek` and `contains` do not count.
 - `put` counts as a use, also for a key that is there.
 - `exchange` stores as `put` does, and hands back the entry it dropped, or `None`.
 - `popOldest` takes the oldest entry out, and takes `empty` when there is none.
