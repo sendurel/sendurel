@@ -396,6 +396,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-484 | `generic_literals.sndl` | A number literal in generic code takes the type of the caller |
 | T-016 | `int_literals.sndl` | Decimal, hexadecimal, binary and octal forms of one value |
 | T-017 | `int_overflow.sndl` | Adding past the range is a bug |
+| T-1375 | `list_lends_slice.sndl` | A list lends as a slice that reads: the whole list and a part of it, with no copy, beside an array |
 | T-1268 | `literal_beside.sndl` | A literal takes the type of what stands beside it |
 | T-900 | `literal_beside_two_givens.sndl` | A number literal beside an operator whose type has two givens A type that is multiplied by itself and by a number takes a literal as the number |
 | T-296 | `literal_text.sndl` | Escapes, insertions and the forms of a text over several lines |
@@ -1059,7 +1060,7 @@ Each breaks one rule, which its text names.
 | T-1184 | `import_named_no_prefix.sndl` | Naming items does not bring in the module |
 | T-345 | `import_same_prefix/` | Two imports with the same prefix |
 | T-504 | `import_unknown_name.sndl` | An import of a name the module does not declare |
-| T-881 | `in_out_and_lent.sndl` | A call that is passed a list in-out is also lent a part of it |
+| T-881 | `in_out_and_lent.sndl` | A call that is passed a list in-out is also lent a slice of it |
 | T-885 | `in_out_and_named_function.sndl` | A function given by its name uses a variable that is passed in-out to the same call |
 | T-878 | `in_out_function_type.sndl` | A function whose parameter is in-out where a plain one is expected |
 | T-1185 | `in_out_in_kept.sndl` | A kept function captures an in-out parameter |
@@ -1100,10 +1101,14 @@ Each breaks one rule, which its text names.
 | T-998 | `lazy_rest_unwritten.sndl` | What a lazy value does leaves by a rest that the private function which reads it does not write |
 | T-863 | `lent_to_its_user.sndl` | A local function uses an object, and is lent the same one |
 | T-853 | `lent_twice_two_loops.sndl` | The elements of two loops over one list are lent in one call |
-| T-1413 | `list_for_slice.sndl` | A list where a slice is expected, at a parameter that is not the first: a slice is taken from an array |
-| T-1415 | `list_for_slice_store.sndl` | A list where a function stores through a slice: the store would change a value that another name holds too |
+| T-1413 | `list_for_slice.sndl` | A list of small numbers where a slice is expected, at a parameter that is not the first: only an array of them holds them packed |
+| T-1415 | `list_for_slice_store.sndl` | A list is lent to a function that stores through its slice: the store would change a value that another name holds too |
+| T-1379 | `list_no_storing_slice.sndl` | A list lends as a slice that reads only: a slice that stores is taken from an array |
+| T-1377 | `list_part_where_list.sndl` | `&xs[a..b]` of a list is a slice, and does not pass where a list is asked |
 | T-1197 | `list_pattern_text.sndl` | A list pattern for a text |
 | T-382 | `list_read_moves_item.sndl` | The block of a list's `read` moves out the element it borrows |
+| T-1378 | `list_small_no_slice.sndl` | A list of small numbers does not lend as a slice: it holds a word for each item, and an array holds them packed |
+| T-1376 | `list_stored_beside_part.sndl` | A list is stored into while a part of it, lent as a slice with a name, is still used |
 | T-682 | `list_two_rests.sndl` | A list pattern with two rests |
 | T-1198 | `literal_minus_unsigned.sndl` | A negative literal for an unsigned type |
 | T-1199 | `literal_no_default.sndl` | A literal with several candidates and none for its default |
