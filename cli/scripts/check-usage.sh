@@ -70,6 +70,13 @@ for h in help --help -h; do
 done
 expect "help of a command" 0 "usage: sndl" build --help
 
+# a module is a folder, and the message says so
+mkdir -p geo/src geo/tests
+printf '[package]\nname = "a/geo"\nversion = "0.1.0"\nkind = "library"\nexports = ["geo"]\n' > geo/package.toml
+echo 'pub fn two(): Int = 2' > geo/src/geo.sndl
+printf 'import a/geo\ntest "t" {\n  assert geo.two() == 2\n}\n' > geo/tests/geo.sndl
+expect "a module in one file" 1 "belongs in \`src/geo/\`" check geo
+
 # `check` of a package reads its tests too
 printf 'test "bad" {\n  assert nope\n}\n' > ws/one/tests/bad.sndl
 expect "check reads tests/" 1 "tests/bad.sndl:2" check ws/one
