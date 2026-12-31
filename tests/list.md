@@ -667,6 +667,7 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 | T-1132 | `named_over_wildcard/` | A name listed in braces wins over one that `*` brings |
 | T-110 | `opaque_alias/` | An opaque data type with a checked constructor, and an alias |
 | T-728 | `open_data/` | A match on the open data of another package has a fallback |
+| T-2108 | `own_whole_name/` | A file of a program imports a module of it by its whole name |
 | T-2114 | `passed_on_library/` | A library passes on names of a module that it does not export |
 | T-2104 | `passed_on_names/` | A module passes on public names of an inner module |
 | T-1512 | `same_named_interfaces/` | Interfaces of one name from two modules are two interfaces |
