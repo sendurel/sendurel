@@ -214,17 +214,50 @@ The cache also keeps the form of each module of the checker, in the binary form 
 <cache>/forms/<k0k1>/<key>
 ```
 
-The key of a module's forms is a hash of the compiler, the system, the manifests of the unit, and the answers of the interpreter to the known calls of its derives, and the text of every file of the module and of each module it reads: those it imports, again and again, those of its own package, and core. So a change to a file lowers again its module and the modules that read it, and no other. An entry also lists the modules its lowering reached, so the order of the modules is the one a full lowering gives. A name the lowering made unique by its number in the whole table, as `#<n>`, holds only while that module's first entry has the same number; the entry says so, and is not read otherwise. A module that calls `embed` is not kept. An entry is a few lines of text, then each form after a line `file <bytes>`. The form of a copy of a function marked `@specialize` that the module calls follows a line `copy <bytes>`: each module that calls a copy keeps it, and the program takes one. A form that is damaged, or of another version of the format, is not read, and its module is lowered again. `formBytes` and `formOf` are the only functions that know the format. The tool of `compiler/form` prints an entry as text, with `main print <entry>`.
+The key of a module's forms is a hash of:
+
+- the compiler and the system,
+- the manifest of the module's package,
+- the text of every file of the module,
+- the surface of each module it reads: those it imports, again and again, those of its own package, and core,
+- the answers of the interpreter to the known calls of the unit's derives.
+
+So a change inside a body lowers its own module again, and no other. A change to a signature lowers the modules that read it too. Nothing in a form is a number of the table of the whole program, so an entry serves every program that has the module.
+
+An entry is a few lines of text, then each form after a line `file <bytes>`. It lists the modules its lowering reached, so the order of the modules is the one a full lowering gives. The form of a copy of a function marked `@specialize` that the module calls follows a line `copy <bytes>`: each module that calls a copy keeps it, and the program takes one. A module that calls `embed` is not kept. A form that is damaged, or of another version of the format, is not read, and its module is lowered again. `formBytes` and `formOf` are the only functions that know the format. The tool of `compiler/form` prints an entry as text, with `main print <entry>`.
+
+An empty file `<key>.<mods>.none` says that no form of a program that loads the modules `<mods>` reached the module.
+
+## The surfaces
+
+The cache keeps the surface of each module (`compiler/check/README.md`), under a hash of the compiler and of the texts of the module's files, with the hash of the surface itself:
+
+```
+<cache>/surface/<k0k1>/<key>
+```
+
+`surfaceHash` gives that hash. The keys of the other modules hold it and not the text of the module.
+
+`sndl build`, `check`, `test`, `run` and `eval` load a unit in one way (`surfaces.sndl`):
+
+1. Each file of the unit and its dependencies is read, and each module of a dependency takes its surface from the cache.
+2. The key of each module is worked out. A module is read from its files when the cache has no mark that it is right, or, where the program is lowered, not its form.
+3. The unit is checked, then the modules of its dependencies that were read from their files.
+4. When a rule or the lowering asked for a body that was cut, that module is read from its files too, and the unit is checked again.
+
+So a build checks and lowers the unit's own modules and what changed under them. The modules of the unit itself are always read from their files. When a derive of the unit has a known call, every module is.
+
+`checkedUnit` gives a unit that is checked, and `programOnMachine` one that is ready for the interpreter too. With no cache they read every module from its files.
 
 ## The dependencies
 
-An error of the checker in a dependency stops a build, as one in the unit's own files does, and its message names the package. A package of `std/` is a dependency, and so is core. Warnings of a dependency are not shown. The cache keeps an empty file for each module of a dependency that has no error:
+An error of the checker in a dependency stops a build, as one in the unit's own files does, and its message names the package. A package of `std/` is a dependency, and so is core. Warnings of a dependency are not shown. The cache keeps a file for each module of a dependency that has no error:
 
 ```
 <cache>/checked/<k0k1>/<key>
 ```
 
-The key is that of the module's forms, for the files it reads. So a module is checked when a build first meets it, and again when a file it reads has changed. `dependencyLines` gives the errors to a tool that builds nothing, as `sndl check`.
+The key is made as that of the module's forms, so a module is checked when a build first meets it, and again when a file of it or a surface it reads has changed. A module that uses `@total` is checked again for any change of a module it reads, since the rule follows calls. The file holds the facts of the module, which X17 and X22 ask for, so these rules read no body of a dependency.
 
 ## The index
 
@@ -274,10 +307,9 @@ pub fn surfaceHash(
 ```
 
 - `keptStart` reads the entry, or gives `None`.
-- `keepStart` writes it after a run that checked
-  core from its files. It writes none for a
-  table that read core by its surface, and none
-  when core is the unit.
+- `keepStart` writes it after a run that lowered
+  core or read its form from the cache. It writes
+  none when core is the unit.
 - `surfaceHash` is the hash of a surface.
 
 The forms of core do not depend on the program,
