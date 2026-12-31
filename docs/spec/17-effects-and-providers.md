@@ -110,6 +110,7 @@ assert isDue(morning)
 - `Clock.now()` is the full form.
 - The line `with Clock = ...` uses the name `Clock`. `Clock` is in core, so it needs no import. A file that installs a provider for an effect of another module imports the effect.
 - An alias of an effect stands for it: after `alias IntGet = Get<Int>`, `with IntGet = p` installs a provider of `Get<Int>`.
+- An effect may have only a rest of effects, as `effect Sim<..E>`. `with Sim = sim()` takes the rest from the provider, and `with Sim<Int needs Log> = p` writes it after the type arguments.
 - A type variable names no effect. In a function generic in an effect `A`, `with A = a` is a compile error: write the `with` where the effect is known.
 - A package does not export a function that only repeats an operation. `now` is the operation, and there is no second `now` beside it.
 - Name an operation so that it reads well bare, as `now()`, `yield(x)` and `env("DB")` do, since an operation is called by its bare name.
