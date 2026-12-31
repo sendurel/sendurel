@@ -8,6 +8,13 @@ A name that ends in `/` is a folder with its own manifest, because the program n
 
 One folder for each topic. `samples/` has one or more files for each part of the language, each wider than one topic, and `diff/` generated expressions.
 
+### `assembly`
+
+| Id | File | What it shows |
+| --- | --- | --- |
+| T-1902 | `cpu_features.sndl` | A function that needs a feature of the processor, and what the program knows after it asked |
+| T-1900 | `whole_function.sndl` | Functions written in assembly, on both processors |
+
 ### `calls`
 
 | Id | File | What it shows |
@@ -56,6 +63,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1130 | `shape_hidden.sndl` | The shape of a primitive and of codata is `Hidden` |
 | T-930 | `shared_parts.sndl` | A `comptime` value whose parts are shared is written once |
 | T-314 | `type_pack.sndl` | A pack of types passed on, and a function from a comptime block |
+| T-1901 | `when_default.sndl` | The declaration with no `@when` is the default |
 | T-118 | `when_host.sndl` | @when picks one of two functions for the host |
 
 ### `concurrency`
@@ -671,6 +679,7 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 | T-2114 | `passed_on_library/` | A library passes on names of a module that it does not export |
 | T-2104 | `passed_on_names/` | A module passes on public names of an inner module |
 | T-1512 | `same_named_interfaces/` | Interfaces of one name from two modules are two interfaces |
+| T-1909 | `version_files/` | A default, with its versions in files under @file:when |
 | T-1279 | `which_name/` | Which of several functions of one name a call takes, over a package and a library |
 
 ### `samples`
@@ -968,6 +977,12 @@ Each breaks one rule, which its text names.
 | T-897 | `array_run_twice.sndl` | An array is held where a `@multishot` operation runs |
 | T-1016 | `array_write_two_branches.sndl` | Two branches of a par do not write items of one array |
 | T-1632 | `as_takes_twice.sndl` | The name of an `as` and the names in its pattern hold one value: it moves once |
+| T-1906 | `asm_call.sndl` | A text in assembly calls nothing |
+| T-1907 | `asm_feature.sndl` | An instruction that not every processor has |
+| T-1904 | `asm_kept_register.sndl` | A register that the convention keeps is changed |
+| T-1908 | `asm_no_end.sndl` | The text goes on past its end |
+| T-1905 | `asm_stack.sndl` | The stack is not where it was at a ret |
+| T-1903 | `asm_unknown.sndl` | An instruction that the assembler does not know |
 | T-879 | `assert_exclamation.sndl` | `assert !ok`, as other languages write it |
 | T-843 | `assert_orelse_value.sndl` | A value after `orelse` on an `assert`, which is dropped |
 | T-895 | `assign_tuple.sndl` | An assignment to a tuple, or to the result of a call |
