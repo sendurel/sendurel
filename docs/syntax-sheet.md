@@ -167,6 +167,13 @@ data Port = Int where 1 <= it <= 65535
 // for a parameter: an Int, checked per call
 alias NonNegInt = Int where it >= 0
 
+// with what the condition needs
+alias Positive<T> = T where it > 0
+    needs Real<T>
+alias NonEmpty<C> = C
+    where not it.isEmpty
+    needs Seq<C => _>
+
 data HttpStatus: U16 =  // cases as numbers
   | Ok = 200
   | NotFound = 404
@@ -769,6 +776,9 @@ let s: Str = neutral()
 given<T> Show<List<T>> needs Show<T> =
   .show(xs) =>
     "[" + xs.map(literal).join(", ") + "]"
+
+// a given with nothing to write
+given Number<Vec3>
 
 // an operator through a given
 given Add<Vec3, Vec3 => Vec3> =

@@ -93,7 +93,7 @@ pub fn clamp<T>(x: T, low: T, high: T): T
     needs Ord<T>
 ```
 
-- `abs` exists for the integer types that have `divTrunc`, and for `Float`. On an unsigned type it gives the value. `abs` of the smallest value of a signed type is a `bug`, as any overflow is.
+- `abs` exists for every number type, and in generic code with `Real<T>`. On an unsigned type it gives the value. `abs` of the smallest value of a signed type is a `bug`, as any overflow is.
 - `abs(-0.0)` is `0.0`.
 - `clamp` with `low` above `high` is a `bug`.
 
@@ -337,6 +337,108 @@ pub fn parseDecimal(s: Str): Decimal
 let n = parseInt(line.trim) orelse 0
 ```
 
+## Interfaces
+
+Generic code over numbers asks for one of these.
+
+```
+pub codata Number<T>
+    needs Add<T, T => T>, Sub<T, T => T>,
+    Mul<T, T => T>, Eq<T>, Monoid<T>,
+    IntLiteral<T>
+pub codata Real<T>
+    needs Number<T>, Ord<T> =
+  .toFloat(x: T): Float
+  .ofFloat(x: Float): T
+  .convert<U>(x: T): U needs Real<U>
+  .isNaN(x: T): Bool = false
+pub codata Integer<T>
+    needs Real<T>, Div<T, T => T>,
+    Rem<T, T => T>
+pub codata Field<T>
+    needs Number<T>, Div<T, T => T>,
+    Neg<T => T>
+```
+
+- `Number` has `+`, `-`, `*`, `==`, `sum` and whole literals. It has no order, so a complex number is one.
+- `Real` adds the order and the conversions. `Integer` adds `/` that rounds down, and `%`. `Field` adds the `/` of numbers with a fraction, and the minus sign.
+- Every whole number type is `Integer`, those of C too. `Float`, `F32` and `Decimal` are `Field` and `Real`. `Bool` is no number.
+- `Floating`, with the roots, the powers and the angles, is in `std/math`.
+
+```
+fn power<T>(x: T, n: Int): T
+    needs Number<T> =
+  var r: T = 1
+  for _ in 0..n
+    r = r * x
+  r
+
+fn mean<T>(xs: List<T>): T
+    needs Field<T> =
+  xs.sum / fromInt<T>(xs.size)
+```
+
+A new number type writes the givens of the operators, `Monoid` and `IntLiteral`, and then its interfaces. Those with no operation of their own have nothing to write:
+
+```
+given Number<Money>
+```
+
+`convert` goes from any `Real` type to any other, where both are type variables:
+
+```
+fn all<A, B>(xs: List<A>): List<B>
+    needs Real<A>, Real<B> =
+  xs.map(x => convert<A, B>(x))
+```
+
+- A fraction is dropped on the way to a whole number. A value that does not fit is a `bug`, as for `toI32`.
+- Between two whole types every digit is kept. A type with a fraction goes through the nearest `Float`, so a `Decimal` keeps about 15 digits.
+- A `Decimal` made of a `Float` has the digits that the float is written with.
+
+```
+pub fn abs<T>(x: T): T needs Real<T>
+pub fn sign<T>(x: T): Int needs Real<T>
+pub fn product<C, T>(xs: C): T
+    needs Seq<C => T>, Number<T>
+```
+
+- `sign` is -1, 0 or 1, and 0 for a NaN. `product` of nothing is 1.
+
+**Arithmetic by a name.** `wrap` and `saturating` are named givens of `Number`, so a generic function computes as `+%` or as `saturatingAdd` does:
+
+```
+power(3, 60)                // a bug
+power<Int by wrap>(3, 60)
+  // -3535985420588157519
+power<U8 by saturating>(3, 60)  // 255
+```
+
+- `wrap` is there for every whole number type, but those of C. `saturating` is there for those that have `saturatingAdd`.
+
+**Aliases with a condition,** for a parameter. Each call checks the value.
+
+```
+pub alias Positive<T> = T where it > 0
+    needs Real<T>
+pub alias Negative<T> = T where it < 0
+    needs Real<T>
+pub alias NonNegative<T> = T
+    where it >= 0
+    needs Real<T>
+pub alias NonZero<T> = T where it != 0
+    needs Number<T>
+pub alias NonEmpty<C> = C
+    where not it.isEmpty
+    needs Seq<C => _>
+```
+
+```
+fn average(xs: NonEmpty<List<Float>>)
+    : Float =
+  xs.sum / xs.size.toFloat
+```
+
 ## Literals in generic code
 
 A number literal takes the type `T` of a type variable where the function needs `IntLiteral<T>`. A literal with a point needs `FloatLiteral<T>`.
@@ -348,7 +450,7 @@ pub codata FloatLiteral<T> =
   .fromFloat(x: Float): T
 ```
 
-- Every number type has a given of `IntLiteral`. Only `Float` and `F32` have one of `FloatLiteral`.
+- Every number type has a given of `IntLiteral`. In core only `Float` and `F32` have one of `FloatLiteral`.
 - A literal that does not fit `T` is a bug.
 
 ```
