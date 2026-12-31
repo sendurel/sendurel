@@ -107,7 +107,13 @@ pub fn renderDiag(db: Db, d: Diag): Str
 - `renderDiag` gives one line,
   `file:line:col: text [rule]`. A message that
   follows a chain of calls has a line more for
-  each call.
+  each call, and one with a second place has a
+  line for it (`also`), as
+  `  first declared here  file:line:col`.
+- A name that is not known is compared with those
+  that could stand there (`near.sndl`), and the
+  message ends with the nearest, as
+  `: did you mean `count`?`.
 - `db.checked` holds the checked tree of each own
   file, once the bodies are checked.
 
@@ -362,8 +368,8 @@ A derived given writes no `needs`. They are the
 goals of its copied body (`dneeds.sndl`): a goal
 on a type variable is a need, worked out over all
 the derived givens of generic types until none is
-added. A goal with no given is B29 at the
-`derives` line, naming the field.
+added. A goal with no given is B29 at the field
+that asks for it.
 
 ```
 data Box<T> = (x: T, n: Int)

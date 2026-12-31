@@ -415,7 +415,7 @@ skip       fetchRates, example 1
 ```
 
 - On a package it runs the examples of all its modules. On one file it runs those of that file, which it reads without the rest of its package.
-- An example that does not compile stops the run, as a mistake in a test file does, with a message at its line in the comment.
+- An example that does not compile is "not built", with a message at its line in the comment. The others still run.
 - `@example(run: false)` is compiled only, and listed as skipped.
 
 ## Approved results

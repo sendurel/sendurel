@@ -60,8 +60,8 @@ given Eq<User> =
 - A `derive` stands in the module of its interface, as a given does. Whoever sees the interface has the `derive`, with no import of its own, and an interface has at most one.
 - The names in the body of a `derive` are resolved where the `derive` is written. A name of the module that says `derives` never gets in.
 - The type variable of the `derive` stands for the type in each copy, so a lambda may say `(x: T) => f.of(x)`.
-- A `derive` is checked for each type, not once. A mistake in it shows at the `derives` line, with the copy that failed.
-- A derived given does not write its `needs`. They are the goals of its copied body: a goal on a type variable becomes a need, and a goal with no given is an error at the `derives` line that names the field.
+- A `derive` is checked for each type, not once. A mistake in it shows at the `derives` line, with the copy that failed, or at a field that the message starts with. A second line has the place in the `derive`.
+- A derived given does not write its `needs`. They are the goals of its copied body: a goal on a type variable becomes a need, and a goal with no given is an error at the field that asks for it.
 - A library function over a known list with a late lambda is not copied. So a `derive` walks fields with `for`, not with `all` or `map`.
 - A field, a case or a shape that is left in the code is a compile error, since none exists at run time. The message lists what is worked out. A known text or number is left as a constant.
 
