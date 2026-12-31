@@ -578,6 +578,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-662 | `given_open_exit.sndl` | A given whose operation writes an exit in the interface's rest, through a generic function |
 | T-1500 | `given_without_clause.sndl` | A given with nothing to write ends after its interface |
 | T-983 | `givens_inside.sndl` | A list, a tuple, an option, a set and a map compare, hash and show their items by the givens the program wrote |
+| T-2103 | `index_of_unique.sndl` | `Index` for a unique type |
 | T-1124 | `interface_value.sndl` | An operation called on a value of an interface type |
 | T-006 | `is_binding.sndl` | An is test that binds, in if and in while |
 | T-015 | `lazy_value.sndl` | A lazy block runs once, and only when read |
