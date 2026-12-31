@@ -76,11 +76,14 @@ pub fn breadthFirst<T, ..R>(
     body: {T ..R needs Search})
     : () ..R needs Yield<T>
 pub fn cheapestFirst<T, ..R>(
-    body: {T ..R needs Search, Cost})
+    body: {T ..R needs Search, Cost,
+                  Guess})
     : () ..R needs Yield<(Int, T)>
 
 pub effect Cost =
   .cost(n: Int): ()
+pub effect Guess =
+  .remaining(n: Int): ()
 ```
 
 - `breadthFirst` gives the solutions with the fewest choices first. It finds a solution where a branch never ends, which a depth-first search does not.
@@ -128,13 +131,108 @@ for (km, end) in search.cheapestFirst {
   break
 ```
 
+## A guess of what is left
+
+A branch may say what it still has to pay at least, with `remaining(n)`. `cheapestFirst` then takes the branch by its cost and the guess together. This is the A* search: it tries fewer branches, since one that leads away from the goal waits.
+
+```
+fn walk(x: Int, goal: Int): Int
+    needs Search, Cost, Guess =
+  if x == goal then return x
+  let next = choose([x - 1, x + 1])
+  cost(1)
+  remaining((goal - next).abs)
+  walk(next, goal)
+
+for (steps, _) in search.cheapestFirst {
+  walk(3, 7)
+}
+  print(steps)   // 4
+  break
+```
+
+- A guess that is never above the true rest keeps the cheapest solution first. One that is too high may give a dearer one first.
+- A guess holds until the branch makes a higher one. A guess below 0 is a bug.
+- A solution comes with its cost, not with its guess.
+
+## A limit on the depth
+
+```
+pub fn withinDepth<T, ..R>(
+    n: NonNegInt,
+    body: {T ..R needs Search})
+    : T ..R
+    needs Search
+```
+
+- `withinDepth(n)` runs its block with at most `n` choices on each branch. A branch that comes to one more is given up, as by `fail`.
+- It goes inside any of the searches. So a search whose branches would go on for ever comes to an end.
+
+```
+search.all {
+  search.withinDepth(3) { grow(0) }
+}
+```
+
+## Branches that take turns
+
+```
+pub fn inTurns<T, ..R>(
+    body: {T ..R needs Search})
+    : () ..R needs Yield<T>
+```
+
+- The candidates of the first `choose` of the block take turns. Each is searched depth first, on its own.
+- A turn runs one of them from a choice to the next. So a candidate that goes on choosing for ever does not keep the others from their solutions.
+- Inside one candidate the search is depth first, as `all`. A branch that loops with no choice holds up everything.
+
+```
+// n, n + 2, n + 4 and so on, for ever
+fn upward(n: Int): Int needs Search =
+  either
+    n
+  or
+    upward(n + 2)
+
+// both never end, and both are heard
+for x in search.inTurns {
+  either
+    upward(0)
+  or
+    upward(1)
+}
+  print(x)
+  if x > 10 then break
+```
+
+## Several threads
+
+```
+pub fn parAll<T, ..R>(
+    body: keep {T ..R needs Search},
+    limit: NonNegInt = 0): List<T> ..R
+    needs Async
+```
+
+- `parAll` gives every solution, in the order of `all`. Each candidate of the first `choose` is searched by a task of its own.
+- The tasks run on several threads with `with Async = threadPool()`.
+- `limit` is the most candidates at once. 0 means no limit.
+- Each task runs the block from its start. So what stands before the first `choose` runs once for each candidate and once more, and should give the same candidates each time.
+- The block captures what a task may capture.
+
+```
+fn triples(n: Int): List<(Int, Int, Int)> =
+  with Async = threadPool()
+  search.parAll { triple(n) }
+```
+
 ## Limits
 
-- There is no limit on the depth of a branch or on the number of branches. `take` and a `break` limit the solutions only.
+- There is no limit on the number of branches. `take` and a `break` limit the solutions only, and `withinDepth` the choices of a branch.
 - No search remembers the places it has seen. A program keeps a set of them in a `var` outside the block, as above. In `cheapestFirst`, a branch first waits its turn with `choose([()])`, after its `cost`, so that the first to reach a place is the cheapest.
-- A step of `breadthFirst` or `cheapestFirst` takes longer the more choices its branch has made. A search with hundreds of choices on one way is faster depth first.
-- A search runs on one thread.
+- In `breadthFirst`, `cheapestFirst` and `inTurns`, a branch takes more time and memory the more choices it has made, and the memory grows with their square: 2,000 choices on one way take more than 1 GB. So a branch that goes on for ever ends the program in the end. A search with hundreds of choices on one way is faster depth first.
+- Only `parAll` runs on several threads, and it splits the first `choose` only.
 
 ## Prelude
 
-`import std/search { * }` brings `Search`, `Cost` and `require`.
+`import std/search { * }` brings `Search`, `Cost`, `Guess` and `require`.
