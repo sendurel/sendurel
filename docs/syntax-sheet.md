@@ -517,6 +517,9 @@ fn openDb(url: Str): resource Db =
 
 with Db = openDb(url)
 
+// each item of a list is handed over
+conns.consume(c => c.close())
+
 fn sum(xs: List<Int>): Int =
   var total = 0
   for x in xs

@@ -187,6 +187,14 @@ use conns = [open(a), open(b)]
 // closed on every path: b, then a
 ```
 
+`consume` hands each item of a list over to a block, the first one first. A `for` only lends them. Where the block leaves early, by an exit, a bug or a cancel, the items that are left are closed.
+
+```
+conns.consume { c =>
+  s.spawn(c) { own => serve(own) }
+}
+```
+
 A resource that a pattern takes out of a value is owned by its name: the block of the arm closes it, returns it or passes it on. In an arm for `None`, for another case with no fields or for `[]`, the value that was matched has nothing left to close.
 
 ```
