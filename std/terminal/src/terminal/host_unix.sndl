@@ -1,5 +1,8 @@
 // std/terminal/src/terminal/host_unix.sndl
 @file:when(build.target.os != Windows)
+import std/fs
+import std/fs { Fs, path }
+
 // The modes of a terminal on Linux and macOS, over
 // `termios`. The numbers that differ are in
 // host_linux.sndl and host_macos.sndl. Each flag
@@ -15,6 +18,60 @@ extern "C"
           wait: CInt): CInt
   fn kill(process: CInt, signal: CInt): CInt
   fn ioctl(fd: CInt, what: CULong, ...): CInt
+  fn open(file: CStr, how: CInt, ...): CInt
+  fn close(fd: CInt): CInt
+  @lastError
+  fn write(fd: CInt, from: Ptr<U8>,
+           count: CSize): CLong
+
+// Where the terminal is: the standard streams, or the
+// terminal itself, by its number and its name.
+data Line = | Streams | Direct(fd: Int, name: Str)
+
+fn inputOf(l: Line): CInt =
+  match l
+    Streams => 0
+    Direct(fd, _) => fd.toCInt
+
+fn outputOf(l: Line): CInt =
+  match l
+    Streams => 1
+    Direct(fd, _) => fd.toCInt
+
+// Opens the terminal that the program was started in.
+fn hostLine(): Line | none =
+  let name = ttyName()
+  // O_RDWR
+  let fd = unsafe open(name, 2)
+  if fd < 0 then exit none
+  Direct(fd.toInt, name)
+
+fn hostEndLine(l: Line) =
+  if l is Direct(fd, _) then
+    let _ = unsafe close(fd.toCInt)
+
+// Writes to the terminal itself. One that is gone takes
+// nothing.
+fn hostSend(fd: Int, text: Str) =
+  let bs = text.bytes.toArray
+  var at = 0
+  while at < bs.size
+    let (n, e) = unsafe write(fd.toCInt,
+      bs.ptr.offset(at), (bs.size - at).toCSize)
+    // a signal came: EINTR
+    if n < 0 and e.toInt == 4 then continue
+    if n <= 0 then return
+    at += n.toInt
+
+// Reads from the terminal itself, and other tasks run
+// meanwhile. It is opened for each read, and what is
+// typed between two waits in it.
+fn hostRead(name: Str): Bytes | end =
+  with Fs = fs.hostFs
+  use f = Fs.open(path(name)) on io(_) => exit end
+  f.reader().read(65536)
+    on end => exit end
+    on io(_) => exit end
 
 // The modes as they were.
 data Saved = (modes: Bytes)
@@ -33,22 +90,23 @@ fn setWord(a: !Array<U8>, at: Int, v: Int) =
   a[at + 2] = (v >> 16).wrapU8
   a[at + 3] = (v >> 24).wrapU8
 
-fn modesNow(): Saved | none =
+fn modesNow(l: Line): Saved | none =
   var a = Array<U8>(termiosRoom)
-  let r = unsafe tcgetattr(0, a.ptr)
+  let r = unsafe tcgetattr(inputOf(l), a.ptr)
   if r != 0 then exit none
   Saved(Bytes(a.toList))
 
-fn setModes(a: &Array<U8>) | none =
+fn setModes(a: &Array<U8>, l: Line) | none =
   // 1: once all that was written has gone out
-  let r = unsafe tcsetattr(0, 1, a.ptr)
+  let r = unsafe tcsetattr(inputOf(l), 1, a.ptr)
   if r != 0 then exit none
 
 // Each key at once and none shown. With `allKeys`
 // Ctrl+C is a key too. Ctrl+Z and Ctrl+\ always are:
 // they would leave the shell with these modes.
-fn hostRaw(allKeys: Bool): Saved | none =
-  let saved = modesNow()
+// `stopHere` stops the program for Ctrl+Z.
+fn hostRaw(allKeys: Bool, l: Line): Saved | none =
+  let saved = modesNow(l)
   var a = saved.modes.toArray
   let input = wordOf(&a, 0)
   setWord(!a, 0, input & ~rawInputOff)
@@ -60,26 +118,27 @@ fn hostRaw(allKeys: Bool): Saved | none =
   a[keysAt + suspendKey] = noKey
   a[keysAt + leastKey] = 1
   a[keysAt + waitKey] = 0
-  setModes(&a)
+  setModes(&a, l)
   saved
 
 // Lines as before, and what is typed is not shown.
-fn hostNoEcho(): Saved | none =
-  let saved = modesNow()
+fn hostNoEcho(l: Line): Saved | none =
+  let saved = modesNow(l)
   var a = saved.modes.toArray
   let local = wordOf(&a, localAt)
   setWord(!a, localAt, local & ~echoFlag)
-  setModes(&a)
+  setModes(&a, l)
   saved
 
-fn hostRestore(s: Saved) =
+fn hostRestore(s: Saved, l: Line) =
   let a = s.modes.toArray
-  setModes(&a) orelse ()
+  setModes(&a, l) orelse ()
 
 // Whether the input has something now.
-fn hostReady(): Bool =
-  // a `struct pollfd`: file 0, and POLLIN is 1
+fn hostReady(l: Line): Bool =
+  // a `struct pollfd`: the file, and POLLIN is 1
   var a = Array<U8>(8)
+  setWord(!a, 0, inputOf(l).toInt)
   a[4] = 1
   let r = unsafe poll(a.ptr, 1, 0)
   r > 0
@@ -88,11 +147,27 @@ fn hostReady(): Bool =
 fn hostInterrupt() =
   let _ = unsafe kill(getpid(), 2)
 
+// Whether a program can stop and go on later.
+let hostStops: Bool = true
+
+// Stops the program and those of its pipe, as the
+// terminal does for Ctrl+Z, and comes back when the
+// shell lets them go on. A program that no shell can
+// let go on does not stop.
+fn hostStop() =
+  let _ = unsafe kill(0, stopSignal)
+  // another thread may have taken the signal
+  var a = Array<U8>(8)
+  let _ = unsafe poll(a.ptr, 0, 10)
+
 // Nothing to do: these terminals read the codes.
 fn hostCodes() = ()
 
-fn hostSize(): Size | none =
-  for fd in 0..3
+fn hostSize(l: Line = Streams): Size | none =
+  let files = match l
+    Streams => [0, 1, 2]
+    Direct(fd, _) => [fd]
+  for fd in files
     var a = Array<U8>(8)
     let r = unsafe ioctl(fd.toCInt, sizeAsk, a.ptr)
     let rows = a[0].toInt + (a[1].toInt << 8)
@@ -104,9 +179,9 @@ fn hostSize(): Size | none =
 // The height and the width of a place in pixels, for a
 // terminal that tells the system the size of its
 // window in pixels.
-fn hostCell(): (Int, Int) | none =
+fn hostCell(l: Line): (Int, Int) | none =
   var a = Array<U8>(8)
-  let r = unsafe ioctl(1, sizeAsk, a.ptr)
+  let r = unsafe ioctl(outputOf(l), sizeAsk, a.ptr)
   let rows = a[0].toInt + (a[1].toInt << 8)
   let columns = a[2].toInt + (a[3].toInt << 8)
   let width = a[4].toInt + (a[5].toInt << 8)
