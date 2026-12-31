@@ -78,7 +78,7 @@ A Windows program has `.text`, then the read-only sections and `.idata`, then `.
 - An ELF object becomes COFF section by section. `.rodata` and `.data.rel.ro` go to `.rdata`, `.data` to `.data`, `.bss` to `.bss`. `R_X86_64_64` becomes `ADDR64`; `PC32` and `PLT32` become `REL32`, the addend written into the field; `GOTPCREL` becomes `REL32` to the slot `__imp_name`.
 
 - The parts of a section named `name$suffix` go into `name`.
-- An object has at most 65,279 sections of code and data, which is what COFF counts. One with more is refused with a message. For Linux there is no such limit.
+- COFF counts up to 65,279 sections in its usual form. An object with more is made in the large form (`bigobj`), which the linker also reads.
 - A call of `name` goes through a stub at the end of `.text`; a use of `__imp_name` reads the slot.
 - The program loads at any address (`DYNAMIC_BASE`, `HIGH_ENTROPY_VA`) with its 64-bit addresses in `.reloc`, and no data runs (`NX_COMPAT`).
 - `.debug_*` sections are left out. The time stamp is zero.
