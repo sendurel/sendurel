@@ -41,6 +41,12 @@ Time uses `+` and `-`.
 | `Instant - Instant` | `Duration` |
 | `Duration + Duration` | `Duration` |
 | `Duration - Duration` | `Duration` |
+| `Duration * Int` | `Duration` |
+| `Int * Duration` | `Duration` |
+| `Duration / Int` | `Duration` |
+
+- `/` rounds down to a nanosecond. A division by zero is a `bug`.
+- `d.scaled(1.5)` is a duration times a `Float`, to the nearest nanosecond.
 
 No function repeats an operator: there is no `plus`, and no `since`.
 
