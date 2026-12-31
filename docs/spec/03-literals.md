@@ -64,7 +64,7 @@ fn isZero<T>(x: T): Bool
   x == 0     // error: 0 is not a T
 ```
 
-- A whole-number literal also takes a library type that has a given of `IntLiteral`, where the context asks for that type: `let x: U128 = 7`. The literal must fit an `Int`, since `fromInt` takes one. Beside an operator of such a type, the operator's given decides: `x + 1` reads `1` as a `U128`, and `x << 3` reads `3` as an `Int`. A literal that is the argument of a call is not read so: write `f(toU128(7))`.
+- A whole-number literal also takes a library type that has a given of `IntLiteral`, where the context asks for that type: `let x: U128 = 7`. The literal must fit an `Int`, since `fromInt` takes one. Beside an operator of such a type, the operator's given decides: `x + 1` reads `1` as a `U128`, and `x << 3` reads `3` as an `Int`. A literal that is the argument of a call is read so only where the parameter's type is a type variable that another argument fixes: `max2(3, x)` for `fn max2<T>(a: T, b: T): T`. For a parameter of the type itself, write `f(toU128(7))`.
 - Underscores may stand between digits. They change nothing.
 - There are no type suffixes. The type comes from the context, from an annotation or from a conversion.
 - There are no implicit conversions afterwards. `x.toI32`, `x.tryI32` and `x.wrapI32` convert.
