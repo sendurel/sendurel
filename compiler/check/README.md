@@ -645,6 +645,7 @@ The page is that of the reference.
 | W09 | a `note`, whose text is never shown | [Diagnostics][diag] |
 | W10 | `pub` in a program file | [Modules and imports][mod] |
 | W71 | a `notImplemented()`, with the type that is expected there | [Bugs and assertions][bug] |
+| W72 | a `*` that brings a name of core, which it hides | [Modules and imports][mod] |
 
 ## More about declarations
 
