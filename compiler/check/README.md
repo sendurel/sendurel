@@ -636,6 +636,7 @@ The page is that of the reference.
 | B66 | a union not built from one member, or a member changed alone | [FFI][ffi] |
 | B67 | a `p.field` that does not name a field of data with C's layout | [FFI][ffi] |
 | B61 | a store through a slice that reads, or `!` before one | [State and borrowing][bor] |
+| B110 | a function marked `@cpu` where the program has not asked for the feature, or a marked `main` | [FFI][ffi] |
 
 ### Compile time: D
 
