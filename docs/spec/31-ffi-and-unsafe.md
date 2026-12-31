@@ -265,7 +265,7 @@ unsafe qsort(xs.ptr, 5, 4, byValue)
 - `export "C"` stands before one function. It takes no `lib`, no `late` and no `blocking`, which are for an `extern`. A function of an `extern` has no body, and every other function has one, but below `@builtin`.
 - A dependency with an `export "C"` needs the grant `native`, as one with an `extern` does.
 - Four limits hold inside it, because a continuation cannot be captured across a foreign frame and nothing can unwind one: no exit leaves it, no effect leaves it unhandled, it cannot suspend, and a `bug` in it ends the process. So its signature has no exits and no `needs`.
-- C calls it on the thread that made the foreign call. A call on a thread that C started ends the process with a message.
+- C may call it on any thread: the one that made the foreign call, or one that C started. It is written the same.
 
 ## Tasks and threads
 
@@ -273,12 +273,13 @@ unsafe qsort(xs.ptr, 5, 4, byValue)
 - **`blocking`** after `extern "C"` marks the calls that may take long: a read, a wait, a query. The scheduler may then run the thread's other tasks elsewhere. A call that is not marked and takes long stalls the tasks of one thread, and nothing else. `background` of `std/sync` around such a call gives it a thread of its own.
 - **C runs on the system stack of its thread,** not on the small stack of a task. A call from a task switches to it and back.
 - **A function that C calls may run tasks of its own.** It gives itself `Async` with a provider, and those tasks end before it returns. The other tasks of its thread wait meanwhile, as they do for the foreign call around it.
-- **On the main thread, beside a `threadPool`, it may not wait.** While other threads run tasks, a wait or a task in a function that C called on the main thread is a `bug`. On a thread of the pool it is allowed.
-- **It may not be the first to start a `threadPool` on the main thread.** That is a `bug` too: start the pool before the call of C.
+- **On a thread that C started, it may do the same.** The runtime sets the thread up at its first such call, which takes longer than a later one. On Linux and macOS the thread no longer gets the signals that the runtime handles, such as Ctrl+C: another thread does.
+- **The process ends with `main`,** also while C calls a function on another thread. That function is cut off, and its cleanups do not run.
+- **A function on a sound thread, or another that must be on time,** should take no memory and not wait. Nothing checks that.
 
 ```
 extern "C" blocking
   fn sleep(seconds: CUInt): CUInt
 ```
 
-Not in the language: a struct by value, a union, a bit field and a fixed array inside a struct; a closure as a callback, and a callback on a thread that C started; loading a library by name at run time.
+Not in the language: a struct by value, a union, a bit field and a fixed array inside a struct; a closure as a callback; loading a library by name at run time.
