@@ -977,6 +977,8 @@ kinds.sndl).
   a type argument that a call or a type puts in a
   `Channel`, and not stored in a `Shared`. The
   message names the pinned type.
+  A kept function captures none, and an object only
+  when its type is pinned (`lamEnd`, ucheck.sndl).
 - U15: only a type variable marked `pinned` takes
   a pinned type, at a call (in place of U11) and
   in a type (in place of R09). In the body of a
