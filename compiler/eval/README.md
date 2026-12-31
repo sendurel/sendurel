@@ -269,9 +269,12 @@ question that fails is a message at the
 
 With `core`, the surface of the core library,
 the unit is checked with core read from it.
-When a derive has a question, or a rule asks
-for a body of core, it is checked again from
-the files.
+`checkKnownOf` checks a unit that
+`check.loadUnit` loaded, with any module read by
+its surface. When a derive has a question, every
+module is read from its files, since the question
+runs on the whole program. When a rule asks for a
+body that was cut, that module is.
 
 ## Host functions
 
