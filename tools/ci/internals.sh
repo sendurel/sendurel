@@ -10,12 +10,14 @@
 #            text and binary, and back
 #   passes   the passes over the test programs
 #   run      the interpreter, growth, memory
-#   tool     the command line and the encoders
+#   tool     the command line, the encoders, and the
+#            tables of Windows programs
 #   docs     the examples of the pages alone, which
 #            `front` has too
-# With no part it runs all. The encoders need
-# llvm-mc. Exits with 1 when a check fails, after
-# all have run. Run from the root.
+# With no part it runs all. The part `tool` needs
+# llvm-mc and llvm-objdump. Exits with 1 when a
+# check fails, after all have run. Run from the
+# root.
 export SNDL=$(realpath "${SNDL:-out/ci/sndl}")
 export SNDL_HOME=$(pwd) SNDL_CONFIG=
 # CI names the archive's target in it, and the
@@ -124,6 +126,16 @@ if in_part tool; then
   run options bash compiler/build/scripts/check-options.sh
   run encode-x64 bash compiler/x64/scripts/check-encode.sh
   run encode-arm64 bash compiler/arm64/scripts/check-encode.sh
+  # programs for Windows, not run: the file, and how
+  # Windows finds the caller at each instruction. All
+  # share the routines of the runtime, so a few do
+  tool machine out/p6/machine
+  for t in windows-x64 windows-arm64; do
+    run $t env TARGET=$t bash \
+      compiler/machine/scripts/check-windows.sh handlers \
+      clause_results left_cleanup_asks resume_left \
+      tasks_clock callback_inside
+  done
 fi
 [ -e "$log/failed" ] && bad=1
 exit $bad
