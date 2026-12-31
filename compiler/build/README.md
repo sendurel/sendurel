@@ -283,6 +283,14 @@ pub fn surfaceHash(
 The forms of core do not depend on the program,
 since core is the first module of every table.
 
+## The name of the compiler
+
+Every key holds a hash that names the compiler.
+`programId` gives it for a program file: the build
+id that our linker writes into a program for Linux,
+which is in the first two pages of the file, or a hash of
+the whole file.
+
 ## Ready-built files
 
 A toolchain can carry the first entries of the cache, so the first build on a machine does not make them:
