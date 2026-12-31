@@ -623,14 +623,20 @@ X
 run test --timeout 1 tests/b.sndl
 expect "a test that never ends" \
 "pass       before
-fail       never ends: it ran longer than 1 s, and the run ends here
+fail       never ends: it ran longer than 1 s
+pass       after
+tests: 3 blocks, 2 passed, 1 failed, 0 not built, \
+0 skipped, 0 failed as expected
 exit 1" "$(ran)"
 sed -i -e 's/^    n = if.*/    sleep(1.hours)/' -e '/^  var n/d' \
   -e '1i import std/time { sleep }' tests/b.sndl
 run test --timeout 1 tests/b.sndl
 expect "and one that sleeps" \
 "pass       before
-fail       never ends: it ran longer than 1 s, and the run ends here
+fail       never ends: it ran longer than 1 s
+pass       after
+tests: 3 blocks, 2 passed, 1 failed, 0 not built, \
+0 skipped, 0 failed as expected
 exit 1" "$(ran)"
 cat > tests/b.sndl <<'X'
 import std/test { cases }
