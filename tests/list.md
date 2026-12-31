@@ -1101,6 +1101,10 @@ Each breaks one rule, which its text names.
 | T-909 | `inplace_second.sndl` | A value of a variable marked `@inplace` is kept a second time |
 | T-1190 | `insertion_empty.sndl` | An empty insertion |
 | T-722 | `insertion_only_string.sndl` | An insertion that holds only a string |
+| T-1723 | `item_bound.sndl` | An item of a list of unique values is bound to a name, which would be a second owner |
+| T-1724 | `item_in_a_list.sndl` | An item of a list of unique values goes into another list |
+| T-1726 | `item_part_by_pattern.sndl` | A pattern on an item takes a part that is unique |
+| T-1725 | `item_to_an_owner.sndl` | An item of a map of unique values is given to a function that takes its argument over |
 | T-1000 | `jump_out_of_operation.sndl` | A block given to an operation leaves by no `return` where the operation has only the needs of the block |
 | T-850 | `kept_fn_assigns_var.sndl` | A kept function that only assigns a `var` captures it |
 | T-971 | `kept_function_needs.sndl` | What a function that an object keeps needs is needed where the object is made |

@@ -625,6 +625,7 @@ The page is that of the reference.
 | U20 | a second use of the value of an `@inplace` variable, which would copy it | [Memory model][mem] |
 | U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used; an item stored into an array while a slice of it with a name is still used | [State and borrowing][bor] |
 | U22 | a function that gives back a borrow of what it owns or made, or a name for a borrow of a value that has none | [State and borrowing][bor] |
+| U23 | an item of a collection that is not plain, read by an index and not lent | [State and borrowing][bor] |
 
 ### Warnings: W
 
@@ -1055,6 +1056,13 @@ may lend:
   for the next round. A change in a local function
   runs where the function is used. Through a slice
   an item may be stored.
+- U23: an index into a collection of core that gives
+  an item leaves event 87 (`uItem`, urec.sndl), and
+  `uKeep` marks it when the place it stands in lends
+  it. One that is not marked, with a type that is
+  not plain, is a second owner. Core's own functions
+  may do it: `pop` takes an item and puts back the
+  rest.
 - U22: a call whose result is a borrow counts as a
   local with no name (`uGives`, urec.sndl). `made`
   has the arguments that the call is lent, and the

@@ -20,6 +20,7 @@ A message ends in its code, as `[U01]`, and the entry has the code as its headin
 | [U18](#u18) | A branch of `par` changes a variable |
 | [U20](#u20) | An `@inplace` variable would be copied |
 | [U22](#u22) | A function gives back a borrow of its own value |
+| [U23](#u23) | An item taken by an index |
 | [X01](#x01) | An exit the signature does not list |
 | [X03](#x03) | One exit name with two types |
 | [X04](#x04) | One clause for two types |
@@ -591,6 +592,43 @@ fn main() =
 ```
 
 A part of a parameter that is lent may be given back as a borrow: `fn leftOf(p: &Pair): &Counter = p.left`.
+
+### U23
+
+> this takes a `Counter` that `cs` goes on holding, and it has one owner: lend it, as `let c = &cs[0]`, or put another in its place, as `exchange(!cs[0], new)` [U23]
+
+An index reads an item and leaves it in the list. A number is copied, but a unique value is not: `c` and the list would both own it.
+
+```
+unique data Counter = (n: Int)
+
+fn main() =
+  let cs = [Counter(1), Counter(2)]
+  let c = cs[1]
+  print("{c.n}")
+```
+
+Lend the item. The list keeps it:
+
+```
+unique data Counter = (n: Int)
+
+fn main() =
+  let cs = [Counter(1), Counter(2)]
+  let c = &cs[1]
+  print("{c.n}")
+```
+
+To take it out, put another in its place, or remove it with `pop`:
+
+```
+unique data Counter = (n: Int)
+
+fn main() =
+  var cs = [Counter(1), Counter(2)]
+  let c = exchange(!cs[1], Counter(0))
+  print("{c.n} {cs.size}")
+```
 
 ## Exits
 
