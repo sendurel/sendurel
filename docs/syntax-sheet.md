@@ -1063,12 +1063,12 @@ extern "sysv64"
       """, t: table(squares))
 
 // it needs a feature of the processor
-@cpu(Crc32c)
+@cpu(Crc32cNi)
 extern "sysv64"
   fn step(c: U32, w: U64): U32 =
     asm(stepText())
 
-let c2 = if cpu.has(Crc32c) then
+let c2 = if cpu.has(Crc32cNi) then
     unsafe step(c, w)
   else plainStep(c, w)
 
