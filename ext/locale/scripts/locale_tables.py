@@ -109,6 +109,31 @@ def numbers(n, system):
         s.get("currencyDecimal", ""), s.get("currencyGroup", "")]
 
 
+# the parts of a date that have a pattern of their
+# own, long, medium and short
+PARTS = ("yMMMM", "yMMM", "yM", "MMMMd", "MMMd", "Md",
+         "MMMMEd", "MMMEd", "MEd", "y")
+
+
+def part_pattern(found, skeleton):
+    """The pattern of a skeleton. A long one has the
+    names written out. CLDR has few of those, so it is
+    made from the medium one where there is none, as
+    CLDR's rule for skeletons has it."""
+    if "MMMM" not in skeleton:
+        return found[skeleton]
+    pattern = found.get(skeleton) or found[skeleton.replace("MMMM", "MMM")]
+    out = []
+    for m in re.finditer(r"('[^']*')|([a-zA-Z])\2*|[^a-zA-Z']+", pattern):
+        quoted, run = m[1], m[0]
+        if not quoted and run[0] in "ML" and len(run) == 3:
+            run = run[0] * 4
+        elif not quoted and run[0] in "Ec" and len(run) <= 3:
+            run = run[0] * 4
+        out.append(run)
+    return "".join(out)
+
+
 def parts_of_day(language, day):
     rules = periods.get(language, {})
     found = []
@@ -161,6 +186,8 @@ def read(tag):
     lines["t"] = names(c["timeFormats"], WIDTHS)
     plain = re.sub("'[^']*'", "", "".join(lines["t"]))
     lines["B"] = parts_of_day(language, day) if "B" in plain else []
+    available = c["dateTimeFormats"]["availableFormats"]
+    lines["g"] = [part_pattern(available, k) for k in PARTS]
     lines["j"] = names(c["dateTimeFormats"], WIDTHS) + names(
         c["dateTimeFormats-atTime"]["standard"], WIDTHS)
     z = main("dates-full", "timeZoneNames")["dates"]["timeZoneNames"]
