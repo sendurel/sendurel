@@ -301,6 +301,25 @@ The scan:
   registers is `movapd`. A float used in
   another way is a general word.
 
+## Functions in assembly
+
+A function of an `extern` whose body is an
+`asm(...)` is a unit whose marks hold its text and
+its tables (`ctasm.sndl` of `sndl/eval`).
+`asmfn.sndl` has the assembler of the target read
+the text, and puts the landing pad before it. No
+register is chosen in it and no pass changes it.
+
+- `asmFaults` gives what is wrong with the texts of
+  a program: what the convention asks, the stack,
+  the calls and jumps, and the features of the
+  processor.
+- A call loads the arguments as for a function of
+  C, by the convention after `extern`.
+- `cpu.has(F)` of core is a bit of the word
+  `sndl_cpu`, read in place. Where the word is
+  empty the runtime asks the processor.
+
 ## Windows
 
 The code is the same as for Linux, and inside

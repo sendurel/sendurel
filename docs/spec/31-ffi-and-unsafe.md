@@ -419,7 +419,7 @@ let n = unsafe addOne(41)
 - **Numbers, `Bool` and `Ptr<T>`** cross, each in a register. An `Int` does not, as in any `extern`: write `I64`. Those past the registers of the convention are on the stack, where it puts them.
 - **A call needs `unsafe`,** and a package that others depend on needs the grant `asm` for the function.
 - `lib`, `late` and `blocking` do not stand on such a block, nor `@symbol` or `@inline` on the function.
-- **Only native code runs it.** The interpreter and compile time stop at the call with a bug that names the function.
+- **Only native code runs it.** The interpreter and compile time stop at the call with a bug that names the function. A default in Sendurel serves both, as [Builds and targets](../toolchain/06-builds-and-targets.md) shows.
 
 **The text** is any `Str` known at compile time: a literal, a call of a function that builds it, or `embed("sum.s")`. It has the syntax of Intel on x86-64 and that of ARM on ARM64.
 
@@ -468,9 +468,55 @@ On ARM64 two instructions read the address: `adrp x3, {t}`, then `add x3, x3, :l
 - the stack at a `ret` is not where it was, or the text uses more than 4,096 bytes of it;
 - memory below the stack pointer is used;
 - the text calls something, or jumps out of itself;
-- the text does not end at a `ret` or a jump.
+- the text does not end at a `ret` or a jump;
+- an instruction that not every processor has, in a function without the mark for it.
 
 What the text does with memory is not checked. That is what the `unsafe` at the call says.
+
+## What the processor has
+
+Two processors of one architecture differ. `cpu.has(F)` asks for a feature as the program runs, and the mark `@cpu(F)` says that a function needs one.
+
+```
+@cpu(Crc32c)
+extern "sysv64"
+  fn step(crc: U32, w: U64): U32 =
+    asm(r"""
+      mov eax, edi
+      crc32 rax, rsi
+      ret
+      """)
+
+fn next(crc: U32, w: U64): U32 =
+  if cpu.has(Crc32c) then
+    unsafe step(crc, w)
+  else plainStep(crc, w)
+```
+
+- A text uses the instructions that every processor of the target has, and those of the features its function is marked with.
+- `@cpu(Avx2, Fma)` names several. The mark stands on a function of an `extern`, before a whole `extern`, or on a function in Sendurel.
+- **A marked function is used only where the program knows of the feature:** in the block of an `if cpu.has(F)`, after an `if not cpu.has(F)` that leaves, or in a function with the same mark. `and`, `or` and `not` are followed, and so are the guard of an arm and the condition of a `while`. Any other use is a compile error.
+- What is known there is known in a lambda too, and a marked function may be a value there. The features do not change while the program runs, so the value stays right wherever it goes.
+- A feature may hold others: after `cpu.has(Avx2)` a function marked `@cpu(Sse4)` may be called.
+- `main` takes no mark, since nothing asks before it.
+- The program asks the processor once, at the first question. On the interpreter and at compile time each answer is `false`, and so it is for a program run with `SNDL_CPU=plain`. A test uses that to run the code in Sendurel.
+
+| Feature | On x86-64 | On ARM64 |
+| --- | --- | --- |
+| `Sse4` | SSSE3, SSE4.1, SSE4.2, `popcnt` | never |
+| `Avx2` | AVX2, and the system keeps the wide registers. Holds `Sse4` | never |
+| `Fma` | the product and sum in one step. Holds `Sse4` | always |
+| `Avx512` | AVX-512 F, BW, DQ and VL. Holds `Avx2` and `Fma` | never |
+| `Bmi` | BMI1, BMI2, `lzcnt` | never |
+| `Aes` | AES-NI. Holds `Sse4` | FEAT_AES |
+| `ClMul` | PCLMULQDQ. Holds `Sse4` | FEAT_PMULL |
+| `WideAes` | VAES and VPCLMULQDQ. Holds `Avx2`, `Aes` and `ClMul` | never |
+| `Sha1`, `Sha256` | SHA-NI. Hold `Sse4` | FEAT_SHA1, FEAT_SHA256 |
+| `Sha512` | never | FEAT_SHA512 |
+| `Crc32c` | `crc32` of SSE4.2 | FEAT_CRC32 |
+| `Crc32` | never: `ClMul` does it | FEAT_CRC32 |
+
+The assembler has no instruction yet for `Avx2`, `Fma`, `Avx512` and `WideAes`. A text writes those as `.byte`, which is not checked for a feature.
 
 ## Tasks and threads
 
