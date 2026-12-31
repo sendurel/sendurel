@@ -69,6 +69,7 @@ pub fn forAll<..R>(
 ```
 
 - `arbitrary<T>()` makes a value of a type. It has a given for `Bool`, `Char`, `Str`, `Bytes`, `Int` and the sized integers, `Float`, `F32`, `Duration`, `Instant`, `()`, `Decimal`, `Range<Int>`, `Array<T>`, tuples of two to six parts, `Option`, `Result`, `List`, `Set` and `Map`. A record or a type with cases takes one with `derives Arbitrary`. The floats are whole numbers, quarters and tenths, with a NaN, an infinity or a large number now and then; sums of tenths round.
+- `arbitraryWhere<T>(rule)` gives a value that the rule takes, as `arbitraryWhere<Int>(n => n > 0)`. When the rule takes none of 50 values, the case is given up and is not counted.
 - `sndl test` runs a test that calls `arbitrary` under `forAll`, with the numbers of `--values` and `--seed`. A test that calls `forAll` itself is left as it is.
 - `draw(n)` gives a whole number from 0 to `n - 1`. `size()` says how large a value should be: it grows from 1 to 30 over the values of a run.
 - `noValue()` gives up a value that does not fit, and the runner makes another.
