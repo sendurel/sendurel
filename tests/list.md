@@ -435,6 +435,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-440 | `collection_close_wide.sndl` | Results, pairs and nested collections of resources close |
 | T-1271 | `copy_on_change.sndl` | A capacity changes no result, and a held value is copied |
 | T-251 | `defer_order.sndl` | `defer` with `use`: the order of cleanup on a return, an exit and a bug |
+| T-1702 | `each_gives.sndl` | `Each` gives its items away, and takes the value that is walked |
 | T-079 | `in_out.sndl` | Pop through an in-out argument and through a dot call |
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
 | T-1272 | `in_out_order.sndl` | The order of a change in-out, and two places of one variable |
@@ -457,8 +458,10 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-072 | `use_paths.sndl` | Cleanup runs on a normal return, on a named exit and on a bug |
 | T-081 | `value_semantics.sndl` | A list that is copied and then changed leaves the first one as it was |
 | T-076 | `var_assign.sndl` | Var, += and .= |
+| T-1700 | `walk_lends.sndl` | `map` and the like over a list of unique objects, which they lend |
 | T-816 | `weak_in_loop.sndl` | What is read after a loop is held while the loop runs, so a Weak read in its body still finds it |
 | T-622 | `weak_reach.sndl` | What keeps the target of a Weak reference alive: a closure, a field, a map, a caller, a task |
+| T-1701 | `yield_lends.sndl` | A generator that lends what it yields, `Yield<&Counter>` |
 | T-1366 | `yield_unique.sndl` | A generator gives a unique value away with `yield` |
 
 ### `samples`
@@ -1022,6 +1025,7 @@ Each breaks one rule, which its text names.
 | T-1173 | `dot_function_alone.sndl` | A dot function where no function type is expected |
 | T-1174 | `dot_function_count.sndl` | A dot function where two parameters are expected |
 | T-225 | `dropped_value.sndl` | A call whose value is dropped without `let _ =` |
+| T-1708 | `each_walked_twice.sndl` | A value with an `Each` is walked twice |
 | T-232 | `effect_not_in_needs.sndl` | A public function that uses an effect its `needs` clause does not list |
 | T-1175 | `effect_unique.sndl` | An effect is never marked `unique` |
 | T-524 | `effect_value_no_needs.sndl` | The name of an effect read as a value needs the effect |
@@ -1129,6 +1133,8 @@ Each breaks one rule, which its text names.
 | T-234 | `local_hides_import.sndl` | A top-level declaration with the name of an imported prefix |
 | T-1402 | `long_lambda_first.sndl` | A lambda over several lines is the last argument |
 | T-331 | `main_returns_int.sndl` | `main` returns an `Int` |
+| T-1706 | `map_gives_borrow.sndl` | `map` gives back the borrow of a unique object |
+| T-1705 | `map_takes_over.sndl` | A function that takes its argument over is given to `map`, which lends |
 | T-874 | `mark_as_not.sndl` | The mark `!` where no argument is passed in-out |
 | T-228 | `match_missing_case.sndl` | A `match` that misses a case |
 | T-347 | `match_two_views.sndl` | A match that mixes the cases of two views |
@@ -1376,6 +1382,7 @@ Each breaks one rule, which its text names.
 | T-1238 | `with_owned_in_search.sndl` | A `with` that closes stands in no such block either |
 | T-1239 | `with_plain_value.sndl` | A `with` whose value is no provider |
 | T-1353 | `with_type_variable.sndl` | `with` cannot install a provider for a type variable |
+| T-1707 | `yield_borrow_kept.sndl` | `toList` over a generator that lends |
 | T-1100 | `yield_other_type.sndl` | A `yield` of a text under `needs Yield<Int>` |
 
 ## Notes
