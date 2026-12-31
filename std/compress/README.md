@@ -35,9 +35,48 @@ let back = gzip.unpack(small)
 ```
 
 - `pack` has no exit and no effect, so it can run at compile time.
-- `gzip.pack` writes no name and no time, so the same bytes always pack to the same bytes.
+- `gzip.pack` writes no name and no time unless it is given them, so the same bytes always pack to the same bytes.
 - `gzip.unpack` reads members that follow one another, and gives their bytes one after the other. Zero bytes after the last member are passed over, as the tool `gzip` does: tapes and some tools fill a file up with them. Other bytes there are `Corrupt`, also a member after zeros.
 - `zlib.unpack` and `flate.inflate` stop where the data ends and pass over bytes after it.
+
+## The header of gzip
+
+```
+pub data Header =
+  (name: Str, time: Option<Instant>)
+
+pub fn header(data: Bytes): Header
+    | bad: CompressError
+```
+
+`gzip.pack` and `gzip.writer` take `name:` and `time:`, the name of the packed file and when it was changed. `gzip.header` reads the two from the first member.
+
+```
+let small = gzip.pack(data,
+    name: "a.txt", time: Some(at))
+let h = gzip.header(small)
+    on bad(e) => return broken(e)
+```
+
+- The name has no zero byte. A time is after 1970 and before 2106. Anything else is a `bug`.
+- A name that is not UTF-8 is read as Latin-1.
+
+## A dictionary
+
+Short data packs badly, since there is little to repeat. A dictionary is bytes that the data is likely to repeat, given to the packer and to the unpacker.
+
+```
+let small = zlib.pack(data,
+    dictionary: words)
+let back = zlib.unpack(small,
+    dictionary: words)
+    on bad(e) => return broken(e)
+```
+
+- `flate.deflate`, `flate.inflate`, `zlib.pack`, `zlib.unpack` and the `reader` and `writer` of both take `dictionary:`. Only its last 32K count.
+- Zlib data says which dictionary it needs, by its Adler-32. With none, or with another, unpacking is `Corrupt`.
+- Deflate data alone says nothing: with another dictionary it gives other bytes or `Corrupt`.
+- Gzip has no dictionary.
 
 ## Level
 
@@ -144,7 +183,7 @@ let back = zstd.unpack(small)
 - Frames that follow one another give their bytes one after the other. A skippable frame gives none. Other bytes after the last frame are `Corrupt`.
 - The check of a frame is verified when the frame has one.
 - A frame that says its size, and says more than the limit, takes `TooLarge` before any of it is unpacked.
-- Data that needs a dictionary is `Corrupt`.
+- Zstandard data that needs a dictionary is `Corrupt`.
 
 **The window.** A part of the data may repeat bytes from far back, so the unpacker holds the last ones it gave. A frame says how many it needs, its window. A window above `zstd.maxWindow`, 128 MiB, is `Corrupt`: it is the most the tool `zstd` reads too, unless it is told otherwise. Memory is taken as the bytes come, so a small file that asks for a large window does not get it.
 
@@ -182,11 +221,18 @@ pub let method: Method   // compress.zstd
 pub data Frame = | Raw | Zlib | Gzip
 
 pub fn unpacker(src: Reader,
-    frame: Frame, limit: Int): Unpacker
+    frame: Frame, limit: Int,
+    dictionary: Bytes = b""): Unpacker
 pub fn packer(to: Writer, frame: Frame,
-    level: Level): Packer
-pub fn zlibHeader(level: Level): Bytes
-pub fn gzipHeader(level: Level): Bytes
+    level: Level,
+    dictionary: Bytes = b"",
+    name: Str = "",
+    time: Option<Instant> = None): Packer
+pub fn zlibHeader(level: Level,
+    dictionary: Bytes = b""): Bytes
+pub fn gzipHeader(level: Level,
+    name: Str = "",
+    time: Option<Instant> = None): Bytes
 pub fn bytesLe32(x: Int): Bytes
 pub fn bytesBe32(x: Int): Bytes
 ```
