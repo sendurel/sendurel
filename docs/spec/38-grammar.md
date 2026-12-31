@@ -411,9 +411,9 @@ effect Coin =
 
 ```grammar
 given   = "given" [tparams] named
-          ["as" name] [needs] "="
-          (BLOCK of {clause} | clause
-           | expr | "...")
+          ["as" name] [needs]
+          ["=" (BLOCK of {clause}
+           | clause | expr | "...")]
 clause  = "." name ["(" list(cparam) ")"]
           "=>" body
 cparam  = name ":" type | pattern
@@ -423,7 +423,8 @@ derive  = "derive" Cap "<" Cap ">"
 
 - `given` takes no `pub`.
 - The form with an `expr` names the default provider of an effect.
-- Below `@builtin` a `given` may end after its type.
+- A `given` with no `=` ends with its line. It writes nothing: each operation has a default, or `@builtin` stands above it.
+- In the `needs` of an alias `_` may stand after `=>`, for a type that is not named.
 
 ```
 given<T> Show<List<T>> needs Show<T> =
@@ -431,6 +432,8 @@ given<T> Show<List<T>> needs Show<T> =
 
 given Eq<Str> as noCase =
   .eq(a, b) => a.lower == b.lower
+
+given Number<Money>
 
 given Trace = noTrace
 
