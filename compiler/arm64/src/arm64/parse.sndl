@@ -1,0 +1,253 @@
+// compiler/arm64/src/arm64/parse.sndl
+// Reading instructions from text, as
+// `insnText` writes them. The table of forms
+// says which operands a name takes, so a form
+// that the encoder has can be written.
+
+import sndl/asmtext
+import sndl/asmtext { Stmt, Tok }
+
+// A form with its mnemonic as tokens: those
+// before the operands and those after.
+data Known = (op: Op, form: Form, before: List<Tok>, after: List<Tok>)
+
+fn known(): Map<Str, List<Known>> =
+  var out: Map<Str, List<Known>> = [:]
+  for op in allOps() + allConds().map(c => Bc(c))
+    let fs = forms(op)
+    var names: List<Str> = []
+    for f in fs
+      let (head, tail) = f.name.splitOnce("%") on none => (f.name, "")
+      let before = asmtext.plainTokens(head) on bad(_) => continue
+      let after = asmtext.plainTokens(tail) on bad(_) => continue
+      let first = asmtext.tokensText(before.take(1))
+      if names.has(first) then continue
+      names .= push(first)
+      // every form under each name of the
+      // operation: `ldr` takes what `ldur` does
+      let mine = fs.map(g => Known(op, g, before.drop(1), after))
+      out = out with [first: (out.get(first) orelse []) + mine]
+  out with ["b.cs": out.get("b.hs") orelse [],
+    "b.cc": out.get("b.lo") orelse []]
+
+// A number, with `#` before it or not.
+fn number(p: List<Tok>): Int | none =
+  let t = if not p.isEmpty and p[0] == TMark('#') then p.drop(1) else p
+  match t
+    [TNum(v)] => v
+    [TMark(c), TNum(v)] => if c == '-' then asmtext.negated(v) else exit none
+    _ => exit none
+
+// The number after a letter of a register, 0 to
+// `top`.
+fn after(w: Str, letter: Str, top: Int): Int | none =
+  if not w.startsWith(letter) then exit none
+  let t = w[letter.byteSize..]
+  if t.isEmpty or not t.chars.toList.all(c => c.isDigit) then exit none
+  if t.byteSize > 1 and t.startsWith("0") then exit none
+  let n = t.parseInt orelse exit none
+  if n > top then exit none else n
+
+fn word(p: List<Tok>): Str | none =
+  match p
+    [TWord(w)] => w.lower
+    _ => exit none
+
+fn wideReg(p: List<Tok>): Reg | none =
+  let w = word(p)
+  match w
+    "sp" => Reg(32)
+    "xzr" => Reg(31)
+    "fp" => Reg(29)
+    "lr" => Reg(30)
+    _ => Reg(after(w, "x", 30))
+
+fn narrowReg(p: List<Tok>): Reg | none =
+  let w = word(p)
+  if w == "wzr" then Reg(31) else Reg(after(w, "w", 30))
+
+fn floatReg(p: List<Tok>, letter: Str): FReg | none =
+  FReg(after(word(p), letter, 31))
+
+// `v0.4s`, for the lanes `4s`.
+fn vecReg(p: List<Tok>, lanes: Str): FReg | none =
+  let (v, l) = word(p).splitOnce(".")
+  if l != lanes then exit none
+  FReg(after(v, "v", 31))
+
+// The count of `lsl #n`.
+fn shifted(p: List<Tok>): Int | none =
+  if p.isEmpty or p[0] != TWord("lsl") then exit none
+  number(p.drop(1))
+
+// A symbol: an operand of the block, and a
+// number of bytes after it.
+fn symbol(names: Map<Str, Str>, p: List<Tok>): (Str, Int) | none =
+  if p.isEmpty then exit none
+  let s = match p[0]
+    TName(n) => names.get(n) orelse exit none
+    _ => exit none
+  match p.drop(1)
+    [] => (s, 0)
+    [TMark(c), TNum(v)] =>
+      if c == '+' then (s, v) else if c == '-' then (s, 0 - v)
+      else exit none
+    _ => exit none
+
+fn lowSymbol(names: Map<Str, Str>, p: List<Tok>): (Str, Int) | none =
+  if p.size < 4 or p[0] != TMark(':') or p[1] != TWord("lo12")
+      or p[2] != TMark(':') then
+    exit none
+  symbol(names, p.drop(3))
+
+// Memory in brackets, or with `!` after them.
+fn memory(names: Map<Str, Str>, p: List<Tok>): Operand | none =
+  if p.size < 3 or p[0] != TMark('[') then exit none
+  let pre = p[p.size - 1] == TMark('!')
+  let end = if pre then p.size - 1 else p.size
+  if p[end - 1] != TMark(']') then exit none
+  let xs = asmtext.operands(p[1..end - 1].toList)
+  let b = wideReg(xs[0])
+  if xs.size == 1 then return (if pre then exit none else OMem(b, 0))
+  if xs.size == 2 then
+    let v = number(xs[1]) on none =>
+      if pre then exit none
+      let (s, add) = lowSymbol(names, xs[1]) on none =>
+        return OMemX(b, wideReg(xs[1]), 0)
+      return OMemLow(b, s, add)
+    return if pre then OPre(b, v) else OMem(b, v)
+  if pre or xs.size > 3 then exit none
+  OMemX(b, wideReg(xs[1]), shifted(xs[2]))
+
+fn condOf(p: List<Tok>): Cond | none =
+  let w = word(p)
+  let n = if w == "cs" then "hs" else if w == "cc" then "lo" else w
+  for c in allConds()
+    if condName(c) == n then return c
+  exit none
+
+// The operand of kind `p` that starts at part
+// `at`, and how many parts it took.
+fn take(names: Map<Str, Str>, p: Pat, ps: List<List<Tok>>, at: Int)
+    : (Operand, Int) | none =
+  // a shift of 0 of `movz` need not be written
+  if at >= ps.size then
+    if p is PHw(_) then return (OImm(0), 0)
+    exit none
+  let one = ps[at]
+  let a = match p
+    PX(_) => OX(wideReg(one))
+    PXS(_) => OX(wideReg(one))
+    PXX => OX(wideReg(one))
+    PW(_) => OW(narrowReg(one))
+    PWN(_) => OW(narrowReg(one))
+    PWW => OW(narrowReg(one))
+    PXShl =>
+      if at + 1 >= ps.size then exit none
+      return (OXShl(wideReg(one), shifted(ps[at + 1])), 2)
+    PD(_) => OD(floatReg(one, "d"))
+    PS(_) => OS(floatReg(one, "s"))
+    PB(_) => OD(floatReg(one, "b"))
+    PQ(_) => OQ(floatReg(one, "q"))
+    PV(_) => OD(vecReg(one, "8b"))
+    PVec(_, lanes) => OQ(vecReg(one, lanes))
+    PAdd =>
+      let v = number(one)
+      if at + 1 < ps.size then
+        if shifted(ps[at + 1]) != 12 or v < 0 or v > 4095 then exit none
+        return (OImm(v * 4096), 2)
+      OImm(v)
+    PHw(_) => OImm(shifted(one))
+    PMem(_) => memory(names, one)
+    PNear => memory(names, one)
+    PIndex(_) => memory(names, one)
+    PMemLow(_) => memory(names, one)
+    PPair => memory(names, one)
+    PPairPre => memory(names, one)
+    PBase => memory(names, one)
+    PPairPost =>
+      if at + 1 >= ps.size then exit none
+      match memory(names, one)
+        OMem(b, 0) => return (OPost(b, number(ps[at + 1])), 2)
+        _ => exit none
+    PTo19 => labelIn(one)
+    PTo26 => labelIn(one)
+    PSym =>
+      let (s, add) = symbol(names, one)
+      OSym(s, add)
+    PPage =>
+      let (s, add) = symbol(names, one)
+      OSym(s, add)
+    PLow =>
+      let (s, add) = lowSymbol(names, one)
+      OLow(s, add)
+    PCond(_) => OCond(condOf(one))
+    _ => OImm(number(one))
+  (a, 1)
+
+fn labelIn(p: List<Tok>): Operand | none =
+  match p
+    [TLabel(n)] => OLabel(n)
+    _ => exit none
+
+fn forForm(names: Map<Str, Str>, k: Known, toks: List<Tok>): Insn | none =
+  let n = k.before.size
+  let m = k.after.size
+  if toks.size < n + m then exit none
+  if toks.take(n) != k.before or toks.drop(toks.size - m) != k.after then
+    exit none
+  let ps = asmtext.operands(toks[n..toks.size - m].toList)
+  var args: List<Operand> = []
+  var at = 0
+  for p in k.form.pats
+    let (a, took) = take(names, p, ps, at)
+    if fieldOf(p, a) < 0 then exit none
+    args .= push(a)
+    at += took
+  if at != ps.size then exit none
+  Insn(k.op, args)
+
+fn insnOfText(w: Map<Str, List<Known>>, names: Map<Str, Str>, name: Str,
+              toks: List<Tok>): Insn | bad: Str =
+  for t in toks
+    if t is TName(n) then
+      if not names.has(n) then
+        exit bad("the block has no operand `{n}`")
+  let ks = w.get(name) orelse
+    exit bad("the assembler does not know `{name}`")
+  // a small number is moved as `movz` does it
+  let more = if name == "mov" then w.get("movz") orelse [] else []
+  for k in ks + more
+    let i = forForm(names, k, toks) on none => continue
+    return i
+  exit bad("`{name}` does not take these operands: "
+    + "`{asmtext.tokensText(toks)}`")
+
+/// The items of a text: instructions as ARM
+/// writes them, labels, `.byte` and `.balign`.
+/// `names` has the operands of the block, each
+/// with the symbol of its data: `adrp x0, \{k}`
+/// and `add x0, x0, :lo12:\{k}` give the address
+/// of `k`. An instruction the table does not
+/// have is bad, with its line. The labels are
+/// numbered from 0 in the order of the text.
+pub fn parse(text: Str, names: Map<Str, Str> = [:]): List<Item> | bad: Str =
+  let w = known()
+  var out: List<Item> = []
+  for s in asmtext.statements(text)
+    match s
+      SLabel(_, n) => out .= push(ILabel(n))
+      SBytes(line, bs) =>
+        if bs.size % 4 != 0 then
+          exit bad(asmtext.atLine(line, "an instruction has 4 bytes, and "
+            + "this line has {bs.size}"))
+        out .= push(IBytes(Bytes(bs.map(b => b.toU8))))
+      SAlign(line, n) =>
+        if n < 4 then
+          exit bad(asmtext.atLine(line, "an instruction stands at a "
+            + "multiple of 4"))
+        out .= push(IAlign(n))
+      SInsn(line, name, toks) =>
+        out .= push(IInsn(insnOfText(w, names, name, toks)
+          on bad(why) => exit bad(asmtext.atLine(line, why))))
+  out
