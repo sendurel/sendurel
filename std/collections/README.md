@@ -32,7 +32,7 @@ pub fn Table.empty<K, V>(
 pub fn get<K, V>(t: Table<K, V>, k: K): V
     | none
     needs Hash<K>, Eq<K>
-pub fn has<K, V>(t: Table<K, V>, k: K)
+pub fn contains<K, V>(t: Table<K, V>, k: K)
     : Bool
     needs Hash<K>, Eq<K>
 pub fn remove<K, V>(t: Table<K, V>, k: K)
@@ -60,7 +60,7 @@ pub fn read<K, V, U, ..R>(
 - A key needs `Eq` and `Hash`. It does not need `Ord`.
 - `t[k]` is the value of a key that must be there. A missing key is a `bug`. `t.get(k)` takes `none`.
 - On a `var`, `t[k] = v` stores a value, and `t with [k: v]` gives a changed table.
-- `get`, `has`, a store and `remove` take constant time on average, and `size` constant time.
+- `get`, `contains`, a store and `remove` take constant time on average, and `size` constant time.
 - The hash of a key changes with every run, since core hashes under a key drawn at the start. A sender cannot pick keys that all fall in one place, so a table may hold keys from outside.
 - A table walks in the order its keys were first stored. A key stored again keeps its place. When the new key is equal and not the same, as with an `Eq` that ignores case, the first one stays and only the value changes. A `Map`, an `LruCache` and `DisjointSetsOf` do the same. So two runs of a program walk a table the same way.
 - `remove` of a key that is not there gives the same table.
@@ -216,7 +216,7 @@ pub fn Pool.empty<T>(): Pool<T>
 pub fn add<T>(p: !Pool<T>, v: T): Handle<T>
 pub fn remove<T>(p: !Pool<T>,
                  h: Handle<T>): T | none
-pub fn has<T>(p: Pool<T>, h: Handle<T>): Bool
+pub fn contains<T>(p: Pool<T>, h: Handle<T>): Bool
 pub fn get<T>(p: Pool<T>, h: Handle<T>): T
     | none
 pub fn handles<T>(p: Pool<T>)
@@ -234,7 +234,7 @@ pub fn read<T, U, ..R>(p: &Pool<T>,
 - `p.read(h, f)` lends the value to a block, as a borrow. A stale handle is the exit `none`.
 - `p.remove(h)` takes the value out and gives it. Every copy of `h` is stale from then on, and `remove` of it takes the exit `none`.
 - A slot that is freed is used again by the next `add`, the last freed first, with a new generation. A stale handle never finds the new value.
-- `p.has(h)` is true for a handle that names a value now.
+- `p.contains(h)` is true for a handle that names a value now.
 - It has a `Seq` given of the pairs `(handle, value)` in slot order: `for (h, v) in p`. `p.size` is the number of values.
 - `Handle<T>` has `Eq`, `Hash` and `Show`, so it is a key of a `Table`. It shows as the slot and the generation, `3:1`.
 - A handle does not say which pool it came from. One of another pool with the same slot and generation names the value there.
