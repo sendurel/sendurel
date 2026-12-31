@@ -68,7 +68,7 @@ The group `ext`: official packages that are useful to many programs but not to m
 | [layout](../ext/layout/README.md) | Wrapped text, tables, short sizes and times |
 | [locale](../ext/locale/README.md) | Numbers, money, dates, plurals, lists, sorting and names in 107 languages |
 | [markdown](../ext/markdown/README.md) | Markdown as a tree, and as HTML |
-| [math](../ext/math/README.md) | Special functions: `erf`, gamma, Bessel |
+| [math](../ext/math/README.md) | Special functions such as `erf`, gamma and Bessel, least squares, eigenvalues, singular values, derivatives, primes, polynomials, integrals, distributions |
 | [msgpack](../ext/msgpack/README.md) | MessagePack, a binary data format |
 | [qr](../ext/qr/README.md) | QR codes as text or as a picture |
 | [svg](../ext/svg/README.md) | SVG drawings, read, changed and drawn as pictures of any size |
