@@ -36,6 +36,7 @@ sndl run --copies src/app/main.sndl
 
 - A list written in the source, as `[1, 2, 3]`, is part of the program file. The first change of one copies it.
 - A line is one of the program or of a package it depends on. A copy inside the standard library counts for the line that called it.
+- With several threads a second list follows: the ten lines that changed the most counts of values that threads share. Each such change is one step that the threads take in turn, so many of them make a program slower on more threads.
 - A program that ends by a bug, by `quit` or by a signal writes no list.
 - The program is built apart from the one without `--copies`, and runs a little slower.
 
