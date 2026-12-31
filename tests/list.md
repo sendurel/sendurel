@@ -403,7 +403,8 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1018 | `number_in_branch.sndl` | A number in a branch takes the type the place asks for |
 | T-031 | `ranges.sndl` | A..b and a..=b, and a range that is empty |
 | T-262 | `raw_delimiter.sndl` | Raw literals with their own delimiter, holding quotes and braces |
-| T-1417 | `slice_from_array_only.sndl` | A slice at a parameter that is not the first is taken from an array: the items of a list or of `Bytes` are copied into one first |
+| T-1417 | `slice_from_array_only.sndl` | A slice of small numbers at a parameter that is not the first is taken from an array: the items of a list or of `Bytes` are copied into one first |
+| T-1367 | `slice_two_kinds.sndl` | `&[T]` reads and `![T]` stores: the call says which, a part is lent on, slices that read stand side by side, and two parts go into one call when their bounds keep them apart |
 | T-612 | `store_past_end.sndl` | A store past the end of a list, of bytes or of an array is a bug of the kind `IndexOutOfRange`, and what it was given is not lost |
 | T-026 | `str_functions.sndl` | Trim, split, join, upper and stripPrefix |
 | T-023 | `str_insertion.sndl` | Expressions inserted into a string, and an escaped brace |
@@ -1171,6 +1172,7 @@ Each breaks one rule, which its text names.
 | T-852 | `par_named_fn_object.sndl` | Two branches reach one object, one of them through a lambda with a name |
 | T-867 | `par_one_slice.sndl` | Two branches change one slice |
 | T-862 | `par_self_and_state.sndl` | One branch of a clause calls its own object, and another uses what the object holds |
+| T-1374 | `par_slice_store_and_read.sndl` | One branch stores through a slice, and another reads a slice of the same array |
 | T-866 | `par_slices_overlap.sndl` | Two slices of one array overlap, and two branches change them |
 | T-822 | `par_two_branches_object.sndl` | Two branches of `par` use one object that keeps state |
 | T-823 | `par_wrapped_fn.sndl` | A branch of `par` calls a borrowed function through a lambda |
@@ -1269,6 +1271,12 @@ Each breaks one rule, which its text names.
 | T-870 | `slice_in_spawn.sndl` | A spawned task captures a slice that has a name |
 | T-871 | `slice_in_type_variable.sndl` | A slice fills a type variable, and gets a name that nothing follows |
 | T-868 | `slice_lent_twice.sndl` | One slice is lent twice in one call |
+| T-1372 | `slice_parts_overlap.sndl` | Two parts of one array in one call, one of them stores, and the bounds do not show that they are apart |
+| T-1371 | `slice_reads_marked.sndl` | `!` before a slice that reads makes none that stores |
+| T-1368 | `slice_reads_store.sndl` | An item is stored through a slice that reads |
+| T-1437 | `slice_reads_to_store.sndl` | A slice that reads is given where one that stores is expected |
+| T-1373 | `slice_store_beside.sndl` | An item of an array is stored while a slice of it with a name is still used |
+| T-1369 | `slice_store_no_mark.sndl` | An array goes to a slice that stores with no mark at the call |
 | T-873 | `slice_to_generic.sndl` | A slice is given to a generic function, whose body may use it in two branches |
 | T-1025 | `some_of_exit.sndl` | A test for `Some` on a call that takes the exit `none` |
 | T-836 | `spawn_inout.sndl` | A spawned task uses an in-out parameter |
