@@ -111,6 +111,7 @@ pub fn polynomial<T>(cs: List<T>)
 - `p.at(x)` is the value at `x`. `compose(p, q)` puts `q` in for the variable of `p`.
 - `p.coefficients`, `p.degree`, `p.derivative` and `p.integral` say what they give. The zero polynomial has the degree -1.
 - `p.realRoots` gives the real roots of a polynomial over `Float`, each once. Two roots that the rounding of the coefficients hides from each other count as one.
+- `realRoots` takes the coefficients as rounded. From a degree of about 38 this may hide roots that lie near one another. For exact coefficients, `p.realRoots(0.0)` finds these too.
 - `commonDivisor` counts small remainders as zero, since floats round.
 - `through(points)` is the polynomial through the points, and `lagrange(points, x)` its value at `x`. Two points with one x take the exit `repeated`.
 
