@@ -114,6 +114,15 @@ let thumb = background { shrink(photo) }
 let pages = urls.parMap(fetch, limit: 4)
 ```
 
+**A sum in parts.**
+
+```
+pub fn parSum<T>(xs: List<T>): T
+    needs Async, Monoid<T>
+```
+
+`parSum` adds up a list, several blocks at once. The blocks have 4096 items whatever the number of threads, so one list gives one result on every machine, also with numbers whose addition rounds. There it may differ in the last digits from `xs.sum`, which adds from the left.
+
 ## A latch
 
 ```
