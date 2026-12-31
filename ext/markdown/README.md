@@ -59,6 +59,37 @@ pub data Document =
 - Quotes and lists nest at most 100 deep, and so do marks in a line. Deeper marks stay as text.
 - The time grows with the size of the text, for hostile texts too.
 
+## Where a block stands
+
+```
+pub fn parsePlaced(s: Str,
+    dialect: Dialect = GitHub): Placed
+
+pub data Placed =
+  (page: Document, places: List<Place>,
+   notes: List<Place>)
+
+pub data Place =
+  (first: Int, last: Int,
+   inside: List<Place>)
+```
+
+`parsePlaced` reads as `parse` does, and says on which lines each block stood. An editor can then go from a block to its text and back.
+
+- Lines are counted from 1, the front matter included.
+- `places` has one place for each block of `page.blocks`, in the same order, and `notes` one for each of `page.notes`.
+- `inside` follows the tree: the blocks of a quote, the items of a list, and the blocks of an item. Other blocks have none.
+- A block ends on the last line that holds something of it: the closing marks of code, the line under a heading, but no empty line after it.
+- A link target that stood before a paragraph is no part of it.
+- There are no places of the parts inside a line.
+
+```
+let p = parsePlaced("- a\n- b\n\n> c")
+// p.places[0]: lines 1 to 2, with the items
+//   at 1 and at 2
+// p.places[1]: line 4
+```
+
 ## Front matter
 
 ```
@@ -285,7 +316,7 @@ d.toMarkdown
 
 ## Not there
 
-Math is not read, and the tree does not say where in the text a block stood.
+Math is not read.
 
 ## Prelude
 
