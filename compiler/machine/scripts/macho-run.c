@@ -170,12 +170,9 @@ static size_t m_stacksize(pthread_t t) {
 static int m_nothing(void) { return 0; }
 
 #ifdef PROBE
-// the functions of c-probe.c, see check-cabi.sh
-#define PROBES(X) X(words) X(floats) X(backI8) X(backU8) X(backI16) \
-  X(backBool) X(backF32) X(backF64) X(extras) X(named) X(even) X(deep) \
-  X(viaWords) X(viaFloats) X(viaI8) X(viaU16) X(viaBool) X(viaF32) \
-  X(viaF64) X(keeps) X(nest) X(sizeOfMixed) X(readMixed) X(fillMixed) \
-  X(viaMixed)
+// the functions of a probe, see check-cabi.sh: a file
+// that defines PROBES(X) as X(name) for each
+#include PROBE
 #define DECL(n) void probe_##n(void) __asm__("_" #n);
 PROBES(DECL)
 #endif
