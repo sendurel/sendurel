@@ -301,6 +301,10 @@ inBackground({ serve() })
 
 The entries of the block go to another task, which writes them to the log around the call. At most `capacity` wait, and then the block waits: none is dropped. All are written before the call returns.
 
+## A rotating file that programs share
+
+`sharedRotating(file, max, keep)` is `rotating` for a file that several programs write. It needs `Fs` and `Clock`. The program that turns the files holds `app.log.lock` while it does, so no file is renamed over another. A lock older than a minute is removed.
+
 ## A file by day
 
 ```
@@ -320,4 +324,4 @@ pub fn daily(file: Path,
 info  warn  debug  error
 ```
 
-`import std/log.files { * }` brings `rotating` and `daily`.
+`import std/log.files { * }` brings `rotating`, `sharedRotating` and `daily`.
