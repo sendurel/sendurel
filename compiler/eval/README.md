@@ -105,6 +105,27 @@ the host's stack.
   while continuations wait. It passes by those of
   a `@multishot` operation, which have no
   cleanup.
+- At load, a line that moves, compares or adds
+  numbers, reads a field, an item or a size, jumps
+  or calls becomes a compact form with its
+  operands and names resolved (`fast.sndl`). A
+  load, the work and the store after it are often
+  one. A line that its compact form cannot run,
+  as one that ends in a bug, runs from the form.
+- A value read for the last time is moved, so a
+  list with one holder changes in place. For
+  `o.items .= push(x)` the field is empty while
+  the list changes, where nothing can read it
+  (`inplace.sndl`).
+- A map and a set keep their keys in parts of at
+  most 64 (`rows.sndl`): a key put in or taken
+  out copies its part, not the whole.
+- A `resume` that is all a new handler's block
+  does, as in `next` of a `pull`, moves the part
+  under that handler itself. So a generator walked
+  this way does not grow. A walk for a kept
+  continuation passes by values whose type can
+  hold none, as a list of records of numbers.
 - A provider (`with`) and a handler stand in the
   context of a frame; an operation finds the
   innermost one of its effect, else the effect's
