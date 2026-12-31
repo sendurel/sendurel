@@ -169,6 +169,7 @@ exports = ["billing", "billing.tax"]
 - `allow` caps the effects a dependency may use. If `yaml` starts needing `Net` in an update, the build fails. With no `allow`, a dependency may use no effect: a package that does I/O needs the line.
 - `grant` permits a dependency to link native code or use `unsafe`.
 - A dependency may come from a git repository, at a tag or a commit: `{ git = "https://example.org/csv", tag = "v1.2.0" }`.
+- Or from the file of an archive: `{ url = "../dist/acme.csv-1.2.0.sndlib" }`.
 - A lockfile pins exact versions and content hashes. A workspace file groups several packages in one repository under one lockfile.
 - Build variables and native libraries are further manifest sections, described under Builds.
 - A `[preludes]` section lists, for a module, the names another package gets from `import m { * }`. It is described in the reference under Modules and imports.
@@ -373,9 +374,36 @@ Reload and pause requests are not designed yet.
 
 ## Published form
 
-Publishing a package is planned, not in version 0.1. [The roadmap](../roadmap.md) says when. A package of version 0.1 comes from a git tag or commit, or from a path.
+A published package is one archive, a file with the ending `.sndlib`. `sndl pack` writes it, and a line with `url` uses it. The archive holds the source of the package, and it is the same for every target. The binary sequent form in an archive is planned.
 
-A published package will be one archive, a file with the ending `.sndlib`. It holds the source, the binary sequent form, or both. The first version that publishes packages builds archives with the source.
+```
+acme.billing-1.4.0.sndlib
+  SNDLIB              sndlib 1
+  LICENSE
+  README.md
+  docs/rounding.md
+  package.toml
+  src/billing/invoice.sndl
+```
+
+- The file is named after the group, the name and the version of the package.
+- It is a zip archive, so any tool for zip files shows what is in it. The first entry is `SNDLIB`, not compressed. It holds the word `sndlib` and the number of the format, now 1.
+- The other files follow in the order of their names, with a fixed time. The same files give the same bytes.
+- In it are the manifest, the readme, the license and notice files, `src/`, `docs/`, and what `[publish] files` names. Files of tests, `tests/`, `bench/` and files whose name begins with a dot are left out.
+- The manifest is written anew. It has no comments and no `[dev-dependencies]`, a license of the workspace is written out, and a line with a `path` and a `version` keeps the version alone.
+- A program names a source file of the package as `acme.billing-1.4.0/src/billing/invoice.sndl`, in a trace too, wherever the cache is.
+
+**What `pack` refuses:**
+
+- a package that does not check, or does not check from the files of the archive alone
+- a kind other than `library` and `native`, and a `native` package that holds its library
+- a manifest with no `description` or no `license`
+- a dependency with a `path` and no `version`, or with a `url`
+- a file whose `SPDX-License-Identifier` line names a license that `license` does not
+- a file that the code embeds and `[publish] files` does not name
+- a symbolic link, and two paths that differ in case alone
+
+**What a build refuses.** An archive is not trusted. The tool unpacks one only when every path in it is a plain path of the package: no `..`, no absolute path, no link, no name twice. Nothing in an archive is run.
 
 **The notices of a program.** `sndl build` writes `<program>.notices.txt` beside a program that owes a notice.
 

@@ -69,11 +69,11 @@ A line that starts with `//:` is a line of the manifest. After the mark and one 
 sndl add ext/glob --file count.sndl
 ```
 
-With `--file`, the path after `--path` is still from the working folder, and the line has it from the folder of the file.
+With `--file`, the path after `--path` or `--url` is still from the working folder, and the line has it from the folder of the file.
 
 ## The lockfile
 
-A program file gets a lockfile only when a line names a package by git, or grants something. It stands beside the file, as `count.sndl.lock`, and has the form of [package.lock](04-manifest.md). `--locked` stops when it is missing or would change.
+A program file gets a lockfile only when a line names a package by git or by the file of an archive, or grants something. It stands beside the file, as `count.sndl.lock`, and has the form of [package.lock](04-manifest.md). `--locked` stops when it is missing or would change.
 
 ## The commands
 

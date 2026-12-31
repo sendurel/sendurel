@@ -195,6 +195,26 @@ expect "it runs as pinned" 0 "6" run --locked git.sndl
 rm git.sndl.lock
 expect "--locked needs the lockfile" 1 "git.sndl.lock" run --locked git.sndl
 
+# an archive: a path counts from the working folder, and
+# in the line from the folder of the file
+sed -i 's/^name .*/&\ndescription = "Twice"\nlicense = "MIT"/' \
+  lib/package.toml
+"$SNDL" pack lib > log 2>&1 || cat log
+mkdir packs && cp lib/out/pack/*.sndlib packs/lib.sndlib
+cp git.sndl tools/pack.sndl
+sed -i '/^\/\/:/d' tools/pack.sndl
+expect "add from an archive" 0 "../packs/lib.sndlib" \
+  add acme/lib --url packs/lib.sndlib --file tools/pack.sndl
+expect "it runs with the archive" 0 "6" run --locked tools/pack.sndl
+sed -i 's/hash = "blake3:..../hash = "blake3:0000/' tools/pack.sndl.lock
+expect "another hash names the lockfile" 1 "and pack.sndl.lock says" \
+  run tools/pack.sndl
+expect "and how to take the new one" 1 "--file tools/pack.sndl\`" \
+  run tools/pack.sndl
+expect "that takes it" 0 "blake3:" \
+  add acme/lib --url packs/lib.sndlib --file tools/pack.sndl
+expect "it runs again" 0 "6" run --locked tools/pack.sndl
+
 # a package of it
 expect "new --from" 0 "use.sndl, which stays" \
   new acme/use --from tools/use.sndl

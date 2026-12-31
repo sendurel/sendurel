@@ -14,14 +14,15 @@ The compiler, formatter, test runner and package manager share one front end, an
 | Inspect | `api`, `explain`, `imports`, `expand` | Print or compare the exported surface; show why a function needs an effect or has an exit; show a file's effective imports; show generated code |
 | Dependencies | `add`, `remove`, `update`, `tree`, `why`, `vendor` | Change and resolve dependencies; show the graph; show the path to one package; copy dependencies into the repository |
 | Trust | `audit`, `approve` | List grants and effects across the tree with known advisories; approve a new grant into the lockfile |
-| Registry | `search`, `publish`, `yank` | Find packages; publish a release; hide a bad one |
+| Publishing | `pack`, `publish` | Write the archive of a package; publish a release |
+| Registry | `search`, `yank` | Find packages; hide a bad release |
 | Toolchain | `toolchain`, `targets`, `config` | Install and pin a toolchain version; add targets; select a distribution; show and change the tool's settings |
 | Editors | `lsp`, `debug` | The language server; the debugger |
 | Deploy | `package` | Bundle an app and generate its service registration |
 
 **A program of one file.** `run`, `build`, `check`, `eval`, `test` and `fmt` take a file, and `sndl count.sndl` is `sndl run count.sndl`. [Program files](08-program-files.md) has its manifest and its commands.
 
-These commands are there: `new`, `init`, `check`, `build`, `run`, `clean`, `eval`, `test`, `fmt`, `add`, `config`, `version` and `help`. The others are planned, and [the roadmap](../roadmap.md) says in short what each version brings.
+These commands are there: `new`, `init`, `check`, `build`, `run`, `clean`, `eval`, `test`, `fmt`, `add`, `pack`, `config`, `version` and `help`. The others are planned, and [the roadmap](../roadmap.md) says in short what each version brings.
 
 **The language server** is planned. It is the same program, started as `sndl lsp`. The editor and the compiler therefore share one front end and cannot disagree. An editor extension is a thin launcher for it and is distributed separately.
 
@@ -218,7 +219,7 @@ out/
 - The manifest states intent. The lockfile records exact versions, content hashes, approved grants and effect limits.
 - A build contains one copy of each package per major version. Two copies of a type would break the rule that a given has one meaning.
 - `update` is planned. It picks the highest compatible versions, and the lockfile then fixes them.
-- A package comes from a git tag or commit, or a local path. The registry is planned, with private registries and mirrors.
+- A package comes from a git tag or commit, from the file of an archive, or from a local path. The registry is planned, with private registries and mirrors.
 - Package names carry their owner, as in `acme/billing`, which limits name squatting and look-alike names.
 - A published version will never change. `yank` hides a release from new resolutions without removing it.
 - The cache is addressed by content and shared between projects. It is one folder per user: the one the setting `cache.dir` names, else `$XDG_CACHE_HOME/sndl` or `~/.cache/sndl` on Linux, `~/Library/Caches/sndl` on macOS and `%LOCALAPPDATA%\sndl\cache` on Windows. It holds a native object for each module, keyed by the compiler, the target, the surfaces the module reads and its own code, so a change inside a body builds one object again. It also holds the form of each module, so a build lowers again only the modules whose source, or the source of a module they read, changed; a mark for each module of a dependency that the checker found right; and an index of each build, so a build with no change links the last one's objects and checks nothing; and the core library ready for `sndl eval`. Past the size `cache.max-size` gives, 2 GB unless set, a build removes the entries used longest ago. `--no-cache` builds without it. A registry or a team cache that serves compiled objects, keyed by compiler version, target and flags, is planned.
@@ -229,6 +230,7 @@ out/
 sndl add --git https://example.org/csv
 sndl add acme/csv --tag v1.3.0
 sndl add acme/money --path ../money
+sndl add --url ../acme.csv-1.2.0.sndlib
 sndl add acme/csv --allow Fs,Clock
 sndl add ext/events
 ```
@@ -237,13 +239,34 @@ sndl add ext/events
 
 - `--git` takes an address, and `--tag` or `--rev` what to build. With neither, it takes the tag of the highest version, as `v1.2.0` or `1.2.0`.
 - `--path` takes a folder, relative to the working folder.
+- `--url` takes the path of an archive, relative to the working folder. It pins the hash of the archive, also when another was pinned before. An address of the web is not supported yet.
 - A name of the group `ext` with neither is an extended package that came with the toolchain. Its line is a version alone, the first two numbers of the one that is there.
-- With no name, the name is the one of the library found there. A repository with several needs the name.
+- With no name, the name is the one of the package found there. A repository with several needs the name.
 - `--allow` and `--grant` take names joined by commas. `--version` writes a `version` beside the rest. `--dev` writes under `[dev-dependencies]`.
 - For a package that has a line, it changes what the command names and keeps the rest.
 - It allows no effect by itself. A build names the effects a package needs and the line does not allow.
 
 **Sources from git** are in the cache, under `git/`: a folder for each repository, and in it one for each commit. They are not counted in `cache.max-size` and not removed by a build. `--no-cache` still uses them.
+
+**Sources from archives** are in the cache too. `archives/` has each archive that a build read, under its hash, and `packages/` the files of each, in a folder named after the package, its version and the hash. They are not counted in `cache.max-size` and not removed by a build, and `--no-cache` still uses them.
+
+**Packing a package**
+
+```
+$ sndl pack
+check: 0 errors, 0 warnings
+pack: out/pack/acme.csv-1.2.0.sndlib
+pack: blake3:97ec0992[...]
+pack: uses the effect Fs
+```
+
+`sndl pack` writes the archive of the package in the working folder, or in the folder it is given. It publishes nothing. A package takes the file with a line `{ url = "<path>" }`.
+
+- The package is checked first, then once more from the files of the archive alone, as a program that depends on it reads them.
+- It prints the hash that a user's lockfile will hold, and the effects and grants that a user's line needs.
+- The same files give the same bytes, on every system.
+- It does not run the tests.
+- [Packages](03-packages.md), "Published form", has what the archive holds and what is refused.
 
 **What `publish` checks.** The command is planned.
 

@@ -141,7 +141,7 @@ license-files = ["LICENSE-MIT"]
 | `readme` | text | The page a registry shows first |
 | `license-files` | list of texts | License files with other names |
 
-- `description` and `license` are required to publish. No key is needed to build.
+- `description` and `license` are required by `sndl pack`. No key is needed to build.
 - `license` is an expression such as `MIT OR Apache-2.0`.
 - `readme` is `README.md` when the key is absent.
 - `license` names every license in the package, joined with `AND`, the licenses of third-party code included. A long expression may span lines.
@@ -186,14 +186,17 @@ The key is the package's name. The value is a version, or a table with these key
 | `git` | text | The address of its git repository |
 | `tag` | text | With `git`: the tag to build |
 | `rev` | text | With `git`: the commit to build, by its whole name: 40 digits, or 64 in a repository of SHA-256 |
+| `url` | text | The path of its archive, a file `.sndlib` |
 | `allow` | list of texts | The effects it may use |
 | `grant` | list of texts | What it may do beyond checking |
 
 - A bare text is the same as `{ version = "..." }`.
 - **`version`** accepts the same major number, at or above what is written: `"1.0"` takes 1.0.0 up to, not including, 2.0.0. Before 1.0 the minor number counts as the major: `"0.9"` takes 0.9.0 up to 0.10.0. The lockfile pins the one picked.
 - **`path`** is the folder of the package, relative to this manifest. The tool reads the manifest there, in turn, and builds the package from its source.
-- A line may have both `version` and `path`. The build uses `path`, and the published package keeps `version`. A package with a `path` line that has no `version` cannot be published.
+- A line may have both `version` and `path`. The build uses `path`, and the published package keeps `version`. A package with a `path` line that has no `version` cannot be packed.
 - **`git`** fetches the package from a git repository, at a `tag` or a `rev`, one of the two. A branch is not accepted: the build says exactly which code it took. The lockfile pins the commit. "Dependencies by git", below, has the rest.
+- **`url`** takes the package from one archive, a file. The lockfile pins the hash of the archive. "Dependencies by an archive", below, has the rest.
+- `path`, `git` and `url` exclude each other.
 - **`allow`** caps the effects the package may use. If it starts needing another in an update, the build fails.
 - A dependency with no `allow` may use no effect. A package that needs one fails the build until the line names it. The lockfile records what the lines allow each package.
 - An effect counts when the toolchain supplies a provider for it, as `Fs`, `Clock`, `Random`, `Entropy` or `Console`. A package uses one when a function of it needs it, or when its code reaches such a provider, as `fs.hostFs`, itself or through a function it calls. An effect whose provider only a caller can write, as `Yield` or an effect the package declares, needs no line.
@@ -263,7 +266,31 @@ exports = ["syntax"]
 - The lockfile pins the commit. A tag that is moved later changes nothing until the line changes.
 - With `version` beside `git`, the version of the package found must be one it accepts.
 
-**One name is one package in a build.** What a package you depend on asks for is fetched too. When two of them ask for a different tag or commit of one package, the build stops and names both. A line for the package in your own `[dependencies]` settles it: the lines of your own manifest win over those of the packages it uses. That line may also be a `path`, to work on a package in place.
+### Dependencies by an archive
+
+```
+[dependencies]
+"acme/csv" = {
+  url = "../dist/acme.csv-1.2.0.sndlib" }
+```
+
+The archive is a file that `sndl pack` wrote. [Packages](03-packages.md), "Published form", has what it holds. `sndl add` writes such a line.
+
+- The address is the path of the file, relative to this manifest.
+- An address of the web is not supported yet, and a build refuses it. Fetching from `https://` comes when the standard library has it.
+- The first command that needs the package writes the hash of the archive into `package.lock`. From then on an archive with another hash stops the build. The line itself holds no hash.
+- `sndl add acme/csv --url <file>` takes the archive as it is now, and pins it anew.
+- With `version` beside `url`, the version of the package found must be one it accepts.
+- An archive that is damaged, or is no archive of a package, is refused, and nothing of it is used.
+- Each build reads the file while it is there, so a change of it is seen. Without it, the build takes the package from the cache.
+- Only a package in a folder may have such a line. One that is itself from an archive or from git may not.
+
+```
+the address `https://example.org/csv.sndlib`
+is not supported yet: [...]
+```
+
+**One name is one package in a build.** What a package you depend on asks for is fetched too. When two of them ask for a different tag, commit or archive of one package, the build stops and names both. A line for the package in your own `[dependencies]` settles it: the lines of your own manifest win over those of the packages it uses. That line may also be a `path`, to work on a package in place.
 
 ```
 two different packages `acme/csv` are
@@ -271,7 +298,7 @@ asked for: [...] a line for it in your own
 [dependencies] settles it
 ```
 
-**A version alone** names a package of a registry. There is none yet, so such a line is an error, but for a package of the group `ext`.
+**A version alone** names a package of a registry. None is there, so such a line is an error, but for a package of the group `ext`.
 
 **A package of `ext`** is named by a version alone. The extended packages come with the toolchain, in the folder `ext/` beside `std/`, and the tool takes the package from there. The version must fit the one that is there.
 
@@ -508,22 +535,34 @@ restart     = "on-failure"
 
 ## [publish]
 
-What the archive of a published library holds. Publishing is planned, not in version 0.1, and these keys may change with it. [The roadmap](../roadmap.md) says when.
+What the archive of a package holds, as `sndl pack` writes it.
 
 ```
 [publish]
-source = true
-docs   = true
-files  = ["data/samples"]
+docs  = true
+files = ["data"]
 ```
 
 | Key | Type | Default | Adds |
 | --- | --- | --- | --- |
-| `source` | true or false | false | `src/` |
+| `source` | true or false | true | `src/` |
 | `docs` | true or false | true when `docs/` exists | `docs/` |
-| `files` | list of texts | empty | Other paths |
+| `files` | list of texts | empty | Other paths, each a file or a folder |
 
-The manifest, the readme and the license files are always in. Tests and benchmarks never are. [Packages](03-packages.md), "Published form", has the archive.
+- The manifest, the readme and the license files are always in. Tests and benchmarks never are.
+- A file that the code reads with `embed` must be named in `files`, itself or by its folder. `pack` names each one that is not.
+- `source = false` is refused by `pack`: a package is published with its source.
+
+Two more keys stand in the manifest of an archive. `pack` writes them, and an author does not:
+
+| Key | Type | Says |
+| --- | --- | --- |
+| `effects` | list of texts | The effects the package uses |
+| `grants` | list of texts | The grants it needs |
+
+They tell a reader what to write into `allow` and `grant`. No build trusts them: the checker finds the uses in the code.
+
+[Packages](03-packages.md), "Published form", has the archive.
 
 ## Files beside the manifest
 
@@ -595,19 +634,20 @@ dependencies = ["acme/csv"]
 | `git` | text | Its repository, for a git dependency |
 | `tag` | text | With `git`: the tag the manifest names |
 | `commit` | text | With `git`: the commit built |
+| `url` | text | The path of its archive, from the lockfile |
 | `hash` | text | The hash of its content |
 | `effects` | list of texts | The effects it was approved to use |
 | `grants` | list of texts | The grants it was given |
 | `dependencies` | list of texts | The packages it uses |
 
-- A package with neither `path` nor `git` comes from a registry, or is an extended package that came with the toolchain. An extended package has no `hash`: the pinned toolchain fixes its content.
-- For a package from a registry, `hash` is BLAKE3 over its published archive, written `blake3:` and hex. The cache of the compiled form hashes with BLAKE3 too.
+- A package with none of `path`, `git` and `url` comes from a registry, or is an extended package that came with the toolchain. An extended package has no `hash`: the pinned toolchain fixes its content.
+- For a package from an archive, `hash` is BLAKE3 over the bytes of the archive, written `blake3:` and hex. The tool `b3sum` prints the same digits.
 - For a package from a repository, `hash` is over the files of the commit: BLAKE3 over one line for each file, in the order of the paths, with the file's own BLAKE3 in hex, two blanks and the path. The tool `b3sum` prints such lines. Files with another hash stop the build.
 - A package from a folder has no `hash`: it is built from its source.
 - `effects` and `grants` are what the lines of your own manifest allow and grant: to the package a line names, and to every package that one uses.
-- The tool writes the file when a package of the build comes from a repository. A build of folders only has nothing to pin, and gets no lockfile.
+- The tool writes the file when a package of the build comes from a repository or an archive. A build of folders only has nothing to pin, and gets no lockfile.
 - The packages of `[dev-dependencies]` are in it too.
-- Commit the file. `check`, `build`, `run`, `test` and `add` update it when the manifest changes, and print each commit they pin.
+- Commit the file. `check`, `build`, `run`, `test` and `add` update it when the manifest changes, and print each commit and each hash they pin.
 - A name is locked once.
 
 ## A whole manifest
