@@ -187,6 +187,14 @@ use conns = [open(a), open(b)]
 // closed on every path: b, then a
 ```
 
+A resource that a pattern takes out of a value is owned by its name: the block of the arm closes it, returns it or passes it on. In an arm for `None`, for another case with no fields or for `[]`, the value that was matched has nothing left to close.
+
+```
+match conn
+  Some(c) => c.close()
+  None => ()
+```
+
 A `resource data` has no `close` of its own. A resource that needs its own cleanup, as one over a pointer of C, is a `resource codata` with a `.close()`.
 
 `use` closes the value only on the paths where it is still owned, so a function can open, prepare and return a resource safely.

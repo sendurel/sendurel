@@ -1084,6 +1084,12 @@ U16 and U18 hold for a block that calls one. One
 that is stored, returned or given to a `keep`
 parameter is checked as a kept lambda is.
 
+A resource that a pattern takes out of a value is
+owned by its name, and U09 asks at the end of its
+block that it went on (`scopeEnd`, ucheck.sndl). A
+pattern with no part, as `None` or `[]`, shows that
+the value matched is empty (event 85).
+
 U19 is for a `use` of a value that holds no
 resource (`bstmt.sndl`).
 
