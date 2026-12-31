@@ -170,6 +170,11 @@ The interfaces of core have these laws:
 - `CodecKey`: `readBack`. The text of a key reads back as the key. It needs the `Eq` of the key.
 - `Monoid`: `neutral` and `associative`. Adding the neutral element, on either side, changes nothing. `(a + b) + c` is `a + (b + c)`, so a sum is the same however it is grouped.
 
+- `Number`: `zero` and `unit`. Adding 0 and multiplying by 1 change nothing.
+- `Real`: `order`. `toFloat` keeps the order.
+- `Integer`: `parts` and `side`. `(a / b) * b + a % b` is `a`, and a rest has the sign of the divisor.
+- `Field`: `same` and `halves`. `a / 1` is `a`, and two halves are the whole.
+
 `Float` keeps them: floats have a total order, so a NaN equals itself. Its sums round, so two groupings may differ in the last digits, and `associative` allows for that.
 
 **A `Monoid` whose addition rounds** says when two sums are close enough, with `nearSum`. `nearSum(x, y, parts)` is whether `x` and `y`, two sums of `parts`, differ by no more than rounding explains.
@@ -345,14 +350,25 @@ smallest(tags)   // a Str
 **Every interface may take a name,** the operators and the interfaces behind syntax too.
 
 ```
-given Add<Int, Int => Int> as wrap =
-  .add(a, b) => a +% b
+given Add<Int, Int => Int> as clock =
+  .add(a, b) => (a + b) % 24
 
 fn twice<T>(a: T): T
     needs Add<T, T => T> =
   a + a
 
-twice<Int by wrap>(Int.max)   // -2
+twice<Int by clock>(15)   // 6
+```
+
+Core has two such names for the whole number types, `wrap` and `saturating`:
+
+```
+fn power<T>(x: T, n: Int): T
+    needs Number<T>
+
+power(3, 60)             // a bug
+power<Int by wrap>(3, 60)
+power<U8 by saturating>(3, 60)   // 255
 ```
 
 - A value carries no name. On a known type, `a + b`, `a < b`, `for`, `x[k]` and a literal use the default. In generic code they use the given that was passed, named or not.
