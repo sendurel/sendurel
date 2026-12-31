@@ -117,7 +117,7 @@ fn from(n: Int): Range =
 
 - Nothing in `nats` runs until an observation is made, so infinite structures need no special laziness feature.
 - A function is codata with one observation, the call.
-- A data type declares no `needs`. `Map<K, V>` asks nothing of `K`: the functions that build and read a map need `Ord<K>`.
+- A data type declares no `needs`. `Map<K, V>` asks nothing of `K`: the functions that build and read a map need `Ord<K>`. A declaration that names a `Map` or a `Set` whose key is a type with no `Ord` is a compile error, since no such value can be built.
 - An observation writes the types of its parameters and its result, as a function does, and so does an operation of an interface or an effect. A default body does not change that: `.greet: Str = "hi"`, never `.greet = "hi"`. An observation or operation with no result type and no default gives unit. A default that gives nothing writes the unit type: `.flush(): () = ()`.
 - An observation may declare type variables of its own, after its name. So may an operation of an interface or an effect. The caller chooses the type at each use, and the clause is written for every type.
 - `{T}` is the type of a suspended block returning `T`. A block in braces is evaluated only when forced; everything else is strict.
