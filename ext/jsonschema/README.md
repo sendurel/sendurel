@@ -91,9 +91,12 @@ pub data Options =
    maxSteps: Int,
    maxMistakes: Int,
    draft: Draft,
-   ownFormats: Map<Str, FormatCheck>)
+   ownFormats: Map<Str, FormatCheck>,
+   ownKeywords: Map<Str, KeywordCheck>)
 
 pub alias FormatCheck = keep Str -> Bool
+pub alias KeywordCheck =
+  keep (Json, Json) -> Option<Str>
 
 pub data Draft =
   | Draft7 | Draft2019 | Draft2020
@@ -105,7 +108,8 @@ pub let defaults: Options =
     maxSteps: 10_000_000,
     maxMistakes: 100,
     draft: Draft2020,
-    ownFormats: [:])
+    ownFormats: [:],
+    ownKeywords: [:])
 ```
 
 | Field | Meaning |
@@ -117,6 +121,7 @@ pub let defaults: Options =
 | `maxMistakes` | How many mistakes are told, causes included |
 | `draft` | What a schema with no `$schema` is read as |
 | `ownFormats` | Checks of `format` of a program's own, by name |
+| `ownKeywords` | Checks of keywords of a program's own, by name |
 
 A limit below 1 is a `bug`.
 
@@ -139,6 +144,33 @@ json-pointer  relative-json-pointer
 - `idn-email` and `idn-hostname` are not checked.
 - A format of a program's own is a function in `ownFormats`. One with a built-in name goes before the built-in one.
 - A `hostname` with a label in Punycode, `xn--…`, is checked for its letters and lengths, and the label is not decoded.
+
+## Keywords of a program's own
+
+A schema may have keywords that the standard does not have, and they are passed over. A function in `ownKeywords` makes one a check. It gets what the schema has under the keyword, and the value.
+
+```
+fn even(wanted: Json, v: Json)
+    : Option<Str> =
+  if wanted != Flag(true) then
+    return None
+  let n = v.int orelse return None
+  if n % 2 == 0 then None
+  else Some("must be even")
+
+// import ext/jsonschema { Options }
+let o = jsonschema.defaults
+  with (ownKeywords: ["even": even])
+let s = jsonschema.parse(
+  r#"{"even": true}"#, options: o)
+  on bad(e) => return
+```
+
+- `None` means that the value fits. A text is the message of a mistake, whose `rule` ends in the keyword.
+- The function is asked for each value that the keyword's schema is put on, of any kind.
+- It is not asked while the schema is read, so a value under the keyword that makes no sense is the function's to deal with.
+- A keyword of one of the three drafts is a `bug` as a name.
+- The steps of a check do not count the work of the function.
 
 ## Patterns
 
