@@ -181,7 +181,7 @@ pub resource opaque data Window =
 - A kept function captures no pinned value, also not one marked `unique`: its type does not say that it stays in its task. An object holds one when its type is marked `@pinned`.
 - A type variable marked `pinned` may be filled with a pinned type, as well as a unique or a plain one, and its body keeps the value in its task. The core collections, `Option` and `Result` mark theirs so: `fn first<pinned T>(xs: &List<T>)`. A variable marked `unique` refuses a pinned type.
 - A type variable marked `pinned` also takes a resource, pinned or not. So `List<Window>` and `Option<File>` exist, and each is a resource, as Resources says of a type that holds one.
-- The body of a function with `<pinned T>` treats a `T` as a resource. It binds none with `let` or `var`, and moves each one it owns: into the result, a call that takes it, or a value it builds. A variable marked `unique` or not marked refuses a resource.
+- The body of a function with `<pinned T>` treats a `T` as a resource. It binds none with `let` or `var`, and moves each one it owns: into the result, a call that takes it, or a value it builds. A variable marked `unique` or not marked refuses a resource. Since the `T` may be a value that must be finished, a `use` of one does not end it at a normal end: it is passed on there too.
 
 ```
 fn swap<pinned T>(p: (T, T)): (T, T) =

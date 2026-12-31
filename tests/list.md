@@ -441,6 +441,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1271 | `copy_on_change.sndl` | A capacity changes no result, and a held value is copied |
 | T-251 | `defer_order.sndl` | `defer` with `use`: the order of cleanup on a return, an exit and a bug |
 | T-1702 | `each_gives.sndl` | `Each` gives its items away, and takes the value that is walked |
+| T-1610 | `finish.sndl` | A value of a type marked `@finish` is finished by a function that takes it over, and closed on an exit, a bug and a cancel |
 | T-1609 | `generic_close.sndl` | A generic function closes what a value of its type variable holds, whatever the type is |
 | T-079 | `in_out.sndl` | Pop through an in-out argument and through a dot call |
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
@@ -1060,6 +1061,8 @@ Each breaks one rule, which its text names.
 | T-233 | `field_named_function.sndl` | A function with the name of a field of its first parameter's type |
 | T-1178 | `field_named_reserved.sndl` | A field with a reserved word as its name |
 | T-1328 | `file_when_name.sndl` | The condition of `@file:when` asks for the system or the processor only |
+| T-1617 | `finish_forgotten.sndl` | A value that must be finished is finished on each normal way |
+| T-1618 | `finish_generic.sndl` | A `pinned T` may stand for a value that must be finished, so a generic function passes it on |
 | T-990 | `fn_items_untyped.sndl` | A list with no type written, of functions that need an effect |
 | T-973 | `fn_of_if_untyped.sndl` | A `let` with no type written, whose value is an `if` of two functions, one with an exit |
 | T-989 | `fn_types_in_list.sndl` | A list of functions that need an effect, given where a list of functions with none is expected |
