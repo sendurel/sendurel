@@ -88,6 +88,44 @@ let costs = g.mapEdges(e => e.value * 2)
 
 The ids stay the same, so an id of `g` names the same node in each of them.
 
+## Edges into a node, and a new value
+
+```
+pub fn incoming<N, E>(g: Graph<N, E>,
+    n: NodeId): List<Edge<E>>
+pub fn setEdge<N, E>(g: Graph<N, E>,
+    from: NodeId, to: NodeId, v: E)
+    : Graph<N, E> | none
+```
+
+- `incoming` looks at every edge. `reverse` once is faster when many nodes are asked about.
+- `setEdge` changes the first edge from `from` to `to`, and takes `none` when there is none.
+
+## DOT text
+
+```
+pub fn toDot<N, E>(g: Graph<N, E>): Str
+    needs Show<N>, Show<E>
+```
+
+The text for the tool Graphviz: a `digraph`, with the `Show` of each value as the label. A node is named `n0`, `n1` and so on by its number.
+
+## Undirected graphs
+
+```
+pub opaque data UndirectedGraph<N, E>
+
+pub fn UndirectedGraph.empty<N, E>()
+    : UndirectedGraph<N, E>
+pub fn toDirected<N, E>(
+    g: UndirectedGraph<N, E>): Graph<N, E>
+```
+
+An edge of this type between `a` and `b` is one between `b` and `a`. It has `addNode`, `addEdge`, `removeEdge`, `removeNode`, `setEdge`, `edge`, `hasEdge`, `neighbors`, `degree`, `edges`, `edgeCount`, `hasNode`, `get`, `nodes` and `toDot`, as a `Graph` has them.
+
+- `edges` gives each edge once, with the node that was added first as `from`, and `edgeCount` counts it once.
+- The walks and `dijkstra` take a `Graph`, so give them `g.toDirected`.
+
 ## Walks
 
 ```
@@ -180,5 +218,5 @@ pub fn toPaths<W>(start: NodeId,
 `import std/graphs { * }` brings these names. The functions are imported by name, or found through the type.
 
 ```
-Graph  NodeId  Edge
+Graph  NodeId  Edge  UndirectedGraph
 ```
