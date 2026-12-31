@@ -83,6 +83,7 @@ So a pull request that leaves the compiler and the library alone starts testing 
 - `changes.sh` reads the names of the changed files and prints `docs`, `ext` or `full`.
 - `plan.py <level> <reach>` prints the jobs and targets of a run, for the job `changes`.
 - `tool-source.sh` prints the hash the cache keeps the tool under.
+- `tested.sh` says whether the merge queue tested a commit: the job `all` of its run on that commit passed.
 - `no-machine.sh <job name>` says whether a job of the run ended because no machine came for it.
 - `fmt.sh` fails when a source file is not in the layout of `sndl fmt`.
 - `internals.sh [part]` runs the checks of the job `internals`, all or one part.

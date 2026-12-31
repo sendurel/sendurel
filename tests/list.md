@@ -93,6 +93,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-047 | `for_forms.sndl` | For over a list, a range, map pairs and a generator |
 | T-045 | `if_expression.sndl` | If used as a value |
 | T-051 | `indexed_by_reverse.sndl` | Indexed, by and reverse, and why their order matters |
+| T-1357 | `jump_after_caught_bug.sndl` | A jump that a bug in a cleanup stopped is forgotten once the bug is caught |
 | T-1355 | `jumps_through_calls.sndl` | A jump out of a block given to the function around it leaves the call that the block stands in |
 | T-1349 | `jumps_through_loops.sndl` | A jump out of a block leaves its own loop or function, whatever is around the call |
 | T-1017 | `let_orelse_line.sndl` | An orelse on its own line after the value of a let pattern is the let's |
