@@ -260,6 +260,8 @@ fn prices(): Prices =
 
 ## Which tests run
 
+`sndl test` writes the line of each block as the block ends, into a file or a pipe too. So the results before a test that hangs are there.
+
 ```
 sndl test --name invoice
 sndl test --tag slow
