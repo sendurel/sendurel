@@ -69,7 +69,8 @@ The first `sndl eval` on a machine keeps the core library ready in the cache: it
 
 - `check`, `build`, `test` and `clean` work on one package or on a whole workspace. `run` and `eval` take one package, and `add` works on the package of the working folder.
 - The exit codes are the same for every command, for build pipelines and for agents. An option `--json` on every command is planned.
-- An option that a command does not take, one with no value, and one word more than it takes are wrong use, and nothing is done. For an option it does not have, the message lists those it takes.
+- An option that a command does not take, one with no value, and one word more than it takes are wrong use, and nothing is done. For an option it does not have, the message names the one that is close to it, or lists those it takes.
+- A message has the form `file:line:col: text [code]`. A line below it that starts with two spaces belongs to it. It gives another place, as `first declared here  file:line:col`, or a step of a chain of calls.
 - `sndl help` prints the commands and the options, and so does `--help` after a command.
 - `sndl --version`, or `sndl version`, prints the version, the commit and the target. A tool built from the source does not know its commit.
 - No command runs code from a dependency during a build, apart from compile-time code, which has no effects. There are no build scripts and no install hooks.
@@ -215,7 +216,7 @@ out/
 ```
 src/geo/area.sndl:7:3: in the package
 `acme/geo`: expected `Int`, found `Str` [B01]
-build: the checker gives 1 messages in
+build: the checker gives 1 message in
 dependencies
 ```
 
