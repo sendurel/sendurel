@@ -116,6 +116,8 @@ out/bin/app
 out/bin/libvendor.so
 ```
 
+On Windows the file is `vendor.dll`, and on macOS `libvendor.dylib`.
+
 ```
 $ sndl build
 build: beside the program, and needed where
@@ -123,7 +125,8 @@ it runs: out/bin/libvendor.so
 ```
 
 - It is the same in every folder a build writes: `out/bin/`, `out/debug/` for `sndl run` and `out/test/` for `sndl test`.
-- The program names the file by its own name, and looks in its own folder before the folders of the system.
+- The program names the file by its own name, and looks in its own folder before the folders of the system. A program for macOS looks in its own folder alone.
+- A dynamic library for macOS must be signed, at least ad hoc, or the system does not load it. The build copies the file as it is.
 - Someone who copies only the program gets the loader's message at the start.
 - Two packages that carry a file of one name are an error, since one folder holds them.
 
@@ -159,7 +162,10 @@ package.toml [LIB]
 - **One name of C is one function in a program.** Two declarations that take it from two libraries are an error.
 - The static library is built as position-independent code. What the linker cannot link is refused by name: a library built without `-fPIC`, one that picks functions at the start of the program (`ifunc`), and C++ with exceptions.
 - On glibc, a static library's own calls into the C library are bound when the program starts. One that uses threads needs glibc 2.34.
-- A static library says which other libraries of the system it calls with `needs`, and a program for glibc names them.
+- A static library says which other libraries of the system it calls with `needs`. A program for glibc names them. One for Windows imports each function from the DLL that has it, and one for macOS loads each library.
+- A static library for Windows is built for the universal C runtime alone, as llvm-mingw and GCC of MinGW build. One that Visual C++ built with its usual switches asks for the static part of Microsoft's runtime, which the toolchain does not carry: the link names what is missing.
+- The code that C runs before `main` runs: `.init_array`, `.CRT$XC` and `.ctors` of Windows, `__mod_init_func` of macOS. The probe of the stack that a C compiler calls for a large frame is in the linker. Other helper functions of a compiler, as a division of 128 bits, are not: a library brings them in its own archive.
+- On Windows and macOS a static library has no variable of a thread and no code for the end of the program. The link says so by name.
 
 ```
 src/zlib/zlib.sndl:3:16: no package gives

@@ -445,6 +445,8 @@ system   = "/usr/lib/libz.1.dylib"
 | | Static | Shared |
 | --- | --- | --- |
 | Linux | `lib<NAME>.a` | `lib<NAME>.so` |
+| macOS | `lib<NAME>.a` | `lib<NAME>.dylib` |
+| Windows | `<NAME>.lib` | `<NAME>.dll` |
 
 ```
 ext/zlib/
@@ -454,26 +456,39 @@ ext/zlib/
     linux-x64-musl/libz.a
     linux-x64-glibc/libz.a
     linux-arm64/libz.a
+    macos-arm64/libz.a
+    windows-x64/z.lib
+    windows-arm64/z.lib
 ```
 
 - The folder is `native/<target>/`, by the full name, such as `linux-x64-musl`. With no such file, `native/linux-x64/` serves both C libraries of that processor.
 - A `file` replaces the usual name. It may name folders below the target's, and no others.
 - The license and notice files of the package go into the notices file of a program that links a carried library.
-- A carried library links on Linux only. A static one links into every program. A shared one goes beside a program that loads libraries: one for glibc, or one for musl that is built on the system. On Windows and macOS the build says so.
+- A static library links into every program. It is an archive of objects in the target's own format: ELF, COFF or Mach-O. An archive that MinGW made, `libz.a` with COFF inside, is named with `file`.
+- A shared library goes beside a program that loads libraries: any but a self-contained one for musl. A program for Windows needs no import library, since the build reads the DLL. A library for macOS is of arm64 alone, not a universal file.
 
 **A library of the system** has no files in the package. `system` is the name the system's loader looks for, and on macOS a full path. A target whose way is the system's and that has no `system` is an error of the build. A program owes no notice for the library.
 
 A section may have `system` beside a carried file. A build on the system, with `link = "system"` under `[build]`, then names the system's copy and leaves the carried file out.
 
-**`needs`** lists the shared libraries of the system that a static library calls, by the names the loader looks for:
+**`needs`** lists the shared libraries of the system that a static library calls:
 
 ```
 [native.linux]
 needs = ["libm.so.6", "libdl.so.2"]
+
+[native.windows]
+needs = ["kernel32", "ws2_32"]
+
+[native.macos]
+needs = ["Security.framework",
+  "/usr/lib/libz.1.dylib"]
 ```
 
-- A program for glibc names them. With musl the list is not read: the C library is inside the program, or is the one file of the machine's musl.
-- A self-contained build takes only the files of glibc itself there. Another one needs `link = "system"`.
+- **On Linux** an entry is the name the loader looks for. A program for glibc names them. With musl the list is not read: the C library is inside the program, or is the one file of the machine's musl.
+- **On Windows** an entry is one of the DLLs that every Windows has, by its name without `.dll`. The linker knows the names that each gives. A function of the C library needs no entry. A function of a DLL that the list lacks is an error of the build, which names the DLL.
+- **On macOS** an entry is a full path, or the name of a framework of the system, as `Security.framework`. The program loads each, and a name is looked for in all of them when the program starts.
+- A self-contained build takes only what is a part of the system: the files of glibc itself, a DLL of Windows, a path under `/usr/lib/` or `/System/` of macOS. Another one needs `link = "system"`.
 
 Builds and targets, "Native libraries", has the rest.
 

@@ -244,10 +244,10 @@ fn main() =
 X
 refuses "no static library for the target" linux-x64-musl $D/tapp \
   "has no static library for linux-x64-musl: there is no "
-refuses "a static library on Windows" windows-x64 $D/tapp \
-  "which this version links only for Linux"
-refuses "a static library on macOS" macos-arm64 $D/tapp \
-  "which this version links only for Linux"
+refuses "no static library for Windows" windows-x64 $D/tapp \
+  "has no static library for windows-x64: there is no "
+refuses "no static library for macOS" macos-arm64 $D/tapp \
+  "has no static library for macos-arm64: there is no "
 library static system
 refuses "a static library of the system" $glibc $D/tapp \
   "a build reads no library of its machine"
@@ -256,8 +256,8 @@ refuses "no shared library for the target" $glibc $D/tapp \
   "has no shared library for linux-x64-glibc: there is no "
 refuses "a carried shared library with musl" linux-x64-musl $D/tapp \
   "is one static file that loads no library"
-refuses "a carried shared library on Windows" windows-x64 $D/tapp \
-  "puts beside a program only for Linux, and the target is"
+refuses "no shared library for Windows" windows-x64 $D/tapp \
+  "has no shared library for windows-x64: there is no "
 library static bundled
 if ! command -v gcc >/dev/null || [ "$(uname -m)" != x86_64 ]; then
   echo "left out: the static library, which takes gcc on x86-64"
@@ -465,6 +465,113 @@ else
     bad=1; echo "FAIL  no notice of musl, which is not in the program"
   else echo "pass  no notice of musl, which is not in the program"; fi
 fi
+fi
+
+# ---- libraries for Windows and macOS ----
+
+# These programs are built and not run. clang and
+# lld make the libraries, from C that includes
+# nothing.
+if ! command -v clang >/dev/null || ! command -v ld.lld >/dev/null ||
+    ! command -v llvm-ar >/dev/null; then
+  echo "left out: libraries for Windows and macOS, which take clang," \
+    "lld and llvm-ar"
+else
+  sed -i '/^\[build.linux\]/,+2d' $D/tapp/package.toml
+  cat > $D/w.c <<'Y'
+unsigned long GetCurrentProcessId(void);
+unsigned long long strlen(const char *);
+long t_none(void) { return 7 + (long)strlen(""); }
+long t_pid(void) { return GetCurrentProcessId() != 0; }
+int DllMain(void *h, unsigned r, void *p) { return 1; }
+Y
+  cat > $D/m.c <<'Y'
+double CFAbsoluteTimeGetCurrent(void);
+unsigned long strlen(const char *);
+long t_none(void) { return 7 + (long)strlen(""); }
+long t_pid(void) { return CFAbsoluteTimeGetCurrent() > 0; }
+Y
+  printf 'extern "C" lib "t"\n  fn t_none(): Int\n  fn t_pid(): Int\n\n%s\n' \
+    'fn main() = print(unsafe t_none() + unsafe t_pid())' \
+    > $D/tapp/src/tapp/tapp.sndl
+  # the folders of the Linux libraries make way
+  mv $N $D/native-linux
+  mkdir -p $N/windows-x64 $N/windows-arm64 $N/macos-arm64
+  clang --target=x86_64-w64-mingw32 -O2 -c $D/w.c -o $D/w-x64.o
+  clang --target=aarch64-w64-mingw32 -O2 -c $D/w.c -o $D/w-arm64.o
+  clang --target=arm64-apple-macos11 -O2 -c $D/m.c -o $D/m.o
+  # built <name> <target> <text>...: the build
+  # works, and the program has each text
+  n=0
+  built() {
+    name=$1 t=$2
+    shift 2
+    n=$((n + 1))
+    B=$D/wbin$n
+    if ! "$SNDL" build --target $t -o $B/t $D/tapp >$D/log 2>&1; then
+      bad=1; echo "FAIL  $name"; cat $D/log; return
+    fi
+    for x in "$@"; do
+      if ! grep -qaF -- "$x" $B/t; then
+        bad=1; echo "FAIL  $name: the program has no $x"; return
+      fi
+    done
+    echo "pass  $name"
+  }
+  # a carried shared library. lld needs no file of
+  # the system for a library that calls nothing
+  library shared bundled
+  echo 'long t_none(void) { return 7; } long t_pid(void) { return 1; }' \
+    > $D/m2.c
+  echo 'int DllMain(void *h, unsigned r, void *p) { return 1; }' \
+    | cat $D/m2.c - > $D/w2.c
+  clang --target=x86_64-w64-mingw32 -O2 -c $D/w2.c -o $D/w2-x64.o
+  clang --target=aarch64-w64-mingw32 -O2 -c $D/w2.c -o $D/w2-arm64.o
+  ld.lld -m i386pep --shared --export-all-symbols -e DllMain \
+    -o $N/windows-x64/t.dll $D/w2-x64.o
+  ld.lld -m arm64pe --shared --export-all-symbols -e DllMain \
+    -o $N/windows-arm64/t.dll $D/w2-arm64.o
+  clang --target=arm64-apple-macos11 -O2 -c $D/m2.c -o $D/m2.o
+  lld -flavor darwin -dylib -arch arm64 -platform_version macos 11.0 11.0 \
+    -install_name @rpath/libt.dylib -o $N/macos-arm64/libt.dylib $D/m2.o
+  built "a carried DLL for Windows on x64" windows-x64 t.dll
+  [ -f $B/t.dll ] || { bad=1; echo "FAIL  the DLL beside the program"; }
+  built "a carried DLL for Windows on ARM64" windows-arm64 t.dll
+  built "a carried library for macOS" macos-arm64 \
+    @executable_path/libt.dylib
+  [ -f $B/libt.dylib ] ||
+    { bad=1; echo "FAIL  the library beside the program"; }
+  cp $D/w-arm64.o $N/windows-x64/t.dll
+  refuses "a file that is no DLL" windows-x64 $D/tapp "t.dll: "
+  ld.lld -m arm64pe --shared --export-all-symbols -e DllMain \
+    -o $N/windows-x64/t.dll $D/w2-arm64.o
+  refuses "a DLL of another processor" windows-x64 $D/tapp \
+    "t.dll: the DLL is not for x64"
+  # a static library, and what it needs
+  llvm-ar rcs $N/windows-x64/t.lib $D/w-x64.o
+  llvm-ar rcs $N/windows-arm64/t.lib $D/w-arm64.o
+  llvm-ar rcs $N/macos-arm64/libt.a $D/m.o
+  library static bundled
+  refuses "a DLL that a static library does not say it needs" windows-x64 \
+    $D/tapp "GetCurrentProcessId is a function of kernel32.dll"
+  library static bundled '[native.windows]' 'needs = ["kernel32"]' \
+    '[native.macos]' 'needs = ["CoreFoundation.framework"]'
+  built "a static library for Windows on x64" windows-x64 \
+    GetCurrentProcessId strlen
+  built "a static library for Windows on ARM64" windows-arm64 \
+    GetCurrentProcessId strlen
+  built "a static library for macOS" macos-arm64 \
+    /System/Library/Frameworks/CoreFoundation.framework/CoreFoundation \
+    _CFAbsoluteTimeGetCurrent
+  library static bundled '[native.windows]' 'needs = ["zlib1"]'
+  refuses "a DLL to install that a static library needs" windows-x64 \
+    $D/tapp "which is no DLL that every Windows has"
+  library static bundled '[native.macos]' 'needs = ["libz.dylib"]'
+  refuses "a library with no path that a static one needs" macos-arm64 \
+    $D/tapp "on macOS that is a full path"
+  library static bundled '[native.macos]' 'needs = ["/opt/lib/libz.dylib"]'
+  refuses "a library to install that a static one needs, on macOS" \
+    macos-arm64 $D/tapp "which somebody must install"
 fi
 [ $bad = 0 ] && echo "all passed"
 rm -r $D

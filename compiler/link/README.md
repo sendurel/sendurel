@@ -48,7 +48,9 @@ It links what the compiler makes, the C library, and static libraries of C.
 - **Names.** A name has one definition. A weak one gives way to another. Two that are not weak stop the link.
 - **musl.** A member of `libc.a` goes in only when a name needs it. `LibcFiles` holds the start file, `crti.o`, `crtn.o` and the archive as bytes; `libcFiles` reads them from the folder of musl.
 - **glibc and the DLLs.** A name that no object defines comes from `systemNames`. No stub or import library is written: the program's own tables name the library, the name and its version.
-- **Static libraries.** `Job.archives` names them, and `image` takes their bytes as `Library`; only a program for Linux may have one. A member goes in when a name needs it, and the archives are searched in order, the C library last, until no member is added. On glibc a name that only such a member uses comes from `libc.so.6` or `libm.so.6`.
+- **Static libraries.** `Job.archives` names them, and `image` takes their bytes as `Library`; its members are objects of the target's own format. A member goes in when a name needs it, and the archives are searched in order, the C library last, until no member is added. On glibc a name that only such a member uses comes from `libc.so.6` or `libm.so.6`.
+- **Static libraries for Windows.** `windowsImage` takes the COFF members. A section that a second member defines again (COMDAT) is left out. A function asked for by its slot, `__imp_f`, gets a slot of the program's own. When a member has `.CRT$XC` or `.ctors`, the entry is a routine of the linker that calls those functions and goes on at the job's entry. The probe of the stack, `___chkstk_ms` and `__chkstk`, is the linker's. A name that nobody has is looked up in `winnames.sndl`, the names that each DLL of `windowsLibraries` gives: first in `ucrtbase.dll`, then in the DLLs of `Job.needs`.
+- **Static libraries for macOS.** A member is a Mach-O object, and the index is the one that macOS writes, `__.SYMDEF`. `elfOfMacho` (`machoelf.sndl`) makes the ELF object that it stands for, so it links as the compiler's own objects do; the tables for unwinding are left out. A name that nobody has comes from libSystem, or, with `Job.needs`, from any library that the program loads (a flat lookup).
 - **What gcc and clang write.** The largest common symbol of a name wins. The first group of a name is kept. `.init_array.N` runs by priority. A variable of a thread is reached from the thread's pointer: each longer way to one is made a plain sum. The `.debug_` sections of a static library are left out.
 - **Not linked.** An ifunc, `.ctors`, objects built with `-flto`, code that is not position independent in a program that is, and objects of another machine. Each stops the link with a message that names the member.
 
@@ -137,8 +139,8 @@ pub data Job = (
 - `libc` is the C library of a Linux program. Other targets ignore it.
 - `home` is the folder of the toolchain, where musl is looked for, or "".
 - `foreign` are the functions of C that the program declares, each with its shared library.
-- `archives` are the files of the static libraries, for Linux and the own linker only.
-- `needs` are shared libraries of the system that the static libraries call. A program for glibc names each, after those whose names it uses.
+- `archives` are the files of the static libraries, for the own linker only.
+- `needs` are shared libraries of the system that the static libraries call. A program for glibc names each, after those whose names it uses. For Windows they are DLLs, as `kernel32.dll`, and for macOS full paths.
 - With `beside`, a program that loads libraries looks for them in its own folder first: a run path of `$ORIGIN`.
 - With `loads`, a program for musl has no C library inside. It names musl's loader and asks for the C library's names from `libc.so`, with no versions, as a program of Alpine does. Its start is the one of a program for glibc.
 - Without `symbols`, a program for Linux or macOS holds no names of its own functions and data. One for Windows never does.
