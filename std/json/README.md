@@ -64,9 +64,12 @@ The options of one run: those the derived `Codec` reads, and what JSON does alon
 pub data Options =
   (codec: CodecOptions,
    indent: Int,
-   reading: Reading)
+   reading: Reading,
+   sortKeys: Bool = false,
+   ascii: Bool = false)
 
-pub data Reading = | Strict | Lenient
+pub data Reading =
+  | Strict | Lenient | Exact
   derives Eq
 
 pub let defaults: Options =
@@ -75,7 +78,9 @@ pub let defaults: Options =
 
 - `codec` is core's `CodecOptions`: a rule for every field name, how names are matched, what an unknown field does, and how `None` is written. Core's codec page has them.
 - `indent` of 0 writes one line. A larger one writes a member on a line.
-- `reading` is `Strict` by default. `Lenient` takes comments and a comma before a closing bracket.
+- `reading` is `Strict` by default. `Lenient` takes comments and a comma before a closing bracket. `Exact` is strict, and keeps the digits of every number with a fraction or an exponent: it is `Wide(text)`, so that a decimal loses nothing. `parseDecimal` of core reads it, and `encode` writes it back as it was.
+- `sortKeys` writes the members of every object in the order of their names. A `Json` is in that order already.
+- `ascii` writes every character past ASCII as an escape. `json.asciiOnly(text)` does the same to any JSON text.
 - `decode` and `encode` install the provider of `Coding` from the options, so a provider in scope does not reach them. `json` always says that a whole number reads as a `Float`.
 
 A program names its options once.
@@ -89,6 +94,29 @@ let u = json.decode<User>(text, api)
   on bad(e) => return badRequest(e.path)
 let s = json.encode(u, api)
 ```
+
+## Values from a document or a stream
+
+```
+pub fn decode<T>(doc: Json,
+    options: Options = defaults): T
+    | bad: DecodeError
+    needs Codec<T>
+pub fn decodeItems<T>(r: &Reader,
+    options: Options = defaults)
+    | io: IoError
+    | bad: DecodeError
+    needs Codec<T>, Yield<T>
+pub fn decodeLines<T>(r: &Reader,
+    options: Options = defaults)
+    | io: IoError
+    | bad: DecodeError
+    needs Codec<T>, Yield<T>
+```
+
+- `decode` of a `Json` reads a value from a document that is parsed already.
+- `decodeItems` reads a document that is an array, and yields each item as it comes. Only one item is held.
+- `decodeLines` does the same for JSON Lines.
 
 ## A document
 
@@ -248,6 +276,19 @@ for ev in json.events(stream)
       if isId then ids .= push(n)
     _ => ()
 ```
+
+**Writing events.**
+
+```
+pub unique codata EventWriter =
+  .write(event: Event) | io: IoError
+  .finish() | io: IoError
+
+pub fn eventWriter(to: Writer,
+    indent: NonNegInt = 0): EventWriter
+```
+
+The writer writes the text of a document as its events come, so the document need not be held. An event that does not fit where it stands is a `bug`, and so is `finish` before the document is whole.
 
 ## JSON Lines
 
