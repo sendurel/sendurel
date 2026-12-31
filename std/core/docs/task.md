@@ -1,6 +1,6 @@
 # core.task
 
-What tasks share: `spawn`, `Shared` and `Weak`, `greenThreads` and `threadPool`, the schedulers of programs, and `deterministic`, the scheduler of tests, with its `clock`.
+What tasks share: `spawn` and `start`, `Shared` and `Weak`, `greenThreads` and `threadPool`, the schedulers of programs, and `deterministic`, the scheduler of tests, with its `clock`.
 
 `par`, `race`, `select`, `scope` and `supervise` are part of the language. Concurrency has them. Channels, `background` and `parMap` are in the `sync` package.
 
@@ -18,6 +18,33 @@ pub fn spawn<..E>(s: &Scope,
 scope s
   for url in urls
     s.spawn { fetch(url) }
+```
+
+## start
+
+```
+pub fn start<..E>(s: &Scope,
+                  body: keep {() needs ..E})
+    : Task needs Async, ..E
+
+pub resource codata Task =
+  .wait() needs Async
+  .stop(within: Duration): Bool
+    needs Async
+  .close() needs Async
+```
+
+- `start` is `spawn` that gives the task back, as a resource.
+- `close` cancels the task and waits for its end, with its cleanups done. So `use` lines stop their tasks in reverse order.
+- `wait` waits until the task has ended by itself.
+- `stop` cancels the task and waits at most `within`. It gives whether the task has ended. A `close` after it waits on.
+- A cancel or a bug that ends the scope leaves a started task to its `close`.
+
+```
+scope s
+  use log = s.start { flushLoop() }
+  serve(8080, routes)
+// serve has ended: flushLoop is stopped
 ```
 
 ## Shared

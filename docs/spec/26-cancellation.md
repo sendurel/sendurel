@@ -46,6 +46,7 @@ The abort unwinds from wherever the task is suspended:
 
 - `use` cleanups run, so an open transaction rolls back.
 - Child tasks in `par` or a scope are canceled too.
+- A task made by `start` is canceled when its `use` closes it, so these stop one after the other (Concurrency).
 - An outgoing request in flight has its socket closed, so the upstream service sees the cancellation as well.
 
 **Rules**

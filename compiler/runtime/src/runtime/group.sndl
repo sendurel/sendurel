@@ -43,6 +43,8 @@ fn gSize(): Int = 128
 fn gNode(): Int = 136
 // the chain of providers of its owner
 fn gChain(): Int = 144
+// of a scope: 1 while its block runs
+fn gBody(): Int = 152
 fn groupWords(): Int = 24
 
 fn kindPar(): Int = 1
@@ -96,16 +98,21 @@ fn branchesStart(p: Int, n: Int) =
     i += 1
 
 fn groupTask(g: Int, f: Int, arg: Int, i: Int) =
-  // a task of a group that is canceled, or of a
-  // task that is, is canceled from its start
-  let off = sndl_load(g + gOut()) != outNone()
-    or startsCanceled(sndl_load(g + gOwner()))
+  let _ = groupTaskOf(g, f, arg, i, isCanceled(g))
+
+// Whether a task of the group is canceled from its
+// start: the group is, or the task that opened it.
+fn isCanceled(g: Int): Bool =
+  sndl_load(g + gOut()) != outNone() or startsCanceled(sndl_load(g + gOwner()))
+
+fn groupTaskOf(g: Int, f: Int, arg: Int, i: Int, off: Bool): Int =
   let t = rtTaskNew(f, arg, g, i, off)
   sndl_store(g + gLeft(), sndl_load(g + gLeft()) + 1)
   let last = sndl_load(g + gLast())
   sndl_store(t + tSib(), 0)
   if last == 0 then sndl_store(g + gFirst(), t) else sndl_store(last + tSib(), t)
   sndl_store(g + gLast(), t)
+  t
 
 fn groupDrop(g: Int, t: Int) =
   var pv = 0
@@ -121,11 +128,15 @@ fn groupDrop(g: Int, t: Int) =
 /// itself, or by a descriptor.
 pub fn flagBy(d: Int): Int = if d < 4096 then d else flagOf(d)
 
-/// Cancels the tasks of a group, in their order.
+/// Cancels the tasks of a group, in their order. A
+/// task made by `start` is left while the block of
+/// its scope runs: the block leaves too, and closes
+/// it at its place among the cleanups.
 pub fn rtCancelGroup(g: Int) =
+  let body = sndl_load(g + gBody()) != 0
   var t = sndl_load(g + gFirst())
   while t != 0
-    rtCancelTask(t)
+    if not body or sndl_load(t + tHandle()) == 0 then rtCancelTask(t)
     t = sndl_load(t + tSib())
 
 fn decide(g: Int, out: Int, v: Int, atts: Int, exitNo: Int) =
@@ -158,6 +169,7 @@ pub fn taskEnds(t: Int) =
     else if flagAt(g, i) == 1 then rtCross(v)
   sndl_store(g + gLeft(), sndl_load(g + gLeft()) - 1)
   groupDrop(g, t)
+  handleEnds(t)
   let kind = sndl_load(g + gKind())
   if x == -1 and v == rtCancelMsg() then dropBug(v, atts)
   else if sndl_load(g + gOut()) != outNone() then
@@ -431,6 +443,7 @@ pub fn rtItemDrop(t: Int) =
 pub fn rtTaskScope(f: Int, d: Int): Int =
   schedIn()
   let g = groupNew(kindScope(), 0)
+  sndl_store(g + gBody(), 1)
   schedOut()
   let out = zeroed(24)
   sndl_try_again(out, f, g)
@@ -439,8 +452,11 @@ pub fn rtTaskScope(f: Int, d: Int): Int =
   let x = sndl_load(out + 16)
   sndl_free(out)
   schedIn()
-  if x != 0 then
-    if sndl_load(g + gOut()) == outNone() then decide(g, outBlock(), 0, 0, 0)
+  sndl_store(g + gBody(), 0)
+  if x != 0 and sndl_load(g + gOut()) == outNone() then
+    decide(g, outBlock(), 0, 0, 0)
+  // what `rtCancelGroup` left while the block ran
+  else if isCanceled(g) then rtCancelGroup(g)
   groupWait(g)
   let bug = sndl_load(g + gOut()) == outBug()
   let msg = sndl_load(g + gVal())
@@ -468,6 +484,109 @@ pub fn bSpawn(g: Int, f: Int) =
   schedIn()
   groupTask(g, f, 0, 0)
   schedOut()
+
+// ---- a task as a resource
+//
+// `s.start { }` of core gives a `Task`, an object
+// that holds the handle made here. A handle has a
+// count: the task holds one until it is over. Its
+// words: 8 the task, 0 once it is over; 16 the first
+// node that waits for its end. They change under the
+// lock of the schedulers.
+
+fn hTask(): Int = 8
+fn hNodes(): Int = 16
+
+/// `startTask` of core: a task in the scope, and its
+/// handle. A cancel of the scope while its block
+/// runs is left to the closing of the handle.
+pub fn bStartTask(g: Int, f: Int): Int =
+  schedIn()
+  let h = rtAlloc(2, header(kObj(), noTable()))
+  let body = sndl_load(g + gBody()) != 0
+  let t = groupTaskOf(g, f, 0, 0, not body and isCanceled(g))
+  sndl_store(h + hTask(), t)
+  sndl_store(h + hNodes(), 0)
+  // the task may run, and end, on another thread
+  if threadsOn() then rtCross(h)
+  sndl_inc_c(h)
+  sndl_store(t + tHandle(), h)
+  schedOut()
+  h
+
+/// `taskOver` of core: whether the task has ended.
+pub fn bTaskOver(h: Int): Bool = sndl_atomic_load(h + hTask()) == 0
+
+/// `waitTask` of core: a point, where a cancel and
+/// the bug of a scope leave.
+pub fn bWaitTask(h: Int) =
+  rtPoint()
+  schedIn()
+  if sndl_load(h + hTask()) != 0 then
+    handleLink(rtWaitOn(nodeTask(), h, 0))
+    let _ = rtWait(rtLit("a task"), 0)
+    schedOut()
+  else
+    schedOut()
+    rtPointDone(0)
+
+/// `endTask` of core: the task is canceled and
+/// waited for. It is no point: what comes meanwhile
+/// waits for the next one.
+pub fn bEndTask(h: Int) =
+  schedIn()
+  handleCancel(h)
+  while sndl_load(h + hTask()) != 0
+    handleLink(rtWaitOn(nodeTask(), h, 0))
+    rtWaitHeld(rtLit("the end of a task"))
+  schedOut()
+
+/// `stopTask` of core: the same, for at most the
+/// Duration `d`.
+pub fn bStopTask(h: Int, d: Int) =
+  schedIn()
+  handleCancel(h)
+  let n = nanosOf(d)
+  let from = rtTimeHere()
+  while sndl_load(h + hTask()) != 0 and rtTimeHere() - from < n
+    rtArmNodes(2)
+    handleLink(rtWaitArm(0, nodeTask(), h, 0))
+    timerIn(rtWaitArm(1, nodeTimer(), 0, 0), n - (rtTimeHere() - from))
+    rtWaitHeld(rtLit("the end of a task"))
+  schedOut()
+
+// Cancels the task of a handle, unless it is over.
+// No task closes itself: a `Task` is a resource, so
+// no block of a task captures one.
+fn handleCancel(h: Int) =
+  let t = sndl_load(h + hTask())
+  if t != 0 then rtCancelTask(t)
+
+fn handleLink(x: Int) =
+  let h = sndl_load(x + 16)
+  let first = sndl_load(h + hNodes())
+  sndl_store(x + 24, first)
+  sndl_store(x + 32, 0)
+  if first != 0 then sndl_store(first + 32, x)
+  sndl_store(h + hNodes(), x)
+
+/// Takes a node out of those at its handle.
+pub fn handleUnlink(x: Int) =
+  let nx = sndl_load(x + 24)
+  let pv = sndl_load(x + 32)
+  if pv == 0 then sndl_store(sndl_load(x + 16) + hNodes(), nx)
+  else sndl_store(pv + 24, nx)
+  if nx != 0 then sndl_store(nx + 32, pv)
+
+// The task `t` is over: who waits for it goes on.
+fn handleEnds(t: Int) =
+  let h = sndl_load(t + tHandle())
+  if h == 0 then return
+  sndl_atomic_store(h + hTask(), 0)
+  // a wake takes the node out
+  while sndl_load(h + hNodes()) != 0
+    rtWakeNode(sndl_load(h + hNodes()), howValue(), 0)
+  sndl_dec_c(h)
 
 // ---- supervise
 
