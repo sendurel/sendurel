@@ -1051,6 +1051,16 @@ extern "C"
 
 // a function that C calls
 export "C" fn answer(): CInt = 42
+
+// a function in assembly, with a table
+@when(build.target.arch == X64)
+extern "sysv64"
+  fn at(i: I64): U32 =
+    asm(r"""
+      lea rax, [rip + {t}]
+      mov eax, dword ptr [rax + rdi*4]
+      ret
+      """, t: table(squares))
 ```
 
 A value in a type:

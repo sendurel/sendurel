@@ -534,7 +534,7 @@ The page is that of the reference.
 | R33 | a wrong `@fixture` or `@uses` | [Testing][test] |
 | R34 | an `extern` with a name that begins with `sndl_`, outside the runtime and `std` | [FFI][ffi] |
 | R35 | `resource` before a type that is no effect | [Resources][res] |
-| R36 | a type that a function of C does not take or give, or a body on one | [FFI][ffi] |
+| R36 | a type that a function of an `extern` does not take or give, a body on one that is no `asm(...)`, or a word or mark that does not go with one | [FFI][ffi] |
 | R37 | an `export "C"` function that C cannot call | [FFI][ffi] |
 | R38 | a type marked `@layout(C)` or `@layout(CUnion)` that has no layout in C | [FFI][ffi] |
 | R39 | `CStr` anywhere but as a parameter of a foreign function | [FFI][ffi] |
