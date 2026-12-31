@@ -62,14 +62,35 @@ fn serve(port: Int, routes: Routes)
     | io: IoError =
   use l = listen(port)
   scope s
-    for conn in l.accept()
-      s.spawn {
+    loop
+      s.spawn(l.accept()) { conn =>
         use c = conn
         respond(c, routes)
       }
 ```
 
 When `serve` exits, the scope cancels the open connections and each one's cleanup runs before the listener closes.
+
+**A task gets what it owns as an argument.** The block of `spawn` captures plain values only: no resource, no unique value, no `var` and no borrow. A value that stands before the block is handed over. It moves to the task, and the block gets it as its parameter.
+
+```
+s.spawn(conn) { c =>
+  use own = c
+  respond(own, routes)
+}
+s.spawn(conn, serveOne)
+s.spawn((conn, log)) { ((c, l)) =>
+  use a = c
+  use b = l
+  respond(a, b)
+}
+```
+
+- The value may be a resource, a unique value, a plain one, or a tuple of them. A pinned value and a borrow are refused.
+- The block owns the value. For a resource it binds it with `use`, gives it on, or closes it, as a function does with its parameter.
+- The value always reaches the block, since a task that is canceled before it has run still runs to its first suspension point. So a `use` at the start of the block closes it.
+- `s.start(conn) { c => ... }` and `background(conn) { c => ... }` have the same form.
+- A generic function cannot hand over a `T` marked `pinned`, since a pinned type may fill it. It takes a function that is called in the task, or names the type.
 
 Tests replace the network and the scheduler, with no change to the code under test:
 
@@ -120,7 +141,7 @@ fn main() =
 - `t.stop(within: 5.sec)` cancels the task and waits for its end for at most that time. It gives whether the task has ended.
 - `t.close()` can be called early, as for every resource. Neither `close` nor `stop` is a suspension point: a cancel that comes meanwhile lands at the next one.
 - A `Task` that is handed out of the block of its scope is not closed there, and the scope waits for the task to end.
-- The block is a kept function that captures what `spawn` may capture: no resource and no borrow. What several services use is a provider that owns the resource, as `Db` above, a channel or a `Shared`. An exit may not leave the block.
+- The block is a kept function that captures what `spawn` may capture: no resource and no borrow. A value of its own is handed over, as `s.start(conn) { c => ... }`. What several services use is a provider that owns the resource, as `Db` above, a channel or a `Shared`. An exit may not leave the block.
 
 The package `std/service` has services with a name, a timer that repeats, restarts, and a limit on the time their cleanups take.
 
@@ -231,7 +252,7 @@ let thumb = background { shrink(photo) }
 ```
 
 - It is for a long computation with no suspension point, for a slow call of C, and for a library of C that wants all its calls on one thread.
-- The block is a kept function: it captures what `spawn` may capture. Its value, its exits and a bug come back to the caller.
+- The block is a kept function: it captures what `spawn` may capture, and a value is handed over as `background(conn) { c => ... }`. Its value, its exits and a bug come back to the caller.
 - A cancel of the caller lands at the block's next suspension point. The caller goes on when the block has ended.
 - A value tied to its thread that the block makes stays in the block. Work for it comes over a channel.
 

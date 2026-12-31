@@ -133,7 +133,7 @@ A resource value must end up in exactly one of five places:
 
 - A `use` binding, which closes it on every path out of the scope.
 - The result of the function, which hands the duty to the caller.
-- An argument to a parameter that takes ownership, written without `&`. The function, the lambda or the clause with that parameter owns the value then, and the same rule holds there.
+- An argument to a parameter that takes ownership, written without `&`. The function, the lambda or the clause with that parameter owns the value then, and the same rule holds there. A task gets one so, as `s.spawn(conn) { c => ... }`.
 - A field of another resource, whose `close` then closes it. An object of a resource type that captures a resource holds it the same way: the resource moves in, and the object's `close` closes it. An object of any other type, and a kept function, may not capture one.
 - A `with` line, for a provider that owns a resource. It closes the provider at the end of the lines it covers.
 

@@ -1012,6 +1012,14 @@ pinned or not.
   variable.
 - `+` whose value is a resource takes its
   operands, so `xs + [x]` moves `xs`.
+- `s.spawn(conn) { c => ... }` is a call of
+  `spawnWith` of core (`withHandOver`,
+  blookup.sndl), since a function is found by its
+  name and first argument alone. The message says
+  `spawn`. It takes over a resource, and refuses a
+  pinned value (U14) and a borrow (U11). The block
+  in its body runs once, so there it owns the value
+  (`UCtx.hands`).
 
 ```
 fn forget<pinned T>(x: T) = ()   // U09
