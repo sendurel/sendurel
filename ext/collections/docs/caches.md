@@ -45,7 +45,7 @@ pub fn get<K, V>(c: !LfuCache<K, V>,
     k: K): V | none
 pub fn peek<K, V>(c: LfuCache<K, V>,
     k: K): V | none
-pub fn hasKey<K, V>(c: LfuCache<K, V>,
+pub fn contains<K, V>(c: LfuCache<K, V>,
     k: K): Bool
 pub fn put<K, V>(c: LfuCache<K, V>,
     k: K, v: V): LfuCache<K, V>
@@ -57,7 +57,7 @@ pub fn popWorst<K, V>(
     c: !LfuCache<K, V>): (K, V) | empty
 ```
 
-- `get` counts as a use, so it changes the cache and takes it in-out. `peek` and `hasKey` do not count.
+- `get` counts as a use, so it changes the cache and takes it in-out. `peek` and `contains` do not count.
 - `put` counts as a use, also for a key that is there.
 - `exchange` stores as `put` does, and hands back the entry it dropped, or `None`.
 - `popWorst` takes out the entry used the fewest times.

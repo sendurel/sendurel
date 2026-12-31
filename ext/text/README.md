@@ -64,7 +64,7 @@ pub fn remove<V>(m: Trie<V>, k: Str)
     : Trie<V>
 pub fn get<V>(m: Trie<V>, k: Str): V
     | none
-pub fn hasKey<V>(m: Trie<V>, k: Str)
+pub fn contains<V>(m: Trie<V>, k: Str)
     : Bool
 pub fn hasPrefix<V>(m: Trie<V>, p: Str)
     : Bool
