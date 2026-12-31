@@ -137,7 +137,7 @@ cd sendurel-0.1.0
 
 `cli/scripts/check-modes.sh` checks the debug and the release build: where each writes, what `build.debug` says, and the signs of a debug program.
 
-`cli/scripts/check-foreign.sh` checks functions of C in a program, through a package of kind `native`, and the messages when a library is not found. `cli/scripts/check-foreign-sample.sh` checks the sample binding under `tests/foreign/`; it fetches the source of zlib.
+`cli/scripts/check-foreign.sh` checks functions of C in a program, through a package of kind `native`, and the messages when a library is not found. `cli/scripts/check-foreign-sample.sh` checks the sample binding under `tests/foreign/`; it fetches the source of zlib. `cli/scripts/check-native-run.sh` builds and runs programs with a library that a package carries, on Windows and macOS.
 
 `cli/scripts/check-shared-cache.sh` builds several copies of a first package at once into one empty cache, some rounds of it: every build must end well. On Windows it shows a build that cannot replace a file another build has open.
 
