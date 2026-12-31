@@ -396,7 +396,7 @@ fail       law irreflexive of Ord<Rank>
 - The runner tries a law as it tries a property test, and a failure shows the values: `false for a = Rank(0, "")`.
 - `sndl test` on a package tries all its givens. On one file it tries the givens of that file.
 - The values of a data type are made from its fields, and it needs no `derives Arbitrary` for its laws. A refinement gets the values of its base type that fit.
-- An opaque type may keep a rule that its fields do not show, so its values are not made from them. Its laws are tried once it has a given of `Arbitrary`.
+- An opaque type may keep a rule that its fields do not show, so its values are not made from them. Its laws are tried once it has a given of `Arbitrary`. When a law fails on values made from the fields of a public type, the message says so and names this remedy.
 - That given stands in the module of the type. A `.test.sndl` file is the place for it, since no other package reads that file and no program holds it.
 - A given with type variables is tried with `Int` for each of them.
 - The law `associative` of `Monoid` speaks of sums that fit. Values whose sum overflows are given up, and others are made. In any other law an overflow is a failure.
