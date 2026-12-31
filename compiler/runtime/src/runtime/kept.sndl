@@ -1,0 +1,209 @@
+// compiler/runtime/src/runtime/kept.sndl
+// The values that `Kept` of core.foreign keeps for C.
+//
+// Each stands at a place of one table of the process.
+// C gets a word made of the place and the number of
+// its use, so a word that was released, and one that C
+// made up, are found out before anything is read.
+//
+// To read a value takes no lock, since a callback on a
+// thread that must be on time may do it. A place has a
+// state for that: the number of its use from bit 24,
+// bit 23 when it is released and still read, bit 22
+// while it holds a value, and below them how many
+// threads read it now. The last one to leave a
+// released place drops the value. To keep and to
+// release take the lock of the main heap.
+//
+// The table grows by blocks, each twice the last, and
+// none of them moves or is given back.
+
+// Words of a place: the state; the cell with the
+// value; the number and the name of its type; the next
+// free place, as a place and 1.
+fn kSize(): Int = 40
+fn kCellAt(): Int = 8
+fn kKey(): Int = 16
+fn kName(): Int = 24
+fn kNext(): Int = 32
+
+fn kHolds(): Int = 1 << 22
+fn kLeft(): Int = 1 << 23
+fn kUse(): Int = 1 << 24
+
+// Words of the table: the first free place and 1; how
+// many places were made; how many hold a value; then
+// the blocks, of 64 places, 128 and so on.
+fn tMade(): Int = 8
+fn tHeld(): Int = 16
+fn tBlocks(): Int = 24
+fn blockMost(): Int = 20
+
+// The place in a word is its low 28 bits, less 1.
+fn placeBits(): Int = 28
+
+fn tableWord(): Int = sndl_key_word() + 56
+
+fn keptTable(): Int = sndl_atomic_load(tableWord())
+
+// The address of place `i`, which was made.
+fn placeAt(t: Int, i: Int): Int =
+  var k = 0
+  var first = 0
+  while i >= first + (64 << k)
+    first += 64 << k
+    k += 1
+  sndl_atomic_load(t + tBlocks() + 8 * k) + kSize() * (i - first)
+
+fn keptRoom(bytes: Int): Int =
+  let p = calloc(1, bytes)
+  if p == 0 then
+    let _ = rtDie("no memory to keep a value for C")
+  p
+
+// A new place, under the lock.
+fn placeNew(t: Int): Int =
+  let i = sndl_load(t + tMade())
+  // the first place of a block makes the block
+  var k = 0
+  var first = 0
+  while i > first
+    first += 64 << k
+    k += 1
+  if i == first then
+    if k >= blockMost() then
+      let _ = rtDie("too many values are kept for C")
+    sndl_atomic_store(t + tBlocks() + 8 * k, keptRoom(kSize() * (64 << k)))
+  sndl_atomic_store(placeAt(t, i), kUse())
+  sndl_atomic_store(t + tMade(), i + 1)
+  i
+
+/// `keptAdd` of core: keeps the cell `c`, whose value
+/// is of the type with the number `key` and the text
+/// `name`. The word for C.
+pub fn bKeptAdd(c: Int, key: Int, name: Int): Int =
+  // any thread may read it from here on
+  rtCross(c)
+  rtCross(name)
+  sndl_inc_c(c)
+  sndl_inc_c(name)
+  let lock = sndl_heap_main()
+  heapLock(lock)
+  var t = keptTable()
+  if t == 0 then
+    t = keptRoom(tBlocks() + 8 * blockMost())
+    sndl_atomic_store(tableWord(), t)
+  var i = sndl_load(t) - 1
+  if i < 0 then i = placeNew(t)
+  else sndl_store(t, sndl_load(placeAt(t, i) + kNext()))
+  let p = placeAt(t, i)
+  sndl_store(p + kCellAt(), c)
+  sndl_store(p + kKey(), key)
+  sndl_store(p + kName(), name)
+  let _ = sndl_atomic_add(t + tHeld(), 1)
+  heapUnlock(lock)
+  let s = sndl_atomic_add(p, kHolds())
+  (s / kUse() << placeBits()) | (i + 1)
+
+// The place of a word, or 0 when no place has it.
+fn keptPlace(w: Int): Int =
+  let t = keptTable()
+  let i = (w & ((1 << placeBits()) - 1)) - 1
+  if t == 0 or i < 0 or i >= sndl_atomic_load(t + tMade()) then 0
+  else placeAt(t, i)
+
+// Whether the state `s` is that of the use that the
+// word names, with its value there.
+fn holdsFor(s: Int, w: Int): Bool =
+  s / kUse() == w >> placeBits() and s & kHolds() != 0
+
+/// `keptValue` of core: the value of a word, with a
+/// count of its own.
+pub fn bKeptValue(w: Int, key: Int, name: Int): Int =
+  let p = keptPlace(w)
+  if p == 0 then return noValue("Kept.at")
+  let s = sndl_atomic_add(p, 1)
+  if not holdsFor(s, w) then
+    leavePlace(p)
+    return noValue("Kept.at")
+  if sndl_load(p + kKey()) != key then
+    let had = rtConcat(sndl_load(p + kName()), rtLit("`"))
+    leavePlace(p)
+    let m = rtConcat(rtLit("`Kept.at` asks for `"), name)
+    let m2 = rtConcat(m, rtLit("`, and the value kept is of type `"))
+    return rtBugOf(m2, had)
+  let c = sndl_load(p + kCellAt())
+  let v = sndl_load(c + 8)
+  if (sndl_load(c) >> 16) & 1 == 1 then sndl_inc_c(v)
+  leavePlace(p)
+  v
+
+fn noValue(who: Str): Int =
+  rtBugOf(rtConcat(rtLit("`"), sndl_strword(who)),
+    rtConcat(rtLit("`: no value is kept under this word: it was released, "),
+      rtLit("or `Kept` did not give it")))
+
+/// `keptDrop` of core: lets the value of a word go.
+pub fn bKeptDrop(w: Int) =
+  let p = keptPlace(w)
+  loop
+    let s = if p == 0 then 0 else sndl_atomic_load(p)
+    if not holdsFor(s, w) then
+      let _ = noValue("release")
+      return
+    if sndl_atomic_cas(p, s, s - kHolds() + kLeft()) == s then
+      if s % kHolds() == 0 then placeFree(p, s - kHolds() + kLeft())
+      return
+
+// A thread has read a place.
+fn leavePlace(p: Int) =
+  let s = sndl_atomic_add(p, -1) - 1
+  if s & kLeft() != 0 and s % kHolds() == 0 then placeFree(p, s)
+
+// A released place that no one reads takes its next
+// use, and its value goes. One thread finds the state
+// `s` still there.
+fn placeFree(p: Int, s: Int) =
+  if sndl_atomic_cas(p, s, (s / kUse() + 1) * kUse()) != s then return
+  let c = sndl_load(p + kCellAt())
+  let name = sndl_load(p + kName())
+  let t = keptTable()
+  let lock = sndl_heap_main()
+  heapLock(lock)
+  sndl_store(p + kNext(), sndl_load(t))
+  sndl_store(t, placeNo(t, p) + 1)
+  let _ = sndl_atomic_add(t + tHeld(), -1)
+  heapUnlock(lock)
+  sndl_dec_c(c)
+  sndl_dec_c(name)
+
+fn placeNo(t: Int, p: Int): Int =
+  var k = 0
+  var first = 0
+  loop
+    let b = sndl_atomic_load(t + tBlocks() + 8 * k)
+    if b != 0 and p >= b and p < b + kSize() * (64 << k) then
+      return first + (p - b) / kSize()
+    first += 64 << k
+    k += 1
+
+/// Whether a task that waits may yet be woken by a
+/// function that C calls: it reaches the program by a
+/// value that is kept.
+pub fn rtKeptWakes(): Bool =
+  let t = keptTable()
+  t != 0 and sndl_atomic_load(t + tHeld()) > 0 and rtCallsBack()
+
+/// The end of the program: the values that were never
+/// released go, as those of the modules do.
+pub fn rtKeptEnd() =
+  let t = keptTable()
+  if t == 0 then return
+  var i = 0
+  while i < sndl_load(t + tMade())
+    let p = placeAt(t, i)
+    if sndl_load(p) & kHolds() != 0 then
+      sndl_store(p, kUse())
+      sndl_dec_c(sndl_load(p + kCellAt()))
+      sndl_dec_c(sndl_load(p + kName()))
+    i += 1

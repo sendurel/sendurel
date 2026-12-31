@@ -559,6 +559,7 @@ The page is that of the reference.
 | B64 | a dot call without parentheses of a function that changes its receiver or needs an effect | [Calling functions][call] |
 | B59 | a call through a `Ptr` of a type that no function of C has | [FFI][ffi] |
 | B60 | a `bindLate` whose table is no literal, or none of the package | [FFI][ffi] |
+| B65 | a `Kept` of a type that is not written out | [FFI][ffi] |
 
 ### Compile time: D
 
