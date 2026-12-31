@@ -61,13 +61,16 @@ open = true
 ## Options
 
 ```
-pub data Options = (codec: CodecOptions)
+pub data Options =
+  (codec: CodecOptions,
+   multiline: Bool = false)
 
 pub let defaults: Options =
   Options(plainOptions)
 ```
 
 - `codec` is core's `CodecOptions`: a rule for every field name, how names are matched, what an unknown field does, and how `None` is written.
+- `multiline` writes a text with a line end as a string of several lines, in `encode` of a value and of a table. See below.
 - TOML has two kinds of number. A whole number reads into a `Float` field only when `wholeAsFloat` says so.
 
 ```
@@ -94,7 +97,8 @@ pub data Toml =
 
 pub fn parse(text: Str): Toml
     | bad: ParseError
-pub fn encode(doc: Toml): Str
+pub fn encode(doc: Toml,
+    options: Options = defaults): Str
 pub fn inline(t: Toml): Str
 pub let inlineWidth: Int = 80
 ```
@@ -111,6 +115,18 @@ pub let inlineWidth: Int = 80
 - Arrays and tables nest at most `toml.maxDepth` deep, which is 128. Each part of a dotted key and of the header above it counts as one: in `[a.b]`, the key `c.d` is four deep. Deeper is `bad`, also from `set`. `encode` stops with a bug on a deeper value made in code.
 - `encode` writes the plain keys of a table first, then each table under its header, then each array of tables. A table that holds only tables gets no header of its own. A table inside a table of the top that holds plain values is written inline when its line fits in `inlineWidth`, 80 columns: `"x/y" = { path = "../y" }`. `encode` of a value that is not a table is a `bug`.
 - `inline` writes one value as it stands after `=`, an array and a table on one line.
+- With `multiline`, a text with a line end that is the value of a key stands between `"""`, each of its lines on a line. A text in an array or in an inline table stays on one line. A table that holds such a text is not written inline. The text reads back the same.
+
+```
+let how = toml.defaults with (
+  multiline: true)
+toml.encode(Table([
+  "note": Text("one\ntwo\n")]), how)
+// note = """
+// one
+// two
+// """
+```
 
 ```
 let doc = toml.parse(text)
