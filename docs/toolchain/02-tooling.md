@@ -19,6 +19,8 @@ The compiler, formatter, test runner and package manager share one front end, an
 | Editors | `lsp`, `debug` | The language server; the debugger |
 | Deploy | `package` | Bundle an app and generate its service registration |
 
+**A program of one file.** `run`, `build`, `check`, `eval`, `test` and `fmt` take a file, and `sndl count.sndl` is `sndl run count.sndl`. [Program files](08-program-files.md) has its manifest and its commands.
+
 These commands are there: `new`, `init`, `check`, `build`, `run`, `clean`, `eval`, `test`, `fmt`, `add`, `config`, `version` and `help`. The others are planned, and [the roadmap](../roadmap.md) says in short what each version brings.
 
 **The language server** is planned. It is the same program, started as `sndl lsp`. The editor and the compiler therefore share one front end and cannot disagree. An editor extension is a thin launcher for it and is distributed separately.
@@ -36,6 +38,16 @@ sndl run --copies src/app/main.sndl
 - A program that ends by a bug, by `quit` or by a signal writes no list.
 - The program is built apart from the one without `--copies`, and runs a little slower.
 
+**Finding cut chains.** A chain of `map`, `filter` and the like becomes one loop, with no list in between, where that cannot change what the program does. `sndl build --chains` builds, and writes to standard error each place where a chain is cut, with the reason.
+
+```
+sndl build --chains src/app/main.sndl
+```
+
+- At a cut the steps before it make a list.
+- A line is one of the program or of a package it depends on, not of the standard library.
+- [The page on the passes](../internals/05-sequent-passes.md) says what joins.
+
 **Running without a build.** `sndl eval` runs a program on the interpreter of the Sequent form. With `-e` it takes an expression and prints its value.
 
 ```
@@ -43,6 +55,8 @@ sndl eval
 sndl eval src/app/main.sndl -- in.txt
 sndl eval -e '[1, 2].map(x => x * 2)'
 ```
+
+The first `sndl eval` on a machine keeps the core library ready in the cache: its surface, and its form after compile time. A later one reads them, and neither reads the bodies of core nor lowers it. `--times` writes on stderr how long each part of the start took.
 
 **The debugger** is planned. `sndl debug` runs the program in the interpreter of the sequent form and speaks the Debug Adapter Protocol to the editor. This is the first debugger: the interpreter knows every type, handler and task. Debug data for native code comes after it: DWARF on Linux, and on Windows CodeView records in the objects, from which the linker writes a `.pdb` file beside the program.
 
@@ -162,6 +176,7 @@ These are for work on the toolchain itself:
 | Variable | Does |
 | --- | --- |
 | `SNDL_KEEP_OBJECTS` | Keeps the object files beside the program |
+| `SNDL_SPECIALIZE` | With `off`, makes no copy for a function marked `@specialize`, so each call takes the function itself |
 | `SNDL_NOT_BUILT` | With `run`, builds a program that reaches something native code does not have, which is then a bug where it runs |
 | `SNDL_LINKER` | With `lld`, links with an lld of the machine |
 | `SNDL_LLD` | Names that lld |
@@ -206,7 +221,7 @@ out/
 - A package comes from a git tag or commit, or a local path. The registry is planned, with private registries and mirrors.
 - Package names carry their owner, as in `acme/billing`, which limits name squatting and look-alike names.
 - A published version will never change. `yank` hides a release from new resolutions without removing it.
-- The cache is addressed by content and shared between projects. It is one folder per user: the one the setting `cache.dir` names, else `$XDG_CACHE_HOME/sndl` or `~/.cache/sndl` on Linux, `~/Library/Caches/sndl` on macOS and `%LOCALAPPDATA%\sndl\cache` on Windows. It holds a native object for each module, keyed by the compiler, the target, the surfaces the module reads and its own code, so a change inside a body builds one object again. It also holds the form of each module, so a build lowers again only the modules whose source, or the source of a module they read, changed; a mark for each module of a dependency that the checker found right; and an index of each build, so a build with no change links the last one's objects and checks nothing. Past the size `cache.max-size` gives, 2 GB unless set, a build removes the entries used longest ago. `--no-cache` builds without it. A registry or a team cache that serves compiled objects, keyed by compiler version, target and flags, is planned.
+- The cache is addressed by content and shared between projects. It is one folder per user: the one the setting `cache.dir` names, else `$XDG_CACHE_HOME/sndl` or `~/.cache/sndl` on Linux, `~/Library/Caches/sndl` on macOS and `%LOCALAPPDATA%\sndl\cache` on Windows. It holds a native object for each module, keyed by the compiler, the target, the surfaces the module reads and its own code, so a change inside a body builds one object again. It also holds the form of each module, so a build lowers again only the modules whose source, or the source of a module they read, changed; a mark for each module of a dependency that the checker found right; and an index of each build, so a build with no change links the last one's objects and checks nothing; and the core library ready for `sndl eval`. Past the size `cache.max-size` gives, 2 GB unless set, a build removes the entries used longest ago. `--no-cache` builds without it. A registry or a team cache that serves compiled objects, keyed by compiler version, target and flags, is planned.
 
 **Adding a dependency**
 

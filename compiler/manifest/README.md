@@ -33,6 +33,8 @@ pub data ManifestError =
 ```
 pub fn parse(text: Str): Manifest
     | bad: ManifestError
+pub fn parseProgram(text: Str, stem: Str)
+    : Manifest | bad: ManifestError
 pub fn write(m: Manifest): Str
 pub fn minimal(name: Str,
                v: Version): Manifest
@@ -40,6 +42,8 @@ pub fn isPackageName(text: Str): Bool
 pub fn notBuilt(m: Manifest)
     : Option<ManifestError>
 ```
+
+`parseProgram` reads the manifest of a [program file](../../docs/toolchain/08-program-files.md), what stands after each `//:`. It takes fewer sections and requires nothing: `stem`, the name of the file, names a program that has no `name`.
 
 `Manifest` has a field for each section:
 

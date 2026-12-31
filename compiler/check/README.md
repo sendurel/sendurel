@@ -40,7 +40,8 @@ pub fn checkUnit(
     more: List<Str> = [],
     run: TestRun = TestRun(),
     arch: Str = "X64",
-    given: Map<Str, Str> = [:]): Db
+    given: Map<Str, Str> = [:],
+    core: List<SurfaceFile> = []): Db
     needs Fs
 ```
 
@@ -115,6 +116,52 @@ main check [--decls|--bodies|--exits]
            [--allow R]... <path>...
 ```
 
+## The surface of a module
+
+```
+pub data SurfaceFile =
+  (path: Str, text: Str)
+
+pub fn moduleSurface(
+    db: Db, m: Int): List<SurfaceFile>
+pub fn surfaceOfText(text: Str): Str
+pub fn surfaceText(
+    files: List<SurfaceFile>): Str
+```
+
+- `moduleSurface` gives the surface of module
+  `m`: each of its files with the body of every
+  top-level function replaced by `= ()` and with
+  no comment. A token that stays is on its line
+  and at its column. A file that compile time
+  added is not in it.
+- `surfaceOfText` does the same for one text.
+- `surfaceText` is the text a hash of the surface
+  is taken of: each path and text in order, with
+  no blank line and no blank at the end of a
+  line. A change inside a body or a comment
+  leaves it as it was.
+
+```
+// before
+/// Says whether there is a value.
+pub fn isSome<T>(o: Option<T>): Bool =
+  o is Some(_)
+
+// its surface
+pub fn isSome<T>(o: Option<T>): Bool = ()
+```
+
+`checkUnit` with `core` reads the core library
+from these files and not from its folder. The
+module is marked `surface` in the table: its
+bodies are not checked, and the lowering leaves
+it out. When a rule asks for a body of core,
+the table's `wantsFull` is true at the end and
+the caller checks again with no `core`. The
+package `std/core` itself, and a file of it, is
+always read from its files.
+
 ## The files
 
 The first letter of a file says its subject.
@@ -122,12 +169,14 @@ The first letter of a file says its subject.
 | Files | Subject |
 | --- | --- |
 | `check`, `load`, `manifest`, `builtin` | the entry; the files of a unit; what it reads of `package.toml`; what the compiler declares for core |
+| `surface` | the surface of a module |
 | `db`, `table`, `entries`, `decls` | the table of answers and the declarations in it |
 | `tyops`, `kinds` | resolved types; plain, unique, resource and pinned |
 | `r*` | a rule of declarations: `rnames`, `rdata`, `rgivens`, `rnamed`, `rannot`, `rcond`, `rforeign`, `rdoc`, and `rrest` for the others |
 | `cvals` | values in types (V) |
 | `b*`, `localdef` | bodies (B): `bodies` runs the pass, `benv` has its state, `bexpr`, `bstmt`, `bcall`, `bdot`, `blambda`, `bflow` and `bpat` a form each, `bgoals` finds givens, `blookup` functions, `bcover` missing cases, and the others one rule or form each |
 | `ctree`, `cwalk` | the checked tree, and a walk over it |
+| `special` | the copies of the functions marked `@specialize`: a checked body written again for a set of types |
 | `d*` | code added at compile time (D): `dgen` adds it, `dshape`, `dexpand` and `dblock` work it out, `dask` asks the interpreter, `dneeds` finds its needs |
 | `notetype` | the record type of an annotation |
 | `cases`, `fixtures`, `examples`, `laws` | what a run of tests adds |
@@ -421,6 +470,8 @@ The page is that of the reference.
 | R49 | an effect with two default providers in one program | [Effects][eff] |
 | R50 | `@omit` on a field that is no `Option` | [Data formats][fmt] |
 | R51 | two imports of a file that bring one name for two types, two values, or two functions whose first parameters fit one type. One for any type, `<T>(x: T)`, may stand beside one for a particular type | [Modules and imports][mod] |
+| R52 | a statement outside a declaration, in a file of a package or beside a `fn main` | [Modules and imports][mod] |
+| R53 | a `//:` line below the first line of code, or a `//:` or `#!` line in a file of a package | [Modules and imports][mod] |
 
 ### Values in types: V
 
@@ -566,6 +617,7 @@ The page is that of the reference.
 | W07 | an operator or a `for` that uses the default given, on a local whose type names another | [Givens][giv] |
 | W08 | a clause that only passes its operation on and yet stays as a level | [Handlers][hand] |
 | W09 | a `note`, whose text is never shown | [Diagnostics][diag] |
+| W10 | `pub` in a program file | [Modules and imports][mod] |
 
 ## More about declarations
 
@@ -592,6 +644,16 @@ in `src/`. A file given alone may have one.
 // src/billing/tax.sndl
 //! Taxes.   // R23
 ```
+
+A target that is one file may be a program file
+(`program.sndl`): its lines outside a declaration
+become the function `main`. `sndl/syntax` finds
+them. The bodies pass reads that `main` once more,
+before the others, to find what it gives, `U8`,
+`U32` or nothing, and writes it into its entry.
+R20 is for a program that gives another type, and
+R52 and R53 for lines that stand where they are
+not read.
 
 R28 and B37 are for the annotations of inlining. A
 function may not carry both, and an `@inline` one
@@ -1059,7 +1121,8 @@ compiler/check/scripts/check-outcomes.sh \
 ```
 
 `sndl test compiler/check` runs the tests of the
-library.
+library. `tests/surface.sndl` has those of the
+surface.
 
 [com]: ../../docs/spec/02-comments.md
 [lit]: ../../docs/spec/03-literals.md

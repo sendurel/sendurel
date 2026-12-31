@@ -47,6 +47,7 @@ pub data Options = (
   release: Bool = false,
   ext: Str = "",
   keepObjects: Bool = false,
+  specialize: Bool = true,
 )
 ```
 
@@ -60,6 +61,7 @@ pub data Options = (
 - `testing` builds a runner of the test blocks of the input's files instead of `main`. A block the checker refuses is refused alone.
 - `notBuiltRun` makes what the program reaches and is not built a bug where it runs, instead of a reason to stop.
 - `keepObjects` leaves those objects beside the output, to look at them.
+- `specialize` makes a copy of a function marked `@specialize` for each set of types it is called with. Without it each call takes the function itself.
 - `bound` is the size of the cache in bytes past which it is pruned; 0 is none. `sizeOf` reads a size as `"2 GB"`.
 - `times` prints how long each part of the build took.
 - `run` says which laws a runner of tests tries, and how it generates values.
@@ -96,7 +98,8 @@ pub fn members(dir: Str): List<Str>
 ```
 
 - `findPackages` reads the manifest of the target's package and of every package it depends on, fetches those from git repositories that are not in the cache, and gives the folder of each. It writes `package.lock` when it changes, beside the manifest or beside the `workspace.toml` the package is a member of.
-- `manifest` is a text to take in place of the target's own `package.toml`, which `sndl add` tries before it writes.
+- A program file is a package of its own: its manifest is its `//:` lines, and its lockfile stands beside it, as `count.sndl.lock` (`program.sndl`). The lockfile is written when a line names a package by git or grants something.
+- `manifest` is a text to take in place of the target's own `package.toml`, or of the whole program file, which `sndl add` tries before it writes.
 - `locked` makes a `package.lock` that would change an error, for a build on a server.
 - `ext` is the folder of the extras that come with the toolchain, or `""` for none.
 - `members` gives the folders of the packages of a workspace.
@@ -177,7 +180,7 @@ The cache also keeps the form of each module of the checker, in the binary form 
 <cache>/forms/<k0k1>/<key>
 ```
 
-The key of a module's forms is a hash of the compiler, the system, the manifests of the unit, and the answers of the interpreter to the known calls of its derives, and the text of every file of the module and of each module it reads: those it imports, again and again, those of its own package, and core. So a change to a file lowers again its module and the modules that read it, and no other. An entry also lists the modules its lowering reached, so the order of the modules is the one a full lowering gives. A name the lowering made unique by its number in the whole table, as `#<n>`, holds only while that module's first entry has the same number; the entry says so, and is not read otherwise. A module that calls `embed` is not kept. An entry is a few lines of text, then each form after a line `file <bytes>`. A form that is damaged, or of another version of the format, is not read, and its module is lowered again. `formBytes` and `formOf` are the only functions that know the format. The tool of `compiler/form` prints an entry as text, with `main print <entry>`.
+The key of a module's forms is a hash of the compiler, the system, the manifests of the unit, and the answers of the interpreter to the known calls of its derives, and the text of every file of the module and of each module it reads: those it imports, again and again, those of its own package, and core. So a change to a file lowers again its module and the modules that read it, and no other. An entry also lists the modules its lowering reached, so the order of the modules is the one a full lowering gives. A name the lowering made unique by its number in the whole table, as `#<n>`, holds only while that module's first entry has the same number; the entry says so, and is not read otherwise. A module that calls `embed` is not kept. An entry is a few lines of text, then each form after a line `file <bytes>`. The form of a copy of a function marked `@specialize` that the module calls follows a line `copy <bytes>`: each module that calls a copy keeps it, and the program takes one. A form that is damaged, or of another version of the format, is not read, and its module is lowered again. `formBytes` and `formOf` are the only functions that know the format. The tool of `compiler/form` prints an entry as text, with `main print <entry>`.
 
 ## The dependencies
 
@@ -202,6 +205,49 @@ Two indexes let a build skip the checker:
 - The unit index of a build keeps the objects it linked and its program object, under a key of the options, of what `[build]` in the manifest changes, and of the working folder. While no file or folder the build read has changed, the next build links them and checks nothing.
 
 A file is known by the hash of its text, a folder by the names in it, from the folder of each file up to its package's root, so a new file or module is seen. A unit whose files call `embed` has no index.
+
+## The start of the interpreter
+
+The cache keeps the core library ready for a run
+on the interpreter, so `sndl eval` neither reads
+the bodies of core nor lowers it:
+
+```
+<cache>/start/<k0k1>/<key>
+```
+
+The key is a hash of the compiler, the target,
+the working folder and the folder of the standard
+library. An entry holds the surface of core with
+its hash, the forms of core after compile time,
+as binary forms, the names `@when` gave, and the
+files and folders the check of core read. It is
+read while none of those changed.
+
+```
+pub data Start = (
+  core: List<check.SurfaceFile>,
+  hash: Str,
+  ready: eval.Ready)
+
+pub fn keptStart(o: Options): Option<Start>
+    needs Fs, Clock
+pub fn keepStart(o: Options, db: check.Db,
+    ct: eval.Compiled)
+    needs Fs, Clock
+pub fn surfaceHash(
+    files: List<check.SurfaceFile>): Str
+```
+
+- `keptStart` reads the entry, or gives `None`.
+- `keepStart` writes it after a run that checked
+  core from its files. It writes none for a
+  table that read core by its surface, and none
+  when core is the unit.
+- `surfaceHash` is the hash of a surface.
+
+The forms of core do not depend on the program,
+since core is the first module of every table.
 
 ## Ready-built files
 

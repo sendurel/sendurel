@@ -101,6 +101,7 @@ What surrounds the language: the tool, packages, tests and builds.
 | [Testing](toolchain/05-testing.md) | Test blocks, mocks, cases, fixtures, property tests, approved results |
 | [Builds, targets and native libraries](toolchain/06-builds-and-targets.md) | The seven targets, debug and release, linking C libraries |
 | [What the compiler promises and trusts](toolchain/07-promises-and-trust.md) | The promises of a build, what they rest on, the known holes |
+| [Program files](toolchain/08-program-files.md) | A program of one file: its manifest, its lockfile, `#!` |
 
 ## 4. The libraries
 

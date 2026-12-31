@@ -253,7 +253,7 @@ fn main() =
 sndl run bug.sndl
 ```
 
-A program of one file needs no package.
+A program of one file needs no package, and no `fn main` either: [Program files](toolchain/08-program-files.md) has more.
 
 ```
 bug: index out of range: 5

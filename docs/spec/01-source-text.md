@@ -10,6 +10,7 @@ let _unused = 0          // underscore
 
 - **Encoding.** A source file is UTF-8. There is no option for another encoding. Invalid UTF-8 is a compile error.
 - **Byte order mark.** A mark at the start of a file is skipped, and `sndl fmt` removes it.
+- **A `#!` line.** The first line of a [program file](28-modules-and-imports.md) may start with `#!`, and is skipped. It names the program that a system runs the file with, and ends with a line feed alone.
 - **Line endings.** A line feed, or a carriage return followed by a line feed, ends a line. `sndl fmt` writes line feeds.
 - **Indentation.** Blocks are indented with spaces. A tab in indentation is a compile error, because its width is not defined. A step may be any number of spaces, and the lines of one block start at the same column. `sndl fmt` writes two.
 - **Hidden direction controls.** The Unicode characters that reorder text on screen are a compile error outside an escape, so code cannot be made to display differently from how it compiles.

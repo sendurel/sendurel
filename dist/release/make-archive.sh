@@ -63,12 +63,13 @@ if [ ! -f LICENSE ] && [ -z "$DRAFT" ]; then
   exit 1
 fi
 
-VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' cli/package.toml | head -1)
+# The version is that of `sndl --version`: the one of
+# cli/package.toml, with -dev after it until its release
+VERSION=$(sed -n 's/^let toolVersion: Str = "\(.*\)"$/\1/p' cli/src/cli/main.sndl)
 NAME=sendurel-$VERSION
-# `sndl --version` says the one of the tool's source
-grep -q "^let toolVersion: Str = \"$VERSION\"\$" cli/src/cli/main.sndl || {
-  echo "make-archive: cli/src/cli/main.sndl has another toolVersion than" \
-    "cli/package.toml's $VERSION" >&2
+grep -q "^version *= *\"${VERSION%-dev}\"\$" cli/package.toml || {
+  echo "make-archive: cli/src/cli/main.sndl has another toolVersion," \
+    "$VERSION, than cli/package.toml" >&2
   exit 1
 }
 OUT=$ROOT/out/release${KEPT:+/kept}

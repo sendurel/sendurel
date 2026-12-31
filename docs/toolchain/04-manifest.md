@@ -1,6 +1,6 @@
 # The manifest: package.toml
 
-Every package has a file `package.toml` at its root. It is the manifest: what the package is, what it exports, what it uses and how it is built. This page lists every section and every key. [Packages](03-packages.md) has what a package is, and the layout of its folders.
+Every package has a file `package.toml` at its root. It is the manifest: what the package is, what it exports, what it uses and how it is built. This page lists every section and every key. [Packages](03-packages.md) has what a package is, and the layout of its folders. A program of one file has its manifest in the file: [Program files](08-program-files.md) says which keys it takes.
 
 ```
 # package.toml
@@ -463,7 +463,7 @@ signReturns = false
 
 - The manifest of the program decides, for all of its code: the packages it uses, `std` and the runtime. The same key in the manifest of a dependency does nothing there, so a library cannot take a protection from a program.
 - The tests of a package are built as its own manifest says.
-- A file that is in no package is built with every key absent.
+- A file that is in no package is built with every key absent, but for those in its own `//:` lines.
 
 ## [app]
 

@@ -40,6 +40,17 @@ print(eval.outcomeText(p, o))
   a checked unit, runs compile time and then
   `main`. It gives the exit code and the count
   of steps.
+- `programForms(db, ready)` is its first half:
+  it lowers the unit and runs compile time, and
+  gives a `Compiled`. `ready` has modules that
+  went through compile time before, as those of
+  core, with the names `@when` gave: they are
+  joined after the unit's own and no compile
+  time runs in them. `readyOf(ct)` takes them
+  out of a `Compiled`.
+- `runForms(ct, program, args, limit)` is the
+  second half: it links the modules and runs
+  `main`.
 - `findUnit(p, name)` finds a top unit by name;
   `entryUnit(p)` the unit marked `@entry`.
 - `testBlocks(p, paths)` lists the test blocks
@@ -235,6 +246,12 @@ a truth value, `()` or a list of them. A
 question that fails is a message at the
 `derives` line.
 
+With `core`, the surface of the core library,
+the unit is checked with core read from it.
+When a derive has a question, or a rule asks
+for a body of core, it is checked again from
+the files.
+
 ## Host functions
 
 The builtins of core and of the packages the
@@ -348,6 +365,10 @@ main derived <target>
 - `--steps` writes the count of steps on stderr.
 - `SNDL_EVAL_LIMIT=<n>` in the environment ends
   each run past `n` steps.
+- `SNDL_EVAL_SURFACE=1` makes `test` read the
+  core library from its surface, for every
+  target but core itself. A target that needed
+  the files of core is named on stderr.
 
 Build it from the root:
 

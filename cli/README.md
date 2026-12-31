@@ -12,11 +12,12 @@ sndl test
 ## The commands
 
 ```
-sndl new <group/name>
+sndl new <group/name> [--from <file>]
 sndl init [group/name]
 sndl check [input]
 sndl build [input] [-o program]
 sndl run [--copies] [input] [-- args...]
+sndl <file> [args...]
 sndl eval [input] [-- args...]
 sndl eval -e <expression>
 sndl test [--accept] [input...]
@@ -26,6 +27,7 @@ sndl add [group/name] --git <address>
 sndl add [group/name] --path <folder>
 sndl add ext/<name>
 sndl add <group/name> --allow <effect,...>
+sndl add ... --file <file>
 sndl clean [input]
 sndl config [key]
 sndl config set <key> <value>
@@ -44,7 +46,8 @@ sndl help
 - `build` builds for release, and `run` and `test` for debug. `--release` and `--debug` name the mode on each; both together are refused. A debug program is in `out/debug/<name>`, from `run` and from `build --debug`. [Builds and targets](../docs/toolchain/06-builds-and-targets.md), "Debug and release", has what a mode is.
 - `build` also writes `<program>.notices.txt` beside the program: the texts that the code of others in it asks for. They are musl's for a program with static musl, and the `NOTICE` of each package with a module in the program, by name and version. The file goes with each copy of the program that is given away. It is removed when a program no longer owes a notice, and the runner of `sndl test` has none. [Packages](../docs/toolchain/03-packages.md) has the rule.
 - `run` builds and runs the program with the arguments after `--`, on the tool's own streams, so its output shows as it runs. With `--copies` the program lists at its end the lines that copied most; [Tooling](../docs/toolchain/02-tooling.md) has the rule.
-- `eval` runs without building, on the interpreter of the Sequent form: the `main` of an input, or with `-e` an expression, whose value it prints. The expression sees what every file sees with no import. It takes no `--target`, keeps nothing in the cache and ends with `main`'s exit code, or 101 for a bug.
+- A program can be one file with no `fn main`. `sndl count.sndl a` is `sndl run count.sndl a`: the words after such a file are the program's, and `run` keeps the program in the cache. `add --file` writes into the `//:` lines at its top, and `new --from` makes a package of it. [Program files](../docs/toolchain/08-program-files.md) has the rules, and `src/cli/programs.sndl` the code.
+- `eval` runs without building, on the interpreter of the Sequent form: the `main` of an input, or with `-e` an expression, whose value it prints. The expression sees what every file sees with no import. It takes no `--target` and ends with `main`'s exit code, or 101 for a bug. It builds nothing; the cache keeps only the core library ready for the next run, and `--times` prints how long each part of the start took.
 - `test` builds the test blocks of every file under the package's `src/` and `tests/` into one runner under `out/test/`, and runs it: a heading for each file, a line for each block, then the totals. A runner that crashes or ends before its totals is reported, with its exit code or signal, and fails the run. It also tries the laws of every given of the package, or of the file it is given, on generated values, and runs the examples of its doc comments. `--values <n>` says how many values a law or a test takes, 100 by default, and `--seed <n>` picks other values.
 - `test` also compares approved results, as [the Testing page](../docs/toolchain/05-testing.md) says. A result that differs from its file under `baselines/`, or has none, is under `out/received/<name>/`. `--accept` writes the results into `baselines/` and removes the files no test asks for; without it such a file fails the run of a package.
 - A package of kind `test` is checked by `build`, which makes nothing, and refused by `run`.
@@ -114,6 +117,8 @@ cd sendurel-0.1.0
 `cli/scripts/check-tests.sh` checks `sndl test` on small packages: the kind `test`, blocks in `src/`, approved results and `--accept`.
 
 `cli/scripts/check-packages.sh` checks dependencies by git, the lockfile, workspaces and `sndl add`, on repositories it makes in a temporary folder. It needs git and no network.
+
+`cli/scripts/check-program.sh` checks program files: the body and its exit code, the manifest in the file, its lockfile, `#!`, `sndl <file>`, `add --file` and `new --from`. It needs git and no network.
 
 `cli/scripts/check-ext.sh` checks the extended packages on a toolchain it makes with two of them: the line with a version alone, the messages, `sndl add ext/<name>`, the notice, and the same bytes wherever the toolchain is.
 

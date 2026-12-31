@@ -798,6 +798,25 @@ fn main(args: List<Str>): U8 =
   0
 ```
 
+```
+#!/usr/bin/env -S sndl run
+// a program of one file: the lines outside
+// its declarations are the body of `main`
+//: [dependencies]
+//: "acme/csv" = { path = "../csv" }
+
+import acme/csv
+
+let limit = 3   // constant: of the module
+
+fn shout(s: Str): Str = "{s.upper}!"
+
+let words = args.map(shout)
+for w in words
+  print(w)
+if words.size > limit then return 2
+```
+
 ## Modules
 
 ```
@@ -881,6 +900,10 @@ pub fn byteSize(s: Str): Int
 @inline          // put in place of a call
 fn rotl(x: U32, n: U32): U32 =
   x << n | x >> (32 - n)
+
+@specialize      // a copy for each set of types
+fn larger<T>(a: T, b: T): T needs Ord<T> =
+  if a < b then b else a
 
 @total           // must end, or an error
 fn size<T>(t: Tree<T>): Int = ...

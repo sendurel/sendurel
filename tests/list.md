@@ -106,6 +106,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-046 | `match_patterns.sndl` | Literals, cases, records, tuples, lists and guards in one match |
 | T-282 | `orelse_block.sndl` | An `orelse` that ends its line takes the lines below as its block |
 | T-298 | `pattern_forms.sndl` | Every row of the pattern table, and how they nest |
+| T-1420 | `walk_order.sndl` | What a chain of walks prints, and which exit or variable it leaves, is as if each step ran alone, one after the other |
 | T-048 | `while_is.sndl` | While and while ... is |
 
 ### `data`
@@ -277,6 +278,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1260 | `pack_with_rest.sndl` | A pack beside a rest keeps the exits and needs |
 | T-037 | `propagation.sndl` | An exit that passes through two callers untouched |
 | T-044 | `railway.sndl` | Four steps with exits, handled once at the end |
+| T-1418 | `specialize.sndl` | A function marked `@specialize` gives what the function without the mark gives: over numbers and a type of the program, with a list changed in place, a call of itself, a function value, a default, an exit, a call from generic code and the function as a value |
 | T-903 | `supervise_statement.sndl` | `supervise` as a statement, with a restart and with a last value |
 | T-266 | `supervise_value.sndl` | `supervise` as a value, the `Bug` it hands over, `restart`, and cleanup before the clause |
 | T-1261 | `supervise_ways_out.sndl` | The clause of `supervise` leaves by a `return` or an exit, and what a failed attempt wrote stays |
@@ -597,6 +599,12 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 | Id | File | What it shows |
 | --- | --- | --- |
 | T-056 | `import_wins/` | An imported function for a type is chosen over one in the module of the type |
+
+### `functions`
+
+| Id | File | What it shows |
+| --- | --- | --- |
+| T-1419 | `specialize_library/` | A function marked `@specialize` of a library, called from two modules of a program |
 
 ### `modules`
 
@@ -1164,6 +1172,11 @@ Each breaks one rule, which its text names.
 | T-379 | `pinned_var_dropped.sndl` | The body of a `pinned T` drops a `T`, which may be a resource |
 | T-1203 | `pointer_called.sndl` | A `Ptr` of a function type is called |
 | T-342 | `positional_after_named.sndl` | A positional argument after a named one |
+| T-1421 | `program_body_and_main.sndl` | A program file with a body and a `main` |
+| T-1360 | `program_body_exit.sndl` | An exit that leaves the body of a program |
+| T-1358 | `program_gives_text.sndl` | A program whose last line is a text |
+| T-1359 | `program_manifest_late.sndl` | A line of the manifest below the first line of code |
+| T-1422 | `program_name_in_function.sndl` | A function beside the body of a program that reads a name of the body |
 | T-825 | `provider_keeps_inout.sndl` | A function returns a provider that changes its in-out parameter |
 | T-618 | `provider_state_block.sndl` | A provider that keeps state runs a function whose effects are open |
 | T-361 | `provider_state_waits.sndl` | A provider that keeps state waits in a clause |

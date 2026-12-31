@@ -322,7 +322,7 @@ fn main(args: List<Str>): U8 =
 - Every app is given `Host` of `std/os`, for facts about the machine and the limits it runs under.
 - A `console` app is also given `Console`.
 - No app is given `Fs` or `Process`. An app that reads files or runs programs installs them with `with` in `main`, so the first lines of `main` say what the program can touch. The host's providers are the values `fs.hostFs` and `os.hostProcess`. The pages of `std/fs` and `std/os` show the lines.
-- A program of one file with no manifest is a `console` app. It gets the providers a console app gets: `Console`, `Env` and the other defaults.
+- A program of one file is a `console` app. It gets the providers a console app gets: `Console`, `Env` and the other defaults. [Program files](08-program-files.md) says what else is different for it.
 
 ```
 import std/os { Env }

@@ -95,12 +95,14 @@ fi
 
 if in_part passes; then
   tool passes out/p7/passes
-  # check-loops.sh compares these two
+  # check-loops.sh and check-chains.sh compare
+  # these two
   tool machine out/p6/machine
   tool eval out/p3/eval
   run passes-counts sh compiler/passes/scripts/check-counts.sh
   run passes bash compiler/passes/scripts/check-passes.sh
   run passes-loops sh compiler/passes/scripts/check-loops.sh
+  run passes-chains sh compiler/passes/scripts/check-chains.sh
 fi
 
 if in_part run; then

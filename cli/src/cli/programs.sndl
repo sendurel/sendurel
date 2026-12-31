@@ -1,0 +1,299 @@
+// cli/src/cli/programs.sndl
+// What the tool does for a program file, one file that
+// is a whole program:
+//
+//   sndl count.sndl a b
+//     is `sndl run count.sndl a b`: the words after the
+//     file are the program's;
+//   sndl run count.sndl
+//     builds into the cache, and leaves no `out/`;
+//   sndl add ext/glob --file count.sndl
+//     writes a `//:` line;
+//   sndl new acme/count --from count.sndl
+//     makes a package of it.
+
+import std/fs
+import std/fs { Fs, path }
+import std/os { Env, Process }
+import std/toml
+import std/toml { Document, Toml }
+import sndl/build
+import sndl/build { Target }
+import sndl/check
+import sndl/check { Stop }
+import sndl/eval
+import sndl/manifest
+import sndl/manifest { Manifest }
+import sndl/source
+import sndl/syntax
+import settings { Settings }
+
+// ---- the words of a command ----
+
+// The commands that `optionsOf` does not have.
+let otherCommands: List<Str> = ["add", "config", "help", "version"]
+
+// The arguments with `run` in front when the first one
+// is a file and no command.
+fn withRun(args: List<Str>): List<Str> needs Fs =
+  let a = args[0]
+  if a.startsWith("-") or otherCommands.has(a) or optionsOf(a) is Some(_)
+      or not check.isFileTarget(build.slashed(a)) then args
+  else ["run"] + args
+
+fn isProgramWord(a: Str): Bool needs Fs =
+  not a.startsWith("-") and check.isProgramFile(build.slashed(a))
+
+// Where the program file stands among the arguments of
+// `run`; their count when there is none.
+fn programAt(args: List<Str>): Int needs Fs =
+  var i = 0
+  while i < args.size
+    if args[i] == "--" then return args.size
+    if args[i] == "--target" then i += 1
+    else if not args[i].startsWith("-") then
+      return if isProgramWord(args[i]) then i else args.size
+    i += 1
+  args.size
+
+// The arguments of `run`, with a `--` after a program
+// file: the words after the file are the program's, so
+// that a `#!` line passes them on. One `--` that is
+// there is that one.
+fn programArgs(args: List<Str>): List<Str> needs Fs =
+  let at = programAt(args)
+  if at >= args.size or (at + 1 < args.size and args[at + 1] == "--") then
+    return args
+  args.take(at + 1) + ["--"] + args.drop(at + 1)
+
+// The words that are the tool's, not a program's.
+fn wordsOfTool(cmd: Str, rest: List<Str>): List<Str> needs Fs =
+  let end = rest.indexOf("--") orelse rest.size
+  if cmd != "run" then return rest.take(end)
+  let at = programAt(rest)
+  rest.take(if at < end then at + 1 else end)
+
+// ---- its program ----
+
+// The name of the program of a program file: the last
+// part of the `name` in its manifest, or the file's.
+fn nameOfProgram(target: Str): Str needs Fs =
+  let parts = match build.manifestOf(target)
+    Some(m) => m.package.name.split("/")
+    None => [source.withoutEnding(fs.name(path(target)))]
+  parts[parts.size - 1]
+
+// Where `run` builds a program file: in the cache, under
+// the path of the file, by a name of its own, since the
+// last program may be running. "" for the place that
+// `build` takes.
+fn runPlace(target: Str, t: Target, st: Settings): Str
+    needs Fs, Env, Clock =
+  if st.cacheDir == "" or (build.variable("OUT") orelse "") != ""
+      or not check.isProgramFile(target) then
+    return ""
+  let file = build.absoluteOf(build.slashed("{workDir()}"), target)
+  let dir = st.cacheDir + "/run/" + build.hashText(file + "\n" + t.name)
+  build.makeDirs(dir)
+  dir + "/{Clock.now().unixMs}-{Clock.elapsed().inNanos}-"
+    + nameOfProgram(target) + t.exe
+
+// Gives a program that `runPlace` placed its lasting
+// name, and that name; its own where the last one runs
+// and the system does not let go of it.
+fn runName(made: Str, place: Str, target: Str, t: Target): Str needs Fs =
+  if place == "" then return made
+  let dir = build.parentOf(made) + "/"
+  let name = nameOfProgram(target) + t.exe
+  fs.rename(path(made), path(dir + name)) on io(_) => return made
+  let notices = made + ".notices.txt"
+  if exists(path(notices)) then
+    fs.rename(path(notices), path(dir + name + ".notices.txt"))
+      on io(_) => ()
+  dir + name
+
+// ---- its manifest ----
+
+// The manifest `add` changes.
+// - `target`: what is built with it;
+// - `file`: the file it is in, and `text` its text;
+// - `toml`: the TOML of it.
+data OwnManifest = (target: Str, file: Str, text: Str, toml: Str,
+                    manifest: Manifest)
+
+// The package.toml of the working folder, or the
+// manifest of the program file `--file` names.
+fn ownManifest(file: Str): OwnManifest | bad: Str needs Fs =
+  let f = if file == "" then "package.toml" else build.slashed(file)
+  let b = fs.readBytes(path(f)) on io(_) =>
+    exit bad(if file == "" then "there is no package.toml in this folder"
+      else "{f}: the file cannot be read")
+  let text = b.decode orelse exit bad("{f} is not UTF-8")
+  if file != "" and (not check.isFileTarget(f) or check.isPackageFile(f)) then
+    exit bad("{f} is no program file: a file of a package takes its "
+      + "packages from the package.toml")
+  let m = build.parseOwn(f, text) on bad(e) =>
+    exit bad("{f}: {e.key}: {e.message}")
+  if file == "" then return OwnManifest(".", f, text, text, m)
+  OwnManifest(f, f, text, manifestOnly(text), m)
+
+// The `//:` lines of a program file with nothing for the
+// lines between them.
+fn manifestOnly(text: Str): Str =
+  let top = syntax.topLines(text)
+  let ls = syntax.manifestLines(text).split("\n")
+  top.manifest.map(i => ls[i].replace("\r", "") + "\n").join("")
+
+// The text of the file with a new manifest. In a program
+// file only the lines that differ change, so a comment
+// between two others stays where it is.
+fn withManifest(own: OwnManifest, new: Str): Str =
+  if own.target == "." then return new
+  let top = syntax.topLines(own.text)
+  let old = own.toml.split("\n").take(top.manifest.size)
+  var now = new.split("\n")
+  while not now.isEmpty and now[now.size - 1] == ""
+    now = now.take(now.size - 1)
+  var same = 0
+  while same < old.size and same < now.size and old[same] == now[same]
+    same += 1
+  var tail = 0
+  while (tail < old.size - same and tail < now.size - same
+      and old[old.size - 1 - tail] == now[now.size - 1 - tail])
+    tail += 1
+  let lines = own.text.split("\n")
+  let fresh = now[same..now.size - tail].map(l =>
+    if l == "" then "//:" else "//: " + l)
+  let gone = top.manifest[same..old.size - tail]
+  // after the last line that stays, or, in a file with
+  // no manifest, below its `#!` line and first comments
+  let at = if same > 0 then top.manifest[same - 1] + 1
+    else if not top.manifest.isEmpty then top.manifest[0]
+    else headEnd(lines, top.script)
+  let rest = lines.indexed.drop(at).filter(((i, _)) => not gone.has(i))
+    .map(((_, l)) => l)
+  let gap: List<Str> = if top.manifest.isEmpty and not rest.isEmpty
+    and rest[0].trim != "" then [""] else []
+  (lines.take(at) + fresh + gap + rest).join("\n")
+
+fn headEnd(lines: List<Str>, script: Bool): Int =
+  var i = if script then 1 else 0
+  while (i < lines.size and lines[i].startsWith("//")
+      and not lines[i].startsWith("///") and not lines[i].startsWith("//!"))
+    i += 1
+  i
+
+// `--path` is from the working folder, and a path in the
+// manifest of a program file from the folder of the file.
+fn fromFile(at: Place, own: OwnManifest, given: Map<Str, Str>): Place
+    needs Fs =
+  if own.target == "." or not given.has("--path") then return at
+  match at
+    InFolder(p) =>
+      let cwd = build.slashed("{workDir()}")
+      let dir = folderOfProgram(cwd, own.file)
+      InFolder(build.relativeTo(dir, build.absoluteOf(cwd, p)))
+    _ => at
+
+// The folder of a program file, from the root.
+fn folderOfProgram(cwd: Str, file: Str): Str =
+  build.parentOf(build.absoluteOf(cwd, file))
+
+// ---- a package of it ----
+
+// `new <name> --from <file>`: a package with the
+// manifest of the file in its package.toml, and the file
+// under `src/` with its body in `fn main`.
+fn newFrom(dir: Str, name: Str, args: List<Str>): U8
+    needs Fs, Process, Env, Console, Clock =
+  let i = args.indexOf("--from") orelse 0
+  let file = build.slashed(if i + 1 < args.size then args[i + 1] else "")
+  if file == "" then
+    printError("new: --from needs a program file")
+    return 2.toU8
+  if not exists(path(file)) then
+    printError("{file} is not there")
+    return 1.toU8
+  if not check.isProgramFile(file) then
+    printError("new: {file} is no program file: one has lines outside its "
+      + "declarations, or a manifest in `//:` lines")
+    return 1.toU8
+  if exists(path(dir)) then
+    printError("new: {dir} is there already")
+    return 1.toU8
+  let st = loadSettings() on bad(c) => return c
+  let o = options(file, "", false, [], st) on bad(c) => return c
+  var db = eval.checkKnown(file, StopAll, false, os: o.target.os, std: o.std,
+    arch: o.target.arch, given: o.packages)
+  let errors = check.buildMessages(db).filter(d =>
+    not d.message.rule.startsWith("W"))
+  let p = db.program.get orelse return 1.toU8
+  if not errors.isEmpty then
+    for d in errors
+      printError(check.renderDiag(db, d))
+    printError("new: {file} has errors, so no package is made of it")
+    return 1.toU8
+  let own = ownManifest(file) on bad(t) =>
+    printError("new: " + t)
+    return 1.toU8
+  let toml = packageToml(own, dir, name, st.license) on bad(t) =>
+    printError("new: {file}: {t}")
+    return 1.toU8
+  let main = "src/" + source.withoutEnding(fs.name(path(file))) + ".sndl"
+  let files = [("package.toml", toml),
+    ("README.md", "# {dir}\n"),
+    (main, syntax.asModule(own.text, p.gives, p.bare, p.falls)),
+    (".gitignore", "out/\n")]
+  build.makeDirs(dir + "/src")
+  for (f, text) in files
+    fs.writeText(path(dir + "/" + f), text) on io(_) =>
+      printError("{dir}/{f}: the file cannot be written")
+      return 1.toU8
+  var known: Known = [:]
+  let _ = fmtFile(dir + "/" + main, home(), false, !known)
+  printError("new: {name} in {dir}, from {file}, which stays")
+  0.toU8
+
+// The package.toml of a package made from a program
+// file. A path is from the new folder.
+fn packageToml(own: OwnManifest, dir: Str, name: Str, license: Str): Str
+    | bad: Str needs Fs =
+  let m = own.manifest
+  let cwd = build.slashed("{workDir()}")
+  let from = folderOfProgram(cwd, own.file)
+  let read = toml.document(own.toml) on bad(_) =>
+    exit bad("its manifest is not TOML")
+  // `[package]` comes first
+  let has = check.hasTable(own.toml, "package")
+  let text = if has then own.toml
+    else "[package]\n" + (if own.toml == "" then "" else "\n" + own.toml)
+  var d = toml.document(text) on bad(_) =>
+    exit bad("its manifest is not TOML")
+  var keys = [("name", name)]
+  if manifest.versionText(m.package.version) == "0.0.0" then
+    keys .= push(("version", "0.1.0"))
+  keys .= push(("kind", "app"))
+  if license != "" and m.package.about.license is None then
+    keys .= push(("license", license))
+  for (k, v) in keys
+    d = setIn(d, "package", k, Text(v)) on bad(t) => exit bad(t)
+  for (table, lines) in [("dependencies", m.dependencies),
+      ("dev-dependencies", m.devDependencies)]
+    for (n, line) in lines
+      let p = line.path.get orelse continue
+      let to = build.relativeTo(build.absoluteOf(cwd, dir),
+        build.absoluteOf(from, p))
+      let old = toml.table(tableOf(toml.tree(read), table)).get(n)
+        orelse continue
+      let keysOf = toml.table(old) orelse continue
+      let new = Table(keysOf with ["path": Text(to)])
+      d = setIn(d, table, n, new) on bad(t) => exit bad(t)
+  toml.render(d)
+
+fn tableOf(t: Toml, k: Str): Toml =
+  toml.table(t).get(k) orelse Table([:])
+
+fn setIn(d: Document, table: Str, k: Str, v: Toml): Document | bad: Str =
+  toml.set(d, [table], k, v) on bad(_) =>
+    exit bad("`{k}` of [{table}] is written in a form this command does "
+      + "not change")
