@@ -435,6 +435,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-082 | `shared_weak.sndl` | A Shared cell, same on two handles, and a Weak reference that goes empty |
 | T-1013 | `two_fields.sndl` | One call changes a field and reads another field of the record |
 | T-1275 | `unique_flow.sndl` | What lends a unique value and what moves it |
+| T-1412 | `use_in_a_branch.sndl` | A `use` in one branch that is closed by hand: the way that does not open the resource releases nothing |
 | T-073 | `use_order.sndl` | Three resources are closed in reverse order |
 | T-072 | `use_paths.sndl` | Cleanup runs on a normal return, on a named exit and on a bug |
 | T-081 | `value_semantics.sndl` | A list that is copied and then changed leaves the first one as it was |
