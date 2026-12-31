@@ -22,6 +22,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1241 | `default_scope.sndl` | A local `less` does not change the default of `sort` |
 | T-053 | `dot_chains.sndl` | A chain of dot calls over a list |
 | T-058 | `function_values.sndl` | Functions as values, and the .field shorthand |
+| T-2109 | `lent_empty_list.sndl` | `&[]` where a lent list is asked for |
 | T-055 | `name_per_type.sndl` | One name defined for two types, and a call on each |
 | T-353 | `named_first.sndl` | A call whose first argument is named, in order, out of order and with a default |
 | T-1126 | `statement_exit_value.sndl` | The value of an exit of a statement function, bound by `on` |
