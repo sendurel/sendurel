@@ -36,8 +36,8 @@ fn main() needs Env, Console =
 ```
 pub opaque data Command
 
-pub fn command(name: Str, about: Str = "")
-    : Command
+pub fn command(name: Str, about: Str = "",
+    version: Str = ""): Command
 pub fn flag(c: Command, names: Str,
             help: Str, key: Str = "")
     : Command
@@ -47,7 +47,11 @@ pub fn option(c: Command, names: Str,
               default: Str = "",
               many: Bool = false,
               key: Str = "",
-              env: Str = ""): Command
+              env: Str = "",
+              choices: List<Str> = [])
+    : Command
+pub fn exclusive(c: Command,
+    keys: List<Str>): Command
 pub fn positional(c: Command, name: Str,
                   help: Str,
                   required: Bool = true,
@@ -64,7 +68,11 @@ pub fn subcommand(c: Command, sub: Command)
 - An `option` takes one value. `value` is the word that stands for it in the help. `default` is what it has when it is not given. With `many: true` it may be given several times. `env` names a variable of the environment that gives the value when no argument does: "A value from the environment" below.
 - A `positional` is an argument with no dashes. They are filled in the order they are declared. Only the last one may have `many: true`, and one that is not required comes after those that are.
 - A `subcommand` is a command of its own, chosen by its name as the first positional argument. A command has subcommands or positionals, not both.
-- Every command has `-h` and `--help`.
+- `choices` are the only values an option takes. Another value is a mistake, and the completion of a shell offers these.
+- `exclusive(c, ["json", "yaml"])` says that no two of these flags or options may be given at once. A value from a variable or a default does not count.
+- A name may start with `+`, as old programs have it: `"+x"`, or `"-j +j"`. An option takes its value attached, as `+j4`, or as the next argument. An argument with `+` that names no part is a positional. An option with a short name takes `-j4` in the same way.
+- Every command has `-h` and `--help`. With a `version` it has `--version`, which takes the exit `help` with the name and the version.
+- A mistake about an option or a command whose name is close to a real one asks "did you mean".
 - A command is built by a function, as here. A module value calls no function, so `let tally = command(...)` at the top of a file is a compile error.
 - A mistake in the description is a `bug` when the part is added: a name with no dash, the same name twice, a positional after one with `many`.
 
@@ -193,10 +201,12 @@ pub fn everyPart(p: Parsed)
 ## The help text
 
 ```
-pub fn help(c: Command): Str
+pub fn help(c: Command,
+    width: NonNegInt = 80): Str
 pub fn usageLine(c: Command): Str
 ```
 
+- The help names the choices and the default of an option. A text on the right that does not fit `width` is broken between words. `parse` takes the width from the variable `COLUMNS` in its `vars`, or 80.
 - `usageLine` is one line: the name and what follows it. A positional stands as its name in capitals, with three points when it takes many, and in square brackets when it is not required.
 - `help` is the usage line, the description, and one line for each part, in the order they were declared.
 - A text of several lines stays in its column. A long line is not wrapped to the width of the terminal.
