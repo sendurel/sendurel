@@ -187,6 +187,51 @@ fn save(p: Path, data: Bytes)
   w.flush()
 ```
 
+## Whole trees
+
+```
+pub fn copyTree(from: Path, to: Path)
+    | io: IoError needs Fs
+pub fn move(from: Path, to: Path)
+    | io: IoError needs Fs
+```
+
+- `copyTree` copies a file, a link or a directory with all it holds, with the modes. A link stays a link. A special file is `Invalid`, and so is a `to` inside `from`.
+- `move` is a `rename` on one disk. To another disk it copies and then removes the source.
+
+## Watching a directory
+
+```
+pub data Change =
+  | Added(Path)
+  | Changed(Path)
+  | Removed(Path)
+
+pub fn watch(dir: Path,
+    every: Duration = 2.sec)
+    | io: IoError
+    needs Fs, Async, Yield<Change>
+
+for c in watch(path("src"))
+  rebuild(c)
+```
+
+`watch` looks at the tree every `every` and gives what differs: the kind, the size and the time of each path. It does not ask the system to tell it, so a change that is undone between two looks is not seen. It does not return.
+
+## Lock files
+
+```
+pub resource codata LockFile =
+  .path(): Path
+  .close() needs Fs
+
+use l = lock(path("work.lock"))
+  on taken => return
+  on io(e) => exit io(e)
+```
+
+`lock` makes the file with `createNew`, so only one of two programs gets it, and `close` removes it. The system does not enforce such a lock. A program that is killed leaves the file behind.
+
 ## Temporary files
 
 A resource over `createTemp` and `makeTempDir`: it removes what it made at the end of its scope.
@@ -397,7 +442,7 @@ The exit `io` carries the `IoError` of `io`.
 ## Limits
 
 - `readBytes`, `readText` and `copy` hold the whole file in memory. For a large file, use `io.copy` over `open` and `create`. Do not do that with two names of one file: `create` empties it.
-- There is no seeking, no write at an offset, no lock and no watching of a directory.
+- There is no seeking, no write at an offset and no lock that the system enforces.
 - `memoryFs` is for tests: `list` and `remove` look at every entry, so a tree of many thousand entries is slow.
 
 ## Prelude
