@@ -584,8 +584,9 @@ let r = race
   fetch(mirrorB)
 
 scope s
-  for conn in l.accept()
-    s.spawn {
+  loop
+    // the task owns the connection
+    s.spawn(l.accept()) { conn =>
       use c = conn
       respond(c, routes)
     }
