@@ -517,8 +517,20 @@ fn openDb(url: Str): resource Db =
 
 with Db = openDb(url)
 
+// a value that must be finished: `use`
+// closes it on an exit, a bug and a cancel
+@finish
+resource codata Tx =
+  .insert(u: User) | db: DbError
+  .close()
+
+fn save(db: &Db, u: User) | db: DbError =
+  use tx = db.begin()
+  tx.insert(u)
+  tx.commit()   // on each normal way
+
 // each item of a list is handed over
-conns.consume(c => c.close())
+txs.consume(tx => tx.commit())
 
 fn sum(xs: List<Int>): Int =
   var total = 0

@@ -625,6 +625,7 @@ The page is that of the reference.
 | U20 | a second use of the value of an `@inplace` variable, which would copy it | [Memory model][mem] |
 | U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used; an item stored into an array while a slice of it with a name is still used | [State and borrowing][bor] |
 | U22 | a function that gives back a borrow of what it owns or made, or a name for a borrow of a value that has none | [State and borrowing][bor] |
+| U32 | a value that must be finished, still owned at a normal end of its block | [Resources][res] |
 
 ### Warnings: W
 
@@ -1089,6 +1090,13 @@ owned by its name, and U09 asks at the end of its
 block that it went on (`scopeEnd`, ucheck.sndl). A
 pattern with no part, as `None` or `[]`, shows that
 the value matched is empty (event 85).
+
+A type marked `@finish` has rules of its own
+(`finishTy`, kinds.sndl). The walk that finds a
+dropped parameter looks at the names of a `use` too
+when their type must be finished, also a `T` marked
+`pinned`. The bodies of std/sync are left out: the
+end of a scope closes what a channel holds.
 
 U19 is for a `use` of a value that holds no
 resource (`bstmt.sndl`).

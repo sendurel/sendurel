@@ -54,7 +54,7 @@ pub fn drain<unique T>(c: Channel<T>)
 - A `Channel<T>` carries values from the tasks that send to the tasks that receive, in the order they were sent.
 - It is one value that any task may capture. There is no pair of a sender and a receiver.
 - A value may be unique: `send` moves it, and one task receives it. A pinned one is refused.
-- `s.channel<Conn>(8)` makes a channel that belongs to the scope `s`, and it may carry a resource. When the scope is over, it closes the channel and what is left in it, the last sent first.
+- `s.channel<Conn>(8)` makes a channel that belongs to the scope `s`, and it may carry a resource. When the scope is over, it closes the channel and what is left in it, the last sent first. A left value of a type marked `@finish` is a `bug` then, when the scope ended normally.
 - `send` takes a resource over: it is closed when the channel is closed, or when the task is canceled while it waits.
 - `capacity` is how many values it holds. `send` waits while it is full, and `receive` waits while it is empty. With the capacity 0, `send` waits until a task receives the value. A negative capacity is a `bug`.
 - `close` ends the channel. What was sent before can still be received. A second `close` does nothing.

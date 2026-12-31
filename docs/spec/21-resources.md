@@ -223,13 +223,40 @@ fn openLog(dir: Path): File | io: IoError =
   f   // returned: the caller owns it
 ```
 
+**A value that must be finished.** For a file, `close` is the right end on every path. For a transaction it means to roll back, so a forgotten `commit` would lose the work in silence. A resource type marked `@finish`, an annotation of core, has one more rule: a value of it may not be still owned where its block ends normally.
+
+```
+@finish
+pub resource codata Tx =
+  .insert(u: User) | db: DbError
+  .close()   // rolls back
+
+pub fn commit(tx: Tx) | db: DbError
+pub fn rollback(tx: Tx)
+
+fn save(db: &Db, u: User)
+    | db: DbError =
+  use tx = db.begin()
+  tx.insert(u)
+// error: `tx` is not finished: a `Tx` is
+// finished by `commit` or `rollback`
+```
+
+- **It is bound with `use`,** as any resource. A normal end is the end of the block, and a `return`, a `break` or a `continue` that leaves it. Each path is checked.
+- **A function that takes the value over finishes it,** as `tx.commit()`. So does a `return` of the value, a task or a channel that gets it, and a value that holds it. An observation and a `&Tx` only lend it.
+- **On a named exit, a bug and a cancel** the `use` closes the value. So `tx.insert(u)`, which may take an exit, needs no word of its own.
+- A collection of them must be finished as well: `txs.consume(tx => tx.commit())`.
+- A type variable marked `pinned` may stand for such a value. So the body of the function passes each `T` on, on every normal way.
+
 There are three kinds of value:
 
 | Kind | Can be copied | Can be dropped | Examples |
 | --- | --- | --- | --- |
 | Plain data | Yes | Yes | `User`, `List<Int>` |
 | Unique | No, moved only | Yes | An object that captured a `var` |
-| Resource | No, moved only | No, must be closed | `File`, `Subscription`, a transaction |
+| Resource | No, moved only | No, must be closed | `File`, `Subscription` |
+
+A type marked `@finish`, as a transaction, is a resource whose `close` is not enough at a normal end.
 
 - A type with a resource field must itself be declared `resource`.
 - Calling an observation on a `use` binding borrows the resource.

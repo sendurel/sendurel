@@ -206,6 +206,7 @@ scope s
 - `receive` gives a resource, so its result is bound with `use` or passed on.
 - `send` takes the resource over. When the channel is closed, or the task is canceled while it waits, the resource is closed in the sender's task.
 - In a `select`, a resource to send is a name. It is moved only in the arm that wins.
+- A value that must be finished, as [Resources](21-resources.md) describes, is closed too when it is left. Where the scope ended normally, that is a `bug`: nobody chose for the value. After an exit, a bug or a cancel there is no further bug. A function that is generic in the type of the item makes a channel that does not raise it.
 
 **`select` waits for one of several channel operations** and does exactly one of them. The others never happen.
 
