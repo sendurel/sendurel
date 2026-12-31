@@ -31,6 +31,25 @@ pub fn Str.fromCStr(p: Ptr<CChar>): Str
 - `cast` names the new item type alone: `p.cast<U8>()`.
 - `Str.fromCStr` copies the bytes up to the first zero. Bytes that are not UTF-8 become U+FFFD. A null pointer is a `bug`.
 
+## Functions found at run time
+
+```
+pub fn bindLate<..R>(table: Str,
+    find: Str -> Ptr<U8> ..R)
+    : List<Str> ..R
+```
+
+- `bindLate` fills the table of an `extern "C" late` of the package that calls it, and is used inside `unsafe`. `table` is a literal.
+- It calls `find` once for each function of the table, with its name in C, and gives the names for which `find` gave a null pointer.
+
+```
+extern "C" late "gl"
+  fn glClear(mask: CUInt)
+
+let missing = unsafe bindLate("gl",
+  name => unsafe getProc(name))
+```
+
 ## Sizes
 
 ```
