@@ -197,7 +197,7 @@ tag(Circle(1))      // "shape"
 - An operation of an effect is found the same way, by its name and the type of its first argument. Effects and providers has the rule.
 - When two interfaces of one type each offer the name at step 5, the call is a compile error until one function is imported by name.
 - **A function may not have the name of a field of its first parameter's type.** `fn name(i: Item)` beside a field `name` on `Item` is a compile error at the function. So `item.name` is always the field, and no rule has to rank the two.
-- The rule looks only at fields that the function's module can see.
+- The rule is for fields that the callers can see. An opaque type hides its fields, so a public function of its module may have the name of one. Outside the module `g.shape` is then the function, and inside it the field.
 - It covers only a function whose first parameter is that type. For `fn name<T>(x: T)`, `x.name` is the field and `name(x)` is the function.
 - A field that only some cases have is read through a pattern, so it does not count.
 - An operation of an interface counts when the type has a given of it. Calling functions has that rule.
