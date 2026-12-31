@@ -111,7 +111,7 @@ meant(name, among): Str
 ```
 
 - `counted` gives a count with its noun: `1 argument`, `2 arguments`.
-- `nearest` gives the name that was likely meant by one that is not known, or an empty text. A name of up to five letters may differ by one letter, and a longer one by two. Two letters that changed places count as one. A name of up to two letters has none.
+- `nearest` gives the name that was likely meant by one that is not known, or an empty text. A name of up to five letters may differ by one letter, and a longer one by two. Two letters that changed places count as one. A name of three letters may only have one more, or two that changed places. A name of up to two letters has none.
 - `meant` gives the end of a message that names it, or an empty text.
 
 ```
