@@ -483,6 +483,7 @@ The page is that of the reference.
 | R53 | a `//:` line below the first line of code, or a `//:` or `#!` line in a file of a package | [Modules and imports][mod] |
 | R54 | an operation of an effect whose `needs` names an effect | [Effects][eff] |
 | R55 | the item of a `Set` or the key of a `Map`, in a declaration, that has no `Ord` | [Givens][giv] |
+| R66 | `@finish` on a type that is no resource, or a data type that holds a value that must be finished and is not marked | [Resources][res] |
 
 ### Values in types: V
 
@@ -627,6 +628,7 @@ The page is that of the reference.
 | U22 | a function that gives back a borrow of what it owns or made, or a name for a borrow of a value that has none | [State and borrowing][bor] |
 | U32 | a value that must be finished, still owned at a normal end of its block | [Resources][res] |
 | U33 | `close` by name of a type marked `@finish`, outside its module | [Resources][res] |
+| U34 | an object that captures a value that must be finished, of a type not marked `@finish` | [Resources][res] |
 
 ### Warnings: W
 
