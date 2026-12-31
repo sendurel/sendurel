@@ -89,6 +89,33 @@ import std/time.calendar {
 - A name in braces that the module does not declare is a compile error, and so is one that is private to the module.
 - A package does not export a function with the package's own name. The rule is about functions: an annotation is written with `@`, so an annotation with the name of its package cannot be mistaken for the prefix. The prefix `log` and a bare function `log` could otherwise meet in one file. The logging functions are `info`, `warn`, `debug` and `error`.
 
+**`pub import` passes names on.** A module that is split into inner modules can offer their names as its own.
+
+```
+// src/billing/billing.sndl
+
+pub import billing.tax {
+  Rate,
+  rate as taxRate,
+}
+```
+
+```
+// src/app/app.sndl
+
+import billing { Rate, taxRate }
+// also: billing.Rate, billing.taxRate(c)
+```
+
+- The name is the same declaration by another path. A `billing.Rate` is a `billing.tax.Rate`, and a call finds the functions of the module that declares the type.
+- The file of the `pub import` can use the names too, as after any import.
+- A type passes its cases on with it, and an effect its operations.
+- A name can be passed on again, by a third module.
+- `*` covers the names that a module passes on. From another package, the prelude may list them.
+- A library can pass on names of a module that its manifest does not list under `exports`. The names are then public, and the module is not.
+- The names stand in braces. A `pub import` with no braces, or with `*`, is a compile error: a name added to the inner module would be public without a line that says so.
+- A name that the module declares itself, or that two files pass on from two modules, is a compile error. Rename one with `as`.
+
 The name on a `derives` line and the name of an annotation are names like any other. A `derive` or an annotation of another module is imported before it is used, by name or through the prefix. Core's are in scope everywhere, as the rest of the prelude is.
 
 ```

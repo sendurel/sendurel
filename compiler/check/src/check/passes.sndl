@@ -1,0 +1,211 @@
+// compiler/check/src/check/passes.sndl
+// `pub import billing.tax { Rate }`: a module passes
+// on a public name of another one. A file that takes
+// the name from the module gets what the other
+// declares: its import is read as one of the module
+// that declares the name, so nothing after the
+// loading knows of the way there. What stands behind
+// a prefix, as `billing.Rate`, asks `passedFrom`.
+
+import sndl/syntax { DataBody, Decl, FileTree, Ident, ImportDecl, ImportItem }
+
+/// Where a name that a module passes on is
+/// declared. `part` marks a case or an operation,
+/// which comes with its type and has no import of
+/// its own.
+pub data Passed = (module: Int, name: Str, part: Bool)
+
+/// The prefix of an import that stands for a part of
+/// a written one: it gives no prefix.
+pub let passedPrefix: Str = "$passed"
+
+/// Whether an import passes on what it names.
+pub fn passesOn(i: ImportDecl): Bool =
+  i.head.modifiers.any(m => m.text == "pub")
+
+/// Works out what each module passes on, and reads
+/// the imports of the files by it. The loading calls
+/// it once every file is there.
+fn readPasses(db: !Db) =
+  var direct: Map<Int, List<(Str, Int, Str)>> = [:]
+  for (fi, f) in db.files.indexed
+    for i in importsOf(f.tree)
+      if not passesOn(i) then continue
+      let target = importTarget(db, fi, i)
+      if target < 0 then continue
+      let items: List<ImportItem> = if i.items is Some(xs) then xs else []
+      for it in items
+        match it
+          IName(_, name, rename) =>
+            let alias = if rename is Some(x) then x.text else name.text
+            let had = direct.get(f.module) orelse []
+            direct = direct with [f.module: had.push((alias, target,
+              name.text))]
+          _ => ()
+  if direct.isEmpty then return
+  for m in direct.keys
+    var out: Map<Str, Passed> = [:]
+    for (alias, t, n) in direct.get(m) orelse []
+      let (home, name) = declaredAt(direct, t, n, 0)
+      if out.has(alias) or home == m then continue
+      out = out with [alias: Passed(home, name, false)]
+      for part in partsOf(db, home, name)
+        if not out.has(part) then
+          out = out with [part: Passed(home, part, true)]
+    db.passes = db.passes with [m: out]
+  for (fi, f) in db.files.indexed
+    let tree = passedTree(db, f.module, f.tree)
+    db.files = db.files with [fi: db.files[fi] with (tree: tree)]
+
+// The module that declares a name which another may
+// pass on. A ring of modules ends where it began.
+fn declaredAt(direct: Map<Int, List<(Str, Int, Str)>>, m: Int, name: Str,
+              depth: Int): (Int, Str) =
+  if depth > 20 then return (m, name)
+  for (alias, t, n) in direct.get(m) orelse []
+    if alias == name then return declaredAt(direct, t, n, depth + 1)
+  (m, name)
+
+// The cases, the operations and the observations of
+// a type of a module.
+fn partsOf(db: Db, m: Int, name: Str): List<Str> =
+  var out: List<Str> = []
+  for fi in db.mods[m].files
+    for d in db.files[fi].tree.decls
+      match d
+        DData(x) =>
+          if x.name.text != name then continue
+          match x.body
+            DCases(_, cs) =>
+              for c in cs
+                out .= push(c.name.text)
+            DSingle(_, c) => out .= push(c.name.text)
+            _ => ()
+        DCodata(x) =>
+          if x.name.text != name then continue
+          for k in x.members
+            out .= push(k.name.text)
+        _ => ()
+  out.filter(p => p != name)
+
+/// The tree of a file of module `m` with each name
+/// that an import takes from a module that passes it
+/// on taken from the module that declares it.
+pub fn passedTree(db: Db, m: Int, tree: FileTree): FileTree =
+  if db.passes.isEmpty then return tree
+  let pkg = db.mods[m].pkg
+  var taken: Set<Str> = Set([])
+  for i in importsOf(tree)
+    let items: List<ImportItem> = if i.items is Some(xs) then xs else []
+    for it in items
+      if it is IName(_, name, rename) then
+        taken .= add(if rename is Some(x) then x.text else name.text)
+  var decls: List<Decl> = []
+  for d in tree.decls
+    match d
+      DImport(i) => decls = decls + passedImport(db, m, pkg, i, taken)
+      _ => decls .= push(d)
+  tree with (decls: decls)
+
+fn passedImport(db: Db, m: Int, pkg: Str, i: ImportDecl, taken: Set<Str>)
+    : List<Decl> =
+  let same = [DImport(i)]
+  let target = db.index.get(importKey(pkg, i.path.text)) orelse -1
+  let passed: Map<Str, Passed> = db.passes.get(target) orelse [:]
+  if passed.isEmpty then return same
+  let items: List<ImportItem> = if i.items is Some(xs) then xs else return same
+  var left: List<ImportItem> = []
+  // the modules the names go to, and the names of each
+  var to: List<Int> = []
+  var each: List<List<ImportItem>> = []
+  for it in items
+    var moved: List<(Int, ImportItem)> = []
+    match it
+      IName(r, name, rename) =>
+        let p = passed.get(name.text) orelse Passed(-1, "", true)
+        if p is Passed(home, n, false) then
+          let here = if rename is Some(x) then x else name
+          let as: Option<Ident> = if n == here.text then None else Some(here)
+          moved .= push((home, IName(r, name with (text: n), as)))
+        else left .= push(it)
+      IAll(r) =>
+        left .= push(it)
+        // every name for a file of the package, and those
+        // of the prelude for another
+        let tm = db.mods[target]
+        let names: List<Str> = if tm.pkg == pkg then passed.keys.toList
+          else preludeOf(db, target).get orelse []
+        for a in names
+          if taken.has(a) then continue
+          let p = passed.get(a) orelse Passed(-1, "", true)
+          if p is Passed(home, n, false) then
+            let as: Option<Ident> = if n == a then None
+              else Some(Ident(a, r))
+            moved .= push((home, IName(r, Ident(n, r), as)))
+    for (home, x) in moved
+      // the file is of the module that declares it
+      if home == m then continue
+      let k = to.indexOf(home) orelse -1
+      if k >= 0 then each = each with [k: each[k].push(x)]
+      else
+        to .= push(home)
+        each .= push([x])
+  if to.isEmpty then return same
+  var out: List<Decl> = [DImport(i with (items: Some(left)))]
+  for (k, home) in to.indexed
+    let path = i.path with (text: pathOf(db, home, pkg))
+    // the prefix stays that of the import as written
+    out .= push(DImport(i with (path: path, items: Some(each[k]),
+      rename: Some(Ident(passedPrefix, i.path.range)))))
+  out
+
+// The path that a file of a package imports a module
+// by.
+fn pathOf(db: Db, m: Int, pkg: Str): Str =
+  let x = db.mods[m]
+  if x.pkg == pkg then return x.name
+  let slash = x.pkg.indexOf("/") orelse return x.name
+  x.pkg[0..slash] + "/" + x.name
+
+/// The module and the name that a name behind the
+/// prefix of module `m` means.
+pub fn passedFrom(db: Db, m: Int, name: Str): (Int, Str) =
+  let there: Map<Str, Passed> = db.passes.get(m) orelse return (m, name)
+  let p = there.get(name) orelse return (m, name)
+  (p.module, p.name)
+
+/// R116: `pub import` names what it passes on, and
+/// passes on a name that the module has once.
+pub fn r116(db: !Db) =
+  // the file and the module a name was passed on from
+  var seen: Map<Str, (Int, Int)> = [:]
+  for (fi, f) in db.files.indexed
+    if not isOwnFile(db, fi) or db.gens.has(fi) then continue
+    let own = topNames(!db, f.module)
+    for i in importsOf(f.tree)
+      if not passesOn(i) then continue
+      let target = importTarget(db, fi, i)
+      let items: List<ImportItem> = if i.items is Some(xs) then xs else []
+      if i.items is None then
+        addMessage(!db, fi, i.range.start, "R116", "`pub import` passes on "
+          + "the names in its braces, and this one has none: write "
+          + q("pub import {i.path.text} \{ .. }") + " with the names")
+      for it in items
+        match it
+          IAll(r) =>
+            addMessage(!db, fi, r.start, "R116", "`*` passes nothing on: "
+              + "name what the module passes on")
+          IName(_, name, rename) =>
+            let here = if rename is Some(x) then x else name
+            let k = "{f.module} {here.text}"
+            let (at, from) = seen.get(k) orelse (-1, target)
+            if own.has(here.text)
+                or typesOf(!db, f.module).has(here.text) then
+              addMessage(!db, fi, here.range.start, "R116", "the module "
+                + "declares {q(here.text)} itself, so it cannot pass on "
+                + "another: rename one, here with `as`")
+            // in one file it is a name imported twice, R51
+            else if at != fi and from != target then
+              addMessage(!db, fi, here.range.start, "R116", "the module "
+                + "passes on {q(here.text)} twice: rename one with `as`")
+            seen = seen with [k: (fi, target)]

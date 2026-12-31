@@ -179,6 +179,7 @@ The first letter of a file says its subject.
 | --- | --- |
 | `check`, `load`, `manifest`, `builtin` | the entry; the files of a unit; what it reads of `package.toml`; what the compiler declares for core |
 | `surface` | the surface of a module |
+| `passes` | what a module passes on with `pub import`, and R116 |
 | `db`, `table`, `entries`, `decls` | the table of answers and the declarations in it |
 | `tyops`, `kinds` | resolved types; plain, unique, resource and pinned |
 | `r*` | a rule of declarations: `rnames`, `rdata`, `rgivens`, `rnamed`, `rannot`, `rcond`, `rforeign`, `rdoc`, and `rrest` for the others |
@@ -484,6 +485,7 @@ The page is that of the reference.
 | R54 | an operation of an effect whose `needs` names an effect | [Effects][eff] |
 | R55 | the item of a `Set` or the key of a `Map`, in a declaration, that has no `Ord` | [Givens][giv] |
 | R66 | `@finish` on a type that is no resource, or a data type that holds a value that must be finished and is not marked | [Resources][res] |
+| R116 | a `pub import` with no names or with `*`, or of a name that the module declares or passes on already | [Modules and imports][mod] |
 
 ### Values in types: V
 
@@ -702,6 +704,14 @@ its type and is not named alone.
 ```
 import std/fs { Fs, opn }   // R29
 ```
+
+`pub import` passes a name on (`passes.sndl`).
+Once every file is loaded, the import of a name
+that a module passes on is read as one of the
+module that declares it. So the later passes see
+the declaring module alone. A name behind a
+prefix asks `passedFrom`. R116 checks the
+`pub import` lines themselves.
 
 Two rules are for doc comments (`rdoc.sndl`). They
 run last, since a private function has its exits
