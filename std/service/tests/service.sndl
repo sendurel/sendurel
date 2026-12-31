@@ -1,0 +1,256 @@
+// std/service/tests/service.sndl
+// Services under the scheduler of a test: no test
+// waits in real time.
+
+import std/log { Log, entries, kept, noLog }
+import std/service {
+  OnBug, every, restartAfter, service, stopAll
+}
+import std/test { expectBug }
+import std/time { sleep }
+
+fn trail(): Shared<List<Str>> = Shared([])
+
+fn note(t: Shared<List<Str>>, s: Str) =
+  t.update(xs => xs + [s])
+
+// notes the virtual time, in milliseconds
+fn noteTime(t: Shared<List<Int>>, a: Async) =
+  t.update(xs => xs + [a.clock.now.unixMs])
+
+fn serve(t: Shared<List<Str>>, name: Str)
+    needs Async =
+  defer
+    sleep(10.ms)
+    note(t, "{name} stopped")
+  sleep(1.hours)
+
+test "services stop in the reverse order" {
+  with Async = deterministic()
+  with Log = noLog()
+  let t = trail()
+  scope s
+    defer note(t, "db closed")
+    use a = s.service("a") { serve(t, "a") }
+    use b = s.service("b") { serve(t, "b") }
+    assert a.name == "a"
+    sleep(5.ms)
+    note(t, "work done")
+  assert t.value == ["work done", "b stopped",
+    "a stopped", "db closed"]
+}
+
+test "a bug stops the others in order" {
+  with Async = deterministic()
+  with Log = noLog()
+  let t = trail()
+  let r = supervise
+    on bug(b) => b.message
+    scope s
+      defer note(t, "db closed")
+      use a = s.service("a") { serve(t, "a") }
+      use b = s.service("b") {
+        sleep(5.ms)
+        bug("b broke")
+      }
+      use c = s.service("c") { serve(t, "c") }
+      sleep(1.hours)
+    "no bug"
+  assert r == "b broke"
+  assert t.value == ["c stopped", "a stopped",
+    "db closed"]
+}
+
+test "a restart waits twice as long each time" {
+  let sched = deterministic()
+  with Async = sched
+  with Log = noLog()
+  let at: Shared<List<Int>> = Shared([])
+  scope s
+    use a = s.service("a",
+      onBug: restartAfter(1.sec, most: 5)) {
+      noteTime(at, sched)
+      if at.value.size < 5 then bug("again")
+    }
+    a.wait()
+  assert at.value == [0, 1000, 3000, 7000, 15_000]
+}
+
+test "the pause grows to a minute" {
+  let sched = deterministic()
+  with Async = sched
+  with Log = noLog()
+  let at: Shared<List<Int>> = Shared([])
+  scope s
+    use a = s.service("a",
+      onBug: restartAfter(40.sec, most: 5)) {
+      noteTime(at, sched)
+      if at.value.size < 4 then bug("again")
+    }
+    a.wait()
+  assert at.value == [0, 40_000, 100_000, 160_000]
+}
+
+test "the bug after the last restart goes on" {
+  with Async = deterministic()
+  with Log = noLog()
+  let runs = Shared(0)
+  let t = trail()
+  let r = supervise
+    on bug(b) => b.message
+    scope s
+      use a = s.service("a") { serve(t, "a") }
+      use b = s.service("b",
+        onBug: restartAfter(1.sec, most: 2)) {
+        runs.update(n => n + 1)
+        bug("run {runs.value}")
+      }
+      sleep(1.hours)
+    "no bug"
+  assert r == "run 3"
+  assert t.value == ["a stopped"]
+}
+
+// The starts, in seconds, of a service whose runs
+// last as long as `runs` says and end with a bug.
+// Its last bug ends the scope, with the message.
+fn starts(runs: List<Duration>,
+          onBug: OnBug): (List<Int>, Str) =
+  let sched = deterministic()
+  with Async = sched
+  with Log = noLog()
+  let at: Shared<List<Int>> = Shared([])
+  let said = supervise
+    on bug(b) => b.message
+    scope s
+      use a = s.service("a", onBug: onBug) {
+        noteTime(at, sched)
+        let n = at.value.size
+        sleep(runs[n - 1])
+        bug("run {n}")
+      }
+      a.wait()
+    "no bug"
+  (at.value.map(ms => ms / 1000), said)
+
+test "an hour without a bug gives the restarts back" {
+  // two restarts are used, then a run of an hour
+  // and three more bugs: two restarts again
+  let (at, said) = starts([0.sec, 0.sec, 1.hours,
+    0.sec, 0.sec], restartAfter(1.sec, most: 2))
+  assert at == [0, 1, 3, 3604, 3606]
+  assert said == "run 5"
+}
+
+test "a run under an hour gives nothing back" {
+  let (at, said) = starts([0.sec, 59.minutes,
+    59.minutes], restartAfter(1.sec, most: 2))
+  assert at == [0, 1, 3543]
+  assert said == "run 3"
+}
+
+test "the runs of a service do not add up" {
+  let (at, said) = starts([40.minutes, 40.minutes],
+    restartAfter(1.sec, most: 1))
+  assert at == [0, 2401]
+  assert said == "run 2"
+}
+
+test "stopAll starts nothing again after an hour" {
+  let (at, said) = starts([2.hours], stopAll())
+  assert at == [0]
+  assert said == "run 1"
+}
+
+test "a stop lands in the pause of a restart" {
+  let sched = deterministic()
+  with Async = sched
+  with Log = noLog()
+  let runs = Shared(0)
+  scope s
+    use a = s.service("a",
+      onBug: restartAfter(10.sec, most: 9)) {
+      runs.update(n => n + 1)
+      bug("again")
+    }
+    sleep(1.sec)
+  assert runs.value == 1
+  assert sched.clock.now.unixMs == 1000
+}
+
+test "every keeps to its steps" {
+  let sched = deterministic()
+  with Async = sched
+  let at: Shared<List<Int>> = Shared([])
+  timeout(90.ms) {
+    every(20.ms) {
+      noteTime(at, sched)
+      // the time of the work moves no round
+      sleep(15.ms)
+    }
+  } orelse ()
+  assert at.value == [20, 40, 60, 80]
+}
+
+test "every leaves out a step that is late" {
+  let sched = deterministic()
+  with Async = sched
+  let at: Shared<List<Int>> = Shared([])
+  timeout(205.ms) {
+    every(20.ms) {
+      noteTime(at, sched)
+      if at.value.size == 2 then sleep(50.ms)
+    }
+  } orelse ()
+  assert at.value ==
+    [20, 40, 100, 120, 140, 160, 180, 200]
+}
+
+test "a step of nothing is a bug" {
+  with Async = deterministic()
+  let b = expectBug { every(0.sec) { () } }
+  assert b.message.contains("a step of")
+}
+
+test "slow cleanups within the limit are waited for" {
+  let sched = deterministic()
+  with Async = sched
+  with Log = noLog()
+  let t = trail()
+  scope s
+    use a = s.service("a") {
+      defer
+        sleep(14.sec)
+        note(t, "a stopped")
+      sleep(1.hours)
+    }
+    use b = s.service("b") {
+      defer
+        sleep(15.sec)
+        note(t, "b stopped")
+      sleep(1.hours)
+    }
+    sleep(1.sec)
+  assert t.value == ["b stopped", "a stopped"]
+  assert sched.clock.now.unixMs == 30_000
+}
+
+test "the log tells what happens to a service" {
+  let sched = deterministic()
+  with Async = sched
+  let log = kept()
+  with Log = log.log
+  scope s
+    use a = s.service("a",
+      onBug: restartAfter(1.sec, most: 1)) {
+      if sched.clock.now.unixMs == 0 then
+        bug("again")
+    }
+    use b = s.service("b") { sleep(1.hours) }
+    a.wait()
+  assert log.entries.map(e =>
+    "{e.message}: {e.fields["service"]}") ==
+    ["service started: a", "service started: b",
+      "service starts again: a",
+      "service ended: a", "service stopped: b"]
+}

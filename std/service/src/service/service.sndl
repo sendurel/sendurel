@@ -1,0 +1,265 @@
+// std/service/src/service/service.sndl
+// Work that runs for the life of a program, over
+// `start` of core. A function marked @builtin is
+// supplied by the compiler, with the scheduler.
+
+import std/log { Log, error, info, warn }
+import std/time { sleep }
+
+/// A running service, as a resource.
+///
+/// `close` stops it: its task is canceled,
+/// and its cleanups run. So `use` lines stop
+/// their services in reverse order.
+///
+/// `wait` waits until the service has ended
+/// by itself.
+pub resource codata Service =
+  .name(): Str
+  .wait() needs Async
+  .close() needs Async, Log
+
+/// What a bug in a service does. Make one
+/// with [stopAll] or [restartAfter].
+pub opaque data OnBug =
+  (pause: Duration, most: Int)
+
+/// A bug ends the scope of the service: the
+/// other services stop in order, and the bug
+/// goes on.
+///
+/// @returns The choice for `onBug`.
+pub fn stopAll(): OnBug = OnBug(0.sec, 0)
+
+/// A bug runs the block of the service again
+/// after a pause. Each pause is twice the one
+/// before, up to a minute, or up to the first
+/// one when that is longer.
+///
+/// A run that lasts an hour or more gives the
+/// service its restarts back: `most` and the
+/// pause start again at the next bug.
+///
+/// @param(pause) The first pause.
+/// @param(most) How often the block runs
+/// again. The next bug then does what
+/// [stopAll] does. Below 0 is a bug.
+/// @returns The choice for `onBug`.
+pub fn restartAfter(pause: Duration,
+                    most: Int): OnBug =
+  if most < 0 then
+    bug("restartAfter: {most} restarts")
+  OnBug(pause, most)
+
+/// Starts a service in a scope: a task with a
+/// name.
+///
+/// The log gets an entry when it starts, when
+/// it has stopped, with the time that took,
+/// and at each bug.
+///
+/// @param(E) The effects of the body.
+/// @param(s) The scope the service runs in.
+/// @param(name) Its name, for the log.
+/// @param(body) What the service does.
+/// @param(onBug) What a bug in it does.
+/// @param(stop) How long the services of the
+/// program may take to stop, all together,
+/// until this one has stopped. After it the
+/// program ends with a message and code 1.
+/// @param(at) The place of the call, for the
+/// log. A caller leaves it out.
+/// @returns The service.
+/// @needs(Async) Runs beside the caller.
+/// @needs(Log) Tells what happens to it.
+pub fn service<..E>(s: &Scope, name: Str,
+                    body: keep {() needs ..E},
+                    onBug: OnBug = stopAll(),
+                    stop: Duration = 30.sec,
+                    at: Site = callSite()): Service
+    needs Async, Log, ..E =
+  let over = Shared(false)
+  let stops = Shared(false)
+  begins(name)
+  info("service started", ["service": name],
+    at: at)
+  use t = s.start {
+    var done = false
+    defer
+      over.update(_ => true)
+      ends(name)
+      if done then
+        info("service ended", ["service": name],
+          at: at)
+      else if not stops.value then
+        error("service failed",
+          ["service": name], at: at)
+    runs(name, onBug, at, body)
+    done = true
+  }
+  .name() => name
+  .wait() => t.wait()
+  .close() =>
+    if not over.value then
+      stops.update(_ => true)
+      let from = timeHere()
+      let left = stop - stopBegins()
+      if not t.stop(within: left) then
+        endNow(overdue(name, stop))
+      stopEnds()
+      let took = nanos(timeHere() - from)
+      info("service stopped",
+        ["service": name, "took": "{took}"],
+        at: at)
+    t.close()
+
+// How long a run lasts that gives the service
+// its restarts back.
+fn goodRun(): Duration = 1.hours
+
+// The block of a service, again after a bug.
+fn runs<..E>(name: Str, onBug: OnBug,
+             at: Site,
+             body: keep {() needs ..E})
+    needs Async, Log, ..E =
+  // with no restart a bug just leaves the task
+  if onBug.most == 0 then return body()
+  let longest = longer(onBug.pause, 1.minutes)
+  var pause = onBug.pause
+  var used = 0
+  loop
+    let from = timeHere()
+    var failed = false
+    supervise
+      on bug(b) =>
+        let ran = nanos(timeHere() - from)
+        if not (ran < goodRun()) then
+          used = 0
+          pause = onBug.pause
+        if used == onBug.most then raiseAgain(b)
+        used += 1
+        failed = true
+        var fields = ["service": name,
+          "bug": b.message, "after": "{pause}"]
+        if not b.trace.isEmpty then
+          fields = fields with
+            ["trace": traceText(b)]
+        warn("service starts again", fields,
+          at: at)
+      body()
+    if not failed then return
+    sleep(pause)
+    let twice = pause + pause
+    pause = if twice < longest then twice
+      else longest
+
+fn longer(a: Duration, b: Duration): Duration =
+  if a < b then b else a
+
+fn traceText(b: Bug): Str =
+  b.trace.map(x => "{x.file}:{x.line}")
+    .join(" < ")
+
+/// Runs a block again and again, at a fixed
+/// step from now.
+///
+/// The first round is one step from now. The
+/// rounds keep to the steps, so the time the
+/// block takes does not move them. A step
+/// that comes while the block runs is left
+/// out.
+///
+/// It ends when its task is canceled. A
+/// `return` or an `exit` in the block leaves
+/// the function around it.
+///
+/// @param(R) The effects of the block.
+/// @param(step) The time from round to round.
+/// 0 or less is a bug.
+/// @param(body) What each round does.
+/// @needs(Async) Waits for the steps.
+pub fn every<..R>(step: Duration,
+                  body: {() ..R}): () ..R
+    needs Async =
+  let d = step.inNanos
+  if d <= 0 then bug("every: a step of {step}")
+  var next = timeHere() + d
+  loop
+    sleep(nanos(next - timeHere()))
+    body()
+    next += d
+    let late = timeHere() - next
+    // the steps that passed while it ran
+    if late > 0 then next += (late + d - 1) / d * d
+
+// ---- the time of a stop
+
+// The services that run, by name, and how long
+// services have been stopping since one started:
+// `closing` at once now, from `since` on, and
+// `spent` before, in nanoseconds.
+data Running =
+  (names: List<Str>, closing: Int, since: Int,
+   spent: Int)
+
+let running: Shared<Running> =
+  Shared(Running([], 0, 0, 0))
+
+fn begins(name: Str) =
+  running.update(r =>
+    r with (names: r.names.push(name),
+      spent: if r.closing == 0 then 0 else r.spent))
+
+fn ends(name: Str) =
+  running.update(r =>
+    r with (names: without(r.names, name)))
+
+fn without(names: List<Str>, name: Str)
+    : List<Str> =
+  var out: List<Str> = []
+  var gone = false
+  for n in names
+    if n == name and not gone then gone = true
+    else out .= push(n)
+  out
+
+// one more service stops; the time that stopping
+// has taken so far
+fn stopBegins(): Duration =
+  let now = timeHere()
+  var used = 0
+  running.update(r =>
+    let since = if r.closing == 0 then now
+      else r.since
+    used = r.spent + now - since
+    r with (closing: r.closing + 1, since: since))
+  nanos(used)
+
+fn stopEnds() =
+  let now = timeHere()
+  running.update(r =>
+    if r.closing > 1 then
+      r with (closing: r.closing - 1)
+    else r with (closing: 0,
+      spent: r.spent + now - r.since))
+
+fn overdue(name: Str, stop: Duration): Str =
+  let rest = without(running.value.names, name)
+  let more = if rest.isEmpty then ""
+    else "; still running: " + rest.join(", ")
+  "service: {name} has not stopped in {stop}, "
+    + "so the program ends" + more
+
+// the time of the scheduler, in nanoseconds
+@builtin
+fn timeHere(): Int
+
+// writes the message on the error stream and
+// ends the program with code 1, with no cleanup
+@builtin
+fn endNow(message: Str)
+
+// the bug that a `supervise` took goes on, with
+// the calls of its first raise
+@builtin
+fn raiseAgain(b: Bug): Never
