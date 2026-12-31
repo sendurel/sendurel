@@ -270,6 +270,8 @@ let xs = drain(&c, 3)  // lend
 let y  = c.next()      // still mine
 ```
 
+An empty list may be lent in place, as `total(&[])`. Its type comes from the parameter, `&List<T>` or `&[T]`.
+
 A borrow is second-class. It can be lent on to another call, bound with `let`, and given back by a function that was lent what it is made from. It is not moved to another name or to a parameter that takes it over, stored, returned as the value itself, or given as the value of an exit. A kept function, an object and a spawned block cannot capture it. That removes the need for lifetime annotations.
 
 ```
