@@ -148,6 +148,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-628 | `one_field_records.sndl` | A generic record of one field, used by generic code with a number, a text, a pair and a list in it; nested, in a list, a map, a case, a closure, a generator and a task |
 | T-941 | `place_key_made_in_call.sndl` | A key made in the call that changes the item lives until the call read it |
 | T-942 | `set_has_by_order.sndl` | `has` of a set asks its `Ord`, never `Eq` |
+| T-2001 | `small_records_in_lists.sndl` | A pair or a small record read from a list, a field or a parameter, and handed on, keeps its value: no other place changes with it |
 | T-474 | `template_values.sndl` | The values of a template, a tag with an exit, and a triple-quoted one |
 | T-104 | `templates.sndl` | A string template passed to a function that sees its parts |
 | T-301 | `update_rules.sndl` | One rule for the parts of a with, places and the update forms |

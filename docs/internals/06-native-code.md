@@ -48,6 +48,8 @@ machine mach [--fn name] app.sndl
 
 A value is a word: a number, or the address of an object. A value of two words is a pair.
 
+A place that holds one word, as an item of a list or an argument of a function value, holds a pair in a box. Code that takes a pair out of such a place, and only reads its fields or hands it on to another such place, keeps the box and makes no new one.
+
 - An object starts with a header word. The count is in the high half, the kind and the case below it.
 - A count of 2^31 or more sticks, so it never wraps.
 - A list, a text, a set or a map with one holder is changed in place.
