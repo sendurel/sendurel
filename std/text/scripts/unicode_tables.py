@@ -6,11 +6,14 @@ Unicode Character Database in <folder>:
 
   std/text/src/text/tables.sndl
   std/text/tests/grapheme_cases.sndl
+  std/text/tests/word_cases.sndl
+  std/text/tests/sentence_cases.sndl
   compiler/runtime/src/runtime/unicode.sndl
 
 Run from the root. The folder has these files, as
 ICU keeps them in icu4c/source/data/unidata, and
-GraphemeBreakTest.txt from
+GraphemeBreakTest.txt, WordBreakTest.txt and
+SentenceBreakTest.txt from
 icu4c/source/test/testdata:
 
   UnicodeData.txt  CaseFolding.txt  ppucd.txt
@@ -50,6 +53,52 @@ CLASSES = {
     ("XX", True, "None"): 15,
     ("XX", False, "Consonant"): 16,
     ("XX", False, "Linker"): 17,
+}
+
+# the numbers words.sndl gives to the classes, by
+# Word_Break and Extended_Pictographic
+WORD_CLASSES = {
+    ("XX", False): 0,
+    ("CR", False): 1,
+    ("LF", False): 2,
+    ("NL", False): 3,
+    ("Extend", False): 4,
+    ("FO", False): 4,
+    ("ZWJ", False): 5,
+    ("WSegSpace", False): 6,
+    ("LE", False): 7,
+    ("HL", False): 8,
+    ("NU", False): 9,
+    ("KA", False): 10,
+    ("EX", False): 11,
+    ("ML", False): 12,
+    ("MN", False): 13,
+    ("MB", False): 14,
+    ("SQ", False): 15,
+    ("DQ", False): 16,
+    ("RI", False): 17,
+    ("XX", True): 18,
+    ("LE", True): 19,
+}
+
+# the numbers sentences.sndl gives to the classes, by
+# Sentence_Break
+SENTENCE_CLASSES = {
+    ("XX",): 0,
+    ("CR",): 1,
+    ("LF",): 2,
+    ("SE",): 3,
+    ("EX",): 4,
+    ("FO",): 4,
+    ("SP",): 5,
+    ("LO",): 6,
+    ("UP",): 7,
+    ("LE",): 8,
+    ("NU",): 9,
+    ("AT",): 10,
+    ("ST",): 11,
+    ("SC",): 12,
+    ("CL",): 13,
 }
 
 
@@ -125,10 +174,12 @@ def read_folding(folder):
     return simple, full
 
 
-def read_classes(folder):
+def read_classes(folder, names, numbers):
+    # The number of each character in `numbers`, by its
+    # properties `names`.
     # ppucd.txt: a line of a character takes what it does
     # not say from its block, and a block from `defaults`
-    out = [("XX", False, "None")] * SIZE
+    out = []
     version = ""
     defaults, block, inside = {}, {}, (0, -1)
     for f in lines(folder, "ppucd.txt"):
@@ -138,15 +189,15 @@ def read_classes(folder):
             continue
         said = {}
         for x in f[2:]:
-            if x.startswith("GCB=") or x.startswith("InCB="):
-                k, v = x.split("=")
+            k, _, v = x.partition("=")
+            if v and k in names:
                 said[k] = v
-            elif x in ("ExtPict", "-ExtPict"):
-                said["ExtPict"] = x[0] != "-"
+            elif x.lstrip("-") in names:
+                said[x.lstrip("-")] = x[0] != "-"
         a, b = span(f[1])
         if f[0] == "defaults":
-            defaults = said
-            defaults.setdefault("ExtPict", False)
+            defaults = {"ExtPict": False, **said}
+            out = [tuple(defaults[x] for x in names)] * SIZE
             continue
         if f[0] == "block":
             block, inside = {**defaults, **said}, (a, b)
@@ -154,10 +205,10 @@ def read_classes(folder):
             have = {**block, **said}
         else:
             have = {**defaults, **said}
-        k = (have["GCB"], have["ExtPict"], have["InCB"])
+        k = tuple(have[x] for x in names)
         for c in range(a, b + 1):
             out[c] = k
-    return version, [CLASSES[k] for k in out]
+    return version, [numbers[k] for k in out]
 
 
 def read_exclusions(folder):
@@ -195,7 +246,12 @@ def text_tables(folder, version):
     category, combining, canonical, compatible, _, _ = \
         read_characters(folder)
     simple, full = read_folding(folder)
-    _, classes = read_classes(folder)
+    _, classes = read_classes(
+        folder, ("GCB", "ExtPict", "InCB"), CLASSES)
+    _, word_classes = read_classes(
+        folder, ("WB", "ExtPict"), WORD_CLASSES)
+    _, sentence_classes = read_classes(
+        folder, ("SB",), SENTENCE_CLASSES)
     excluded = read_exclusions(folder)
 
     def spread(c, every):
@@ -217,6 +273,16 @@ def text_tables(folder, version):
         "// Where each stretch of one grapheme class\n"
         "// starts, 4 digits, and the class, 1.",
         "".join(digits(c, 4) + digits(v, 1) for c, v in runs(classes))))
+    out.append(literal(
+        "wordTable",
+        "// The same for the classes of words.",
+        "".join(digits(c, 4) + digits(v, 1)
+                for c, v in runs(word_classes))))
+    out.append(literal(
+        "sentenceTable",
+        "// The same for the classes of sentences.",
+        "".join(digits(c, 4) + digits(v, 1)
+                for c, v in runs(sentence_classes))))
     out.append(literal(
         "foldTable",
         "// Folding to one character: the first and the\n"
@@ -333,26 +399,26 @@ fn upperTable(): Int =
        cased(lower), cased(upper))
 
 
-def grapheme_cases(folder, version):
+def break_cases(folder, version, what, source, view):
     rows = []
-    for f in lines(folder, "GraphemeBreakTest.txt"):
+    for f in lines(folder, source):
         groups = [g.split() for g in f[0].split("\u00f7")]
         rows.append("/".join(
             " ".join(x for x in g if x != "\u00d7").lower()
             for g in groups if g))
-    return """// std/text/tests/grapheme_cases.sndl
+    return """// std/text/tests/%s_cases.sndl
 // SPDX-License-Identifier: Unicode-3.0
 // SPDX-FileCopyrightText: 1991-2026 Unicode, Inc.
 // Written by std/text/scripts/unicode_tables.py
-// from GraphemeBreakTest.txt of Unicode %s.
+// from %s of Unicode %s.
 // Do not edit.
 
 import std/text {
-  graphemes, unicodeVersion,
+  %s,
 }
 
 // The code points of a text in hex, with a slash
-// where one grapheme ends and the next begins.
+// where one %s ends and the next begins.
 let cases: Str = r\"\"\"
 %s
   \"\"\"
@@ -372,27 +438,37 @@ test "the tables have the version of the cases" {
   assert unicodeVersion() == "%s"
 }
 
-test "graphemes of each case of Unicode's own test" {
+test "%s of each case of Unicode's own test" {
   var n = 0
   for line in cases.lines
     let want = line.split("/").map(textOf)
-    let got = want.join("").graphemes.toList
+    let got = want.join("").%s.toList
     if got != want then bug("wrong: {line}")
     n += 1
   assert n == %d
 }
-""" % (version, "\n".join("  " + r for r in rows), version, len(rows))
+""" % (what, source, version,
+       ", ".join(sorted((view, "unicodeVersion"))), what,
+       "\n".join("  " + r for r in rows), version, view, view,
+       len(rows))
 
 
 def main(folder):
-    version = read_classes(folder)[0]
+    version = read_classes(folder, ("WB", "ExtPict"), WORD_CLASSES)[0]
     if version.endswith(".0.0"):
         version = version[:-2]
     for path, text in (
             ("std/text/src/text/tables.sndl",
              text_tables(folder, version)),
             ("std/text/tests/grapheme_cases.sndl",
-             grapheme_cases(folder, version)),
+             break_cases(folder, version, "grapheme",
+                         "GraphemeBreakTest.txt", "graphemes")),
+            ("std/text/tests/word_cases.sndl",
+             break_cases(folder, version, "word",
+                         "WordBreakTest.txt", "wordPieces")),
+            ("std/text/tests/sentence_cases.sndl",
+             break_cases(folder, version, "sentence",
+                         "SentenceBreakTest.txt", "sentences")),
             ("compiler/runtime/src/runtime/unicode.sndl",
              runtime_tables(folder, version))):
         with open(path, "w", encoding="utf-8") as f:

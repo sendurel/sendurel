@@ -5,9 +5,10 @@
 # NormalizationTest.txt in the four forms, that
 # each other character stays as it is, and the
 # category and the folding of each character. The
-# grapheme cases are in std/text/tests. Run from
-# the root; MACHINE=path is the native compiler
-# (out/p6/machine). It takes about a minute.
+# cases of graphemes, words and sentences are in
+# std/text/tests. Run from the root; MACHINE=path
+# is the native compiler (out/p6/machine). It takes
+# about a minute.
 set -e
 D=${1:?usage: check-unicode.sh <folder>}
 O=out/unicode
