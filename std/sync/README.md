@@ -28,35 +28,37 @@ scope s
 ## Channels
 
 ```
-pub fn channel<T>(capacity: NonNegInt = 0)
-    : Channel<T>
+pub fn channel<unique T>(
+    capacity: NonNegInt = 0): Channel<T>
 
-pub fn send<T>(c: Channel<T>, x: T)
+pub fn send<pinned T>(c: Channel<T>, x: T)
     | closed
     needs Async
-pub fn receive<T>(c: Channel<T>): T
+pub fn receive<pinned T>(c: Channel<T>): T
     | closed
     needs Async
 pub fn trySend<T>(c: Channel<T>, x: T)
     | full
     | closed
-pub fn tryReceive<T>(c: Channel<T>): T
+pub fn tryReceive<pinned T>(
+    c: Channel<T>): T
     | empty
     | closed
-pub fn close<T>(c: Channel<T>)
-pub fn drain<T>(c: Channel<T>)
+pub fn close<pinned T>(c: Channel<T>)
+pub fn drain<unique T>(c: Channel<T>)
     needs Async, Yield<T>
 ```
 
 - A `Channel<T>` carries values from the tasks that send to the tasks that receive, in the order they were sent.
 - It is one value that any task may capture. There is no pair of a sender and a receiver.
+- A value may be unique: `send` moves it, and one task receives it. A pinned one is refused.
 - `capacity` is how many values it holds. `send` waits while it is full, and `receive` waits while it is empty. With the capacity 0, `send` waits until a task receives the value. A negative capacity is a `bug`.
 - `close` ends the channel. What was sent before can still be received. A second `close` does nothing.
 - `send` to a closed channel takes the exit `closed`. So does `receive` on one that is closed and empty.
 - `tryReceive` does not wait. It takes `empty` when nothing is there, and `closed` when nothing ever will be.
-- `trySend` does not wait. It takes `full` when there is no room, and `closed` when the channel is closed. In both cases nothing is sent. With the capacity 0 there is room only while a task waits to receive.
+- `trySend` does not wait. It takes `full` when there is no room, and `closed` when the channel is closed. In both cases nothing is sent. With the capacity 0 there is room only while a task waits to receive. It takes a plain value only.
 - `trySend` and `tryReceive` need no `Async`, and no other task of the thread runs meanwhile. A loop that calls one until it succeeds holds the thread, unless it calls `giveWay()`.
-- `drain` yields each value until the channel is closed and empty. `for x in ch` does the same.
+- `drain` yields each value until the channel is closed and empty. `for x in ch` does the same for plain values.
 - A `Channel` has no `Seq` given, since receiving needs `Async`: `map` and `toList` do not take one.
 - `close` wakes the tasks that wait. A `send` that still waits takes `closed`, and its value is not sent.
 
