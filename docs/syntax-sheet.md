@@ -97,7 +97,7 @@ let kept: Captured<Int | bad: ParseError> = r
 assert parts > 0            // a bug if false
 
 fn later(x: Int): Str =     // not written
-  notImplemented()          // a bug if run
+  notImplemented()          // a warning
 
 supervise
   on bug(b) =>

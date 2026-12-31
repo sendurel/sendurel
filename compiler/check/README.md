@@ -644,6 +644,7 @@ The page is that of the reference.
 | W08 | a clause that only passes its operation on and yet stays as a level | [Handlers][hand] |
 | W09 | a `note`, whose text is never shown | [Diagnostics][diag] |
 | W10 | `pub` in a program file | [Modules and imports][mod] |
+| W71 | a `notImplemented()`, with the type that is expected there | [Bugs and assertions][bug] |
 
 ## More about declarations
 
@@ -1208,6 +1209,7 @@ surface.
 [pat]: ../../docs/spec/10-patterns.md
 [fn]: ../../docs/spec/12-functions-and-exits.md
 [rail]: ../../docs/spec/13-railway-style.md
+[bug]: ../../docs/spec/14-bugs-and-assertions.md
 [call]: ../../docs/spec/15-calling-functions.md
 [fv]: ../../docs/spec/16-function-values.md
 [eff]: ../../docs/spec/17-effects-and-providers.md
