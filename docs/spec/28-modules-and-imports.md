@@ -276,6 +276,7 @@ toList { walk(t) }   // the block's own
 
 - From a module of the same package, `*` is everything the module exports.
 - From a module of another package, `*` is that module's prelude: the names its package lists for use without a prefix.
+- A file may import a module of its own package by the package's whole name, as `import acme/shop.rules { * }` in a file of `acme/shop`. It is the same module as `import shop.rules`, so `*` is everything it exports.
 - A name that `*` brings may be one of core's, as a value called `capture`. The imported one wins, and the import line gets a warning that names it. Import the names one by one then, and rename with `as`. A module's own declaration that hides one of core gets no warning.
 
 The list is in the manifest of the package, one entry for each module that has a prelude.
