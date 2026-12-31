@@ -7,12 +7,14 @@ Walking a collection: the interfaces `Seq` and `Each`, the effect `Yield`, and t
 `Seq<C => T>` is the interface for anything a `for` loop can walk. `C` is the collection and `T` its element.
 
 ```
-pub codata Seq<C => T> =
-  .each(c: C) needs Yield<T>
-  .size(c: C): Int
-  .isEmpty(c: C): Bool
-  .has(c: C, x: T): Bool needs Eq<T>
+pub codata Seq<pinned C => pinned T> =
+  .each(c: &C) needs Yield<&T>
+  .size(c: &C): Int
+  .isEmpty(c: &C): Bool
+  .has(c: &C, x: &T): Bool needs Eq<T>
 ```
+
+- `Seq` lends: the collection to the walk, and each item to the body. The given has no mark for it.
 
 - A given must supply `each`. The other three have defaults that walk the elements.
 - A type whose representation knows the answer replaces the default. `List` gives `size` in constant time, and `Set` gives `has` without walking.
@@ -32,12 +34,13 @@ A function that walks takes a collection that has `Seq`, written `C` with `needs
 `Each<C => T ..R>` is for what can be walked once, as a channel. It has `each` and no `size`. A given writes the exits and needs of its `each` in `R`, as `Index` does.
 
 ```
-pub codata Each<C => T ..R> =
+pub codata Each<unique C => unique T ..R> =
   .each(c: C): () ..R
     needs Yield<T>
 ```
 
 - `for` walks a value that has a given of `Each`, else one of `Seq`. It takes the exits and needs of the given's `R`.
+- `Each` gives its items away. The `for` takes a unique value over, and its body owns each item.
 - The collections have givens of `Seq`.
 
 ## The functions that walk
@@ -45,34 +48,40 @@ pub codata Each<C => T ..R> =
 They are eager and give a `List`. A lazy sequence is written as a generator.
 
 ```
-pub fn map<C, A, B, ..R>(
-    c: C, f: A -> B ..R)
+pub fn map<
+    pinned C, pinned A, B, ..R>(
+    c: &C, f: &A -> B ..R)
     : List<B> ..R
     needs Seq<C => A>
 pub fn filter<C, T, ..R>(
     c: C, keep: T -> Bool ..R)
     : List<T> ..R
     needs Seq<C => T>
-pub fn flatMap<C, A, B, ..R>(
-    c: C, f: A -> List<B> ..R)
+pub fn flatMap<
+    pinned C, pinned A, B, ..R>(
+    c: &C, f: &A -> List<B> ..R)
     : List<B> ..R
     needs Seq<C => A>
-pub fn all<C, T, ..R>(
-    c: C, p: T -> Bool ..R): Bool ..R
+pub fn all<
+    pinned C, pinned T, ..R>(
+    c: &C, p: &T -> Bool ..R): Bool ..R
     needs Seq<C => T>
-pub fn any<C, T, ..R>(
-    c: C, p: T -> Bool ..R): Bool ..R
+pub fn any<
+    pinned C, pinned T, ..R>(
+    c: &C, p: &T -> Bool ..R): Bool ..R
     needs Seq<C => T>
-pub fn count<C, T, ..R>(
-    c: C, p: T -> Bool ..R): Int ..R
+pub fn count<
+    pinned C, pinned T, ..R>(
+    c: &C, p: &T -> Bool ..R): Int ..R
     needs Seq<C => T>
 pub fn find<C, T, ..R>(
     c: C, p: T -> Bool ..R): T ..R
     | none
     needs Seq<C => T>
-pub fn fold<C, T, A, ..R>(
-    c: C, start: A,
-    f: (A, T) -> A ..R): A ..R
+pub fn fold<
+    pinned C, pinned T, A, ..R>(
+    c: &C, start: A,
+    f: (A, &T) -> A ..R): A ..R
     needs Seq<C => T>
 pub fn scan<C, T, A, ..R>(
     c: C, start: A,
@@ -102,6 +111,7 @@ pub fn minBy<C, T, K, ..R>(
 
 The function passed in may take exits and need effects. The rest variable `..R` carries them to the caller.
 
+- `map`, `flatMap`, `all`, `any`, `count` and `fold` lend the collection and each item, so they walk a list of unique objects: `counters.map(c => c.next())`. The others may give an item back, and take plain items.
 - The calls go front to back.
 - An exit of `f` stops the walk and leaves the whole call under its name. What was built so far is dropped.
 - `all` and `any` stop at the first answer that decides. `all` of nothing is true, and `any` of nothing is false.
