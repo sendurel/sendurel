@@ -552,6 +552,7 @@ The page is that of the reference.
 | R52 | a statement outside a declaration, in a file of a package or beside a `fn main` | [Modules and imports][mod] |
 | R53 | a `//:` line below the first line of code, or a `//:` or `#!` line in a file of a package | [Modules and imports][mod] |
 | R54 | an operation of an effect whose `needs` names an effect | [Effects][eff] |
+| R96 | the versions of a function or a value for different targets, and its default, that differ in their signature | [Builds and targets][bld] |
 | R55 | the item of a `Set` or the key of a `Map`, in a declaration, that has no `Ord` | [Givens][giv] |
 | R66 | `@finish` on a type that is no resource, or a data type that holds a value that must be finished and is not marked | [Resources][res] |
 | R116 | a `pub import` with no names or with `*`, or of a name that the module declares or passes on already | [Modules and imports][mod] |
@@ -1321,5 +1322,6 @@ surface.
 [api]: ../../docs/spec/32-api-evolution.md
 [diag]: ../../docs/spec/33-diagnostics.md
 [pkg]: ../../docs/toolchain/03-packages.md
+[bld]: ../../docs/toolchain/06-builds-and-targets.md
 [test]: ../../docs/toolchain/05-testing.md
 [man]: ../../docs/toolchain/04-manifest.md
