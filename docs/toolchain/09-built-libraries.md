@@ -82,7 +82,7 @@ A change of pinned source, or of a compiler, takes two pull requests, because th
 
 1. The first changes the source. `LIBRARIES` still names the old set, so no library is fetched for this tree. Each run warns that the set is older than the source, and the suite leaves the packages over the native packages out. The author builds the library on a machine and runs their tests there.
 2. After the merge a person starts the workflow on `main`. It publishes the new set. The summary of the run shows the lines for `LIBRARIES`, and the set has them as `ROWS`.
-3. The second pull request writes `set` and the rows. Its run fetches the new set and tests against it on every target.
+3. The second pull request writes `set` and the rows. `libraries.py rows` takes them from the published set. Its run fetches the new set and tests against it on every target.
 
 The first set comes to be the same way: the workflow and `LIBRARIES` with `-` in each row are merged first, a person starts the workflow, and a second pull request writes the rows.
 

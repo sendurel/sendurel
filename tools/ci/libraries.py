@@ -31,6 +31,9 @@
 #                    build scripts made into a folder,
 #                    under the names of a set, with the
 #                    files SET and ROWS
+#   rows             after a set is published: takes
+#                    its ROWS and writes `set` and the
+#                    rows into dist/release/LIBRARIES
 #
 # A library is ext/<name>/native/<target>/lib<lib>.a
 # in the tree and <name>-<target>.a in a set.
@@ -270,6 +273,40 @@ def gather(folder):
     print(open(folder + "/ROWS", encoding="utf-8").read(), end="")
 
 
+def take_rows():
+    repo, name, rows = read()
+    tag = set_id(rows)
+    tmp = FILE + ".rows"
+    if not download(repo, tag, "ROWS", tmp):
+        sys.exit("libraries: the set %s is not published" % tag)
+    with open(tmp, encoding="utf-8") as f:
+        got = [line.split() for line in f if line.split()]
+    os.remove(tmp)
+    new = {(w[0], w[1]): w[2] for w in got[1:] if len(w) == 3
+           and re.fullmatch(r"[0-9a-f]{64}", w[2])}
+    known = {(p, t) for p, t, h in rows}
+    if got[:1] != [["set", tag]] or len(new) != len(got) - 1 \
+            or not set(new) <= known:
+        sys.exit("libraries: ROWS of %s is not read" % tag)
+    lack = ["%s %s" % (p, t) for p, t, h in rows
+            if os.path.isfile(p + "/package.toml") and (p, t) not in new]
+    if lack:
+        sys.exit("libraries: ROWS of %s has no line for %s"
+                 % (tag, ", ".join(lack)))
+    out = []
+    with open(FILE, encoding="utf-8") as f:
+        for line in f:
+            w = line.split()
+            if len(w) == 2 and w[0] == "set":
+                line = "set %s\n" % tag
+            elif len(w) == 3 and (w[0], w[1]) in new:
+                line = "%s %s %s\n" % (w[0], w[1], new[(w[0], w[1])])
+            out.append(line)
+    with open(FILE, "w", encoding="utf-8", newline="\n") as f:
+        f.write("".join(out))
+    print("libraries: %s names %s, with %d rows" % (FILE, tag, len(new)))
+
+
 def main(args):
     if args == ["id"]:
         print(set_id(read()[2]))
@@ -285,9 +322,11 @@ def main(args):
         strip(args[1], args[2])
     elif len(args) == 2 and args[0] == "gather":
         gather(args[1])
+    elif args == ["rows"]:
+        take_rows()
     else:
         sys.exit("usage: libraries.py id | list | fetch <target> | check "
-                 "| strip <folder> <target> | gather <folder>")
+                 "| strip <folder> <target> | gather <folder> | rows")
 
 
 main(sys.argv[1:])
