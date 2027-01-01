@@ -268,6 +268,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1343 | `lambda_gives_object.sndl` | The exits of an object's clauses are not those of the function |
 | T-1259 | `lambda_rules.sndl` | `return` ends a lambda, a lambda may stand before the argument that fixes its type, and the order of the calls |
 | T-256 | `lazy_rest.sndl` | A `lazy` value whose block has an exit and needs an effect |
+| T-1741 | `lent_place_open_value.sndl` | A place that is lent a value takes one whose type is not known yet: a name in a lambda, the result of a generic call, an empty list |
 | T-685 | `let_drop_on.sndl` | `let _ =` takes the value of a call and the values of its `on` clauses |
 | T-040 | `let_orelse.sndl` | `let` with a pattern and `orelse` |
 | T-969 | `local_function_arguments.sndl` | A local function takes named arguments in any order, and defaults worked out at the call |
