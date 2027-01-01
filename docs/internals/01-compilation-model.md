@@ -361,5 +361,6 @@ given Add<Int, Int => Int> =
 
 **A vector is its words.** A `Simd<T, N>` and a `Mask<T, N>` are 2, 4 or 8 words of 64 bits, with lane 0 in the low bits of the first. The compiler supplies six functions, which make a vector of its words and give them back, `simdOf2` to `simdIn8`. Every operation is code of `core.simd` over the words, and so is its meaning for every back end.
 
-- 16 bytes are two words in registers, as a small record is. 32 bytes are four. 64 bytes are an object of 8 words.
+- On x86-64 the back end knows most operations on 16 bytes by their names, and writes them as instructions of SSE2 in place of that code.
+- 16 bytes are two words at a call, as a small record is, and one vector register inside a function on x86-64. 32 bytes are four. 64 bytes are an object of 8 words.
 - Where the lane or the size is a type variable, the vector is an object, whatever its size.

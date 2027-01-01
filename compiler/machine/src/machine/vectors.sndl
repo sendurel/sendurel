@@ -1,0 +1,509 @@
+// compiler/machine/src/machine/vectors.sndl
+// The operations on vectors of 16 bytes that
+// x86-64 has instructions for. Core writes each
+// operation as code over the lanes, and the form
+// calls that code:
+//
+//   $s2 = @`WrapAdd<Simd<T, N>, ...>`(
+//     $g0: @`Lane<U32>`, ..., $const0: 4)
+//   $s3 = $s2.wrapAdd(a, b)
+//   release $s2
+//
+// Where the type of a lane and their number are
+// known and a vector has 16 bytes, such a line
+// becomes an operation of the machine level, which
+// vecops.sndl lowers:
+//
+//   $s3 = simd "wrapAdd U32" a, b
+//
+// An operation with no short way in the
+// instructions that every x86-64 processor has
+// (SSE2) stays a call. The givens and descriptors
+// that were made only for the call go.
+//
+// It runs on the lines with their counts, before
+// `withoutGivens` (unmade.sndl).
+
+import sndl/form
+import sndl/form {
+  Atom, CapKind, FArg, FClass, FLine, FModule, FType, FUnit, Lit, Sym, SymKind,
+  Val,
+}
+import sndl/passes
+
+/// The class of a vector of 16 bytes: its words.
+pub fn vecClass(): FClass = CPair(CInt(8, false), CInt(8, false))
+
+/// Whether a value of a type and a class is a vector
+/// or a mask of 16 bytes.
+pub fn isVecType(m: FModule, t: FType, c: FClass): Bool =
+  if c != vecClass() then return false
+  match t
+    TNamed(s, _, _) =>
+      if s < 0 or s >= m.syms.size then return false
+      let e = m.syms[s]
+      e.pkg == "std/core" and (e.name == "Simd" or e.name == "Mask")
+    TBorrow(x) => isVecType(m, x, c)
+    TInOut(x) => isVecType(m, x, c)
+    _ => false
+
+/// By value of a unit: whether it is one; empty when
+/// none is.
+pub fn vecValues(m: FModule, u: FUnit): List<Bool> =
+  if not u.vals.any(v => isVecType(m, v.ty, v.cls)) then return []
+  u.vals.map(v => isVecType(m, v.ty, v.cls))
+
+/// The program with the operations of vectors that
+/// the machine has.
+pub fn vectorLines(p: Prog): Prog =
+  var mods: List<FModule> = []
+  for (mi, m) in p.mods.indexed
+    if not m.syms.any(e => e.pkg == "std/core"
+        and (e.name == "Simd" or e.name == "Mask")) then
+      mods .= push(m)
+      continue
+    var us: List<FUnit> = []
+    for u in m.units
+      us .= push(unitVectors(p, mi, u))
+    mods .= push(m with (units: us))
+  p with (mods: mods)
+
+// A given of core that a line makes: its name, and
+// the lanes its arguments say.
+data VecGiven = (name: Str, lanes: VecLanes)
+
+// The types of the lanes, `T` and for some `U`, and
+// the number of lanes in the source.
+data VecLanes = (t: Str, u: Str, n: Int)
+
+fn unitVectors(p: Prog, mi: Int, u: FUnit): FUnit =
+  let m = p.mods[mi]
+  // most units have nothing of them
+  if not u.blocks.any(b => b.lines.any(l => mayBeVec(m, l))) then return u
+  let defs = passes.defsOf(u)
+  var givens: Map<Int, VecGiven> = [:]
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LBind(_, v, VCall(ASym(s), args), _, _) =>
+          let e = m.syms[s]
+          if v >= 0 and e.kind == SGiven and e.pkg == "std/core" then
+            if lanesOf(m, args) is Some(x) then
+              givens = givens with [v: VecGiven(e.name, x)]
+        _ => ()
+  let r = VecUnit(p, mi, m, u, defs, givens)
+  var changed = false
+  var blocks = u.blocks
+  for (b, blk) in u.blocks.indexed
+    var out: List<FLine> = []
+    for l in blk.lines
+      match l
+        LBind(how, v, x, xs, at) if form.exitsEmpty(xs) =>
+          match vecVal(r, x)
+            None => out .= push(l)
+            Some(y) =>
+              changed = true
+              out .= push(LBind(how, v, y, xs, at))
+              for a in takenBy(r, x)
+                out .= push(LRelease(a, at))
+        _ => out .= push(l)
+    blocks[b] = blk with (lines: out)
+  if not changed then return u
+  withoutMakers(p, mi, u with (blocks: blocks))
+
+fn mayBeVec(m: FModule, l: FLine): Bool =
+  match l
+    LBind(_, _, VCall(ASym(s), args), _, _) =>
+      if s < 0 or s >= m.syms.size then return false
+      let e = m.syms[s]
+      e.pkg.startsWith("std/") and args.any(a => a.name == "$const0")
+    _ => false
+
+data VecUnit = (
+  p: Prog,
+  mi: Int,
+  m: FModule,
+  u: FUnit,
+  defs: List<Option<Val>>,
+  givens: Map<Int, VecGiven>,
+)
+
+// The bytes of a lane, by the name of its type, or 0.
+pub fn laneBytes(t: Str): Int =
+  match t
+    "I8"  => 1
+    "U8"  => 1
+    "I16" => 2
+    "U16" => 2
+    "I32" => 4
+    "U32" => 4
+    "F32" => 4
+    "I64" => 8
+    "U64" => 8
+    "F64" => 8
+    _ => 0
+
+// What the arguments of a function or a given of
+// core say of the lanes, for vectors of 16 bytes.
+fn lanesOf(m: FModule, args: List<FArg>): Option<VecLanes> =
+  let t = laneArg(m, args, "$g0")
+  let n = constArg(args)
+  if laneBytes(t) * n != 16 then return None
+  Some(VecLanes(t, laneArg(m, args, "$g1"), n))
+
+// The type of a lane by the given `Lane<T>` that is
+// passed under a name, or "".
+fn laneArg(m: FModule, args: List<FArg>, name: Str): Str =
+  for a in args
+    if a.name == name then
+      match a.a
+        ASym(s) =>
+          if s < 0 or s >= m.syms.size then return ""
+          let e = m.syms[s]
+          if e.pkg != "std/core" or not e.name.startsWith("Lane<") then return ""
+          return e.name[5..e.name.byteSize - 1]
+        _ => return ""
+  ""
+
+fn constArg(args: List<FArg>): Int =
+  for a in args
+    if a.name == "$const0" then
+      match a.a
+        ALit(l) => if l.kind == "int" then return litWord(l)
+        _ => ()
+  0
+
+// The operation of the machine for a value, when it
+// has one.
+fn vecVal(r: VecUnit, v: Val): Option<Val> =
+  match v
+    VCall(ASym(s), args) =>
+      if s < 0 or s >= r.m.syms.size then return None
+      let e = r.m.syms[s]
+      if e.kind != SFn then return None
+      if e.pkg != "std/core" and e.pkg != "std/math" then return None
+      let plain = args.filter(a => not a.name.startsWith("$")).map(a => a.a)
+      if e.name == "mulAddPairs" and constArg(args) == 8 then
+        return opOf(r, "mulAddPairs I16", plain, 2)
+      if e.name == "cast" and e.pkg == "std/core" then
+        return castOp(r, args, plain)
+      let x = lanesOf(r.m, args).get orelse return None
+      callOp(r, e, x, plain)
+    VDot(AVal(g), name, args) =>
+      let x = r.givens.get(g) orelse return None
+      givenOp(r, x, name, args.map(a => a.a))
+    _ => None
+
+// An operation of `k` vectors and then plain words.
+fn opOf(r: VecUnit, t: Str, args: List<Atom>, k: Int): Option<Val> =
+  for (i, a) in args.indexed
+    if i < k and not isVecAtom(r, a) then return None
+  Some(VOp("simd", t, args))
+
+fn isVecAtom(r: VecUnit, a: Atom): Bool =
+  match a
+    AVal(n) => isVecType(r.m, r.u.vals[n].ty, r.u.vals[n].cls)
+    _ => false
+
+fn isMaskAtom(r: VecUnit, a: Atom): Bool =
+  match a
+    AVal(n) => nameOf(r.m, r.u.vals[n].ty) == "Mask"
+    _ => false
+
+// The same bits as other lanes: of a mask, of which
+// the lanes must stay as wide.
+fn castOp(r: VecUnit, args: List<FArg>, plain: List<Atom>): Option<Val> =
+  if isMaskAtom(r, plain[0]) then
+    let u = laneBytes(laneArg(r.m, args, "$g0"))
+    let t = laneBytes(laneArg(r.m, args, "$g1"))
+    if t == 0 or t != u then return None
+  opOf(r, "cast", plain, 1)
+
+fn isFloatLane(t: Str): Bool = t == "F32" or t == "F64"
+
+fn isSignedLane(t: Str): Bool = t.startsWith("I")
+
+fn givenOp(r: VecUnit, g: VecGiven, name: Str, args: List<Atom>): Option<Val> =
+  let t = g.lanes.t
+  let fl = isFloatLane(t)
+  let op = "{name} {t}"
+  let simd = g.name.contains("<Simd<")
+  if not simd and not g.name.contains("<Mask<") then return None
+  match name
+    "bitAnd" => opOf(r, op, args, 2)
+    "bitOr"  => opOf(r, op, args, 2)
+    "bitXor" => opOf(r, op, args, 2)
+    "bitNot" => opOf(r, op, args, 1)
+    "eq" => opOf(r, (if simd then "same " else "sameMask ") + t, args, 2)
+    "index" =>
+      // a lane by its number
+      if not simd or args.size != 2 then return None
+      let k = wholeLit(args[1]).get orelse return None
+      if k < 0 or k >= g.lanes.n then return None
+      opOf(r, "lane {t} {k}", args.take(1), 1)
+    _ if not simd => None
+    "add" if fl => opOf(r, op, args, 2)
+    "sub" if fl => opOf(r, op, args, 2)
+    "mul" if fl => opOf(r, op, args, 2)
+    "div" if fl => opOf(r, op, args, 2)
+    "neg" if fl => opOf(r, op, args, 1)
+    "wrapAdd" => opOf(r, op, args, 2)
+    "wrapSub" => opOf(r, op, args, 2)
+    "wrapMul" => opOf(r, op, args, 2)
+    "shl" => shiftOp(r, op, t, args)
+    "shr" => shiftOp(r, op, t, args)
+    "fromFloat" if fl => splatOp(t, args)
+    "fromInt" if fl =>
+      let n = wholeLit(args[0]).get orelse return None
+      if n.abs > 16777216 then return None
+      splatOp(t, [ALit(Lit("float", "{n.toFloat}"))])
+    _ => None
+
+// A shift by a number is checked here. One of bytes
+// has no instruction, and needs the number.
+fn shiftOp(r: VecUnit, op: Str, t: Str, args: List<Atom>): Option<Val> =
+  if args.size != 2 then return None
+  match wholeLit(args[1])
+    Some(k) =>
+      if k < 0 or k >= 8 * laneBytes(t) then return None
+      opOf(r, "{op} {k}", args.take(1), 1)
+    None => if laneBytes(t) == 1 then None else opOf(r, op, args, 1)
+
+fn wholeLit(a: Atom): Option<Int> =
+  match a
+    ALit(l) => if l.kind == "int" then Some(litWord(l)) else None
+    _ => None
+
+fn splatOp(t: Str, args: List<Atom>): Option<Val> =
+  match args[0]
+    ALit(l) => Some(wordsOp(t, List.repeat(litWord(l), 16 / laneBytes(t))))
+    _ => Some(VOp("simd", "splat {t}", args.take(1)))
+
+// A vector of lanes known here, each as the word that
+// holds a number of its type.
+fn wordsOp(t: Str, lanes: List<Int>): Val =
+  let w = laneBytes(t)
+  var ws = [0, 0]
+  for (i, x) in lanes.indexed
+    let bits = if t == "F32" then
+        floatFromBits(x.wrapU64).toF32.bits.toInt
+      else if w == 8 then x
+      else x & ((1 << (8 * w)) - 1)
+    let k = i * w / 8
+    ws[k] = ws[k] | (bits << (8 * (i * w % 8)))
+  VOp("simd", "words {ws[0]} {ws[1]}", [])
+
+fn callOp(r: VecUnit, e: Sym, x: VecLanes, args: List<Atom>): Option<Val> =
+  let t = x.t
+  let w = laneBytes(t)
+  let fl = isFloatLane(t)
+  let op = "{e.name} {t}"
+  if e.pkg == "std/math" and e.name != "sqrt" then return None
+  match e.name
+    // on a mask
+    "any"    => opOf(r, op, args, 1)
+    "all"    => opOf(r, op, args, 1)
+    "none"   => opOf(r, op, args, 1)
+    "count"  => opOf(r, op, args, 1)
+    "first"  => opOf(r, op, args, 1)
+    "toBits" => opOf(r, op, args, 1)
+    "select" => opOf(r, op, args, 3)
+    "Simd.splat" => splatOp(t, args)
+    "Simd.from"  => fromOp(r, t, x.n, args)
+    "Simd.load"  => memoryOp(r, "load", t, args[0], args)
+    "Simd.loadLe" => Some(VOp("simd", "loadLe {t}", args))
+    "Simd.loadPtr" => Some(VOp("simd", "loadPtr {t}", args))
+    "store" =>
+      if not isVecAtom(r, args[0]) or isMaskAtom(r, args[0]) then return None
+      memoryOp(r, "store", t, args[1], args)
+    "eq" => opOf(r, op, args, 2)
+    "ne" => opOf(r, op, args, 2)
+    "lt" => opOf(r, op, args, 2)
+    "le" => opOf(r, op, args, 2)
+    "gt" => opOf(r, op, args, 2)
+    "ge" => opOf(r, op, args, 2)
+    "min" => opOf(r, op, args, 2)
+    "max" => opOf(r, op, args, 2)
+    "abs" => opOf(r, op, args, 1)
+    "zipLow" => opOf(r, op, args, 2)
+    "zipHigh" => opOf(r, op, args, 2)
+    "ieeeEq" if fl => opOf(r, op, args, 2)
+    "ieeeNe" if fl => opOf(r, op, args, 2)
+    "ieeeLt" if fl => opOf(r, op, args, 2)
+    "ieeeLe" if fl => opOf(r, op, args, 2)
+    "ieeeGt" if fl => opOf(r, op, args, 2)
+    "ieeeGe" if fl => opOf(r, op, args, 2)
+    "isNaN" if fl => opOf(r, op, args, 1)
+    "sum" if fl => opOf(r, op, args, 1)
+    "sumNeighbors" if fl => opOf(r, op, args, 1)
+    "sumWide" if w <= 2 => opOf(r, op, args, 1)
+    "saturatingAdd" if w <= 2 => opOf(r, op, args, 2)
+    "saturatingSub" if w <= 2 => opOf(r, op, args, 2)
+    "widenLow" if w < 8 => opOf(r, op, args, 1)
+    "widenHigh" if w < 8 => opOf(r, op, args, 1)
+    "narrow" if t == "I16" or t == "I32" or t == "U16" or t == "F64" =>
+      opOf(r, op, args, 2)
+    "toF32" if t == "I32" => opOf(r, op, args, 1)
+    "toI32" if t == "F32" => opOf(r, op, args, 1)
+    "sqrt" if fl => opOf(r, op, args, 1)
+    "after" =>
+      let k = wholeLit(args[2]).get orelse return None
+      if k < 0 or k > x.n then return None
+      opOf(r, "after {t} {k}", args.take(2), 2)
+    _ => None
+
+// `Simd.from` of a list written out, of `n` lanes:
+// of numbers, or of at most four values.
+fn fromOp(r: VecUnit, t: Str, n: Int, args: List<Atom>): Option<Val> =
+  let d = match args[0]
+    AVal(k) => r.defs[k].get orelse return None
+    _ => return None
+  match d
+    VOp("const", text, []) =>
+      let parts = text.split(";")
+      if parts[0] != "L{n}" or parts.size != n + 2 then return None
+      var ws: List<Int> = []
+      for x in parts[1..n + 1]
+        if x.byteSize < 2 then return None
+        ws .= push(x[1..].parseInt orelse return None)
+      Some(wordsOp(t, ws))
+    VOp("list", _, its) =>
+      if its.size != n then return None
+      if its.all(a => a is ALit(_)) then
+        return Some(wordsOp(t, its.map(a => match a
+          ALit(l) => litWord(l)
+          _ => 0)))
+      if n > 4 then return None
+      Some(VOp("simd", "lanes {t}", its))
+    _ => None
+
+// A read or a write of a container: an array or a
+// slice of the lanes, a list of lanes of 64 bits, or
+// `Bytes`.
+fn memoryOp(r: VecUnit, op: Str, t: Str, from: Atom, args: List<Atom>)
+    : Option<Val> =
+  let ty = match from
+    AVal(n) => r.u.vals[n].ty
+    APlace(pl) =>
+      if not pl.path.isEmpty then return None
+      r.u.slots[pl.slot].ty
+    _ => return None
+  let kind = match ty
+    TBorrow(x) => (nameOf(r.m, x), true)
+    TInOut(x) => (nameOf(r.m, x), true)
+    _ => (nameOf(r.m, ty), from is APlace(_))
+  let (name, lent) = kind
+  let how = match name
+    "Array" => if lent then "slice" else "array"
+    "List"  => "list"
+    "Bytes" => "bytes"
+    _ => return None
+  // a list and `Bytes` are changed by making them new
+  // when another holds them
+  if op == "store" and name != "Array" then return None
+  Some(VOp("simd", "{op} {t} {how}", args))
+
+// The name of a type of core, or "".
+fn nameOf(m: FModule, t: FType): Str =
+  match t
+    TBorrow(x) => nameOf(m, x)
+    TInOut(x) => nameOf(m, x)
+    TNamed(s, _, _) =>
+      if s < 0 or s >= m.syms.size then return ""
+      let e = m.syms[s]
+      if e.pkg == "std/core" then e.name else ""
+    _ => ""
+
+// The objects that the function behind a call took,
+// with their counts: the operation only reads them.
+fn takenBy(r: VecUnit, v: Val): List<Atom> =
+  match v
+    VCall(ASym(s), args) =>
+      match target(r.p, r.mi, s)
+        TgUnit(cu) =>
+          let cul = unitAt(r.p, cu)
+          var out: List<Atom> = []
+          var i = 0
+          for a in args
+            if a.name.startsWith("$") then continue
+            match a.a
+              AVal(n) if form.isCounted(r.u.vals[n].cls) =>
+                if i < cul.params.size
+                    and not passes.paramLent(cul, cul.params[i].n) then
+                  out .= push(a.a)
+              _ => ()
+            i += 1
+          out
+        _ => []
+    _ => []
+
+// ---- what was made for the calls ----
+
+// Whether a line makes something that matters to
+// those who read it only, with the atoms it takes.
+fn makerOf(p: Prog, mi: Int, l: FLine): Option<(Int, List<Atom>)> =
+  let none: List<Atom> = []
+  match l
+    LBind(_, v, x, xs, _) =>
+      if v < 0 or not form.exitsEmpty(xs) then return None
+      match x
+        VOp("type", _, _) => Some((v, none))
+        VOp("const", _, _) => Some((v, none))
+        VOp("list", _, its) =>
+          if its.all(a => a is ALit(_)) then Some((v, none)) else Some((v, its))
+        VCall(ASym(s), args) =>
+          match target(p, mi, s)
+            TgHostGiven(_) => Some((v, args.map(a => a.a)))
+            TgGiven(_) =>
+              if p.mods[mi].syms[s].pkg == "std/core" then
+                Some((v, args.map(a => a.a)))
+              else None
+            _ => None
+        _ => None
+    _ => None
+
+// The unit without the givens, descriptors and lists
+// that nothing reads any more.
+fn withoutMakers(p: Prog, mi: Int, u0: FUnit): FUnit =
+  var u = u0
+  var caught: Set<Int> = Set.empty
+  for k in p.mods[mi].units
+    if k.parent == u.n then
+      for c in k.captures
+        if c.kind == CapVal then caught .= add(c.outer)
+  for _ in 0..8
+    var used = caught
+    for blk in u.blocks
+      for l in blk.lines
+        match l
+          LHold(AVal(_), _) => ()
+          LRelease(AVal(_), _) => ()
+          _ =>
+            for a in form.lineAtoms(l)
+              match a
+                AVal(x) => used .= add(x)
+                _ => ()
+    var gone: Set<Int> = Set.empty
+    for blk in u.blocks
+      for l in blk.lines
+        if makerOf(p, mi, l) is Some((v, _)) then
+          if not used.has(v) then gone .= add(v)
+    if gone.isEmpty then return u
+    var blocks = u.blocks
+    for (b, blk) in u.blocks.indexed
+      var out: List<FLine> = []
+      for l in blk.lines
+        match makerOf(p, mi, l)
+          Some((v, took)) =>
+            if gone.has(v) then
+              for a in took
+                if a is AVal(_) then dropCount(!out, u, a, form.lineAt(l))
+              continue
+          None => ()
+        match l
+          LHold(AVal(x), _) => if not gone.has(x) then out .= push(l)
+          LRelease(AVal(x), _) => if not gone.has(x) then out .= push(l)
+          _ => out .= push(l)
+      blocks[b] = blk with (lines: out)
+    u = u with (blocks: blocks)
+  u
