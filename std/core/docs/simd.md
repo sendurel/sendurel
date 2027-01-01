@@ -123,6 +123,6 @@ The order of a float sum is part of what it gives, and it is the same on every t
 
 The result is the same on every target. What an operation costs is not:
 
-- On x86-64 most operations on a vector of 16 bytes are one to ten instructions, with the instructions that every such processor has. The lane type and the size must be known where the operation is called. A generic function over the lane type needs the mark `@specialize` for that, and one over the size `N` has no such copy.
-- The other operations, the vectors of 32 and 64 bytes, and every vector on ARM64 and on the interpreter, go lane by lane. That is slower than a plain loop over numbers.
+- On x86-64 and ARM64 most operations on a vector of 16 bytes are one to ten instructions, with the instructions that every such processor has. The lane type and the size must be known where the operation is called. A generic function over the lane type needs the mark `@specialize` for that, and one over the size `N` has no such copy.
+- The other operations, the vectors of 32 and 64 bytes, and every vector on the interpreter, go lane by lane. That is slower than a plain loop over numbers.
 - These go lane by lane at 16 bytes too: `floor`, `ceil`, `round`, `truncate`, `countOnes`, `minLane`, `maxLane`, `pick`, `lookup16`, `mulAdd`, `loadBe`, `loadPadded`, `loadStep`, `storePart`, a `store` to a `List`, and most conversions.
