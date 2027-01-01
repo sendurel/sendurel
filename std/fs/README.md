@@ -265,7 +265,7 @@ A lock of the system is taken on an open file, and holds between open files: of 
 - `unlock()` gives the lock back, and so does `close`. The system gives it back too when the program ends, however it ends.
 - A file holds one lock at most. Asking again while it holds one is a `bug`: `unlock` first. Between the two another file may take it.
 - Any file takes a lock, also one from `open`.
-- On Linux and macOS the lock holds among the programs that ask for it: a program that does not ask reads and writes the file all the same. On Windows the system also refuses the reads and writes of other open files while one holds the lock alone, and their writes while it is shared; they take `io` with `Other`.
+- On Linux and macOS the lock holds among the programs that ask for it: a program that does not ask reads and writes the file all the same. On Windows the system also refuses the reads and writes of other open files while one holds the lock alone, and every write while it is shared, also of the file that holds it; they take `io` with `Other`.
 - `memoryFs` keeps locks between its open files. It does not wait: `lock` of a file whose lock is held takes `io` with `Other`.
 
 The two kinds are apart by what they are asked of. A lock of the system is asked of a `File`: `f.lock()`. A lock file is made at a `Path`: `lock(p)`.
@@ -496,6 +496,7 @@ A `Path` is text, and Linux takes any bytes as a name. `hostFs` gives such a nam
 - A name that holds one of U+FDD8 to U+FDDF itself comes back with the three bytes of that character written as pairs: the text differs from the one that made it, and names the same file.
 - `name`, `extension`, `join` and the other functions of a path treat a pair as the two characters it is.
 - macOS refuses a name that is not UTF-8, as `io` with `Other`. On Windows a name is UTF-16: one with half a pair of UTF-16 alone is listed with U+FFFD in its place, and that text finds no file.
+- Only `hostFs` knows the pairs. A program started with such a path as its folder or as an argument gets the characters of the pairs, not the byte.
 - `memoryFs` has text only.
 
 ## Errors
