@@ -87,7 +87,7 @@ given Index<Json, Str => Json | none> =
 **`IndexStore` stores by index.** `Index` reads, and a second interface stores. A type with a given of it takes `x[k] = v` and `with [k: v]`.
 
 ```
-codata IndexStore<C, K => V ..R> =
+codata IndexStore<unique C, K => V ..R> =
   .store(c: C, k: K, v: V): C ..R
 
 given<K, V>
