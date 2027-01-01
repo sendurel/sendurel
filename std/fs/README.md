@@ -85,6 +85,8 @@ pub effect Fs =
       | io: IoError
   .append(path: Path): File
       | io: IoError
+  .modify(path: Path): File
+      | io: IoError
   .exists(path: Path): Bool
   .info(path: Path): FileInfo
       | io: IoError
@@ -124,6 +126,7 @@ The operations are called by their bare names once `Fs` is imported: `exists(p)`
 
 - `open` opens a file for reading. `create` makes it, or empties it, for writing. `append` opens it for writing at its end, and makes it when it is missing.
 - `createNew` makes a file that is not there yet, and takes `io` with `Exists` when anything is at the path, a link that leads to nothing too. The question and the making are one step, so of two programs only one gets the file: it serves for a lock file, and for never writing over a file.
+- `modify` opens a file that is there, to read and write it at offsets. It is neither emptied nor made: a missing file is `io` with `NotFound`.
 - `create`, `createNew` and `append` take `io` with `NotFound` when the directory is missing.
 - `create`, `append` and `makeDir` take `io` with `Exists` when something of the other kind is at the path: a directory where a file is wanted, or a file where a directory is.
 - On Linux and macOS, with a file above in the path, as in `notes.txt/x`, `makeDir`, `remove` and `rename` take `io` with `Exists`. Each other operation takes it with the system's own `Other`.
@@ -156,6 +159,8 @@ pub resource codata File =
   .writer(): Writer
   .readAt(offset: NonNegInt, max: NonNegInt)
       : Bytes | io: IoError
+  .writeAt(offset: NonNegInt, data: Bytes)
+      | io: IoError
   .size(): Int | io: IoError
   .close()
 
@@ -175,6 +180,9 @@ pub data FileKind =
 - A write may be kept back. `flush` of the writer and `close` push it out.
 - `close` takes no exit, so a write that fails there is lost. A careful program calls `flush` first.
 - `readAt(offset, max)` reads up to `max` bytes from `offset`, and fewer at the end. It moves nothing, so the reader and another `readAt` are not disturbed. A negative `offset` or `max` is a `bug`.
+- `writeAt(offset, data)` writes all of `data` at `offset`. It moves no reader and no writer, and what a writer holds back is not counted: `flush` first. Past the end of the file it leaves zeros between. A negative `offset` is a `bug`.
+- `writeAt` is for a file that was made, or opened with `modify`. On a file from `open` or from `append` it is a `bug`: a file that appends writes at its end only.
+- A file from `modify` is read and written at offsets only. Its `reader()` and `writer()` are a `bug`.
 - `size()` is the size of the file in bytes.
 - `size` of a `FileInfo` is in bytes. `info` follows a link and describes what it points to.
 
@@ -185,6 +193,13 @@ fn save(p: Path, data: Bytes)
   let w = f.writer()
   w.write(data)
   w.flush()
+```
+
+```
+fn stamp(p: Path, at: Int, mark: Bytes)
+    | io: IoError =
+  use f = modify(p)
+  f.writeAt(at, mark)
 ```
 
 ## Whole trees
@@ -442,7 +457,8 @@ The exit `io` carries the `IoError` of `io`.
 ## Limits
 
 - `readBytes`, `readText` and `copy` hold the whole file in memory. For a large file, use `io.copy` over `open` and `create`. Do not do that with two names of one file: `create` empties it.
-- There is no seeking, no write at an offset and no lock that the system enforces.
+- There is no seeking: `readAt` and `writeAt` name the place each time.
+- There is no lock that the system enforces.
 - `memoryFs` is for tests: `list` and `remove` look at every entry, so a tree of many thousand entries is slow.
 
 ## Prelude
