@@ -573,6 +573,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1501 | `needs_twice.sndl` | A need that two interfaces bring is one need |
 | T-993 | `number_keys.sndl` | The keys of a set or a map that are numbers written out stand in the order of their type |
 | T-276 | `numbered_cases.sndl` | Cases with a number: a backing type, `value`, `from` and a rest case |
+| T-1510 | `numbers_computed_from_literals.sndl` | A computation of literals takes the type beside it |
 | T-1278 | `object_callback.sndl` | Objects with state behind a wrapper, and a tail that waits |
 | T-1509 | `one_interface_needed_twice.sndl` | An interface may need another one twice |
 | T-1352 | `open_case_argument.sndl` | A case that leaves a type open takes it from the parameter it is given to |
@@ -1125,6 +1126,7 @@ Each breaks one rule, which its text names.
 | T-1198 | `literal_minus_unsigned.sndl` | A negative literal for an unsigned type |
 | T-1199 | `literal_no_default.sndl` | A literal with several candidates and none for its default |
 | T-245 | `literal_too_big.sndl` | A literal that does not fit its type |
+| T-1511 | `literals_need_the_operator.sndl` | A product of literals as a `T` needs `Mul<T, T => T>` |
 | T-968 | `local_function_names.sndl` | A named argument of a local function names a parameter of it, once |
 | T-234 | `local_hides_import.sndl` | A top-level declaration with the name of an imported prefix |
 | T-1402 | `long_lambda_first.sndl` | A lambda over several lines is the last argument |
