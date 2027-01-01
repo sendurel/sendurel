@@ -174,6 +174,42 @@ handle body()
   .find(id) => resume(Db.find(id))
 ```
 
+**The clause for a whole effect.** `call(c: Call<E>) =>` is the clause for each operation of the effect `E` that has no clause of its own in the `handle`. It has no dot. `c` is the call as data, as `answering` gets it.
+
+```
+effect Db =
+  .find(id: Int): Doc | missing
+  .save(d: Doc): Int
+
+fn counted<T>(body: {T needs Db})
+    : (T, Int) needs Db =
+  var n = 0
+  handle body()
+    call(c: Call<Db>) =>
+      n += 1
+      resume(c.pass())
+    done(v) => (v, n)
+```
+
+- `resume` takes an `Answer<E>`: `reply(op, v)`, `replyExit(op, e)`, or what `c.pass()` or `c.send(p)` gives. An exit in the answer is taken at the call in the block. An answer for another operation is a `bug` at the call.
+- `c.pass()` makes the call again around the `handle`, and gives its answer. So the function needs `E`, as it would for a clause that calls the operation.
+- The clause resumes at most once, or leaves the block by not resuming. A second `resume` is a compile error.
+- An operation with a clause of its own goes to that clause. The clause `call` does not see it.
+- The calls of another effect pass by.
+
+```
+handle body()
+  .save(d) => resume(0)   // its own
+  call(c: Call<Db>) =>    // `find`
+    match c
+      .find(1) =>
+        resume(reply(Db.find, draft))
+      _ => resume(c.pass())
+```
+
+- An operation that takes or gives a unique value cannot travel in a `Call`. When the clause would answer one, it is a compile error, and the operation gets a clause of its own.
+- A `handle` has one clause `call`, and its effect is written by name.
+
 **`resume` is a borrowed function** inside its clause. A lambda that borrows may call it, any number of times.
 
 ```
