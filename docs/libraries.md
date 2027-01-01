@@ -28,7 +28,7 @@ import std/json
 | [json](../std/json/README.md) | Reading and writing JSON |
 | [log](../std/log/README.md) | Logging with levels, fields and named loggers; files that rotate |
 | [math](../std/math/README.md) | Functions on numbers |
-| [net](../std/net/README.md) | IP addresses and ranges, a host with a port, URIs |
+| [net](../std/net/README.md) | Connections, listeners and datagrams, socket files, IP addresses and ranges, URIs |
 | [numerics](../std/numerics/README.md) | Number types: integers of 128 bits, integers, floats and decimals of any size, fractions, complex numbers, 16-bit floats |
 | [os](../std/os/README.md) | Arguments, the environment, processes, the standard streams, libraries loaded by name |
 | [random](../std/random/README.md) | Random numbers behind an effect |

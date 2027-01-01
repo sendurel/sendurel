@@ -1,0 +1,174 @@
+// std/net/src/net/memory.sndl
+// A network in memory, for tests: the three rights
+// with no socket under them. Connections are
+// channels of bytes, and a datagram that nobody
+// receives is lost, as on a real network.
+
+import std/sync { Channel, channel, close, receive, send,
+  tryReceive, trySend }
+import net.ip { Endpoint, Ip, PortNumber, at, ip, port }
+
+/// A network in memory. Its three members are the
+/// providers of one network: what `listen` opens
+/// there, `connect` reaches.
+pub codata MemoryNet =
+  .connect: Connect
+  .listen: Listen
+  .udp: Udp
+
+// the two directions of a connection, as the one
+// who dialed sees them, and its address
+data Link = (up: Channel<Bytes>,
+             down: Channel<Bytes>, from: Place)
+
+// the connections that wait at a listener
+alias Door = Channel<Link>
+
+data State = (doors: Map<Place, Door>,
+              posts: Map<Endpoint, Channel<Datagram>>,
+              nextPort: Int)
+
+/// Makes a network in memory.
+///
+/// A name is looked up in `names`, and `localhost`
+/// is `127.0.0.1`. Port 0 gives the next free port
+/// from 49152 up. A listener at `0.0.0.0` or `::`
+/// is reached at any address with its port.
+///
+/// @param(names) The hosts of the network, each
+///   with its addresses.
+/// @returns The network.
+/// @needs(Async) A read waits for the other end.
+pub fn memoryNet(
+    names: Map<Str, List<Ip>> = [:]): MemoryNet
+    needs Async =
+  let st = Shared(State([:], [:], 49152))
+  let c = memoryConnect(st, names)
+  let l = memoryListen(st)
+  let u = memoryUdp(st)
+  .connect => c
+  .listen => l
+  .udp => u
+
+fn memoryConnect(st: Shared<State>,
+                 names: Map<Str, List<Ip>>): Connect
+    needs Async =
+  .dial(to) =>
+    let door = doorAt(st.value.doors, to)
+      orelse exit net(Refused)
+    let from = freePort(st)
+    let k = Link(channel<Bytes>(16),
+      channel<Bytes>(16), Remote(loopback.at(from)))
+    door.send(k) orelse exit net(Refused)
+    memoryConn(to, k.from, k.down, k.up)
+  .lookup(host) =>
+    if host == "localhost" then return [loopback]
+    names.get(host) orelse exit net(UnknownHost)
+
+fn freePort(st: Shared<State>): Int =
+  let n = st.value.nextPort
+  st.update(s => s with (nextPort: n + 1))
+  n
+
+fn isAny(i: Ip): Bool = i == anyV4 or i == anyV6
+
+// The door of a place: at its own address, or at
+// every address with its port.
+fn doorAt(doors: Map<Place, Door>, to: Place)
+    : Door | none =
+  let Remote(e) = to
+    orelse return doors.get(to) orelse exit none
+  doors.get(to)
+    orelse doors.get(Remote(anyV4.at(e.port)))
+    orelse doors.get(Remote(anyV6.at(e.port)))
+    orelse exit none
+
+fn memoryListen(st: Shared<State>): Listen
+    needs Async =
+  .open(at) =>
+    let place = match at
+      Remote(e) if e.port == 0 =>
+        Remote(e.ip.at(freePort(st)))
+      _ => at
+    if st.value.doors.has(place) then exit net(InUse)
+    let door = channel<Link>(16)
+    st.update(s => s with (
+      doors: s.doors with [place: door]))
+    memoryListener(st, place, door)
+
+fn memoryListener(st: Shared<State>, at: Place,
+                  door: Door): PlainListener needs Async =
+  .at() => at
+  .next() =>
+    let k = door.receive() orelse exit net(Closed)
+    memoryConn(k.from, at, k.up, k.down)
+  .close() =>
+    st.update(s => s with (doors: s.doors.remove(at)))
+    door.close()
+    // those who dialed and were not taken
+    loop
+      let k = door.tryReceive() orelse break
+      k.up.close()
+      k.down.close()
+
+fn memoryConn(peer: Place, here: Place,
+              from: Channel<Bytes>, to: Channel<Bytes>)
+    : PlainConn needs Async =
+  // what a read left of a piece
+  let rest = Shared(b"")
+  .peer() => peer
+  .local() => here
+  .read(max) =>
+    var piece = rest.exchange(b"")
+    while piece.size == 0
+      piece = from.receive() orelse exit end
+    if piece.size > max then
+      let _ = rest.exchange(piece[max..])
+      piece = piece[..max]
+    piece
+  .write(data) =>
+    if data.size == 0 then return
+    to.send(data) orelse exit net(Closed)
+  .shutdown() => to.close()
+  .peerUser() => exit none
+  .close() =>
+    to.close()
+    from.close()
+
+fn memoryUdp(st: Shared<State>): Udp needs Async =
+  .bind(at) =>
+    let here = if at.port == 0 then
+        at.ip.at(freePort(st))
+      else at
+    if st.value.posts.has(here) then exit net(InUse)
+    let box = channel<Datagram>(64)
+    st.update(s => s with (
+      posts: s.posts with [here: box]))
+    memoryPost(st, here, box)
+
+fn memoryPost(st: Shared<State>, here: Endpoint,
+              box: Channel<Datagram>): PlainUdp needs Async =
+  // what others answer to
+  let from = if isAny(here.ip) then
+      loopback.at(here.port)
+    else here
+  .at() => here
+  .receive(max) =>
+    let d = box.receive() orelse exit net(Closed)
+    if d.data.size > max then exit net(Cut)
+    d
+  .send(to, data) =>
+    if data.size > 65507 then exit net(Cut)
+    let posts = st.value.posts
+    let target = posts.get(to)
+      orelse posts.get(anyV4.at(to.port))
+      orelse posts.get(anyV6.at(to.port))
+      orelse return
+    // a full box loses the datagram
+    target.trySend(Datagram(from, data)) orelse ()
+  .broadcast() => ()
+  .join(group) => exit net(Unsupported)
+  .close() =>
+    st.update(s => s with (
+      posts: s.posts.remove(here)))
+    box.close()
