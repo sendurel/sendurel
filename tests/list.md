@@ -1355,6 +1355,8 @@ Each breaks one rule, which its text names.
 | T-242 | `on_two_types.sndl` | One `on` clause that binds the value of two exits of one name and different types |
 | T-1202 | `opaque_mixed.sndl` | Two opaque types over one representation |
 | T-729 | `open_data_no_fallback/` | A match with no fallback on the open data of another package |
+| T-3463 | `open_record_by_place/` | A pattern by place on the open record of another package |
+| T-3461 | `open_record_no_rest/` | A pattern that names every field of the open record of another package and has no rest |
 | T-679 | `open_type.sndl` | Nothing fixes the type of a name: the exit comes from the lines after the call |
 | T-1408 | `operation_and_core_function/` | An operation of an imported effect with the name of a function of core, where both fit the call |
 | T-877 | `operation_in_out.sndl` | An operation declares an in-out parameter |
