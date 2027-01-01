@@ -1,0 +1,117 @@
+// std/http/tests/retry.sndl
+// The layer that sends a request again: which requests,
+// after what, how often and how long it waits.
+
+import std/http { * }
+import std/http { once, patient }
+import std/net { NetError }
+import std/net.uri { * }
+import std/random as random
+import std/random { Random }
+import std/uuid as uuid
+import std/uuid { Uuids }
+
+fn u(text: Str): Uri = uri(text) orelse bug("an address: {text}")
+
+data Step =
+  | Says(status: Int, after: Str)
+  | Fails(e: NetError)
+
+// gives the steps in turn, then 200, and counts the requests
+fn script(steps: List<Step>, count: Shared<Int>): Http =
+  .fetch(req, most) =>
+    let k = count.value
+    count.update(n => n + 1)
+    if k >= steps.size then return Response(200, Headers.empty(), b"done")
+    match steps[k]
+      Fails(e) => exit net(e)
+      Says(status, after) =>
+        let h = if after == "" then Headers.empty()
+          else headers([("Retry-After", after)]) orelse bug("headers")
+        Response(status, h, b"")
+
+// the status or the error of a request, the number of tries, and the seconds it took
+fn run(steps: List<Step>, m: Method, times: Int = 3, key: Bool = false): Str =
+  let sched = deterministic(seed: 1)
+  with Async = sched
+  with Clock = sched.clock
+  with Random = random.seeded(7)
+  with Uuids = uuid.seeded(7)
+  let count = Shared(0)
+  with Http = script(steps, count)
+  with Http = patient(times)
+  let req = if key then request(m, u("http://x/")).once() else request(m, u("http://x/"))
+  let said = match capture { Http.fetch(req) }
+    Done(r) => "{r.status}"
+    Net(e) => "{e}"
+  "{said} after {count.value} in {Clock.elapsed().inMs / 1000} s"
+
+test "no connection, and too many requests, for every method" {
+  assert run([Fails(Refused), Fails(UnknownHost)], Post) == "200 after 3 in 0 s"
+  assert run([Says(429, ""), Says(429, "")], Post) == "200 after 3 in 0 s"
+  assert run([Fails(Refused), Fails(Refused), Fails(Refused)], Get) == "Refused after 3 in 0 s"
+  assert run([Says(429, ""), Says(429, ""), Says(429, "")], Get) == "429 after 3 in 0 s"
+}
+
+test "a lost answer and a failing server, for safe methods only" {
+  assert run([Fails(Reset)], Get) == "200 after 2 in 0 s"
+  assert run([Fails(Reset)], Post) == "Reset after 1 in 0 s"
+  assert run([Fails(Closed)], Put) == "200 after 2 in 0 s"
+  assert run([Says(503, "")], Delete) == "200 after 2 in 0 s"
+  assert run([Says(503, "")], Post) == "503 after 1 in 0 s"
+  assert run([Says(502, ""), Says(504, "")], Get) == "200 after 3 in 0 s"
+  assert run([Says(503, "")], Patch) == "503 after 1 in 0 s"
+  // with a key a POST is safe
+  assert run([Says(503, ""), Fails(Reset)], Post, key: true) == "200 after 3 in 0 s"
+}
+
+test "what is never sent again" {
+  assert run([Says(500, "")], Get) == "500 after 1 in 0 s"
+  assert run([Says(404, "")], Get) == "404 after 1 in 0 s"
+  assert run([Says(301, "")], Get) == "301 after 1 in 0 s"
+  assert run([Fails(Denied)], Get) == "Denied after 1 in 0 s"
+  assert run([Fails(Protocol("a wrong answer"))], Get).startsWith("Protocol")
+  assert run([Fails(Unsupported)], Get) == "Unsupported after 1 in 0 s"
+}
+
+test "Retry-After is obeyed, up to thirty seconds" {
+  assert run([Says(503, "7")], Get) == "200 after 2 in 7 s"
+  assert run([Says(429, "2"), Says(429, "3")], Post) == "200 after 3 in 5 s"
+  assert run([Says(503, "31")], Get) == "503 after 1 in 0 s"
+  assert run([Says(503, "Fri, 01 Jan 2027 00:00:00 GMT")], Get) == "200 after 2 in 0 s"
+  assert run([Says(503, "-5")], Get) == "200 after 2 in 0 s"
+}
+
+test "the waits double, and the tries end" {
+  let many = (0..20).toList.map(_ => Fails(Refused))
+  // 0.2, 0.4, 0.8, 1.6, 3.2, 5 and 5 seconds at most and half of each at least: 8.1 to 16.2
+  assert run(many, Get, times: 8) == "Refused after 8 in 12 s"
+  assert run(many, Get, times: 1) == "Refused after 1 in 0 s"
+}
+
+test "a store of tries that all requests share" {
+  let sched = deterministic(seed: 1)
+  with Async = sched
+  with Clock = sched.clock
+  with Random = random.seeded(7)
+  let count = Shared(0)
+  with Http = script((0..200).toList.map(_ => Says(503, "")), count)
+  with Http = patient(3)
+
+  for _ in 0..20
+    let _ = get(u("http://x/")) orelse bug("an answer")
+
+  // ten further tries, and then each request is sent once
+  assert count.value == 30
+}
+
+test "once sets a key, and keeps one that is there" {
+  with Uuids = uuid.seeded(1)
+  let a = request(Post, u("http://x/")).once()
+  let b = a.once()
+  let c = request(Post, u("http://x/")).once()
+
+  assert a.headers.get("Idempotency-Key").byteSize == 36
+  assert a == b
+  assert a.headers.get("Idempotency-Key") != c.headers.get("Idempotency-Key")
+}
