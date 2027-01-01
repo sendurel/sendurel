@@ -79,12 +79,15 @@ out.relativeTo(path("src"))
 ```
 pub effect Fs =
   .open(path: Path): File | io: IoError
-  .create(path: Path): File
-      | io: IoError
-  .createNew(path: Path): File
-      | io: IoError
-  .append(path: Path): File
-      | io: IoError
+  .create(path: Path,
+          mode: Mode = Mode.fromBits(0o644))
+      : File | io: IoError
+  .createNew(path: Path,
+             mode: Mode = Mode.fromBits(0o644))
+      : File | io: IoError
+  .append(path: Path,
+          mode: Mode = Mode.fromBits(0o644))
+      : File | io: IoError
   .modify(path: Path): File
       | io: IoError
   .exists(path: Path): Bool
@@ -92,7 +95,9 @@ pub effect Fs =
       | io: IoError
   .list(dir: Path): List<Path>
       | io: IoError
-  .makeDir(dir: Path) | io: IoError
+  .makeDir(dir: Path,
+           mode: Mode = Mode.fromBits(0o755))
+      | io: IoError
   .remove(path: Path) | io: IoError
   .rename(from: Path, to: Path)
       | io: IoError
@@ -401,12 +406,19 @@ pub fn runnable(m: Mode): Mode
 - The special bits (set user, set group, sticky) are not in a `Mode`. `setMode` keeps them as they are.
 - On Windows `mode` gives the same `Access` to all three classes: `read` is true, `write` is false when the read-only attribute is set, and `run` is true for a directory and false for a file. `setMode` reads only `owner.write` and sets or clears the attribute. It ignores the rest, with no failure. A program that sets a key to owner only is not protected on Windows.
 - `copy` gives the new file the mode of the old one. `rename` keeps the mode.
+- `create`, `createNew`, `append` and `makeDir` take the mode of what they make as a second argument, so a file is never there with another mode, not for a moment. Left out, it is `0o644` for a file and `0o755` for a directory. The system's mask of the program takes bits away from it, as from every file a program makes. Something that is there already keeps its mode.
+- `makeDir` gives the mode to the directory it was asked for. The directories it makes above that one get `0o755`.
+- The file that made a file writes it, whatever the mode says: a file made with `0o400` is written once, by its maker.
+- On Windows only `owner.write` of the mode of a new file counts, as for `setMode`, and a new directory has no mode.
 
 ```
 let m = mode(out)
 setMode(out, m.runnable)
 
 setMode(key, Mode.fromBits(0o600))
+
+// made for its owner only
+use f = createNew(key, Mode.fromBits(0o600))
 ```
 
 ## Owners
