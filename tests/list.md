@@ -93,6 +93,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-052 | `collecting.sndl` | ToList, toMap and toSet blocks |
 | T-765 | `counting_loops.sndl` | A range written in its loop, at the ends of its type |
 | T-047 | `for_forms.sndl` | For over a list, a range, map pairs and a generator |
+| T-1739 | `held_place_free.sndl` | A place that a borrow with a name held is free where no way leads to a use of the borrow |
 | T-045 | `if_expression.sndl` | If used as a value |
 | T-051 | `indexed_by_reverse.sndl` | Indexed, by and reverse, and why their order matters |
 | T-1357 | `jump_after_caught_bug.sndl` | A jump that a bug in a cleanup stopped is forgotten once the bug is caught |
@@ -1072,6 +1073,7 @@ Each breaks one rule, which its text names.
 | T-832 | `handler_of_parmap.sndl` | A handler around a `parMap` whose function performs its operation |
 | T-667 | `handler_other_task.sndl` | A handler stays in its task: an operation in a branch does not reach the one around `par` |
 | T-680 | `handler_two_types.sndl` | One clause for an operation that the block performs at two types |
+| T-1738 | `held_place_more_ways.sndl` | A place that a borrow with a name holds is not changed where the borrow is used after by a way that is easy to miss: after a loop that may run no round, by a lambda that runs again, by a `defer`, or by the generator that a `for` walks |
 | T-997 | `held_rest_of_result.sndl` | A function that a parameter gives leaves by a rest that the result does not write |
 | T-980 | `held_rest_unwritten.sndl` | A function inside a list leaves by a rest that the result does not write |
 | T-505 | `import_case_alone.sndl` | An import of an operation without its effect |
