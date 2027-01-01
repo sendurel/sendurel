@@ -16,6 +16,13 @@
 #                    has no sha256 yet: the packages
 #                    then lack their library, and the
 #                    suite leaves their tests out.
+#                    A library that is there and is not
+#                    the published one stays, with a
+#                    warning: it was built here.
+#   strip <folder> <target>
+#                    in the staged copy of an archive,
+#                    removes each library that is not
+#                    the published one of the target
 #   check            fails when a fetch would leave a
 #                    library out, as before a release
 #   gather <folder>  copies the libraries that the
@@ -33,8 +40,16 @@ import subprocess
 import sys
 
 FILE = "dist/release/LIBRARIES"
+# what builds every library: the workflow, the
+# version of Rust and the tools from PyPI
+BUILDERS = [".github/workflows/libraries.yml",
+            "tools/ci/libraries-rust.txt",
+            "tools/ci/libraries-tools.txt"]
 # what a library is built from, in a package
 PINNED = ["package.toml", "scripts/build.sh", "scripts/prepare.sh"]
+
+
+BUILD = [""]
 
 
 def read():
@@ -48,6 +63,8 @@ def read():
                 repo = w[1]
             elif w[0] == "set" and len(w) == 2:
                 name = w[1]
+            elif w[0] == "build" and len(w) == 2 and w[1].isdigit():
+                BUILD[0] = w[1]
             elif len(w) == 3 and re.fullmatch(r"ext/[a-z0-9-]+", w[0]) \
                     and re.fullmatch(r"[a-z0-9-]+", w[1]) \
                     and re.fullmatch(r"-|[0-9a-f]{64}", w[2]):
@@ -55,8 +72,8 @@ def read():
             else:
                 sys.exit("libraries: %s: a line is not read: %s"
                          % (FILE, line.strip()))
-    if not repo or not name:
-        sys.exit("libraries: %s lacks repo or set" % FILE)
+    if not repo or not name or not BUILD[0]:
+        sys.exit("libraries: %s lacks repo, set or build" % FILE)
     return repo, name, rows
 
 
@@ -85,18 +102,26 @@ def sha256(path):
     return h.hexdigest()
 
 
+def add(h, path):
+    with open(path, "rb") as f:
+        data = f.read().replace(b"\r\n", b"\n")
+    h.update(("%s %s\n" % (
+        path, hashlib.sha256(data).hexdigest())).encode())
+
+
 def set_id(rows):
-    # over the pinned files of each package and the
-    # targets asked of it; line ends do not count
+    # over what builds, the pinned files of each
+    # package and the targets asked of it; line ends
+    # do not count
     h = hashlib.sha256()
+    h.update(("build %s\n" % BUILD[0]).encode())
+    for path in BUILDERS:
+        add(h, path)
     for p in here(rows):
         targets = sorted(t for q, t, x in rows if q == p)
         h.update(("%s %s\n" % (p, " ".join(targets))).encode())
         for path in sources(p):
-            with open(path, "rb") as f:
-                data = f.read().replace(b"\r\n", b"\n")
-            h.update(("%s %s\n" % (
-                path, hashlib.sha256(data).hexdigest())).encode())
+            add(h, path)
     return "libraries-" + h.hexdigest()[:16]
 
 
@@ -139,11 +164,31 @@ def lacking(rows, name, target):
     return out
 
 
+def published(rows, name, p, t, h):
+    # whether the file in the tree is the one of the row
+    to = in_tree(p, t)
+    return name == set_id(rows) and h != "-" \
+        and os.path.isfile(to) and sha256(to) == h
+
+
 def fetch(target):
     repo, name, rows = read()
+    if not any(t == target for p, t, h in rows):
+        sys.exit("libraries: %s names no target %s" % (FILE, target))
     why = lacking(rows, name, target)
     for text in why:
         print("libraries: not fetched: " + text)
+        if os.environ.get("GITHUB_ACTIONS"):
+            print("::warning title=A built library is not tested::%s. "
+                  "The packages over it are left out of the suite until "
+                  "the set is published and %s names it" % (text, FILE))
+    for p, t, h in rows:
+        if t == target and os.path.isfile(p + "/package.toml") \
+                and os.path.isfile(in_tree(p, t)) \
+                and not published(rows, name, p, t, h):
+            print("libraries: WARNING: %s is there and is not a published "
+                  "library: it was built here, or is an older one"
+                  % in_tree(p, t))
     if name != set_id(rows):
         return
     for p, t, h in rows:
@@ -179,6 +224,31 @@ def check():
         sys.exit(1)
 
 
+def strip(folder, target):
+    # in the staged copy of an archive: only the
+    # published libraries of its target stay
+    repo, name, rows = read()
+    for p in here(rows):
+        at = "%s/%s/native" % (folder, p)
+        if not os.path.isdir(at):
+            continue
+        for d in sorted(os.listdir(at)):
+            if d != target:
+                shutil.rmtree("%s/%s" % (at, d))
+        for q, t, h in rows:
+            if q != p or t != target:
+                continue
+            staged = "%s/%s/%s" % (at, t, lib_name(p))
+            if os.path.isfile(staged) and not (
+                    name == set_id(rows) and h == sha256(staged)):
+                print("libraries: left out of the archive: %s is not "
+                      "the published library" % in_tree(p, t))
+                os.remove(staged)
+        if os.path.isdir("%s/%s" % (at, target)) \
+                and not os.listdir("%s/%s" % (at, target)):
+            shutil.rmtree("%s/%s" % (at, target))
+
+
 def gather(folder):
     repo, name, rows = read()
     os.makedirs(folder, exist_ok=True)
@@ -209,11 +279,13 @@ def main(args):
         fetch(args[1])
     elif args == ["check"]:
         check()
+    elif len(args) == 3 and args[0] == "strip":
+        strip(args[1], args[2])
     elif len(args) == 2 and args[0] == "gather":
         gather(args[1])
     else:
         sys.exit("usage: libraries.py id | list | fetch <target> | check "
-                 "| gather <folder>")
+                 "| strip <folder> <target> | gather <folder>")
 
 
 main(sys.argv[1:])
