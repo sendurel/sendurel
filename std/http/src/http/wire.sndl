@@ -1,0 +1,500 @@
+// std/http/src/http/wire.sndl
+// HTTP/1.1 as bytes, by RFC 9112: the first line
+// and the headers of a message, where its body
+// ends, and a body in chunks. It reads strictly:
+// what two programs could read in two ways is
+// refused, since that is how a request is
+// smuggled past the first of them.
+
+import std/net { NetError, PlainConn }
+
+/// The version in the first line of a message.
+pub data Version =
+  | Http10
+  | Http11
+  derives Eq, Show
+
+/// Why a message was refused. A server answers
+/// each with a status of its own: 400 for
+/// `Malformed`, 431 for `HeadTooLarge`, 414 for
+/// `TargetTooLong`, 413 for `BodyTooLarge`, 501
+/// for `NotSupported` and 505 for `BadVersion`.
+pub data Fault =
+  | Malformed(what: Str)
+  | HeadTooLarge
+  | TargetTooLong
+  | BodyTooLarge
+  | NotSupported(what: Str)
+  | BadVersion
+  derives Eq, Show
+
+/// The status that a server answers a fault with.
+///
+/// @param(f) The fault.
+/// @returns The status.
+pub fn status(f: Fault): Int =
+  match f
+    Malformed(_) => 400
+    HeadTooLarge => 431
+    TargetTooLong => 414
+    BodyTooLarge => 413
+    NotSupported(_) => 501
+    BadVersion => 505
+
+/// What a fault is, in words.
+///
+/// @param(f) The fault.
+/// @returns A part of a sentence.
+pub fn describe(f: Fault): Str =
+  match f
+    Malformed(what) => what
+    HeadTooLarge => "the headers are too large"
+    TargetTooLong => "the address is too long"
+    BodyTooLarge => "the body is too large"
+    NotSupported(what) => what
+    BadVersion => "a version of HTTP that is not 1.0 or 1.1"
+
+/// The most that a message may have: the bytes
+/// of its first line and headers together, the
+/// number of its headers, the bytes of the
+/// address in a request, and the bytes of its
+/// body.
+pub data Limits = (head: Int, headers: Int,
+                   target: Int, body: Int)
+
+/// 16 KB of headers, 100 of them, 8,000 bytes of
+/// address and a body of 8 MB.
+pub let defaultLimits: Limits =
+  Limits(16384, 100, 8000, 8388608)
+
+/// The first line and the headers of a request.
+/// `target` is the address as it was sent.
+pub data RequestHead = (method: Method, target: Str,
+                        version: Version,
+                        headers: Headers)
+  derives Eq
+
+/// The first line and the headers of an answer.
+pub data ResponseHead = (version: Version,
+                         status: Int,
+                         headers: Headers)
+  derives Eq
+
+/// Where the body of a message ends: it has
+/// none, it has a number of bytes, it comes in
+/// chunks, or it goes on until the connection
+/// closes.
+pub data Framing =
+  | NoBody
+  | Sized(size: Int)
+  | Chunked
+  | UntilClose
+  derives Eq, Show
+
+// ---- the first line and the headers
+
+/// Reads the first line and the headers of a
+/// request.
+///
+/// The line is a method, one space, the address,
+/// one space and the version. The address has no
+/// space, no control character and no byte
+/// outside ASCII.
+///
+/// @param(head) The bytes up to the empty line,
+///   with it.
+/// @param(limits) The most it may have.
+/// @returns The parts.
+/// @exit(bad) Why it was refused.
+pub fn readRequestHead(head: Bytes,
+                       limits: Limits = defaultLimits)
+    : RequestHead | bad: Fault =
+  let (line, lines) = firstLine(head)
+  let a = line.indexOf(b' ') orelse exit bad(
+    Malformed("the first line has no space"))
+  let rest = line[a + 1..]
+  let b = rest.indexOf(b' ') orelse exit bad(
+    Malformed("the first line has one space"))
+  let name = line[..a]
+  let target = rest[..b]
+  if name.size == 0 or not allOf(name, isToken) then
+    exit bad(Malformed("a method that is no token"))
+  if target.size > limits.target then
+    exit bad(TargetTooLong)
+  if target.size == 0 or not allOf(target, isVisible) then
+    exit bad(Malformed("not allowed in the address"))
+  let v = version(rest[b + 1..])
+  RequestHead(method(name.decodeLossy),
+    target.decodeLossy, v, fields(lines, limits))
+
+/// Reads the first line and the headers of an
+/// answer.
+///
+/// @param(head) The bytes up to the empty line,
+///   with it.
+/// @param(limits) The most it may have.
+/// @returns The parts.
+/// @exit(bad) Why it was refused.
+pub fn readResponseHead(head: Bytes,
+                        limits: Limits = defaultLimits)
+    : ResponseHead | bad: Fault =
+  let (line, lines) = firstLine(head)
+  if line.size < 12 then exit bad(
+    Malformed("the first line is too short"))
+  let v = version(line[..8])
+  if line[8] != b' ' then exit bad(
+    Malformed("a space is expected after the version"))
+  var code = 0
+  for k in 9..12
+    let d = line[k].toInt - 48
+    if d < 0 or d > 9 then exit bad(
+      Malformed("a status that is no number"))
+    code = code * 10 + d
+  if code < 100 or code > 599 then exit bad(
+    Malformed("a status outside 100 to 599"))
+  if line.size > 12 then
+    if line[12] != b' ' then exit bad(
+      Malformed("a space is expected after the status"))
+    if not allOf(line[13..], isValue) then exit bad(
+      Malformed("not allowed after the status"))
+  ResponseHead(v, code, fields(lines, limits))
+
+// The first line without its break, and the
+// lines of the headers, each with its break.
+fn firstLine(head: Bytes): (Bytes, Bytes)
+    | bad: Fault =
+  let n = head.size
+  if n < 4 or headEnd(head, n - 4) != n then
+    exit bad(Malformed("no empty line at the end"))
+  let at = head.indexOf(b'\r') orelse n
+  if at == 0 then exit bad(
+    Malformed("an empty first line"))
+  if at + 1 >= n or head[at + 1] != b'\n' then
+    exit bad(Malformed(
+      "a line that does not end with CR LF"))
+  (head[..at], head[at + 2..n - 2])
+
+fn fields(lines: Bytes, limits: Limits): Headers
+    | bad: Fault =
+  let h = readHeaders(lines, limits.headers + 1)
+    on bad(e) => exit bad(Malformed(e.describe))
+  if h.size > limits.headers then
+    exit bad(HeadTooLarge)
+  h
+
+fn version(v: Bytes): Version | bad: Fault =
+  if v == b"HTTP/1.1" then return Http11
+  if v == b"HTTP/1.0" then return Http10
+  if v.size == 8 and v[..5] == b"HTTP/"
+      and isDigit(v[5]) and v[6] == b'.'
+      and isDigit(v[7]) then
+    exit bad(BadVersion)
+  exit bad(Malformed("a version is expected"))
+
+// The place after the first empty line that
+// starts at `from` or later, or -1.
+fn headEnd(b: Bytes, from: Int): Int =
+  var k = if from < 0 then 0 else from
+  while k + 3 < b.size
+    if b[k] == b'\r' and b[k + 1] == b'\n'
+        and b[k + 2] == b'\r'
+        and b[k + 3] == b'\n' then
+      return k + 4
+    k += 1
+  -1
+
+fn allOf(b: Bytes, ok: U8 -> Bool): Bool =
+  for k in 0..b.size
+    if not ok(b[k]) then return false
+  true
+
+@total
+fn isDigit(c: U8): Bool = c >= b'0' and c <= b'9'
+
+// a character that shows, of ASCII
+@total
+fn isVisible(c: U8): Bool = c > 0x20 and c < 0x7F
+
+// ---- where the body ends
+
+/// Where the body of a request ends, by RFC 9112,
+/// section 6.
+///
+/// A request with both `Transfer-Encoding` and
+/// `Content-Length` is refused, and so are two
+/// lengths, a length that is not just digits, and
+/// a `Transfer-Encoding` in HTTP/1.0. The only
+/// encoding is `chunked`.
+///
+/// @param(r) The first line and the headers.
+/// @returns Where the body ends.
+/// @exit(bad) Why the request was refused.
+pub fn framing(r: RequestHead): Framing
+    | bad: Fault =
+  declared(r.headers, r.version)
+    on none => NoBody
+
+/// Where the body of an answer ends.
+///
+/// The answer to `HEAD` and the statuses below
+/// 200, 204 and 304 have none. An answer that
+/// names no length goes on until the connection
+/// closes. The rest is as for a request.
+///
+/// @param(r) The first line and the headers.
+/// @param(to) The method of the request that it
+///   answers.
+/// @returns Where the body ends.
+/// @exit(bad) Why the answer was refused.
+pub fn framing(r: ResponseHead, to: Method)
+    : Framing | bad: Fault =
+  let f = declared(r.headers, r.version)
+    on none => UntilClose
+  if to == Head or r.status < 200
+      or r.status == 204 or r.status == 304 then
+    return NoBody
+  f
+
+// What the headers say of the body, and `none`
+// when they say nothing.
+fn declared(h: Headers, v: Version): Framing
+    | none
+    | bad: Fault =
+  let te = h.all("Transfer-Encoding")
+  let cl = h.all("Content-Length")
+  if not te.isEmpty then
+    if not cl.isEmpty then exit bad(Malformed(
+      "both Transfer-Encoding and Content-Length"))
+    if v == Http10 then exit bad(Malformed(
+      "Transfer-Encoding in HTTP/1.0"))
+    if te.size != 1 or te[0].lower != "chunked" then
+      exit bad(NotSupported(
+        "a Transfer-Encoding that is not chunked"))
+    return Chunked
+  if cl.isEmpty then exit none
+  if cl.size != 1 then exit bad(Malformed(
+    "more than one Content-Length"))
+  let digits = cl[0].bytes
+  if digits.size == 0 or digits.size > 18
+      or not allOf(digits, isDigit) then
+    exit bad(Malformed(
+      "a Content-Length that is no number"))
+  var n = 0
+  for k in 0..digits.size
+    n = n * 10 + (digits[k].toInt - 48)
+  if n == 0 then NoBody else Sized(n)
+
+// ---- reading from a connection
+
+/// The bytes that came over a connection and were
+/// not used yet, and the ways to take the next
+/// part of a message from them.
+///
+/// `head` gives the bytes up to the first empty
+/// line, with it, and `end` when the connection
+/// closed before a byte came. `line` gives a
+/// line without its CR LF. `exactly` gives `n`
+/// bytes, and `rest` everything until the
+/// connection closes. `waiting` is how many
+/// bytes came and were not taken.
+pub unique codata Inbox =
+  .head(limit: Int): Bytes
+      | end
+      | net: NetError
+      | bad: Fault
+  .line(limit: Int): Bytes
+      | net: NetError
+      | bad: Fault
+  .exactly(n: Int): Bytes
+      | net: NetError
+      | bad: Fault
+  .rest(limit: Int): Bytes
+      | net: NetError
+      | bad: Fault
+  .waiting(): Int
+
+/// Makes the inbox of a connection. It does not
+/// close the connection.
+///
+/// @param(c) The connection.
+/// @returns The inbox.
+pub fn inbox(c: PlainConn): Inbox =
+  var have = b""
+  .head(limit) =>
+    var from = 0
+    loop
+      let at = headEnd(have, from)
+      if at >= 0 then
+        if at > limit then exit bad(HeadTooLarge)
+        let out = have.take(at)
+        have = have.drop(at)
+        return out
+      if have.size >= limit then
+        exit bad(HeadTooLarge)
+      from = have.size - 3
+      let piece = c.read(8192) on end =>
+        if have.size == 0 then exit end
+        exit bad(Malformed(
+          "the message ends in its headers"))
+      have = have + piece
+  .line(limit) =>
+    loop
+      let at = have.indexOf(b'\n') orelse -1
+      if at >= 0 then
+        if at == 0 or have[at - 1] != b'\r' then
+          exit bad(Malformed(
+            "a line that does not end with CR LF"))
+        if at - 1 > limit then exit bad(
+          Malformed("a line is too long"))
+        let out = have.take(at - 1)
+        have = have.drop(at + 1)
+        return out
+      // the CR of the break may be there
+      if have.size > limit + 1 then exit bad(
+        Malformed("a line is too long"))
+      let piece = c.read(8192) on end =>
+        exit bad(Malformed(
+          "the message ends in a line"))
+      have = have + piece
+  .exactly(n) =>
+    while have.size < n
+      let want = n - have.size
+      let piece = c.read(
+        if want < 65536 then want else 65536)
+        on end => exit bad(Malformed(
+          "the body ends after {have.size} of {n} bytes"))
+      have = have + piece
+    let out = have.take(n)
+    have = have.drop(n)
+    out
+  .rest(limit) =>
+    loop
+      if have.size > limit then
+        exit bad(BodyTooLarge)
+      let piece = c.read(65536) on end => break
+      have = have + piece
+    let out = have
+    have = b""
+    out
+  .waiting() => have.size
+
+/// Reads the body of a message.
+///
+/// A body in chunks is read by RFC 9112, section
+/// 7.1: a size in at most 15 hexadecimal digits,
+/// nothing before it and only an extension after
+/// it, and CR LF after the size and after the
+/// data. The lines after the last chunk are read
+/// as headers and dropped.
+///
+/// @param(src) The inbox of the connection.
+/// @param(f) Where the body ends.
+/// @param(limits) The most it may have.
+/// @returns The body.
+/// @exit(net) The connection failed.
+/// @exit(bad) The body is too large, is cut
+///   short or is not in the form.
+pub fn readBody(src: &Inbox, f: Framing,
+                limits: Limits = defaultLimits)
+    : Bytes
+    | net: NetError
+    | bad: Fault =
+  match f
+    NoBody => b""
+    Sized(n) =>
+      if n > limits.body then exit bad(BodyTooLarge)
+      src.exactly(n)
+    Chunked => readChunked(src, limits)
+    UntilClose => src.rest(limits.body)
+
+fn readChunked(src: &Inbox, limits: Limits): Bytes
+    | net: NetError
+    | bad: Fault =
+  var out = b""
+  loop
+    let n = chunkSize(src.line(chunkLine))
+    if n == 0 then break
+    if n > limits.body - out.size then
+      exit bad(BodyTooLarge)
+    out = out + src.exactly(n)
+    if src.line(0).size != 0 then exit bad(
+      Malformed("a chunk is longer than its size"))
+  // the trailers
+  var total = 0
+  loop
+    let t = src.line(limits.head)
+    if t.size == 0 then break
+    total += t.size + 2
+    if total > limits.head then
+      exit bad(HeadTooLarge)
+    let _ = readHeaders(t + b"\r\n")
+      on bad(e) => exit bad(Malformed(e.describe))
+  out
+
+// the most bytes of the line with the size of a
+// chunk
+let chunkLine = 256
+
+fn chunkSize(line: Bytes): Int | bad: Fault =
+  var n = 0
+  var k = 0
+  while k < line.size and hexOf(line[k]) >= 0
+    if k == 15 then exit bad(Malformed(
+      "the size of a chunk is too long"))
+    n = n * 16 + hexOf(line[k])
+    k += 1
+  if k == 0 then exit bad(
+    Malformed("a chunk has no size"))
+  if k < line.size then
+    if line[k] != b';'
+        or not allOf(line[k..], isValue) then
+      exit bad(Malformed(
+        "not allowed after the size of a chunk"))
+  n
+
+fn hexOf(c: U8): Int =
+  let n = c.toInt
+  if n >= 48 and n <= 57 then n - 48
+  else if n >= 97 and n <= 102 then n - 87
+  else if n >= 65 and n <= 70 then n - 55
+  else -1
+
+// ---- writing
+
+/// The bytes of a request with a body of a known
+/// length. The caller has put `Host` and
+/// `Content-Length` among the headers.
+///
+/// @param(m) The method.
+/// @param(target) The address as it is sent.
+/// @param(h) The headers.
+/// @param(body) The body.
+/// @returns The bytes.
+/// @exit(bad) The method is no token, or the
+///   address has a space, a control character or
+///   a byte outside ASCII.
+pub fn requestBytes(m: Method, target: Str,
+                    h: Headers, body: Bytes)
+    : Bytes | bad: Fault =
+  let name = m.name.bytes
+  if name.size == 0 or not allOf(name, isToken) then
+    exit bad(Malformed("a method that is no token"))
+  let t = target.bytes
+  if t.size == 0 or not allOf(t, isVisible) then
+    exit bad(Malformed("not allowed in the address"))
+  name + b" " + t + b" HTTP/1.1\r\n" + h.toBytes
+    + b"\r\n" + body
+
+/// The bytes of an answer with a body of a known
+/// length. The caller has put `Content-Length`
+/// among the headers.
+///
+/// @param(status) The status.
+/// @param(h) The headers.
+/// @param(body) The body, or nothing for the
+///   answer to `HEAD`.
+/// @returns The bytes.
+pub fn responseBytes(status: Int, h: Headers,
+                     body: Bytes): Bytes =
+  "HTTP/1.1 {status} {reason(status)}\r\n".bytes
+    + h.toBytes + b"\r\n" + body

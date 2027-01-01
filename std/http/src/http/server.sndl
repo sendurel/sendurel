@@ -1,0 +1,295 @@
+// std/http/src/http/server.sndl
+// The right to answer web requests, and the
+// server of HTTP/1.1 over a listener.
+
+import std/log
+import std/log { Log }
+import std/net as sockets
+import std/net { Conn, Connect, Listen, Listener, NetError, Place,
+  PlainConn, PlainListener }
+import std/net.ip { Ip, PortNumber, at }
+import std/net.uri { Uri, host, uri, userInfo }
+
+/// The right to answer web requests: it opens
+/// the places where a server listens.
+pub effect HttpServer =
+  .serveAt(at: Place): PlainListener
+      | net: NetError
+
+/// The provider of `HttpServer` over `Listen`.
+///
+/// @returns The provider.
+/// @needs(Listen) Opens the places.
+pub fn server(): HttpServer needs Listen =
+  let below = Listen
+  .serveAt(at) => below.open(at)
+
+/// Listens for web requests at a port.
+///
+/// @param(port) The port, or 0 for one that the
+///   system chooses, which `at()` of the listener
+///   tells.
+/// @param(at) The address of this machine.
+///   Unless one is named, only this machine
+///   reaches the server.
+/// @returns The listener, for `serve`.
+/// @exit(net) Why the port cannot be listened at.
+/// @needs(HttpServer) Opens the port.
+pub fn listen(port: PortNumber,
+              at: Ip = sockets.loopback): Listener
+    | net: NetError
+    needs HttpServer =
+  sockets.own(HttpServer.serveAt(Remote(at.at(port))))
+
+/// Listens for web requests at a place, as a
+/// socket file.
+///
+/// @param(at) The place.
+/// @returns The listener, for `serve`.
+/// @exit(net) Why the place cannot be listened
+///   at.
+/// @needs(HttpServer) Opens the place.
+pub fn listen(at: Place): Listener
+    | net: NetError
+    needs HttpServer =
+  sockets.own(HttpServer.serveAt(at))
+
+/// What a server allows. `message` is the most
+/// that a request may have. `headTime` is how
+/// long the first line and the headers of a
+/// request may take, counted from the end of the
+/// answer before it, and `bodyTime` how long its
+/// body may take. `most` is the number of
+/// connections that are served at a time.
+pub data ServerLimits = (message: Limits,
+                         headTime: Duration,
+                         bodyTime: Duration,
+                         most: Int)
+
+/// The limits of a server unless it names
+/// others: those of `defaultLimits`, 30 seconds
+/// for the headers, 60 for the body, and 1,024
+/// connections.
+pub let defaultServerLimits: ServerLimits =
+  comptime {
+    ServerLimits(defaultLimits, 30.sec, 60.sec, 1024)
+  }
+
+/// Serves the requests of a listener.
+///
+/// Each connection has a task of its own, and
+/// its requests are answered one after another.
+/// A handler gives the answer, or takes the exit
+/// `refuse` with an answer. When a handler has a
+/// bug, the answer is 500, the bug is logged and
+/// the server goes on.
+///
+/// A request that is not in the form, or is
+/// larger or slower than the limits allow, is
+/// answered with its status, and the connection
+/// is closed. The handler never sees it.
+///
+/// `serve` ends when it is canceled or the
+/// listener fails.
+///
+/// @param(E) What the handler needs.
+/// @param(l) The listener.
+/// @param(handler) Answers one request.
+/// @param(limits) What the server allows.
+/// @exit(net) Why the listener failed.
+/// @needs(Async) Runs the tasks and counts the
+///   time.
+/// @needs(Log) Logs the bug of a handler.
+pub fn serve<..E>(l: &Listener,
+                  handler: keep (Request -> Response
+                    | refuse: Response
+                    needs ..E),
+                  limits: ServerLimits = defaultServerLimits)
+    | net: NetError
+    needs Async, Log, ..E =
+  sockets.serve(l,
+    conn => talkTo(conn, handler, limits),
+    limits.most)
+
+fn talkTo<..E>(conn: Conn,
+               handler: keep (Request -> Response
+                 | refuse: Response
+                 needs ..E),
+               limits: ServerLimits)
+    needs Async, Log, ..E =
+  use c = conn
+  talk(c.plain(), handler, limits)
+
+// The requests of one connection, until it
+// closes, a request says that it is the last,
+// or one is refused.
+fn talk<..E>(c: PlainConn,
+             handler: keep (Request -> Response
+               | refuse: Response
+               needs ..E),
+             limits: ServerLimits)
+    needs Async, Log, ..E =
+  let src = inbox(c)
+  let m = limits.message
+  loop
+    let bytes = timeout(limits.headTime) {
+      src.head(m.head)
+    }
+      on late =>
+        if src.waiting() > 0 then refuseWith(c, 408, "")
+        return
+      on end => return
+      on net(_) => return
+      on bad(f) => return refuse(c, f)
+    let head = readRequestHead(bytes, m)
+      on bad(f) => return refuse(c, f)
+    let target = targetOf(head)
+      on bad(f) => return refuse(c, f)
+    let f = framing(head)
+      on bad(x) => return refuse(c, x)
+    let expects = head.headers.all("Expect")
+    if not expects.isEmpty then
+      if expects.size != 1
+          or expects[0].lower != "100-continue" then
+        return refuseWith(c, 417, "")
+      if f != NoBody then
+        c.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+          on net(_) => return
+    let body = timeout(limits.bodyTime) {
+      readBody(&src, f, m)
+    }
+      on late => return refuseWith(c, 408, "")
+      on net(_) => return
+      on bad(x) => return refuse(c, x)
+    let req = Request(head.method, target,
+      head.headers, body)
+    let a = answer(handler, req)
+    let again = head.version == Http11
+      and not closes(head.headers)
+      and not closes(a.headers)
+    c.write(answerBytes(a, head.method == Head, again))
+      on net(_) => return
+    if not again then return
+
+fn answer<..E>(
+    handler: keep (Request -> Response
+      | refuse: Response
+      needs ..E),
+    req: Request): Response needs Log, ..E =
+  supervise
+    on bug(b) =>
+      log.error("a handler has a bug: {b.message}")
+      response(500)
+    handler(req) on refuse(r) => r
+
+// The address that a request asks for, as a
+// whole address. RFC 9112, section 3.2: a path,
+// a whole address, or `*` for `OPTIONS`.
+fn targetOf(head: RequestHead): Uri | bad: Fault =
+  let t = head.target
+  if t.contains("#") then exit bad(Malformed(
+    "a fragment in the address"))
+  if not t.startsWith("/") and t != "*" then
+    let lower = t.lower
+    if not lower.startsWith("http://")
+        and not lower.startsWith("https://") then
+      exit bad(Malformed(
+        "a path or a whole address is expected"))
+    let u = uri(t) on bad(_) => exit bad(Malformed(
+      "an address that cannot be read"))
+    if (u.host orelse "") == "" then exit bad(
+      Malformed("an address without a host"))
+    if toOption { u.userInfo } is Some(_) then exit bad(
+      Malformed("a user in the address"))
+    return u
+  if t == "*" and head.method != Options then
+    exit bad(Malformed("`*` is for OPTIONS"))
+  let hosts = head.headers.all("Host")
+  if hosts.size > 1 or hosts.isEmpty
+      and head.version == Http11 then
+    exit bad(Malformed("one Host is expected"))
+  let h = if hosts.isEmpty then "localhost"
+    else hosts[0]
+  if h == "" or not allOf(h.bytes, isHostByte) then
+    exit bad(Malformed("a Host that is no host"))
+  let rest = if t == "*" then "" else t
+  uri("http://{h}{rest}") on bad(_) => exit bad(
+    Malformed("an address that cannot be read"))
+
+// what the name of a host, an address and a
+// port are written with
+fn isHostByte(c: U8): Bool =
+  c >= b'a' and c <= b'z' or c >= b'A' and c <= b'Z'
+    or c >= b'0' and c <= b'9' or c == b'.'
+    or c == b'-' or c == b'_' or c == b':'
+    or c == b'[' or c == b']'
+
+// The bytes of an answer. The length is the
+// server's own, and so is what it says of the
+// connection.
+fn answerBytes(a: Response, toHead: Bool,
+               again: Bool): Bytes =
+  let status = if a.status < 200 or a.status > 599
+    then 500 else a.status
+  let bare = status == 204 or status == 304
+  var items = withoutAll(a.headers, serverHeaders).items
+  if not bare then
+    items .= push(("Content-Length",
+      "{a.body.size}"))
+  if not again then
+    items .= push(("Connection", "close"))
+  let body = if bare or toHead then b"" else a.body
+  responseBytes(status, Headers(items), body)
+
+let serverHeaders = ["Content-Length",
+  "Transfer-Encoding", "Connection", "Keep-Alive",
+  "Upgrade", "Trailer"]
+
+// Answers with a fault. The connection is closed
+// after it.
+fn refuse(c: PlainConn, f: Fault) =
+  refuseWith(c, f.status, f.describe)
+
+fn refuseWith(c: PlainConn, status: Int,
+              what: Str) =
+  let a = response(status, what)
+  c.write(answerBytes(a, false, false)) orelse ()
+
+// ---- both ends in memory
+
+/// The two rights of HTTP over a network in
+/// memory, for a test: what `serve` answers
+/// there, `get` reaches.
+pub codata Loopback =
+  .http: Http
+  .server: HttpServer
+
+/// Makes the two rights of HTTP in memory. A
+/// server listens there as on a real network,
+/// and the client reaches every port at
+/// `localhost` and `127.0.0.1`.
+///
+/// @returns The two rights.
+/// @needs(Async) A read waits for the other end.
+/// @needs(Clock) The client counts the time of
+///   its connections.
+pub fn loopback(): Loopback needs Async, Clock =
+  let m = sockets.memoryNet()
+  let h = overMemory(m.connect)
+  let s = serverOver(m.listen)
+  .http => h
+  .server => s
+
+fn overMemory(c: Connect): Http needs Clock =
+  with Connect = c
+  let none = noPool()
+  let cfg = Setup(Proxies(None, None, []), None,
+    noSecure(), defaultLimits)
+  .fetch(req, most) =>
+    let plan = planOf(cfg, req)
+    exchange(none, cfg, plan, req, most)
+      on stale => exit net(Closed)
+
+fn serverOver(l: Listen): HttpServer =
+  with Listen = l
+  server()
