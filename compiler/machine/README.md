@@ -314,6 +314,10 @@ register is chosen in it and no pass changes it.
   a program: what the convention asks, the stack,
   the calls and jumps, and the features of the
   processor.
+- `asmways.sndl` follows each way through the jumps.
+  It knows which register or place on the stack has
+  what a kept register held at the start. Where two
+  ways meet, it keeps what both know.
 - A call loads the arguments as for a function of
   C, by the convention after `extern`.
 - `cpu.has(F)` of core is a bit of the word

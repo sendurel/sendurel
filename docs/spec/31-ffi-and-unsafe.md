@@ -485,10 +485,12 @@ extern "sysv64"
 
 On ARM64 two instructions read the address: `adrp x3, {t}`, then `add x3, x3, :lo12:{t}`.
 
-**What the compiler checks.** The assembler knows what each instruction changes. These are compile errors:
+**What the compiler checks.** The assembler knows what each instruction changes, and the compiler follows every way through the jumps. These are compile errors:
 
-- a register that the convention keeps is changed and not stored before, or not loaded again before a `ret`. On ARM64 `x18` is never changed;
-- the stack at a `ret` is not where it was, or the text uses more than 4,096 bytes of it;
+- a register that the convention keeps does not have its old value at some `ret`. The text may keep that value on the stack or in another register. On ARM64 `x18` is never changed;
+- the stack at some `ret` is not where it was, or two ways meet at a label with the stack pointer in different places. So a loop takes from the stack what it puts there in each round;
+- the stack pointer moves by an amount that the text does not write as a number. A text may align it with `and`, and put it back from another register;
+- the text uses more than 4,096 bytes of the stack;
 - memory below the stack pointer is used;
 - the text calls something, or jumps out of itself;
 - the text does not end at a `ret` or a jump;

@@ -980,9 +980,11 @@ Each breaks one rule, which its text names.
 | T-1906 | `asm_call.sndl` | A text in assembly calls nothing |
 | T-1907 | `asm_feature.sndl` | An instruction that not every processor has |
 | T-1904 | `asm_kept_register.sndl` | A register that the convention keeps is changed |
+| T-1911 | `asm_loop_push.sndl` | A loop in assembly pushes, and the stack moves in each round |
 | T-1908 | `asm_no_end.sndl` | The text goes on past its end |
 | T-1905 | `asm_stack.sndl` | The stack is not where it was at a ret |
 | T-1903 | `asm_unknown.sndl` | An instruction that the assembler does not know |
+| T-1910 | `asm_ways.sndl` | One way out of a text in assembly loads a register, and one does not |
 | T-879 | `assert_exclamation.sndl` | `assert !ok`, as other languages write it |
 | T-843 | `assert_orelse_value.sndl` | A value after `orelse` on an `assert`, which is dropped |
 | T-895 | `assign_tuple.sndl` | An assignment to a tuple, or to the result of a call |
