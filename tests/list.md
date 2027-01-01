@@ -214,6 +214,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1354 | `need_fills_type.sndl` | A function value whose type says a need fills the type variable of the need of a parameter |
 | T-1252 | `needs_of_givens_only.sndl` | A private function that lists a given has its effects worked out |
 | T-694 | `on_takes_all.sndl` | An `on` clause whose pattern takes every value apart takes the exit out of the function, also in the compiled form |
+| T-3006 | `once_function_before.sndl` | A function whose type is marked `unique`, called before a `@multishot` operation and not used after it: the rest of the block may run more than once |
 | T-1122 | `one_name_two_operations.sndl` | Two operations of one name, told apart by the first argument |
 | T-472 | `op_defaults.sndl` | Defaults of the parameters of an operation |
 | T-313 | `operation_defaults.sndl` | A default of an argument of an operation |
@@ -1276,6 +1277,7 @@ Each breaks one rule, which its text names.
 | T-354 | `module_doc_other_file/` | The file named after the module, with the module's doc comment |
 | T-3005 | `multishot_lent_value.sndl` | A value with no name that holds a kept continuation, lent to a function that performs a `@multishot` operation |
 | T-3003 | `multishot_once_function.sndl` | A function that runs once, held where a `@multishot` operation runs |
+| T-3007 | `multishot_once_function_loop.sndl` | A function that runs once, called in a loop before a `@multishot` operation of the same loop: the next round calls it after the operation |
 | T-3004 | `multishot_walked_list.sndl` | A list with no name that holds kept continuations, walked where a `@multishot` operation runs |
 | T-357 | `named_first_two_ways.sndl` | A call whose named arguments name the first parameter of two functions of one name |
 | T-987 | `named_fn_exit.sndl` | A function that can leave by an exit, given by its name to a `keep` type that does not name the exit |
