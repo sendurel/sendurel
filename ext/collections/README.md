@@ -16,7 +16,7 @@ fn main() =
   var ages = AvlMap.empty<Str, Int>()
   ages .= put("ann", 31)
   ages .= put("bob", 27)
-  let (name, _) = ages.first() orelse return
+  let (name, _) = ages.first orelse return
   print(name)
 ```
 
