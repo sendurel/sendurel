@@ -167,7 +167,7 @@ pub fn isWhitespace(c: Char): Bool
 What the exit `bad` carries.
 
 ```
-pub data ParseError =
+pub open data ParseError =
   | Empty
   | Invalid(message: Str, at: Int)
   derives Show
