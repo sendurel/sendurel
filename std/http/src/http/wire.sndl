@@ -286,7 +286,7 @@ fn declared(h: Headers, v: Version): Framing
 
 // ---- reading from a connection
 
-/// The bytes that came over a connection and were
+/// The bytes of a connection that came and were
 /// not used yet, and the ways to take the next
 /// part of a message from them.
 ///
@@ -294,10 +294,11 @@ fn declared(h: Headers, v: Version): Framing
 /// line, with it, and `end` when the connection
 /// closed before a byte came. `line` gives a
 /// line without its CR LF. `exactly` gives `n`
-/// bytes, and `rest` everything until the
-/// connection closes. `waiting` is how many
-/// bytes came and were not taken.
-pub unique codata Inbox =
+/// bytes, `upTo` at least one and at most `max`,
+/// and `rest` everything until the connection
+/// closes. `waiting` is how many bytes came and
+/// were not taken.
+pub codata Inbox =
   .head(limit: Int): Bytes
       | end
       | net: NetError
@@ -308,6 +309,9 @@ pub unique codata Inbox =
   .exactly(n: Int): Bytes
       | net: NetError
       | bad: Fault
+  .upTo(max: Int): Bytes
+      | end
+      | net: NetError
   .rest(limit: Int): Bytes
       | net: NetError
       | bad: Fault
@@ -319,16 +323,16 @@ pub unique codata Inbox =
 /// @param(c) The connection.
 /// @returns The inbox.
 pub fn inbox(c: PlainConn): Inbox =
-  var have = b""
+  let kept: Shared<Bytes> = Shared(b"")
   .head(limit) =>
+    var have = kept.value
     var from = 0
     loop
       let at = headEnd(have, from)
       if at >= 0 then
         if at > limit then exit bad(HeadTooLarge)
-        let out = have.take(at)
-        have = have.drop(at)
-        return out
+        let _ = kept.exchange(have.drop(at))
+        return have.take(at)
       if have.size >= limit then
         exit bad(HeadTooLarge)
       from = have.size - 3
@@ -337,7 +341,9 @@ pub fn inbox(c: PlainConn): Inbox =
         exit bad(Malformed(
           "the message ends in its headers"))
       have = have + piece
+      let _ = kept.exchange(have)
   .line(limit) =>
+    var have = kept.value
     loop
       let at = have.indexOf(b'\n') orelse -1
       if at >= 0 then
@@ -346,9 +352,8 @@ pub fn inbox(c: PlainConn): Inbox =
             "a line that does not end with CR LF"))
         if at - 1 > limit then exit bad(
           Malformed("a line is too long"))
-        let out = have.take(at - 1)
-        have = have.drop(at + 1)
-        return out
+        let _ = kept.exchange(have.drop(at + 1))
+        return have.take(at - 1)
       // the CR of the break may be there
       if have.size > limit + 1 then exit bad(
         Malformed("a line is too long"))
@@ -356,7 +361,9 @@ pub fn inbox(c: PlainConn): Inbox =
         exit bad(Malformed(
           "the message ends in a line"))
       have = have + piece
+      let _ = kept.exchange(have)
   .exactly(n) =>
+    var have = kept.value
     while have.size < n
       let want = n - have.size
       let piece = c.read(
@@ -364,21 +371,42 @@ pub fn inbox(c: PlainConn): Inbox =
         on end => exit bad(Malformed(
           "the body ends after {have.size} of {n} bytes"))
       have = have + piece
-    let out = have.take(n)
-    have = have.drop(n)
-    out
+      let _ = kept.exchange(have)
+    let _ = kept.exchange(have.drop(n))
+    have.take(n)
+  .upTo(max) =>
+    let have = kept.value
+    if have.size == 0 then
+      return c.read(if max < 65536 then max else 65536)
+    let n = if max < have.size then max else have.size
+    let _ = kept.exchange(have.drop(n))
+    have.take(n)
   .rest(limit) =>
+    var have = kept.value
     loop
       if have.size > limit then
         exit bad(BodyTooLarge)
       let piece = c.read(65536) on end => break
       have = have + piece
-    let out = have
-    have = b""
-    out
-  .waiting() => have.size
+      let _ = kept.exchange(have)
+    let _ = kept.exchange(b"")
+    have
+  .waiting() => kept.value.size
 
-/// Reads the body of a message.
+/// The body of a message, read in pieces.
+///
+/// `read` gives at least one byte and at most
+/// `max`, and `end` after the last. `ended` says
+/// whether the whole body was read, so that the
+/// connection stands at the next message.
+pub codata Body =
+  .read(max: Int): Bytes
+      | end
+      | net: NetError
+      | bad: Fault
+  .ended(): Bool
+
+/// The body of a message on a connection.
 ///
 /// A body in chunks is read by RFC 9112, section
 /// 7.1: a size in at most 15 hexadecimal digits,
@@ -386,6 +414,82 @@ pub fn inbox(c: PlainConn): Inbox =
 /// it, and CR LF after the size and after the
 /// data. The lines after the last chunk are read
 /// as headers and dropped.
+///
+/// @param(src) The inbox of the connection.
+/// @param(f) Where the body ends.
+/// @param(limits) The most it may have.
+/// @returns The body. Its `read` takes `bad` when
+///   the body is too large, is cut short or is
+///   not in the form.
+pub fn bodyOf(src: Inbox, f: Framing,
+              limits: Limits = defaultLimits): Body =
+  let left: Shared<Int> = Shared(match f
+    Sized(n) => n
+    _ => 0)
+  let total: Shared<Int> = Shared(0)
+  let over: Shared<Bool> = Shared(match f
+    NoBody => true
+    Sized(n) => n == 0
+    _ => false)
+  .read(max) =>
+    if over.value then exit end
+    match f
+      NoBody => exit end
+      Sized(n) =>
+        if n > limits.body then
+          exit bad(BodyTooLarge)
+        let piece = src.upTo(smaller(max, left.value))
+          on end => exit bad(Malformed(
+            "the body ends after {n - left.value} of {n} bytes"))
+        left.update(x => x - piece.size)
+        if left.value == 0 then
+          let _ = over.exchange(true)
+        piece
+      UntilClose =>
+        let piece = src.upTo(max) on end =>
+          let _ = over.exchange(true)
+          exit end
+        total.update(x => x + piece.size)
+        if total.value > limits.body then
+          exit bad(BodyTooLarge)
+        piece
+      Chunked =>
+        if left.value == 0 then
+          let n = chunkSize(src.line(chunkLine))
+          if n == 0 then
+            trailers(src, limits)
+            let _ = over.exchange(true)
+            exit end
+          if n > limits.body - total.value then
+            exit bad(BodyTooLarge)
+          let _ = left.exchange(n)
+        let piece = src.upTo(smaller(max, left.value))
+          on end => exit bad(Malformed(
+            "the body ends in a chunk"))
+        left.update(x => x - piece.size)
+        total.update(x => x + piece.size)
+        if left.value == 0 then
+          if src.line(0).size != 0 then exit bad(
+            Malformed("a chunk is longer than its size"))
+        piece
+  .ended() => over.value
+
+// the lines after the last chunk
+fn trailers(src: Inbox, limits: Limits)
+    | net: NetError
+    | bad: Fault =
+  var total = 0
+  loop
+    let t = src.line(limits.head)
+    if t.size == 0 then break
+    total += t.size + 2
+    if total > limits.head then
+      exit bad(HeadTooLarge)
+    let _ = readHeaders(t + b"\r\n")
+      on bad(e) => exit bad(Malformed(e.describe))
+
+/// Reads the whole body of a message, as `bodyOf`
+/// reads it.
 ///
 /// @param(src) The inbox of the connection.
 /// @param(f) Where the body ends.
@@ -399,36 +503,13 @@ pub fn readBody(src: &Inbox, f: Framing,
     : Bytes
     | net: NetError
     | bad: Fault =
-  match f
-    NoBody => b""
-    Sized(n) =>
-      if n > limits.body then exit bad(BodyTooLarge)
-      src.exactly(n)
-    Chunked => readChunked(src, limits)
-    UntilClose => src.rest(limits.body)
-
-fn readChunked(src: &Inbox, limits: Limits): Bytes
-    | net: NetError
-    | bad: Fault =
+  if f is Sized(n) then
+    if n > limits.body then exit bad(BodyTooLarge)
+    return src.exactly(n)
+  let b = bodyOf(src, f, limits)
   var out = b""
   loop
-    let n = chunkSize(src.line(chunkLine))
-    if n == 0 then break
-    if n > limits.body - out.size then
-      exit bad(BodyTooLarge)
-    out = out + src.exactly(n)
-    if src.line(0).size != 0 then exit bad(
-      Malformed("a chunk is longer than its size"))
-  // the trailers
-  var total = 0
-  loop
-    let t = src.line(limits.head)
-    if t.size == 0 then break
-    total += t.size + 2
-    if total > limits.head then
-      exit bad(HeadTooLarge)
-    let _ = readHeaders(t + b"\r\n")
-      on bad(e) => exit bad(Malformed(e.describe))
+    out = out + (b.read(65536) on end => break)
   out
 
 // the most bytes of the line with the size of a
@@ -498,3 +579,24 @@ pub fn responseBytes(status: Int, h: Headers,
                      body: Bytes): Bytes =
   "HTTP/1.1 {status} {reason(status)}\r\n".bytes
     + h.toBytes + b"\r\n" + body
+
+/// One chunk of a body, as it is sent: its size,
+/// the data and the line ends.
+///
+/// @param(data) The data, which is not empty:
+///   an empty chunk would end the body.
+/// @returns The bytes.
+pub fn chunk(data: Bytes): Bytes =
+  if data.size == 0 then
+    bug("a chunk with no data ends the body")
+  var n = data.size
+  var digits = b""
+  while n > 0
+    digits = hexDigits[(n % 16)..(n % 16 + 1)] + digits
+    n = n / 16
+  digits + b"\r\n" + data + b"\r\n"
+
+let hexDigits = b"0123456789abcdef"
+
+/// What ends a body in chunks.
+pub let lastChunk: Bytes = b"0\r\n\r\n"
