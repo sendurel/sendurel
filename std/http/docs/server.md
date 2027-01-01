@@ -7,6 +7,7 @@ Answering web requests: the right `HttpServer`, a server over a listener, routes
 import std/http
 import std/http { * }
 import std/net
+import std/net { * }
 
 fn page(req: Request): Response =
   ok("hello from {req.target.path}")

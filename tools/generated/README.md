@@ -237,6 +237,23 @@ python3 tools/generated/localfns.py --count 400
 
 It has the options of `objects.py`, but for `--shapes`.
 
+## Resources and patterns
+
+`patterns.py` writes functions that open resources,
+bind them with `use`, match them, move them in `par`,
+`race`, `supervise`, `scope` and loops, and leave in
+all ways. Each resource counts its opening and its
+close, and both are compared after each run.
+
+```sh
+SNDL=out/gen/sndl python3 tools/generated/patterns.py
+python3 tools/generated/patterns.py --change
+```
+
+With `--change`, each function gets a small random
+change. The checker may refuse it then. What it takes
+still closes each resource once.
+
 ## What it reports
 
 One line for each program that is not right:
@@ -296,6 +313,8 @@ table leaves out nothing.
   and called under another.
 - `localfns.py` runs local functions with defaults and
   named arguments.
+- `patterns.py` runs functions that match and move
+  resources.
 - `shrink.py` makes a failing program smaller.
 
 A new construct needs three parts: a way to

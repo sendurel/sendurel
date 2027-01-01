@@ -247,6 +247,7 @@ The first letter of a file says its subject.
 | --- | --- |
 | `check`, `load`, `manifest`, `builtin` | the entry; the files of a unit; what it reads of `package.toml`; what the compiler declares for core |
 | `surface` | the surface of a module |
+| `include` | the text of an `include` as a file of its module, and the unit that runs the block |
 | `passes` | what a module passes on with `pub import`, and R116 |
 | `facts` | what X17 and X22 ask of the bodies of a module |
 | `db`, `table`, `entries`, `decls` | the table of answers and the declarations in it |
@@ -356,6 +357,31 @@ is dropped.
 
 A message that follows a chain of calls gives one
 line for each call after its first line.
+
+## The text of an include
+
+`include comptime { .. }` adds a file of source to
+its module (`include.sndl`). The loader needs the
+text before any name is resolved, and the checker
+has no interpreter. So `loadUnit` takes a `maker`,
+which gets an `Include` and gives an `Included`: the
+text, or its mistakes.
+
+- `includeUnit` makes the unit that runs the block:
+  the imports of its file that name other packages,
+  and the block as the module value `$included`.
+  `sndl/eval` has `runInclude`, and `sndl/build` a
+  maker that keeps the texts.
+- The text is the file `<path>#included`. It is no
+  made file, as `#derived` is: the surface and the
+  keys of the module hold it.
+- A mistake of a block is put into the table with the
+  messages. While there is one, the messages on
+  unknown names are left out.
+- Where a dependency has `<path>.included.sndl`
+  beside the file, as an archive has, that is the text
+  and no block runs. In the unit itself the block
+  runs, and the two must be equal.
 
 ## Code added at compile time
 
@@ -639,8 +665,10 @@ The page is that of the reference.
 | B90 | a `var` whose value is a borrow or a slice | [State and borrowing][bor] |
 | B61 | a store through a slice that reads, or `!` before one | [State and borrowing][bor] |
 | B110 | a function marked `@cpu` where the program has not asked for the feature, or a marked `main` | [FFI][ffi] |
-| B140 | a clause `call` of a `handle` whose parameter does not name one effect, or a second one | [Handlers and generators][hand] |
+| B140 | a clause `call` of a `handle` whose parameter names neither one effect nor a rest, a second one, or a clause of one operation beside the one for a rest | [Handlers and generators][hand] |
 | B141 | a clause `call` of a `handle` that would answer an operation with a unique value | [Handlers and generators][hand] |
+| B142 | a rest whose calls a clause `call` takes, filled with an effect that has an operation with a unique value | [Handlers and generators][hand] |
+| B143 | a call of a set of effects for a type variable that stands for one effect | [Handlers and generators][hand] |
 | B150 | a block of assembly whose operands are not written as `input`, `output`, `inout`, `table` or `number`, or one of a type that no register holds | [FFI][ffi] |
 | B151 | a use in Sendurel of a routine of an `extern "none"` | [FFI][ffi] |
 | B160 | a `Simd` or a `Mask` whose lane is no number type, or whose size is not 16, 32 or 64 bytes | [Primitive types][prim] |
@@ -1068,7 +1096,19 @@ the given `Effect<A>`, B05 when it has none. In
 the frames of a call `A` is held as an effect is:
 X02 is for a block that needs `A` where no `with`
 around the call installs it, and X12 for a block
-whose type does not name `A`.
+whose type does not name `A`. A call of a function
+with `needs A` needs the effect it gives `A`, as if
+the signature named that effect.
+A kept lambda may run after the `with`, so its type
+names `A`, X11 when it does not (`keptOver`,
+xsolve.sndl).
+A call of any function value whose type has
+`needs A` is X02 too where no `with`, no signature
+and no type of a lambda around it names `A`
+(`varsLeft`, xsolve.sndl).
+An alias of an effect or of a type variable is
+replaced where a type is read (`openLent`,
+tyops.sndl), so these checks never meet one.
 
 ```
 fn run<A>(body: {Int needs A}): Int =

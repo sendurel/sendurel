@@ -484,7 +484,8 @@ acme.billing-1.4.0.sndlib
 - It is a zip archive, so any tool for zip files shows what is in it. The first entry is `SNDLIB`, not compressed. It holds the word `sndlib` and the number of the format, now 1.
 - The other files follow in the order of their names, with a fixed time. The same files give the same bytes.
 - In it are the manifest, the readme, the license and notice files, `src/`, `docs/`, what `[library] files` has a build copy, and what `[publish] files` names. Files of tests, `tests/`, `bench/` and files whose name begins with a dot are left out.
-- The manifest is written anew. It has no comments and no `[dev-dependencies]`, a version or a license of the workspace is written out, and a line with a `path` and a `version` keeps the version alone.
+- The manifest is written anew. It has no comments and no `[dev-dependencies]` or `[include-dependencies]`, a version or a license of the workspace is written out, and a line with a `path` and a `version` keeps the version alone.
+- The source that an `include` gives is beside the file it stands in: `src/billing/schema.included.sndl` for `src/billing/schema.sndl`. A program reads it and does not run the block. A block for another system is run too. No build compares the two again, so the code that runs is the one in `schema.included.sndl`.
 - A program names a source file of the package as `acme.billing-1.4.0/src/billing/invoice.sndl`, in a trace too, wherever the cache is.
 
 **What `pack` refuses:**

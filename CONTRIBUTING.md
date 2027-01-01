@@ -23,6 +23,15 @@ export SNDL_HOME=$PWD
 
 The first line fetches an earlier build of the compiler, and the second builds the tool from it, which takes some minutes. [The kept compiler](docs/internals/07-kept-compiler.md) says why it is done so, and what the source under `compiler/` may use.
 
+A package such as `std/tls` links a library that the repository does not hold. This fetches the libraries of a target and checks each:
+
+```
+python3 tools/ci/libraries.py fetch \
+  linux-x64-musl
+```
+
+Without it, the checks leave those packages out. [The built libraries of native packages](docs/toolchain/09-built-libraries.md) says where they come from, and what a change of their source needs.
+
 ## Checking a change
 
 ```

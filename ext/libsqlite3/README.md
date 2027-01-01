@@ -17,10 +17,11 @@ A program for Linux needs nothing installed, and is about 1.5 MB larger.
 
 ## The built library
 
-The built files are not in the repository. `scripts/build.sh` makes them from SQLite's one source file, `sqlite3.c` of the "amalgamation", which <https://sqlite.org/download.html> has.
+The built files are not in the repository. Two scripts make them from SQLite's one source file, `sqlite3.c` of the "amalgamation", which <https://sqlite.org/download.html> has.
 
 ```
-S=/path/to/sqlite-amalgamation-3550000 \
+ext/libsqlite3/scripts/prepare.sh /tmp/sqlite
+S=/tmp/sqlite \
   ext/libsqlite3/scripts/build.sh \
   linux-x64-musl linux-x64-glibc
 ```
@@ -29,6 +30,8 @@ S=/path/to/sqlite-amalgamation-3550000 \
 - `S` names the folder with `sqlite3.c`. The script checks the file's sha256 against the one of version 3.55.0.
 - It needs a C compiler for each target: `musl-gcc`, `gcc`, and the cross compilers of GCC for ARM64 and for MinGW. `CC_linux_x64_musl=...` names another one.
 - Where no library is built, the tests of `sqlite3` are left out of the suite.
+- `scripts/prepare.sh` fetches `sqlite3.c` of version 3.55.0 from sqlite.org into the folder. A file with another sha256 than the one in `build.sh` is not kept.
+- `AR` names another archiver. The script takes `llvm-ar` where there is one, which the library for `windows-arm64` needs. `zig cc -target aarch64-windows-gnu` builds that one, and `zig cc -target aarch64-linux-musl` the one for `linux-arm64-musl`.
 
 ## How it is built
 

@@ -465,7 +465,7 @@ nor() {
 }
 nor "no name" 2 "usage: sndl remove"
 nor "a name with no line" 1 \
-  '`acme/x` has no line under [dependencies] or [dev-dependencies]' acme/x
+  '`acme/x` has no line under [dependencies], [dev-dependencies] or [include-dependencies]' acme/x
 nor "it names the lines there are" 1 \
   'it names `acme/csv`, `acme/one`, `acme/table`, `acme/two`' acme/x
 nor "one name of two with no line" 1 '`acme/x` has no line' acme/two acme/x

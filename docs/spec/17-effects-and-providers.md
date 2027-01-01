@@ -129,6 +129,7 @@ under<Clock, Bool>(fixed(noon)) {
 
 - The provider is in force for the rest of the scope, for every use of the effect that `A` stands for, as with an effect written by name.
 - A block that needs `A`, called where nothing installs `A`, is a compile error.
+- A function that installs no provider writes `needs A`. A call of it then needs the effect that it gives `A`.
 
 **Bare names that meet.** An operation is found as a function is, by its name and the type of its first argument.
 
@@ -212,7 +213,7 @@ effect Search =
   .fail(): Never
 ```
 
-The `needs` of an operation holds givens only. An effect there is a compile error: a provider that needs another effect gets it where the object is made.
+The `needs` of an operation holds givens only. An effect there is a compile error, and so is a type variable that stands for one: a provider that needs another effect gets it where the object is made. An operation that takes a block of any effects has a rest, `.run<..E>(f: {Int needs ..E}): Int needs ..E`.
 
 **Declaring what a function needs.** Inside a module the compiler infers the effects. A public function states them in a `needs` clause at the end of its signature.
 
@@ -393,7 +394,8 @@ match c
 ```
 
 - A call compares with `==`, hashes and shows when its arguments do.
-- In generic code, where `E` is a type variable, a `Call<E>` is passed, stored, compared by `isOf`, written by `text` and forwarded by `send`.
+- In generic code, where `E` is a type variable, a `Call<E>` is passed, stored, compared by `isOf`, written by `text` and forwarded by `send`. Two of them are compared with `==` in a function that writes `needs Eq<Call<E>>`, and the same holds for `Hash` and `Show`.
+- `Call<..R>` is a call of one of the effects of a rest. It is passed, stored, written by `text` and made again by `pass`, with the given `Effect<..R>`. Handlers and generators has the clause that makes one.
 
 **What the function may do.**
 

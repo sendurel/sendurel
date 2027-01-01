@@ -496,6 +496,14 @@ handle body()
   call(c: Call<Db>) =>
     log(c.text)
     resume(c.pass())
+
+// the clause for each call of a rest
+fn traced<T, ..R>(body: {T needs ..R})
+    : T needs ..R, Effect<..R> =
+  handle body()
+    call(c: Call<..R>) =>
+      log(c.text)
+      resume(c.pass())
 ```
 
 ## Resources and state
@@ -996,6 +1004,12 @@ let crc = comptime { buildTable() }
 // more than 1 million steps
 @limit(steps: 50_000_000)
 let big = comptime { buildBigTable() }
+
+// source for the module, from a block
+include comptime {
+  proto.module(embed<Str>("data/a.proto"))
+}
+
 let schema: Str =
   embed("data/schema.sql")
 

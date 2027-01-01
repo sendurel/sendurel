@@ -151,6 +151,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-942 | `set_has_by_order.sndl` | `has` of a set asks its `Ord`, never `Eq` |
 | T-2002 | `small_records_in_line.sndl` | A list of small records of numbers is the same value, whether it holds their words in line or their boxes |
 | T-2001 | `small_records_in_lists.sndl` | A pair or a small record read from a list, a field or a parameter, and handed on, keeps its value: no other place changes with it |
+| T-2006 | `small_records_in_records.sndl` | A small record of numbers in a field is the same value, whether its words lie in the larger record or in a box |
 | T-474 | `template_values.sndl` | The values of a template, a tag with an exit, and a triple-quoted one |
 | T-104 | `templates.sndl` | A string template passed to a function that sees its parts |
 | T-301 | `update_rules.sndl` | One rule for the parts of a with, places and the update forms |
@@ -178,6 +179,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-720 | `call_arms.sndl` | A call as data in the arms of a match: with a guard, a name for the whole, a further alternative and `::`; and an exit list that ends in `..` before `needs` |
 | T-289 | `call_as_data.sndl` | `.load(42)` is the data form of an operation, also after an operator |
 | T-3010 | `call_clause.sndl` | The clause `call(c: Call<E>)` of a `handle` takes each operation of an effect that has no clause of its own, and `c.pass()` makes the call again around the `handle` |
+| T-3018 | `call_set.sndl` | The clause `call(c: Call<..R>)` of a `handle` takes each call of each effect of a rest, with the given `Effect<..R>`: `c.text`, `c.pass()`, a rest passed on, a named effect beside the rest, a default provider, a kept call |
 | T-731 | `clause_bug_paths.sndl` | A bug of a clause leaves by the handler from wherever it is raised: catchers of the block are passed, catchers of the clause are not |
 | T-884 | `clause_cleanup_after_rest.sndl` | A `defer` or a `use` of a clause that ends with `resume` runs when the rest of the block is over |
 | T-630 | `clause_leaves.sndl` | A clause of a `handle` that may leave by an exit, a `return` or the exit of a call before the `resume` it ends with |
@@ -427,6 +429,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-016 | `int_literals.sndl` | Decimal, hexadecimal, binary and octal forms of one value |
 | T-017 | `int_overflow.sndl` | Adding past the range is a bug |
 | T-1375 | `list_lends_slice.sndl` | A list lends as a slice that reads: the whole list and a part of it, with no copy, beside an array |
+| T-1742 | `list_slice_any_type.sndl` | A list whose item type is a type variable lends as a slice, to read and to store, whatever the type stands for |
 | T-1735 | `list_store_in_place.sndl` | A store into an item of a list, and a push, in a list with one holder and with more, past its room and out of its range |
 | T-1727 | `list_storing_slice.sndl` | A list lends as a slice that stores: the stores change the list of the place, and no other name of the list sees them |
 | T-1268 | `literal_beside.sndl` | A literal takes the type of what stands beside it |
@@ -465,6 +468,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-078 | `borrow.sndl` | A borrow with &, and a slice of a buffer |
 | T-1703 | `borrow_result.sndl` | A function gives back a borrow of what it is lent |
 | T-1362 | `borrow_with_a_name.sndl` | `let c = &place` names a borrow, which holds its place until its last use |
+| T-1627 | `bug_before_use.sndl` | A parameter, and a name that a pattern binds, is closed when a bug or a cancel comes before the function moves it |
 | T-1430 | `call_other_fields.sndl` | A lambda, a block or a local function of a call uses the fields that the call does not hold |
 | T-520 | `capture_resource.sndl` | A resource that an object of a resource type captures moves into the object: the function that made it no longer closes it, and the object's `close` does, once. The parts of a tuple bound with `use` are each a binding of their own |
 | T-074 | `cleanup_bug.sndl` | A bug inside one cleanup does not stop the others |
@@ -472,6 +476,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-311 | `cleanup_order.sndl` | When a defer runs, in which order, and what it reads |
 | T-826 | `cleanup_past_endless_loop.sndl` | A `defer` and a `use` before a `loop` that only a bug ends: their cleanup runs, with what it reads still there |
 | T-1270 | `close_early_and_restart.sndl` | A resource closed on one path only, and cleanups of each try |
+| T-1634 | `close_with_effect.sndl` | A `close` that needs an effect finds the provider of the function that closes the value |
 | T-381 | `collection_close.sndl` | A collection of resources and a record of two close last item first |
 | T-441 | `collection_close_bug.sndl` | A bug in one item's close does not leave the others open |
 | T-440 | `collection_close_wide.sndl` | Results, pairs and nested collections of resources close |
@@ -960,6 +965,10 @@ Algorithms, programs carried over from other languages, larger workloads, and pa
 
 ## Whole programs, as packages
 
+| Id | File | What it shows |
+| --- | --- | --- |
+| T-3428 | `schema/` | Data types from a schema of a few lines, with `include comptime` |
+
 ### `compiler/lower`
 
 | Id | File | What it shows |
@@ -1066,10 +1075,17 @@ Each breaks one rule, which its text names.
 | T-3012 | `call_clause_twice.sndl` | The clause `call` of a `handle` resumes its block twice |
 | T-3011 | `call_clause_unique.sndl` | The clause `call` of a `handle` would answer an operation that gives a resource: a `Call` holds plain values only |
 | T-3014 | `call_clause_variable.sndl` | The clause `call` of a `handle` for a type variable |
+| T-3025 | `call_compare_generic.sndl` | Two calls compared in a function generic in the effect, which writes no need for it |
 | T-1157 | `call_no_prelude/` | `*` from a module of another package with no prelude |
 | T-1158 | `call_not_imported/` | A function of another module is imported before a dot call |
 | T-1159 | `call_private/` | A private function is not found through the type from outside |
 | T-1431 | `call_same_place.sndl` | A lambda or a local function of a call does not use the place that the call holds, a part of it or what holds it |
+| T-3020 | `call_set_beside.sndl` | A clause for one operation beside the clause `call` for a rest |
+| T-3019 | `call_set_no_given.sndl` | The clause `call` for a rest in a function that does not write `needs Effect<..R>` |
+| T-3024 | `call_set_pass_rest.sndl` | `c.pass()` of a call of a rest in a public function that does not write `needs ..R` |
+| T-3021 | `call_set_reply.sndl` | The clause `call` for a rest resumes with the answer of one effect |
+| T-3022 | `call_set_unique.sndl` | A rest whose calls are taken as values is filled with an effect that has an operation with a unique value |
+| T-3023 | `call_set_variable.sndl` | A call of a set of effects given for the type variable of a function, which stands for one effect |
 | T-944 | `capture_case_missing.sndl` | A `match` of a captured value has no arm for an exit |
 | T-1160 | `captured_case_built.sndl` | A case of a captured value is not built by hand |
 | T-1161 | `case_name_small.sndl` | A case whose name starts with a small letter |
@@ -1093,6 +1109,7 @@ Each breaks one rule, which its text names.
 | T-894 | `clause_in_out.sndl` | A clause marks a parameter `!` |
 | T-605 | `clause_of_generic_effect.sndl` | A clause of a generic effect that uses its parameter as another type than its block gives |
 | T-1324 | `clause_twice.sndl` | Two clauses for one observation of an object |
+| T-1633 | `close_needs_effect.sndl` | The end of a `use` counts as a call of `close`: the function that may close a value needs what its `close` needs |
 | T-584 | `codec_alias_taken.sndl` | An `@alias` that is the name of another field |
 | T-585 | `codec_flatten_number.sndl` | `@flatten` on a field that is not written as fields |
 | T-586 | `codec_flatten_unnamed.sndl` | `@flatten` on a field with no name |
@@ -1251,7 +1268,7 @@ Each breaks one rule, which its text names.
 | T-1415 | `list_for_slice_store.sndl` | A list is lent to a function that stores through its slice: the store would change a value that another name holds too |
 | T-3426 | `list_joined_used_after.sndl` | A list of unique items is used after a `+` took it |
 | T-1379 | `list_no_storing_slice.sndl` | A slice that stores into a list is taken from a list that no variable holds |
-| T-1736 | `list_of_c_numbers.sndl` | A list of a small number of C, of data with C's layout or of a type variable does not lend as a slice, and nor does a part of one: foreign code would read other numbers |
+| T-1736 | `list_of_c_numbers.sndl` | A list of a small number of C or of data with C's layout does not lend as a slice, and nor does a part of one: foreign code would read other numbers |
 | T-1377 | `list_part_where_list.sndl` | `&xs[a..b]` of a list is a slice, and does not pass where a list is asked |
 | T-1197 | `list_pattern_text.sndl` | A list pattern for a text |
 | T-1737 | `list_ptr.sndl` | A list has no address for C, whatever it holds: it is a value, and C could change it |
@@ -1406,6 +1423,7 @@ Each breaks one rule, which its text names.
 | T-1208 | `resource_in_out.sndl` | A resource is not passed in-out |
 | T-380 | `resource_list_dropped.sndl` | A list of resources is dropped without being closed |
 | T-229 | `resource_not_used.sndl` | A resource that is not bound with `use` |
+| T-1628 | `resource_only_lent.sndl` | A resource with no name that is only lent: nothing closes it |
 | T-1108 | `resource_open_on_exit.sndl` | An exit leaves a function before it closes its resource |
 | T-378 | `resource_unique_var.sndl` | A resource fills a type variable marked `unique` |
 | T-1209 | `rest_by_name.sndl` | A rest parameter is not passed by name |

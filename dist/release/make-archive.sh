@@ -97,8 +97,19 @@ case "$TARGET" in
   linux-*) "$PY" dist/release/strip_elf.py "$D/bin/sndl" ;;
 esac
 
+# the built libraries of the native packages, each
+# checked against dist/release/LIBRARIES. An archive
+# carries the published ones of its own target, and
+# lacks the ones that are not published yet or were
+# built here: the job of a release refuses a tree
+# with a library that is not published (libraries.py
+# check)
+echo "== the built libraries"
+"$PY" tools/ci/libraries.py fetch "$TARGET"
+
 echo "== the library, the runtime and musl"
 "$PY" dist/release/stage.py "$D"
+"$PY" tools/ci/libraries.py strip "$D" "$TARGET"
 # the commit, which `sndl --version` prints
 git rev-parse HEAD > "$D/COMMIT"
 cat > "$D/README.md" <<X
