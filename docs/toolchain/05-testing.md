@@ -9,6 +9,7 @@ The language has one testing construct, the `test` declaration. Everything else 
 | Assertions | `assert`, a function with a `Code` parameter | Core |
 | Replace a dependency | A provider installed with `with` | Core |
 | Mocks, call order and count | `mock<E>()`, generated per effect | Library |
+| Record and replay | `recorded(real, into: t)` and `replayed(t)` on a `tape<E>()` | Library |
 | Reusable fixtures | A function marked `@fixture` | Annotation |
 | Retry, timeout, steps | `retry`, `timeout`, `step` | Library |
 | Property tests | `arbitrary<T>()`, and a runner that shrinks | Library |
@@ -92,7 +93,7 @@ test "approve saves once, after loading" {
 - Patterns take `any` or a predicate: `.save(where(.total > 0))`.
 - A stub can fail: `db.on(.find(99)).exits(missing)`.
 - The argument of `exits` is read as an exit, as after `exit`, when it is a lower-case name alone or called with one value.
-- `on`, `count`, `calls`, `order` and `provider` are found by a dot call on a `Mock`, with no import. `mock`, `spy`, `any` and `where` are imported from `std/test`.
+- `on`, `count`, `calls`, `order` and `provider` are found by a dot call on a `Mock`, with no import. `mock`, `spy`, `any`, `where`, `tape`, `recorded` and `replayed` are imported from `std/test`.
 - A mock is installed with its provider: `with Db = db.provider`. The `Mock` itself is no `Db`, and stays to be read after the `with`.
 - The value of `returns` has the operation's result type, and the exit of `exits` is one of the operation's exits. Both are checked when the test is compiled.
 - A stub can vary by call. Each `returns` or `exits` adds the next answer. Calls take the answers in order, and the last one repeats.
@@ -116,6 +117,7 @@ db.on(.find(99)).exits(missing)
 
 - A call that no stub matches is recorded in the log, and is then a `bug`: "the mock has no stub for .load(7)". So is a stub with no answer. This holds for an operation with no result too.
 - `spy(RealDb)` records every call. A call that a stub answers gets the stub's answer, and every other call is forwarded to the real provider. So a test can fake one failing call of a real provider.
+- `recorded(real, into: t)` writes each call of a real provider with its answer to a tape, and `replayed(t)` answers the same calls again with no provider. The page of `std/test` has the rules.
 
 Only effects and codata values can be replaced. A direct call to a plain function is fixed at compile time. To substitute one in a test, make it an effect operation or pass it as a parameter.
 
