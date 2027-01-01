@@ -230,7 +230,7 @@ fn checkTree(t: Tree) = ()
 
 ## A debugger
 
-A program for Linux on x64 holds what gdb, lldb and a profiler such as `perf` read: the line of each instruction, the name of each function, and how to find the caller of each frame. The format is DWARF, version 4.
+A program for Linux holds what gdb, lldb and a profiler such as `perf` read: the line of each instruction, the name of each function, and how to find the caller of each frame. The format is DWARF, version 4.
 
 ```
 gdb out/bin/app
@@ -245,15 +245,15 @@ gdb out/bin/app
 
 - **A function is named by its module and its own name,** as `billing.invoice.total`. A function inside another has both names, `total.line`, and a block of code inside a function its number, `total$3`. The code that starts a program has the name of `main` of its module, whose body it often holds; beside a `main` that stayed a function of its own it has a number, as `main$6`. A test is `test "name"`.
 - **A path is the one a bug's trace shows:** from the package's folder, as `src/billing/invoice.sndl`, or from the toolchain's, as `std/core/src/core/list.sndl`. No path of the machine that built the program is in it, so the same source gives the same bytes anywhere. Start the debugger in the package's folder, or tell it where the sources are.
-- **The callers are found across the segments of the stack.** From a generator, a task or a waiting block, the frames go on with the code that waits for it.
+- **The callers are found across the segments of the stack.** From a generator, a task or a waiting block, the frames go on with the code that waits for it. gdb shows the place where the stack changes as `<signal handler called>`.
 - **The runtime's functions have names and frames and no lines,** so a step goes over them.
 - **A function that was put into its caller has no frame of its own.** Its lines show under the caller, and those of another file as the line of the call.
-- **A profiler finds the callers by the frame pointers:** `perf record -g`. The rules of the frames are in `.debug_frame`, which gdb and lldb read. A tool that reads only `.eh_frame`, as `perf record --call-graph dwarf` does, sees one frame.
+- **A profiler finds the callers by the frame pointers,** `rbp` or `x29`: `perf record -g`. The rules of the frames are in `.debug_frame`, which gdb and lldb read. A tool that reads only `.eh_frame`, as `perf record --call-graph dwarf` does, sees one frame.
 - **Values and types are not described.** A debugger shows no variable.
 - `sndl build --strip` leaves all of it out, with the table of names, as `symbols = false` in the manifest does. A bug's trace is the same without it.
 - A program that lld links has none of it.
 
-Programs for Linux on ARM64, Windows and macOS have none of it yet.
+Programs for Windows and macOS have none of it yet.
 
 ## Executables and the system interface
 

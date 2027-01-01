@@ -22,8 +22,9 @@
 // frame (`DW_CFA_...`), from the state of a
 // function at its first byte.
 
+import sndl/arm64
 import sndl/form { Pos }
-import sndl/pe { UnwindOp }
+import sndl/pe { ArmOp, UnwindOp }
 import sndl/x64 { Code, Item, Op }
 
 /// Adds a number, seven bits a byte, low ones
@@ -99,10 +100,11 @@ pub fn debugName(f: MFn, sym: Str): Str =
     own = own + "$" + n
   if m == "" then own else m + "." + own
 
-fn isInsn(it: Item): Bool =
-  match it
-    IInsn(_) => true
-    _ => false
+// What an item is for the rows: no code, an
+// instruction, or a return.
+let rowNone: Int = 0
+let rowInsn: Int = 1
+let rowRet: Int = 2
 
 // The rows of a function: for each instruction
 // whose line or column is not that of the one
@@ -112,7 +114,7 @@ fn isInsn(it: Item): Bool =
 // first position the first one. The row after
 // them is always written: it is where the
 // function's own code starts.
-fn debugRows(items: List<Item>, pos: List<Pos>, code: Code): List<U8> =
+fn rowsOf(kinds: List<Int>, pos: List<Pos>, insnAt: List<Int>): List<U8> =
   var out: List<U8> = []
   var first = Pos(0, 0)
   for p in pos
@@ -130,27 +132,22 @@ fn debugRows(items: List<Item>, pos: List<Pos>, code: Code): List<U8> =
   // block's first line. A debugger would go back
   // to that line before it leaves, so the return
   // keeps the line before it.
-  var quiet = List.repeat(false, items.size)
-  for (r, it) in items.indexed
-    match it
-      IInsn(x) if x.op == Ret and r < pos.size =>
-        var k = r
-        while (k >= 0 and pos[k].line == first.line and
-            pos[k].col == pos[r].col and isInsn(items[k]))
-          quiet[k] = true
-          k -= 1
-      _ => ()
+  var quiet = List.repeat(false, kinds.size)
+  for (r, kind) in kinds.indexed
+    if kind == rowRet and r < pos.size then
+      var k = r
+      while (k >= 0 and pos[k].line == first.line and
+          pos[k].col == pos[r].col and kinds[k] != rowNone)
+        quiet[k] = true
+        k -= 1
   var body = false
-  for (k, it) in items.indexed
-    match it
-      ILabel(_) => continue
-      IAlign(_) => continue
-      _ => ()
-    if k >= pos.size or k >= code.insnAt.size then break
+  for (k, kind) in kinds.indexed
+    if kind == rowNone then continue
+    if k >= pos.size or k >= insnAt.size then break
     let p = pos[k]
     if p.line <= 0 then continue
     if quiet[k] and body then continue
-    let at = code.insnAt[k]
+    let at = insnAt[k]
     let c = if p.col < 0 then 0 else p.col
     if not body then
       body = true
@@ -163,6 +160,20 @@ fn debugRows(items: List<Item>, pos: List<Pos>, code: Code): List<U8> =
     line = p.line
     col = c
   out
+
+// The rows of a function of x64.
+fn debugRows(items: List<Item>, pos: List<Pos>, code: Code): List<U8> =
+  rowsOf(items.map(it => match it
+    IInsn(x) => if x.op == Ret then rowRet else rowInsn
+    IBytes(_) => rowInsn
+    _ => rowNone), pos, code.insnAt)
+
+// The rows of a function of ARM64.
+fn armLineRows(items: List<arm64.Item>, pos: List<Pos>, code: arm64.Code): List<U8> =
+  rowsOf(items.map(it => match it
+    arm64.IInsn(x) => if x.op == arm64.Ret then rowRet else rowInsn
+    arm64.IBytes(_) => rowInsn
+    _ => rowNone), pos, code.insnAt)
 
 // Where the caller's frame is, at one place of
 // the code: the register that the address is
@@ -353,6 +364,133 @@ pub fn debugOf(name: Str, items: List<Item>, pos: List<Pos>, code: Code,
   FnDebug(debugRows(items, pos, code),
     if name == "sndl_gen_entry" then genEntryFrame(items, code)
     else frameProgram(items, code, ss))
+
+// Where the caller's frame is on ARM64: the
+// register that the address is counted from
+// (31 `sp`, 29 `x29`), the distance, how far
+// below that address `x29` and `x30` are kept,
+// or 0 for one that is the caller's still, and
+// whether the return address is signed.
+data ArmFrameAt = (reg: Int, off: Int, fp: Int, lr: Int, signed: Bool)
+  derives Eq
+
+// A function of ARM64 at its first byte: the
+// return address is in `x30`.
+let armFrameStart: ArmFrameAt = ArmFrameAt(31, 0, 0, 0, false)
+
+// The frame that a list of codes undoes, in the
+// order they are undone. After `SetFp` the
+// stack pointer is set from `x29`, so what
+// stands before it does not count.
+fn armFrameOf(codes: List<ArmOp>): ArmFrameAt =
+  var reg = 31
+  var adj = 0
+  var fp = -1
+  var lr = -1
+  var signed = false
+  for c in codes
+    match c
+      SetFp =>
+        reg = 29
+        adj = 0
+        fp = -1
+        lr = -1
+      AllocStack(n) => adj += n
+      SaveFpLrPre(n) =>
+        fp = adj
+        lr = adj + 8
+        adj += n
+      SaveFpLr(at) =>
+        fp = adj + at
+        lr = adj + at + 8
+      SaveX(r, at) =>
+        if r == 29 then fp = adj + at
+        else if r == 30 then lr = adj + at
+      SignLr => signed = true
+      NoOp => ()
+  ArmFrameAt(reg, adj, if fp < 0 then 0 else adj - fp,
+    if lr < 0 then 0 else adj - lr, signed)
+
+// Adds the rule of register `r`: kept `below`
+// the frame's address, or the caller's still.
+fn armKept(out: !List<U8>, r: Int, below: Int) =
+  if below == 0 then
+    // DW_CFA_restore
+    out .= push((0xc0 | r).toU8)
+  else
+    // DW_CFA_offset, in words of 8 below
+    out .= push((0x80 | r).toU8)
+    dbgNum(!out, below / 8)
+
+// The frame program of a function of ARM64,
+// from what undoes its frame at each item. A
+// step is counted in instructions.
+fn armFrameProgram(held: List<ArmHeld>, code: arm64.Code): List<U8> =
+  var out: List<U8> = []
+  var cur = armFrameStart
+  var last = 0
+  for h in held
+    let at = if h.at < code.insnAt.size then code.insnAt[h.at]
+      else code.bytes.size
+    let now = armFrameOf(h.codes)
+    if now == cur or at >= code.bytes.size then continue
+    frameStep(!out, (at - last) / 4)
+    if now.reg != cur.reg or now.off != cur.off then
+      // DW_CFA_def_cfa
+      out .= push(0x0c.toU8)
+      dbgNum(!out, now.reg)
+      dbgNum(!out, now.off)
+    if now.fp != cur.fp then armKept(!out, 29, now.fp)
+    if now.lr != cur.lr then armKept(!out, 30, now.lr)
+    // DW_CFA_AARCH64_negate_ra_state
+    if now.signed != cur.signed then out .= push(0x2d.toU8)
+    last = at
+    cur = now
+  out
+
+// The frame program of `sndl_gen_entry` on
+// ARM64, as `genEntryFrame` has it for x64: while
+// its frame is on `x29`, the record is the word
+// there, word 32 of the record is the stack
+// pointer of the one that waits, and the frame
+// of that one starts 24 above, with its `x29`
+// and its return address below.
+fn armGenEntryFrame(held: List<ArmHeld>, code: arm64.Code): List<U8> =
+  var on = -1
+  var off = -1
+  var signed = false
+  for h in held
+    let at = if h.at < code.insnAt.size then code.insnAt[h.at]
+      else code.bytes.size
+    let framed = h.codes.has(SetFp)
+    if on < 0 and framed then
+      on = at
+      signed = h.codes.has(SignLr)
+    else if on >= 0 and off < 0 and not framed then off = at
+  var out: List<U8> = []
+  if on < 0 or off < 0 then return out
+  frameStep(!out, on / 4)
+  if signed then out .= push(0x2d.toU8)
+  // DW_CFA_def_cfa_expression: the word at x29,
+  // its word 32, and 24 more
+  for x in [0x0f, 8, 0x8d, 0, 0x06, 0x23, 32, 0x06, 0x23, 24]
+    out .= push(x.toU8)
+  armKept(!out, 29, 16)
+  armKept(!out, 30, 8)
+  frameStep(!out, (off - on) / 4)
+  // DW_CFA_undefined of the return address
+  out .= push(0x07.toU8)
+  out .= push(30.toU8)
+  out
+
+/// The rows and the frame program of a function
+/// of ARM64, from its items, the position of
+/// each, its code and what undoes its frame.
+pub fn armDebugOf(name: Str, items: List<arm64.Item>, pos: List<Pos>,
+                  code: arm64.Code, held: List<ArmHeld>): FnDebug =
+  FnDebug(armLineRows(items, pos, code),
+    if name == "sndl_gen_entry" then armGenEntryFrame(held, code)
+    else armFrameProgram(held, code))
 
 /// Adds a function to the functions of the
 /// section `.sndl_debug`: its symbol, its name,

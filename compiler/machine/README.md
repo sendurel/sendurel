@@ -853,8 +853,11 @@ is not built is not free.
   stack to the code that waits for it.
 - A function of the runtime has no rows, so a
   step goes over it.
-- For ARM64 it has the names only: no rows and
-  no rules. The linker makes nothing of it.
+- For ARM64 the rules come from what undoes
+  the frame at each item (`ArmHeld`): where
+  the caller's frame is from `sp` or `x29`,
+  where `x29` and `x30` are kept, and where
+  the return address is signed.
 
 ## What is not built
 
