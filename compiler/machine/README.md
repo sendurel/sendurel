@@ -804,6 +804,16 @@ an object that names its code and holds the
 words it captured, so `passes.captureDescs` runs
 before compile time does.
 
+## Tests in several processes
+
+The object of a runner has a table of its free
+blocks: those that reach nothing outside, by the
+symbols that their code names, and the code of
+these (`blocks.sndl`). The runner then leaves some
+of them to other processes of itself, as
+`testsplit.sndl` of the runtime says. A block that
+is not built is not free.
+
 ## What is not built
 
 - There is no `.eh_frame`.
