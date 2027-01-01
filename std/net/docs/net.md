@@ -105,10 +105,14 @@ pub resource codata Conn =
   .local(): Place
   .reader(): Reader
   .writer(): Writer
+  .state(): ConnState
   .shutdown()
   .peerUser(): Int | none
   .plain(): PlainConn
   .close()
+
+pub data ConnState =
+  | Quiet | Ready | Gone
 ```
 
 - `connect` with a name looks it up and tries its addresses in turn, those of IPv6 first. The first that answers is the connection. When none does, the exit has the reason of the last one.
@@ -116,6 +120,12 @@ pub resource codata Conn =
 - `shutdown()` ends the writing side. The other end then reads to the end, and may still answer.
 - The reader and the writer take the exit `io`: `Closed` for a closed connection, and `Other` with the words of the `NetError` for the rest.
 - `peerUser()` is the number of the user at the other end of a socket file. Another connection has `none`.
+- **`state()` says what waits to be read. It never waits, and it takes no byte.** `Quiet` is nothing yet, `Ready` is bytes, and `Gone` is the end: the other side closed or ended its writing, the connection failed, or this end is closed. A pool asks it before it uses a kept connection again.
+
+```
+if kept.state() != Quiet then
+  kept.close()
+```
 
 **Two tasks at one connection.** A `Conn` is a resource, so two branches of a `par` may not both use it. Take what each needs before the `par`: a reader for one, and the plain connection for the other.
 
@@ -299,6 +309,7 @@ pub codata PlainConn =
   .read(max: PositiveInt): Bytes
       | end | net: NetError
   .write(data: Bytes) | net: NetError
+  .state(): ConnState
   .shutdown()
   .peerUser(): Int | none
   .close()
