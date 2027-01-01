@@ -203,6 +203,16 @@ match conn
   None => ()
 ```
 
+Where the value has a name of a `use`, an arm may also take nothing and only read. The `use` then still closes the whole value. An arm that takes one part takes them all: it is an error to leave another resource that the pattern names.
+
+```
+use conn = find(a)
+match conn
+  Some(c) => print(c.id())
+  None => ()
+// conn is closed here
+```
+
 A `resource data` has no `close` of its own. A resource that needs its own cleanup, as one over a pointer of C, is a `resource codata` with a `.close()`.
 
 `use` closes the value only on the paths where it is still owned, so a function can open, prepare and return a resource safely.
