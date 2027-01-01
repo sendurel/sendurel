@@ -118,7 +118,8 @@ pub resource codata Archive =
 - `ar.read(name)` gives the bytes of an entry, checked against its size and its CRC-32. Of two entries with one name it is the later one.
 - `methods` are the ways of packing the archive may use, each a `Method` of `std/compress`. Stored entries are always read. An entry packed another way takes `bad` with `Unsupported`.
 - An entry packed with Zstandard is read when the list has `zstd.method`, of `std/compress`. The writers do not pack with it.
-- An entry encrypted the old way of zip (ZipCrypto) is read when `open` or `read` is given its `password`, as `zip.read(data, password: b"secret")`. A wrong password takes `bad` with `Corrupt`. That encryption is weak, and the writers do not make it. An entry encrypted with AES, an encrypted entry with no password, and an archive in several parts are `Unsupported`. `ar.fs()` reads with the password, and `zip.openFs` takes none.
+- An encrypted entry is read when `open` or `read` is given its `password`, as `zip.read(data, password: b"secret")`. AES of 128, 192 and 256 bits in the form of WinZip (AE-1 and AE-2) is read, and the old way of zip (ZipCrypto). A wrong password takes `bad` with `Corrupt`, and changed bytes of an AES entry with `Checksum`. An encrypted entry with no password is `Unsupported`. An AES entry is held whole while it is read, also by `ar.open`. An encrypted link has a target only when the password was given. `ar.fs()` reads with the password, and `zip.openFs` takes none.
+- `open` and `openFs` read a split archive: the path names the last part, `name.zip`, and `name.z01` and on stand beside it. A part that is not there takes `io`. `read` and `appending`, which have the bytes of one file only, take `bad` with `Unsupported` for it.
 
 ```
 use ar = zip.open(lib,
@@ -188,6 +189,32 @@ let data = zip.pack([
   ("a.txt", b"alpha"),
   ("dir/b.txt", b"beta")])
 ```
+
+## Encrypted and split archives
+
+```
+pub fn encryptedWriter(to: Writer,
+    password: Bytes,
+    level: Level = defaultLevel,
+    method: Method = flate.method)
+    : ZipWriter needs Entropy
+pub fn splitWriter(target: Path,
+    partSize: Int,
+    level: Level = defaultLevel,
+    method: Method = flate.method)
+    : ZipWriter | io: IoError needs Fs
+```
+
+```
+let z = zip.encryptedWriter(out, b"secret")
+z.add("a.txt", b"alpha")
+z.finish()
+```
+
+- `encryptedWriter` writes each file with AES-256 in the form of WinZip (AE-2). 7-Zip and WinZip read it, and the Explorer of Windows does not. Names, sizes and times are not hidden. A short password is found by trying. The old ZipCrypto is broken and is never written.
+- A file that `start` began is held in memory until it ends, since it is encrypted as a whole.
+- `splitWriter(path("b.zip"), 1000000)` writes `b.z01`, `b.z02` and on, and `b.zip` last. A part has at most `partSize` bytes, which is at least 65,536. A header or a record of the list is not cut in two, so a part may end a little early. An ending other than `.zip` is a `bug`.
+- A split archive is not encrypted.
 
 ## Adding to an archive
 
