@@ -580,6 +580,13 @@ fn sort(xs: ![Int]) = ...
 let header = &buf[0..16]   // reads
 let body   = &buf[16..]
 let win    = !buf[16..]    // stores
+
+// a vector: 16, 32 or 64 bytes of lanes
+let v: F32x4 = [1.0, 2.0, 3.0, 4.0]
+let w = v * 2 + F32x4.splat(0.5)
+let m = w.gt(v)          // Mask<F32, 4>
+let most = m.select(w, v)
+let n = U32x4.splat(7) +% [1, 2, 3, 4]
 sort(!nums[..n])           // the call says so
 // a list too: `&xs`, and `!xs` of a `var`
 var xs = [3, 1, 2]

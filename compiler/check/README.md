@@ -566,7 +566,7 @@ The page is that of the reference.
 | V02 | an expression in a type that has no value | [Compile time][ct] |
 | V03 | a value that does not fit the type of its parameter | [Compile time][ct] |
 | V04 | a `const` parameter of a type that holds no small values, or where none may stand | [Compile time][ct] |
-| V05 | an array literal with another length than its type | [Primitive types][prim] |
+| V05 | a literal of an array or a vector with another length than its type | [Primitive types][prim] |
 | V06 | a `const` parameter read in a default, which has no value of it | [Compile time][ct] |
 
 ### Bodies: B
@@ -641,6 +641,8 @@ The page is that of the reference.
 | B110 | a function marked `@cpu` where the program has not asked for the feature, or a marked `main` | [FFI][ffi] |
 | B150 | a block of assembly whose operands are not written as `input`, `output`, `inout`, `table` or `number`, or one of a type that no register holds | [FFI][ffi] |
 | B151 | a use in Sendurel of a routine of an `extern "none"` | [FFI][ffi] |
+| B160 | a `Simd` or a `Mask` whose lane is no number type, or whose size is not 16, 32 or 64 bytes | [Primitive types][prim] |
+| B161 | a lane, a cast or a container that does not fit the vector | [Primitive types][prim] |
 
 ### Compile time: D
 
