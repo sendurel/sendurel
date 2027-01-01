@@ -49,6 +49,10 @@ data SpecSt = (
   failed: Bool = false,
   // the body is only tried: no copy is asked
   probe: Bool = false,
+  // the types put in, each with the name of a given
+  // that the call wrote after it, as `Int by wrap`:
+  // a goal of the body asks with the name
+  named: List<Ty> = [],
 )
 
 /// The table without the copies: what the
@@ -222,15 +226,13 @@ fn plainTy(db: Db, t: Ty): Ty =
   match t
     YBy(i, n) => YBy(plainTy(db, i), n)
     YNamed(ref, _, _, _) =>
-      // `expand` takes a name after `by` off: such
-      // an alias stays
-      let x = if db.entries[ref].what == WAlias and not hasBy(t) then
-          expand(db, t)
-        else t
+      // a name in the alias stays too
+      let x = if db.entries[ref].what == WAlias then expandKeep(db, t) else t
       match x
         YNamed(r2, args, arrow, row) =>
           YNamed(r2, args.map(a => plainTy(db, a)), arrow, row)
         YTuple(items) => YTuple(items.map(a => plainTy(db, a)))
+        YBy(i, n) => YBy(plainTy(db, i), n)
         other => other
     YTuple(items) => YTuple(items.map(a => plainTy(db, a)))
     YBorrow(i) => YBorrow(plainTy(db, i))
@@ -270,6 +272,58 @@ fn bodyOfEntry(db: !Db, id: Int): Option<CBody> =
       if b.entry == id then return Some(b)
   None
 
+// The types of a call, each with the names of givens
+// that its goals have for it, or none. The checker drops
+// a name from the types of a call, since `Int by wrap` is
+// an `Int` at run time; only the goals keep it. `needs`
+// are the needs of the function that `givens` answer. The
+// types are right when they give the same givens again,
+// as the body of the copy asks by them.
+fn withNames(db: !Db, st: !SpecSt, names: List<Str>, tys: List<Ty>,
+             needs: List<Ty>, givens: List<CGiven>): Option<List<Ty>> =
+  var out = tys
+  for (i, n) in needs.indexed
+    if asGiven(!db, !st, subst(n, names, tys), givens[i]) then continue
+    keptNames(db, names, n, givens[i].goal, !out)
+  for (i, n) in needs.indexed
+    if not asGiven(!db, !st, subst(n, names, out), givens[i]) then return None
+  Some(out)
+
+// Whether a goal is answered as `g` is.
+fn asGiven(db: !Db, st: !SpecSt, goal: Ty, g: CGiven): Bool =
+  givenText(spFind(!db, !st, goal)) == givenText(g)
+
+// Reads a goal beside the need it stands for: at each
+// type variable, a type with a name in it is kept.
+fn keptNames(db: Db, names: List<Str>, need: Ty, goal: Ty, out: !List<Ty>) =
+  match need
+    YVar(v, _) =>
+      let i = names.indexOf(v) orelse return
+      let t = plainTy(db, goal)
+      if hasBy(t) then out[i] = t
+    YNamed(r1, xs, _, _) =>
+      match goal
+        YNamed(r2, ys, _, _) =>
+          if r1 != r2 or xs.size != ys.size then return
+          for (i, x) in xs.indexed
+            keptNames(db, names, x, ys[i], !out)
+        _ => ()
+    YTuple(xs) =>
+      match goal
+        YTuple(ys) =>
+          if xs.size != ys.size then return
+          for (i, x) in xs.indexed
+            keptNames(db, names, x, ys[i], !out)
+        _ => ()
+    _ => ()
+
+// The givens that answer a goal, by their entries: two
+// calls share a copy only when theirs are the same.
+fn givenText(g: CGiven): Str =
+  let own = if g.given >= 0 then "{g.given}" else g.how
+  if g.subs.isEmpty then own
+  else own + "(" + g.subs.map(givenText).join(" ") + ")"
+
 // The copy of a marked function for the types of
 // a call, made when it is first asked; -1 when
 // the function is not marked, a type or a given
@@ -284,7 +338,6 @@ fn copyFor(db: !Db, st: !SpecSt, ref: Int, tys: List<Ty>,
     if not v.rest then names .= push(v.name)
   if names.size != tys.size then return -1
   var key = "{ref}"
-  var long = ""
   for t in tys
     if not closedTy(t) then return -1
     let x = plainTy(db, t)
@@ -292,17 +345,19 @@ fn copyFor(db: !Db, st: !SpecSt, ref: Int, tys: List<Ty>,
     // type each time would have no last copy
     if tyDepth(x) > maxDepth then return -1
     key = key + "|" + tyText(db, x, true, true)
-    long = long + (if long == "" then "" else ", ") + copyText(db, x)
-  if db.specs.has(key) then
-    let id = db.specs.get(key) orelse -1
-    if id >= 0 and not st.asks.has(id) then st.asks .= push(id)
-    return id
   var gs: List<CGiven> = []
   for g in givens
     if isEffectGiven(db, g) then continue
     // another call may know it: nothing is kept
     if not knownGiven(db, g) then return -1
+    // `Int by wrap` is the type `Int` with givens of
+    // its own, so with a copy of its own
+    key = key + "|given " + givenText(g)
     gs .= push(g)
+  if db.specs.has(key) then
+    let id = db.specs.get(key) orelse -1
+    if id >= 0 and not st.asks.has(id) then st.asks .= push(id)
+    return id
   let body = match bodyOfEntry(!db, ref)
     Some(b) => b
     None =>
@@ -312,16 +367,25 @@ fn copyFor(db: !Db, st: !SpecSt, ref: Int, tys: List<Ty>,
   // what the checker worked out for it is known
   let all = e.row.needs + (db.worked.get(ref) orelse [])
   var effects: List<Ty> = []
-  var plain = 0
+  var needs: List<Ty> = []
   for n in all
     if effectNeed(db, n) then effects .= push(subst(n, names, tys))
-    else plain += 1
-  if plain != gs.size then
+    else needs .= push(n)
+  if needs.size != gs.size then
     db.specs = db.specs with [key: -1]
     return -1
+  let named = match withNames(!db, !st, names, tys, needs, gs)
+    Some(ts) => ts
+    None =>
+      db.specs = db.specs with [key: -1]
+      return -1
+  // each type with its module: the name must not
+  // depend on which other copies a build has made
+  let text = named.map(t => copyText(db, plainTy(db, t))).join(", ")
   // tried first: each given of the body must have an
   // answer for the types
-  var p = SpecSt(st.bx, names, tys, all, gs, e.file, probe: true)
+  var p = SpecSt(st.bx, names, tys, all, gs, e.file, probe: true,
+    named: named)
   let _ = spBody(!db, !p, body)
   st.bx = p.bx
   if p.failed then
@@ -329,9 +393,6 @@ fn copyFor(db: !Db, st: !SpecSt, ref: Int, tys: List<Ty>,
     return -1
   let id = db.entries.size
   if db.specFrom < 0 then db.specFrom = id
-  // each type with its module: the name must not
-  // depend on which other copies a build has made
-  let text = long
   var ps: List<PInfo> = []
   for q in e.params
     ps .= push(q with (ty: subst(q.ty, names, tys)))
@@ -353,7 +414,7 @@ fn copyFor(db: !Db, st: !SpecSt, ref: Int, tys: List<Ty>,
     db.xexits = db.xexits with [id: db.xexits.get(ref) orelse []]
   if db.xneeds.has(ref) then
     db.xneeds = db.xneeds with [id: db.xneeds.get(ref) orelse []]
-  var s2 = SpecSt(p.bx, names, tys, all, gs, e.file)
+  var s2 = SpecSt(p.bx, names, tys, all, gs, e.file, named: named)
   let made = spBody(!db, !s2, body)
   st.bx = s2.bx
   db.specBodies = db.specBodies with [id: SpecBody(id,
@@ -365,6 +426,11 @@ fn copyFor(db: !Db, st: !SpecSt, ref: Int, tys: List<Ty>,
 
 fn spTy(st: SpecSt, t: Ty): Ty =
   if st.names.isEmpty then t else subst(t, st.names, st.tys)
+
+// A goal of the body, with the names that the call
+// wrote after its types.
+fn spGoal(st: SpecSt, t: Ty): Ty =
+  if st.names.isEmpty then t else subst(t, st.names, st.named)
 
 fn spTys(st: SpecSt, ts: List<Ty>): List<Ty> =
   if st.names.isEmpty then return ts
@@ -380,6 +446,12 @@ fn spRow(st: SpecSt, r: YRow): YRow =
 // types are all known: what a need of the function
 // brings, as `Eq<Int>` for `needs Ord<T>`.
 fn spSolve(db: !Db, st: !SpecSt, goal: Ty): CGiven =
+  let r = spFind(!db, !st, goal)
+  if not knownGiven(db, r) then st.failed = true
+  r
+
+// The same, where no answer is no failure.
+fn spFind(db: !Db, st: !SpecSt, goal: Ty): CGiven =
   let bx = match st.bx
     Some(b) => b
     None =>
@@ -389,14 +461,12 @@ fn spSolve(db: !Db, st: !SpecSt, goal: Ty): CGiven =
       b
   let fi = if st.fi < 0 then 0 else st.fi
   var ev = newEnv(fi, bx.db.files[fi].module, [:], [:])
-  let r = solveGoal(bx, !ev, goal, 0, false, 0)
-  if not knownGiven(db, r) then st.failed = true
-  r
+  solveGoal(bx, !ev, goal, 0, false, 0)
 
 // A given of the body, for the types of the copy.
 fn spGiven(db: !Db, st: !SpecSt, g: CGiven): CGiven =
   if st.names.isEmpty then return g
-  let goal = spTy(st, g.goal)
+  let goal = spGoal(st, g.goal)
   if g.given >= 0 or g.how == "built in" then
     var subs: List<CGiven> = []
     for s in g.subs
