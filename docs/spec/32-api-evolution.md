@@ -23,9 +23,19 @@ match e        // another package
   _ => giveUp()
 ```
 
+- **A function stays open to new failures through the type its exit carries.** A public signature lists every exit, and a new exit breaks each caller that does not handle it. A new case of the `open data` that an exit carries changes no signature.
+
+```
+// a later release adds a case, and
+// `find` above stays as it is
+pub open data DbError =
+  | Timeout | Conflict | Locked
+```
+
+- A caller that passes `fail` on, or handles it without looking inside, writes nothing for the new case. One that looks inside has the default branch.
 - The same holds where a pattern must not fail: a `let` on the only case of an `open data` of another package needs an `orelse`.
 
-**An open record** may get fields, and never a case. So another package reads it by the names of its fields, and its pattern ends in `..`, which stands for the fields to come.
+**An open record** may get fields, and never a case. It is written as a record, `pub open data P = (x: Int)`. Written with a case of its own name, `pub open data P = | P(x: Int)`, the type may get cases instead, and is read as any open type. So another package reads it by the names of its fields, and its pattern ends in `..`, which stands for the fields to come.
 
 ```
 // report/src/report/report.sndl
@@ -59,8 +69,35 @@ pub effect Log =
 ```
 
 - Adding a field to a public record that is not open is a breaking change: a pattern by place in another package stops compiling. A new last field with a default on an open record breaks no pattern and no call that builds it.
+- The fields of a case are fixed, on an open type too: a pattern in another package reads them by place. A new field in a case is a breaking change, also with a default. A case that is to grow holds one field, an open record.
 - A new field can still meet a function of that name that another module wrote for the record, which is an error at that function. Its author gives the function another name.
+- A new operation or a new given can meet a name in the same way: a bare call in another module may then fit two effects, or two interfaces of one type may offer the name. It is an error at that call, which its author writes in the full form. None of these clashes makes the addition a breaking change.
 - Adding a given with a type variable to a published interface is a breaking change, because it can overlap a given of another package.
+
+**What breaks a caller in another package,** and what does not:
+
+| Change | Breaks |
+| --- | --- |
+| A public name gone or renamed | yes |
+| A parameter, a result or a field changed | yes |
+| A new exit, or an exit with another type | yes |
+| An exit gone | yes |
+| A new `needs` | yes |
+| A new case of a type that is not open | yes |
+| A case gone or changed | yes |
+| `open` put on a type that callers use | yes |
+| A new operation with no default body | yes |
+| A new public name | no |
+| A new parameter with a default | no |
+| A need gone | no |
+| A new case of an `open data` | no |
+| A new last field with a default, on an open record | no |
+| A new operation with a default body | no |
+| `open` taken off a type | no |
+
+- An exit that is gone breaks a caller that handles it: an `on` clause for an exit the call cannot take is a compile error.
+- Putting `open` on a type breaks each `match` that names every case. So a library marks a type before its first release, or when it breaks its callers anyway.
+- Taking `open` off leaves a default branch that is never reached, which is a warning.
 
 **`@obsolete`** marks a declaration that should no longer be used. Every use of it is reported with the message, and the declaration keeps working.
 
