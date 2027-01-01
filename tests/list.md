@@ -467,6 +467,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
 | T-1625 | `match_of_use.sndl` | A pattern on a name of a `use`: the part that an arm takes is closed once, and where the arm only reads, the `use` closes the whole |
 | T-1624 | `moved_in_block.sndl` | A resource of a `use` that moves inside a branch of `par` or `race`, or inside the block of `supervise` or `scope`, is closed once |
+| T-1622 | `moved_operand.sndl` | A resource that is moved into a call, a tuple, a list, a map, a field or a change is closed when a later part leaves by an exit, a bug or a cancel |
 | T-077 | `object_var.sndl` | A counter object that captures a var |
 | T-772 | `owned_provider.sndl` | A provider of the type `resource E` owns the resources its clauses capture. `with` takes it over and closes it after the lines it covers, on every way out: the end, an exit, a `return`, a bug and a cancel. A plain provider fits where one is expected |
 | T-775 | `owned_provider_values.sndl` | A `resource Db` as a value like others: in a list, an `Option`, a field, a loop, with a plain provider in its place, and one that owns another |
