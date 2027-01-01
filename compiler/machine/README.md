@@ -310,6 +310,57 @@ The scan:
   through `xmm0`. A move of two `xmm`
   registers is `movapd`. A float used in
   another way is a general word.
+- A vector of 16 bytes is one location of the
+  class `xmm` in the same way (`MFn.vecs`,
+  `LocIds.vec`), moved with `movdqa` and
+  `movdqu`. In the frame its two words stand one
+  after the other at a multiple of 16 bytes. A
+  read of one word of a vector that is in a
+  register goes through `xmm7`. An instruction
+  that writes a part of it keeps it in the
+  frame.
+
+## Vectors
+
+The operations of core on a `Simd` or a `Mask`
+are code over the lanes. For x86-64,
+`vectors.sndl` turns a call of one into an
+operation of the machine, where the form says
+the type of the lanes and their number and the
+vector has 16 bytes:
+
+```
+$s3 = simd "wrapAdd U32" a, b
+```
+
+`vecops.sndl` writes the instructions of SSE2
+for it, which every x86-64 processor has. The
+vectors come into `xmm0` and the registers after
+it, and the result is in `xmm0`, or in `rax`
+when it is no vector.
+
+- The givens and descriptors made only for the
+  call go.
+- A vector of lanes known at the build, such as
+  `splat(7)` or a literal, is read-only data.
+- `load`, `loadLe` and `store` compare the place
+  with the size once, and move 16 bytes. Lanes
+  outside the items call `rtLanesBad`, which
+  raises core's bug and does not return.
+- At a call, and in an object, a vector is two
+  words.
+
+These stay code over the lanes: vectors of 32
+and 64 bytes, `floor` to `truncate`,
+`countOnes`, `minLane`, `maxLane`, `pick`,
+`lookup16`, `mulAdd`, `loadBe`, `loadPadded`,
+`loadStep`, `storePart`, a `store` to a list, a
+mask made from bits or a count, `v with [i: x]`,
+a lane by a number that is a value, a shift of
+bytes by one, saturating operations on lanes of
+4 and 8 bytes, and conversions other than `I32`
+to `F32` and back. So do all on ARM64, and with
+`--no-passes`.
 
 ## Functions in assembly
 
@@ -667,6 +718,8 @@ and copied as nothing.
   read out of a variable and only looked at, and
   `unmade.sndl` the givens of core made only to
   call a function that reads nothing of them.
+  For x86-64 `vectors.sndl` runs before these two
+  (see "Vectors").
 - A `for` over a value of a type variable is a
   generator of `each` of its given of `Seq`.
   When the runtime supplies the given, the loop
