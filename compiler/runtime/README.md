@@ -73,6 +73,8 @@ All are in `src/runtime/`.
 | `seq.sndl` | `Seq`, `Eq`, `Ord`, `Show`, hashes |
 | `signals.sndl` | signals read from a list |
 | `tables.sndl` | the tables of numbers of the assembly |
+| `testlimit.sndl` | the time limit of a test |
+| `testsplit.sndl` | tests that several processes share |
 | `text.sndl` | text and how values are shown |
 | `thread.sndl` | threads, and probes used by tests |
 | `timer.sndl` | timers and `sleep` |
@@ -119,6 +121,7 @@ place of `SNDL_`, and that name wins.
 | `SNDL_POISON` | set: fill freed blocks, to catch late use |
 | `SNDL_LIVE` | set: print how many objects were not freed |
 | `SNDL_LIVE_BLOCKS` | set: name test blocks that left objects |
+| `SNDL_TEST_MARK`, `SNDL_TEST_RESUME`, `SNDL_TEST_SPLIT` | what `sndl test` says to a runner (`testlimit.sndl`, `testsplit.sndl`) |
 
 ## Windows
 
