@@ -17,7 +17,11 @@ trap 'rm -rf "$W"' EXIT
 curl -fsSL --retry 5 -o "$W/$ZIP" \
   "https://sqlite.org/2026/$ZIP"
 unzip -p "$W/$ZIP" '*/sqlite3.c' > "$W/sqlite3.c"
-GOT=$(sha256sum "$W/sqlite3.c" | cut -d' ' -f1)
+if command -v sha256sum > /dev/null; then
+  GOT=$(sha256sum "$W/sqlite3.c" | cut -d' ' -f1)
+else
+  GOT=$(shasum -a 256 "$W/sqlite3.c" | cut -d' ' -f1)
+fi
 if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then
   echo "prepare: sqlite3.c of $ZIP has the" \
     "sha256 $GOT, not $WANT" >&2

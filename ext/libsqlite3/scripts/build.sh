@@ -11,10 +11,18 @@
 # archiver. scripts/prepare.sh fetches sqlite3.c.
 # README.md says what the switches do.
 set -eu
-cd "$(dirname "$0")/.."
 : "${S:?S names the folder with sqlite3.c}"
+S=$(cd "$S" && pwd)
+cd "$(dirname "$0")/.."
+sum() {
+  if command -v sha256sum > /dev/null; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
 SQLITE3_SHA256=d16663a4682aed21b2e595c68d94758b94c1efba655636093cf18f12b4c1df5a
-GOT=$(sha256sum "$S/sqlite3.c" | cut -d' ' -f1)
+GOT=$(sum "$S/sqlite3.c")
 if [ "$GOT" != "$SQLITE3_SHA256" ]; then
   echo "build: $S/sqlite3.c is not SQLite 3.55.0" >&2
   exit 1
