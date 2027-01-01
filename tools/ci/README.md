@@ -2,6 +2,8 @@
 
 The workflow is `.github/workflows/ci.yml`. Here are the scripts it calls. A guard on its jobs keeps it to `sendurel/sendurel`, so a fork runs nothing.
 
+A second workflow, `libraries.yml`, builds and publishes the libraries of the native packages. [The built libraries of native packages](../../docs/toolchain/09-built-libraries.md) has its rule, and `libraries.py` fetches the files.
+
 ## The jobs
 
 | Job | Where | What |
