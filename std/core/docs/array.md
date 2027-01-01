@@ -46,7 +46,7 @@ pub fn swapAt<unique T>(a: ![T],
 - `sort` puts the elements in order, in place. It takes what the `sort` of a [list](list.md) takes, and is stable too. It works in a copy, so an exit of `less` leaves the slice as it was.
 - `copyFrom` copies `src` to the start of `a`. A `src` longer than `a` is a `bug`.
 - `split` gives two slices that do not overlap, and both store. `at` outside the array is a `bug`.
-- `ptr` is for foreign code, and is used inside `unsafe`. The array lives to the end of the scope of its binding, so the address is good until then.
+- `ptr` is for foreign code, and is used inside `unsafe`. The items are numbers, `Bool`, `Char` or `Ptr`: an array holds no other item as C does. The array lives to the end of the scope of its binding, so the address is good until then.
 - `load` and `store` read and write the value at an address, inside `unsafe`. The type is a number, a `Bool`, a `Char` or a pointer. The package needs the grant `unsafe`.
 - `b.toArray` gives an array with a copy of a `Bytes`. It is in [bytes](bytes.md).
 - `Bytes.fromPtr` copies `n` bytes from an address into a new `Bytes`. An `n` below zero is a `bug`.
