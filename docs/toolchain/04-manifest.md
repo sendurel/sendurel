@@ -546,7 +546,7 @@ signReturns = false
 | `link` | `self-contained`, `system` | A program that needs nothing installed, or one over the system's libraries |
 | `signReturns` | `true`, `false` | Whether functions sign the return addresses they put on the stack |
 | `shadowStack` | `true`, `false` | Whether the program asks the system for a shadow stack |
-| `symbols` | `true`, `false` | Whether the program's file holds the names of its functions |
+| `symbols` | `true`, `false` | Whether the program's file holds the names of its functions and the data for a debugger |
 | `maxStack` | a size, as `"256 MB"` | How much the stack may hold |
 
 `self-contained` is the default. Builds and targets, "Executables and the system interface", has what each means.
@@ -555,7 +555,7 @@ signReturns = false
 
 **`shadowStack`** is `true` when absent. It is for Linux and Windows on x64, where the processor can keep the return addresses a second time. With `false` a program for Linux does not ask the kernel for one, and a program for Windows is not marked as one that works with them. A program needs that when a library of C it links leaves frames in its own way, since a shadow stack stops such a program: one that switches stacks by itself, or calls `longjmp` of a C library that does not know shadow stacks. A return address that was overwritten is then not caught. [Native code](../internals/06-native-code.md), "The marks of the program", has the rest.
 
-**`symbols`** is `true` when absent. With `false` the file of a program for Linux or macOS has no table of the names of its functions and data, which makes it smaller. A program for Windows never has that table.
+**`symbols`** is `true` when absent. With `false` the file of a program for Linux or macOS has no table of the names of its functions and data, and no lines and frames for a debugger, which makes it smaller. `sndl build --strip` does the same for one build. A program for Windows never has that table.
 
 - The program runs the same. The trace of a bug names functions, files and lines from tables of the program's own, which stay.
 - A debugger, a profiler and `nm` show addresses where they showed names.
