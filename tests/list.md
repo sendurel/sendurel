@@ -423,6 +423,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1268 | `literal_beside.sndl` | A literal takes the type of what stands beside it |
 | T-900 | `literal_beside_two_givens.sndl` | A number literal beside an operator whose type has two givens A type that is multiplied by itself and by a number takes a literal as the number |
 | T-296 | `literal_text.sndl` | Escapes, insertions and the forms of a text over several lines |
+| T-2801 | `mask_low_half.sndl` | The low 32 bits of a word, taken with `&` The mask gives the same bits for every value, and the value itself stays as it was |
 | T-299 | `number_forms.sndl` | How numbers are written, shown and converted |
 | T-1018 | `number_in_branch.sndl` | A number in a branch takes the type the place asks for |
 | T-031 | `ranges.sndl` | A..b and a..=b, and a range that is empty |
