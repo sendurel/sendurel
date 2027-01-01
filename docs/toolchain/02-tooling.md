@@ -70,7 +70,7 @@ The first `sndl eval` on a machine keeps the core library ready in the cache: it
 
 - `check`, `build`, `test` and `clean` work on one package or on a whole workspace. `run` and `eval` take one package, and `add` works on the package of the working folder.
 - The exit codes are the same for every command, for build pipelines and for agents.
-- `check`, `build`, `fmt`, `pack`, `config` and `version` take `--json`. "Results as JSON" says what they write.
+- `check`, `build`, `fmt`, `pack`, `remove`, `config` and `version` take `--json`. "Results as JSON" says what they write.
 - `check` of a package reads its `tests/` too, as `test` does.
 - An option that a command does not take, one with no value, and one word more than it takes are wrong use, and nothing is done. For an option it does not have, the message names the one that is close to it, or lists those it takes.
 - A message has the form `file:line:col: text [code]`. A line below it that starts with two spaces belongs to it. It gives another place, as `first declared here  file:line:col`, or a step of a chain of calls.
@@ -112,6 +112,7 @@ $ sndl check --json
 | `build` | `target`, `ok`, `messages`, and `program` and `notices` when they are made |
 | `fmt` | `changed`, `failed`: lists of files |
 | `pack` | `archive`, `hash`, `effects`, `grants` |
+| `remove` | `file`, `removed`, and `imported`: each import that is left, with `package`, `file` and `line` |
 | `config` | a field for each key, with `value` and `source` |
 | `version` | `version`, `commit`, `target` |
 
@@ -288,6 +289,23 @@ sndl add ext/events
 - `--allow` and `--grant` take names joined by commas. `--version` writes a `version` beside the rest. `--dev` writes under `[dev-dependencies]`.
 - For a package that has a line, it changes what the command names and keeps the rest.
 - It allows no effect by itself. A build names the effects a package needs and the line does not allow.
+
+**Removing a dependency**
+
+```
+sndl remove acme/csv
+sndl remove acme/csv acme/money
+sndl remove acme/csv --file count.sndl
+```
+
+`sndl remove` takes the line of a package out of the `package.toml` of the working folder, under `[dependencies]` or `[dev-dependencies]`, and prints `removed` with its name. It finds the packages that are left and updates the lockfile.
+
+- It takes several names. Each must have a line, or nothing changes: the message names the lines the file has.
+- The comments above the line go with it. The rest of the file stays as it is, and so does a table that is left empty.
+- The lockfile loses the package, and each package that only it asked for. A package that another line or another member of the workspace still asks for stays.
+- A file that still imports the package is named on standard error, as `src/app/main.sndl:3`, and so is an entry of `[imports]`. The line is taken out all the same, and the next check says what is missing.
+- A line written as a table of its own, `[dependencies."acme/csv"]`, is not changed: the command says so, and the file is edited by hand.
+- `--file` takes the line out of the `//:` lines of a program file. `--offline` fetches no package.
 
 **Sources from git** are in the cache, under `git/`: a folder for each repository, and in it one for each commit. They are not counted in `cache.max-size` and not removed by a build. `--no-cache` still uses them.
 
