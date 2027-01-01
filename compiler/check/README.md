@@ -556,6 +556,7 @@ The page is that of the reference.
 | R55 | the item of a `Set` or the key of a `Map`, in a declaration, that has no `Ord` | [Givens][giv] |
 | R66 | `@finish` on a type that is no resource, or a data type that holds a value that must be finished and is not marked | [Resources][res] |
 | R116 | a `pub import` with no names or with `*`, or of a name that the module declares or passes on already | [Modules and imports][mod] |
+| R117 | a law with the name of an operation of its interface, with an in-out parameter, or with a default for one | [Givens][giv] |
 
 ### Values in types: V
 
@@ -1038,6 +1039,10 @@ other rules read it as any function.
 ```
 law spoken(x: T) = says(x)  // X19
 ```
+
+The function has the needs of the interface, and
+`Eq` besides where the law compares with `==`
+(dneeds.sndl). Any other given it lacks is B06.
 
 X20: no `use`, `defer`, `par` or `scope` may be
 pending where a `@multishot` operation is
