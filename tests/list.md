@@ -1156,6 +1156,7 @@ Each breaks one rule, which its text names.
 | T-1174 | `dot_function_count.sndl` | A dot function where two parameters are expected |
 | T-225 | `dropped_value.sndl` | A call whose value is dropped without `let _ =` |
 | T-1708 | `each_walked_twice.sndl` | A value with an `Each` is walked twice |
+| T-3443 | `effect_call_no_fallback/` | A match on a call of another package's effect that has no fallback |
 | T-232 | `effect_not_in_needs.sndl` | A public function that uses an effect its `needs` clause does not list |
 | T-1175 | `effect_unique.sndl` | An effect is never marked `unique` |
 | T-524 | `effect_value_no_needs.sndl` | The name of an effect read as a value needs the effect |

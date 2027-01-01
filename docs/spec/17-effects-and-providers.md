@@ -387,7 +387,7 @@ let no = replyExit(Db.find,
 
 **`Effect<E>` is a given the compiler writes for each effect.** A function generic in an effect needs it, as one generic in a type needs `Show<T>`. Nothing about the effect is looked up while the program runs. `mock<Int>()` is a compile error: `Int` is no effect.
 
-**A call matches by its data form.** A `match` on a `Call<E>` has a case for each operation, written in the data form. It covers every operation, or ends in `_`.
+**A call matches by its data form.** A `match` on a `Call<E>` has a case for each operation, written in the data form. It covers every operation, or ends in `_`. For an effect of another package it always ends in `_`, since that effect may get an operation.
 
 ```
 match c
