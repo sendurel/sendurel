@@ -1,0 +1,337 @@
+// compiler/build/src/build/files.sndl
+// The files a build copies beside a program, as
+// the key `files` says: that of `[app]` in the
+// manifest of the program, and that of `[library]`
+// in the manifest of each library in it, under
+// the folder the app gives that library.
+//
+// The files of an app land in the folder of the
+// program itself. A build copies what is newer or
+// absent, and removes a file it copied before that
+// left the list. What it copied is kept in the
+// cache, a path on each line, under the hash of the
+// program's path: `files/<hash>`.
+
+import std/fs
+import std/fs { Fs, path }
+import sndl/check
+import sndl/form { FModule }
+import sndl/manifest
+import sndl/manifest { FileEntry, Kind }
+
+/// A file to copy: where it is, and its path
+/// under the folder of the program.
+pub data Copy = (from: Str, to: Str)
+
+/// What a build copies beside a program.
+/// - `copies`: the files, by `to`, each once;
+/// - `places`: the folder of each library's files
+///   under the folder of the program, for the
+///   program to know: a line for each, the name
+///   of the package, a tab and the folder;
+/// - `libs`: the libraries with files, each with
+///   its folder on this machine;
+/// - `warnings`: what is odd and stops nothing.
+pub data FilesPlan = (
+  copies: List<Copy> = [],
+  places: Str = "",
+  libs: List<(Str, Str)> = [],
+  warnings: List<Str> = [],
+)
+
+/// The folder of each package with a module among
+/// `mods`, by its name: the nearest one above a
+/// file of it with a manifest. A module that a test
+/// file imports from its own package has no name of
+/// a package: that of the manifest is taken.
+pub fn packageRoots(mods: List<FModule>, at: Places): Map<Str, Str>
+    needs Fs =
+  var roots: Map<Str, Str> = [:]
+  for m in mods
+    if roots.has(m.pkg) then continue
+    let root = packageRoot(placed(at, m.path)) orelse continue
+    let name = if m.pkg != "" then m.pkg else
+      let own = manifestOf(root).get orelse continue
+      own.package.name
+    if not roots.has(name) then roots = roots with [name: root]
+  roots
+
+/// The libraries among `roots`, packages by their
+/// folders, that have files to copy for the target.
+pub fn librariesWithFiles(roots: Map<Str, Str>, t: Target)
+    : List<(Str, Str)> needs Fs =
+  var out: List<(Str, Str)> = []
+  for name in roots.keys.sort
+    let dir = roots.get(name) orelse continue
+    if not libraryFiles(dir, name, t).isEmpty then out .= push((name, dir))
+  out
+
+// The entries of `[library]` in the manifest of
+// the folder `dir`, for a target; none when the
+// manifest there is not that of the package `name`.
+fn libraryFiles(dir: Str, name: Str, t: Target): List<FileEntry>
+    needs Fs =
+  let b = fs.readBytes(path(dir + "/package.toml")) on io(_) => return []
+  let text = b.decode orelse return []
+  let m = manifest.parse(text) on bad(_) => return []
+  if m.package.name != name then return []
+  manifest.libraryFilesFor(m, t.os.lower, t.arch.lower)
+
+/// What a build with the options `o` copies, with
+/// the libraries `libs` in the program. `taken`
+/// has the names in the folder of the program that
+/// the build writes itself.
+///
+/// An app says where the files of each library
+/// land, or that they are left out; a library
+/// with no such entry stops the build. A program
+/// with no manifest of an app, as the runner of a
+/// library's tests, gives each library the folder
+/// `files/` and its name.
+///
+/// @exit(bad) A file is not there, two files have
+///   one place, or an entry is missing.
+pub fn filesPlan(o: Options, libs: List<(Str, Str)>, taken: List<Str>)
+    : FilesPlan | bad: Failure needs Fs =
+  var errors: List<Str> = []
+  var warnings: List<Str> = []
+  var found: List<Copy> = []
+  var places: List<Str> = []
+  let file = check.manifestFileOf(o.input)
+  let own = manifestOf(o.input)
+  var entries: List<FileEntry> = []
+  var isApp = false
+  match own
+    Some(m) =>
+      if m.package.kind == App then
+        isApp = true
+        match m.app
+          Some(a) => entries = manifest.filesFor(a, o.target.os.lower,
+            o.target.arch.lower)
+          None => ()
+    None => ()
+  let root = if parentOf(file) == "" then "." else parentOf(file)
+  resolve(root, entries.filter(e => e.package == ""), "", file, !found,
+    !errors, !warnings)
+  for (name, dir) in libs
+    var to = "files/" + name
+    if isApp then
+      let e = entries.filter(x => x.package == name)
+      if e.isEmpty then
+        errors .= push("{file}: the library `{name}` has files to copy, and "
+          + "`files` of `[app]` does not say where: add "
+          + "`\{ package = \"{name}\", to = \"{to}\" }` with a folder of "
+          + "your choice, or `\{ package = \"{name}\", skip = true }` to "
+          + "leave them out")
+        continue
+      if e[0].skip then continue
+      to = e[0].to
+    places .= push(name + "\t" + to)
+    resolve(dir, libraryFiles(dir, name, o.target), to, dir + "/package.toml",
+      !found, !errors, !warnings)
+  for e in entries
+    if e.package != "" and not libs.any(l => l.0 == e.package) then
+      warnings .= push("{file}: `files` has an entry for `{e.package}`, "
+        + "which is no library of the program with files to copy")
+  let copies = distinct(found, taken, o.target.os != "Linux", !errors)
+  if not errors.isEmpty then
+    exit bad(Failure(errors, "{errors.size} messages about the files to "
+      + "copy"))
+  FilesPlan(copies, places.map(p => p + "\n").join(""), libs, warnings)
+
+// The files of the entries `es` of the package in
+// `root`, each with its place under `under`, a
+// folder under that of the program or "". `file`
+// is the manifest, for the messages.
+fn resolve(root: Str, es: List<FileEntry>, under: Str, file: Str,
+           found: !List<Copy>, errors: !List<Str>, warnings: !List<Str>)
+    needs Fs =
+  for e in es
+    if manifest.isPattern(e.from) then
+      let start = manifest.fixedStart(e.from)
+      let names = e.from.split("/").drop(
+        if start == "" then 0 else start.split("/").size)
+      var n = 0
+      for rel in filesUnder(joinedPath(root, start), "", true, file,
+          !warnings)
+        if not fits(names, 0, rel.split("/"), 0) then continue
+        found .= push(Copy(joinedPath(joinedPath(root, start), rel),
+          joinedPath(joinedPath(under, e.to), rel)))
+        n += 1
+      if n == 0 then
+        warnings .= push("{file}: the pattern `{e.from}` of `files` finds "
+          + "no file")
+      continue
+    let p = joinedPath(root, e.from)
+    let i = linkInfo(path(p)) on io(_) =>
+      errors .= push("{file}: `{e.from}` of `files` is not there")
+      continue
+    let to = joinedPath(under, e.to)
+    match i.kind
+      Regular => found .= push(Copy(p, to))
+      Directory =>
+        for rel in filesUnder(p, "", false, file, !warnings)
+          found .= push(Copy(joinedPath(p, rel), joinedPath(to, rel)))
+      _ =>
+        errors .= push("{file}: `{e.from}` of `files` is a link or no "
+          + "file; a build copies files and folders")
+
+// The files under a folder, each by its path from
+// it, in order. A link is not followed and not
+// copied. With `pattern` a folder whose name starts
+// with a dot is not entered, as a pattern takes
+// such a name only where it writes the dot, and
+// the patterns of `files` find by their last names.
+fn filesUnder(dir: Str, rel: Str, pattern: Bool, file: Str,
+              warnings: !List<Str>): List<Str> needs Fs =
+  let here = joinedPath(dir, rel)
+  let entries = list(path(here)) on io(_) => return []
+  var out: List<Str> = []
+  for name in entries.map(p => fs.name(p)).sort
+    let r = joinedPath(rel, name)
+    let i = linkInfo(path(joinedPath(dir, r))) on io(_) => continue
+    match i.kind
+      Regular => out .= push(r)
+      Directory =>
+        out = out + filesUnder(dir, r, pattern, file, !warnings)
+      _ =>
+        if not pattern then
+          warnings .= push("{file}: `{joinedPath(dir, r)}` is a link or no "
+            + "file, and is not copied")
+  out
+
+/// Whether the names of a path from `ni` on fit the
+/// names of a pattern from `pi` on. `**` as a whole
+/// name is any number of names; in a name, `*` is
+/// any run of characters and `?` is one. A name
+/// that starts with a dot fits only a name of the
+/// pattern that writes the dot.
+pub fn fits(ps: List<Str>, pi: Int, ns: List<Str>, ni: Int): Bool =
+  if pi == ps.size then return ni == ns.size
+  if ps[pi] == "**" then
+    var k = ni
+    loop
+      if fits(ps, pi + 1, ns, k) then return true
+      if k >= ns.size or ns[k].startsWith(".") then return false
+      k += 1
+  if ni == ns.size then return false
+  if ns[ni].startsWith(".") and not ps[pi].startsWith(".") then return false
+  nameFits(ps[pi].chars.toList, 0, ns[ni].chars.toList, 0)
+    and fits(ps, pi + 1, ns, ni + 1)
+
+fn nameFits(p: List<Char>, pi: Int, n: List<Char>, ni: Int): Bool =
+  if pi == p.size then return ni == n.size
+  if p[pi] == '*' then
+    var k = ni
+    while k <= n.size
+      if nameFits(p, pi + 1, n, k) then return true
+      k += 1
+    return false
+  if ni == n.size then return false
+  (p[pi] == '?' or p[pi] == n[ni]) and nameFits(p, pi + 1, n, ni + 1)
+
+// The files found, each place once, in order.
+// Two files with one place are an error, and so
+// are a place that the build writes itself and a
+// place that is a folder of another. Where the
+// system takes `A` and `a` for one name, `fold`,
+// they are one place.
+fn distinct(found: List<Copy>, taken: List<Str>, fold: Bool,
+            errors: !List<Str>): List<Copy> =
+  var by: Map<Str, Copy> = [:]
+  var dirs: Map<Str, Str> = [:]
+  let own = taken.map(t => if fold then t.lower else t)
+  for c in found
+    let k = if fold then c.to.lower else c.to
+    if own.has(k) then
+      errors .= push("`{c.from}` would land at `{c.to}`, a file that the "
+        + "build writes beside the program")
+      continue
+    if by.has(k) then
+      let o = by.get(k) orelse c
+      if o.from != c.from then
+        errors .= push("`{o.from}` and `{c.from}` would both land at "
+          + "`{c.to}`")
+    else by = by with [k: c]
+    var d = parentOf(k)
+    while d != ""
+      if not dirs.has(d) then dirs = dirs with [d: c.to]
+      d = parentOf(d)
+  for k in by.keys
+    if not dirs.has(k) then continue
+    let c = by.get(k) orelse continue
+    let inside = dirs.get(k) orelse continue
+    errors .= push("`{c.from}` would land at `{c.to}`, which is a "
+      + "folder for `{inside}`")
+  by.keys.sort.map(k => by.get(k) orelse Copy("", ""))
+    .filter(c => c.to != "")
+
+/// Copies the files of a plan beside the program of
+/// the options: each that is not there, or is older
+/// than its source. A file that an earlier build
+/// copied there and that the plan no longer has is
+/// removed, with a folder that it leaves empty.
+/// Gives how many it copied and removed.
+///
+/// @exit(bad) A file cannot be read or written.
+pub fn putFiles(o: Options, plan: FilesPlan): (Int, Int) | bad: Failure
+    needs Fs, Clock =
+  let dir = parentOf(o.output)
+  var copied = 0
+  for c in plan.copies
+    let to = joinedPath(dir, c.to)
+    let src = info(path(c.from)) on io(_) =>
+      exit bad(Failure([], "{c.from}: the file cannot be read"))
+    if exists(path(to)) then
+      let there = info(path(to)) on io(_) =>
+        exit bad(Failure([], "{to}: the file cannot be read"))
+      if there.kind is Directory then
+        exit bad(Failure([], "{to}: a folder is where the file "
+          + "`{c.from}` is copied to"))
+      if src.modified.unixMs <= there.modified.unixMs then continue
+    makeDirs(parentOf(to))
+    fs.copy(path(c.from), path(to)) on io(_) =>
+      exit bad(Failure([], "{to}: the file cannot be written"))
+    copied += 1
+  var removed = 0
+  if o.cache != "" then
+    let cwd = slashed("{workDir()}")
+    let record = o.cache + "/files/" + hashText(absoluteOf(cwd, o.output))
+    let now = plan.copies.map(c => c.to)
+    let before = recordOf(record)
+    for old in before
+      if now.has(old) then continue
+      let p = joinedPath(dir, old)
+      let i = linkInfo(path(p)) on io(_) => continue
+      if not (i.kind is Regular) then continue
+      remove(path(p)) on io(_) => continue
+      removed += 1
+      dropEmpty(dir, parentOf(old))
+    if now != before then
+      if now.isEmpty then
+        remove(path(record)) on io(_) => ()
+      else
+        writeKeyed(record, now.map(t => t + "\n").join("").bytes)
+          on bad(t) => exit bad(Failure([], t))
+  (copied, removed)
+
+// The paths a record holds. Only a path that stays
+// under the folder of the program counts, since a
+// file at it is removed.
+fn recordOf(record: Str): List<Str> needs Fs =
+  let b = fs.readBytes(path(record)) on io(_) => return []
+  let text = b.decode orelse return []
+  text.split("\n").filter(l => l != "" and not l.startsWith("/")
+    and not l.contains("\\") and not l.contains(":")
+    and not l.split("/").any(x => x == ".." or x == "." or x == ""))
+
+// Removes the folder `rel` under `dir`, and those
+// above it up to `dir`, while they are empty.
+fn dropEmpty(dir: Str, rel: Str) needs Fs =
+  var d = rel
+  while d != ""
+    let p = joinedPath(dir, d)
+    let entries = list(path(p)) on io(_) => return
+    if not entries.isEmpty then return
+    remove(path(p)) on io(_) => return
+    d = parentOf(d)
