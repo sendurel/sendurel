@@ -6,8 +6,10 @@
 // with `x: !X` for a type variable `X`, and every
 // value of a function type, takes the address of one
 // word, which holds them in an object. An item of a
-// list and a field of an object are such a word
-// already, and the last step of the place says so.
+// list is such a word already, or becomes one, and the
+// last step of the place says so. So is a field of an
+// object, but for a small record of numbers, whose
+// words may lie in the object of the larger one.
 // Else the value goes into a tuple for the call:
 //   f(!u)
 // runs as
@@ -18,7 +20,9 @@
 // call may wait in an operation, or in a `yield`, and
 // other code may read or write `u` then. So the call
 // has a line `twin place u, place t.0` before it, when
-// another function has `u` too (lwTwins).
+// another function has `u` too (lwTwins). For a field
+// `u.f` the value goes back by `put place u.f`, and an
+// index on the way is worked out once, before.
 
 import sndl/check
 import sndl/check { Db, Ty }
@@ -82,11 +86,75 @@ fn wordsSlot(lw: LW, e: Expr): Bool =
       lwClass(lw.db, r.ty) == lwClass(lw.db, e.ty) and wordsSlot(lw, r)
     _ => false
 
-// `e = v`, for a place that `wordsSlot` knows.
+// Whether `e` is a field of an object whose words may
+// lie in the object: a small record of numbers.
+fn partOf(lw: LW, e: Expr): Bool =
+  match e.kind
+    EField(r, _) =>
+      let inObject = match lwClass(lw.db, r.ty)
+        CPtr => true
+        _ => false
+      // a part of a tuple is a word of its own
+      let inTuple = check.expand(lw.db, check.stripMarks(r.ty)) is YTuple(_)
+      inObject and not inTuple and numbersOnly(lwClass(lw.db, e.ty))
+        and isPlace(lw, r)
+    _ => false
+
+fn numbersOnly(c: FClass): Bool =
+  match c
+    CPair(a, b) => isNumberClass(a) and isNumberClass(b)
+    CWide(_) => true
+    _ => false
+
+// The list and the index of `xs[i]`.
+fn indexed(e: Expr): Option<(Expr, Expr)> =
+  match e.kind
+    EPrim("index", [r, i]) => Some((r, i))
+    ECall(FGiven(_, _, _, "index"), args, _, _) if args.size == 2 =>
+      Some((args[0].value, args[1].value))
+    _ => None
+
+// Whether lwPlacePath finds a place for `e`.
+fn isPlace(lw: LW, e: Expr): Bool =
+  match e.kind
+    ELocal(l, _) => l.kind == core.LSlot
+    EField(r, _) => isPlace(lw, r)
+    _ =>
+      match indexed(e)
+        Some((r, _)) => isPlace(lw, r)
+        None => false
+
+// The place with each index in a temporary.
+fn heldIndexes(lw: !LW, pre: !List<Stmt>, e: Expr): Expr =
+  match e.kind
+    EField(r, name) => e with (kind: EField(heldIndexes(!lw, !pre, r), name))
+    EPrim(op, [r, i]) =>
+      let r2 = heldIndexes(!lw, !pre, r)
+      e with (kind: EPrim(op, [r2, heldIndex(!lw, !pre, i)]))
+    ECall(callee, [r, i], xs, rest) =>
+      let r2 = r with (value: heldIndexes(!lw, !pre, r.value))
+      let i2 = i with (value: heldIndex(!lw, !pre, i.value))
+      e with (kind: ECall(callee, [r2, i2], xs, rest))
+    _ => e
+
+fn heldIndex(lw: !LW, pre: !List<Stmt>, i: Expr): Expr =
+  if i.kind is ELit(_, _) then return i
+  let name = lwTemp(!lw, "$i")
+  pre .= push(Stmt(i.at, SLet(Pat(i.at, i.ty, PName(name)), i)))
+  Expr(i.at, i.ty, ELocal(core.Local(name, core.LLet, false), false))
+
+/// The operation that fills a place of a variable: the
+/// place and the value, numbers alone.
+pub let putPrim: Str = "$put"
+
+// `e = v`, for a place that `wordsSlot` or `partOf`
+// knows.
 fn storeWords(lw: LW, e: Expr, v: Expr): Stmt =
   match e.kind
     ELocal(l, _) => Stmt(e.at, SAssign(l.name, v))
     EField(r, name) =>
+      if partOf(lw, e) then
+        return Stmt(e.at, SExpr(Expr(e.at, YUnit, EPrim(putPrim, [e, v]))))
       if name == "value" and lwIsRefined(lw.db, r.ty) then
         return storeWords(lw, r, v)
       storeWords(lw, r, Expr(e.at, r.ty, EUpdate(r, [(name, v)])))
@@ -104,30 +172,36 @@ pub fn lwTupled(lw: !LW, e: Expr, callee: Callee, id: Int, args: List<Arg>,
       RRecv => if callee is FValue(_) then -1 else 0
       _ => -1
     let want = lwInOutWords(lw, callee, id, k)
-    let v = a.value
+    var v = a.value
+    let part = partOf(lw, v)
     if want != 1 or lwLentStep(lw.db, v.ty, want) == ""
-        or not wordsSlot(lw, v) then
+        or not part and not wordsSlot(lw, v) then
       out .= push(a)
       continue
+    if part then v = heldIndexes(!lw, !pre, v)
     let name = lwTemp(!lw, "$b")
     let ty = lwBoxTy(lw.db, v.ty)
     let t = Expr(v.at, ty, ELocal(core.Local(name, core.LSlot, false), false))
-    let part = Expr(v.at, v.ty, EField(t, "0"))
+    let held = Expr(v.at, v.ty, EField(t, "0"))
     let zero = Expr(v.at, lwInt(lw.db), ELit("int", "0"))
     pre .= push(Stmt(v.at, SVar(name, ty, Expr(v.at, ty, ETuple([v, zero])))))
     // read before the place is, whose value the store
     // of a field of it may take
     let was = lwTemp(!lw, backName)
     pre .= push(Stmt(v.at, SDefer(Expr(v.at, YUnit, EBlock([
-      Stmt(v.at, SLet(Pat(v.at, v.ty, PName(was)), part)),
+      Stmt(v.at, SLet(Pat(v.at, v.ty, PName(was)), held)),
       storeWords(lw, v, Expr(v.at, v.ty,
         ELocal(core.Local(was, core.LLet, false), false))),
       Stmt(v.at, SExpr(Expr(v.at, YUnit, EUnit)))])))))
     lw.twinOf = lw.twinOf with [name: v]
-    out .= push(a with (value: part))
+    out .= push(a with (value: held))
   if pre.isEmpty then return None
   let call = Expr(e.at, e.ty, ECall(callee, out, xs, rest))
   Some(Expr(e.at, e.ty, EBlock(pre + [Stmt(e.at, SExpr(call))])))
+
+/// The mark of a line `twin` whose first place is a part
+/// of a variable.
+pub let twinPart: Str = "part"
 
 /// The line `twin` of an argument that is in a tuple.
 pub fn lwTwin(lw: !LW, a: Atom, at: Int) =
@@ -136,9 +210,11 @@ pub fn lwTwin(lw: !LW, a: Atom, at: Int) =
     _ => return
   if path.isEmpty or path[path.size - 1] != PField(boxStep) then return
   let v = lw.twinOf.get(lw.u.slots[s].name) orelse return
-  let p = twinPlace(!lw, v) orelse return
+  let inObject = partOf(lw, v)
+  let p = if inObject then lwPlacePath(!lw, v).get orelse return
+    else twinPlace(!lw, v) orelse return
   lw.twins = lw.twins.add(lw.u.n)
-  lwEmit(!lw, LBind(BDrop, -1, VOp("twin", "",
+  lwEmit(!lw, LBind(BDrop, -1, VOp("twin", if inObject then twinPart else "",
     [APlace(p), a]), noExits(), lwPos(lw, at)))
 
 /// Whether a unit is the cleanup of `lwTupled`, which

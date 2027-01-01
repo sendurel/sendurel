@@ -222,11 +222,16 @@ z: Float)` is three words.
   and no count. A direct call passes the words
   and gives them back.
 - A place of one word holds the record's
-  object: a field, an item, a part of a pair,
-  the value of an exit, a value of a type
-  variable, an argument of a function value or
-  of a given that is not known. It is the
-  object that a record of five fields is.
+  object: an item, a part of a pair, the value
+  of an exit, a value of a type variable, an
+  argument of a function value or of a given
+  that is not known. It is the object that a
+  record of five fields is.
+- A field of an object has the words in the
+  object itself (`fields.sndl`), and so has a
+  field that is a record of two numbers. So the
+  word where a field begins is `fieldAt`, not
+  its number.
 - A `var` that a closure captures has a cell of
   four words, the case 1 of the kind `kCell`.
 - A module value keeps words 0 and 1 before its
@@ -237,10 +242,11 @@ z: Float)` is three words.
   word that holds the object. So the form puts a
   variable's words in a tuple for the call and
   back after it (`linout.sndl`), as for a pair.
-  An item or a field is lent as the object it is
-  held as. A function called
-  through a value makes that object its own at
-  the start, and works on its words.
+  A field with its words in an object goes the
+  same way. An item, or a field that is one word,
+  is lent as the object it is held as. A function
+  called through a value makes that object its own
+  at the start, and works on its words.
 
 ## Registers
 
