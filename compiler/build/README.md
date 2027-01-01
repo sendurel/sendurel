@@ -80,6 +80,16 @@ pub data Options = (
 
 A build writes `<output>.notices.txt` when the program owes the texts of others: musl's for a static program, the `NOTICE` of each package with a module in it, and the license and the `NOTICE` of each static library of C. With nothing owed it removes an older one. `notices.sndl` has the rule.
 
+## Files beside the program
+
+`filesPlan` reads the key `files`: that of `[app]` in the manifest of the program, and that of `[library]` in the manifest of each library with a module in the program. It gives the files to copy, each with its place under the folder of the program, and stops the build for a file that is not there, for two files with one place, and for a library with files that the app gives no folder. It runs before an object is made.
+
+`putFiles` copies after the link: a file that is not there yet, or that is older than its source. The paths it copied are kept in the cache, under `files/` and the hash of the program's path. A path of the last build that the plan no longer has is removed from beside the program, with a folder it leaves empty. With no cache nothing is removed.
+
+The folder of each library's files goes into the program as a text, a line for each library: `lowerRest` of `sndl/machine` takes it, and `filesDir` of `std/os` reads it. A runner of tests, and a program with no manifest of an app, gives each library `files/` and its name.
+
+The index of a build keeps the libraries with files, so a build that links the kept objects copies too.
+
 ## The packages
 
 ```
@@ -390,6 +400,8 @@ Past the bound, at most once an hour, a build removes the entries used longest a
 `compiler/build/scripts/check-options.sh` checks the keys of `[build]` in a manifest on Linux x64: what each one changes in a program, that a target's section wins, and that a changed key builds again with the same cache.
 
 `compiler/build/scripts/check-threads.sh` checks `threads`: the same program and the same cache for 1, 2, 3 and 9 threads, the same message when an object cannot be written, and a build that is interrupted.
+
+`compiler/build/scripts/check-files.sh` checks the key `files` on Linux x64: where an app's and a library's files land, that a program and a library find them, what a second build copies and removes, and what stops a build.
 
 `compiler/build/scripts/check-growth.sh` checks that a check and a build of twice the source take about twice the time, over programs it writes itself. It fails above a ratio of 3.4, where a straight line is near 2 and a square near 4.
 
