@@ -225,7 +225,7 @@ one runner, in `slices.py`, and its options.
 ```sh
 python3 tools/generated/slices.py --count 400
 python3 tools/generated/borrows.py --count 400
-python3 tools/generated/numbers.py --count 400
+python3 tools/generated/numerics.py --count 400
 python3 tools/generated/channels.py --count 400
 python3 tools/generated/resources.py --count 400
 ```
@@ -242,7 +242,7 @@ python3 tools/generated/resources.py --count 400
   one call, swaps and exchanges them, and calls a
   function with one field in-out while a lambda, a
   block or a local function uses the others.
-- `numbers.py` writes a function over `Integer<T>`
+- `numerics.py` writes a function over `Integer<T>`
   and `Real<U>` twice, once with `@specialize`, with
   `convert` to `U`, to `Float` and back. It calls both
   at the ends of each sized integer. The same function
@@ -329,7 +329,7 @@ table leaves out nothing.
   and called under another.
 - `localfns.py` runs local functions with defaults and
   named arguments.
-- `slices.py`, `borrows.py`, `numbers.py`,
+- `slices.py`, `borrows.py`, `numerics.py`,
   `channels.py` and `resources.py` are the five
   writers above.
 - `shrink.py` makes a failing program smaller.

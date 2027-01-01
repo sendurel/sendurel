@@ -5,7 +5,7 @@ A unit has two arrays and a list of one item type. It reads parts of
 them through `&[T]`, stores through `![T]`, gives a slice a name, lends
 a part of a part on, splits, sorts, swaps and copies, and passes two
 parts of one array into one call. The item is a number, a record of two
-to four numbers, a text, a tuple or a list. The list lends as a slice
+to four numbers, a vector, a text, a tuple or a list. The list lends as a slice
 that reads and stays a value beside it.
 
 The writer keeps the values as it writes, so it knows each line that
