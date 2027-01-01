@@ -35,6 +35,6 @@ Both modules read text that a stranger may have written.
 
 ## Preludes
 
-- `net`: `NetError`, `Place`, `Conn`, `ConnState`, `Listener`, `UdpSocket`, `Datagram`, `Connect`, `Listen`, `Udp`, `connect`, `listen`, `udp`, `serve`, `local`, `pipe`.
+- `net`: `NetError`, `Place`, `Conn`, `ConnState`, `ReadHalf`, `WriteHalf`, `Listener`, `UdpSocket`, `Datagram`, `Connect`, `Listen`, `Udp`, `connect`, `listen`, `udp`, `serve`, `local`, `pipe`.
 - `net.ip`: `Ip`, `IpRange`, `Endpoint`, `Host`, `ip`, `ipRange`, `endpoint`, `host`.
 - `net.uri`: `Uri`, `uri`.
