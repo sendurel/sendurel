@@ -224,6 +224,7 @@ fn traced<T, ..R>(body: {T needs ..R})
 - The function writes `needs Effect<..R>`. It is a given, which the compiler makes at each call of the function, from the effects that the block given there needs.
 - `c.text` gives the call in its data form. `c.pass()` makes the call again around the `handle` and gives an `Answer<..R>`, so the function needs `..R`.
 - `resume` takes an `Answer<..R>`, which only `c.pass()` gives. `reply` and `replyExit` answer for one effect that is named.
+- An answer is for a call of its own effect under the given `Effect<..R>` that it was made with. Given to a call of another effect, or to a call under another given, it is a `bug`. For another operation of the same effect it is a `bug` too, as for one effect.
 - A call of a rest is not taken apart: `match` with the data form of a call, `c.isOf(op)` and `c.send(p)` are for a `Call` of one effect.
 - An effect with a default provider is in the rest when the block uses it.
 - A named effect may stand beside the rest: `call(c: Call<..R, Clock>)` also takes the calls of `Clock`.
