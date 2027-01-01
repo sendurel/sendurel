@@ -334,6 +334,39 @@ register is chosen in it and no pass changes it.
   `sndl_cpu`, read in place. Where the word is
   empty the runtime asks the processor.
 
+## Blocks of assembly
+
+An `asm(...)` in a function is a call of the symbol
+of blocks (`isAsmBlock` of `sndl/form`): the text,
+what the checker read of the operands, and the
+values that go in. `asmblock.sndl` gives each
+operand a register, writes the registers into the
+text and has the assembler of the target read it.
+
+- The code is the bytes in place, as one
+  instruction of the machine level: a `Call` of a
+  symbol that begins with `$asm:` and holds the
+  bytes (`rawInsn`). To the scan it is a call that
+  reads its registers, so no register holds a
+  value over a block. `emitFor` writes the bytes.
+- Before it each value is loaded into its
+  register, and the address of a table. After it
+  each output goes into a word of the frame, and
+  the value of the call is one word, a pair, or a
+  tuple.
+- `blockFaults`, which `asmFaults` calls, gives
+  what is wrong with the blocks of a program: the
+  registers of the operands, the stack, the
+  registers that the running code needs, the
+  calls and jumps, and the features.
+- An operand that asks for any register gets none
+  that an instruction uses with no word for it,
+  as `rdx` of `mul` (`x64Unnamed`). On ARM64 a
+  place in memory that moves its base, as
+  `[x1], 16`, changes that register.
+- The option `wipe` adds instructions that put 0
+  into what the block changed or got.
+
 ## Windows
 
 The code is the same as for Linux, and inside

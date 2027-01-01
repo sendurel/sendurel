@@ -616,7 +616,7 @@ The page is that of the reference.
 | B41 | a `return` in a test | [Testing][test] |
 | B45 | a new array whose items have nothing to start as | [Primitive types][prim] |
 | B46 | a call of a built-in type that builds no value | [Primitive types][prim] |
-| B47 | a function of C, or one that works on an address, with no `unsafe` | [FFI][ffi] |
+| B47 | a function of C, one that works on an address, or a block of assembly, with no `unsafe` | [FFI][ffi] |
 | B48 | a variadic argument that C does not take | [FFI][ffi] |
 | B49 | an item of a `Ptr` that has no size or layout in C, or the address of an array whose items do not lie as in C | [FFI][ffi] |
 | B50 | a function given to C that is no `export "C"` function | [FFI][ffi] |
@@ -639,6 +639,7 @@ The page is that of the reference.
 | B90 | a `var` whose value is a borrow or a slice | [State and borrowing][bor] |
 | B61 | a store through a slice that reads, or `!` before one | [State and borrowing][bor] |
 | B110 | a function marked `@cpu` where the program has not asked for the feature, or a marked `main` | [FFI][ffi] |
+| B150 | a block of assembly whose operands are not written as `input`, `output`, `inout`, `table` or `number`, or one of a type that no register holds | [FFI][ffi] |
 
 ### Compile time: D
 
