@@ -209,6 +209,8 @@ fn main() =
   print("{xs}")
 ```
 
+U04 also refuses a move in the guard of an arm, as `Some(c) if take(c) > 3 => 1`. When the guard is false, the arms below still match the value.
+
 ### U05
 
 > `c` is a borrow, and a borrow cannot be captured by a kept function, here a kept function [U05]
