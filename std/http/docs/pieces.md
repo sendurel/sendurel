@@ -92,7 +92,8 @@ fn put(to: Uri, from: &Reader): Int
 - `begin` sends the first line and the headers. With a `size` the body has exactly so many bytes. Without one it is sent in chunks.
 - **A `Sending` must be finished.** `done` ends the body and waits for the answer. A function that forgets it does not compile, and neither does a `return` that leaves it.
 - When an exit, a bug or a cancel leaves a `Sending`, the connection is broken off. The service sees that the body was cut, and never takes a half for the whole.
-- `done` with fewer bytes than `size` is `net(Protocol(..))`. More bytes than `size` are a bug.
+- `done` with fewer bytes than `size` is `net(Protocol(..))`. More bytes than `size` are a bug. So is a `size` below zero.
+- A writer that is kept until after `done` writes no more: its `write` is `io(Closed)`.
 - A body that `req` has is sent as the first piece.
 - Such a request is sent once, on a connection of its own. No redirect is followed, and `patient` does not send it again.
 
@@ -172,7 +173,7 @@ fn feed(req: Request, body: Reader,
 - The handler gets the request with an empty `body`, a reader of the body, and the way to answer.
 - It answers once: with `start`, with `reply` for a whole answer, or by the exit `refuse`. A second `start` is a bug. A handler that ends with no answer, or has a bug before one, gives 500.
 - With a `size` the answer carries `Content-Length`. Without one it is sent in chunks, and to a client of HTTP/1.0 until the connection closes.
-- **An `Outgoing` must be finished** with `done`, as a `Sending`. When the handler leaves it by an exit or a bug, the connection is broken off, and the client sees that the body was cut. A `refuse` after `start` sends nothing more.
+- **An `Outgoing` must be finished** with `done`, as a `Sending`. After it, a writer that was kept is `io(Closed)`. When the handler leaves it by an exit or a bug, the connection is broken off, and the client sees that the body was cut. A `refuse` after `start` sends nothing more.
 - `100 Continue` is sent when the handler first reads. A handler that refuses by the headers never gets the body.
 - The size of a body is not limited. The handler counts, or reads through `io.limited`.
 - Each read and each write may take `bodyTime`. The time for the headers is as in `serve`.
