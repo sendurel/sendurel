@@ -29,7 +29,8 @@
 # is built with `--target linux-x64-glibc`.
 # POISON=1 runs each program, and not the compiler,
 # with SNDL_POISON=1: it keeps the memory it frees
-# and fills it, so a later use shows.
+# and fills it, so a later use shows. Such a
+# program gets 120 seconds.
 # A case with `// x64: only` runs on Linux x64 alone.
 # With TARGET=linux-arm64 the programs are built
 # for that target, and RUNNER runs them, such as
@@ -53,10 +54,13 @@
 # Ends with the totals. Run from the root.
 M=${MACHINE:-out/p6/machine}
 RUNNER=${RUNNER:-}
-LIMIT=${LIMIT:-20}
+# kept memory takes long to fill
+if [ -n "${POISON:-}" ]; then
+  poison=SNDL_POISON=1 LIMIT=${LIMIT:-120}
+else
+  poison='' LIMIT=${LIMIT:-20}
+fi
 export SNDL_RUNNER="$RUNNER"
-poison=
-[ -z "${POISON:-}" ] || poison=SNDL_POISON=1
 X=compiler/machine/tests/native.d
 sys=$(uname -s)
 case "$sys" in
