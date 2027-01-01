@@ -229,6 +229,11 @@ drops the module values made
 `live objects: N` on stderr: the objects
 not freed.
 
+`rtLasting` gives an object, and all it holds, a
+count that sticks. No thread writes the count
+again, and the object is never freed. The
+compiler uses it for what its threads read.
+
 With `SNDL_POISON` set, the bytes of a freed
 block are filled with 0x5A, so a use of a
 freed object shows as a wrong value or a

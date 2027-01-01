@@ -187,7 +187,7 @@ group = "acme"
 | --- | --- | --- | --- |
 | `cache.dir` | a path | by system | The folder of the shared cache |
 | `cache.max-size` | a size, or `0` | `"2 GB"` | The size the cache is pruned to. `0` is no limit |
-| `build.threads` | `auto`, or a number from 1 | `auto` | How many modules a build makes into machine code at once. `auto` is the processors the tool may use, at most 16. The program is the same for every number |
+| `build.threads` | `auto`, or a number from 1 | `auto` | How many threads the tool works on: they read and check files, and make machine code. `auto` is the processors the tool may use, at most 16. The program and the messages are the same for every number |
 | `term.color` | `auto`, `always`, `never` | `auto` | Color in messages. `auto` is color on a terminal. The tool reads the setting, and its messages have no color yet |
 | `new.group` | a group | none | The group `sndl new` and `sndl init` give a bare name. With none, `init` takes `local` and `new` wants a group |
 | `new.license` | a license | none | The `license` key `sndl new` writes |
