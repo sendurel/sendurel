@@ -91,7 +91,15 @@ fn mRank(seg: Str, name: Str): Int =
       else 12
   if seg == "__DATA_CONST" then
     return if name == "__got" then 20 else 21
+  // the bytes of the variables of a thread lie
+  // together, those that start as zero last
+  if name == "__thread_data" then return 36
+  if name == "__thread_bss" then return 37
   if name == "__bss" then 39 else 30
+
+// Whether a section has no bytes in the file.
+fn mZero(name: Str): Bool =
+  name == "__bss" or name == "__thread_bss"
 
 // Adds a section of the program, or finds it.
 fn mOutOf(outs: !List<MOut>, index: !Map<Str, Int>,
@@ -249,6 +257,18 @@ pub fn macosImage(job: Job, objects: List<Bytes>,
     objs[oi] = o with (out: out, at: at)
     relas .= push(rl)
     oi += 1
+  // clang gives the entries of the variables of a
+  // thread no alignment: each is three addresses.
+  // The place of a variable counts from the first
+  // of the thread's bytes, so that section has
+  // the larger alignment of the two
+  let tv = index.get("__DATA,__thread_vars") orelse -1
+  if tv >= 0 and outs[tv].align < 8 then
+    outs[tv] = outs[tv] with (align: 8)
+  let td = index.get("__DATA,__thread_data") orelse -1
+  let tb = index.get("__DATA,__thread_bss") orelse -1
+  if td >= 0 and tb >= 0 and outs[tb].align > outs[td].align then
+    outs[td] = outs[td] with (align: outs[tb].align)
   if not index.has("__TEXT,__text") then
     exit bad(LinkError("the objects have no code", []))
 
@@ -266,7 +286,7 @@ pub fn macosImage(job: Job, objects: List<Bytes>,
         if si >= o.glob.size then
           exit bad(LinkError("{o.name}: a relocation names no symbol", []))
         let g = o.glob[si]
-        if isGotKind(k) then
+        if isGotKind(k) or k == akTlvThunk then
           if g >= 0 then
             if globs[g].got < 0 then
               globs[g] = globs[g] with (got: slots.size)
@@ -358,7 +378,7 @@ pub fn macosImage(job: Job, objects: List<Bytes>,
     pos += u.size
     if u.size > 0 then
       segEnd[c] = pos
-      if u.name != "__bss" then segFileEnd[c] = pos
+      if not mZero(u.name) then segFileEnd[c] = pos
   let segNames = ["", "__TEXT", "__DATA_CONST", "__DATA"]
   var segs: List<MSeg> = [MSeg("__PAGEZERO", 0, mBase, 0, 0, 0, 0, [])]
   var fileEnd = 0
@@ -427,7 +447,7 @@ pub fn macosImage(job: Job, objects: List<Bytes>,
     let u = outs[c.out]
     let o = objs[c.obj]
     let s = o.file.sections[c.sec]
-    if s.kind == elf.shtNobits or u.name == "__bss" then continue
+    if s.kind == elf.shtNobits or mZero(u.name) then continue
     let at = u.addr - mBase + c.at
     setBytes(!img, at, s.data)
     for ri in relas[c.obj][c.sec]
@@ -437,6 +457,33 @@ pub fn macosImage(job: Job, objects: List<Bytes>,
         slotOf[c.obj], gotAddr, false, [], Tls(0, 0),
         "{o.name}, {s.name}")
         on bad(e) => exit bad(e)
+  // the entries of the variables of a thread:
+  // dyld gives each its routine, and the third
+  // word is the place of the variable's first
+  // bytes, counted from those of the first one
+  let tlvData = index.get("__DATA,__thread_data") orelse -1
+  let tlvBss = index.get("__DATA,__thread_bss") orelse -1
+  let tlvBase = if tlvData >= 0 and outs[tlvData].size > 0
+    then outs[tlvData].addr
+    else if tlvBss >= 0 then outs[tlvBss].addr else 0
+  var thunks: List<MFix> = []
+  for c in chunks
+    let u = outs[c.out]
+    if u.name != "__thread_vars" then continue
+    let o = objs[c.obj]
+    for ri in relas[c.obj][c.sec]
+      for r in elf.relocations(o.file, o.file.sections[ri])
+        let kd = bits(r.kind)
+        let si = bits(r.symbol)
+        let p = u.addr + c.at + bits(r.offset)
+        if kd == akTlvOff then
+          set(!img, p - mBase, vals[c.obj][si] + bits(r.addend) - tlvBase, 8)
+        else if kd == akTlvThunk then
+          let g = o.glob[si]
+          if g < 0 or globs[g].state != gImport or globs[g].dyn < 0 then
+            exit bad(LinkError("{o.name}: the routine of a variable of a "
+              + "thread is not one of the system", []))
+          thunks .= push(MFix(p, true, globs[g].dyn))
   // a stub for each imported function: a jump
   // through its pointer
   k = 0
@@ -453,7 +500,7 @@ pub fn macosImage(job: Job, objects: List<Bytes>,
 
   // the addresses that dyld sets: those the
   // relocations found, and the pointers
-  var fixes: List<MFix> = []
+  var fixes: List<MFix> = thunks
   let db = Bytes(dyn)
   k = 0
   while k + 24 <= db.size
@@ -619,7 +666,7 @@ pub fn macosImage(job: Job, objects: List<Bytes>,
     var secs: List<macho.Section> = []
     for x in g.secs
       let u = outs[x]
-      let zero = u.name == "__bss"
+      let zero = mZero(u.name)
       secs .= push(macho.Section(u.name, u.seg, u.addr.wrapU64,
         u.size.wrapU64, if zero then 0 else (u.addr - mBase).wrapU32,
         log2(u.align).wrapU32, 0, u.flags.wrapU32, u.r1.wrapU32,
@@ -667,7 +714,9 @@ pub fn macosImage(job: Job, objects: List<Bytes>,
   if size != commandsSize then
     exit bad(LinkError("the linker counted {commandsSize} bytes of load commands and wrote {size}", []))
   let head = macho.write(macho.File(macho.cpuTypeArm64,
-    macho.cpuSubtypeArm64All, macho.mhExecute, mFlags, 0,
+    macho.cpuSubtypeArm64All, macho.mhExecute,
+    // MH_HAS_TLV_DESCRIPTORS
+    if index.has("__DATA,__thread_vars") then mFlags | 0x800000 else mFlags, 0,
     size.wrapU32, cmds, [], macho.headerSize + size))
   setBytes(!img, 0, head)
 

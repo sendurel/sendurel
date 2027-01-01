@@ -169,7 +169,9 @@ class Program:
                  t["addr"] + t["size"] <= g["vm"] + g["vmsize"],
                  t["name"] + " leaves its segment")
             need(t["addr"] % (1 << t["align"]) == 0, t["name"] + ": alignment")
-            if t["flags"] & 0xff != 1:
+            # a section of zeros, also one of a thread,
+            # has no bytes in the file
+            if t["flags"] & 0xff not in (1, 0x12):
                 need(t["off"] == t["addr"] - g["vm"] + g["off"],
                      t["name"] + ": its place in the file")
                 need(t["off"] + t["size"] <= g["off"] + g["fsize"],
