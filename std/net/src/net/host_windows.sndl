@@ -268,12 +268,9 @@ fn nameOf(s: Int, peer: Bool): Endpoint =
 // ---- a handle that tasks wait at
 //
 // A handle and its events are given back when the
-// last task has left them: Windows must not wait
-// for a closed event.
-
-data Gate = (isOpen: Shared<Bool>, inside: Shared<Int>)
-
-fn gate(): Gate = Gate(Shared(true), Shared(0))
+// last task has left them (`Gate`): Windows must
+// not wait for a closed event, and gives the number
+// of a closed handle to the next one.
 
 // ---- connections
 
@@ -289,17 +286,14 @@ fn connOf(h: Int, isSocket: Bool, peer: Place,
     closeEvent(readEvent)
     closeEvent(writeEvent)
   fn leave() =
-    g.inside.update(n => n - 1)
-    if not g.isOpen.value and g.inside.value == 0 then
-      release()
+    if left(g) then release()
   .peer() => peer
   .local() => here
   .read(max) =>
-    if not g.isOpen.value then exit net(Closed)
+    if not enter(g) then exit net(Closed)
+    defer { leave() }
     let room = if max > 65536 then 65536 else max
     var a = Array<U8>(room)
-    g.inside.update(n => n + 1)
-    defer { leave() }
     let (n, e) = transfer(h, readEvent, !a, 0, room,
       false)
     if e == eBrokenPipe or e == eHandleEof
@@ -308,10 +302,9 @@ fn connOf(h: Int, isSocket: Bool, peer: Place,
     if n == 0 then exit end
     Bytes((&a[0..n]).toList)
   .write(data) =>
-    if not g.isOpen.value then exit net(Closed)
-    var a = data.toArray
-    g.inside.update(n => n + 1)
+    if not enter(g) then exit net(Closed)
     defer { leave() }
+    var a = data.toArray
     var done = 0
     while done < a.size
       let (n, e) = transfer(h, writeEvent, !a, done,
@@ -320,14 +313,18 @@ fn connOf(h: Int, isSocket: Bool, peer: Place,
       done += n
   .shutdown() =>
     // a pipe has one end for both ways
-    if g.isOpen.value and isSocket then
+    if isSocket and enter(g) then
       let _ = unsafe sysShutdown(h.toISize, 1)
+      leave()
   .peerUser() => exit none
   .close() =>
-    if g.isOpen.exchange(false) then
-      // a task that waits for it goes on
+    if shutting(g) >= 0 then
+      // a task that waits for it goes on, and one
+      // that is about to read finds the end
+      if isSocket then
+        let _ = unsafe sysShutdown(h.toISize, 2)
       let _ = unsafe cancelIo(h.toISize, nullPtr<U8>())
-      if g.inside.value == 0 then release()
+      leave()
 
 // One `ReadFile` or `WriteFile` to its end, and the
 // other tasks run meanwhile: the bytes moved and 0,
@@ -528,13 +525,12 @@ fn listenerOf(s: Int, at: Place, file: Str)
   let _ = unsafe eventSelect(s.toISize, event.toISize,
     (onAccept | onClose).toCLong)
   fn leave() =
-    g.inside.update(n => n - 1)
-    if not g.isOpen.value and g.inside.value == 0 then
+    if left(g) then
+      closeSocket(s)
       closeEvent(event)
   .at() => at
   .next() =>
-    if not g.isOpen.value then exit net(Closed)
-    g.inside.update(n => n + 1)
+    if not enter(g) then exit net(Closed)
     defer { leave() }
     var a = Array<U8>(addrRoom)
     var n = Array<CInt>(1)
@@ -554,21 +550,22 @@ fn listenerOf(s: Int, at: Place, file: Str)
           return connOf(c, true, Remote(peer),
             Remote(nameOf(c, false)))
         return connOf(c, true, Local(""), at)
+      if not isOpen(g) then exit net(Closed)
       // a client that left before it was taken
       if e.toInt == eConnReset
           or e.toInt == eConnAborted then continue
       if e.toInt != eWouldBlock then
         exit net(errorOf(e.toInt))
       waitFd(event, canRead)
-      if not g.isOpen.value then exit net(Closed)
+      if not isOpen(g) then exit net(Closed)
   .close() =>
-    if g.isOpen.exchange(false) then
-      closeSocket(s)
+    let others = shutting(g)
+    if others >= 0 then
       if file != "" then
         let _ = unsafe deleteFile(file)
-      if g.inside.value == 0 then closeEvent(event)
-      else
+      if others > 0 then
         let _ = unsafe setEvent(event.toISize)
+      leave()
 
 // PIPE_ACCESS_DUPLEX with FILE_FLAG_OVERLAPPED, and
 // FILE_FLAG_FIRST_PIPE_INSTANCE for the first end,
@@ -602,32 +599,30 @@ fn pipeListener(at: Place, name: Str): PlainListener
   // the end that the next client gets
   let waiting = Shared(pipeEnd(name, true))
   fn leave() =
-    g.inside.update(n => n - 1)
-    if not g.isOpen.value and g.inside.value == 0 then
+    if left(g) then
+      let _ = unsafe closeHandle(waiting.value.toISize)
       closeEvent(event)
   .at() => at
   .next() =>
-    if not g.isOpen.value then exit net(Closed)
-    g.inside.update(n => n + 1)
+    if not enter(g) then exit net(Closed)
     defer { leave() }
     let h = waiting.value
     var e = pipeClient(h, event)
     // a client that came and left before it was
     // taken: the end is made free for the next
-    while e == eNoData and g.isOpen.value
+    while e == eNoData and isOpen(g)
       let _ = unsafe disconnectNamedPipe(h.toISize)
       e = pipeClient(h, event)
-    if not g.isOpen.value then exit net(Closed)
+    if not isOpen(g) then exit net(Closed)
     if e != 0 then exit net(errorOf(e))
     let next = pipeEnd(name, false)
     let _ = waiting.exchange(next)
     connOf(h, false, Pipe(""), at)
   .close() =>
-    if g.isOpen.exchange(false) then
+    if shutting(g) >= 0 then
       let h = waiting.value
       let _ = unsafe cancelIo(h.toISize, nullPtr<U8>())
-      let _ = unsafe closeHandle(h.toISize)
-      if g.inside.value == 0 then closeEvent(event)
+      leave()
 
 // Waits for a client at an end of a pipe: 0, or the
 // error of Windows.
@@ -685,13 +680,12 @@ fn udpOf(s: Int, here: Endpoint): PlainUdp =
   let _ = unsafe eventSelect(s.toISize, event.toISize,
     onRead.toCLong)
   fn leave() =
-    g.inside.update(n => n - 1)
-    if not g.isOpen.value and g.inside.value == 0 then
+    if left(g) then
+      closeSocket(s)
       closeEvent(event)
   .at() => here
   .receive(max) =>
-    if not g.isOpen.value then exit net(Closed)
-    g.inside.update(n => n + 1)
+    if not enter(g) then exit net(Closed)
     defer { leave() }
     let most = if max > 65535 then 65535 else max
     var buf = Array<U8>(most + 1)
@@ -714,9 +708,10 @@ fn udpOf(s: Int, here: Endpoint): PlainUdp =
       if e.toInt != eWouldBlock then
         exit net(errorOf(e.toInt))
       waitFd(event, canRead)
-      if not g.isOpen.value then exit net(Closed)
+      if not isOpen(g) then exit net(Closed)
   .send(to, data) =>
-    if not g.isOpen.value then exit net(Closed)
+    if not enter(g) then exit net(Closed)
+    defer { leave() }
     // a socket of IPv6 sends to an IPv4 address in
     // the form that carries it
     let target = if not here.ip.isV4 and to.ip.isV4
@@ -733,11 +728,13 @@ fn udpOf(s: Int, here: Endpoint): PlainUdp =
       if e.toInt != eWouldBlock then
         exit net(errorOf(e.toInt))
   .broadcast() =>
-    if not g.isOpen.value then exit net(Closed)
+    if not enter(g) then exit net(Closed)
+    defer { leave() }
     if not setOption(s, solSocket, soBroadcast, 1)
         then exit net(Unsupported)
   .join(group) =>
-    if not g.isOpen.value then exit net(Closed)
+    if not enter(g) then exit net(Closed)
+    defer { leave() }
     let b = group.toBytes
     // an `ip_mreq` or an `ipv6_mreq`: the group, then
     // any interface
@@ -751,11 +748,11 @@ fn udpOf(s: Int, here: Endpoint): PlainUdp =
       level.toCInt, name.toCInt, m.ptr, size.toCInt)
     if r != 0 then exit net(errorOf(e.toInt))
   .close() =>
-    if g.isOpen.exchange(false) then
-      closeSocket(s)
-      if g.inside.value == 0 then closeEvent(event)
-      else
+    let others = shutting(g)
+    if others >= 0 then
+      if others > 0 then
         let _ = unsafe setEvent(event.toISize)
+      leave()
 
 // ---- names
 
