@@ -1,0 +1,537 @@
+// std/http/tests/exchange.sndl
+// A client and a server over a network in memory: the
+// pool, redirects, layers, gzip, the proxy, and what a
+// server answers to requests that are not in the form.
+
+import std/compress.gzip as gzip
+import std/encoding.text { urlDecode }
+import std/http
+import std/http { * }
+import std/http { Proxy, ServerLimits, defaultLimits, defaultServerLimits }
+import std/io { readAll }
+import std/log { Log, noLog }
+import std/net as sockets
+import std/net { * }
+import std/net { NetError }
+import std/net.uri { * }
+import std/time { sleep }
+
+fn u(text: Str): Uri = uri(text) orelse bug("an address: {text}")
+
+fn h(pairs: List<(Str, Str)>): Headers = headers(pairs) orelse bug("headers")
+
+// ---- redirects and layers, over a provider of the test
+
+// answers by a table of addresses, and keeps what it was asked
+fn table(asked: Shared<List<Request>>, answers: Map<Str, Response>): Http =
+  .fetch(req, most) =>
+    asked.update(xs => xs.push(req))
+    answers.get("{req.target}") orelse Response(404, Headers.empty(), b"")
+
+fn to(status: Int, where: Str): Response =
+  Response(status, h([("Location", where)]), b"")
+
+fn said(text: Str): Response = Response(200, Headers.empty(), text.bytes)
+
+test "a redirect is followed, to a path and to another host" {
+  let asked: Shared<List<Request>> = Shared([])
+  with Http = table(asked, [
+    "http://a.test/one": to(302, "/two?x=1"),
+    "http://a.test/two?x=1": to(307, "http://b.test/three"),
+    "http://b.test/three": said("there")])
+  let req = Request(Post, u("http://a.test/one"),
+    h([("Authorization", "Bearer t"), ("Cookie", "c=1"), ("Content-Type", "text/plain"),
+      ("X-Other", "stays")]), b"body")
+
+  let r = send(req) orelse bug("send")
+
+  assert r.text == "there"
+  let seen = asked.value
+  assert seen.map(x => "{x.method} {x.target}") == ["POST http://a.test/one",
+    "GET http://a.test/two?x=1", "GET http://b.test/three"]
+  // after 302 the POST is a GET with no body, and on the same host it keeps its secrets
+  assert seen[1].body == b""
+  assert not seen[1].headers.has("Content-Type")
+  assert seen[1].headers.get("Authorization") == "Bearer t"
+  // another host gets neither
+  assert not seen[2].headers.has("Authorization")
+  assert not seen[2].headers.has("Cookie")
+  assert seen[2].headers.get("X-Other") == "stays"
+}
+
+test "307 and 308 keep the method and the body" {
+  let asked: Shared<List<Request>> = Shared([])
+  with Http = table(asked, [
+    "http://a.test/one": to(308, "two"),
+    "http://a.test/two": said("ok")])
+
+  let r = post(u("http://a.test/one"), b"body", "text/plain") orelse bug("post")
+
+  assert r.status == 200
+  assert asked.value.map(x => "{x.method} {x.target} {x.body.decodeLossy}")
+    == ["POST http://a.test/one body", "POST http://a.test/two body"]
+}
+
+test "a redirect that is refused, and one that is not followed" {
+  let asked: Shared<List<Request>> = Shared([])
+  with Http = table(asked, [
+    "https://a.test/down": to(301, "http://a.test/plain"),
+    "http://a.test/file": to(302, "file:///etc/passwd"),
+    "http://a.test/ftp": to(302, "ftp://a.test/x"),
+    "http://a.test/bad": to(302, "http://a.test/a b"),
+    "http://a.test/loop": to(302, "/loop"),
+    "http://a.test/up": to(302, "https://a.test/safe"),
+    "https://a.test/safe": said("safe"),
+    "http://a.test/none": Response(302, Headers.empty(), b"no place"),
+    "http://a.test/other": to(300, "/loop")])
+
+  assert capture { get(u("https://a.test/down")) } is Net(Protocol(_))
+  assert capture { get(u("http://a.test/file")) } is Net(Protocol(_))
+  assert capture { get(u("http://a.test/ftp")) } is Net(Protocol(_))
+  assert capture { get(u("http://a.test/bad")) } is Net(Protocol(_))
+  assert capture { get(u("http://a.test/loop")) } is Net(Protocol(_))
+  assert asked.value.filter(x => "{x.target}" == "http://a.test/loop").size == 11
+  assert (get(u("http://a.test/up")) orelse bug("up")).text == "safe"
+  assert (get(u("http://a.test/none")) orelse bug("none")).status == 302
+  assert (get(u("http://a.test/other")) orelse bug("other")).status == 300
+  let stay = send(request(Get, u("http://a.test/loop")), redirects: 0) orelse bug("stay")
+  assert stay.status == 302
+}
+
+test "the user of an address does not follow to another host" {
+  let asked: Shared<List<Request>> = Shared([])
+  with Http = table(asked, [
+    "http://me:pw@a.test/one": to(302, "/two"),
+    "http://me:pw@a.test/two": to(302, "http://b.test/three")])
+
+  let _ = get(u("http://me:pw@a.test/one")) orelse bug("get")
+
+  assert asked.value.map(x => "{x.target}") == ["http://me:pw@a.test/one",
+    "http://me:pw@a.test/two", "http://b.test/three"]
+}
+
+test "only some hosts, also after a redirect" {
+  let asked: Shared<List<Request>> = Shared([])
+  with Http = table(asked, [
+    "http://api.test/a": said("a"),
+    "http://api.test/away": to(302, "http://evil.test/x"),
+    "http://evil.test/x": said("got out")])
+  with Http = http.only(["API.test", ".cdn.test"])
+
+  assert (get(u("http://api.test/a")) orelse bug("a")).text == "a"
+  assert capture { get(u("http://evil.test/x")) } is Net(Denied)
+  assert capture { get(u("http://api.test/away")) } is Net(Denied)
+  assert capture { get(u("http://api.test.evil.test/")) } is Net(Denied)
+  assert capture { get(u("http://cdn.test/")) } is Net(Denied)
+  assert (get(u("http://x.cdn.test/")) orelse bug("cdn")).status == 404
+  assert asked.value.all(x => "{x.target}".contains("evil") == false)
+}
+
+test "a service keeps its token, also when it is redirected away" {
+  let asked: Shared<List<Request>> = Shared([])
+  with Http = table(asked, [
+    "https://api.test/v1/issues/7": said("seven"),
+    "https://api.test/v1/away": to(302, "https://other.test/x"),
+    "https://other.test/x": said("other")])
+  with Http = http.service(u("https://api.test/v1/"), h([("Authorization", "Bearer t")]))
+
+  assert (get(u("issues/7")) orelse bug("7")).text == "seven"
+  assert (get(u("away")) orelse bug("away")).text == "other"
+
+  let seen = asked.value
+  assert seen[0].headers.get("Authorization") == "Bearer t"
+  assert seen[1].headers.get("Authorization") == "Bearer t"
+  assert "{seen[2].target}" == "https://other.test/x"
+  assert not seen[2].headers.has("Authorization")
+}
+
+test "ok turns a status into an exit" {
+  assert capture { ok(Response(404, Headers.empty(), b"")) } is Net(Status(404))
+  assert capture { ok(Response(199, Headers.empty(), b"")) } is Net(Status(199))
+  assert capture { ok(Response(300, Headers.empty(), b"")) } is Net(Status(300))
+  assert (ok(Response(204, Headers.empty(), b"")) orelse bug("ok")).status == 204
+}
+
+// ---- a client and a server
+
+fn page(req: Request): Response | refuse: Response =
+  let p = req.target.path
+  if p == "/hello" then return ok("hello")
+  if p == "/echo" then
+    return Response(200, h([("X-Method", "{req.method}"),
+      ("X-Query", req.target.query orelse ""),
+      ("X-Type", req.headers.get("Content-Type") orelse ""),
+      ("X-Host", req.headers.get("Host") orelse ""),
+      ("X-Auth", req.headers.get("Authorization") orelse ""),
+      ("X-Encoding", req.headers.get("Accept-Encoding") orelse "")]), req.body)
+  if p == "/moved" then return Response(301, h([("Location", "/hello")]), b"")
+  if p == "/last" then return Response(200, h([("Connection", "close")]), b"bye")
+  if p == "/zip" then
+    return Response(200, h([("Content-Encoding", "gzip")]),
+      gzip.pack(Bytes.repeat(b'a', 100000)))
+  if p == "/bug" then bug("the handler is wrong")
+  if p == "/no" then exit refuse(response(403, "no"))
+  if p == "/empty" then return response(204)
+  if p == "/split" then
+    // a value from outside cannot start a header
+    let q = urlDecode(req.target.query orelse "") orelse ""
+    let r = response(200).withHeader("X-A", q)
+      on bad(_) => exit refuse(response(400, "bad value"))
+    return r
+  response(404, "nothing at {p}")
+
+fn forever(l: &Listener, limits: ServerLimits = defaultServerLimits): List<Str>
+    needs Async, Log =
+  http.serve(l, page, limits) orelse bug("serve")
+  []
+
+// counts the connections that are opened
+fn counting(inner: Connect, n: Shared<Int>): Connect =
+  .dial(to) =>
+    n.update(k => k + 1)
+    inner.dial(to)
+  .lookup(host) => inner.lookup(host)
+
+fn silent(): Log = noLog()
+
+test "requests over one kept connection" {
+  let sched = deterministic(seed: 1)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = silent()
+  let m = sockets.memoryNet()
+  let dials = Shared(0)
+  with Connect = counting(m.connect, dials)
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(80) orelse bug("listen")
+  with Http = http.client(proxy: Direct)
+
+  let got = race
+    forever(&l)
+    [(get(u("http://localhost/hello")) orelse bug("get")).text,
+      "{(get(u("http://localhost/nothing")) orelse bug("get")).status}",
+      (get(u("http://localhost/moved")) orelse bug("moved")).text,
+      "{(send(request(Head, u("http://localhost/hello"))) orelse bug("head")).body.size}",
+      "{(get(u("http://localhost/empty")) orelse bug("empty")).status}",
+      (get(u("http://localhost/no")) orelse bug("no")).text,
+      "{(get(u("http://localhost/bug")) orelse bug("bug")).status}",
+      (get(u("http://localhost/hello")) orelse bug("get")).text]
+
+  assert got == ["hello", "404", "hello", "0", "204", "no", "500", "hello"]
+  assert dials.value == 1
+}
+
+fn echoed(req: Request): List<Str> needs Http =
+  let r = send(req) orelse bug("send")
+  [r.text, r.headers.get("X-Method"), r.headers.get("X-Query"), r.headers.get("X-Type"),
+    r.headers.get("X-Host"), r.headers.get("X-Auth"), r.headers.get("X-Encoding")]
+
+test "what the client sends" {
+  let sched = deterministic(seed: 2)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = silent()
+  let m = sockets.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(8080) orelse bug("listen")
+  with Http = http.client(proxy: Direct)
+  let req = Request(Put, u("http://me:p%40ss@localhost:8080/echo?a=b%20c#frag"),
+    h([("Content-Type", "text/x"), ("Host", "evil.test"), ("Content-Length", "999"),
+      ("Transfer-Encoding", "chunked"), ("Connection", "upgrade")]), b"data")
+
+  let got = race
+    forever(&l)
+    echoed(req)
+
+  // me:p@ss in base64
+  assert got == ["data", "PUT", "a=b%20c", "text/x", "localhost:8080", "Basic bWU6cEBzcw==",
+    "gzip"]
+}
+
+test "a connection that the server closes is not used again" {
+  let sched = deterministic(seed: 3)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = silent()
+  let m = sockets.memoryNet()
+  let dials = Shared(0)
+  with Connect = counting(m.connect, dials)
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(80) orelse bug("listen")
+  with Http = http.client(proxy: Direct)
+
+  let got = race
+    forever(&l)
+    [(get(u("http://localhost/last")) orelse bug("1")).text,
+      (get(u("http://localhost/last")) orelse bug("2")).text,
+      (get(u("http://localhost/hello")) orelse bug("3")).text]
+
+  assert got == ["bye", "bye", "hello"]
+  assert dials.value == 3
+}
+
+fn hello(): Str needs Http = (get(u("http://localhost/hello")) orelse bug("hello")).text
+
+fn overTime(dials: Shared<Int>): List<Str> needs Http, Async =
+  let a = hello()
+  sleep(9.sec)
+  let b = hello()
+  let first = dials.value
+  sleep(9.sec)
+  let c = hello()
+  let second = dials.value
+  // 27 seconds after it was opened: too old, though it waited 9
+  sleep(9.sec)
+  let d = hello()
+  let third = dials.value
+  sleep(11.sec)
+  let e = hello()
+  [a + b + c + d + e, "{first} {second} {third} {dials.value}"]
+
+test "a kept connection is closed after its time" {
+  let sched = deterministic(seed: 4)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = silent()
+  let m = sockets.memoryNet()
+  let dials = Shared(0)
+  with Connect = counting(m.connect, dials)
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(80) orelse bug("listen")
+  with Http = http.client(idle: 10.sec, life: 25.sec, proxy: Direct)
+  let long = defaultServerLimits with (headTime: 10.minutes)
+
+  let got = race
+    forever(&l, long)
+    overTime(dials)
+
+  assert got == ["hellohellohellohellohello", "1 1 2 3"]
+}
+
+// a server that says it keeps the connection and closes it
+fn liar(l: &Listener, times: Int): List<Str> =
+  for _ in 0..times
+    use c = l.accept() orelse bug("accept")
+    let _ = c.reader().read(4096) orelse b""
+    c.writer().write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi") orelse ()
+  use last = l.accept() orelse bug("accept")
+  let _ = last.reader().read(4096) orelse b""
+  []
+
+fn twice(dials: Shared<Int>): List<Str> needs Http =
+  let a = (get(u("http://localhost/")) orelse bug("1")).text
+  let b = (get(u("http://localhost/")) orelse bug("2")).text
+  let n = dials.value
+  // a POST whose answer never came is not sent again
+  let c = capture { post(u("http://localhost/"), b"x") }
+  [a, b, "{n}", "{c is Net(_)}"]
+
+test "a request on a connection that was closed meanwhile is sent again" {
+  let sched = deterministic(seed: 5)
+  with Async = sched
+  with Clock = sched.clock
+  let m = sockets.memoryNet()
+  let dials = Shared(0)
+  with Connect = counting(m.connect, dials)
+  with Listen = m.listen
+  use l = listen(80) orelse bug("listen")
+  with Http = http.client(proxy: Direct)
+
+  let got = race
+    liar(&l, 2)
+    twice(dials)
+
+  // the second request found its connection closed, and went out again
+  assert got == ["hi", "hi", "2", "true"]
+}
+
+fn zipped(): List<Str> needs Http =
+  let r = get(u("http://localhost/zip")) orelse bug("zip")
+  let small = capture { send(request(Get, u("http://localhost/zip")), most: 50000) }
+  let tiny = capture { send(request(Get, u("http://localhost/hello")), most: 4) }
+  // who asks for the packed bytes gets them
+  let raw = send(Request(Get, u("http://localhost/zip"),
+    h([("Accept-Encoding", "gzip")]), b"")) orelse bug("raw")
+  ["{r.body.size}", "{r.headers.has("Content-Encoding")}",
+    "{small is Net(Protocol(_))}", "{tiny is Net(Protocol(_))}",
+    "{raw.body.size < 1000}", "{raw.headers.has("Content-Encoding")}"]
+
+test "gzip is unpacked, up to the limit" {
+  let sched = deterministic(seed: 6)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = silent()
+  let lo = http.loopback()
+  with HttpServer = lo.server
+  with Http = lo.http
+  use l = http.listen(80) orelse bug("listen")
+
+  let got = race
+    forever(&l)
+    zipped()
+
+  assert got == ["100000", "false", "true", "true", "true", "true"]
+}
+
+// ---- what a server answers to bytes
+
+// sends bytes on a connection of its own and gives all that comes back
+fn raw(port: Int, bytes: Bytes, wait: Duration = 0.sec): Str needs Connect, Async =
+  use c = connect("localhost", port) orelse bug("connect")
+  c.writer().write(bytes) orelse bug("write")
+  if wait > 0.sec then sleep(wait)
+  else c.shutdown()
+  (c.reader().readAll() orelse bug("read")).decodeLossy
+
+fn statuses(text: Str): List<Str> =
+  text.split("HTTP/1.1 ").filter(p => p != "").map(p => p[..3])
+
+test "a server answers requests that are not in the form, and closes" {
+  let sched = deterministic(seed: 7)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = silent()
+  let m = sockets.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(80) orelse bug("listen")
+  let hello = "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"
+
+  let got = race
+    forever(&l)
+    [
+      // two requests on one connection
+      raw(80, (hello + hello).bytes),
+      // no Host, two of them, and one that is no host
+      raw(80, b"GET /hello HTTP/1.1\r\n\r\n"),
+      raw(80, b"GET /hello HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n"),
+      raw(80, b"GET /hello HTTP/1.1\r\nHost: x/y\r\n\r\n"),
+      raw(80, b"GET /hello HTTP/1.1\r\nHost: a@b\r\n\r\n"),
+      // HTTP/1.0 needs none, and the connection closes
+      raw(80, b"GET /hello HTTP/1.0\r\n\r\n" + hello.bytes),
+      // the request after a smuggled one is never read
+      raw(80, ("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n"
+        + "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n" + hello).bytes),
+      raw(80, ("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + "5\nhello\n0\n\n" + hello).bytes),
+      // the address
+      raw(80, b"GET hello HTTP/1.1\r\nHost: x\r\n\r\n"),
+      raw(80, b"GET /a#b HTTP/1.1\r\nHost: x\r\n\r\n"),
+      raw(80, b"GET * HTTP/1.1\r\nHost: x\r\n\r\n"),
+      raw(80, b"GET http://x/hello HTTP/1.1\r\nHost: other\r\n\r\n"),
+      raw(80, b"GET ftp://x/hello HTTP/1.1\r\nHost: x\r\n\r\n"),
+      raw(80, b"CONNECT x:443 HTTP/1.1\r\nHost: x\r\n\r\n"),
+      raw(80, b"GET /%zz HTTP/1.1\r\nHost: x\r\n\r\n"),
+      // what it expects
+      raw(80, b"POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n"
+        + b"Content-Length: 2\r\n\r\nhi"),
+      raw(80, b"POST /echo HTTP/1.1\r\nHost: x\r\nExpect: more\r\n\r\n"),
+      // a bug in a handler, and the server goes on
+      raw(80, ("GET /bug HTTP/1.1\r\nHost: x\r\n\r\n" + hello).bytes),
+      raw(80, b"garbage\r\n\r\n"),
+      raw(80, b""),
+    ].map(t => statuses(t).join(" "))
+
+  assert got == ["200 200", "400", "400", "400", "400", "200", "400", "400", "400",
+    "400", "400", "200", "400", "400", "400", "100 200", "417", "500 200", "400", ""]
+}
+
+test "the answer of a server" {
+  let sched = deterministic(seed: 8)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = silent()
+  let m = sockets.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(80) orelse bug("listen")
+
+  let got = race
+    forever(&l)
+    [raw(80, b"GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+      raw(80, b"HEAD /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+      raw(80, b"GET /empty HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+      // a line break in a value from outside
+      raw(80, b"GET /split?a%0d%0aSet-Cookie:%20x=1 HTTP/1.1\r\nHost: x\r\n"
+        + b"Connection: close\r\n\r\n")]
+
+  assert got[0] == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+    + "Content-Length: 5\r\nConnection: close\r\n\r\nhello"
+  assert got[1] == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+    + "Content-Length: 5\r\nConnection: close\r\n\r\n"
+  assert got[2] == "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+  assert got[3].startsWith("HTTP/1.1 400 ")
+  assert not got[3].contains("Set-Cookie")
+}
+
+test "a slow request is answered 408, and a large one 413 or 431" {
+  let sched = deterministic(seed: 9)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = silent()
+  let m = sockets.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(80) orelse bug("listen")
+  let small = ServerLimits(defaultLimits with (body: 10, head: 200), 5.sec, 7.sec, 4)
+
+  let got = race
+    forever(&l, small)
+    [
+      // the headers never end
+      raw(80, b"GET /hello HTTP/1.1\r\nHost: x\r\n", wait: 6.sec),
+      // the body never ends
+      raw(80, b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhi", wait: 8.sec),
+      // nothing is sent: the connection closes with no answer
+      raw(80, b"", wait: 6.sec),
+      raw(80, b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world"),
+      raw(80, ("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + "6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\n").bytes),
+      raw(80, ("GET /hello HTTP/1.1\r\nHost: x\r\nA: " + "a".repeat(200) + "\r\n\r\n").bytes),
+    ].map(t => statuses(t).join(" "))
+
+  assert got == ["408", "408", "", "413", "413", "431"]
+}
+
+// ---- the proxy
+
+// a proxy that answers every request itself, with its first line
+fn proxy(l: &Listener): List<Str> =
+  loop
+    use c = l.accept() orelse bug("accept")
+    let q = (c.reader().read(4096) orelse b"").decodeLossy
+    let line = q.split("\r\n")[0]
+    let auth = if q.contains("Proxy-Authorization: Basic dTpw") then " with u:p" else ""
+    let body = line + auth
+    c.writer().write(("HTTP/1.1 200 OK\r\nContent-Length: {body.byteSize}\r\n"
+      + "Connection: close\r\n\r\n{body}").bytes) orelse ()
+  []
+
+test "a request through a proxy names the whole address" {
+  let sched = deterministic(seed: 10)
+  with Async = sched
+  with Clock = sched.clock
+  let m = sockets.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  use l = listen(3128) orelse bug("listen")
+  with Http = http.client(proxy: Via(u("http://u:p@localhost:3128")))
+
+  let got = race
+    proxy(&l)
+    [(get(u("http://far.test/a?b=1")) orelse bug("1")).text,
+      (get(u("http://far.test:8080")) orelse bug("2")).text,
+      // no TLS here, so https through the proxy ends after CONNECT
+      "{capture { get(u("https://far.test/")) } is Net(_)}"]
+
+  assert got == ["GET http://far.test/a?b=1 HTTP/1.1 with u:p",
+    "GET http://far.test:8080/ HTTP/1.1 with u:p", "true"]
+}
