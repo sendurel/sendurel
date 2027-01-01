@@ -86,7 +86,7 @@ pub fn client(
     secure: Secure = noSecure(),
     limits: Limits = defaultLimits)
     : resource Http
-    needs Connect, Clock, Env, Async
+    needs Connect, Clock, Env
 ```
 
 It is one provider, made in `main`. Its `with` closes the connections that wait.
@@ -94,7 +94,7 @@ It is one provider, made in `main`. Its `with` closes the connections that wait.
 - **It keeps connections** for each scheme, host and port, and the requests of all tasks share them. At most `perHost` wait for one host, and at most `inAll` for all hosts: beyond that, the one that waited longest is closed.
 - **`idle` and `life` end a connection.** One that waited longer than `idle`, or was opened longer ago than `life`, is closed. So a changed address of a host is seen.
 - A connection goes back to the pool only when its answer was read to the end and nothing came after it.
-- **A kept connection that waited is looked at before it is used.** One that the server closed meanwhile, or that has bytes which no request asked for, is closed, and the request takes another. One that came back less than 100 ms ago is taken as it is.
+- **A kept connection is looked at before it is used.** One that the server closed meanwhile, or that has bytes which no request asked for, is closed, and the request takes another.
 - **`through`** sends every connection to one place, as a socket file. The host of an address then fills the header `Host` only.
 - **`limits`** is the most that the first line and the headers of an answer may have.
 - **`secure`** makes a connection safe for `https`. `noSecure()` refuses, with `net(Unsupported)`.
@@ -183,7 +183,6 @@ pub fn gitHub(base: Uri, token: Headers)
 
 ## Not decided
 
-- How a kept connection is looked at. It is a read of one byte with a limit of a millisecond, since `std/net` has no read that does not wait. That is why a connection that just came back is not looked at.
 - Whether `client` shows `Env` in what it needs, or reads the variables in another way.
 - The numbers: 60 seconds, 5 minutes, 32 connections, 32 MB, 10 redirects, and those of `patient`.
 - Whether `perHost` should also limit the connections that are in use.
