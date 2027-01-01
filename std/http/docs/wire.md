@@ -126,7 +126,7 @@ pub data Framing =
 - An answer may leave out the words after its status.
 
 ```
-pub unique codata Inbox =
+pub codata Inbox =
   .head(limit: Int): Bytes
       | end
       | net: NetError
@@ -137,12 +137,24 @@ pub unique codata Inbox =
   .exactly(n: Int): Bytes
       | net: NetError
       | bad: Fault
+  .upTo(max: Int): Bytes
+      | end
+      | net: NetError
   .rest(limit: Int): Bytes
       | net: NetError
       | bad: Fault
   .waiting(): Int
 
+pub codata Body =
+  .read(max: Int): Bytes
+      | end
+      | net: NetError
+      | bad: Fault
+  .ended(): Bool
+
 pub fn inbox(c: PlainConn): Inbox
+pub fn bodyOf(src: Inbox, f: Framing,
+    limits: Limits = defaultLimits): Body
 pub fn readBody(src: &Inbox, f: Framing,
     limits: Limits = defaultLimits): Bytes
     | net: NetError
@@ -152,7 +164,7 @@ pub fn readBody(src: &Inbox, f: Framing,
 - An `Inbox` holds the bytes that came over a connection and were not used yet. It does not close the connection.
 - `head` is `end` when the connection closed before a byte came.
 - `waiting` is the number of bytes that came and were not taken. After the last message of a connection it must be 0.
-- `readBody` reads a body of any of the four kinds. The lines after the last chunk are read as headers and dropped.
+- `bodyOf` gives a body of any of the four kinds piece by piece, and `ended` says whether it was read to its end. `readBody` reads it whole. The lines after the last chunk are read as headers and dropped.
 
 ```
 // src/proxy/read.sndl
@@ -179,11 +191,13 @@ pub fn requestBytes(m: Method,
     : Bytes | bad: Fault
 pub fn responseBytes(status: Int,
     h: Headers, body: Bytes): Bytes
+pub fn chunk(data: Bytes): Bytes
+pub let lastChunk: Bytes
 ```
 
 - The caller puts `Host` and `Content-Length` among the headers.
 - `requestBytes` is `bad` for a method that is no token, and for an address with a space, a control character or a byte outside ASCII.
-- A body is written with its length. `chunked` is read and never written.
+- A body is written with its length, or in chunks: each piece as `chunk(data)`, then `lastChunk`. A chunk with no data is a bug, since it would end the body.
 
 ## Not decided
 
