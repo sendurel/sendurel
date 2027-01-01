@@ -399,6 +399,8 @@ description = "kept"   # a note
 # what it is made of
 [dependencies]
 "acme/one" = { path = "../one" }
+# the others
+
 # the second
 "acme/two" = { path = "../two" }   # beside
 "acme/table" = { git = "$U/mono", tag = "v0.2.0" }
@@ -419,12 +421,14 @@ expect "the lockfile before" \
   "acme/cell acme/csv acme/one acme/table acme/two " "$(locked)"
 expect "remove says what went" "removed acme/two" \
   "$("$SNDL" remove acme/two 2> log)"
-expect "remove takes the line and its comment, and keeps the rest" \
+expect "remove takes the line and the comment above it, and keeps the rest" \
   'description = "kept"   # a note
 
 # what it is made of
 [dependencies]
 "acme/one" = { path = "../one" }
+# the others
+
 "acme/table" = { git = "'"$U"'/mono", tag = "v0.2.0" }
 
 [dev-dependencies]
