@@ -90,7 +90,7 @@ for row in csv.records(r)
 ## Rows as a data type
 
 ```
-pub data Options = (
+pub open data Options = (
   codec: CodecOptions,
   separator: Char,
   quotes: Bool,

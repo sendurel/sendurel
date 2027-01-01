@@ -73,7 +73,7 @@ A message is read strictly. Two programs that read one message in two ways are o
 | A message that ends before its body does | 400 |
 
 ```
-pub data Fault =
+pub open data Fault =
   | Malformed(what: Str)
   | HeadTooLarge
   | TargetTooLong
