@@ -48,6 +48,7 @@ pub data Options = (
   ext: Str = "",
   keepObjects: Bool = false,
   specialize: Bool = true,
+  threads: Int = 1,
 )
 ```
 
@@ -62,6 +63,7 @@ pub data Options = (
 - `notBuiltRun` makes what the program reaches and is not built a bug where it runs, instead of a reason to stop.
 - `keepObjects` leaves those objects beside the output, to look at them.
 - `specialize` makes a copy of a function marked `@specialize` for each set of types it is called with. Without it each call takes the function itself.
+- `threads` is how many modules are made into machine code at once, each on a thread of its own. Machine code is the one part of a build that runs on several threads. The program and the files of the cache are the same for every number, and so is the message when modules fail. The largest modules are begun first.
 - `bound` is the size of the cache in bytes past which it is pruned; 0 is none. `sizeOf` reads a size as `"2 GB"`.
 - `times` prints how long each part of the build took.
 - `run` says which laws a runner of tests tries, and how it generates values.
