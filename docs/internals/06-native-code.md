@@ -88,6 +88,7 @@ The caller of a function gives it each argument with a count, or lends it: the c
 - A function only reads a parameter when it stores it nowhere, gives it back to nobody, and passes it only to functions that read it too. Nothing taken out of it may be changed in place, and after its last use the function calls nothing.
 - A function called as a value owns what its type says. A stub in front of it drops the arguments that the function only read.
 - A part of a lent value, as `b.xs`, has no count of its own while it is only read.
+- A value read out of a variable, a list or an object has no count while it is only looked at, when what holds it lives longer and nothing changes it in between. This holds over the ways of an `if` or a `match`, and for the item of a `for`.
 - A store into an array that lives on, `a[i] = v`, reads the array and counts nothing.
 - A slice that is only lent, as in `sum(&a[1..])`, is four words in the frame, with no object on the heap and no count. One that something may keep, as a lambda does, is an object.
 
