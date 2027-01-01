@@ -574,6 +574,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-993 | `number_keys.sndl` | The keys of a set or a map that are numbers written out stand in the order of their type |
 | T-276 | `numbered_cases.sndl` | Cases with a number: a backing type, `value`, `from` and a rest case |
 | T-1278 | `object_callback.sndl` | Objects with state behind a wrapper, and a tail that waits |
+| T-1509 | `one_interface_needed_twice.sndl` | An interface may need another one twice |
 | T-1352 | `open_case_argument.sndl` | A case that leaves a type open takes it from the parameter it is given to |
 | T-632 | `operator_needs.sndl` | The operators of the number types through a need: a generic function that takes `Add<T, T => T>` and the others, on each number type |
 | T-1505 | `own_name_of_an_operation.sndl` | A function may have the name of an operation whose interface the file does not import by name |
