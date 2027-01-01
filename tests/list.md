@@ -302,6 +302,8 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-037 | `propagation.sndl` | An exit that passes through two callers untouched |
 | T-044 | `railway.sndl` | Four steps with exits, handled once at the end |
 | T-1418 | `specialize.sndl` | A function marked `@specialize` gives what the function without the mark gives: over numbers and a type of the program, with a list changed in place, a call of itself, a function value, a default, an exit, a call from generic code and the function as a value |
+| T-2000 | `specialize_const.sndl` | A function marked `@specialize` with a `const` parameter, and one that is given a given its caller was passed, give what the function without the mark gives |
+| T-2003 | `specialize_givens.sndl` | A copy of a function marked `@specialize` uses copies of the generic givens that it asks for, and gives what the function without the mark gives |
 | T-2004 | `specialize_named.sndl` | A copy of a function marked `@specialize` has the givens of its call: a named given beside the default, for the item's type and for a type inside it, by an alias, through a call in the copy and from generic code, with the `Eq` that a named `Ord` brings |
 | T-903 | `supervise_statement.sndl` | `supervise` as a statement, with a restart and with a last value |
 | T-266 | `supervise_value.sndl` | `supervise` as a value, the `Bug` it hands over, `restart`, and cleanup before the clause |

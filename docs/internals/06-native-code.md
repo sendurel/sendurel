@@ -53,7 +53,7 @@ A value is a word: a number, or the address of an object. A value of two words i
 - A list, a text, a set or a map with one holder is changed in place.
 - An object of at most 1,024 bytes is a block of the runtime's own region, by its size. A larger one comes from `malloc`.
 - Generic code has one copy. A function takes the words of its arguments in the order core declares them, then the givens, then the descriptors of its type variables.
-- A function marked `@specialize` has a copy for each set of types besides, with no hidden given and no descriptor. A copy is a module of its own in the program, so it has its own object, named by the function and the types.
+- A function marked `@specialize` has a copy for each set of types besides, with no descriptor, and with a hidden given only where the caller was passed one itself. A copy is a module of its own in the program, so it has its own object, named by the function and the types.
 - A descriptor says whether the values of its type are counted objects. A record of one field is held as that field, so the descriptor of `Box<T>` follows the one of `T`.
 
 ## Who holds a value
