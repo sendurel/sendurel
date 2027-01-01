@@ -1274,6 +1274,9 @@ Each breaks one rule, which its text names.
 | T-725 | `modifier_twice.sndl` | A modifier written twice |
 | T-355 | `module_doc_in_src/` | A `//!` in a file directly in `src/`, the module with no name |
 | T-354 | `module_doc_other_file/` | The file named after the module, with the module's doc comment |
+| T-3005 | `multishot_lent_value.sndl` | A value with no name that holds a kept continuation, lent to a function that performs a `@multishot` operation |
+| T-3003 | `multishot_once_function.sndl` | A function that runs once, held where a `@multishot` operation runs |
+| T-3004 | `multishot_walked_list.sndl` | A list with no name that holds kept continuations, walked where a `@multishot` operation runs |
 | T-357 | `named_first_two_ways.sndl` | A call whose named arguments name the first parameter of two functions of one name |
 | T-987 | `named_fn_exit.sndl` | A function that can leave by an exit, given by its name to a `keep` type that does not name the exit |
 | T-988 | `named_fn_field.sndl` | A function that needs an effect, given by its name to the field of a record whose type does not name the effect |
