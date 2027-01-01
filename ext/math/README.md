@@ -12,6 +12,7 @@ The package is in the group `ext`. The module `math` itself holds nothing. Each 
 | --- | --- |
 | [math.special](docs/special.md) | the error function and its inverse, the gamma and beta functions with their incomplete forms, digamma, the Bessel functions |
 | [math.linalg](docs/linalg.md) | a matrix with its sizes in the type, `Mat<R, C>`, and [the decompositions](docs/decompositions.md) of a matrix of `std/math`: QR, Cholesky, least squares, eigenvalues, singular values |
+| [math.matrix](docs/matrix.md) | matrices and vectors over any number type, with exact solutions over a `Rational` |
 | [math.dual](docs/algorithms.md) | derivatives with no rule written by hand |
 | [math.primes](docs/algorithms.md) | primes, factors and congruences |
 | [math.combinatorics](docs/algorithms.md) | orders, choices and splittings, and their counts |
