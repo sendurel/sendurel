@@ -462,7 +462,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-079 | `in_out.sndl` | Pop through an in-out argument and through a dot call |
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
 | T-1272 | `in_out_order.sndl` | The order of a change in-out, and two places of one variable |
-| T-1426 | `in_out_same_item.sndl` | Two in-out arguments that are one item of a collection: a bug at the call when the item is not plain |
+| T-1426 | `in_out_same_item.sndl` | Two in-out arguments that are one item of a collection: a bug at the call when the item is not plain, or one is a part of the other |
 | T-1704 | `index_item_lent.sndl` | An `Index` that lends a unique item |
 | T-1364 | `index_lends.sndl` | `Index` lends its collection, so a unique type takes `s[i]` |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
