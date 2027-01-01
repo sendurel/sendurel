@@ -84,6 +84,14 @@ else
 fi
 total=0; passed=0; failed=0; nobuild=0; leaky=0
 only="$*"
+# a name that is no case would run nothing
+for w in $only; do
+  [ -f "$X/$w.sndl" ] || [ -d "$X/$w" ] ||
+    { [ -n "$win" ] && [ -f "$X/windows.d/$w.sndl" ]; } || {
+      echo "$w: no such case"
+      failed=$((failed + 1))
+    }
+done
 pick() {
   [ -z "$only" ] && return 0
   for w in $only; do [ "$w" = "$1" ] && return 0; done
