@@ -168,6 +168,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | --- | --- | --- |
 | T-1423 | `alias_in_with.sndl` | An alias of an effect names it in `with` |
 | T-1248 | `answering_calls.sndl` | A provider made by `answering` forwards exits and blocks, takes exits, and its calls compare, hash and show |
+| T-3000 | `become_in_clause.sndl` | `become` in a clause of a `handle`: the clause, the `handle` and the function around it end, and the call takes their place |
 | T-970 | `block_scope.sndl` | A block given to an operation runs with the handlers of its writer, and a function an object keeps with those of the place where the object is made |
 | T-356 | `bug_in_operation.sndl` | A bug raised inside an operation of a provider is caught by `expectBug` around the call |
 | T-720 | `call_arms.sndl` | A call as data in the arms of a match: with a guard, a name for the whole, a further alternative and `::`; and an exit list that ends in `..` before `needs` |
@@ -975,6 +976,7 @@ Each breaks one rule, which its text names.
 | T-879 | `assert_exclamation.sndl` | `assert !ok`, as other languages write it |
 | T-843 | `assert_orelse_value.sndl` | A value after `orelse` on an `assert`, which is dropped |
 | T-895 | `assign_tuple.sndl` | An assignment to a tuple, or to the result of a call |
+| T-3001 | `become_after_resume.sndl` | A `become` in a clause that calls `resume` |
 | T-423 | `become_in_block.sndl` | A `become` in a block given to a function |
 | T-319 | `become_lends_local.sndl` | `become f(&c)` where `c` is a local of the current function |
 | T-422 | `become_lends_var.sndl` | `become f(!x)` where `x` is a `var` of the current function |
