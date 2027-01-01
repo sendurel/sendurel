@@ -1100,6 +1100,13 @@ the signature named that effect.
 A kept lambda may run after the `with`, so its type
 names `A`, X11 when it does not (`keptOver`,
 xsolve.sndl).
+A call of any function value whose type has
+`needs A` is X02 too where no `with`, no signature
+and no type of a lambda around it names `A`
+(`varsLeft`, xsolve.sndl).
+An alias of an effect or of a type variable is
+replaced where a type is read (`openLent`,
+tyops.sndl), so these checks never meet one.
 
 ```
 fn run<A>(body: {Int needs A}): Int =
