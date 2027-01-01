@@ -658,7 +658,7 @@ def batch(job):
 
 def main(prog=program, what='units'):
     p = argparse.ArgumentParser(
-        description=sys.modules[prog.__module__].__doc__,
+        description=sys.modules['__main__'].__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--seed', type=int, default=1)
     p.add_argument('--count', type=int, default=400)

@@ -216,7 +216,7 @@ python3 tools/generated/localfns.py --count 400
 
 It has the options of `objects.py`, but for `--shapes`.
 
-## Slices, borrows, numbers and channels
+## Slices, borrows, numbers, channels and resources
 
 Four writers know each line that a unit must print,
 since they keep the values as they write. They share
@@ -227,6 +227,7 @@ python3 tools/generated/slices.py --count 400
 python3 tools/generated/borrows.py --count 400
 python3 tools/generated/numbers.py --count 400
 python3 tools/generated/channels.py --count 400
+python3 tools/generated/resources.py --count 400
 ```
 
 - `slices.py` has two arrays and a list of one item
@@ -252,6 +253,18 @@ python3 tools/generated/channels.py --count 400
   task at its start, on the seeded scheduler or a
   pool of threads. Each resource must be closed once,
   whatever the order of the tasks.
+- `resources.py` opens resources, plain ones and ones
+  marked `@finish`, and moves them into arguments,
+  tuples, lists, records, a channel, a task and the
+  branches of `par` and `race`. Between the moves
+  stand calls that may leave. A unit runs once for
+  each such call and each way to leave, an exit or a
+  bug. Each resource writes down its opening and its
+  close, and the unit prints `ok` when every opened
+  one is closed once. `SIBLING=0` leaves out the
+  shapes in which a call leaves beside a resource
+  that has no `use` yet, and `PART=n` writes one
+  shape only.
 
 `--quick` leaves the interpreter out, `--show SEED`
 prints a unit with what it must print, and `--seed`,
@@ -316,8 +329,9 @@ table leaves out nothing.
   and called under another.
 - `localfns.py` runs local functions with defaults and
   named arguments.
-- `slices.py`, `borrows.py`, `numbers.py` and
-  `channels.py` are the four writers above.
+- `slices.py`, `borrows.py`, `numbers.py`,
+  `channels.py` and `resources.py` are the five
+  writers above.
 - `shrink.py` makes a failing program smaller.
 
 A new construct needs three parts: a way to
