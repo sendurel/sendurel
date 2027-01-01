@@ -100,7 +100,7 @@ pub fn typeName<T>(): Str
 - Inside `if c.holds(x)`, a field of `c` may be read from `x`.
 - Building a value is `make(fs, f => e)` for a record and `c.make(f => e)` for a case. The lambda is copied for each field, and `e` must have that field's type.
 - `f.default` gives the value the constructor uses when the field is left out. Its names are looked up where the type is declared. A default that names an earlier field is read inside the lambda of `make` only, where the earlier fields have their values. A `comptime` block does not read `f.default`.
-- `Record` is a type with one case of its own name, in either spelling: `data Point = (x: Int)` and `data Point = | Point(x: Int)` are the same type. `Union` is every other data type, also one with a single case of another name.
+- `Record` is a type with one case of its own name, in either spelling: `data Point = (x: Int)` and `data Point = | Point(x: Int)` are the same type. Only `open` tells the two spellings apart, and [API evolution](32-api-evolution.md) says how. `Union` is every other data type, also one with a single case of another name.
 - `Hidden` is a primitive, a function, codata, or an opaque type seen from outside its module. A `derives` line stands on the type's declaration, inside its module, so it sees the fields.
 - `Wrapper` is a refinement or a wrapper type. `make` on it goes through the constructor, so the condition is checked.
 - `reject(text)` ends the `derive` with a compile error at the `derives` line.
