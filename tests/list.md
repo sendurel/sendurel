@@ -970,6 +970,7 @@ Each breaks one rule, which its text names.
 | T-1016 | `array_write_two_branches.sndl` | Two branches of a par do not write items of one array |
 | T-3208 | `asm_block_call.sndl` | A block calls nothing |
 | T-3207 | `asm_block_feature.sndl` | A block with an instruction that not every processor has |
+| T-3213 | `asm_block_moved_base.sndl` | A block does not move the register of the thread by a load |
 | T-3210 | `asm_block_no_operand.sndl` | A name in the text that is no operand of the block |
 | T-3201 | `asm_block_no_unsafe.sndl` | A block of assembly stands behind unsafe |
 | T-3203 | `asm_block_operand_type.sndl` | An operand of a block is held in one register |

@@ -355,6 +355,11 @@ text and has the assembler of the target read it.
   registers of the operands, the stack, the
   registers that the running code needs, the
   calls and jumps, and the features.
+- An operand that asks for any register gets none
+  that an instruction uses with no word for it,
+  as `rdx` of `mul` (`x64Unnamed`). On ARM64 a
+  place in memory that moves its base, as
+  `[x1], 16`, changes that register.
 - The option `wipe` adds instructions that put 0
   into what the block changed or got.
 
