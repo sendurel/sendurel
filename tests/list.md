@@ -457,6 +457,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-077 | `object_var.sndl` | A counter object that captures a var |
 | T-772 | `owned_provider.sndl` | A provider of the type `resource E` owns the resources its clauses capture. `with` takes it over and closes it after the lines it covers, on every way out: the end, an exit, a `return`, a bug and a cancel. A plain provider fits where one is expected |
 | T-775 | `owned_provider_values.sndl` | A `resource Db` as a value like others: in a list, an `Option`, a field, a loop, with a plain provider in its place, and one that owns another |
+| T-1629 | `patterns_that_take.sndl` | Alternatives, `if` with no `else` and `while`: what a pattern takes out is closed once, and no name of it counts as dropped |
 | T-1273 | `pinned_variable.sndl` | A type variable marked `pinned` takes any type, also a resource |
 | T-610 | `program_writer.sndl` | A writer that the program made is lent what is written to it, as one of the system is, and gives back nothing it was not given |
 | T-1274 | `provider_state.sndl` | A provider that keeps state: a block that may only exit, and turns |
