@@ -680,7 +680,7 @@ The page is that of the reference.
 | Rule | What it refuses | Page |
 | --- | --- | --- |
 | U01 | a value used after it moved | [State and borrowing][bor] |
-| U02 | a borrow that is moved, stored or returned | [State and borrowing][bor] |
+| U02 | a borrow that is moved, stored or returned, or an item that is not plain and moves by an index | [State and borrowing][bor] |
 | U03 | a value moved inside a loop, which the next round needs | [State and borrowing][bor] |
 | U04 | a value moved out of a block, a kept function or a clause that may run again | [State and borrowing][bor] |
 | U05 | a borrow captured by a kept function, an object or a task | [State and borrowing][bor] |

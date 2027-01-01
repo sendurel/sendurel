@@ -471,6 +471,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1426 | `in_out_same_item.sndl` | Two in-out arguments that are one item of a collection: a bug at the call when the item is not plain, or one is a part of the other |
 | T-1704 | `index_item_lent.sndl` | An `Index` that lends a unique item |
 | T-1364 | `index_lends.sndl` | `Index` lends its collection, so a unique type takes `s[i]` |
+| T-3427 | `item_in_its_place.sndl` | An item that is not plain is named, exchanged or taken out |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
 | T-1625 | `match_of_use.sndl` | A pattern on a name of a `use`: the part that an arm takes is closed once, and where the arm only reads, the `use` closes the whole |
 | T-1624 | `moved_in_block.sndl` | A resource of a `use` that moves inside a branch of `par` or `race`, or inside the block of `supervise` or `scope`, is closed once |
@@ -1185,6 +1186,7 @@ Each breaks one rule, which its text names.
 | T-909 | `inplace_second.sndl` | A value of a variable marked `@inplace` is kept a second time |
 | T-1190 | `insertion_empty.sndl` | An empty insertion |
 | T-722 | `insertion_only_string.sndl` | An insertion that holds only a string |
+| T-3425 | `item_moved_by_index.sndl` | An item that is not plain moves out of an array by its index |
 | T-1000 | `jump_out_of_operation.sndl` | A block given to an operation leaves by no `return` where the operation has only the needs of the block |
 | T-1605 | `kept_captures_pinned.sndl` | A kept function captures no pinned value |
 | T-850 | `kept_fn_assigns_var.sndl` | A kept function that only assigns a `var` captures it |
@@ -1209,6 +1211,7 @@ Each breaks one rule, which its text names.
 | T-853 | `lent_twice_two_loops.sndl` | The elements of two loops over one list are lent in one call |
 | T-1413 | `list_for_slice.sndl` | A list of small numbers where a slice is expected, at a parameter that is not the first: only an array of them holds them packed |
 | T-1415 | `list_for_slice_store.sndl` | A list is lent to a function that stores through its slice: the store would change a value that another name holds too |
+| T-3426 | `list_joined_used_after.sndl` | A list of unique items is used after a `+` took it |
 | T-1379 | `list_no_storing_slice.sndl` | A slice that stores into a list is taken from a list that no variable holds |
 | T-1736 | `list_of_c_numbers.sndl` | A list of a small number of C, of data with C's layout or of a type variable does not lend as a slice, and nor does a part of one: foreign code would read other numbers |
 | T-1377 | `list_part_where_list.sndl` | `&xs[a..b]` of a list is a slice, and does not pass where a list is asked |

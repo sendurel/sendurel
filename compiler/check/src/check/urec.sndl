@@ -124,6 +124,11 @@ pub data ULocal = (
 ///   locals bound before it. 89: it ends.
 /// - 90: `as` binds the local `a` to the whole that the
 ///   locals from `c` up to `d` are parts of.
+/// - 91: an index reads an item of the type `ty`, which
+///   its collection keeps. `b` is 0 when the item moves,
+///   1 or 2 when it is lent, and 3 as for 2. `name` is
+///   the collection as it is written, and `what` as for
+///   2. `a` is 1 for a part that a range reads.
 pub data UEv = (
   k: Int,
   a: Int = -1,
@@ -191,6 +196,9 @@ pub data URec = (
   // the calls that give back a borrow: where each ends,
   // and the event that uses what it gives
   lends: List<(Int, Int)> = [],
+  // the items that an index reads: where each ends, and
+  // its event
+  items: List<(Int, Int)> = [],
   // where the calls start that never come back
   nevers: List<Int> = [],
   // the function whose `return` gives back a borrow: -1
@@ -320,8 +328,12 @@ fn useAt(ev: Env, at: Int): Int =
 /// The place of `e` keeps the root owned: a
 /// lend or a read. `mode` 1, or 2 for a lend
 /// written `&`, until the place it stands in
-/// takes it with 1.
-pub fn uKeep(ev: !Env, e: Expr, mode: Int) =
+/// takes it with 1. One that moved into a call
+/// stays so, but for a call whose borrow gets a name
+/// (`named`).
+pub fn uKeep(ev: !Env, e: Expr, mode: Int, named: Bool = false) =
+  let it = itemAt(ev, e)
+  if it >= 0 and not tookOver(ev, it) then ev.ur.evs[it].b = mode
   if not ev.ur.lends.isEmpty then
     if orElseOf(e) is Some((x, y)) then
       // either may be a borrow that a call gives back
@@ -331,8 +343,67 @@ pub fn uKeep(ev: !Env, e: Expr, mode: Int) =
   let at = uRootAt(ev, e)
   if at < 0 then return
   let i = useAt(ev, at)
-  if i < 0 then return
+  if i < 0 or tookOver(ev, i) and not named then return
   ev.ur.evs[i].b = mode
+
+// Whether the use at event `i` is a move that is done: in
+// `c.boxed.n` the call of `boxed` took `c` over, and what
+// is read then is a part of its result.
+fn tookOver(ev: Env, i: Int): Bool =
+  ev.ur.evs[i].b == 0 and ev.ur.evs[i].what != ""
+
+// The event of the item that the path `e` ends in, or
+// goes through: `xs[i]`, `xs[i].f`, `&xs[i]`. -1 when
+// there is none that is not plain.
+fn itemAt(ev: Env, e: Expr): Int =
+  if ev.ur.items.isEmpty then return -1
+  match e.kind
+    EParen(i) => itemAt(ev, i)
+    EDot(_, recv, _, _, _) => itemAt(ev, recv)
+    EUnary(op, x) => if op == "&" or op == "!" then itemAt(ev, x) else -1
+    EIndex(_, _, _) =>
+      for i in 1..=ev.ur.items.size
+        let (end, event) = ev.ur.items[ev.ur.items.size - i]
+        if end == e.range.end then return event
+      -1
+    _ => -1
+
+/// An index `recv[i]` of core, which stands at `r`, reads
+/// an item of type `t`, or a `part` by a range. The collection keeps the item, so
+/// one that is not plain is lent. What a call has just
+/// made is nobody else's, and its item may move.
+pub fn uItem(bx: BX, ev: !Env, recv: Expr, t: Ty, r: Range,
+             part: Bool = false) =
+  let now = zonk(ev, t)
+  if isBorrowTy(now) then return
+  if not hasFreeSlot(ev, now) and uKindOf(bx, ev, now) == 0 then return
+  if madeHere(ev, recv) then return
+  // `pop` of core is where an item leaves a list: it takes
+  // the first one and the rest at once
+  if ev.mod == 0 and ev.entry >= 0
+      and bx.db.entries[ev.entry].name == "pop" then
+    return
+  ev.ur.items .= push((r.end, ev.ur.evs.size))
+  ev.ur.evs .= push(UEv(91, at: r.start, ty: t, a: if part then 1 else 0,
+    name: wayOf(uRootName(recv), stepsOf(recv)).replace("[..]", "[i]")))
+
+// Whether a path starts at the result of a call that is
+// no borrow.
+fn madeHere(ev: Env, e: Expr): Bool =
+  match e.kind
+    EParen(i) => madeHere(ev, i)
+    EDot(_, recv, _, _, _) => madeHere(ev, recv)
+    EIndex(_, recv, _) => madeHere(ev, recv)
+    ECall(_, _, _, _) => not uHasRoot(ev, e)
+    EDotCall(_, _, _, _, _, _, _, _) => not uHasRoot(ev, e)
+    _ => false
+
+/// A place as it is written, without its indexes.
+pub fn wayOf(root: Str, steps: List<Str>): Str =
+  var t = root
+  for s in steps
+    t = if s == "[]" then t + "[..]" else t + "." + s
+  t
 
 // The two sides of an `orelse`.
 fn orElseOf(e: Expr): Option<(Expr, Expr)> =
@@ -344,6 +415,9 @@ fn orElseOf(e: Expr): Option<(Expr, Expr)> =
 /// The place of `e` is a move, and says
 /// where to.
 pub fn uWhat(ev: !Env, e: Expr, what: Str) =
+  let it = itemAt(ev, e)
+  if it >= 0 and ev.ur.evs[it].b == 0 and ev.ur.evs[it].what == "" then
+    ev.ur.evs[it].what = what
   let at = uRootAt(ev, e)
   if at < 0 then return
   let i = useAt(ev, at)
@@ -392,7 +466,7 @@ pub fn uZonk(ev: !Env) =
   if j < ev.ur.evs.size then
     var es = ev.ur.evs
     while j < es.size
-      if (es[j].k == 30 or es[j].k == 74) and not isHole(es[j].ty) then
+      if (es[j].k == 30 or es[j].k == 74 or es[j].k == 91) and not isHole(es[j].ty) then
         es = es with [j: es[j] with (ty: zonk(ev, es[j].ty))]
       else if es[j].k == 77 and es[j].lent.any(x => x.out == 2
           or x.ty is YSlice(_, _)) then
@@ -413,7 +487,25 @@ pub fn uZonk(ev: !Env) =
 pub fn uPattern(ev: !Env, e: Expr, from: Int, at: Int) =
   uKeep(!ev, e, 1)
   uSliceParts(!ev, e, from)
-  uArmPattern(!ev, uUseOf(ev, e), from, at)
+  if not uItemParts(!ev, e, from, at) then
+    uArmPattern(!ev, uUseOf(ev, e), from, at)
+
+/// The parts since `from` of an item in its place, or of a
+/// value that is lent. True when each is a name for a
+/// borrow, and nothing moves.
+pub fn uItemParts(ev: !Env, e: Expr, from: Int, at: Int): Bool =
+  // `match &xs[0]`: each part is a name for a borrow
+  if isLent(e) and uHasRoot(ev, e) then
+    for i in from..ev.ur.locals.size
+      ev.ur.locals[i] = ev.ur.locals[i] with (borrowed: true, named: true,
+        made: [(e.range.start, e.range.end)])
+    return true
+  let it = itemAt(ev, e)
+  if it >= 0 and not tookOver(ev, it) and from < ev.ur.locals.size then
+    let x = ev.ur.evs[it]
+    ev.ur.evs .= push(x with (b: 3, at: at, c: from,
+      d: ev.ur.locals.size, what: "into the pattern"))
+  false
 
 /// The event that uses the place `e`, which was just read,
 /// or -1. An arm of a long `match` is far from it.
@@ -425,7 +517,7 @@ pub fn uUseOf(ev: Env, e: Expr): Int =
 pub fn uArmPattern(ev: !Env, i: Int, from: Int, at: Int) =
   if i < 0 then return
   let x = ev.ur.evs[i]
-  if x.k != 2 or from >= ev.ur.locals.size then return
+  if x.k != 2 or tookOver(ev, i) or from >= ev.ur.locals.size then return
   ev.ur.evs .= push(UEv(2, a: x.a, b: 3, at: at, c: from,
     d: ev.ur.locals.size, what: "into the pattern", steps: x.steps))
 
@@ -472,6 +564,8 @@ pub fn uTruncate(ev: !Env, n: Int) =
   ev.ur.evs = ev.ur.evs[0..n]
   if not ev.ur.lends.isEmpty then
     ev.ur.lends = ev.ur.lends.filter(l => l.1 < n)
+  if not ev.ur.items.isEmpty then
+    ev.ur.items = ev.ur.items.filter(l => l.1 < n)
   if ev.ur.ze > n then ev.ur.ze = n
 
 /// The locals bound since `from` are `use`
@@ -783,6 +877,23 @@ pub fn pathsPart(a: List<Str>, b: List<Str>): Bool =
     if a[i] != b[i] then return true
   false
 
+fn isLent(e: Expr): Bool =
+  match e.kind
+    EParen(i) => isLent(i)
+    EUnary(op, _) => op == "&"
+    _ => false
+
+/// The pattern of a `let` bound the locals since `from`
+/// to parts of `e`. An item in its place moves only when
+/// one of the parts is not plain.
+pub fn uLetParts(ev: !Env, e: Expr, from: Int) =
+  if isLent(e) then
+    uPattern(!ev, e, from, e.range.end)
+    return
+  let it = itemAt(ev, e)
+  if it < 0 or not tookOver(ev, it) then return
+  ev.ur.evs[it] = ev.ur.evs[it] with (b: 3, c: from, d: ev.ur.locals.size)
+
 /// The local bound last is a slice of the place `e`.
 pub fn uViews(ev: !Env, e: Expr) =
   let path = pathOf(e)
@@ -857,7 +968,7 @@ pub fn uNamesCall(ev: !Env, e: Expr): Option<Range> =
     if i < 0 then continue
     // a name beside a call, as in `child(&s) orelse c`
     if parts.size == 1 and uRootAt(ev, p) < callAt then return None
-    uKeep(!ev, p, 1)
+    uKeep(!ev, p, 1, named: true)
     made .= push((p.range.start, p.range.end))
     let l = ev.ur.locals[ev.ur.evs[i].a]
     if l.temp and gone is None then gone = Some(p.range)
@@ -869,6 +980,8 @@ pub fn uNamesCall(ev: !Env, e: Expr): Option<Range> =
 
 /// A function gives back `e` as a borrow (U22).
 pub fn uGivesBack(ev: !Env, e: Expr) =
+  let it = itemAt(ev, e)
+  if it >= 0 then ev.ur.evs[it].b = 1
   let at = uRootAt(ev, e)
   var i = if at < 0 then -1 else ev.ur.evs.size - 1
   if at >= callAt then i = useAt(ev, at)
