@@ -1188,10 +1188,14 @@ Each breaks one rule, which its text names.
 | T-1194 | `key_path_join.sndl` | Two key paths whose types do not chain |
 | T-1195 | `lambda_count.sndl` | A lambda with one parameter too many |
 | T-865 | `lambda_uses_lent.sndl` | A lambda of a call uses the object that the call is lent |
+| T-2715 | `law_in_out.sndl` | A law with an in-out parameter |
+| T-2716 | `law_named_as_operation.sndl` | A law with the name of an operation |
 | T-395 | `law_needs_effect.sndl` | A law that needs an effect |
+| T-2717 | `law_needs_order.sndl` | A law uses `<` and its interface has no `Ord` |
 | T-397 | `law_not_a_condition.sndl` | A law whose body is no `Bool` |
 | T-1196 | `law_replaced_by_given.sndl` | A given does not write a law |
 | T-396 | `law_takes_exit.sndl` | A law that takes an exit |
+| T-2714 | `law_with_default.sndl` | A law with a default for a parameter |
 | T-998 | `lazy_rest_unwritten.sndl` | What a lazy value does leaves by a rest that the private function which reads it does not write |
 | T-863 | `lent_to_its_user.sndl` | A local function uses an object, and is lent the same one |
 | T-853 | `lent_twice_two_loops.sndl` | The elements of two loops over one list are lent in one call |
