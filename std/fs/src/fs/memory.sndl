@@ -7,6 +7,14 @@ import std/io { IoError, Reader, Writer }
 // what memoryFs keeps of an entry
 data Rights = (mode: Mode, owner: Owner)
 
+// a lock that an open file holds: the file, the number
+// of the open file, and whether it is shared
+data Held = (file: Shared<Bytes>, by: Int, shared: Bool)
+
+// the locks of a memoryFs, and the number of the file
+// that was opened last
+data Locks = (held: Shared<List<Held>>, last: Shared<Int>)
+
 /// A file system in memory. Its state is in
 /// shared cells, so a copy of the value sees
 /// the same files. It keeps no clock: every
@@ -45,6 +53,8 @@ pub fn memoryFs(files: Map<Path, Bytes>)
   // none has the default of its kind
   var noModes: Map<Path, Rights> = [:]
   let modes = Shared(noModes)
+  var noLocks: List<Held> = []
+  let locks = Locks(Shared(noLocks), Shared(0))
   // each link with the text of its target
   var noLinks: Map<Path, Str> = [:]
   let links = Shared(noLinks)
@@ -163,7 +173,7 @@ pub fn memoryFs(files: Map<Path, Bytes>)
     let data = cell.value.get(p)
       orelse exit io(NotFound)
     require(p, false)
-    readFile(data)
+    readFile(data, locks)
   .create(raw) =>
     let p = real(raw, true)
     if not hasDir(p) then exit io(NotFound)
@@ -172,7 +182,7 @@ pub fn memoryFs(files: Map<Path, Bytes>)
     else dirWritable(p)
     let file = made(p)
     file.update(_ => b"")
-    writeFile(file, false)
+    writeFile(file, false, locks)
   .createNew(raw) =>
     // a link at the end is in the way, and not
     // followed
@@ -188,14 +198,14 @@ pub fn memoryFs(files: Map<Path, Bytes>)
       if m.has(p) then m else m with [p: fresh])
     let there = cell.value.get(p) orelse fresh
     if not same(there, fresh) then exit io(Exists)
-    writeFile(fresh, false)
+    writeFile(fresh, false, locks)
   .append(raw) =>
     let p = real(raw, true)
     if not hasDir(p) then exit io(NotFound)
     if isDir(textOf(p)) then exit io(Exists)
     if cell.value.has(p) then require(p, true)
     else dirWritable(p)
-    writeFile(made(p), true)
+    writeFile(made(p), true, locks)
   .modify(raw) =>
     let p = real(raw, true)
     if isDir(textOf(p)) then
@@ -204,7 +214,7 @@ pub fn memoryFs(files: Map<Path, Bytes>)
       orelse exit io(NotFound)
     require(p, false)
     require(p, true)
-    changeFile(data)
+    changeFile(data, locks)
   .exists(raw) =>
     let p = real(raw, true)
       on io(_) => return false
@@ -354,7 +364,7 @@ pub fn memoryFs(files: Map<Path, Bytes>)
     let file = made(p)
     setRights(p, rightsOf(p)
       with (mode: Mode.fromBits(0o600)))
-    (p, writeFile(file, false))
+    (p, writeFile(file, false, locks))
   .makeTempDir(prefix) =>
     plainName(prefix)
     let p = freshName(prefix, "")
@@ -493,9 +503,10 @@ fn epoch(): Instant = fromUnixMs(0)
 
 // a file that reads: all its readers go on from the
 // same place, and see what is added to it later
-fn readFile(data: Shared<Bytes>): File =
+fn readFile(data: Shared<Bytes>, locks: Locks): File =
   let at = Shared(0)
   let isOpen = Shared(true)
+  let me = opened(locks)
   .reader() => onward(data, at, isOpen)
   .writer() =>
     bug("a file opened for reading has no writer")
@@ -506,12 +517,52 @@ fn readFile(data: Shared<Bytes>): File =
   .size() => data.value.size
   .setSize(size) =>
     bug("setSize of a file opened for reading")
-  .close() => isOpen.update(_ => false)
+  .lock(shared) => waited(locks, data, me, shared)
+  .tryLock(shared) => taken(locks, data, me, shared)
+  .unlock() => given(locks, me)
+  .close() =>
+    given(locks, me)
+    isOpen.update(_ => false)
+
+// the number of a file that is opened now
+fn opened(locks: Locks): Int =
+  var no = 0
+  locks.last.update(n =>
+    no = n + 1
+    no)
+  no
+
+// Takes the lock of a file for the open file `me`,
+// when no other open file holds one that is in the
+// way; one step, so one of two threads gets it.
+fn taken(locks: Locks, file: Shared<Bytes>, me: Int,
+         shared: Bool): Bool =
+  var got = false
+  locks.held.update(all =>
+    if all.any(h => h.by == me) then
+      bug("a file that holds a lock asks for another")
+    let free = all.all(h =>
+      not same(h.file, file) or (shared and h.shared))
+    got = free
+    if free then all + [Held(file, me, shared)] else all)
+  got
+
+// memoryFs does not wait: a lock that is held is an
+// error
+fn waited(locks: Locks, file: Shared<Bytes>, me: Int,
+          shared: Bool) | io: IoError =
+  if not taken(locks, file, me, shared) then
+    exit io(Other(11,
+      "the lock is held, and memoryFs does not wait"))
+
+fn given(locks: Locks, me: Int) =
+  locks.held.update(all => all.filter(h => h.by != me))
 
 // a file from `modify`: read and written at offsets,
 // with nothing kept back
-fn changeFile(file: Shared<Bytes>): File =
+fn changeFile(file: Shared<Bytes>, locks: Locks): File =
   let isOpen = Shared(true)
+  let me = opened(locks)
   .reader() =>
     bug("a file opened with modify has no reader")
   .writer() =>
@@ -528,7 +579,12 @@ fn changeFile(file: Shared<Bytes>): File =
   .setSize(size) =>
     if not isOpen.value then exit io(Closed)
     cutTo(file, size)
-  .close() => isOpen.update(_ => false)
+  .lock(shared) => waited(locks, file, me, shared)
+  .tryLock(shared) => taken(locks, file, me, shared)
+  .unlock() => given(locks, me)
+  .close() =>
+    given(locks, me)
+    isOpen.update(_ => false)
 
 // cuts a file to a size, or lengthens it with zeros
 fn cutTo(file: Shared<Bytes>, size: Int) =
@@ -577,11 +633,12 @@ fn bytesAt(data: Bytes, offset: Int,
 // until a flush or the close. One that appends adds at
 // the end of the file as it is then, any other at its
 // own place.
-fn writeFile(file: Shared<Bytes>,
-             appends: Bool): File =
+fn writeFile(file: Shared<Bytes>, appends: Bool,
+             locks: Locks): File =
   let kept = Shared(b"")
   let at = Shared(0)
   let isOpen = Shared(true)
+  let me = opened(locks)
   .reader() =>
     bug("a file opened for writing has no reader")
   .writer() =>
@@ -606,8 +663,12 @@ fn writeFile(file: Shared<Bytes>,
     if not isOpen.value then exit io(Closed)
     store(file, appends, kept, at)
     cutTo(file, size)
+  .lock(shared) => waited(locks, file, me, shared)
+  .tryLock(shared) => taken(locks, file, me, shared)
+  .unlock() => given(locks, me)
   .close() =>
     store(file, appends, kept, at)
+    given(locks, me)
     isOpen.update(_ => false)
 
 // The bytes of a file after `more` is written.
