@@ -448,6 +448,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-3402 | `vector_floats.sndl` | Lanes of floats: arithmetic, NaN, rounding and conversions |
 | T-3403 | `vector_masks.sndl` | Masks: asked, joined, changed and stored |
 | T-3404 | `vector_memory.sndl` | Vectors read from and stored into containers, and the places that are a bug |
+| T-3424 | `vector_registers.sndl` | Vectors of 16 bytes where they live long: over calls, in loops, caught by functions, many at once, and read at the ends of a container |
 | T-3405 | `vector_values.sndl` | Vectors as values: kept in data, lists, maps and functions, and in generic code |
 | T-3401 | `vector_whole_lanes.sndl` | Each operation on lanes of whole numbers against the same operation on each number, written by a script |
 | T-1731 | `view_types.sndl` | A data type that holds a slice is a view: a borrow of what the slice is made from |
