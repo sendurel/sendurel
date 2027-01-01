@@ -404,6 +404,19 @@ fn all<A, B>(xs: List<A>): List<B>
 - A fraction is dropped on the way to a whole number. A whole number that does not fit is a `bug`, as for `toI32`.
 - A `Decimal` takes the nearest value of 34 digits when it cannot hold them all, as for 1/3.
 
+`tryConvert` is `convert` that leaves over `overflow` where `convert` is a bug:
+
+```
+fn narrow<A, B>(x: A): B | overflow
+    needs Real<A>, Real<B> =
+  tryConvert<A, B>(x)
+```
+
+- `overflow` is also for a NaN or an infinity on the way to an exact type.
+- A fraction is still dropped, and a float is still rounded: neither is an overflow.
+
+A type with bounds writes `tryOfFloat` and `tryOfExact`, which are `ofFloat` and `ofExact` that leave. By default they are those two.
+
 A new exact type writes `toExact` and `ofExact`, which give and take the number in digits. Without them its values go through a `Float`:
 
 ```
