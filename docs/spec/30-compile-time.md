@@ -219,7 +219,8 @@ dot([1, 2], [3, 4])          // dot<Int>
 - A `const` parameter is part of the set. `total<Float, 3>` and `total<Float, 4>` have a copy each, with the number in it.
 - A given that the caller was passed itself is not known at the call. The copy is made for the types, and takes that given as a hidden argument.
 - A call also takes the function itself when a type is nested more than 8 types deep.
-- The mark is for a function with a body, at the top of a file or on a type name. On a function with no type parameter it does nothing.
+- The mark is for a function with a body, at the top of a file or on a type name, and for a generic given. On one with no type parameter it does nothing.
+- A marked given has a copy of its operations for each set of types. So `a * b` of two `Matrix<Float>` runs code written for `Float`, also outside of a copy. Inside a copy every generic given has one, with or without the mark.
 - Each copy is code in the program. The mark belongs on a small function that runs often, over numbers or the items of a list.
 - The interpreter runs the function itself.
 
