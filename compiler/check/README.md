@@ -1177,6 +1177,12 @@ may lend:
   block (`storedClause`). Core makes the list of the
   place unshared once, when the slice is made, so a
   second holder would see the stores.
+- A view, a data type with a slice in a field, has
+  `view` in its entry (`workOutViews`, tyops.sndl).
+  `openLent` writes `&Column` for its name wherever a
+  value of it goes, so the rules of a borrow hold for
+  it. `slice` and `stores` of a local say that there
+  is a slice in its type.
 - U22: a call whose result is a borrow counts as a
   local with no name (`uGives`, urec.sndl). `made`
   has the arguments that the call is lent, and the
