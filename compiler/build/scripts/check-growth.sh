@@ -19,7 +19,10 @@
 # for each way that leads to it. A third is four local
 # functions with `n` calls of each other, and a fourth
 # `n` generic functions that hand a block on, each
-# twice, to one that installs its effect. A check of
+# twice, to one that installs its effect. A fifth has
+# `n` functions, `n` names and `n` local functions, each
+# reached twice from the next one, for the walks that
+# follow a provider and a need. A check of
 # these that takes 120 s fails. Run from the root.
 T=$(realpath "${SNDL:-out/ci/sndl}")
 export SNDL_HOME=$(pwd) SNDL_CONFIG=
@@ -119,6 +122,34 @@ sys.stdout.write(''.join(o))
 PY
 }
 
+# twice <n>: writes $tmp/t<n>.sndl
+twice() {
+  python3 - "$1" > "$tmp/t$1.sndl" <<'PY'
+import sys
+n = int(sys.argv[1])
+o = ['// Written by check-growth.sh\n',
+     'effect Ask =\n  .ask(): Int\n',
+     'fn p0(b: Bool): Ask =\n  .ask() => 3\n']
+for i in range(1, n + 1):
+    o.append(f'fn p{i}(b: Bool): Ask =\n'
+             f'  if b then p{i - 1}(b) else p{i - 1}(not b)\n')
+o.append('fn names(b: Bool): Ask =\n  let q0 = p0(b)\n')
+for i in range(1, n + 1):
+    o.append(f'  let q{i} = if b then q{i - 1} else q{i - 1}\n')
+o.append(f'  q{n}\n')
+o.append('fn keepIt<..R>(f: keep {Int ..R}): keep {Int ..R} = f\n'
+         'fn go<A>(g: keep {Int needs A}): Int needs A =\n'
+         '  fn f0(): Int = g()\n')
+for i in range(1, n + 1):
+    o.append(f'  fn f{i}(): Int = f{i - 1}() + f{i - 1}()\n')
+o.append(f'  let h = keepIt({{ f{n}() }})\n  h()\n')
+o.append(f'fn main() =\n  let p = p{n}(true)\n  let q = names(true)\n'
+         '  with Ask = p\n  print(go<Ask>({ ask() }) + p.ask())\n'
+         '  with Ask = q\n  print(q.ask())\n')
+sys.stdout.write(''.join(o))
+PY
+}
+
 # cpu <command...>: the least CPU time of two
 # runs, each with an empty cache; fails when the
 # command does
@@ -186,4 +217,5 @@ grow build 200
 checked chain c 100
 checked calls l 100
 checked hands h 100
+checked twice t 30
 [ $failed -eq 0 ]
