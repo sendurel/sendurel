@@ -177,6 +177,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-356 | `bug_in_operation.sndl` | A bug raised inside an operation of a provider is caught by `expectBug` around the call |
 | T-720 | `call_arms.sndl` | A call as data in the arms of a match: with a guard, a name for the whole, a further alternative and `::`; and an exit list that ends in `..` before `needs` |
 | T-289 | `call_as_data.sndl` | `.load(42)` is the data form of an operation, also after an operator |
+| T-3010 | `call_clause.sndl` | The clause `call(c: Call<E>)` of a `handle` takes each operation of an effect that has no clause of its own, and `c.pass()` makes the call again around the `handle` |
 | T-731 | `clause_bug_paths.sndl` | A bug of a clause leaves by the handler from wherever it is raised: catchers of the block are passed, catchers of the clause are not |
 | T-884 | `clause_cleanup_after_rest.sndl` | A `defer` or a `use` of a clause that ends with `resume` runs when the rest of the block is over |
 | T-630 | `clause_leaves.sndl` | A clause of a `handle` that may leave by an exit, a `return` or the exit of a call before the `resume` it ends with |
@@ -1061,6 +1062,12 @@ Each breaks one rule, which its text names.
 | T-1414 | `bytes_for_slice.sndl` | `Bytes` where a slice is expected, at a parameter that is not the first: a slice is taken from an array |
 | T-1416 | `bytes_for_slice_store.sndl` | `Bytes` where a function stores through a slice |
 | T-1156 | `bytes_not_ascii.sndl` | A letter outside ASCII in a bytes literal |
+| T-3013 | `call_clause_form.sndl` | The clause `call` of a `handle` with no effect in the type of its parameter |
+| T-3016 | `call_clause_no_provider.sndl` | `c.pass()` in the clause `call` of a `handle` makes the call again around it, where nothing provides the effect |
+| T-3015 | `call_clause_second.sndl` | A `handle` with two clauses `call` |
+| T-3012 | `call_clause_twice.sndl` | The clause `call` of a `handle` resumes its block twice |
+| T-3011 | `call_clause_unique.sndl` | The clause `call` of a `handle` would answer an operation that gives a resource: a `Call` holds plain values only |
+| T-3014 | `call_clause_variable.sndl` | The clause `call` of a `handle` for a type variable |
 | T-1157 | `call_no_prelude/` | `*` from a module of another package with no prelude |
 | T-1158 | `call_not_imported/` | A function of another module is imported before a dot call |
 | T-1159 | `call_private/` | A private function is not found through the type from outside |

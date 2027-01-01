@@ -488,6 +488,14 @@ fn logged<E>(inner: E): E
   }
 
 let a = reply(Db.find, draft)
+
+// the clause for each operation of an
+// effect that has no clause of its own
+handle body()
+  .save(d) => resume(0)
+  call(c: Call<Db>) =>
+    log(c.text)
+    resume(c.pass())
 ```
 
 ## Resources and state

@@ -360,6 +360,8 @@ pub fn replyExit<E, T, ..X>(
     e: Captured<Never ..X>): Answer<E>
 pub fn send<E>(c: Call<E>, to: E): Answer<E>
     needs Effect<E>
+pub fn pass<E>(c: Call<E>): Answer<E>
+    needs E, Effect<E>
 pub fn isOf<E, T, ..X>(c: Call<E>,
     op: Op<E, T ..X>): Bool
 pub fn text<E>(c: Call<E>): Str
@@ -370,6 +372,7 @@ pub fn text<E>(c: Call<E>): Str
 - `Op<E, T ..X>` is an operation as a value: `Db.find`, the operation's full name with no arguments, where an `Op` is expected or as the first argument of a call. `T` is its result and `X` its exits.
 - `reply(op, v)` is the answer "give `v`", and `replyExit(op, e)` the answer "take the exit `e`". The value and the exit are checked against the operation when the program is compiled. `reply(Db.find, "x")` is a compile error when `find` gives a `Doc`.
 - `send(c, p)` hands a call to another provider and gives its answer, value or exit.
+- `c.pass()` makes the call again where it stands, and gives its answer. In the function given to `answering` the call goes to what is around the place where the provider was made. In a clause of a `handle` it goes to what is around the `handle`.
 - `c.isOf(op)` tells whether a call is of that operation. `c.text` writes it in the data form, as `.find(42)`.
 
 ```
@@ -395,11 +398,11 @@ match c
 
 **What the function may do.**
 
-- It answers with `reply` or `replyExit`, or forwards with `send`.
+- It answers with `reply` or `replyExit`, or forwards with `send` or `pass`.
 - It has no exits of its own. An exit of the call is taken through `replyExit`. A `bug` in it is a bug at the call.
 - It may need effects. They are needed where the provider is made: `logged` above needs `Log`.
 - It keeps state in a `Shared` cell, as a mock keeps its log.
-- The provider resumes the caller exactly once, when `f` gives its answer. A handler that resumes many times or never writes a clause for each operation in `handle`.
+- The provider resumes the caller exactly once, when `f` gives its answer. A handler that may leave the block without resuming writes the clause `call(c: Call<E>)` in a `handle`, described under Handlers and generators. One that resumes many times writes a clause for each operation.
 
 **An operation with type variables of its own has no `Op`.** `.choose<T>(options: List<T>): T` is instantiated afresh at each call, and no type travels at run time. So no stored answer can be checked against a call. Its calls are still `Call<E>` values: they are recorded, counted and forwarded by `send`.
 
