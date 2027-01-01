@@ -307,26 +307,106 @@ fn varsOf(u: XUse, vs: List<Str>): List<(Str, Ty)> =
 /// The effect of a type variable that a function runs a
 /// parameter with, and that neither a `with` around it
 /// installs nor the signature names: the parameter, the
-/// variable and the place.
-pub fn varsLeft(st: XState, bi: Int): List<(Str, Str, Int)> =
+/// variable and the place, and the frame of a `keep`
+/// lambda that has to name it, or -1.
+pub fn varsLeft(st: XState, bi: Int): List<(Str, Str, Int, Int)> =
   let b = st.bodies[bi]
-  var out: List<(Str, Str, Int)> = []
+  var out: List<(Str, Str, Int, Int)> = []
   if b.entry < 0 then return out
   let own = needVars(st.db.entries[b.entry].row)
+  let leaving = varsLeaving(st, b)
   for u in b.uses
-    var left: List<(Str, Str)> = []
-    if u.kind == 4 then
-      for v in needVars(paramRow(st.db, b.entry, u.ref))
-        left .= push((u.name, v))
-    if u.kind == 0 and u.ref >= 0 then
-      // what the callee leaves to this function
-      for (_, t) in varsOf(u, needVars(st.db.entries[u.ref].row))
-        for v in needVars(YRow([], [t], []))
-          left .= push((st.db.entries[u.ref].name, v))
-    for (n, v) in left
-      if own.has(v) or underVar(st, b, u.frame, v, 0) then continue
-      if not out.any(x => x.0 == n and x.1 == v) then out .= push((n, v, u.at))
+    let needs = if u.kind == 3
+      then (leaving.get(u.ref) orelse []).map(v => (u.name, v)).toList()
+      else varsOfUse(st, b, u)
+    for (n, v) in needs
+      let k = keptOver(st, b, u.frame, v)
+      // what a local function or a lambda leaves is told
+      // where it stands, but for a lambda that keeps it
+      if k < 0 and (u.kind == 3 or own.has(v)
+          or underVar(st, b, u.frame, v, 0)) then continue
+      if not out.any(x => x.0 == n and x.1 == v and x.3 == k) then
+        out .= push((n, v, u.at, k))
   out
+
+/// Whether the frame of a function value is held to the
+/// type that it was checked against, and not to what a
+/// call says of it.
+pub fn isHeld(f: XFrame): Bool =
+  f.flag == 1 or f.flag >= 4 or f.flag == 0 and not f.used
+
+// The type variables whose effect a use needs, each with
+// the name of the function that needs it. What a local
+// function needs is in `varsLeaving`.
+fn varsOfUse(st: XState, b: XBody, u: XUse): List<(Str, Str)> =
+  var out: List<(Str, Str)> = []
+  if u.kind == 4 then
+    for v in needVars(paramRow(st.db, b.entry, u.ref))
+      out .= push((u.name, v))
+  if u.kind == 0 and u.ref >= 0 then
+    // what the callee leaves to this function
+    for (_, t) in varsOf(u, needVars(st.db.entries[u.ref].row))
+      for v in needVars(YRow([], [t], []))
+        out .= push((st.db.entries[u.ref].name, v))
+  out
+
+// The type variables whose effect the body of each local
+// function, and of each lambda in a `let`, leaves to its
+// caller, by its frame. Each is worked out once, also
+// where they call each other.
+fn varsLeaving(st: XState, b: XBody): Map<Int, List<Str>> =
+  var out: Map<Int, List<Str>> = [:]
+  // the frames where an effect is needed
+  var todo: List<(Int, Str)> = []
+  for u in b.uses
+    for (_, v) in varsOfUse(st, b, u)
+      todo .= push((u.frame, v))
+  if todo.isEmpty then return out
+  var callers: Map<Int, List<Int>> = [:]
+  for u in b.uses
+    if u.kind == 3 and u.ref > 0 then
+      let have = callers.get(u.ref) orelse []
+      callers = callers with [u.ref: have.push(u.frame)]
+  var i = 0
+  while i < todo.size
+    let (from, v) = todo[i]
+    i += 1
+    var k = from
+    while k > 0
+      let kind = b.frames[k].kind
+      if kind == 7 or kind == 8 then
+        let have = out.get(k) orelse []
+        // the frames around it are done too
+        if have.has(v) then break
+        out = out with [k: have.push(v)]
+        for c in callers.get(k) orelse []
+          todo .= push((c, v))
+      if givesVar(st, b, k, v, 0) then break
+      k = b.frames[k].parent
+  out
+
+// The `keep` lambda around a frame whose type does not
+// name the type variable `v`, or -1. It may run after
+// the lines of a `with A = p` outside it, so only one
+// inside it counts. A rest in the type takes the need to
+// the call that the lambda is given to.
+fn keptOver(st: XState, b: XBody, from: Int, v: Str): Int =
+  let own = ownRests(st.db, b)
+  var k = from
+  while k > 0
+    if givesVar(st, b, k, v, 0) then return -1
+    let f = b.frames[k]
+    if f.kind == 7 then
+      let row = match expand(st.db, stripMarks(f.ty))
+        YFn(_, _, r, keep, _) => if keep or isHeld(f) then Some(r) else None
+        YBlock(_, r, keep, _) => if keep or isHeld(f) then Some(r) else None
+        // nothing took it, so nothing says what it needs
+        _ => if f.flag == 0 and isHeld(f) then Some(emptyRow()) else None
+      if row is Some(r) then
+        if not needVars(r).has(v)
+            and not realRests(r).any(x => not own.has(x)) then return k
+    k = f.parent
+  -1
 
 /// The type variables among the needs of a row.
 pub fn needVars(row: YRow): List<Str> =
@@ -375,15 +455,20 @@ fn isVar(t: Ty, v: Str): Bool =
 fn underVar(st: XState, b: XBody, from: Int, v: Str, depth: Int): Bool =
   var k = from
   while k >= 0
-    if b.frames[k].effects.any(e => isVar(e, v)) then return true
-    for u in b.uses
-      for a in u.args
-        if a.frame != k then continue
-        for (w, t) in varNeeds(st.db, u, a.param)
-          if isVar(t, v) and installsVar(st, u.ref, a.param, w, depth + 1)
-              then
-            return true
+    if givesVar(st, b, k, v, depth) then return true
     k = b.frames[k].parent
+  false
+
+// Whether a frame is the one of such a `with`, or of
+// such a function.
+fn givesVar(st: XState, b: XBody, k: Int, v: Str, depth: Int): Bool =
+  if b.frames[k].effects.any(e => isVar(e, v)) then return true
+  for u in b.uses
+    for a in u.args
+      if a.frame != k then continue
+      for (w, t) in varNeeds(st.db, u, a.param)
+        if isVar(t, v) and installsVar(st, u.ref, a.param, w, depth + 1) then
+          return true
   false
 
 // The set of each default of a function, by its
