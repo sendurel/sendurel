@@ -229,7 +229,7 @@ use t = open2()
 serve(t.a)   // error: `t.b` is left
 ```
 
-With `p as x`, the name `x` and the names in `p` hold one value. It moves by one of them: `x`, or each part.
+With `p as x`, the name `x` and the names in `p` hold one value. It moves by one of them: `x`, or each part. On one way it may be `x`, and on another the parts. A `match` on `x` gives the parts new names, and its arms then move these.
 
 The guard of an arm only reads. When it is false, the arms below still match the value, so a guard that moves one is a compile error.
 
