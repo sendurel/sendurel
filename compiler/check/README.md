@@ -837,6 +837,16 @@ unit depends on.
 fn withTax(net: Int): Int = ...
 ```
 
+`docLinkTargets` gives what each link of the
+unit's own doc comments leads to, by the place of
+its comment: a declaration with the field, case
+or operation named after it, a module, or
+something that has no place of its own, such as a
+parameter. `typeByName` finds a type by a name
+written in a file, bare or behind a prefix, and
+reports nothing. The library `compiler/doc` asks
+both.
+
 In a run of tests each `@example` is a test block
 (`examples.sndl`). The blocks go in files of added
 code, `<path>#examples`, while the unit is loaded,
