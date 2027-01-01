@@ -1,0 +1,264 @@
+// tests/shared.sndl
+// A connection through TLS in the hands of several
+// tasks, and after its end.
+import std/crypto { secret }
+import std/net
+import std/net { * }
+import std/net { PlainConn }
+import std/net.ip { at }
+import std/tls
+import std/tls { Cert, Identity, Prepared, Trust }
+
+fn root(): Cert = tls.certificate(rootPem) on bad(t) => bug(t)
+
+fn ready(): Prepared =
+  let own = Identity(leafPem + rootPem, secret(leafKey))
+  tls.prepare(&own) on tls(e) => bug("{e}")
+
+fn got(c: PlainConn): Str =
+  let d = c.read(100)
+    on end => return "end"
+    on net(e) => return "{e}"
+  d.decodeLossy
+
+fn put(c: PlainConn, t: Str): Str =
+  c.write(t.bytes) on net(e) => return "{e}"
+  "ok"
+
+// the two ends of a connection over sockets of this
+// machine: the client's is plain still
+data Two = (c: PlainConn, s: PlainConn)
+
+fn two(own: Prepared, within: Duration): Two
+    needs Connect, Listen, Async =
+  let l = Listen.open(Remote(net.loopback.at(0))) orelse bug("open")
+  defer l.close()
+  let p = match l.at()
+    Remote(e) => e.port
+    _ => 0
+  let a = Connect.dial(Remote(net.loopback.at(p))) orelse bug("dial")
+  let b = l.next() orelse bug("next")
+  Two(a, tls.accept(b, own, within) orelse bug("accept"))
+
+// both ends through TLS, after a first word
+fn joined(own: Prepared): Two
+    needs Connect, Listen, Async, Trust =
+  let t = two(own, 5.sec)
+  par
+    c = tls.over(t.c, "test.example") orelse bug("over")
+    h = put(t.s, "hi")
+  assert h == "ok"
+  assert got(c) == "hi"
+  Two(c, t.s)
+
+fn all(c: PlainConn, n: Int): Str =
+  var k = 0
+  while k < n
+    let d = c.read(65536)
+      on end => return "end at {k}"
+      on net(e) => return "{e} at {k}"
+    k += d.size
+  "{k}"
+
+fn sends(c: PlainConn, n: Int, each: Int): Str =
+  let d = "x".repeat(each).bytes
+  for i in 0..n
+    c.write(d) on net(e) => return "{e} at {i}"
+  "sent"
+
+test "a closed connection says so, at both ends" {
+  with Trust = tls.onlyRoots([root()])
+  with Connect = net.outgoing()
+  with Listen = net.incoming()
+  let own = ready()
+  let t = joined(own)
+  t.c.close()
+  assert got(t.c) == "Closed"
+  assert put(t.c, "late") == "Closed"
+  assert t.c.state() == ConnState.Gone
+  t.c.close()
+  t.s.close()
+  assert got(t.s) == "Closed"
+  assert put(t.s, "late") == "Closed"
+  assert t.s.state() == ConnState.Gone
+  tls.forget(own)
+}
+
+// why no session is made of `own`, or ""
+fn refusal(own: Prepared): Str =
+  use s = tls.server(own) on tls(e) => return "{e}"
+  ""
+
+test "a forgotten identity gives no session, and is forgotten once" {
+  with Connect = net.outgoing()
+  with Listen = net.incoming()
+  let own = ready()
+  tls.forget(own)
+  tls.forget(own)
+  assert refusal(own).contains("forgotten")
+}
+
+test "an accepted connection after forget is refused" {
+  with Connect = net.outgoing()
+  with Listen = net.incoming()
+  let own = ready()
+  tls.forget(own)
+  let l = Listen.open(Remote(net.loopback.at(0))) orelse bug("open")
+  defer l.close()
+  let p = match l.at()
+    Remote(e) => e.port
+    _ => 0
+  let a = Connect.dial(Remote(net.loopback.at(p))) orelse bug("dial")
+  defer a.close()
+  let b = l.next() orelse bug("next")
+  var why = ""
+  let s = tls.accept(b, own) on net(e) =>
+    why = "{e}"
+    b
+  assert why.contains("forgotten")
+}
+
+fn duplex(own: Prepared): Str needs Connect, Listen, Async, Trust =
+  let t = joined(own)
+  par
+    a = sends(t.c, 300, 7000)
+    b = all(t.c, 2100000)
+    d = sends(t.s, 300, 7000)
+    e = all(t.s, 2100000)
+  t.c.close()
+  t.s.close()
+  "{a} {b} {d} {e}"
+
+test "both ends read and write at once, on one thread and on four" {
+  with Trust = tls.onlyRoots([root()])
+  with Connect = net.outgoing()
+  with Listen = net.incoming()
+  let own = ready()
+  assert duplex(own) == "sent 2100000 sent 2100000"
+  with Async = threadPool(4)
+  with Connect = net.outgoing()
+  with Listen = net.incoming()
+  for i in 0..5
+    assert duplex(own) == "sent 2100000 sent 2100000"
+  tls.forget(own)
+}
+
+// few writes, each far larger than a socket holds
+fn large(own: Prepared): Str needs Connect, Listen, Async, Trust =
+  let t = joined(own)
+  let got = timeout(120.sec) {
+    par
+      a = sends(t.c, 3, 8000000)
+      b = all(t.c, 24000000)
+      d = sends(t.s, 3, 8000000)
+      e = all(t.s, 24000000)
+    "{a} {b} {d} {e}"
+  } on late => "the two wait for each other"
+  t.c.close()
+  t.s.close()
+  got
+
+test "two ends that both write much while both read do not wait for good" {
+  with Trust = tls.onlyRoots([root()])
+  with Connect = net.outgoing()
+  with Listen = net.incoming()
+  let own = ready()
+  for i in 0..2
+    assert large(own) == "sent 24000000 sent 24000000"
+  with Async = threadPool(4)
+  with Connect = net.outgoing()
+  with Listen = net.incoming()
+  for i in 0..2
+    assert large(own) == "sent 24000000 sent 24000000"
+  tls.forget(own)
+}
+
+fn client(c: PlainConn): Str needs Trust, Async =
+  let safe = tls.over(c, "test.example") on net(e) => return "{e}"
+  let w = put(safe, "from the client")
+  let r = got(safe)
+  safe.close()
+  "{w} {r}"
+
+fn fromTheStart(own: Prepared): Str needs Connect, Listen, Async, Trust =
+  let t = two(own, 2.sec)
+  par
+    a = got(t.s)
+    b = put(t.s, "hello")
+    c = client(t.c)
+  t.s.close()
+  "{a}; {b}; {c}"
+
+test "a task that reads and one that writes share one handshake" {
+  with Trust = tls.onlyRoots([root()])
+  with Connect = net.outgoing()
+  with Listen = net.incoming()
+  let own = ready()
+  assert fromTheStart(own) == "from the client; ok; ok hello"
+  with Async = threadPool(4)
+  with Connect = net.outgoing()
+  with Listen = net.incoming()
+  for i in 0..5
+    assert fromTheStart(own) == "from the client; ok; ok hello"
+  tls.forget(own)
+}
+
+let rootPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBojCCAUegAwIBAgIUdTQd6WqInLGEC1R7KtdUz5EsFicwCgYIKoZIzj0EAwIw\n"
+  + "HTEbMBkGA1UEAwwSU2VuZHVyZWwgdGVzdCByb290MCAXDTI3MDEwMTAxMTk0N1oY\n"
+  + "DzIxMjYxMjA4MDExOTQ3WjAdMRswGQYDVQQDDBJTZW5kdXJlbCB0ZXN0IHJvb3Qw\n"
+  + "WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARTX9wtGS+vCPde6yvHEo6MOT4D2rVz\n"
+  + "/w6x15RXgGGECv316Mfusa520IZteKBveaLyZxIyL2VsSfQfi0sHoP4xo2MwYTAd\n"
+  + "BgNVHQ4EFgQUC6hfNHJyJKyBp6jlFbQrgzR1K5owHwYDVR0jBBgwFoAUC6hfNHJy\n"
+  + "JKyBp6jlFbQrgzR1K5owDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYw\n"
+  + "CgYIKoZIzj0EAwIDSQAwRgIhAPXiN2cOIGtUuWPoscCiJvd1f4YCMb/cEQbUB4fr\n"
+  + "oHLlAiEApgmDexh0zlIFJNTxacnKJ0ybgXsGm1WgRll4uT1hiiM=\n"
+  + "-----END CERTIFICATE-----\n"
+
+let leafPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBxDCCAWugAwIBAgIUSu72jTPrv+bXEJyu+6hRaF723DUwCgYIKoZIzj0EAwIw\n"
+  + "HTEbMBkGA1UEAwwSU2VuZHVyZWwgdGVzdCByb290MCAXDTI3MDEwMTAxMTk0N1oY\n"
+  + "DzIxMjYxMjA4MDExOTQ3WjAXMRUwEwYDVQQDDAx0ZXN0LmV4YW1wbGUwWTATBgcq\n"
+  + "hkjOPQIBBggqhkjOPQMBBwNCAATn61dNezIVg9IeEqnKH9anumcR1CV4GVDwBvbj\n"
+  + "5FMPVKn0Mtzj2KPLqKg70BABRBJG6doWZhFE5BYivkXF07v5o4GMMIGJMBcGA1Ud\n"
+  + "EQQQMA6CDHRlc3QuZXhhbXBsZTAJBgNVHRMEAjAAMA4GA1UdDwEB/wQEAwIHgDAT\n"
+  + "BgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4EFgQUW1duBKRlwQFggMpipzxy+K9o\n"
+  + "cvcwHwYDVR0jBBgwFoAUC6hfNHJyJKyBp6jlFbQrgzR1K5owCgYIKoZIzj0EAwID\n"
+  + "RwAwRAIgO1ff0Mdg2A+GIMdTjZtvFpu0yErj4u5pYQ4TaCruXEwCIG2a1PGhFCbF\n"
+  + "393lbLXmpD+3YZap0K9f6QcbU+7Qbxkz\n"
+  + "-----END CERTIFICATE-----\n"
+
+let leafKey: Str = "-----BEGIN PRIVATE KEY-----\n"
+  + "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgwyunVCtIlMLI1Bjl\n"
+  + "ZF6QUBMeZWX+6k4wBgLepkO+QjWhRANCAATn61dNezIVg9IeEqnKH9anumcR1CV4\n"
+  + "GVDwBvbj5FMPVKn0Mtzj2KPLqKg70BABRBJG6doWZhFE5BYivkXF07v5\n"
+  + "-----END PRIVATE KEY-----\n"
+
+let oldPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBXTCCAQSgAwIBAgIBTTAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJTZW5kdXJl\n"
+  + "bCB0ZXN0IHJvb3QwHhcNMjAwMTAxMDAwMDAwWhcNMjEwMTAxMDAwMDAwWjAXMRUw\n"
+  + "EwYDVQQDDAx0ZXN0LmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATn\n"
+  + "61dNezIVg9IeEqnKH9anumcR1CV4GVDwBvbj5FMPVKn0Mtzj2KPLqKg70BABRBJG\n"
+  + "6doWZhFE5BYivkXF07v5ozswOTAXBgNVHREEEDAOggx0ZXN0LmV4YW1wbGUwCQYD\n"
+  + "VR0TBAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAgNHADBEAiBR\n"
+  + "bCHbCGzzA1sr9d3zZCK6fUaIlaotv0yVY0lCy4RNmgIgeB8fLwF79SFNeLFb3w0l\n"
+  + "hazrPhUGJnAHEXVBttYLebY=\n"
+  + "-----END CERTIFICATE-----\n"
+
+let selfPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBojCCAUegAwIBAgIUdvWPnxH47+4UsSJqRWeRVDWRgtYwCgYIKoZIzj0EAwIw\n"
+  + "GDEWMBQGA1UEAwwNcHJpbnRlci5sb2NhbDAgFw0yNzAxMDEwMTE5NDdaGA8yMTI2\n"
+  + "MTIwODAxMTk0N1owGDEWMBQGA1UEAwwNcHJpbnRlci5sb2NhbDBZMBMGByqGSM49\n"
+  + "AgEGCCqGSM49AwEHA0IABBWdKPfVr0+0Y9HERB0lwst6tbzvoFjzf/+AvDMwgHoC\n"
+  + "F6l30ZC3rYLigzMWR9WDosUMADBWagKZHKdkVGy9rz2jbTBrMB0GA1UdDgQWBBRn\n"
+  + "CZWSqB/Pgm2z5Gx3sVLNlWrzMTAfBgNVHSMEGDAWgBRnCZWSqB/Pgm2z5Gx3sVLN\n"
+  + "lWrzMTAPBgNVHRMBAf8EBTADAQH/MBgGA1UdEQQRMA+CDXByaW50ZXIubG9jYWww\n"
+  + "CgYIKoZIzj0EAwIDSQAwRgIhAKcbulZXYjTD/dJYntEjf87x4WwdkSlzjO87jWkH\n"
+  + "BcmUAiEA8XlatsrHlM3elxrvhefnatUc+zmhMtwN2Jk7aYQuDUk=\n"
+  + "-----END CERTIFICATE-----\n"
+
+let selfKey: Str = "-----BEGIN PRIVATE KEY-----\n"
+  + "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgVjNFrInSHusY4KFx\n"
+  + "kVTjWFYcFucv+c+zwua+72vDlYahRANCAAQVnSj31a9PtGPRxEQdJcLLerW876BY\n"
+  + "83//gLwzMIB6Ahepd9GQt62C4oMzFkfVg6LFDAAwVmoCmRynZFRsva89\n"
+  + "-----END PRIVATE KEY-----\n"

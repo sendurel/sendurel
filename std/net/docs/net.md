@@ -367,6 +367,16 @@ pub fn own(s: PlainUdp): UdpSocket
 - `close()` may be called twice. After it, each operation is `net(Closed)`, and a task that waits at the socket goes on with that.
 - `own` gives the resource of a plain value, which closes it.
 
+```
+pub codata Secure =
+  .over(c: PlainConn, host: Str): PlainConn
+      | net: NetError
+pub fn noSecure(): Secure
+```
+
+- A `Secure` makes a connection safe: `over` gives the connection that speaks TLS over a plain one, to a host of that name. `std/tls` gives one with `tls.secure()`, and the client of `std/http` takes one for `https`.
+- `noSecure()` refuses: its `over` is `net(Unsupported)`.
+
 Not decided:
 
 - All names of this page.

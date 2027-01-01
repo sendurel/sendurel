@@ -1,0 +1,320 @@
+// src/tls/conn.sndl
+// TLS over a connection of std/net.
+import std/net { ConnState, NetError, PlainConn, PlainListener, Secure }
+import std/sync { Lock, hold, lock, tryHold }
+
+// what a session's failure is for who uses the
+// connection
+fn asNet(e: TlsError): NetError =
+  match e
+    Certificate(why, text) => Protocol("certificate: {why}: {text}")
+    Tls(text) => Protocol(text)
+
+// A session that tasks share through a connection,
+// which is a plain value. `alone` lets one task at
+// a time into the session, and is never held while
+// a task waits at the socket. `wire` makes one step
+// of taking bytes from the session and writing
+// them, so that they go out in their order. After
+// `closed` the session is freed and not used.
+data Guard = (s: Ends, alone: Lock, wire: Lock,
+              closed: Shared<Bool>, waiting: Shared<Bool>)
+
+fn guard(s: Ends): Guard = Guard(s, lock(), lock(), Shared(false), Shared(false))
+
+// writes all that the session has for the other
+// end; who calls it holds `wire`
+fn drain(g: Guard, c: PlainConn) | net: NetError needs Async =
+  loop
+    let out = g.alone.hold {
+      if g.closed.value then b"" else g.s.take()
+    }
+    if out.size == 0 then break
+    c.write(out) on net(e) => exit net(e)
+
+// Sends what the session has for the other end,
+// for a task that writes: it waits for `wire`. After
+// it let go it looks at `waiting`, which a reader
+// set that found `wire` held.
+fn flush(g: Guard, c: PlainConn) | net: NetError needs Async =
+  loop
+    g.wire.hold {
+      drain(g, c) on net(e) => exit net(e)
+    }
+    if not g.waiting.exchange(false) then break
+
+// The same for a task that reads: it never waits
+// for `wire`, since who holds it may wait at a full
+// socket for the other end to read. It leaves the
+// bytes to the holder.
+fn nudge(g: Guard, c: PlainConn) | net: NetError needs Async =
+  loop
+    var mine = true
+    g.wire.tryHold {
+      drain(g, c) on net(e) => exit net(e)
+    }
+      on busy =>
+        mine = false
+    if mine then
+      if not g.waiting.exchange(false) then break
+    // marked before: the holder has not looked yet
+    else if g.waiting.exchange(true) then break
+
+// gives the session bytes of the other end
+fn fed(g: Guard, c: PlainConn, data: Bytes) | net: NetError
+    needs Trust, Async =
+  let bad = g.alone.hold {
+    if g.closed.value then exit net(Closed)
+    var why: Option<NetError> = None
+    g.s.feed(data) on tls(e) =>
+      why = Some(asNet(e))
+    why
+  }
+  // also after a failure: the last message says
+  // why, when there is one
+  if bad is Some(e) then
+    nudge(g, c) on net(x) => ()
+    exit net(e)
+  nudge(g, c) on net(e) => exit net(e)
+
+fn greeting(g: Guard): Bool | net: NetError needs Async =
+  g.alone.hold {
+    if g.closed.value then exit net(Closed)
+    g.s.handshaking()
+  }
+
+// runs the handshake to its end
+fn greet(g: Guard, c: PlainConn) | net: NetError
+    needs Trust, Async =
+  loop
+    flush(g, c) on net(e) => exit net(e)
+    let more = greeting(g) on net(e) => exit net(e)
+    if not more then break
+    let data = c.read(16384)
+      on end => exit net(Cut)
+      on net(e) => exit net(e)
+    fed(g, c, data) on net(e) => exit net(e)
+
+// ends the session once, and the connection
+fn end(g: Guard, c: PlainConn) needs Async =
+  g.alone.hold {
+    if not g.closed.exchange(true) then g.s.close()
+  }
+  c.close()
+
+// the connection that speaks through `g` over `c`
+fn through(g: Guard, c: PlainConn, t: Trust): PlainConn needs Async =
+  // what `state` took out of the session
+  let rest = Shared(b"")
+  .peer() => c.peer()
+  .local() => c.local()
+  .read(max) =>
+    with Trust = t
+    loop
+      let got = g.alone.hold {
+        if g.closed.value then exit net(Closed)
+        let kept = rest.exchange(b"")
+        if kept.size > max then
+          let _ = rest.exchange(kept[max..])
+          kept[..max]
+        else if kept.size > 0 then kept
+        else
+          g.s.read(max)
+            on closed => exit end
+            on tls(e) => exit net(asNet(e))
+      }
+      if got.size > 0 then return got
+      let data = c.read(16384)
+        on end =>
+          g.alone.hold {
+            if g.closed.value then exit net(Closed)
+            g.s.ended() on tls(e) => exit net(Cut)
+          }
+          exit end
+        on net(e) => exit net(e)
+      fed(g, c, data) on net(e) => exit net(e)
+  .write(data) =>
+    var from = data
+    while from.size > 0
+      // Giving the session data and sending what it
+      // made of them is one step under `wire`. A
+      // reader that gets `wire` then finds no data of
+      // the program to send, which could hold it at
+      // a full socket.
+      let n = g.wire.hold {
+        let n = g.alone.hold {
+          if g.closed.value then exit net(Closed)
+          g.s.write(from) on tls(e) => exit net(asNet(e))
+        }
+        drain(g, c) on net(e) => exit net(e)
+        n
+      }
+      from = from[n..]
+      if g.waiting.exchange(false) then
+        flush(g, c) on net(e) => exit net(e)
+  .state() =>
+    with Trust = t
+    // bytes that wait at the socket may be TLS's
+    // own, as the tickets after a handshake: the
+    // session takes them first
+    loop
+      let known: Option<ConnState> = g.alone.hold {
+        if g.closed.value then Some(ConnState.Gone)
+        else if rest.value.size > 0 then Some(ConnState.Ready)
+        else
+          var got = b""
+          var gone = false
+          got = g.s.read(16384)
+            on closed =>
+              gone = true
+              b""
+            on tls(e) =>
+              gone = true
+              b""
+          if gone then Some(ConnState.Gone)
+          else if got.size > 0 then
+            let _ = rest.exchange(got)
+            Some(ConnState.Ready)
+          else None
+      }
+      if known is Some(k) then return k
+      let under = c.state()
+      if under != ConnState.Ready then return under
+      let data = c.read(16384)
+        on end => return ConnState.Gone
+        on net(e) => return ConnState.Gone
+      fed(g, c, data) on net(e) => return ConnState.Gone
+  .shutdown() =>
+    g.alone.hold {
+      if not g.closed.value then g.s.shutdown()
+    }
+    flush(g, c) on net(e) => ()
+    c.shutdown()
+  .peerUser() => c.peerUser() on none => exit none
+  .close() => end(g, c)
+
+/// TLS for whoever takes a `Secure` of `std/net`,
+/// as the client of `std/http` does for `https`.
+/// The trust is that of where this is called.
+///
+/// @param(protocols) What may be spoken inside.
+/// @returns The way to a safe connection.
+/// @needs(Trust) Checks the certificate of each
+///   server.
+pub fn secure(protocols: List<Str> = []): Secure
+    needs Trust, Async =
+  let t = Trust
+  .over(c, host) =>
+    with Trust = t
+    over(c, host, protocols) on net(e) => exit net(e)
+
+/// TLS as a client over a connection: the handshake
+/// runs, and the certificate of the server is
+/// checked, before this gives the connection that
+/// carries the program's data.
+///
+/// @param(c) The plain connection. It is closed
+///   when the handshake fails.
+/// @param(host) The name that the certificate must
+///   be for.
+/// @param(protocols) What may be spoken inside.
+/// @returns The connection through TLS.
+/// @exit(net) The connection fails, or as
+///   `Protocol` the handshake or the check.
+pub fn over(c: PlainConn, host: Str, protocols: List<Str> = [])
+    : PlainConn | net: NetError needs Trust, Async =
+  let t = Trust
+  let s = clientEnds(host, protocols) on tls(e) =>
+    c.close()
+    exit net(asNet(e))
+  let g = guard(s)
+  // also when the task is canceled at the socket
+  var done = false
+  defer
+    if not done then end(g, c)
+  greet(g, c) on net(e) => exit net(e)
+  done = true
+  through(g, c, t)
+
+// Runs the handshake of a server once, within its
+// time. Who comes while it runs waits for it.
+// `done` is 1 after it, and 2 when it failed.
+fn hello(g: Guard, c: PlainConn, within: Duration, once: Lock,
+         done: Shared<Int>) | net: NetError needs Async =
+  if done.value == 1 then return
+  once.hold {
+    if done.value == 2 then exit net(Closed)
+    if done.value == 0 then
+      with Trust = unchecked()
+      timeout(within) {
+        greet(g, c)
+      }
+        on late =>
+          let _ = done.exchange(2)
+          end(g, c)
+          exit net(TimedOut)
+        on net(e) =>
+          let _ = done.exchange(2)
+          end(g, c)
+          exit net(e)
+      let _ = done.exchange(1)
+  }
+
+/// TLS as a server over a connection that came in.
+/// This gives the connection at once: the handshake
+/// runs at the first read or write, in the task
+/// that uses the connection, so a slow client does
+/// not hold up who listens.
+///
+/// @param(c) The plain connection. It is closed
+///   when the handshake fails.
+/// @param(own) What the server shows.
+/// @param(within) The most time for the handshake.
+///   After it the read or write is `net(TimedOut)`.
+/// @returns The connection through TLS.
+/// @exit(net) No session is made, as `Protocol`.
+/// @needs(Async) Waits no longer than `within`.
+pub fn accept(c: PlainConn, own: Prepared,
+              within: Duration = 10.sec)
+    : PlainConn | net: NetError needs Async =
+  let s = preparedEnds(own) on tls(e) =>
+    c.close()
+    exit net(asNet(e))
+  let g = guard(s)
+  let inner = through(g, c, unchecked())
+  let once = lock()
+  let done = Shared(0)
+  .peer() => c.peer()
+  .local() => c.local()
+  .read(max) =>
+    hello(g, c, within, once, done) on net(e) => exit net(e)
+    inner.read(max)
+      on end => exit end
+      on net(e) => exit net(e)
+  .write(data) =>
+    hello(g, c, within, once, done) on net(e) => exit net(e)
+    inner.write(data) on net(e) => exit net(e)
+  .state() =>
+    if done.value == 1 then inner.state()
+    else if done.value == 2 then ConnState.Gone
+    else c.state()
+  .shutdown() => inner.shutdown()
+  .peerUser() => c.peerUser() on none => exit none
+  .close() => inner.close()
+
+/// A place that takes connections through TLS:
+/// each one of `l`, with `accept`.
+///
+/// @param(l) The plain listener.
+/// @param(own) What the server shows.
+/// @param(within) The most time for a handshake.
+/// @returns The listener.
+/// @needs(Async) Waits no longer than `within`.
+pub fn listener(l: PlainListener, own: Prepared,
+                within: Duration = 10.sec)
+    : PlainListener needs Async =
+  .at() => l.at()
+  .next() =>
+    let c = l.next() on net(e) => exit net(e)
+    accept(c, own, within) on net(e) => exit net(e)
+  .close() => l.close()

@@ -41,6 +41,7 @@ import std/json
 | [test](../std/test/README.md) | Expected bugs, mocks, steps, cases and fixtures |
 | [text](../std/text/README.md) | Regular expressions, Unicode, other encodings |
 | [time](../std/time/README.md) | The clock, the calendar, time as text |
+| [tls](../std/tls/README.md) | TLS for a client or a server over any carrier of bytes, and who trusts a certificate |
 | [toml](../std/toml/README.md) | Reading and writing TOML |
 | [uuid](../std/uuid/README.md) | Identifiers of 128 bits: text forms, ULID, version 4 and version 7 behind an effect |
 | [xml](../std/xml/README.md) | Reading and writing XML |

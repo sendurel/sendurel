@@ -1,0 +1,357 @@
+// tests/https.sndl
+// https: the client and the server of std/http over
+// TLS, on this machine only. The name test.example
+// is this machine in these tests.
+import std/crypto { secret }
+import std/http
+import std/http { * }
+import std/http { Proxy }
+import std/log { Log, noLog }
+import std/net
+import std/net { * }
+import std/net { PlainConn, PlainListener }
+import std/net.ip { at }
+import std/net.uri { * }
+import std/os { Env }
+import std/sync { parMap }
+import std/tls
+import std/tls { Cert, Identity, Prepared, Trust, Version }
+
+fn u(text: Str): Uri = uri(text) orelse bug("an address: {text}")
+
+fn root(): Cert = tls.certificate(rootPem) on bad(t) => bug(t)
+
+// every name is this machine
+fn here(): Connect needs Connect =
+  let below = Connect
+  .dial(place) => below.dial(place) on net(e) => exit net(e)
+  .lookup(name) => [net.loopback]
+
+// a server that shows `own` at each place it opens
+fn shown(own: Prepared): HttpServer needs Listen, Async =
+  let below = Listen
+  .serveAt(place) =>
+    let l = below.open(place) on net(e) => exit net(e)
+    counted(tls.listener(l, own, 300.ms))
+
+fn counted(l: PlainListener): PlainListener =
+  .at() => l.at()
+  .next() =>
+    let c = l.next() on net(e) => exit net(e)
+    accepted.update(n => n + 1)
+    c
+  .close() => l.close()
+
+fn ready(only: Option<Version> = None): Prepared =
+  let own = Identity(leafPem + rootPem, secret(leafKey))
+  tls.prepare(&own, only: only) on tls(e) => bug("{e}")
+
+// how many connections the servers took
+let accepted: Shared<Int> = Shared(0)
+
+fn port(l: &Listener): Int =
+  match l.at()
+    Remote(e) => e.port
+    _ => 0
+
+fn to(address: Str): Response =
+  let h = headers([("Location", address)]) orelse bug("headers")
+  Response(302, h, b"")
+
+// `/to-plain/<port>` and `/to-safe/<port>` send the
+// client on to the other kind of address
+fn page(req: Request): Response =
+  let path = req.target.path
+  if path.startsWith("/to-plain/") then
+    return to("http://test.example:{path[10..]}/there")
+  if path.startsWith("/to-safe/") then
+    return to("https://test.example:{path[9..]}/there")
+  ok("{path} {req.body.size}")
+
+fn forever(l: &Listener): Str needs Async, Log =
+  http.serve(l, page) orelse bug("serve")
+  ""
+
+// what a GET of `address` gives, or why none
+fn fetch(address: Str): Str needs Http =
+  let r = get(u(address)) on net(e) => return "{e}"
+  "{r.status} {r.text}"
+
+fn bySystem(address: Str): Str needs Connect, Clock, Env, Async =
+  with Trust = tls.systemTrust()
+  with Http = http.client(proxy: Direct, secure: tls.secure())
+  fetch(address)
+
+fn byNobody(address: Str): Str needs Connect, Clock, Env, Async =
+  with Trust = tls.unchecked()
+  with Http = http.client(proxy: Direct, secure: tls.secure())
+  fetch(address)
+
+test "a server with its own certificate, and a client that knows its root" {
+  with Log = noLog()
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  with Connect = here()
+  with Trust = tls.onlyRoots([root()])
+  let own = ready()
+  defer tls.forget(own)
+  with HttpServer = shown(own)
+  use l = http.listen(0) orelse bug("listen")
+  let p = port(&l)
+  with Http = http.client(proxy: Direct, secure: tls.secure())
+  let got = race
+    forever(&l)
+    fetch("https://test.example:{p}/a") + "; "
+      + fetch("https://test.example:{p}/b")
+  assert got == "200 /a 0; 200 /b 0"
+}
+
+// five requests, one after the other, and how many
+// connections the server took for them
+fn five(only: Option<Version>): Str
+    needs Async, Log, Listen, Connect, Clock, Env =
+  with Connect = here()
+  with Trust = tls.onlyRoots([root()])
+  let own = ready(only)
+  defer tls.forget(own)
+  with HttpServer = shown(own)
+  use l = http.listen(0) orelse bug("listen")
+  let p = port(&l)
+  with Http = http.client(proxy: Direct, secure: tls.secure())
+  let before = accepted.value
+  let got = race
+    forever(&l)
+    (1..=5).toList.map(i => fetch("https://test.example:{p}/{i}"))
+      .join(",")
+  "{got}; {accepted.value - before}"
+
+test "five requests go over one kept connection, with TLS 1.2 and 1.3" {
+  with Log = noLog()
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  let all = "200 /1 0,200 /2 0,200 /3 0,200 /4 0,200 /5 0; 1"
+  assert five(Some(Tls13)) == all
+  assert five(Some(Tls12)) == all
+}
+
+// a client that connects and says nothing, and
+// what it reads in the end
+fn silent(p: Int): Str needs Connect =
+  let c = Connect.dial(Remote(net.loopback.at(p))) orelse bug("dial")
+  defer c.close()
+  let d = c.read(100)
+    on end => return "closed"
+    on net(e) => return "{e}"
+  "{d.size} bytes"
+
+fn slowAndQuick(p: Int): Str needs Connect, Http, Async =
+  ["slow", "quick"].parMap(k =>
+    if k == "slow" then silent(p)
+    else fetch("https://test.example:{p}/quick")).join("; ")
+
+test "a client that says nothing holds nobody up, and is closed in time" {
+  with Log = noLog()
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  with Connect = here()
+  with Trust = tls.onlyRoots([root()])
+  let own = ready()
+  defer tls.forget(own)
+  with HttpServer = shown(own)
+  use l = http.listen(0) orelse bug("listen")
+  let p = port(&l)
+  with Http = http.client(proxy: Direct, secure: tls.secure())
+  let got = race
+    forever(&l)
+    slowAndQuick(p)
+  assert got == "closed; 200 /quick 0"
+}
+
+test "another name than the certificate's is refused" {
+  with Log = noLog()
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  with Connect = here()
+  with Trust = tls.onlyRoots([root()])
+  let own = ready()
+  defer tls.forget(own)
+  with HttpServer = shown(own)
+  use l = http.listen(0) orelse bug("listen")
+  let p = port(&l)
+  with Http = http.client(proxy: Direct, secure: tls.secure())
+  let got = race
+    forever(&l)
+    fetch("https://other.example:{p}/a") + "; "
+      + fetch("https://test.example:{p}/b")
+  assert got.contains("WrongName")
+  assert got.endsWith("; 200 /b 0")
+}
+
+test "a root that is not known is refused, and no check passes" {
+  with Log = noLog()
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  with Connect = here()
+  let own = ready()
+  defer tls.forget(own)
+  with HttpServer = shown(own)
+  use l = http.listen(0) orelse bug("listen")
+  let p = port(&l)
+  let strict = race
+    forever(&l)
+    bySystem("https://test.example:{p}/a")
+  assert strict.contains("certificate")
+  let loose = race
+    forever(&l)
+    byNobody("https://test.example:{p}/a")
+  assert loose == "200 /a 0"
+}
+
+fn plainAt(): Listener needs Listen =
+  with HttpServer = http.server()
+  http.listen(0) orelse bug("listen")
+
+test "a redirect from http to https is followed, and none back" {
+  with Log = noLog()
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  with Connect = here()
+  with Trust = tls.onlyRoots([root()])
+  let own = ready()
+  defer tls.forget(own)
+  with HttpServer = shown(own)
+  use l = http.listen(0) orelse bug("listen")
+  use l2 = plainAt()
+  let p = port(&l)
+  let q = port(&l2)
+  with Http = http.client(proxy: Direct, secure: tls.secure())
+  let got = race
+    forever(&l)
+    forever(&l2)
+    fetch("http://test.example:{q}/to-safe/{p}") + "; "
+      + fetch("https://test.example:{p}/to-plain/{q}")
+  // std/http follows no redirect that leaves https
+  assert got == "200 /there 0; "
+    + "Protocol(message: \"a redirect from https to http\")"
+}
+
+// carries bytes one way until one end is done
+fn pump(a: PlainConn, b: PlainConn): Str =
+  loop
+    let d = a.read(16384)
+      on end => break
+      on net(e) => break
+    b.write(d) on net(e) => break
+  ""
+
+// A proxy for CONNECT alone. It notes the first
+// line of each request and joins the client with
+// port `to` of this machine.
+fn proxying(l: PlainListener, to: Int, seen: Shared<List<Str>>): Str
+    needs Connect =
+  loop
+    let c = l.next() on net(e) => return ""
+    var head = ""
+    while not head.contains("\r\n\r\n")
+      let d = c.read(4096)
+        on end => break
+        on net(e) => break
+      head = head + d.decodeLossy
+    seen.update(x => x.push(head.split("\r\n")[0]))
+    let up = Connect.dial(Remote(net.loopback.at(to))) on net(e) =>
+      c.close()
+      continue
+    c.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+      on net(e) => ()
+    let _ = race
+      pump(c, up)
+      pump(up, c)
+    up.close()
+    c.close()
+
+test "https through a proxy, which sees the name and no more" {
+  with Log = noLog()
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  with Connect = here()
+  with Trust = tls.onlyRoots([root()])
+  let own = ready()
+  defer tls.forget(own)
+  with HttpServer = shown(own)
+  use l = http.listen(0) orelse bug("listen")
+  let p = port(&l)
+  let pl = Listen.open(Remote(net.loopback.at(0))) orelse bug("open")
+  let pp = match pl.at()
+    Remote(e) => e.port
+    _ => 0
+  let seen: Shared<List<Str>> = Shared([])
+  with Http = http.client(proxy: Via(u("http://127.0.0.1:{pp}")),
+    secure: tls.secure())
+  let got = race
+    forever(&l)
+    proxying(pl, p, seen)
+    fetch("https://test.example:{p}/hidden")
+  pl.close()
+  assert got == "200 /hidden 0"
+  assert seen.value == ["CONNECT test.example:{p} HTTP/1.1"]
+}
+
+let rootPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBojCCAUegAwIBAgIUdTQd6WqInLGEC1R7KtdUz5EsFicwCgYIKoZIzj0EAwIw\n"
+  + "HTEbMBkGA1UEAwwSU2VuZHVyZWwgdGVzdCByb290MCAXDTI3MDEwMTAxMTk0N1oY\n"
+  + "DzIxMjYxMjA4MDExOTQ3WjAdMRswGQYDVQQDDBJTZW5kdXJlbCB0ZXN0IHJvb3Qw\n"
+  + "WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARTX9wtGS+vCPde6yvHEo6MOT4D2rVz\n"
+  + "/w6x15RXgGGECv316Mfusa520IZteKBveaLyZxIyL2VsSfQfi0sHoP4xo2MwYTAd\n"
+  + "BgNVHQ4EFgQUC6hfNHJyJKyBp6jlFbQrgzR1K5owHwYDVR0jBBgwFoAUC6hfNHJy\n"
+  + "JKyBp6jlFbQrgzR1K5owDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYw\n"
+  + "CgYIKoZIzj0EAwIDSQAwRgIhAPXiN2cOIGtUuWPoscCiJvd1f4YCMb/cEQbUB4fr\n"
+  + "oHLlAiEApgmDexh0zlIFJNTxacnKJ0ybgXsGm1WgRll4uT1hiiM=\n"
+  + "-----END CERTIFICATE-----\n"
+
+let leafPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBxDCCAWugAwIBAgIUSu72jTPrv+bXEJyu+6hRaF723DUwCgYIKoZIzj0EAwIw\n"
+  + "HTEbMBkGA1UEAwwSU2VuZHVyZWwgdGVzdCByb290MCAXDTI3MDEwMTAxMTk0N1oY\n"
+  + "DzIxMjYxMjA4MDExOTQ3WjAXMRUwEwYDVQQDDAx0ZXN0LmV4YW1wbGUwWTATBgcq\n"
+  + "hkjOPQIBBggqhkjOPQMBBwNCAATn61dNezIVg9IeEqnKH9anumcR1CV4GVDwBvbj\n"
+  + "5FMPVKn0Mtzj2KPLqKg70BABRBJG6doWZhFE5BYivkXF07v5o4GMMIGJMBcGA1Ud\n"
+  + "EQQQMA6CDHRlc3QuZXhhbXBsZTAJBgNVHRMEAjAAMA4GA1UdDwEB/wQEAwIHgDAT\n"
+  + "BgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4EFgQUW1duBKRlwQFggMpipzxy+K9o\n"
+  + "cvcwHwYDVR0jBBgwFoAUC6hfNHJyJKyBp6jlFbQrgzR1K5owCgYIKoZIzj0EAwID\n"
+  + "RwAwRAIgO1ff0Mdg2A+GIMdTjZtvFpu0yErj4u5pYQ4TaCruXEwCIG2a1PGhFCbF\n"
+  + "393lbLXmpD+3YZap0K9f6QcbU+7Qbxkz\n"
+  + "-----END CERTIFICATE-----\n"
+
+let leafKey: Str = "-----BEGIN PRIVATE KEY-----\n"
+  + "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgwyunVCtIlMLI1Bjl\n"
+  + "ZF6QUBMeZWX+6k4wBgLepkO+QjWhRANCAATn61dNezIVg9IeEqnKH9anumcR1CV4\n"
+  + "GVDwBvbj5FMPVKn0Mtzj2KPLqKg70BABRBJG6doWZhFE5BYivkXF07v5\n"
+  + "-----END PRIVATE KEY-----\n"
+
+let oldPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBXTCCAQSgAwIBAgIBTTAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJTZW5kdXJl\n"
+  + "bCB0ZXN0IHJvb3QwHhcNMjAwMTAxMDAwMDAwWhcNMjEwMTAxMDAwMDAwWjAXMRUw\n"
+  + "EwYDVQQDDAx0ZXN0LmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATn\n"
+  + "61dNezIVg9IeEqnKH9anumcR1CV4GVDwBvbj5FMPVKn0Mtzj2KPLqKg70BABRBJG\n"
+  + "6doWZhFE5BYivkXF07v5ozswOTAXBgNVHREEEDAOggx0ZXN0LmV4YW1wbGUwCQYD\n"
+  + "VR0TBAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAgNHADBEAiBR\n"
+  + "bCHbCGzzA1sr9d3zZCK6fUaIlaotv0yVY0lCy4RNmgIgeB8fLwF79SFNeLFb3w0l\n"
+  + "hazrPhUGJnAHEXVBttYLebY=\n"
+  + "-----END CERTIFICATE-----\n"
+
+let selfPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBojCCAUegAwIBAgIUdvWPnxH47+4UsSJqRWeRVDWRgtYwCgYIKoZIzj0EAwIw\n"
+  + "GDEWMBQGA1UEAwwNcHJpbnRlci5sb2NhbDAgFw0yNzAxMDEwMTE5NDdaGA8yMTI2\n"
+  + "MTIwODAxMTk0N1owGDEWMBQGA1UEAwwNcHJpbnRlci5sb2NhbDBZMBMGByqGSM49\n"
+  + "AgEGCCqGSM49AwEHA0IABBWdKPfVr0+0Y9HERB0lwst6tbzvoFjzf/+AvDMwgHoC\n"
+  + "F6l30ZC3rYLigzMWR9WDosUMADBWagKZHKdkVGy9rz2jbTBrMB0GA1UdDgQWBBRn\n"
+  + "CZWSqB/Pgm2z5Gx3sVLNlWrzMTAfBgNVHSMEGDAWgBRnCZWSqB/Pgm2z5Gx3sVLN\n"
+  + "lWrzMTAPBgNVHRMBAf8EBTADAQH/MBgGA1UdEQQRMA+CDXByaW50ZXIubG9jYWww\n"
+  + "CgYIKoZIzj0EAwIDSQAwRgIhAKcbulZXYjTD/dJYntEjf87x4WwdkSlzjO87jWkH\n"
+  + "BcmUAiEA8XlatsrHlM3elxrvhefnatUc+zmhMtwN2Jk7aYQuDUk=\n"
+  + "-----END CERTIFICATE-----\n"
+
+let selfKey: Str = "-----BEGIN PRIVATE KEY-----\n"
+  + "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgVjNFrInSHusY4KFx\n"
+  + "kVTjWFYcFucv+c+zwua+72vDlYahRANCAAQVnSj31a9PtGPRxEQdJcLLerW876BY\n"
+  + "83//gLwzMIB6Ahepd9GQt62C4oMzFkfVg6LFDAAwVmoCmRynZFRsva89\n"
+  + "-----END PRIVATE KEY-----\n"

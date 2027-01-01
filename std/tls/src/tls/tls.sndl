@@ -1,0 +1,514 @@
+// src/tls/tls.sndl
+//! TLS over any connection: a session takes the
+//! bytes that came from the peer and gives the
+//! bytes to send, and touches no socket. `Trust`
+//! says who checks the certificate of a server.
+
+import std/crypto { Secret, reveal }
+import std/encoding.text { fromBase64 }
+
+/// Why a certificate is not trusted.
+pub data Doubt =
+  /// Its dates do not hold today.
+  | Expired
+  /// It is for another host.
+  | WrongName
+  /// No trusted authority signed its chain.
+  | UnknownIssuer
+  /// Its authority took it back.
+  | Withdrawn
+  /// Anything else.
+  | OtherDoubt
+  derives Eq, Show
+
+/// A certificate that is not trusted: the kind of
+/// the doubt, and the words of who checked.
+pub data Distrust = (why: Doubt, text: Str)
+  derives Eq, Show
+
+/// What goes wrong in a session.
+pub open data TlsError =
+  /// The certificate of the server is not trusted.
+  | Certificate(why: Doubt, text: Str)
+  /// Anything else of the protocol.
+  | Tls(text: Str)
+  derives Eq, Show
+
+/// A certificate, as the bytes of DER.
+pub data Cert = (der: Bytes) derives Eq, Show
+
+/// What a server shows: its certificates, its own
+/// first, and its private key, both as PEM text.
+/// The key is a secret: it is not printed, and its
+/// text is wiped at its end.
+pub data Identity = (chain: Str, key: Secret<Str>)
+
+/// A version of TLS.
+pub data Version =
+  | Tls12
+  | Tls13
+  derives Eq, Show
+
+/// What a server shows, made ready once: the
+/// certificates and the key are read, and the key
+/// stays inside the library. It is a plain value,
+/// so a listener may hold it and every connection
+/// use it. `forget` frees it.
+pub opaque data Prepared = Prepared(setup: Ptr<U8>)
+
+/// Who checks the certificate of a server. The
+/// chain has the server's own certificate first,
+/// each as DER.
+pub effect Trust =
+  .check(chain: List<Bytes>, host: Str)
+      | untrusted: Distrust
+
+given Trust = systemTrust()
+
+/// The certificates in a PEM text.
+///
+/// @param(pem) The text.
+/// @returns Each certificate of the text, in order.
+/// @exit(bad) A block is no base64.
+pub fn certificates(pem: Str): List<Cert> | bad: Str =
+  var out: List<Cert> = []
+  var body = ""
+  var inside = false
+  for line in pem.lines
+    let l = line.trim
+    if l == "-----BEGIN CERTIFICATE-----" then
+      inside = true
+      body = ""
+    else if l == "-----END CERTIFICATE-----" then
+      if inside then
+        let der = fromBase64(body)
+          on bad(e) => exit bad("a certificate is no base64")
+        out .= push(Cert(der))
+      inside = false
+    else if inside then body = body + l
+  out
+
+/// The one certificate of a PEM text.
+///
+/// @param(pem) The text.
+/// @returns Its first certificate.
+/// @exit(bad) The text has none.
+pub fn certificate(pem: Str): Cert | bad: Str =
+  let all = certificates(pem) on bad(t) => exit bad(t)
+  if all.isEmpty then exit bad("no certificate in the text")
+  all[0]
+
+// certificates in a row, each after its size in
+// four bytes
+fn row(certs: List<Bytes>): Array<U8> =
+  var size = 0
+  for c in certs
+    size += 4 + c.size
+  var a = Array<U8>(size)
+  var at = 0
+  for c in certs
+    var n = c.size
+    for k in 0..4
+      a[at + k] = (n % 256).wrapU8
+      n = n / 256
+    at += 4
+    for k in 0..c.size
+      a[at + k] = c[k]
+    at += c.size
+  a
+
+fn doubtOf(code: Int): Doubt =
+  if code == 1 then Expired
+  else if code == 2 then WrongName
+  else if code == 3 then UnknownIssuer
+  else if code == 4 then Withdrawn
+  else OtherDoubt
+
+// asks the library: the system, or only `roots`
+fn ask(only: Bool, chain: List<Bytes>, host: Str,
+       roots: List<Cert>) | untrusted: Distrust =
+  let c = row(chain)
+  let r = row(roots.map(x => x.der))
+  let h = host.bytes.toArray
+  var text = Array<U8>(400)
+  var n: CSize = 0.toCSize
+  let code = unsafe rawCheck(
+    (if only then 1 else 0).toCUInt,
+    unsafe c.ptr, c.size.toCSize,
+    unsafe h.ptr, h.size.toCSize,
+    unsafe r.ptr, r.size.toCSize,
+    unsafe text.ptr, 400.toCSize, !n)
+  if code.toInt == 0 then return
+  let t = unsafe Bytes.fromPtr(unsafe text.ptr, n.toInt)
+  exit untrusted(Distrust(doubtOf(code.toInt), t.decodeLossy))
+
+/// The system decides: Windows and macOS are
+/// asked, and on Linux the chain is checked
+/// against the system's list.
+///
+/// @param(also) Certificates trusted beside those
+///   of the system. One is accepted when a chain
+///   ends in it, or when the server shows exactly
+///   this one; its name and dates still count.
+/// @returns The provider.
+pub fn systemTrust(also: List<Cert> = []): Trust =
+  .check(chain, host) => ask(false, chain, host, also)
+
+/// Only the certificates named are trusted, and
+/// nothing of the system.
+///
+/// @param(roots) The certificates.
+/// @returns The provider.
+pub fn onlyRoots(roots: List<Cert>): Trust =
+  .check(chain, host) => ask(true, chain, host, roots)
+
+/// No check at all: any certificate is accepted,
+/// with no chain, no name and no dates. The
+/// connection is encrypted, but anybody in between
+/// can pretend to be the server.
+///
+/// @returns The provider.
+pub fn unchecked(): Trust =
+  .check(chain, host) => ()
+
+/// No check for the hosts named, as `unchecked`
+/// has it, and a check for every other host.
+///
+/// @param(hosts) The hosts that are not checked.
+///   With an empty list every host is checked.
+/// @param(others) Who checks a host that is not
+///   named.
+/// @returns The provider.
+pub fn uncheckedFor(hosts: List<Str>,
+                    others: Trust = systemTrust()): Trust =
+  .check(chain, host) =>
+    if hosts.has(host) then return
+    with Trust = others
+    check(chain, host)
+
+/// One end of a connection. It holds the state of
+/// the protocol and no socket: `feed` it what came
+/// from the peer, and send the peer what `take`
+/// gives.
+pub resource codata Session =
+  /// Takes bytes that came from the peer. A client
+  /// asks `Trust` here, once, when the handshake
+  /// is done. The data in them waits in the
+  /// session until `read` takes it.
+  .feed(data: Bytes) | tls: TlsError needs Trust
+  /// The bytes to send to the peer, none when
+  /// there are none.
+  .take(): Bytes
+  /// Takes data to encrypt, and gives how many
+  /// bytes it took.
+  .write(data: Bytes): Int | tls: TlsError
+  /// Data that the peer sent, none when there is
+  /// none yet. `closed` when the peer has ended
+  /// its side in order.
+  .read(most: Int = 16384): Bytes
+      | tls: TlsError
+      | closed
+  /// The connection under the session has ended.
+  .ended() | tls: TlsError
+  /// Whether the handshake still runs.
+  .handshaking(): Bool
+  /// Whether the session waits for bytes.
+  .wantsRead(): Bool
+  /// Whether the session has bytes to send.
+  .wantsWrite(): Bool
+  /// The protocol both sides chose, or "".
+  .protocol(): Str
+  /// "1.3" or "1.2", or "" before it is known.
+  .version(): Str
+  /// The certificates that the peer showed, its
+  /// own first, each as DER.
+  .peerChain(): List<Bytes>
+  /// Tells the peer that this side sends no more.
+  .shutdown()
+  .close()
+
+// A session as a plain value, which an object may
+// hold: who holds it closes it.
+codata Ends =
+  .feed(data: Bytes) | tls: TlsError needs Trust
+  .take(): Bytes
+  .write(data: Bytes): Int | tls: TlsError
+  .read(most: Int = 16384): Bytes
+      | tls: TlsError
+      | closed
+  .ended() | tls: TlsError
+  .handshaking(): Bool
+  .wantsRead(): Bool
+  .wantsWrite(): Bool
+  .protocol(): Str
+  .version(): Str
+  .peerChain(): List<Bytes>
+  .shutdown()
+  .close()
+
+// the names of protocols, each after a byte with
+// its size
+fn namesOf(protocols: List<Str>): Array<U8> | tls: TlsError =
+  var size = 0
+  for p in protocols
+    if p.byteSize == 0 or p.byteSize > 255 then
+      exit tls(Tls("the name of a protocol has 1 to 255 bytes"))
+    size += 1 + p.byteSize
+  var a = Array<U8>(size)
+  var at = 0
+  for p in protocols
+    let b = p.bytes
+    a[at] = b.size.wrapU8
+    for k in 0..b.size
+      a[at + 1 + k] = b[k]
+    at += 1 + b.size
+  a
+
+// the text that a function of the library wrote,
+// as the bytes it filled
+fn textOf(b: Bytes): Str = b.decodeLossy
+
+// `n`, and no more than the room; 0 for less
+fn most(n: Int, room: Int): Int =
+  if n < 0 then 0 else if n > room then room else n
+
+let overText: Str = "the session is over after its failure"
+
+fn lastError(s: Ptr<U8>): TlsError =
+  var a = Array<U8>(400)
+  let n = (unsafe rawError(s, unsafe a.ptr, 400.toCSize)).toInt
+  Tls(textOf(unsafe Bytes.fromPtr(unsafe a.ptr, most(n, 400))))
+
+fn failed(s: Ptr<U8>, code: Int): TlsError =
+  if code == -3 then
+    Tls("the certificate of the server is not checked yet")
+  else if code == -9 then Tls("a fault inside the TLS library")
+  else lastError(s)
+
+// the session over a pointer of the library; a
+// client asks Trust about `host`
+fn ends(s: Ptr<U8>, client: Bool, host: Str): Ends =
+  let checked = Shared(not client)
+  let freed = Shared(false)
+  // after a `tls` exit of `feed` or `ended`
+  let broken = Shared(false)
+  let shut = Shared(false)
+  .feed(data) =>
+    if broken.value then exit tls(Tls(overText))
+    let from = data.toArray
+    let n = (unsafe rawFeed(s, unsafe from.ptr, from.size.toCSize)).toInt
+    if n < 0 then
+      broken.update(b => true)
+      exit tls(failed(s, n))
+    if not checked.value and (unsafe rawState(s)).toInt & 1 == 0 then
+      check(chainOf(s), host) on untrusted(d) =>
+        // the other end learns that this one is done
+        broken.update(b => true)
+        let _ = unsafe rawClose(s)
+        exit tls(Certificate(d.why, d.text))
+      let _ = unsafe rawChecked(s)
+      checked.update(c => true)
+  .take() =>
+    var out = b""
+    var more = true
+    while more
+      var a = Array<U8>(16384)
+      let n = (unsafe rawTake(s, unsafe a.ptr, 16384.toCSize)).toInt
+      if n <= 0 then more = false
+      else out = out + unsafe Bytes.fromPtr(unsafe a.ptr, n)
+    out
+  .write(data) =>
+    if broken.value then exit tls(Tls(overText))
+    if shut.value then exit tls(Tls("the session is shut down"))
+    // the library takes 64 KB at most
+    let from = data.take(most(data.size, 65536)).toArray
+    let n = (unsafe rawWrite(s, unsafe from.ptr, from.size.toCSize)).toInt
+    if n < 0 then exit tls(failed(s, n))
+    n
+  .read(most) =>
+    if most <= 0 then return b""
+    var a = Array<U8>(most)
+    let n = (unsafe rawRead(s, unsafe a.ptr, most.toCSize)).toInt
+    if n == -2 then exit closed
+    // no data before the check: the handshake runs
+    if n == -3 and not broken.value then return b""
+    if n < 0 then exit tls(failed(s, n))
+    if n == 0 and broken.value then exit tls(Tls(overText))
+    unsafe Bytes.fromPtr(unsafe a.ptr, n)
+  .ended() =>
+    let n = (unsafe rawEnded(s)).toInt
+    if n < 0 then
+      broken.update(b => true)
+      exit tls(failed(s, n))
+  .handshaking() => (unsafe rawState(s)).toInt & 1 != 0
+  .wantsRead() => (unsafe rawState(s)).toInt & 2 != 0
+  .wantsWrite() => (unsafe rawState(s)).toInt & 4 != 0
+  .protocol() =>
+    var a = Array<U8>(255)
+    let n = (unsafe rawProtocol(s, unsafe a.ptr, 255.toCSize)).toInt
+    textOf(unsafe Bytes.fromPtr(unsafe a.ptr, most(n, 255)))
+  .version() =>
+    let v = (unsafe rawVersion(s)).toInt
+    if v == 0x0304 then "1.3" else if v == 0x0303 then "1.2" else ""
+  .peerChain() => chainOf(s)
+  .shutdown() =>
+    shut.update(b => true)
+    let _ = unsafe rawClose(s)
+  .close() =>
+    if not freed.value then
+      freed.update(f => true)
+      unsafe rawFree(s)
+
+fn chainOf(s: Ptr<U8>): List<Bytes> =
+  var out: List<Bytes> = []
+  var i = 0
+  var more = true
+  while more
+    var a = Array<U8>(8192)
+    var n = (unsafe rawPeerCert(s, i.toCSize, unsafe a.ptr,
+      8192.toCSize)).toInt
+    if n > 8192 then
+      a = Array<U8>(n)
+      n = (unsafe rawPeerCert(s, i.toCSize, unsafe a.ptr, n.toCSize)).toInt
+    if n < 0 then more = false
+    else
+      out .= push(unsafe Bytes.fromPtr(unsafe a.ptr, n))
+      i += 1
+  out
+
+// the session that owns `e`
+fn held(e: Ends): Session =
+  .feed(data) => e.feed(data) on tls(x) => exit tls(x)
+  .take() => e.take()
+  .write(data) => e.write(data) on tls(x) => exit tls(x)
+  .read(most) =>
+    e.read(most)
+      on tls(x) => exit tls(x)
+      on closed => exit closed
+  .ended() => e.ended() on tls(x) => exit tls(x)
+  .handshaking() => e.handshaking()
+  .wantsRead() => e.wantsRead()
+  .wantsWrite() => e.wantsWrite()
+  .protocol() => e.protocol()
+  .version() => e.version()
+  .peerChain() => e.peerChain()
+  .shutdown() => e.shutdown()
+  .close() => e.close()
+
+/// The session of a client.
+///
+/// @param(host) The name of the server, which its
+///   certificate must be for, or its address.
+/// @param(protocols) What may be spoken inside, the
+///   dearest first, as `["h2", "http/1.1"]`.
+/// @returns The session, a resource.
+/// @exit(tls) The host is no name, or a protocol's
+///   name is too long.
+pub fn client(host: Str, protocols: List<Str> = [])
+    : Session | tls: TlsError =
+  held(clientEnds(host, protocols) on tls(e) => exit tls(e))
+
+fn clientEnds(host: Str, protocols: List<Str>): Ends
+    | tls: TlsError =
+  let h = host.bytes.toArray
+  let names = namesOf(protocols) on tls(e) => exit tls(e)
+  var s = nullPtr<U8>()
+  var text = Array<U8>(400)
+  let n = unsafe rawClient(unsafe h.ptr, h.size.toCSize,
+    unsafe names.ptr, names.size.toCSize, !s,
+    unsafe text.ptr, 400.toCSize)
+  if n.toInt != 0 then
+    exit tls(Tls(textOf(unsafe Bytes.fromPtr(unsafe text.ptr,
+      most(n.toInt, 400)))))
+  ends(s, true, host)
+
+/// The session of a server.
+///
+/// @param(own) The certificates and the key that
+///   the server shows.
+/// @param(protocols) What may be spoken inside.
+/// @returns The session, a resource.
+/// @exit(tls) The certificates or the key are not
+///   read, or do not fit each other.
+pub fn server(own: &Identity, protocols: List<Str> = [])
+    : Session | tls: TlsError =
+  held(serverEnds(own, protocols) on tls(e) => exit tls(e))
+
+fn serverEnds(own: &Identity, protocols: List<Str>): Ends
+    | tls: TlsError =
+  let p = prepare(own, protocols) on tls(e) => exit tls(e)
+  defer forget(p)
+  preparedEnds(p) on tls(e) => exit tls(e)
+
+/// Makes ready what a server shows, once for all
+/// its connections.
+///
+/// @param(own) The certificates and the key.
+/// @param(protocols) What may be spoken inside.
+/// @param(only) With a version, the server speaks
+///   that one alone.
+/// @returns The prepared identity.
+/// @exit(tls) The certificates or the key are not
+///   read, or do not fit each other.
+pub fn prepare(own: &Identity, protocols: List<Str> = [],
+               only: Option<Version> = None)
+    : Prepared | tls: TlsError =
+  let c = own.chain.bytes.toArray
+  let names = namesOf(protocols) on tls(e) => exit tls(e)
+  let versions = match only
+    Some(Tls12) => 12
+    Some(Tls13) => 13
+    None => 0
+  var s = nullPtr<U8>()
+  var text = Array<U8>(400)
+  let n = own.key.reveal(key =>
+    var k = key.bytes.toArray
+    let n = unsafe rawSetup(unsafe c.ptr, c.size.toCSize,
+      unsafe k.ptr, k.size.toCSize,
+      unsafe names.ptr, names.size.toCSize, versions.toCUInt, !s,
+      unsafe text.ptr, 400.toCSize)
+    // the copy for the library is wiped here
+    for i in 0..k.size
+      k[i] = 0.toU8
+    n)
+  if n.toInt != 0 then
+    exit tls(Tls(textOf(unsafe Bytes.fromPtr(unsafe text.ptr,
+      most(n.toInt, 400)))))
+  Prepared(s)
+
+/// Frees the certificates and the key of a
+/// prepared identity. The sessions made of it go
+/// on. A session asked of it later is the exit
+/// `tls`, and a second `forget` does nothing.
+///
+/// @param(own) The prepared identity.
+pub fn forget(own: Prepared) =
+  unsafe rawSetupFree(own.setup)
+
+/// The session of a server from a prepared
+/// identity.
+///
+/// @param(own) What the server shows.
+/// @returns The session, a resource.
+/// @exit(tls) No session is made.
+pub fn server(own: Prepared): Session | tls: TlsError =
+  held(preparedEnds(own) on tls(e) => exit tls(e))
+
+fn preparedEnds(own: Prepared): Ends | tls: TlsError =
+  var s = nullPtr<U8>()
+  var text = Array<U8>(400)
+  let n = unsafe rawServerOf(own.setup, !s, unsafe text.ptr,
+    400.toCSize)
+  if n.toInt != 0 then
+    exit tls(Tls(textOf(unsafe Bytes.fromPtr(unsafe text.ptr,
+      most(n.toInt, 400)))))
+  ends(s, false, "")
+
+/// The parts of the carried library with their
+/// versions, a line each.
+///
+/// @returns The text.
+pub fn parts(): Str =
+  var a = Array<U8>(400)
+  let n = (unsafe rawParts(unsafe a.ptr, 400.toCSize)).toInt
+  textOf(unsafe Bytes.fromPtr(unsafe a.ptr, most(n, 400)))

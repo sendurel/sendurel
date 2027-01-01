@@ -1,0 +1,302 @@
+// tests/tls.sndl
+// A client and a server that talk through bytes
+// in memory, and who trusts which certificate.
+// The tests call the carried library, so they run
+// as native code.
+import std/crypto { secret }
+import std/tls
+import std/tls { Cert, Identity, Session, TlsError, Trust }
+
+// Carries bytes between the two until neither has
+// any to send. Gives how many rounds it took.
+fn carry(a: &Session, b: &Session): Int
+    | tls: TlsError needs Trust =
+  var rounds = 0
+  var more = true
+  while more
+    more = false
+    let x = a.take()
+    if x.size > 0 then
+      more = true
+      b.feed(x)
+    let y = b.take()
+    if y.size > 0 then
+      more = true
+      a.feed(y)
+    rounds += 1
+  rounds
+
+fn id(chain: Str, key: Str): Identity = Identity(chain, secret(key))
+
+fn own(): Identity = id(leafPem + rootPem, leafKey)
+
+fn root(): Cert = tls.certificate(rootPem) on bad(t) => bug(t)
+
+// what the handshake of a client for `host` with
+// a server of `id` ends with
+fn greet(host: Str, id: Identity): Str needs Trust =
+  use c = tls.client(host) on tls(e) => return "{e}"
+  use s = tls.server(id) on tls(e) => return "{e}"
+  let _ = carry(c, s) on tls(e) =>
+    return if e is Certificate(why, _) then "{why}" else "{e}"
+  if c.handshaking() then "unfinished" else "trusted"
+
+test "a client and a server shake hands in memory" {
+  with Trust = tls.onlyRoots([root()])
+  use c = tls.client("test.example", ["h2", "http/1.1"])
+    on tls(e) => bug("{e}")
+  use s = tls.server(own(), ["http/1.1"]) on tls(e) => bug("{e}")
+  assert c.handshaking()
+  let _ = carry(c, s) on tls(e) => bug("{e}")
+  assert not c.handshaking()
+  assert not s.handshaking()
+  assert c.version() == "1.3"
+  assert c.protocol() == "http/1.1"
+  assert s.protocol() == "http/1.1"
+  assert c.peerChain().size == 2
+  assert [c.peerChain()[1]] == [root().der]
+}
+
+test "data goes both ways, and the end is seen" {
+  with Trust = tls.onlyRoots([root()])
+  use c = tls.client("test.example") on tls(e) => bug("{e}")
+  use s = tls.server(own()) on tls(e) => bug("{e}")
+  let _ = carry(c, s) on tls(e) => bug("{e}")
+  let asked = "GET / HTTP/1.1\r\n\r\n".bytes
+  assert (c.write(asked) on tls(e) => bug("{e}")) == asked.size
+  let _ = carry(c, s) on tls(e) => bug("{e}")
+  let got = s.read()
+    on tls(e) => bug("{e}")
+    on closed => bug("closed")
+  assert got == asked
+  // 100,000 bytes back, in pieces
+  var big = Array<U8>(100000)
+  for i in 0..100000
+    big[i] = (i % 251).wrapU8
+  let answer = Bytes(big.toList)
+  var sent = 0
+  var back = b""
+  while back.size < answer.size
+    if sent < answer.size then
+      sent += s.write(answer[sent..answer.size]) on tls(e) => bug("{e}")
+    let _ = carry(c, s) on tls(e) => bug("{e}")
+    var some = true
+    while some
+      let part = c.read()
+        on tls(e) => bug("{e}")
+        on closed => bug("closed")
+      if part.size == 0 then some = false
+      else back = back + part
+  assert back == answer
+  // nothing is there, then the server ends
+  let none = c.read()
+    on tls(e) => bug("{e}")
+    on closed => bug("closed")
+  assert none.size == 0
+  s.shutdown()
+  let _ = carry(c, s) on tls(e) => bug("{e}")
+  var ended = false
+  let _ = c.read()
+    on tls(e) => bug("{e}")
+    on closed =>
+      ended = true
+      b""
+  assert ended
+}
+
+test "the bytes between the two are not the data" {
+  with Trust = tls.onlyRoots([root()])
+  use c = tls.client("test.example") on tls(e) => bug("{e}")
+  use s = tls.server(own()) on tls(e) => bug("{e}")
+  let _ = carry(c, s) on tls(e) => bug("{e}")
+  let secret = "a secret that nobody reads on the way".bytes
+  let _ = c.write(secret) on tls(e) => bug("{e}")
+  let wire = c.take()
+  assert wire.size > secret.size
+  assert not wire.decodeLossy.contains("secret")
+  // a changed byte is refused
+  var bad = wire.toArray
+  bad[bad.size - 1] = (bad[bad.size - 1].toInt ^ 1).wrapU8
+  var refused = false
+  s.feed(Bytes(bad.toList)) on tls(e) =>
+    refused = true
+  assert refused
+}
+
+test "a client gives and takes no data before the check" {
+  with Trust = tls.onlyRoots([root()])
+  use c = tls.client("test.example") on tls(e) => bug("{e}")
+  var refused = false
+  let _ = c.write(b"early") on tls(e) =>
+    refused = true
+    0
+  assert refused
+}
+
+test "only the roots named are trusted" {
+  with Trust = tls.onlyRoots([root()])
+  assert greet("test.example", own()) == "trusted"
+  assert greet("other.example", own()) == "WrongName"
+  assert greet("test.example", id(oldPem + rootPem, leafKey))
+    == "Expired"
+  assert greet("printer.local", id(selfPem, selfKey)) != "trusted"
+  with Trust = tls.onlyRoots([])
+  assert greet("test.example", own()) == "UnknownIssuer"
+}
+
+test "a certificate that signed itself is trusted when it is named" {
+  let printer = tls.certificate(selfPem) on bad(t) => bug(t)
+  with Trust = tls.onlyRoots([printer])
+  assert greet("printer.local", id(selfPem, selfKey)) == "trusted"
+  // its name still counts
+  assert greet("test.example", id(selfPem, selfKey)) == "WrongName"
+  // and so with the system's list beside it
+  with Trust = tls.systemTrust(also: [printer])
+  assert greet("printer.local", id(selfPem, selfKey)) == "trusted"
+}
+
+test "the system does not know the test root" {
+  with Trust = tls.systemTrust()
+  // macOS says no more than that it does not trust
+  let d = greet("test.example", own())
+  assert d == "UnknownIssuer" or d == "OtherDoubt"
+  // macOS refuses a server's certificate that holds
+  // for more than 825 days, under a named root too,
+  // and the one of the tests holds for a century
+  with Trust = tls.systemTrust(also: [root()])
+  let t = greet("test.example", own())
+  if build.target.os == MacOs then assert t == "OtherDoubt"
+  else assert t == "trusted"
+}
+
+test "with no check any certificate passes" {
+  with Trust = tls.unchecked()
+  assert greet("other.example", own()) == "trusted"
+  assert greet("test.example", id(oldPem + rootPem, leafKey))
+    == "trusted"
+  // for some hosts only: the others are checked
+  with Trust = tls.uncheckedFor(["printer.local"],
+    others: tls.onlyRoots([root()]))
+  assert greet("printer.local", id(selfPem, selfKey)) == "trusted"
+  assert greet("test.example", own()) == "trusted"
+  assert greet("other.example", own()) == "WrongName"
+  // an empty list leaves the check on for all
+  with Trust = tls.uncheckedFor([], others: tls.onlyRoots([]))
+  assert greet("test.example", own()) != "trusted"
+}
+
+test "a read while the handshake runs gives nothing" {
+  with Trust = tls.onlyRoots([root()])
+  use c = tls.client("test.example") on tls(e) => bug("{e}")
+  let early = c.read()
+    on tls(e) => bug("{e}")
+    on closed => bug("closed")
+  assert early.size == 0
+}
+
+test "no write after the shutdown, and none after a failure" {
+  with Trust = tls.onlyRoots([root()])
+  use c = tls.client("test.example") on tls(e) => bug("{e}")
+  use s = tls.server(own()) on tls(e) => bug("{e}")
+  let _ = carry(c, s) on tls(e) => bug("{e}")
+  c.shutdown()
+  var refused = false
+  let _ = c.write(b"late") on tls(e) =>
+    refused = true
+    0
+  assert refused
+  // the carrier of the server is cut
+  var failed = false
+  s.feed(b"no record of TLS at all, but enough bytes") on tls(e) =>
+    failed = true
+  assert failed
+  var over = false
+  let _ = s.write(b"more") on tls(e) =>
+    over = true
+    0
+  assert over
+}
+
+// why no server is made of `id`, or ""
+fn refusal(id: Identity): Str =
+  use s = tls.server(id) on tls(e) => return "{e}"
+  ""
+
+test "a server needs a certificate and its key" {
+  assert refusal(id("no certificate", leafKey)).contains("certificate")
+  assert refusal(id(leafPem, "no key")).contains("key")
+  assert refusal(id(leafPem, selfKey)) != ""
+  assert refusal(own()) == ""
+}
+
+test "the library names its parts" {
+  assert tls.parts().contains("rustls 0.23.49")
+  assert tls.parts().contains("aws-lc-rs 1.20.0")
+}
+
+// Certificates and keys for the tests, made with
+// OpenSSL for nothing else: a root, a certificate
+// of test.example that the root signed, one of
+// 2020 that has run out, and one of printer.local
+// that signed itself. The keys are public here,
+// so they protect nothing.
+
+let rootPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBojCCAUegAwIBAgIUdTQd6WqInLGEC1R7KtdUz5EsFicwCgYIKoZIzj0EAwIw\n"
+  + "HTEbMBkGA1UEAwwSU2VuZHVyZWwgdGVzdCByb290MCAXDTI3MDEwMTAxMTk0N1oY\n"
+  + "DzIxMjYxMjA4MDExOTQ3WjAdMRswGQYDVQQDDBJTZW5kdXJlbCB0ZXN0IHJvb3Qw\n"
+  + "WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARTX9wtGS+vCPde6yvHEo6MOT4D2rVz\n"
+  + "/w6x15RXgGGECv316Mfusa520IZteKBveaLyZxIyL2VsSfQfi0sHoP4xo2MwYTAd\n"
+  + "BgNVHQ4EFgQUC6hfNHJyJKyBp6jlFbQrgzR1K5owHwYDVR0jBBgwFoAUC6hfNHJy\n"
+  + "JKyBp6jlFbQrgzR1K5owDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYw\n"
+  + "CgYIKoZIzj0EAwIDSQAwRgIhAPXiN2cOIGtUuWPoscCiJvd1f4YCMb/cEQbUB4fr\n"
+  + "oHLlAiEApgmDexh0zlIFJNTxacnKJ0ybgXsGm1WgRll4uT1hiiM=\n"
+  + "-----END CERTIFICATE-----\n"
+
+let leafPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBxDCCAWugAwIBAgIUSu72jTPrv+bXEJyu+6hRaF723DUwCgYIKoZIzj0EAwIw\n"
+  + "HTEbMBkGA1UEAwwSU2VuZHVyZWwgdGVzdCByb290MCAXDTI3MDEwMTAxMTk0N1oY\n"
+  + "DzIxMjYxMjA4MDExOTQ3WjAXMRUwEwYDVQQDDAx0ZXN0LmV4YW1wbGUwWTATBgcq\n"
+  + "hkjOPQIBBggqhkjOPQMBBwNCAATn61dNezIVg9IeEqnKH9anumcR1CV4GVDwBvbj\n"
+  + "5FMPVKn0Mtzj2KPLqKg70BABRBJG6doWZhFE5BYivkXF07v5o4GMMIGJMBcGA1Ud\n"
+  + "EQQQMA6CDHRlc3QuZXhhbXBsZTAJBgNVHRMEAjAAMA4GA1UdDwEB/wQEAwIHgDAT\n"
+  + "BgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4EFgQUW1duBKRlwQFggMpipzxy+K9o\n"
+  + "cvcwHwYDVR0jBBgwFoAUC6hfNHJyJKyBp6jlFbQrgzR1K5owCgYIKoZIzj0EAwID\n"
+  + "RwAwRAIgO1ff0Mdg2A+GIMdTjZtvFpu0yErj4u5pYQ4TaCruXEwCIG2a1PGhFCbF\n"
+  + "393lbLXmpD+3YZap0K9f6QcbU+7Qbxkz\n"
+  + "-----END CERTIFICATE-----\n"
+
+let leafKey: Str = "-----BEGIN PRIVATE KEY-----\n"
+  + "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgwyunVCtIlMLI1Bjl\n"
+  + "ZF6QUBMeZWX+6k4wBgLepkO+QjWhRANCAATn61dNezIVg9IeEqnKH9anumcR1CV4\n"
+  + "GVDwBvbj5FMPVKn0Mtzj2KPLqKg70BABRBJG6doWZhFE5BYivkXF07v5\n"
+  + "-----END PRIVATE KEY-----\n"
+
+let oldPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBXTCCAQSgAwIBAgIBTTAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJTZW5kdXJl\n"
+  + "bCB0ZXN0IHJvb3QwHhcNMjAwMTAxMDAwMDAwWhcNMjEwMTAxMDAwMDAwWjAXMRUw\n"
+  + "EwYDVQQDDAx0ZXN0LmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATn\n"
+  + "61dNezIVg9IeEqnKH9anumcR1CV4GVDwBvbj5FMPVKn0Mtzj2KPLqKg70BABRBJG\n"
+  + "6doWZhFE5BYivkXF07v5ozswOTAXBgNVHREEEDAOggx0ZXN0LmV4YW1wbGUwCQYD\n"
+  + "VR0TBAIwADATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAgNHADBEAiBR\n"
+  + "bCHbCGzzA1sr9d3zZCK6fUaIlaotv0yVY0lCy4RNmgIgeB8fLwF79SFNeLFb3w0l\n"
+  + "hazrPhUGJnAHEXVBttYLebY=\n"
+  + "-----END CERTIFICATE-----\n"
+
+let selfPem: Str = "-----BEGIN CERTIFICATE-----\n"
+  + "MIIBojCCAUegAwIBAgIUdvWPnxH47+4UsSJqRWeRVDWRgtYwCgYIKoZIzj0EAwIw\n"
+  + "GDEWMBQGA1UEAwwNcHJpbnRlci5sb2NhbDAgFw0yNzAxMDEwMTE5NDdaGA8yMTI2\n"
+  + "MTIwODAxMTk0N1owGDEWMBQGA1UEAwwNcHJpbnRlci5sb2NhbDBZMBMGByqGSM49\n"
+  + "AgEGCCqGSM49AwEHA0IABBWdKPfVr0+0Y9HERB0lwst6tbzvoFjzf/+AvDMwgHoC\n"
+  + "F6l30ZC3rYLigzMWR9WDosUMADBWagKZHKdkVGy9rz2jbTBrMB0GA1UdDgQWBBRn\n"
+  + "CZWSqB/Pgm2z5Gx3sVLNlWrzMTAfBgNVHSMEGDAWgBRnCZWSqB/Pgm2z5Gx3sVLN\n"
+  + "lWrzMTAPBgNVHRMBAf8EBTADAQH/MBgGA1UdEQQRMA+CDXByaW50ZXIubG9jYWww\n"
+  + "CgYIKoZIzj0EAwIDSQAwRgIhAKcbulZXYjTD/dJYntEjf87x4WwdkSlzjO87jWkH\n"
+  + "BcmUAiEA8XlatsrHlM3elxrvhefnatUc+zmhMtwN2Jk7aYQuDUk=\n"
+  + "-----END CERTIFICATE-----\n"
+
+let selfKey: Str = "-----BEGIN PRIVATE KEY-----\n"
+  + "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgVjNFrInSHusY4KFx\n"
+  + "kVTjWFYcFucv+c+zwua+72vDlYahRANCAAQVnSj31a9PtGPRxEQdJcLLerW876BY\n"
+  + "83//gLwzMIB6Ahepd9GQt62C4oMzFkfVg6LFDAAwVmoCmRynZFRsva89\n"
+  + "-----END PRIVATE KEY-----\n"

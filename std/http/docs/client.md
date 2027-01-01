@@ -97,7 +97,7 @@ It is one provider, made in `main`. Its `with` closes the connections that wait.
 - **A kept connection is looked at before it is used.** One that the server closed meanwhile, or that has bytes which no request asked for, is closed, and the request takes another.
 - **`through`** sends every connection to one place, as a socket file. The host of an address then fills the header `Host` only.
 - **`limits`** is the most that the first line and the headers of an answer may have.
-- **`secure`** makes a connection safe for `https`. `noSecure()` refuses, with `net(Unsupported)`.
+- **`secure`** makes a connection safe for `https`. It is a `Secure` of `std/net`: `tls.secure()` of `std/tls` gives TLS, and `noSecure()` refuses, with `net(Unsupported)`.
 
 **What it writes itself.** `Host`, `Content-Length`, `Accept-Encoding: gzip` and `User-Agent: sendurel`, the last two unless the request names its own. A `Host`, `Content-Length`, `Transfer-Encoding` or `Connection` of the request is left out. The user and password of an address go as `Authorization: Basic`, unless the request has that header.
 
