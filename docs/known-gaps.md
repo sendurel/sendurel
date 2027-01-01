@@ -80,7 +80,6 @@ What the compiler is known to get wrong or not to build, with the program that s
 | An item read from a list that is a module value, in a loop | Twice as slow as from a local list | About the same time |
 | A number literal through a generic function or as an operand of a further operator, as `f(id(1))` for a `U8` parameter, or `(1 << n) - 1` for a `U64` | The literal is an `Int`, so it is refused with B01 or B03 | It takes the type asked for |
 | `sndl run --copies` where the copy is made in a map whose keys have a written `Ord` | It names the line of the comparison | It names the line that changes the map |
-| A kept continuation, held where a `@multishot` operation runs, that is out of sight: in a function value of the type `unique keep () -> Int`, in a value behind `&A` with `<unique A>`, or in a list with no name that a `for` walks | It is accepted, and a copy of the block has it too, so its `defer` runs twice | A compile error, as where it is held by a name |
 | A clause that ends with its `resume`, in a handler where another clause may resume more than once or keeps `resume` | The clause keeps memory until its `handle` ends, about 180 bytes an operation. The result is right, and no object is left at the end. The way around is a handler of its own for each of the two effects | The memory is freed at each operation |
 
 ## No test

@@ -89,6 +89,16 @@ fn next<T>(
 - A copy is allowed only for the continuation of an operation that is marked `@multishot`. No cleanup is pending in a block under such an operation, since `use` and `defer` are refused there.
 - Inside the clause, where the operation is known, a copy of the `resume` of an operation that is not `@multishot` is a compile error. A kept continuation does not say its operation, so a copy of one elsewhere is checked when it runs, and is a `bug`.
 - A name that holds a continuation of effects with no `@multishot` operation, as a `Pull` does, is not held where a `@multishot` operation is performed. The rest of the block may run more than once, and the continuation only once. It is a compile error.
+- The same holds for a value with no name: a list that a `for` walks, and a value that a call lends with `&`.
+- A function whose type is marked `unique` runs once, and may hold such a continuation. Held where a `@multishot` operation is performed, it is a compile error too.
+
+```
+fn run(g: unique keep () -> Int)
+    : Int needs Ask =
+  let n = ask()            // error
+  n + g()
+```
+
 - An `Array`, on its own or in data, is not held there either, nor is a value whose type is a variable marked `unique`. Both runs would change the one array. This also counts for one with no name yet, as in `two(Array<Int>(2), ask())`: take the answer on a line before. Use a `List`, which each run has for itself. A name counts to the end of its block, also when nothing uses it again. An array made after the operation is fine. It is a compile error.
 - `@multishot` stands on an operation of an effect, and nowhere else. On a function, a type or an operation of an interface it is a compile error.
 - A copy takes the whole captured part.
