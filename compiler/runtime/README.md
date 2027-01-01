@@ -35,6 +35,7 @@ All are in `src/runtime/`.
 | `cpu.sndl` | the check of the processor, SHA, CRC |
 | `cpu_arm64.sndl` | that check on ARM64 |
 | `cpu_x64.sndl` | that check on x64 |
+| `find_x64.sndl` | the search for a method of an object on x64, a routine with no convention |
 | `derived.sndl` | derived `Eq`, `Ord`, `Hash`, `Show` |
 | `digits.sndl` | hex, base32, base64, Adler-32, by words |
 | `entries.sndl` | the sorted list of a folder's entries |
