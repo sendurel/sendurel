@@ -71,6 +71,12 @@ sndl add ext/glob --file count.sndl
 
 With `--file`, the path after `--path` or `--url` is still from the working folder, and the line has it from the folder of the file.
 
+`sndl remove` takes one out:
+
+```
+sndl remove ext/glob --file count.sndl
+```
+
 ## The lockfile
 
 A program file gets a lockfile only when a line names a package by git or by the file of an archive, or grants something. It stands beside the file, as `count.sndl.lock`, and has the form of [package.lock](04-manifest.md). `--locked` stops when it is missing or would change.
