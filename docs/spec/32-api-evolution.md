@@ -50,6 +50,14 @@ let Options(strict: s, ..) = o
 
 - **Defaults for new effects.** A function that starts to need a new effect breaks no private caller and no `main` when the effect has a default provider, declared with `given` in the effect's module. The effect is still written in `needs`, like any other, so a public caller adds it to its own clause when it upgrades: a one-line change. Effects and providers describes it.
 - **A check of versions** that compares the public signatures of two releases is planned, not in version 0.1. [The roadmap](../roadmap.md) says when. Until then the author of a package judges what breaks.
+- **A new operation with a default body** breaks no provider: one that does not write it gets the default. So a `match` on a `Call<E>` of another package's effect ends in `_`, as a `match` on an `open data` does. Inside the package of the effect it may name every operation. A new operation with no default is a breaking change.
+
+```
+pub effect Log =
+  .write(e: Entry)
+  .wanted(l: Level): Bool = true
+```
+
 - Adding a field to a public record that is not open is a breaking change: a pattern by place in another package stops compiling. A new last field with a default on an open record breaks no pattern and no call that builds it.
 - A new field can still meet a function of that name that another module wrote for the record, which is an error at that function. Its author gives the function another name.
 - Adding a given with a type variable to a published interface is a breaking change, because it can overlap a given of another package.
