@@ -1,0 +1,289 @@
+// std/http/tests/wire.sndl
+// HTTP/1.1 as bytes: the first line, where a body
+// ends, a body in chunks, and what is refused. The
+// rules are those of RFC 9112, sections 2 to 7.
+
+import std/http { * }
+import std/http { Limits, defaultLimits, framing, inbox, readBody, readRequestHead, readResponseHead,
+  requestBytes }
+import std/net { * }
+import std/net { PlainConn }
+
+// a connection that gives these pieces and then ends
+fn pieces(parts: List<Bytes>): PlainConn =
+  let left = Shared(parts)
+  .peer() => local("test")
+  .local() => local("test")
+  .read(max) =>
+    var got: Option<Bytes> = None
+    left.update(ps => match ps
+      [] => []
+      p :: rest =>
+        if p.size > max then
+          got = Some(p[..max])
+          p[max..] :: rest
+        else
+          got = Some(p)
+          rest)
+    got.get orelse exit end
+  .write(data) => ()
+  .shutdown() => ()
+  .peerUser() => exit none
+  .close() => ()
+
+// what a server would say of a request: the status of
+// its fault, or 200 with the method, the address, where
+// the body ends and the body
+fn reads(parts: List<Bytes>, limits: Limits = defaultLimits): Str =
+  let src = inbox(pieces(parts))
+  let bytes = src.head(limits.head)
+    on end => return "end"
+    on net(_) => return "net"
+    on bad(f) => return "{f.status}"
+  let head = readRequestHead(bytes, limits) on bad(f) => return "{f.status}"
+  let f = framing(head) on bad(x) => return "{x.status}"
+  let body = readBody(&src, f, limits)
+    on net(_) => return "net"
+    on bad(x) => return "{x.status}"
+  "200 {head.method} {head.target} {f} {body.decodeLossy:?} +{src.waiting()}"
+
+fn read(text: Str): Str = reads([text.bytes])
+
+let get = "GET /a?b=1 HTTP/1.1\r\nHost: x\r\n"
+
+test "a request with no body, with a length and in chunks" {
+  assert read(get + "\r\n") == "200 GET /a?b=1 NoBody \"\" +0"
+  assert read("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloGET")
+    == "200 POST / Sized(size: 5) \"hello\" +3"
+  assert read("POST / HTTP/1.1\r\nHost: x\r\ntransfer-encoding: Chunked\r\n\r\n"
+    + "4\r\nWiki\r\n5;a=b\r\npedia\r\n0\r\nX-T: 1\r\n\r\nrest")
+    == "200 POST / Chunked \"Wikipedia\" +4"
+  assert read("PURGE * HTTP/1.0\r\n\r\n") == "200 PURGE * NoBody \"\" +0"
+  assert read("") == "end"
+}
+
+test "a first line that is refused" {
+  assert read("GET  / HTTP/1.1\r\nHost: x\r\n\r\n") == "400"
+  assert read("GET / HTTP/1.1 \r\nHost: x\r\n\r\n") == "400"
+  assert read("GET /a b HTTP/1.1\r\nHost: x\r\n\r\n") == "400"
+  assert read("GET\t/\tHTTP/1.1\r\nHost: x\r\n\r\n") == "400"
+  assert read(" GET / HTTP/1.1\r\nHost: x\r\n\r\n") == "400"
+  assert read("\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n") == "400"
+  assert read("GET / HTTP/1.1\nHost: x\r\n\r\n") == "400"
+  assert read("GET / HTTP/1.1\r\nHost: x\n\r\n") == "400"
+  assert read("GET / HTTP/1.1\nHost: x\n\n") == "400"
+  assert read("GET / http/1.1\r\nHost: x\r\n\r\n") == "400"
+  assert read("GET / HTTP/1.10\r\nHost: x\r\n\r\n") == "400"
+  assert read("GET / HTTP/2.0\r\nHost: x\r\n\r\n") == "505"
+  assert read("GET / HTTP/0.9\r\nHost: x\r\n\r\n") == "505"
+  assert read("G(T / HTTP/1.1\r\nHost: x\r\n\r\n") == "400"
+  assert read("GET /\u{7f} HTTP/1.1\r\nHost: x\r\n\r\n") == "400"
+  assert read("GET /é HTTP/1.1\r\nHost: x\r\n\r\n") == "400"
+  assert read("GET /\u{0} HTTP/1.1\r\nHost: x\r\n\r\n") == "400"
+  assert read("GET /" + "a".repeat(8000) + " HTTP/1.1\r\nHost: x\r\n\r\n") == "414"
+}
+
+test "headers that are refused" {
+  assert read(get + "A : 1\r\n\r\n") == "400"
+  assert read(get + " A: 1\r\n\r\n") == "400"
+  assert read(get + "A: 1\r\n b\r\n\r\n") == "400"
+  assert read(get + "A\r\n\r\n") == "400"
+  assert read(get + ": 1\r\n\r\n") == "400"
+  assert read(get + "A: 1\u{0}\r\n\r\n") == "400"
+  assert read(get + "A: 1\rB: 2\r\n\r\n") == "400"
+  assert read(get + "A: 1\nB: 2\r\n\r\n") == "400"
+  assert read(get + "A B: 1\r\n\r\n") == "400"
+  let many = (0..100).toList.map(k => "H{k}: 1\r\n").join("")
+  assert read(get + many + "\r\n") == "431"
+  assert read(get + "A: " + "a".repeat(17000) + "\r\n\r\n") == "431"
+  // a head that never ends is refused at the limit
+  assert read(get + "A: " + "a".repeat(17000)) == "431"
+  assert read(get + "A: 1") == "400"
+}
+
+// Request smuggling rests on two readers that find the
+// end of a body in two places. Each of these is read in
+// two ways by some pair of servers.
+test "a body with two ends is refused" {
+  let post = "POST / HTTP/1.1\r\nHost: x\r\n"
+  let chunks = "5\r\nhello\r\n0\r\n\r\n"
+  assert read(post + "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks)
+    == "400"
+  assert read(post + "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n" + chunks)
+    == "400"
+  assert read(post + "Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello") == "400"
+  assert read(post + "Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello") == "400"
+  assert read(post + "Content-Length: 5, 5\r\n\r\nhello") == "400"
+  assert read(post + "Content-Length: +5\r\n\r\nhello") == "400"
+  assert read(post + "Content-Length: -5\r\n\r\nhello") == "400"
+  assert read(post + "Content-Length: 0x5\r\n\r\nhello") == "400"
+  assert read(post + "Content-Length: 5 5\r\n\r\nhello") == "400"
+  assert read(post + "Content-Length: 5.0\r\n\r\nhello") == "400"
+  assert read(post + "Content-Length:\r\n\r\nhello") == "400"
+  assert read(post + "Content-Length: 1" + "0".repeat(18) + "\r\n\r\nhello") == "400"
+  assert read(post + "Content-Length : 5\r\n\r\nhello") == "400"
+  assert read(post + "Content_Length: 5\r\n\r\nhello") == "200 POST / NoBody \"\" +5"
+  assert read(post + "Transfer-Encoding: gzip, chunked\r\n\r\n" + chunks) == "501"
+  assert read(post + "Transfer-Encoding: chunked, identity\r\n\r\n" + chunks) == "501"
+  assert read(post + "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+    + chunks) == "501"
+  assert read(post + "Transfer-Encoding: xchunked\r\n\r\n" + chunks) == "501"
+  assert read(post + "Transfer-Encoding: identity\r\n\r\n" + chunks) == "501"
+  assert read(post + "Transfer-Encoding:\u{b}chunked\r\n\r\n" + chunks) == "400"
+  assert read(post + "Transfer-Encoding : chunked\r\n\r\n" + chunks) == "400"
+  assert read(post + "Transfer-Encoding: chunked\r\n : x\r\n\r\n" + chunks) == "400"
+  assert read("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks) == "400"
+  // the tab around a value is allowed, and is no part of it
+  assert read(post + "Transfer-Encoding:\tchunked\t\r\n\r\n" + chunks)
+    == "200 POST / Chunked \"hello\" +0"
+  assert read(post + "Content-Length: 5\r\n\r\nhel") == "400"
+}
+
+test "chunks that are refused" {
+  let post = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+  assert read(post + "5\r\nhello\r\n0\r\n\r\n") == "200 POST / Chunked \"hello\" +0"
+  assert read(post + "5\r\nhello0\r\n\r\n") == "400"
+  assert read(post + "5\r\nhelloXX\r\n0\r\n\r\n") == "400"
+  assert read(post + "5 \r\nhello\r\n0\r\n\r\n") == "400"
+  assert read(post + " 5\r\nhello\r\n0\r\n\r\n") == "400"
+  assert read(post + "+5\r\nhello\r\n0\r\n\r\n") == "400"
+  assert read(post + "-5\r\nhello\r\n0\r\n\r\n") == "400"
+  assert read(post + "0x5\r\nhello\r\n0\r\n\r\n") == "400"
+  assert read(post + "\r\nhello\r\n0\r\n\r\n") == "400"
+  assert read(post + "5\nhello\n0\n\n") == "400"
+  assert read(post + "5\r\nhello\n0\r\n\r\n") == "400"
+  assert read(post + "5;a\rb\r\nhello\r\n0\r\n\r\n") == "400"
+  assert read(post + "5;a\nhello\r\n0\r\n\r\n") == "400"
+  assert read(post + "5\r\nhello\r\n0\r\nbad line\r\n\r\n") == "400"
+  assert read(post + "5\r\nhello\r\n0\r\nA : 1\r\n\r\n") == "400"
+  assert read(post + "5\r\nhello\r\n0\r\n") == "400"
+  assert read(post + "5\r\nhel") == "400"
+  assert read(post + "1000000000000000\r\nhello\r\n0\r\n\r\n") == "400"
+  assert read(post + "FFFFFFFFFFFFFFF\r\nhello\r\n0\r\n\r\n") == "413"
+  assert read(post + "5;" + "a".repeat(300) + "\r\nhello\r\n0\r\n\r\n") == "400"
+  let trailers = (0..2000).toList.map(k => "T{k}: 0123456789\r\n").join("")
+  assert read(post + "5\r\nhello\r\n0\r\n" + trailers + "\r\n") == "431"
+  assert read(post + "a\r\n0123456789\r\nA\r\n0123456789\r\n0\r\n\r\n")
+    == "200 POST / Chunked \"01234567890123456789\" +0"
+}
+
+test "a body over the limit" {
+  let small = defaultLimits with (body: 8)
+  let post = "POST / HTTP/1.1\r\nHost: x\r\n"
+  assert reads([(post + "Content-Length: 9\r\n\r\n123456789").bytes], small) == "413"
+  assert reads([(post + "Content-Length: 8\r\n\r\n12345678").bytes], small)
+    == "200 POST / Sized(size: 8) \"12345678\" +0"
+  assert reads([(post + "Transfer-Encoding: chunked\r\n\r\n"
+    + "5\r\n12345\r\n4\r\n6789\r\n0\r\n\r\n").bytes], small) == "413"
+}
+
+// a small generator of numbers, the same in every run
+fn next(seed: !Int): Int =
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  seed / 65536
+
+test "a message reads the same however it is cut" {
+  let text = ("POST /one HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+    + "4\r\nWiki\r\n5;x\r\npedia\r\n0\r\nT: 1\r\n\r\n").bytes
+  let whole = reads([text])
+  assert whole == "200 POST /one Chunked \"Wikipedia\" +0"
+  for at in 1..text.size
+    assert reads([text[..at], text[at..]]) == whole
+  // one byte at a time
+  assert reads((0..text.size).toList.map(k => text[k..k + 1])) == whole
+  var seed = 7
+  for _ in 0..200
+    var parts: List<Bytes> = []
+    var from = 0
+    while from < text.size
+      let n = 1 + next(!seed) % 9
+      let to = if from + n > text.size then text.size else from + n
+      parts .= push(text[from..to])
+      from = to
+    assert reads(parts) == whole
+}
+
+test "damaged requests are answered and never a bug" {
+  let good = [
+    ("POST /one HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+      + "4\r\nWiki\r\n5;x\r\npedia\r\n0\r\nT: 1\r\n\r\n").bytes,
+    ("PUT /two?q HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\nA: b\r\n\r\n"
+      + "hello world").bytes,
+    "GET / HTTP/1.0\r\n\r\n".bytes]
+  let spice = b"\r\n\r\n :;,0Ff\t\x00\x7fx5-+"
+  var seed = 11
+  var refused = 0
+  for round in 0..3000
+    var b = good[round % 3]
+    for _ in 0..1 + next(!seed) % 3
+      let at = next(!seed) % (b.size + 1)
+      let c = spice[next(!seed) % spice.size]
+      let kind = next(!seed) % 4
+      b = if kind == 0 then b[..at] + Bytes([c]) + b[at..]
+        else if kind == 1 and at < b.size then b[..at] + b[at + 1..]
+        else if kind == 2 and at < b.size then b[..at] + Bytes([c]) + b[at + 1..]
+        else b[..at]
+    let said = reads([b])
+    assert said.startsWith("200 ") or said.startsWith("4")
+      or said.startsWith("5") or said == "end"
+    if not said.startsWith("200 ") then refused += 1
+  assert refused > 1500
+}
+
+fn answer(text: Str, to: Method = Get): Str =
+  let src = inbox(pieces([text.bytes]))
+  let bytes = src.head(defaultLimits.head)
+    on end => return "end"
+    on net(_) => return "net"
+    on bad(f) => return "bad: {f.describe}"
+  let head = readResponseHead(bytes) on bad(f) => return "bad: {f.describe}"
+  let f = framing(head, to) on bad(x) => return "bad: {x.describe}"
+  let body = readBody(&src, f)
+    on net(_) => return "net"
+    on bad(x) => return "bad: {x.describe}"
+  "{head.status} {f} {body.decodeLossy:?} +{src.waiting()}"
+
+test "an answer, and where its body ends" {
+  assert answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi!") == "200 Sized(size: 2) \"hi\" +1"
+  assert answer("HTTP/1.1 200\r\n\r\nall of it") == "200 UntilClose \"all of it\" +0"
+  assert answer("HTTP/1.0 200 OK\r\n\r\nall") == "200 UntilClose \"all\" +0"
+  assert answer("HTTP/1.1 204 No Content\r\nContent-Length: 2\r\n\r\nhi")
+    == "204 NoBody \"\" +2"
+  assert answer("HTTP/1.1 304 Not Modified\r\nContent-Length: 2\r\n\r\n")
+    == "304 NoBody \"\" +0"
+  assert answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", to: Head)
+    == "200 NoBody \"\" +0"
+  assert answer("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")
+    == "200 Chunked \"hi\" +0"
+  assert answer("HTTP/1.1 404 Not Found here\r\nContent-Length: 0\r\n\r\n")
+    == "404 NoBody \"\" +0"
+}
+
+test "an answer that is refused" {
+  assert answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n")
+    .startsWith("bad: both")
+  assert answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nhi!")
+    .startsWith("bad: more than one")
+  assert answer("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi").startsWith("bad: the body ends")
+  assert answer("HTTP/1.1 2000 OK\r\n\r\n").startsWith("bad:")
+  assert answer("HTTP/1.1 20 OK\r\n\r\n").startsWith("bad:")
+  assert answer("HTTP/1.1  200 OK\r\n\r\n").startsWith("bad:")
+  assert answer("HTTP/1.1 099 OK\r\n\r\n").startsWith("bad:")
+  assert answer("HTTP/1.1 600 OK\r\n\r\n").startsWith("bad:")
+  assert answer("HTTP/2 200 OK\r\n\r\n").startsWith("bad:")
+  assert answer("HTTP/1.1 200 OK\nContent-Length: 0\n\n").startsWith("bad:")
+  assert answer("ICY 200 OK\r\n\r\n").startsWith("bad:")
+  assert answer("HTTP/1.1 200 O\u{0}K\r\n\r\n").startsWith("bad:")
+  assert answer("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n").startsWith("bad:")
+}
+
+test "what is written can be read, and nothing else is written" {
+  let h = headers([("Host", "x"), ("Content-Length", "2")]) orelse bug("headers")
+  let b = requestBytes(Put, "/a?b", h, b"hi") orelse bug("a request")
+  assert reads([b]) == "200 PUT /a?b Sized(size: 2) \"hi\" +0"
+  assert capture { requestBytes(Get, "/a b", h, b"") } is Bad(_)
+  assert capture { requestBytes(Get, "/a\r\nX: 1", h, b"") } is Bad(_)
+  assert capture { requestBytes(Get, "", h, b"") } is Bad(_)
+  assert capture { requestBytes(Method.Other("GET /x"), "/", h, b"") } is Bad(_)
+  assert capture { requestBytes(Method.Other(""), "/", h, b"") } is Bad(_)
+}
