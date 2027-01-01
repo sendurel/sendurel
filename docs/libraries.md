@@ -73,6 +73,7 @@ The group `ext`: official packages that are useful to many programs but not to m
 | [math](../ext/math/README.md) | Special functions such as `erf`, gamma and Bessel, least squares, eigenvalues, singular values, derivatives, primes, polynomials, integrals, distributions |
 | [msgpack](../ext/msgpack/README.md) | MessagePack, a binary data format |
 | [qr](../ext/qr/README.md) | QR codes as text or as a picture |
+| [sndltls](../ext/sndltls/README.md) | The library under `std/tls`: rustls with aws-lc-rs |
 | [sqlite3](../ext/sqlite3/README.md) | SQLite databases: statements with bound values, rows, transactions |
 | [svg](../ext/svg/README.md) | SVG drawings, read, changed and drawn as pictures of any size |
 | [template](../ext/template/README.md) | Texts and HTML pages from a template with conditions and loops |
