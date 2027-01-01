@@ -323,7 +323,7 @@ The scan:
 ## Vectors
 
 The operations of core on a `Simd` or a `Mask`
-are code over the lanes. For x86-64,
+are code over the lanes.
 `vectors.sndl` turns a call of one into an
 operation of the machine, where the form says
 the type of the lanes and their number and the
@@ -350,6 +350,15 @@ when it is no vector.
 - At a call, and in an object, a vector is two
   words.
 
+On ARM64 the recipes are the same, and
+`armvec.sndl` writes each of their instructions in
+NEON, which every ARM64 processor has: `paddd` is
+`add v0.4s, v0.4s, v1.4s`. Where SSE2 is short of an
+instruction that NEON has, the recipe of ARM64 takes
+the one of SSE4, such as `pcmpgtq` or `pmulld`. It
+stands for the instruction of NEON only: no code for
+x86-64 has it. `v31` is free for a translation.
+
 These stay code over the lanes: vectors of 32
 and 64 bytes, `floor` to `truncate`,
 `countOnes`, `minLane`, `maxLane`, `pick`,
@@ -359,7 +368,7 @@ mask made from bits or a count, `v with [i: x]`,
 a lane by a number that is a value, a shift of
 bytes by one, saturating operations on lanes of
 4 and 8 bytes, and conversions other than `I32`
-to `F32` and back. So do all on ARM64, and with
+to `F32` and back. So do all with
 `--no-passes`.
 
 ## Functions in assembly
