@@ -1075,6 +1075,7 @@ Each breaks one rule, which its text names.
 | T-3012 | `call_clause_twice.sndl` | The clause `call` of a `handle` resumes its block twice |
 | T-3011 | `call_clause_unique.sndl` | The clause `call` of a `handle` would answer an operation that gives a resource: a `Call` holds plain values only |
 | T-3014 | `call_clause_variable.sndl` | The clause `call` of a `handle` for a type variable |
+| T-3025 | `call_compare_generic.sndl` | Two calls compared in a function generic in the effect, which writes no need for it |
 | T-1157 | `call_no_prelude/` | `*` from a module of another package with no prelude |
 | T-1158 | `call_not_imported/` | A function of another module is imported before a dot call |
 | T-1159 | `call_private/` | A private function is not found through the type from outside |
