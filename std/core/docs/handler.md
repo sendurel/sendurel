@@ -79,4 +79,5 @@ pub effect Called<E> =
 ```
 
 - `call(c: Call<E>) =>` in a `handle` is the clause for each operation of `E` that has no clause of its own. Handlers and generators has the rules.
+- `call(c: Call<..R>) =>` is the clause for each call of each effect of a rest. `Call<..R>`, `Answer<..R>` and the given `Effect<..R>` are over the set of effects that the rest stands for. `text` and `pass` take such a call, and the other functions take a call of one effect.
 - `Called` is the effect behind that clause. The compiler writes its uses, and a program does not name it.
