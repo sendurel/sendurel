@@ -58,6 +58,7 @@ fn fileOf(fd: I32): File =
 ```
 
 - Resources close in reverse order of their `use` bindings.
+- A value that is moved into a call, a tuple, a list, a map, a field or a `with` stays the caller's until the last part is there. When a later part leaves by an exit, a `bug`, a cancel or a jump, the value is closed. That holds for a value with no name too, as `open(a)` in `pair(open(a), open(b))`.
 - Cleanup code may call an effect operation, for example to write a log line. The operation must be resumed exactly once. A handler that does not resume it, or resumes it twice, raises a `bug` in that cleanup.
 - When a handler aborts a block by not resuming, it stays installed while the block's cleanups run. An operation of that effect in a cleanup reaches the same clause, and if the clause does not resume it once, it is a `bug`. So a `yield` in the `defer` of a generator that a `for` left by `break` is a `bug`. Handlers and generators has the example.
 - Where a clause calls `resume` inside a lambda, "exactly once" is checked at run time.

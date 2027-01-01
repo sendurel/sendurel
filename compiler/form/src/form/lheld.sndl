@@ -1,0 +1,197 @@
+// compiler/form/src/form/lheld.sndl
+// The operands of a form that takes its values over:
+// the arguments of a call, the items of a tuple, a
+// list and a map, the fields of a record. They are
+// made one after the other, and the form has them only
+// once the last one is there. Until then a resource
+// among them belongs to the unit:
+//   join(a, rest())
+// where `a` is moved and `rest` may leave by an exit, a
+// bug or a cancel. Then `a` is closed, as it would be
+// on any other way out.
+//
+// A name of a `use` keeps its region, which closes it,
+// until the form takes it. Any other value gets a
+// region of its own, a `use` with no name. An operand
+// with nothing behind it that can leave needs neither.
+
+import sndl/check
+import sndl/check { Db, Ty, What }
+import sndl/core { Callee, Expr, ExprKind, Role, StmtKind }
+
+/// The operands so far: the regions open before the
+/// first, and the names that move when the form takes
+/// its values, each with its place.
+pub data LwOperands = (mark: Int, moves: List<(Atom, Int)> = [])
+
+pub fn lwOperands0(lw: LW): LwOperands = LwOperands(lw.regions.size)
+
+/// An operand. `later`: one behind it can leave.
+pub fn lwOperand(lw: !LW, h: !LwOperands, e: Expr, later: Bool): Atom =
+  if not later or not lwOwns(lw, e.ty) or not lwGiven0(e) then
+    return lwExpr(!lw, e)
+  if e.kind is ELocal(l, true) then
+    let a = lwLocal(!lw, l.name, e.ty, e.at)
+    if lwOwnRegion(lw, a) then
+      h.moves .= push((a, e.at))
+      return a
+  let a = lwExpr(!lw, e)
+  lwKept(!lw, a, e.ty, e.at)
+
+// A value with a region of its own, until `lwTaken`.
+fn lwKept(lw: !LW, a: Atom, t: Ty, at0: Int): Atom =
+  if not lw.open then return a
+  let at = lwPos(lw, at0)
+  let own = addSlot(!lw.u, lwTemp(!lw, "$own"), lwType(!lw, t),
+    lwClass(lw.db, t))
+  lwEmit(!lw, LSlot(own, a, at))
+  let n = lwVal(!lw, lwTemp(!lw, "$h"), t)
+  let pads = lwOpenRegion(!lw, 1, AVal(n), at, own)
+  lwEmit(!lw, LUse(n, a, pads, at))
+  AVal(n)
+
+/// The form takes its operands now.
+pub fn lwTaken(lw: !LW, h: LwOperands) =
+  for (a, at) in h.moves
+    lwMoved(!lw, a, at)
+  if lw.regions.size <= h.mark then return
+  for r in lw.regions.drop(h.mark)
+    lwMoved(!lw, r.a, -1)
+  lwCloseRegions(!lw, h.mark, unitLit())
+
+/// Lowers expressions in order, for a form that takes
+/// them all.
+pub fn lwExprs(lw: !LW, xs: List<Expr>): List<Atom> =
+  let last = lwLastLeaving(lw.db, xs)
+  var h = lwOperands0(lw)
+  var out: List<Atom> = []
+  for (i, x) in xs.indexed
+    out .= push(lwOperand(!lw, !h, x, i < last))
+  lwTaken(!lw, h)
+  out
+
+/// `v with (f: x, g: y)`: each field makes a new value,
+/// which the next one takes.
+pub fn lwUpdate(lw: !LW, e: Expr, v: Expr, fields: List<(Str, Expr)>): Atom =
+  let last = lwLastLeaving(lw.db, fields.map(f => f.1))
+  let keep = lwOwns(lw, e.ty) and lwGiven0(v)
+  var h = lwOperands0(lw)
+  var a = lwOperand(!lw, !h, v, last >= 0)
+  for (i, (name, x)) in fields.indexed
+    let b = lwExpr(!lw, x)
+    lwTaken(!lw, h)
+    a = lwBindV(!lw, VUpdate(a, name, b), e.ty, e.at)
+    h = lwOperands0(lw)
+    if keep and i < last then a = lwKept(!lw, a, e.ty, e.at)
+  a
+
+/// The place of the last of `xs` that can leave, or -1.
+pub fn lwLastLeaving(db: Db, xs: List<Expr>): Int =
+  var i = xs.size - 1
+  while i >= 0 and lwStays(db, xs[i])
+    i -= 1
+  i
+
+/// Whether a call takes the value of an argument over:
+/// a parameter with `&` or `!` is only lent it, and so is
+/// the receiver of an observation, but for `close` and
+/// one that names `self`.
+pub fn lwTakesOver(lw: LW, callee: Callee, role: Role): Bool =
+  let id = match callee
+    FEntry(id, _, _) => id
+    FOp(id, _) => id
+    FGiven(_, _, id, _) => id
+    FValue(_) => -1
+  var ps: List<Ty> = []
+  if id >= 0 then ps = lw.db.entries[id].params.map(p => p.ty)
+  else if callee is FValue(f)
+      and check.expand(lw.db, f.ty) is YFn(xs, _, _, _, _) then ps = xs
+  match role
+    RParam(k) =>
+      if k >= ps.size then return true
+      match ps[k]
+        YBorrow(_) => false
+        YInOut(_) => false
+        _ => true
+    RRecv =>
+      id >= 0 and (lw.db.entries[id].name == "close"
+        or lw.db.entries[id].takesSelf)
+    _ => false
+
+// Whether a region of the unit closes the name `a` and
+// lets it move.
+fn lwOwnRegion(lw: LW, a: Atom): Bool =
+  lw.regions.any(r => r.uid == lw.uid and r.kind == 1 and r.own >= 0
+    and r.a == a)
+
+// Whether the value of an expression is given away by
+// it: a name that moves, and what a call or a literal
+// makes. The value of any other name, and a part of a
+// value, belongs to something else.
+fn lwGiven0(e: Expr): Bool =
+  match e.kind
+    ELocal(_, moved) => moved
+    EGlobal(_, _, _) => false
+    EField(_, _) => false
+    EPrim(op, _) => op != "index" and op != "slice"
+    ECall(FGiven(_, _, _, name), _, _, _) => name != "index"
+    EIf(_, y, n) => lwGivenAll([y, n])
+    EMatch(_, arms) => lwGivenAll(arms.map(a => a.body))
+    EOrElse(s, f) => lwGivenAll([s, f])
+    EOn(s, ons) => lwGivenAll([s] + ons.map(o => o.body))
+    EBlock(ss) =>
+      if ss.isEmpty then return false
+      match ss[ss.size - 1].kind
+        SExpr(x) => lwGiven0(x)
+        _ => false
+    EScratch(b) => lwGiven0(b)
+    _ => true
+
+// The same of each way that an expression has its value
+// from, but for those that leave.
+fn lwGivenAll(ways: List<Expr>): Bool =
+  for w in ways
+    if not lwGoesAway(w) and not lwGiven0(w) then return false
+  true
+
+fn lwGoesAway(e: Expr): Bool =
+  match e.kind
+    EExit(_, _) => true
+    EReturn(_) => true
+    EBreak => true
+    EContinue => true
+    EBecome(_) => true
+    EBlock(ss) =>
+      if ss.isEmpty then return false
+      match ss[ss.size - 1].kind
+        SExpr(x) => lwGoesAway(x)
+        _ => false
+    _ => false
+
+// Whether an expression gives its value for sure: no
+// exit, no bug and no cancel can come out of it. What
+// is not known to is taken to leave.
+fn lwStays(db: Db, e: Expr): Bool =
+  match e.kind
+    ELit(_, _) => true
+    EStr(_) => true
+    EUnit => true
+    ELocal(_, _) => true
+    EGlobal(id, _, _) =>
+      id >= 0 and db.entries[id].what != WValue
+    EGiven(_, _) => true
+    EDesc(_, _, _) => true
+    EField(r, _) => lwStays(db, r)
+    ETuple(xs) => xs.all(x => lwStays(db, x))
+    EList(xs) => xs.all(x => lwStays(db, x))
+    ENot(x) => lwStays(db, x)
+    ELogic(_, a, b) => lwStays(db, a) and lwStays(db, b)
+    EPrim(op, xs) =>
+      (op == "scoped" or cmpWords.has(op) and isIntClass(lwClass(db, xs[0].ty)))
+        and xs.all(x => lwStays(db, x))
+    ELambda(_, _, _) => true
+    EObject(_, ds) => ds.all(d => lwStays(db, d.value))
+    ECall(FEntry(id, _, _), args, _, _) =>
+      id >= 0 and db.entries[id].what == WCase
+        and args.all(a => lwStays(db, a.value))
+    _ => false
