@@ -542,7 +542,7 @@ signReturns = false
 - The program runs the same. The trace of a bug names functions, files and lines from tables of the program's own, which stay.
 - A debugger, a profiler and `nm` show addresses where they showed names.
 
-**`maxStack`** is how much all segments of the stack may hold together, 1 GiB when absent. Past it is the bug "the stack is full". It is a text: a whole number and a unit, `KB`, `MB` and `GB` in thousands, or `KiB`, `MiB` and `GiB` in 1024s. The least is `"1 MB"`.
+**`maxStack`** is how much all segments of the stack may hold together, 1 GiB when absent. Past it is the bug "the stack is full". It bounds the stacks that run, and those of tasks and generators that wait. A kept continuation that waits is memory of the program, as an object is: when many wait, the oldest are put away, and they do not count. It is a text: a whole number and a unit, `KB`, `MB` and `GB` in thousands, or `KiB`, `MiB` and `GiB` in 1024s. The least is `"1 MB"`.
 
 - The variable `SNDL_STACK_MB`, in megabytes, wins over the manifest when the program runs, since who runs a program knows the machine.
 

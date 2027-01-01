@@ -124,4 +124,10 @@ Let `k` be `tally` stopped at its first `ask`, and `c` its copy. Answering 1 and
 - A `handle` whose block is one `k.resume(v)`, in the last position of a clause of the same handler, replaces the installation of that clause and adds none.
 - `become k.resume(v)` ends the clause, and the answer of the continuation is the answer of the clause. No caller waits.
 
+**A kept continuation costs what its block uses.** While it waits it holds the frames of its block, from the operation up to the handler, and what they hold.
+
+- A block that is a few calls deep takes under a kilobyte. A scheduler may keep hundreds of thousands, and the memory of the machine is the limit.
+- `maxStack` of the manifest does not count those that wait. It is for the stacks that run.
+- On Windows each one keeps 128 KB of address space for now, and 8,192 can wait at one time.
+
 A kept continuation lives in its process. It has no stored form, and it cannot be resumed in another process.
