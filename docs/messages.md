@@ -165,6 +165,28 @@ If the function must own the value, it takes `cs: List<Counter>` and removes the
 
 A borrow may have a name, as `let d = &c`, and the name is lent on in the same way. It is not moved, stored or returned either.
 
+An index lends its item, since the list, the array or the map keeps it. So `let c = cs[0]` is refused when the items are not plain:
+
+```
+fn first(cs: List<Counter>): Int =
+  let c = cs[0]
+  c.next()
+
+fn main() = print(first([counter(0)]))
+```
+
+Name the item in its place:
+
+```
+fn first(cs: List<Counter>): Int =
+  let c = &cs[0]
+  c.next()
+
+fn main() = print(first([counter(0)]))
+```
+
+To have the item itself, take it out with `pop`, or put another in its place: `let c = exchange(!cs[0], counter(9))`.
+
 ### U03
 
 > `c` is moved inside a loop, and the next round would find it moved: move it after the loop, or make it a `var` that gets a new value [U03]

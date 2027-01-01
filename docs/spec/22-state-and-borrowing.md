@@ -238,10 +238,10 @@ each(!s.order, x => print(total(s)))
 **What lends without `&`.**
 
 - A dot call passes its receiver as the first parameter takes it. An operation of a codata type and a `&` parameter lend it, `c.next()`; a `!` parameter takes it in-out; any other parameter takes it over, so `c.consume()` moves `c`. A dot call that lends on a field path lends the root: `self.inner.next()` lends `self`.
-- An operator lends its operands: `a == b` leaves `a` and `b` as they are. A `+` whose value is a resource takes its operands, since the list it gives holds their items: `xs + [w]` moves `xs`.
-- `match c` and `c is P` lend `c`, unless a pattern binds a part that is not plain. Then the parts are taken out, and `c` is moved.
+- An operator lends its operands: `a == b` leaves `a` and `b` as they are. A `+` of two collections whose items are not plain takes its operands, since the one it gives holds their items: `xs + [w]` moves `xs`.
+- `match c` and `c is P` lend `c`, unless a pattern binds a part that is not plain. Then the parts are taken out, and `c` is moved. `match &c` and `&c is P` take nothing out: each part is a name for a borrow, and `c` gets no new value while the name is still used. `let (d, n) = &c` does the same, and `c` may be a place such as `xs[0]`.
 - `for c in cs` lends `cs`, and the body gets each element as a borrow. So do `map`, `flatMap`, `any`, `all`, `count` and `fold`: `cs.map(c => c.next())` leaves `cs` owned. A type whose items are taken out one by one has a given of `Each` in place of `Seq`. There the `for` takes the value over, and the body owns each item.
-- An index lends its collection and its key: `xs[i]` leaves `xs` owned.
+- An index lends its collection and its key: `xs[i]` leaves `xs` owned. The item stays where it is, so one that is not plain is lent too.
 
 **A part of a unique value.**
 
@@ -249,7 +249,7 @@ each(!s.order, x => print(total(s)))
 - Moving a part that is not plain moves the whole binding, and the other parts are dropped.
 - Core's `swap(!a, !b)` and `exchange(!a, new)` change a part and leave the whole where it is. `exchange` gives the value the place had.
 - A pattern that binds the parts takes them all at once: `let Route(path, h) = r`.
-- An element leaves a collection by an operation that removes it, as `pop` does.
+- An element leaves a collection by an operation that removes it, as `pop` does. An index does not take it out: `let c = cs[0]` is an error, and so is a part, `cs[1..]`, that is not lent. `let c = &cs[0]` names the element, and `exchange(!cs[0], new)` gives it and puts another in its place. The result of a call is nobody else's, so `counters()[0]` may be moved.
 - A collection lends one element to a block with `read`, the name `Shared` uses. The block gets the element as a borrow, as the block of `Shared.read` gets the contents, and the element stays where it is. A missing index or key is the exit `none`.
 
 ```
