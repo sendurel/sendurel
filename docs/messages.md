@@ -358,6 +358,14 @@ fn main() =
 
 U09 also says "is dropped at the end of" when no line closes the resource at all. It says "nothing closes" where a part of a value is taken, and another part that is a resource stays behind, as in `Two(a, _) => a.close()`.
 
+A resource with no name has nothing that closes it, unless it moves on at once. To call it, or to lend it, give it a name with `use`:
+
+```
+door().enter(1)      // error
+use d = door()
+d.enter(1)           // ok
+```
+
 ### U10
 
 > this function uses `xs`, which is passed in-out to `grow` in the same call: it may not use it meanwhile [U10]
