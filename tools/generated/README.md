@@ -216,6 +216,48 @@ python3 tools/generated/localfns.py --count 400
 
 It has the options of `objects.py`, but for `--shapes`.
 
+## Slices, borrows, numbers and channels
+
+Four writers know each line that a unit must print,
+since they keep the values as they write. They share
+one runner, in `slices.py`, and its options.
+
+```sh
+python3 tools/generated/slices.py --count 400
+python3 tools/generated/borrows.py --count 400
+python3 tools/generated/numbers.py --count 400
+python3 tools/generated/channels.py --count 400
+```
+
+- `slices.py` has two arrays and a list of one item
+  type: a number, a record of two to four numbers, a
+  text, a tuple or a list. It reads parts through
+  `&[T]` and stores through `![T]`, names a slice,
+  lends a part of a part, splits, sorts, swaps and
+  copies, and gives two parts of one array to one
+  call. The list lends as a slice and stays a value.
+- `borrows.py` names a borrow and uses the places
+  beside it, passes two items or two fields in-out in
+  one call, swaps and exchanges them, and calls a
+  function with one field in-out while a lambda, a
+  block or a local function uses the others.
+- `numbers.py` writes a function over `Integer<T>`
+  and `Real<U>` twice, once with `@specialize`, with
+  `convert` to `U`, to `Float` and back. It calls both
+  at the ends of each sized integer. The same function
+  on whole numbers of any size says what is right.
+- `channels.py` sends resources, pairs and lists of
+  them and unique counters through a channel of a
+  scope, with `consume` and with an item handed to a
+  task at its start, on the seeded scheduler or a
+  pool of threads. Each resource must be closed once,
+  whatever the order of the tasks.
+
+`--quick` leaves the interpreter out, `--show SEED`
+prints a unit with what it must print, and `--seed`,
+`--batch`, `--jobs`, `--target` and `--wrap` are as
+for `giveback.py`.
+
 ## What it reports
 
 One line for each program that is not right:
@@ -274,6 +316,8 @@ table leaves out nothing.
   and called under another.
 - `localfns.py` runs local functions with defaults and
   named arguments.
+- `slices.py`, `borrows.py`, `numbers.py` and
+  `channels.py` are the four writers above.
 - `shrink.py` makes a failing program smaller.
 
 A new construct needs three parts: a way to
