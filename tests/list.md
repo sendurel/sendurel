@@ -155,6 +155,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-474 | `template_values.sndl` | The values of a template, a tag with an exit, and a triple-quoted one |
 | T-104 | `templates.sndl` | A string template passed to a function that sees its parts |
 | T-301 | `update_rules.sndl` | One rule for the parts of a with, places and the update forms |
+| T-3429 | `wide_objects.sndl` | A record, a tuple, a closure and an object that hold more values than one word of marks has bits for |
 | T-101 | `with_flat.sndl` | A with update of one field |
 | T-103 | `with_map.sndl` | A with update of a map entry |
 | T-102 | `with_nested.sndl` | A with update three levels down |
