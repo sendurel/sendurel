@@ -109,9 +109,12 @@ out .= push("a")
 pub fn pop<pinned T>(xs: !List<T>): T | empty
 pub fn popLast<T>(xs: !List<T>): T | empty
 pub fn reserve<T>(xs: !List<T>, n: NonNegInt)
+pub fn swapAt<unique T>(xs: !List<T>,
+                        i: Int, j: Int)
 ```
 
 - `pop` removes and gives the first item, `popLast` the last.
+- `swapAt` swaps two items. Equal indexes do nothing, and an index out of range is a `bug`. An item that is not plain moves.
 - `reserve` makes room for `n` more items, so that adding them moves nothing. It is a hint: it changes no result. An `n` below zero is a `bug`.
 
 ```

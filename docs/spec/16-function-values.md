@@ -24,7 +24,7 @@ let inc = (x: Int) => x + 1  // ok
 let key = u => u.name        // error
 ```
 
-**A lambda over several lines goes last.** A lambda whose body spans lines must be the last argument of the call. One that is not last is bound to a name first.
+**A lambda over several lines goes last.** A lambda whose body spans lines must be the last argument of the call. One that is not last is bound to a name first, and is a compile error where it stands.
 
 ```
 let key = (u: User) =>

@@ -10,7 +10,8 @@
 
 import sndl/form
 import sndl/form {
-  Atom, Exits, FArg, FClass, FParam, FType, FUnit, LabelKind, Lit, PStep, Place,
+  Atom, CType, Exits, FArg, FClass, FParam, FType, FUnit, LabelKind, Lit, PStep,
+  Place,
   Val, XEntry,
 }
 import sndl/passes
@@ -1239,92 +1240,241 @@ pub fn callExtern(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
 // says, one after `...` at its own, and the result
 // read at its own. C runs on the stack that the
 // system gave the thread (`callOnSystem`).
+//
+// Data by value comes as its parts, a value each, and
+// is put together on the stack: where C takes it
+// there, or above the arguments, to be loaded from.
+// For data that C gives the first argument is the
+// address of the room for it, which has 32 bytes or
+// its size.
 fn callForeign(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
-               n: Str, sig: Str, atoms: List<Atom>): FClass =
-  let (ps, res) = form.foreignClasses(sig)
+               n: Str, sig: Str, given: List<Atom>): FClass =
+  let (ps, res) = form.foreignTypes(sig)
+  // through a pointer: it, and the text of the bug
+  // when it is null, are before the arguments
+  let far = n == "$ptr" and given.size >= 2
+  let atoms = if far then given.drop(2) else given
+  let to = if far then newTemp(!s) else -1
+  if far then
+    let why = match given[1]
+      ALit(l) => l.text
+      _ => "a call of a null function pointer"
+    loadAtom(ux, !s, !out, !data, given[0], 0, 0)
+    ins(s, !out, Test, [reg(0), reg(0)])
+    bugUnless(ux, !s, !out, !data, x64.CNE, why)
+    ins(s, !out, Mov, [tmp(to), reg(0)])
   let dots = form.isVariadic(sig)
   let abi = cAbi(s.g)
   let wordRegs = cWordRegs(abi)
+  let back = cBack(abi, res)
+  var next = 0
+  let roomAt = if back == BackValue then -1 else newTemp(!s)
+  if back != BackValue then
+    loadAtom(ux, !s, !out, !data, atoms[0], 0, 0)
+    ins(s, !out, Mov, [tmp(roomAt), reg(0)])
+    next = 1
   // the values first: one may call code
-  var cs: List<FClass> = []
-  var vs: List<WSrc> = []
-  for (i, a) in atoms.indexed
-    let c = if i < ps.size then ps[i] else atomCls(ux, a)
-    match c
-      CFloat(b) =>
-        let x = prep(ux, !s, !out, !data, a)
-        // an F32 is held as a double, which is what C
-        // takes for one after `...`
-        let single = b == 4 and i < ps.size
-        cs .= push(CFloat(if single then 4 else 8))
-        if single then
-          loadSrc(ux, !s, !out, !data, x, 0, 0)
-          toSingle(s, !out)
-          let t = newTemp(!s)
-          ins(s, !out, Mov, [tmp(t), reg(0)])
-          vs .= push(WSrc(SLoc(LT(t), CWord), 0))
-        else vs .= push(WSrc(x, 0))
-      _ =>
-        cs .= push(c)
-        vs = vs + argWords(ux, !s, !out, !data, a, 1)
-  let (places, room) = cPlaces(abi, cs, if dots then ps.size else -1)
+  var cs: List<CType> = []
+  var vs: List<List<WSrc>> = []
+  while next < atoms.size
+    if cs.size < ps.size then
+      if ps[cs.size] is CData(size, align, parts) then
+        var xs: List<WSrc> = []
+        for (_, c) in parts
+          xs .= push(foreignValue(ux, !s, !out, !data, atoms[next], c))
+          next += 1
+        cs .= push(CData(size, align, parts))
+        vs .= push(xs)
+        continue
+    let a = atoms[next]
+    next += 1
+    let single = cs.size < ps.size
+    let c = if single then oneOf(ps[cs.size]) else atomCls(ux, a)
+    // an F32 is held as a double, which is what C
+    // takes for one after `...`
+    let own = if c is CFloat(_) and not single then CFloat(8) else c
+    cs .= push(COne(own))
+    vs .= push([foreignValue(ux, !s, !out, !data, a, own)])
+  let (places, room) = cPlaces(abi, cs, if dots then ps.size else -1, back)
   // x6 and x7 may hold a value until the last load, so
   // their words wait on the stack above the arguments
-  let high = places.any(p => match p
+  let high = places.any(p => placesOf(p).any(q => match q
     InWord(k) => k >= 6
-    _ => false)
-  let area = room + (if high then 16 else 0)
-  if area > 0 then ins(s, !out, Sub, [reg(4), imm(area)])
+    _ => false))
+  // the data that is not made on the stack of C, and
+  // the room for a result that C writes itself: the
+  // thread's own is not given to code that may call
+  // back
+  var area = room + (if high then 16 else 0)
+  var made: List<Int> = []
   for (i, p) in places.indexed
-    match p
-      OnStack(at, size) =>
-        loadArg(ux, !s, !out, !data, vs[i], cs[i], 0)
-        let sz = match size
-          1 => x64.B1
-          2 => x64.B2
-          4 => x64.B4
-          _ => x64.B8
-        ins(s, !out, Mov, [memAt(4, at, sz), regAt(0, sz)])
-      InWord(k) =>
-        if k >= 6 then
-          loadArg(ux, !s, !out, !data, vs[i], cs[i], 0)
-          ins(s, !out, Mov, [mem(4, room + 8 * (k - 6)), reg(0)])
-      _ => ()
+    match (cs[i], p)
+      (CData(_, _, _), Parts(qs)) if allOnStack(qs) =>
+        made .= push(stackAt(qs[0].to))
+      (CData(size, _, _), _) =>
+        made .= push(area)
+        area += (size + 7) / 8 * 8
+      _ => made .= push(-1)
+  let resSize = match res
+    CData(size, _, _) => size
+    _ => 0
+  let own = if back is BackRoom(_) and resSize <= 32 then area else -1
+  if own >= 0 then area += 32
+  area = (area + 15) / 16 * 16
+  if area > 0 then ins(s, !out, Sub, [reg(4), imm(area)])
+  for (i, c) in cs.indexed
+    if c is CData(_, _, parts) then
+      for (j, (from, k)) in parts.indexed
+        let sz = opSize(cSize(k))
+        loadSrc(ux, !s, !out, !data, vs[i][j].x, vs[i][j].w, 0)
+        ins(s, !out, Mov, [memAt(4, made[i] + from, sz), regAt(0, sz)])
+  // a word, a part of data or the address of data, in
+  // a register
+  var wordsAt: List<(Int, Int, Int)> = []
   var nf = 0
   for (i, p) in places.indexed
-    if p is InFloat(k, both) then
-      loadSrc(ux, !s, !out, !data, vs[i].x, vs[i].w, 0)
+    match p
+      Whole(OnStack(at, size)) =>
+        loadArg(ux, !s, !out, !data, vs[i][0], oneOf(cs[i]), 0)
+        ins(s, !out, Mov, [memAt(4, at, opSize(size)),
+          regAt(0, opSize(size))])
+      Whole(InWord(k)) =>
+        if k >= 6 then
+          loadArg(ux, !s, !out, !data, vs[i][0], oneOf(cs[i]), 0)
+          ins(s, !out, Mov, [mem(4, room + 8 * (k - 6)), reg(0)])
+      Whole(_) => ()
+      Address(OnStack(at, _)) =>
+        ins(s, !out, Lea, [reg(0), mem(4, made[i])])
+        ins(s, !out, Mov, [mem(4, at), reg(0)])
+      Address(InWord(k)) =>
+        if k >= 6 then
+          ins(s, !out, Lea, [reg(0), mem(4, made[i])])
+          ins(s, !out, Mov, [mem(4, room + 8 * (k - 6)), reg(0)])
+        else wordsAt .= push((k, made[i], 0))
+      Address(_) => ()
+      Parts(qs) =>
+        for q in qs
+          let from = made[i] + q.from
+          match q.to
+            OnStack(at, _) =>
+              if at != from then
+                ins(s, !out, Mov, [reg(0), mem(4, from)])
+                ins(s, !out, Mov, [mem(4, at), reg(0)])
+            InWord(k) =>
+              if k >= 6 then
+                ins(s, !out, Mov, [reg(0), mem(4, from)])
+                ins(s, !out, Mov, [mem(4, room + 8 * (k - 6)), reg(0)])
+              else wordsAt .= push((k, from, q.size))
+            InFloat(k, _) =>
+              ins(s, !out, Movq, [MX(x64.OXmm(x64.XReg(k))), mem(4, from)])
+              nf += 1
+  for (i, p) in places.indexed
+    if p is Whole(InFloat(k, _)) then
+      loadSrc(ux, !s, !out, !data, vs[i][0].x, vs[i][0].w, 0)
       ins(s, !out, Movq, [MX(x64.OXmm(x64.XReg(k))), reg(0)])
       nf += 1
   for (i, p) in places.indexed
     match p
-      InWord(k) => if k < 6 then
-        loadArg(ux, !s, !out, !data, vs[i], cs[i], wordRegs[k])
-      InFloat(k, true) =>
-        loadSrc(ux, !s, !out, !data, vs[i].x, vs[i].w, wordRegs[k])
+      Whole(InWord(k)) => if k < 6 then
+        loadArg(ux, !s, !out, !data, vs[i][0], oneOf(cs[i]), wordRegs[k])
+      Whole(InFloat(k, true)) =>
+        loadSrc(ux, !s, !out, !data, vs[i][0].x, vs[i][0].w, wordRegs[k])
       _ => ()
+  for (k, from, size) in wordsAt
+    let r = wordRegs[k]
+    match size
+      0 => ins(s, !out, Lea, [reg(r), mem(4, from)])
+      1 => ins(s, !out, Movzx, [regAt(r, x64.B4), memAt(4, from, x64.B1)])
+      2 => ins(s, !out, Movzx, [regAt(r, x64.B4), memAt(4, from, x64.B2)])
+      4 => ins(s, !out, Mov, [regAt(r, x64.B4), memAt(4, from, x64.B4)])
+      _ => ins(s, !out, Mov, [reg(r), mem(4, from)])
   for p in places
-    if p is InWord(k) then
-      if k >= 6 then
-        ins(s, !out, Mov, [reg(wordRegs[k]), mem(4, room + 8 * (k - 6))])
+    for q in placesOf(p)
+      if q is InWord(k) then
+        if k >= 6 then
+          ins(s, !out, Mov, [reg(wordRegs[k]), mem(4, room + 8 * (k - 6))])
+  // the address of the room: x8 is where a call of ours
+  // has rax
+  if back is BackRoom(inX8) then
+    let r = if inX8 then 0 else wordRegs[0]
+    if own >= 0 then ins(s, !out, Lea, [reg(r), mem(4, own)])
+    else ins(s, !out, Mov, [reg(r), tmp(roomAt)])
   // a variadic function counts its vector registers
   if abi == SysV then ins(s, !out, Mov, [regAt(0, x64.B4), imm(nf)])
-  callOnSystem(!s, !out, n, room)
+  callOnSystem(!s, !out, n, to, room)
+  match back
+    BackParts(qs) =>
+      ins(s, !out, Mov, [reg(11), tmp(roomAt)])
+      // each writes 8 bytes: the next one goes over
+      // what is too much
+      for q in qs
+        match q.to
+          InWord(k) =>
+            ins(s, !out, Mov, [mem(11, q.from), reg(cBackRegs(s.g)[k])])
+          InFloat(k, _) =>
+            ins(s, !out, Movq, [mem(11, q.from), MX(x64.OXmm(x64.XReg(k)))])
+          _ => ()
+    BackRoom(_) if own >= 0 =>
+      ins(s, !out, Mov, [reg(11), tmp(roomAt)])
+      for i in 0..(resSize + 7) / 8
+        ins(s, !out, Mov, [reg(0), mem(4, own + 8 * i)])
+        ins(s, !out, Mov, [mem(11, 8 * i), reg(0)])
+    _ => ()
   if area > 0 then ins(s, !out, Add, [reg(4), imm(area)])
   // C gives a word in x0, where a call of ours has it
   // in the register for rax
   if s.g.arm then ins(s, !out, Mov, [reg(0), reg(7)])
   match res
-    CFloat(b) =>
+    COne(CFloat(b)) =>
       ins(s, !out, Movq, [reg(0), MX(x64.OXmm(x64.XReg(0)))])
       if b == 4 then toDouble(s, !out)
-      res
+      CFloat(b)
     // C leaves the bits above the width open
-    CInt(_, _) =>
-      wrapRax(s, !out, res)
-      res
-    CUnit => CWord
-    _ => res
+    COne(CInt(b, signed)) =>
+      wrapRax(s, !out, CInt(b, signed))
+      CInt(b, signed)
+    COne(c) => if c == CUnit then CWord else c
+    _ => CWord
+
+// A value for C, as its class says: an F32, which is
+// held as a double, as a single.
+fn foreignValue(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                a: Atom, c: FClass): WSrc =
+  match c
+    CFloat(b) =>
+      let x = prep(ux, !s, !out, !data, a)
+      if b != 4 then return WSrc(x, 0)
+      loadSrc(ux, !s, !out, !data, x, 0, 0)
+      toSingle(s, !out)
+      let t = newTemp(!s)
+      ins(s, !out, Mov, [tmp(t), reg(0)])
+      WSrc(SLoc(LT(t), CWord), 0)
+    _ => argWords(ux, !s, !out, !data, a, 1)[0]
+
+fn oneOf(c: CType): FClass =
+  match c
+    COne(k) => k
+    _ => CWord
+
+fn placesOf(w: CWhere): List<CPlace> =
+  match w
+    Whole(p) => [p]
+    Address(p) => [p]
+    Parts(qs) => qs.map(q => q.to)
+
+fn allOnStack(qs: List<CPart>): Bool = qs.all(q => q.to is OnStack(_, _))
+
+fn stackAt(p: CPlace): Int =
+  match p
+    OnStack(at, _) => at
+    _ => 0
+
+fn opSize(n: Int): Size =
+  match n
+    1 => x64.B1
+    2 => x64.B2
+    4 => x64.B4
+    _ => x64.B8
 
 // An argument of C in register `r`. One narrower than
 // 4 bytes is made whole by its sign: Apple's C wants
@@ -1341,25 +1491,31 @@ fn loadArg(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, w: WSrc,
   wrapRax(s, !out, c)
   if r != 0 then ins(s, !out, Mov, [reg(r), reg(0)])
 
-// The call of function `n` of C, whose arguments are
-// in place, `room` bytes of them on the stack. A
+// The call of function `n` of C, or of that at the
+// address in temporary `to`, whose arguments are in
+// place, `room` bytes of them on the stack. A
 // segment of the stack is small, and C does not check
 // it: so when the thread is not on the stack that the
 // system gave it, `sndl_c_far` (rt.sndl) makes the call
 // there.
-fn callOnSystem(s: !S, out: !List<MItem>, n: Str, room: Int) =
+fn callOnSystem(s: !S, out: !List<MItem>, n: Str, to: Int, room: Int) =
+  let at11 = if to >= 0 then MInsn(Mov, [reg(11), tmp(to)])
+    else MInsn(Lea, [reg(11), rip(cSym(n))])
   let near = newLabel(!s)
   let done = newLabel(!s)
   ins(s, !out, Lea, [reg(11), threadWord(systemSegAt)])
   ins(s, !out, Cmp, [reg(11), threadWord(80)])
   ins(s, !out, Jcc(x64.CE), [lbl(near)])
-  ins(s, !out, Lea, [reg(11), rip(cSym(n))])
+  out .= push(MI(at11, s.at))
   ins(s, !out, Mov, [reg(10), imm(room)])
   ins(s, !out, Call, [sym("sndl_c_far")])
   out .= push(MSite(SkPlain))
   ins(s, !out, Jmp, [lbl(done)])
   out .= push(MLabel(near))
-  ins(s, !out, Call, [sym(cSym(n))])
+  if to >= 0 then
+    out .= push(MI(at11, s.at))
+    ins(s, !out, x64.CallInd, [reg(11)])
+  else ins(s, !out, Call, [sym(cSym(n))])
   out .= push(MSite(SkPlain))
   out .= push(MLabel(done))
 
@@ -1595,6 +1751,9 @@ fn intrinsic(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, n: Str,
       true
     "sndl_task_main" =>
       ins(s, !out, Lea, [reg(0), rip(rtName("rtTaskMain"))])
+      true
+    "sndl_turn_main" =>
+      ins(s, !out, Lea, [reg(0), rip(rtName("rtTurnMain"))])
       true
     "sndl_effect_async" =>
       ins(s, !out, Mov, [reg(0), imm(methodId(!s.g, "eff:Async"))])
@@ -2940,6 +3099,9 @@ fn hashMix(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
 // bits of a float.
 fn inlineBuiltin(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
                  k: Str, args: List<FArg>, xs: Exits): Bool =
+  if k == "std/core:foreignRoom" then
+    ins(s, !out, Lea, [reg(0), threadWord(threadRoomAt)])
+    return true
   if not k.startsWith("std/core:") or args.isEmpty then return false
   let n = bareName(k)
   let a = args[0].a
@@ -2986,6 +3148,22 @@ fn inlineBuiltin(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
   if k == "std/core:foreignCall" then return true
   if k == "std/core:exportAddress" and args.size >= 2 then
     return exportAddress(ux, !s, !out, a, args[1].a)
+  if k == "std/core:lateWord" then
+    // the word of a function in a table that the
+    // program fills
+    let key = match a
+      ALit(l) => l.text
+      _ => return false
+    want(!s.g, "late " + key)
+    ins(s, !out, Lea, [reg(0), rip("LW:" + key)])
+    return true
+  if k == "std/core:lateTable" then
+    let key = match a
+      ALit(l) => l.text
+      _ => return false
+    want(!s.g, "latetable " + key)
+    ins(s, !out, Lea, [reg(0), rip("LT:" + lateTableOf(key))])
+    return true
   if k.endsWith("Ptr.at") or (n == "address" or n == "cast")
       and ptrArg(ux, a) then
     loadAtom(ux, !s, !out, !data, a, 0, 0)
@@ -3091,7 +3269,11 @@ fn sharedCell(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
   callSym(s, !out, rtName("rtCellEnter"))
   ins(s, !out, Mov, [tmp(t), reg(0)])
   label(!out, go)
+  // no round of a loop in it gives way
+  let around = s.whole
+  markWhole(!s, !out, siteWhole)
   callValueOnly(ux, !s, !out, !data, fx, [v], [])
+  markWhole(!s, !out, around)
   // the count is looked at again: the function may
   // have given the cell to another thread
   let own = newLabel(!s)
@@ -3240,9 +3422,10 @@ fn floatBuiltin(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
 // Whether an atom is a `Ptr<T>`.
 // The address of the entry by which C calls a
 // function of `export "C"`, of the name `name` in C.
+// With data by value the signature follows the name.
 fn exportAddress(ux: Ux, s: !S, out: !List<MItem>, name: Atom, f: Atom)
     : Bool =
-  let c = match name
+  let said = match name
     ALit(l) => l.text
     _ => return false
   let un = match f
@@ -3251,7 +3434,8 @@ fn exportAddress(ux: Ux, s: !S, out: !List<MItem>, name: Atom, f: Atom)
         TgUnit(u) => u
         _ => return false
     _ => return false
-  want(!s.g, "export {c} {codeName(ux.p, un)}")
+  let c = said.split(" ")[0]
+  want(!s.g, "export {said.replace(" ", "/")} {codeName(ux.p, un)}")
   ins(s, !out, Lea, [reg(0), rip(cSym(c))])
   true
 

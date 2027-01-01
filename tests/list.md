@@ -75,6 +75,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-086 | `scope_spawn.sndl` | A scope waits for every task it spawned |
 | T-385 | `select.sndl` | `select` does exactly one of several channel operations |
 | T-089 | `shield.sndl` | A shield block finishes although its task is canceled |
+| T-1432 | `start.sndl` | `start` gives a task as a resource, which `use` stops in order |
 | T-090 | `timeout.sndl` | Timeout leaves by late |
 | T-824 | `var_and_tasks.sndl` | The ways in which a `var`, and an object that keeps state, may be used beside other tasks |
 | T-268 | `virtual_time.sndl` | `sleep` and `timeout` under the deterministic scheduler, with its clock |
@@ -87,6 +88,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-261 | `as_pattern.sndl` | A pattern that binds a whole value and its parts with `as` |
 | T-811 | `bare_return_clause.sndl` | A clause on the line after `on a => return`, with no value |
 | T-049 | `break_continue.sndl` | Break and continue in nested loops |
+| T-1410 | `bug_trace.sndl` | The trace of a `Bug`: a `Site` for each open call, the innermost first |
 | T-621 | `case_fields.sndl` | Fields of a case named in a pattern, in any order |
 | T-052 | `collecting.sndl` | ToList, toMap and toSet blocks |
 | T-765 | `counting_loops.sndl` | A range written in its loop, at the ends of its type |
@@ -152,6 +154,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 
 | Id | File | What it shows |
 | --- | --- | --- |
+| T-1423 | `alias_in_with.sndl` | An alias of an effect names it in `with` |
 | T-1248 | `answering_calls.sndl` | A provider made by `answering` forwards exits and blocks, takes exits, and its calls compare, hash and show |
 | T-970 | `block_scope.sndl` | A block given to an operation runs with the handlers of its writer, and a function an object keeps with those of the place where the object is made |
 | T-356 | `bug_in_operation.sndl` | A bug raised inside an operation of a provider is caught by `expectBug` around the call |
@@ -239,6 +242,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-660 | `constructor_value.sndl` | A constructor is a function: it is passed, kept and called as one |
 | T-600 | `copied_generic.sndl` | A small generic function that a function of plain types calls, with numbers of 4096 and more, texts and lists: what a loop, a variable and a list of the generic function hold is counted by its type, wherever its code ends up |
 | T-883 | `default_fields_in_place.sndl` | A record whose fields have defaults is pushed into a field of a field |
+| T-1425 | `exit_of_a_given_function.sndl` | A function that a call gives keeps its exits in a record, in a list and as the result of a lambda |
 | T-996 | `exit_of_named_lambda.sndl` | An exit of a lambda whose type names it is the callee's, also in a block |
 | T-302 | `exit_rules.sndl` | On and orelse at a call, clause by clause |
 | T-1257 | `exit_sharing.sndl` | One exit name from two calls: one clause for both, and a clause of its own inside |
@@ -251,6 +255,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-981 | `exits_of_lent_rests.sndl` | An exit that fills a rest `..R` leaves through lambdas, local functions, lazy values and defaults |
 | T-1131 | `function_by_name.sndl` | A `let` that names a function with one fixed type |
 | T-1258 | `function_types.sndl` | One pair or two arguments, a kept function where a borrowed one is wanted, the exit after parentheses, a rest as a list |
+| T-1361 | `generic_local_functions.sndl` | A local function with type variables, the givens it needs and what it yields or leaves by |
 | T-351 | `generic_reader.sndl` | A generic function that takes a function with an exit, given a function of another package whose result is a record |
 | T-977 | `held_exits.sndl` | A record that holds a function carries what the function can leave by, wherever the record goes |
 | T-033 | `implicit_result.sndl` | The last expression as the result, and an early return |
@@ -391,6 +396,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-484 | `generic_literals.sndl` | A number literal in generic code takes the type of the caller |
 | T-016 | `int_literals.sndl` | Decimal, hexadecimal, binary and octal forms of one value |
 | T-017 | `int_overflow.sndl` | Adding past the range is a bug |
+| T-1375 | `list_lends_slice.sndl` | A list lends as a slice that reads: the whole list and a part of it, with no copy, beside an array |
 | T-1268 | `literal_beside.sndl` | A literal takes the type of what stands beside it |
 | T-900 | `literal_beside_two_givens.sndl` | A number literal beside an operator whose type has two givens A type that is multiplied by itself and by a number takes a literal as the number |
 | T-296 | `literal_text.sndl` | Escapes, insertions and the forms of a text over several lines |
@@ -398,7 +404,8 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1018 | `number_in_branch.sndl` | A number in a branch takes the type the place asks for |
 | T-031 | `ranges.sndl` | A..b and a..=b, and a range that is empty |
 | T-262 | `raw_delimiter.sndl` | Raw literals with their own delimiter, holding quotes and braces |
-| T-1417 | `slice_from_array_only.sndl` | A slice at a parameter that is not the first is taken from an array: the items of a list or of `Bytes` are copied into one first |
+| T-1417 | `slice_from_array_only.sndl` | A slice of small numbers at a parameter that is not the first is taken from an array: the items of a list or of `Bytes` are copied into one first |
+| T-1367 | `slice_two_kinds.sndl` | `&[T]` reads and `![T]` stores: the call says which, a part is lent on, slices that read stand side by side, and two parts go into one call when their bounds keep them apart |
 | T-612 | `store_past_end.sndl` | A store past the end of a list, of bytes or of an array is a bug of the kind `IndexOutOfRange`, and what it was given is not lost |
 | T-026 | `str_functions.sndl` | Trim, split, join, upper and stripPrefix |
 | T-023 | `str_insertion.sndl` | Expressions inserted into a string, and an escaped brace |
@@ -414,6 +421,8 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | --- | --- | --- |
 | T-275 | `assign_after_lend.sndl` | In `x.f = g(!x)` the right side runs first and both changes hold |
 | T-078 | `borrow.sndl` | A borrow with &, and a slice of a buffer |
+| T-1362 | `borrow_with_a_name.sndl` | `let c = &place` names a borrow, which holds its place until its last use |
+| T-1430 | `call_other_fields.sndl` | A lambda, a block or a local function of a call uses the fields that the call does not hold |
 | T-520 | `capture_resource.sndl` | A resource that an object of a resource type captures moves into the object: the function that made it no longer closes it, and the object's `close` does, once. The parts of a tuple bound with `use` are each a binding of their own |
 | T-074 | `cleanup_bug.sndl` | A bug inside one cleanup does not stop the others |
 | T-272 | `cleanup_effect.sndl` | An effect operation in cleanup: resumed once, and not resumed |
@@ -428,6 +437,8 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-079 | `in_out.sndl` | Pop through an in-out argument and through a dot call |
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
 | T-1272 | `in_out_order.sndl` | The order of a change in-out, and two places of one variable |
+| T-1426 | `in_out_same_item.sndl` | Two in-out arguments that are one item of a collection: a bug at the call when the item is not plain |
+| T-1364 | `index_lends.sndl` | `Index` lends its collection, so a unique type takes `s[i]` |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
 | T-077 | `object_var.sndl` | A counter object that captures a var |
 | T-772 | `owned_provider.sndl` | A provider of the type `resource E` owns the resources its clauses capture. `with` takes it over and closes it after the lines it covers, on every way out: the end, an exit, a `return`, a bug and a cancel. A plain provider fits where one is expected |
@@ -437,6 +448,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1274 | `provider_state.sndl` | A provider that keeps state: a block that may only exit, and turns |
 | T-075 | `return_resource.sndl` | A function hands an open resource to its caller |
 | T-082 | `shared_weak.sndl` | A Shared cell, same on two handles, and a Weak reference that goes empty |
+| T-1429 | `slice_holds_array.sndl` | A slice with a name holds its array until its last use: what stays free meanwhile, and after it |
 | T-1013 | `two_fields.sndl` | One call changes a field and reads another field of the record |
 | T-1275 | `unique_flow.sndl` | What lends a unique value and what moves it |
 | T-1412 | `use_in_a_branch.sndl` | A `use` in one branch that is closed by hand: the way that does not open the resource releases nothing |
@@ -446,6 +458,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-076 | `var_assign.sndl` | Var, += and .= |
 | T-816 | `weak_in_loop.sndl` | What is read after a loop is held while the loop runs, so a Weak read in its body still finds it |
 | T-622 | `weak_reach.sndl` | What keeps the target of a Weak reference alive: a closure, a field, a map, a caller, a task |
+| T-1366 | `yield_unique.sndl` | A generator gives a unique value away with `yield` |
 
 ### `samples`
 
@@ -518,6 +531,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | Id | File | What it shows |
 | --- | --- | --- |
 | T-760 | `cases.sndl` | Tests with parameters: each row of `@cases` is a test of its own, named with its row, and `from:` takes the rows from a function |
+| T-1411 | `cases_derive.sndl` | A type that derives an interface, right after the imports of a file with a test that has cases |
 | T-695 | `fixtures.sndl` | A fixture is made for each test that uses it, after the fixtures it uses itself, and once for a test |
 | T-697 | `fixtures_kept.sndl` | A fixture kept for a module or for the run is made once, by the first test that uses it, and sees only the fixtures that it uses itself |
 | T-773 | `fixtures_owned.sndl` | A fixture whose provider owns a resource closes it: `per: Test` at the end of each test, also of one that fails, skips or leaves; a kept one after the last test. What is kept closes after this file's tests, so tests/lang/data/testing/kept_owned looks at that |
@@ -530,6 +544,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-005 | `codata_stream.sndl` | An endless stream as codata, with the first ten items taken |
 | T-001 | `data_cases.sndl` | A sum type with three cases, built and matched |
 | T-002 | `data_generic.sndl` | A generic tree, built and folded |
+| T-1424 | `deep_givens.sndl` | A given for a type of many levels |
 | T-629 | `default_gives_back.sndl` | The default of a member that gives back, stores or boxes a value of the type variable, for a given, a given with needs and an object |
 | T-008 | `default_impl.sndl` | A default implementation, used once and replaced once |
 | T-007 | `delegation.sndl` | An object that forwards all but one operation with ..inner |
@@ -565,6 +580,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1344 | `shift_literal.sndl` | A literal that is shifted takes the type written for the result |
 | T-1021 | `size_of_objects.sndl` | Size and isEmpty of a list of unique objects only read it |
 | T-014 | `stateful_object.sndl` | An account object with a captured var and an exit |
+| T-1409 | `takes_object_over.sndl` | Observations that take the object over: they give it back, turn it into another one, or end it |
 | T-1125 | `wrapper_uses_inner.sndl` | A wrapper that calls the object it forwards to |
 | T-1341 | `yield_empty.sndl` | `needs Yield<T>` says the type of a yield that does not |
 
@@ -924,9 +940,10 @@ Each breaks one rule, which its text names.
 | T-424 | `become_with_use.sndl` | A `become` while a `use` is pending |
 | T-813 | `block_exit_no_rest.sndl` | A block that takes an exit, given to a parameter whose type names neither that exit nor a rest `..R`, called under a `handle` that keeps `resume` |
 | T-1153 | `borrow_as_exit.sndl` | A borrow leaves as the value of an exit |
+| T-1363 | `borrow_holds_place.sndl` | The place of a borrow with a name gets no new value, does not move and is not passed in-out while the name is still used |
 | T-1154 | `borrow_in_kept.sndl` | A kept function captures a borrow |
 | T-227 | `borrow_in_spawn.sndl` | A borrow captured by a spawned task |
-| T-869 | `borrow_with_a_name.sndl` | A borrow of an object is bound to a name |
+| T-869 | `borrow_with_a_name.sndl` | A borrow of an object is bound to a `var` |
 | T-1155 | `brace_first_statement.sndl` | A statement on the line of a brace whose block goes on below |
 | T-1338 | `break_in_kept_block.sndl` | A block that is kept may run when the loop is over, so no `break` leaves that |
 | T-1119 | `break_no_loop.sndl` | A `break` with no loop around it |
@@ -936,6 +953,7 @@ Each breaks one rule, which its text names.
 | T-1157 | `call_no_prelude/` | `*` from a module of another package with no prelude |
 | T-1158 | `call_not_imported/` | A function of another module is imported before a dot call |
 | T-1159 | `call_private/` | A private function is not found through the type from outside |
+| T-1431 | `call_same_place.sndl` | A lambda or a local function of a call does not use the place that the call holds, a part of it or what holds it |
 | T-944 | `capture_case_missing.sndl` | A `match` of a captured value has no arm for an exit |
 | T-1160 | `captured_case_built.sndl` | A case of a captured value is not built by hand |
 | T-1161 | `case_name_small.sndl` | A case whose name starts with a small letter |
@@ -1042,15 +1060,17 @@ Each breaks one rule, which its text names.
 | T-1184 | `import_named_no_prefix.sndl` | Naming items does not bring in the module |
 | T-345 | `import_same_prefix/` | Two imports with the same prefix |
 | T-504 | `import_unknown_name.sndl` | An import of a name the module does not declare |
-| T-881 | `in_out_and_lent.sndl` | A call that is passed a list in-out is also lent a part of it |
+| T-881 | `in_out_and_lent.sndl` | A call that is passed a list in-out is also lent a slice of it |
 | T-885 | `in_out_and_named_function.sndl` | A function given by its name uses a variable that is passed in-out to the same call |
 | T-878 | `in_out_function_type.sndl` | A function whose parameter is in-out where a plain one is expected |
 | T-1185 | `in_out_in_kept.sndl` | A kept function captures an in-out parameter |
 | T-1186 | `in_out_into_rest.sndl` | A rest parameter takes no variable by `!` |
 | T-842 | `in_out_no_mark.sndl` | A call that leaves out the `!` of an in-out argument |
 | T-875 | `in_out_no_place.sndl` | An in-out argument that is no `var` |
+| T-1427 | `in_out_place_twice.sndl` | One field is not passed in-out twice in one call, nor a list with one of its items |
 | T-888 | `in_out_to_its_user.sndl` | A list is passed in-out to a local function that uses it by its name |
 | T-882 | `in_out_twice.sndl` | A variable is passed in-out twice in one call |
+| T-1365 | `index_keeps_collection.sndl` | The operation of `Index` is lent its collection, and cannot keep it |
 | T-383 | `inline_and_noinline.sndl` | `@inline` and `@noinline` on one function |
 | T-384 | `inline_calls_itself.sndl` | An `@inline` function that calls itself |
 | T-507 | `inline_in_out.sndl` | An `@inline` function with an in-out parameter |
@@ -1081,16 +1101,23 @@ Each breaks one rule, which its text names.
 | T-998 | `lazy_rest_unwritten.sndl` | What a lazy value does leaves by a rest that the private function which reads it does not write |
 | T-863 | `lent_to_its_user.sndl` | A local function uses an object, and is lent the same one |
 | T-853 | `lent_twice_two_loops.sndl` | The elements of two loops over one list are lent in one call |
-| T-1413 | `list_for_slice.sndl` | A list where a slice is expected, at a parameter that is not the first: a slice is taken from an array |
-| T-1415 | `list_for_slice_store.sndl` | A list where a function stores through a slice: the store would change a value that another name holds too |
+| T-1413 | `list_for_slice.sndl` | A list of small numbers where a slice is expected, at a parameter that is not the first: only an array of them holds them packed |
+| T-1415 | `list_for_slice_store.sndl` | A list is lent to a function that stores through its slice: the store would change a value that another name holds too |
+| T-1379 | `list_no_storing_slice.sndl` | A list lends as a slice that reads only: a slice that stores is taken from an array |
+| T-1736 | `list_of_c_numbers.sndl` | A list of a small number of C, of data with C's layout or of a type variable does not lend as a slice, and nor does a part of one: foreign code would read other numbers |
+| T-1377 | `list_part_where_list.sndl` | `&xs[a..b]` of a list is a slice, and does not pass where a list is asked |
 | T-1197 | `list_pattern_text.sndl` | A list pattern for a text |
+| T-1737 | `list_ptr.sndl` | A list has no address for C, whatever it holds: it is a value, and C could change it |
 | T-382 | `list_read_moves_item.sndl` | The block of a list's `read` moves out the element it borrows |
+| T-1378 | `list_small_no_slice.sndl` | A list of small numbers does not lend as a slice: it holds a word for each item, and an array holds them packed |
+| T-1376 | `list_stored_beside_part.sndl` | A list is stored into while a part of it, lent as a slice with a name, is still used |
 | T-682 | `list_two_rests.sndl` | A list pattern with two rests |
 | T-1198 | `literal_minus_unsigned.sndl` | A negative literal for an unsigned type |
 | T-1199 | `literal_no_default.sndl` | A literal with several candidates and none for its default |
 | T-245 | `literal_too_big.sndl` | A literal that does not fit its type |
 | T-968 | `local_function_names.sndl` | A named argument of a local function names a parameter of it, once |
 | T-234 | `local_hides_import.sndl` | A top-level declaration with the name of an imported prefix |
+| T-1402 | `long_lambda_first.sndl` | A lambda over several lines is the last argument |
 | T-331 | `main_returns_int.sndl` | `main` returns an `Int` |
 | T-874 | `mark_as_not.sndl` | The mark `!` where no argument is passed in-out |
 | T-228 | `match_missing_case.sndl` | A `match` that misses a case |
@@ -1121,6 +1148,7 @@ Each breaks one rule, which its text names.
 | T-1019 | `number_in_branch_range.sndl` | A number in a branch does not fit the type the place asks for |
 | T-1020 | `number_past_int.sndl` | A number with no other type is an `Int`, and must fit it |
 | T-567 | `number_type_called.sndl` | A number type called as a function |
+| T-1406 | `object_taken_over_used.sndl` | An observation that names `self` moves its object |
 | T-344 | `obsolete_error/` | A use of a declaration marked obsolete with error: true |
 | T-1145 | `obsolete_type_error/` | A use of a type marked obsolete with `error: true` |
 | T-1143 | `omit_no_option.sndl` | `@omit` on a field that is no `Option` |
@@ -1129,8 +1157,10 @@ Each breaks one rule, which its text names.
 | T-1202 | `opaque_mixed.sndl` | Two opaque types over one representation |
 | T-729 | `open_data_no_fallback/` | A match with no fallback on the open data of another package |
 | T-679 | `open_type.sndl` | Nothing fixes the type of a name: the exit comes from the lines after the call |
+| T-1408 | `operation_and_core_function/` | An operation of an imported effect with the name of a function of core, where both fit the call |
 | T-877 | `operation_in_out.sndl` | An operation declares an in-out parameter |
 | T-999 | `operation_need_in_result.sndl` | An operation given by its name brings its need into the rest of a result |
+| T-1400 | `operation_needs_effect.sndl` | The `needs` of an operation holds givens, and no effect |
 | T-1121 | `operations_clash.sndl` | A bare call that operations of two effects fit |
 | T-244 | `ord_without_eq.sndl` | `derives Ord` on a type with no `Eq` |
 | T-292 | `orelse_nothing_to_handle.sndl` | An `orelse` after an expression that can take no exit |
@@ -1149,10 +1179,13 @@ Each breaks one rule, which its text names.
 | T-852 | `par_named_fn_object.sndl` | Two branches reach one object, one of them through a lambda with a name |
 | T-867 | `par_one_slice.sndl` | Two branches change one slice |
 | T-862 | `par_self_and_state.sndl` | One branch of a clause calls its own object, and another uses what the object holds |
+| T-1374 | `par_slice_store_and_read.sndl` | One branch stores through a slice, and another reads a slice of the same array |
 | T-866 | `par_slices_overlap.sndl` | Two slices of one array overlap, and two branches change them |
 | T-822 | `par_two_branches_object.sndl` | Two branches of `par` use one object that keeps state |
 | T-823 | `par_wrapped_fn.sndl` | A branch of `par` calls a borrowed function through a lambda |
 | T-1339 | `parameter_pattern_fails.sndl` | A pattern in the place of a parameter must take every value |
+| T-1405 | `parentheses_effect.sndl` | A dot call that needs an effect keeps its parentheses, also when the effect is worked out |
+| T-1404 | `parentheses_receiver_changes.sndl` | A dot call that changes its receiver keeps its parentheses |
 | T-827 | `parmap_local_fn.sndl` | A function given to `parMap` changes a `var` through a local one |
 | T-248 | `partial_exits.sndl` | A private function that writes one of its exits and not the other |
 | T-477 | `pattern_call_effect.sndl` | A function with an effect in a record pattern |
@@ -1171,7 +1204,7 @@ Each breaks one rule, which its text names.
 | T-377 | `pinned_resource_unique_var.sndl` | A pinned resource fills a type variable marked `unique` |
 | T-367 | `pinned_unique_var.sndl` | A pinned type fills a type variable marked `unique` |
 | T-379 | `pinned_var_dropped.sndl` | The body of a `pinned T` drops a `T`, which may be a resource |
-| T-1203 | `pointer_called.sndl` | A `Ptr` of a function type is called |
+| T-1203 | `pointer_called.sndl` | A `Ptr` of a function type is called without `unsafe` |
 | T-342 | `positional_after_named.sndl` | A positional argument after a named one |
 | T-1421 | `program_body_and_main.sndl` | A program file with a body and a `main` |
 | T-1360 | `program_body_exit.sndl` | An exit that leaves the body of a program |
@@ -1234,25 +1267,38 @@ Each breaks one rule, which its text names.
 | T-386 | `select_no_wait.sndl` | An arm of `select` that is no wait |
 | T-388 | `select_pattern_fails.sndl` | An arm whose pattern can fail |
 | T-620 | `self_other_value.sndl` | Another value passed as `self` |
+| T-1401 | `set_item_no_ord.sndl` | The item of a `Set` in a signature has an `Ord` |
 | T-462 | `shape_no_block.sndl` | `shape<T>` outside a `derive` and a `comptime` block |
 | T-1212 | `shared_no_eq.sndl` | `Shared` has no `Eq` |
 | T-619 | `shared_update_waits.sndl` | The function given to `update` of a `Shared` waits |
+| T-1428 | `slice_array_replaced.sndl` | The array of a slice with a name gets no new value, and is not passed in-out, while the slice is still used |
 | T-841 | `slice_for_array.sndl` | A slice where an `Array` or `Bytes` is made or taken |
 | T-840 | `slice_for_list.sndl` | A slice where a `List` is expected |
 | T-872 | `slice_in_list.sndl` | A slice is stored in a list |
 | T-870 | `slice_in_spawn.sndl` | A spawned task captures a slice that has a name |
 | T-871 | `slice_in_type_variable.sndl` | A slice fills a type variable, and gets a name that nothing follows |
 | T-868 | `slice_lent_twice.sndl` | One slice is lent twice in one call |
+| T-1372 | `slice_parts_overlap.sndl` | Two parts of one array in one call, one of them stores, and the bounds do not show that they are apart |
+| T-1371 | `slice_reads_marked.sndl` | `!` before a slice that reads makes none that stores |
+| T-1368 | `slice_reads_store.sndl` | An item is stored through a slice that reads |
+| T-1437 | `slice_reads_to_store.sndl` | A slice that reads is given where one that stores is expected |
+| T-1373 | `slice_store_beside.sndl` | An item of an array is stored while a slice of it with a name is still used |
+| T-1369 | `slice_store_no_mark.sndl` | An array goes to a slice that stores with no mark at the call |
 | T-873 | `slice_to_generic.sndl` | A slice is given to a generic function, whose body may use it in two branches |
 | T-1025 | `some_of_exit.sndl` | A test for `Some` on a call that takes the exit `none` |
 | T-836 | `spawn_inout.sndl` | A spawned task uses an in-out parameter |
 | T-835 | `spawn_local_fn_reads.sndl` | A task calls a local function that reads a `var`, while the block around it changes it |
 | T-834 | `spawn_local_fn_var.sndl` | A task calls a local function that changes a `var`, and a second task does too |
 | T-243 | `spawn_with_exit.sndl` | A spawned block that can still take an exit |
+| T-1433 | `start_handler.sndl` | A handler around `start`: the task does not reach it |
+| T-1434 | `start_not_owned.sndl` | The task that `start` gives is a resource, and is not dropped |
+| T-1435 | `start_pinned.sndl` | A pinned value captured by a started task |
+| T-1436 | `start_resource.sndl` | A resource captured by a started task |
 | T-1213 | `statement_function_result.sndl` | A statement function gives nothing |
 | T-1136 | `step_of_zero.sndl` | A range with a step of zero |
 | T-828 | `stored_lambda_var.sndl` | A lambda that changes a `var` is stored in a list, and a task takes the list |
 | T-1214 | `sum_of_refinement.sndl` | The sum of a refinement is not that type |
+| T-1403 | `tag_unknown.sndl` | A name in the argument of an annotation is a name of the module |
 | T-479 | `template_specifier.sndl` | A format specifier in a template |
 | T-691 | `test_kept_no_handler.sndl` | A kept continuation is resumed in a test with no handler of its effect around |
 | T-638 | `test_no_provider.sndl` | A test calls a function whose effect has no provider in the test, also inside `expectBug` |
@@ -1276,6 +1322,7 @@ Each breaks one rule, which its text names.
 | T-723 | `tuple_of_one.sndl` | A tuple of one element |
 | T-1134 | `two_default_providers.sndl` | An effect with two default providers |
 | T-1014 | `two_fields_same.sndl` | One call changes a field and is lent the same field |
+| T-1407 | `two_modules_one_name/` | A dot call that a generic function of two imported modules fits |
 | T-851 | `two_providers_one_var.sndl` | Two providers assign one `var` |
 | T-1223 | `two_rests.sndl` | A function takes one rest parameter |
 | T-1224 | `type_argument_exits.sndl` | An exit in the type argument of a `List` |

@@ -95,9 +95,34 @@ fn main() =
     reporter()
 ```
 
-- When `serve` ends, the other branches are canceled and their cleanups run.
+- When `serve` ends, the other branches are canceled together and their cleanups run.
 - An interrupt from the keyboard cancels `main`, and with it every branch. Cancellation has the rule.
 - A bug in a branch ends the `race` and leaves it. A service that should start again wraps its work in `supervise` with `restart`.
+
+**`start` gives a task as a resource.** It is `spawn` that gives the task back, as a `Task`. Closing it cancels the task and waits for its end, so `use` lines stop their tasks in the reverse order.
+
+```
+fn main() =
+  scope s
+    with Db = openDb(url)
+    use sweep = s.start { sweeper() }
+    use mail  = s.start { mailer() }
+    serve(8080, routes)
+// serve ends, or Ctrl+C:
+// mail stops, then sweep, then Db closes
+```
+
+- What a service does before it is ready is plain code before its `start`. So services start in the order of the lines.
+- The `use` closes the task before the scope waits for its tasks. So a scope whose tasks never end by themselves ends when its block does.
+- A cancel of the task around the scope, and an exit or a bug that leaves the block, stop the started tasks in the same order: each is canceled when its `use` closes it. The tasks of `spawn` are canceled at once.
+- A bug in a started task ends the scope, as one in a spawned task does. The others stop in order, and the bug leaves the scope.
+- `t.wait()` waits until a task has ended by itself. It is a suspension point.
+- `t.stop(within: 5.sec)` cancels the task and waits for its end for at most that time. It gives whether the task has ended.
+- `t.close()` can be called early, as for every resource. Neither `close` nor `stop` is a suspension point: a cancel that comes meanwhile lands at the next one.
+- A `Task` that is handed out of the block of its scope is not closed there, and the scope waits for the task to end.
+- The block is a kept function that captures what `spawn` may capture: no resource and no borrow. What several services use is a provider that owns the resource, as `Db` above, a channel or a `Shared`. An exit may not leave the block.
+
+The package `std/service` has services with a name, a timer that repeats, restarts, and a limit on the time their cleanups take.
 
 **Tasks and channels** are scoped. A task cannot outlive the `scope` that spawned it. A `scope` that ends normally waits for its tasks first.
 
@@ -187,7 +212,9 @@ with Async = deterministic(seed: 42)
 
 `greenThreads()` is the default provider of `Async`, so a `main` that runs tasks installs nothing. It runs the tasks on the thread of the program, first in, first out.
 
-- A task gives way only at a suspension point. A round of a loop may be one: the scheduler may let another task run there, so a program does not count on a loop that runs whole. It need not do so, and `greenThreads()` and `threadPool` give way at a round only for an interrupt. So a loop that only computes can hold up the other tasks of its thread; `background` is the way out.
+- A task gives way only at a suspension point. A round of a loop may be one: the scheduler may let another task run there, so a program does not count on a loop that runs whole. It need not do so. `greenThreads()` and `threadPool` do it once the task has run for 10 ms and another task of its thread is ready. Native programs for Linux on x64 have these turns; elsewhere a round gives way only for an interrupt, and a loop that only computes holds up the other tasks of its thread.
+- No round gives way under `deterministic`, so a test keeps its order. None does in a clause of a provider that keeps state, in the function given to `update`, or in the block of a `lazy` value. Nor does one in the block of a `handle` whose clauses keep `resume` or resume more than once.
+- A recursion with no loop and a long call of C hold up the other tasks of their thread; `background` is the way out.
 - A read of the console, of standard input or of a pipe is a suspension point, and so is the wait for a program started with `run`: the other tasks go on meanwhile. A read of a file on a disk does not wait.
 
 `threadPool(n)` runs the tasks on `n` threads of the system, the main thread among them. A new task waits on the thread that made it. A thread with nothing to run takes over a task that waits for its first turn on a busy thread, so the work spreads over the threads. Once a task has started, it stays on its thread.

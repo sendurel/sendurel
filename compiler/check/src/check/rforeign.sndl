@@ -15,7 +15,8 @@ import sndl/syntax { Arg, ExprKind }
 pub fn exportName(e: Entry): Str = if e.symbol == "" then e.name else e.symbol
 
 /// R37: a function that C calls takes and gives
-/// numbers, `Bool` and `Ptr<T>`; it has no type
+/// numbers, `Bool`, `Ptr<T>` and data with C's
+/// layout; it has no type
 /// parameters, no exits and no `needs`, for
 /// nothing passes a frame of C; and its name in C
 /// is its own.
@@ -61,21 +62,20 @@ fn exportSignature(db: !Db, e: Entry, n: Str) =
         + "and C calls {q(e.name)}: take a `Ptr<T>`, and write it with "
         + "`store`")
       continue
-    if crosses(db, p.ty) then continue
+    if crosses(db, p.ty) or isCLayout(db, p.ty) then continue
     let said = tyText(db, p.ty, false)
     if said.contains("?") then continue
     addMessage(!db, e.file, p.at, "R37", "{q(p.name)} is of type {q(said)}, which "
-      + "C does not pass: a function that C calls takes numbers, `Bool` and "
-      + "`Ptr<T>`"
-      + (if isCLayout(db, p.ty) then "; take it by pointer: `Ptr<{said}>`"
-        else ""))
+      + "C does not pass: a function that C calls takes numbers, `Bool`, "
+      + "`Ptr<T>` and data marked `@layout(C)`")
   if e.hasResult and not (expand(db, e.result) is YUnit)
-      and not crosses(db, e.result) then
+      and not crosses(db, e.result) and not isCLayout(db, e.result) then
     let said = tyText(db, e.result, false)
     if said.contains("?") then return
     addMessage(!db, e.file, e.at, "R37", "{q(e.name)} gives {q(said)}, which C "
       + "does not take: a function that C calls gives a number, a `Bool`, a "
-      + "`Ptr<T>` or nothing")
+      + "`Ptr<T>`, data marked `@layout(C)` or nothing")
+  structsByValue(!db, "R37", e)
 
 // A type that C passes to a function of Sendurel and
 // takes from it.
@@ -97,23 +97,85 @@ pub fn cLayoutRef(db: Db, t: Ty): Int =
 pub fn isCLayout(db: Db, t: Ty): Bool = cLayoutRef(db, t) >= 0
 
 /// The fields of data with C's layout: each with
-/// its place in bytes.
+/// its place in bytes, 0 for the members of a union.
 pub fn cFields(db: Db, ref: Int): List<(FInfo, Int)> =
   let e = db.entries[ref]
   if e.kids.size != 1 then return []
   var out: List<(FInfo, Int)> = []
+  let one = isUnionRef(db, ref)
   var at = 0
   for f in db.entries[e.kids[0]].fields
     let (size, align) = cSize(db, f.ty)
     at = roundUp(at, align)
     out .= push((f, at))
-    at += size
+    // the members of a union share their place
+    if not one then at += size
   out
+
+/// What data with C's layout holds once the structs and
+/// the arrays in it are opened: numbers and pointers,
+/// each with its place in bytes.
+pub fn cLeaves(db: Db, t: Ty, from: Int = 0): List<(Int, Ty)> =
+  var out: List<(Int, Ty)> = []
+  if cArray(db, t) is Some((item, n)) then
+    let (size, _) = cSize(db, item)
+    for i in 0..n
+      out = out + cLeaves(db, item, from + i * size)
+    return out
+  let ref = cLayoutRef(db, t)
+  if ref < 0 then return [(from, t)]
+  for (f, at) in cFields(db, ref)
+    out = out + cLeaves(db, f.ty, from + at)
+  out
+
+/// Data with C's layout in the signature of a function
+/// of C: `s`, its size, `a`, its alignment, what it
+/// holds, each after `o` and its place, and `e`, as
+/// `s8a4o0f4o4f4e` for two floats.
+pub fn cStructText(db: Db, t: Ty): Str =
+  let (size, align) = cSize(db, t)
+  var out = "s{size}a{align}"
+  for (at, leaf) in cLeaves(db, t)
+    out = out + "o{at}" + leafText(db, leaf)
+  out + "e"
+
+fn leafText(db: Db, t: Ty): Str =
+  let name = match expand(db, t)
+    YNamed(ref, _, _, _) =>
+      if ref < 0 then "" else sizedOf(db.entries[ref].name, db.os)
+    _ => ""
+  match name
+    "F32" => "f4"
+    "F64" => "f8"
+    "I8" => "i1"
+    "Bool" | "U8" => "u1"
+    "I16" => "i2"
+    "U16" => "u2"
+    "I32" => "i4"
+    "U32" => "u4"
+    "I64" => "i8"
+    "U64" => "u8"
+    _ => "w"
+
+/// Whether C passes data to a function of `export "C"`
+/// or takes it from one by value.
+pub fn hasStructs(db: Db, e: Entry): Bool =
+  e.params.any(p => isCLayout(db, p.ty))
+    or e.hasResult and isCLayout(db, e.result)
+
+/// The signature of a function of `export "C"` as far
+/// as its data goes: `w` for any other parameter.
+pub fn exportSig(db: Db, e: Entry): Str =
+  var out = ""
+  for p in e.params
+    out = out + (if isCLayout(db, p.ty) then cStructText(db, p.ty) else "w")
+  out + "r" + (if e.hasResult and isCLayout(db, e.result)
+    then cStructText(db, e.result) else "")
 
 /// The size and the alignment in bytes of a type
 /// in C on the target: a number, a `Bool`, a
-/// `Char`, a `Ptr` or data with C's layout; (0,
-/// 1) for another.
+/// `Char`, a `Ptr`, data with C's layout or an
+/// `Array<T, N>` of these; (0, 1) for another.
 pub fn cSize(db: Db, t: Ty): (Int, Int) =
   match expand(db, t)
     YNamed(ref, _, _, _) =>
@@ -127,13 +189,16 @@ pub fn cSize(db: Db, t: Ty): (Int, Int) =
           "I64" | "U64" | "ISize" | "USize" | "F64" | "Ptr" => 8
           _ => 0
         if n > 0 then return (n, n)
+        if cArray(db, t) is Some((item, k)) then
+          let (size, align) = cSize(db, item)
+          return (size * k, align)
       if cLayoutRef(db, t) < 0 or holdsItself(db, ref, ref, 0) then
         return (0, 1)
       var end = 0
       var most = 1
       for (f, at) in cFields(db, ref)
         let (size, align) = cSize(db, f.ty)
-        end = at + size
+        end = end.larger(at + size)
         most = most.larger(align)
       (roundUp(end, most), most)
     _ => (0, 1)
@@ -146,7 +211,7 @@ fn holdsItself(db: Db, ref: Int, of: Int, depth: Int): Bool =
   if depth > 40 then return true
   for k in db.entries[ref].kids
     for f in db.entries[k].fields
-      let r = cLayoutRef(db, f.ty)
+      let r = cLayoutRef(db, innerItem(db, f.ty))
       if r == of or r >= 0 and holdsItself(db, r, of, depth + 1) then
         return true
   false
@@ -164,10 +229,10 @@ pub fn r38(db: !Db) =
         Positional(v) =>
           match v.kind
             EName(n) =>
-              if n.text != "C" then
+              if n.text != "C" and n.text != "CUnion" then
                 addMessage(!db, u.file, v.range.start, "R38", "the layout "
-                  + "{q(n.text)} is not known: the one there is, is "
-                  + "`@layout(C)`")
+                  + "{q(n.text)} is not known: there are `@layout(C)` and "
+                  + "`@layout(CUnion)`")
             _ => ()
         _ => ()
     layoutShape(!db, u.entry, e, u.at)
@@ -180,7 +245,11 @@ fn layoutShape(db: !Db, id: Int, e: Entry, at: Int) =
   if not e.tvars.isEmpty then
     addMessage(!db, e.file, e.at, "R38", "{q(e.name)} has type parameters, and a "
       + "struct of C has none")
-  if e.kind > 0 then
+  // an array in it makes it unique, which is well
+  let held = not e.kids.isEmpty and db.entries[e.kids[0]].fields.any(f =>
+    isNamedOfCore(db, f.ty, ["Array"]) or isCLayout(db, f.ty)
+      and kindOfTy(db, f.ty, true) == 1)
+  if e.kind > 1 or e.kind == 1 and not held then
     addMessage(!db, e.file, e.at, "R38", "{q(e.name)} is not plain data: a value "
       + "read from C's layout is a copy, which a `unique` or `resource` "
       + "type has none of")
@@ -195,18 +264,9 @@ fn layoutShape(db: !Db, id: Int, e: Entry, at: Int) =
       + "size in C: hold a `Ptr<{e.name}>`")
     return
   for f in db.entries[e.kids[0]].fields
-    if crosses(db, f.ty) or isCLayout(db, f.ty) then continue
-    let said = tyText(db, f.ty, false)
-    if said.contains("?") then continue
-    let more = match expand(db, f.ty)
-      YNamed(ref, _, _, _) =>
-        if ref >= 0 and db.entries[ref].what == WData
-            and db.entries[ref].module != 0
-            then "; mark {q(said)} `@layout(C)` too" else ""
-      _ => ""
-    addMessage(!db, e.file, f.at, "R38", "the field {q(f.name)} is of type "
-      + "{q(said)}, which C's layout does not have: a field is a number, a "
-      + "`Bool`, a `Ptr<T>` or a type marked `@layout(C)`" + more)
+    let why = fieldWhy(db, f)
+    if why != "" then addMessage(!db, e.file, f.at, "R38", why)
+  if isUnionRef(db, id) then unionShape(!db, e)
 
 // ---- R40 ----
 
@@ -241,7 +301,7 @@ let itemFns: List<Str> = ["load", "store", "offset", "sizeOf", "alignOf"]
 
 /// B49: what a `Ptr` reads, writes and steps over
 /// has a size: a number, a `Bool`, a `Char`, a
-/// `Ptr` or data with C's layout.
+/// `Ptr`, data with C's layout or an array of these.
 pub fn itemWhy(db: Db, name: Str, t: Ty): Str =
   let what = match name
     "load" => "`load` reads"

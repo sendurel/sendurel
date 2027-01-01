@@ -206,6 +206,32 @@ for x in cs
     both(x, y)   // error: may be one
 ```
 
+**A call is given places.** A place is a variable with the fields and indexes after it: `s`, `s.order`, `s.rows[i].x`. Two places are apart when they are in two variables, or when their ways part at a field before any index. `s.order` and `s.act` are apart. `s.rows[i]` and `s.rows[j]` are not, since `i` may be `j`, and nor are two fields behind them. A place and a part of it are not apart.
+
+- What a call holds, lent or in-out, is used by nothing else of the same call: no other argument, no lambda or block given to it, and not the function that is called, when that is a local one.
+- Places that are apart do not meet. A lambda, a block or a local function of the call may read and change the fields that the call does not hold.
+- A use of the whole variable is a use of every place in it: `total(s)`, `s == t`, `match s`.
+
+```
+// the call changes `s.order`,
+// the lambda reads `s.act`
+upBy(!s.order, v,
+  (x, y) => s.act[x] > s.act[y])
+
+// a count beside a list that changes
+each(!s.items, x => s.seen += 1)
+
+// lent one object, uses another
+drain(&s.a, 3, x => x + s.b.next())
+
+upBy(!s.order, v,
+  (x, y) => s.order.size > x)
+// error: the same field
+
+each(!s.order, x => print(total(s)))
+// error: the whole record
+```
+
 **`&` on a plain value** is allowed. It only passes the value.
 
 **What lends without `&`.**
@@ -220,6 +246,7 @@ for x in cs
 
 - Reading a plain field copies the field. The value stays owned.
 - Moving a part that is not plain moves the whole binding, and the other parts are dropped.
+- Core's `swap(!a, !b)` and `exchange(!a, new)` change a part and leave the whole where it is. `exchange` gives the value the place had.
 - A pattern that binds the parts takes them all at once: `let Route(path, h) = r`.
 - An element leaves a collection by an operation that removes it, as `pop` does.
 - A collection lends one element to a block with `read`, the name `Shared` uses. The block gets the element as a borrow, as the block of `Shared.read` gets the contents, and the element stays where it is. A missing index or key is the exit `none`.
@@ -242,7 +269,7 @@ let xs = drain(&c, 3)  // lend
 let y  = c.next()      // still mine
 ```
 
-A borrow is second-class. It can be lent on to another call, and nothing more. It is not moved to another name or to a parameter that takes it over, stored, returned, or given as the value of an exit. A kept function, an object and a spawned block cannot capture it. That removes the need for lifetime annotations.
+A borrow is second-class. It can be lent on to another call and bound with `let`, and nothing more. It is not moved to another name or to a parameter that takes it over, stored, returned, or given as the value of an exit. A kept function, an object and a spawned block cannot capture it. That removes the need for lifetime annotations.
 
 ```
 fn grab(c: &Counter): Counter =
@@ -250,30 +277,117 @@ fn grab(c: &Counter): Counter =
       // is not returned
 ```
 
+**A borrow may have a name.** `let c = &place` gives the place a second name. The place is a variable, or a field or an item of one.
+
+```
+let c = &s.child
+c.next()
+c.next()
+```
+
+- The name is a borrow like any other. It is lent on, and it is not moved, stored, returned or captured by a kept function.
+- The name holds its place until it is used for the last time. Till then the place gets no new value, does not move and is not passed in-out, by its own name or as a part of what holds it. Nor does a part of the place.
+- The places apart from it stay free: `s.n += 1`.
+- A call is not given the place and the name together, as it is not given one value twice.
+- After the last use the place is free again. A use far below can turn an earlier line into an error, so the message names both lines. The other arms of an `if` or a `match` are not on the way, nor is what follows a `return`. A use in a loop counts for the next round.
+- Only `let` names a borrow. A `var` does not.
+
+```
+let c = &s.child
+s.child = counter(0)
+// error: `c` is used below
+c.next()
+s.child = counter(0)   // fine: `c` is done
+```
+
 A borrow fills no type variable either: `List<&Counter>` is an error. Nor is it the type of a result: `fn first(cs: &List<Counter>): &Counter` is an error. The one exception is `split` of core, whose two slices do not overlap. An alias does not hide a borrow: a name for `&Counter` or for a function type without `keep` counts as the type itself.
 
-**Slices.** A slice is a borrowed view of part of an array: a pointer and a length, with no copy. It follows the borrowing rules, so it cannot be stored or outlive the call.
+**Slices.** A slice is a borrowed view of part of an array: a pointer and a length, with no copy. It follows the borrowing rules, so it cannot be stored or outlive the call. There are two kinds. `&[T]` reads. `![T]` reads and stores.
 
 ```
 fn checksum(bytes: &[U8]): U32 = ...
+fn sort(xs: ![Int]) = ...
 
 let header = &buf[0..16]
 let body   = &buf[16..]
 checksum(body)
+sort(!nums[..n])
 
-let (left, right) = buf.split(at: mid)
+let (left, right) = nums.split(at: mid)
 par
-  sort(left)
-  sort(right)
+  sort(!left)
+  sort(!right)
 ```
 
-`split` lends two views that do not overlap, so both halves can be changed in parallel safely.
+- `&a[lo..hi]` is a slice that reads, and `!a[lo..hi]` one that stores. The items of a `![T]` are changed in place, and its size is fixed.
+- The call says which. An argument for a `![T]` repeats the mark, as an in-out argument does: `sort(!buf[..n])`. So a change to a buffer shows where it happens. A call with no mark there is a compile error.
+- A whole array follows: `&a` fits a `&[T]`, and `!a` a `![T]`.
+- `![T]` is always the slice. A list that is passed in-out is written `!List<T>`.
+- A store through a `&[T]` is a compile error, and so is a `!` before one. A `![T]` passes where a `&[T]` is expected, and never the other way.
+- A slice lends on. `&w[a..b]` reads a part of `w`, and `!w[a..b]` passes a part of a `![T]` on.
+- A name holds either kind: `let key = &s.keys[..]` reads, and `let win = !s.window[..]` stores, as in `win[0] = key[0]`.
+- In a dot call the receiver goes to a `![T]` with no mark, as it does to an in-out parameter: `buf.fill(0)` and `buf[2..4].fill(1)`.
 
-- An array can be changed through a slice of it, so a slice counts as the array it views, also when its items are plain. Two slices of one array, or a slice and its array, are not used in two branches. The halves of one `split` are the exception, where a pattern binds them: `let (left, right) = ...`.
-- A slice is taken from an array. A list or `Bytes` does not pass where a slice is expected: `b.toArray` copies the bytes into an array, and `let a: Array<T> = [..xs]` the items of a list.
-- One slice is not lent twice in one call. `copyFrom` of core takes two slices that overlap.
+```
+fn clear(xs: &[U8]) =
+  xs[0] = 0
+// error: `xs` only reads
+
+sort(nums[..n])
+// error: the call repeats the mark
+```
+
+**A list lends as a slice that reads.** A function over a `&[T]` then has one body for a list and an array.
+
+```
+fn dot(a: &[Float], b: &[Float]): Float =
+  ...
+
+let xs = [1.0, 2.0, 3.0]
+let m = Array<Float>(2, fill: 2.0)
+
+dot(&xs, &xs)        // two lists
+dot(&xs[1..], &m)    // a list, an array
+```
+
+- `&xs` of a `List<T>` fits a `&[T]`, and `&xs[a..b]` is a `&[T]` of that part. Nothing is copied.
+- `&xs[a..b]` is a slice and `xs[a..b]` is a list, a value of its own. So `&xs[a..b]` does not pass where a `&List<T>` is expected: drop the `&` there. `toList` copies a slice into a list.
+- `&xs` where a list or a type variable is expected stays the list. It is a slice only where a slice is expected.
+- A function of the list, or of an interface that a list has, is found first: `xs.size` is the size of the list. One over a `&[T]` is called for a list only when no other has the name.
+- A part with a name holds the list as it holds an array: `let part = &xs[1..]`, and till the last use of `part` the list gets no new value and no item is stored into it.
+- A list holds a word for each item, and an array holds small numbers packed. So a list of `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `F32`, `Bool` or `Char` does not lend as a slice. Nor does a list of a number type of C that is as small on any system, such as `CInt` and `CLong`, of data marked `@layout(C)`, or of a type variable, which may be any of these. `let a: Array<T> = [..xs]` copies its items into an array.
+- A list does not lend as a `![T]`. A slice that stores is taken from an array.
+- `Bytes` does not pass where a slice is expected: `b.toArray` copies the bytes into an array.
+
+**Slices side by side.**
+
+- Any number of `&[T]` of plain items view one array at a time. They may overlap, go into one call, and each into a branch of a `par`.
+- A `![T]` has its part alone. An array is changed through it, so it counts as the array it views: a `![T]` and another slice of the same array, or its array, are not used in two branches, and not given to one call.
+- Two parts of one array do go into one call when their bounds show that they are apart, as they are written. The end of one part and the start of the other are the same number, the same `let` name or parameter, or that name with numbers added. Nothing is worked out, so `!a[i..j]` beside `!a[m..n]` is refused also where `j <= m` holds. `split` gives two parts with names.
+- The halves of one `split` are both `![T]`, and they do not overlap, where a pattern binds them: `let (left, right) = ...`. Each may go to its own branch.
+- A slice of items that are not plain lends objects, and an object is changed through a lend. So a `&[T]` of such items counts as a `![T]` for what may stand beside it.
+- One slice is not lent twice in one call, unless both parameters are `&[T]` of plain items. `copyFrom` of core takes two slices that overlap.
 - A slice is a borrow like any other: no kept function, object or task captures it, and it fills no type variable, as in `[&buf[0..2]]`. The functions of core over a `Seq` do take one, such as `map` and `sum`.
-- It is the one borrow that is bound to a name. `let x = &c`, where `c` is not plain, is an error: write `&c` where the call is.
+- A slice with a name holds its array until the name is used for the last time, as every borrow with a name does. Till then the array gets no new value, does not move and is not passed in-out, by its own name or as a part of what holds it: the slice would view an array that the place no longer has. No item is stored into the array either, and no `![T]` is made of it: a store goes through a slice that stores. The other fields stay free. After the last use the place is free again.
+
+```
+copyFrom(!a[0..4], &a[8..12])
+add(!a[..k], &a[k..])    // `k` is a `let`
+add(!a[0..4], &a[2..6])
+// error: the bounds do not keep them apart
+```
+
+```
+var s = S(Array<Float>(3, fill: 0.5), 0)
+let act = !s.act[0..]
+s.n = 4            // another field
+act[1] = 2.0       // an item, by the slice
+s.act = grown(act)
+// error: `act` is used below
+print(act[0])
+s.act = other      // fine: `act` is done
+```
+
 
 **In-out arguments.** A parameter marked `!` is passed in and handed back. The call site repeats the mark, so a change to a variable is always visible where it happens.
 
@@ -311,9 +425,11 @@ let x = pop(!todo)
 - A compound assignment follows the same rule. In `p.pos += lex(!p)` the call runs first, and `+=` then reads `p.pos` as the call left it.
 - An index of the place runs after the right side, and once. In `xs[next(!i)] += read()`, `read` runs first, then `next` a single time.
 - Another argument of the same call may read the variable, as in `f(!x, g(x))`. All arguments are worked out before the call starts, so `g` gets the value from before the change.
-- The variable cannot be passed in-out twice in one call, lent to another parameter, or used by a lambda or a block of the same call. Two places inside one variable may both be passed, as in `swap(!xs[0], !xs[2])`.
-- Two different fields of one record count as two values. A call may change one and be lent the other, as in `up(!s.order, &s.act[0..])`, also where a name stands for the slice: `let act = &s.act[0..]` and then `up(!s.order, act)`. Two items of one list, and two slices of one array, do not count so. A lambda of the call that uses `s` is still refused.
-- The function that is called may not use the variable by its own name, as a local function could: it would have two names for one variable. A number, a `Bool` or a `Char` may be used there.
+- A place cannot be passed in-out twice in one call, lent to another parameter, or used by a lambda or a block of the same call. Nor can a list together with one of its items: `swap(!s.a, !s.a)` is a compile error.
+- Two items of one collection may both be passed, as in `swap(!xs[i], !xs[j])`. The indexes are compared before the call. When they are equal and the item is not plain, the call is a `bug`: both parameters would own one item. A plain item may be passed twice: both parameters are then one place, and each sees what the other stores. An index that is no literal and no name of a `let` runs before the other arguments then.
+- The call compares numbers, text, a `Bool` and a `Char`. Two items that are not plain, under keys of another type, are a compile error in one call.
+- Two different fields of one record are two places. A call may change one and be lent the other, as in `up(!s.order, &s.act[0..])`, also where a name stands for the slice: `let act = &s.act[0..]` and then `up(!s.order, act)`. A lambda of the call may use the other fields too. Two items of one list, and two slices of one array, do not count so.
+- The function that is called may not use the place by its own name, as a local function could: it would have two names for one variable. It may use the other fields. A number, a `Bool` or a `Char` may be used there.
 - A clause of a `handle` around the call may read the variable while it runs. It sees it as the last finished change left it.
 - A change that does not finish leaves the variable as it was. In `a .= push(100 / i)`, a bug in the division leaves `a` with the items it had. So does a clause that does not resume.
 

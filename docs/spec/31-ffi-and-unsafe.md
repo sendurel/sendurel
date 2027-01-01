@@ -34,7 +34,7 @@ let b = unsafe p.offset(2).load()
 let c = unsafe crc32(0, a.ptr, 16)
 ```
 
-- These need it: a call of a foreign function, `a.ptr`, the functions `load`, `store`, `offset`, `cast` and `Ptr.at`, `Bytes.fromPtr` and `Str.fromCStr`. Without it the call is an error.
+- These need it: a call of a foreign function, a call through a `Ptr`, `bindLate`, `Kept.at`, `Kept.release`, `a.ptr`, the functions `load`, `store`, `offset`, `cast`, `field` and `Ptr.at`, `Bytes.fromPtr`, `Str.fromCStr`, and `Library.open` of `std/os`. Without it the call is an error.
 - One `unsafe` covers its whole operand: the call, its receiver and its arguments.
 - It is not a reserved word: it is the prefix only where an operand follows it on its line, and elsewhere it is a name.
 - `unsafe` needs a grant in the build manifest, and so does a function of an `extern`. The grants are the trace of foreign code through the tree of dependencies. [Packages](../toolchain/03-packages.md) has them.
@@ -55,7 +55,7 @@ let rc = unsafe sqlite3_open(path, !db)
 ```
 
 - **`lib "NAME"`** names the library. A package of kind `native` among the dependencies provides it. With no `lib`, the functions are those of the C library of the target. [Builds and targets](../toolchain/06-builds-and-targets.md) has the linking.
-- **What crosses:** numbers, `Bool`, `Ptr<T>`, and a `CStr` as a parameter. A `Bool` is one byte, 0 or 1. Any other type in a declaration is an error.
+- **What crosses:** numbers, `Bool`, `Ptr<T>`, data with C's layout, and a `CStr` as a parameter. A `Bool` is one byte, 0 or 1. Any other type in a declaration is an error.
 - **An out-parameter is in-out.** C gets the address of a raw word, and the word is copied back after the call. It is written as any in-out parameter, and passed with `!`.
 - **`@symbol("name")`** gives the C name when the Sendurel name differs, so a wrapper can keep the name its users expect. The name is written exactly, on Windows too: `@symbol("CreateFileW")`.
 - **A name that begins with `sndl_` is a function of the runtime.** Only the runtime and the packages of `std` may declare one. A C library with such a name needs a small wrapper in C.
@@ -119,6 +119,7 @@ if p.isNull then ...
 | `p.offset(n)` | The address `n` items of `T` on | yes |
 | `p.cast<U>()` | The same address as a `Ptr<U>` | yes |
 | `Ptr.at<T>(address)` | A pointer from a `USize` | yes |
+| `p.field(.name)` | The address of a field | yes |
 | `p.address` | The address as a `USize` | no |
 | `p.isNull` | Whether it is zero | no |
 | `nullPtr<T>()` | The zero pointer | no |
@@ -127,6 +128,7 @@ if p.isNull then ...
 - `T` is a number, a `Bool`, a `Char`, a pointer or a data type with C's layout, each of its own width.
 - **An array lives while its address is in use.** `unsafe a.ptr` gives the address of the first item of an array or a slice. The array then lives to the end of the scope of `a`, or until `a` gets another value, also when the code does not use `a` again. An array with no name lives to the end of the block. The address is not valid after that.
 - **C writes into a buffer through `a.ptr`.** There is no other way to lend an array to C.
+- **A list has no address.** `xs.ptr` of a list is an error, whatever it holds. Copy its items, as `let a: Array<T> = [..xs]`. A slice may be a part of a list, so a function that gives C the address of a `&[T]` lets C read there and not write.
 - **A `Bytes` is not lent to C.** `b.toArray` copies it into an array, as one block, and the array is lent. It needs no `unsafe`.
 
 ```
@@ -167,11 +169,101 @@ let now = unsafe t.load()
 print(now.sec)
 ```
 
-- A struct crosses by pointer. A foreign function that takes or returns one by value is an error.
-- The type has one record shape and no type parameters. A field is a number, a `Bool`, a `Ptr<T>` or another type with C's layout.
+- A struct crosses by pointer, or by value as below.
+- The type has one record shape and no type parameters. A field is a number, a `Bool`, a `Ptr<T>`, another type with C's layout or an array of these.
 - In Sendurel it is an ordinary value. `unsafe p.load()` reads every field from C's layout, and `unsafe p.store(v)` writes them.
 - `sizeOf<T>()` and `alignOf<T>()` give the size and the alignment in bytes.
 - The bytes of an array start at a multiple of 8, which is enough for every field type.
+
+### An array in a struct
+
+A field `items: Array<T, 16>` is C's `T items[16]`, whose items are inside the struct.
+
+```
+@layout(C)
+data Gamepad = (
+  connected: Bool,
+  buttons: Array<U8, 15>,
+  axes: Array<F32, 6>,
+)
+
+let pad = unsafe p.load()
+print(pad.axes[0])
+```
+
+- The number of items is written out and at least 1. `Array<Array<F32, 4>, 2>` is C's `float m[2][4]`.
+- `load` copies the items into an array of their own, and `store` writes them back.
+- An array is unique, so a type that holds one is too: `store` and a call by value to C take the value over.
+
+### The address of a field
+
+`p.field(.name)` is the address of one field, so that a program reads or writes it alone.
+
+```
+let axes = unsafe p.field(.axes)
+let first = unsafe axes.cast<F32>()
+print(unsafe first.offset(2).load())
+unsafe p.field(.connected).store(true)
+```
+
+- The names are written out, and a path goes into an inner struct: `p.field(.center.x)`. A stored `KeyPath` is refused.
+- The address of an item is that of the array, with `cast` and `offset`.
+
+### Unions
+
+A data type marked `@layout(CUnion)` is a C union: its members are in the same bytes.
+
+```
+@layout(C)
+data Key = (kind: U32, code: CInt)
+@layout(C)
+data Motion = (kind: U32, x: F32,
+               y: F32)
+
+@layout(CUnion)
+data Event = (kind: U32, key: Key,
+  motion: Motion, room: Array<U8, 128>)
+
+let e = unsafe p.load()
+if e.kind == 768 then print(e.key.code)
+unsafe p.store(
+  Event(key: Key(kind: 768, code: 27)))
+```
+
+- A union is built from one member, by its name. The bytes that the member does not fill are zero.
+- `e.key` reads the bytes as that member. Nothing says which member C wrote, so the program finds it out, as C does. It needs no `unsafe`: any bytes are a value of each member.
+- So no member is or holds a `Bool`, whose byte would have to be 0 or 1. Use a `U8`.
+- A member is not changed alone, by assignment, by `with`, by `!` or by a key path. A program builds the union anew, or writes to `p.field(.key)`.
+- A union has no pattern, no defaults, and derives nothing.
+- A union, and a struct that holds one, crosses by pointer only.
+
+### A struct by value
+
+A type with C's layout is a parameter or a result as a number is, in a foreign function, in one of `export "C"`, and in the function type of a `Ptr`.
+
+```
+@layout(C)
+data Vector2 = (x: F32, y: F32)
+@layout(C)
+data Color = (r: U8, g: U8,
+              b: U8, a: U8)
+
+extern "C" lib "raylib"
+  @symbol("DrawCircleV")
+  fn circle(center: Vector2,
+            radius: F32, color: Color)
+  @symbol("GetMousePosition")
+  fn mouse(): Vector2
+
+unsafe circle(unsafe mouse(), 8.0,
+  Color(255, 128, 0, 255))
+```
+
+- The compiler puts each part where C takes it on the target: in registers, on the stack, or in a copy whose address is passed. The source says nothing of it.
+- C gets a copy. A struct that C writes is a `Ptr<T>`, and never an in-out parameter.
+- An argument after `...` is never a struct.
+- A struct by value has at most 1,024 bytes. A larger one crosses by pointer.
+- On `windows-arm64`, a struct of 9 to 16 bytes that comes after seven words, in a function with `...`, goes half in a register and half on the stack, as the convention says. A function compiled by MSVC or clang does not read it there. Pass such a struct by pointer.
 
 ## Variadic functions
 
@@ -190,6 +282,56 @@ let n = unsafe snprintf(to, 200,
 - C's rule for them holds: a whole number narrower than `CInt` is widened to it, and an `F32` to a `Float`.
 - A literal there is an `Int` or a `Float`. Where C reads another width, give a value of that type.
 - A declaration with fixed parameters for such a function is wrong on some targets, so `...` is always written.
+
+## A function found at run time
+
+Some functions of C are known only when the program runs: a library gives their addresses, or a struct holds them. There are two ways to call one.
+
+`Library.open` of [os](../../std/os/README.md) loads a library by its name, and `find` gives the address of a function in it.
+
+**A pointer is called.** A `Ptr` of a function type is called as a function is, inside `unsafe`.
+
+```
+let abs = unsafe find("abs")
+  .cast<(CInt) -> CInt>()
+let n = unsafe abs(-5)
+
+@layout(C)
+data Api = (
+  size: CInt,
+  log: Ptr<(CStr) -> CInt>,
+)
+let api = unsafe p.load()
+let _ = unsafe api.log("started")
+```
+
+- The type has what a declaration has: numbers, `Bool`, `Ptr<T>`, `CStr` parameters, and `...` as the last parameter. `CStr` and `...` stand only in a function type written directly in `Ptr<...>` or `cast<...>`.
+- It has no in-out parameter: take a `Ptr<T>`. It has no exits and no `needs`.
+- The type is what the program says it is. Nothing checks it against the function at the address.
+- A call through a null pointer is a `bug`. No other address is checked.
+- Such a call is never `blocking`, and gives no `@lastError`. A `late` block has both.
+
+**A `late` block is filled at run time.** It declares its functions as any `extern` does, and `late "NAME"` in the place of `lib` says that the program finds them.
+
+```
+extern "C" late "gl"
+  fn glClear(mask: CUInt)
+  fn glGetString(name: CUInt): Ptr<U8>
+
+let missing = unsafe bindLate("gl",
+  name => unsafe getProc(name))
+for name in missing
+  print("no function {name}")
+unsafe glClear(0x4000)
+```
+
+- `bindLate` asks its function for the address of each function of the table, by its name in C. It gives the names that came back null.
+- All that a declaration may have holds here: `CStr`, in-out parameters, `...`, `@symbol`, `@lastError` and `blocking`.
+- A call of a function that was not found, or before `bindLate` ran, is a `bug` that names the function.
+- The name of the table is a literal, of letters, digits, `_`, `-` and `.`. Several blocks may name one table.
+- A table belongs to its package, and is one for the process. `bindLate` of another package does not see it. A second `bindLate` asks for each function again.
+- Fill a table before other threads call its functions.
+- Nothing is linked for a `late` block, and it needs no package of kind `native`.
 
 ## Functions that C calls
 
@@ -210,14 +352,44 @@ unsafe qsort(xs.ptr, 5, 4, byValue)
 ```
 
 - The name of an `export "C"` function, used as a value, is its address: a `Ptr` of its function type.
-- It captures nothing. Its state travels in the pointer that the C function takes and passes back.
+- It captures nothing. Its state travels in the pointer that the C function takes and passes back, as a `Kept` below.
 - Its parameters and result are types that cross, with no `CStr`, no out-parameter and no `...`.
-- It is also an ordinary function, and Sendurel code may call it. A `Ptr` of a function type cannot be called from Sendurel.
+- It is also an ordinary function, and Sendurel code may call it.
 - Two exported functions of one C name in a program are an error, and so is the name `main`. So is the name of a function that the runtime calls, such as `write`: `@symbol` gives the function another name in C.
-- `export "C"` stands before one function. It takes no `lib` and no `blocking`, which are for an `extern`. A function of an `extern` has no body, and every other function has one, but below `@builtin`.
+- `export "C"` stands before one function. It takes no `lib`, no `late` and no `blocking`, which are for an `extern`. A function of an `extern` has no body, and every other function has one, but below `@builtin`.
 - A dependency with an `export "C"` needs the grant `native`, as one with an `extern` does.
 - Four limits hold inside it, because a continuation cannot be captured across a foreign frame and nothing can unwind one: no exit leaves it, no effect leaves it unhandled, it cannot suspend, and a `bug` in it ends the process. So its signature has no exits and no `needs`.
-- C calls it on the thread that made the foreign call. A call on a thread that C started ends the process with a message.
+- C may call it on any thread: the one that made the foreign call, or one that C started. It is written the same.
+
+### A value kept for C
+
+Many functions of C take a pointer beside the function, and pass it back at each call. `Kept` makes such a pointer from any plain value, so a closure travels as well.
+
+```
+extern "C"
+  fn onEvent(f: Ptr<(Ptr<U8>, CInt) -> ()>,
+             user: Ptr<U8>)
+
+export "C" fn event(user: Ptr<U8>,
+                    code: CInt) =
+  let f = unsafe Kept.at<Int -> ()>(user)
+  f(code.toInt)
+
+let k = Kept<keep Int -> ()>(n => print(n))
+unsafe onEvent(event, k.ptr)
+```
+
+- `Kept(v)` keeps `v` alive, and `k.ptr` is the word for C. `k.release()` lets the value go, and so does `Kept.release(p)` with the word, for a function that C calls when it is done.
+- `Kept.at<T>(p)` gives the value. `T` is the type that was kept.
+- The word is no address. A word that was released, one that `Kept` did not give, and another type than the one kept are each a `bug` with a message.
+- The type is written out where the value is kept and where it is read. It is no type parameter.
+- `Kept.at` and `Kept.release` need `unsafe`.
+- The value may be read on any thread. To read it takes no lock.
+- One function of `export "C"` serves every closure of its type.
+- A value that is never released lives until the program ends.
+- While a value is kept, a program whose tasks all wait goes on waiting: C may call a function that wakes one.
+
+Where C passes no pointer back, the function has only what a module holds.
 
 ## Tasks and threads
 
@@ -225,12 +397,13 @@ unsafe qsort(xs.ptr, 5, 4, byValue)
 - **`blocking`** after `extern "C"` marks the calls that may take long: a read, a wait, a query. The scheduler may then run the thread's other tasks elsewhere. A call that is not marked and takes long stalls the tasks of one thread, and nothing else. `background` of `std/sync` around such a call gives it a thread of its own.
 - **C runs on the system stack of its thread,** not on the small stack of a task. A call from a task switches to it and back.
 - **A function that C calls may run tasks of its own.** It gives itself `Async` with a provider, and those tasks end before it returns. The other tasks of its thread wait meanwhile, as they do for the foreign call around it.
-- **On the main thread, beside a `threadPool`, it may not wait.** While other threads run tasks, a wait or a task in a function that C called on the main thread is a `bug`. On a thread of the pool it is allowed.
-- **It may not be the first to start a `threadPool` on the main thread.** That is a `bug` too: start the pool before the call of C.
+- **On a thread that C started, it may do the same.** The runtime sets the thread up at its first such call, which takes longer than a later one. On Linux and macOS the thread no longer gets the signals that the runtime handles, such as Ctrl+C: another thread does.
+- **The process ends with `main`,** also while C calls a function on another thread. That function is cut off, and its cleanups do not run.
+- **A function on a sound thread, or another that must be on time,** should take no memory and not wait. Nothing checks that.
 
 ```
 extern "C" blocking
   fn sleep(seconds: CUInt): CUInt
 ```
 
-Not in version 0.1: a call of a C function through a pointer found at run time; a struct by value, a union, a bit field and a fixed array inside a struct; a closure as a callback, and a callback on a thread that C started; loading a library by name at run time.
+Not in the language: a bit field in a struct.

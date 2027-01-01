@@ -12,17 +12,18 @@ What each version after 0.1 is planned to bring, in short. These are plans and n
 
 The public release. Many of these build on each other, so they come as one version. An item that proves too hard, or matters less than it seemed, can move to a later one.
 
-- **Packages:** published packages as archives with their source, then the registry with `publish` and signatures. Native packages that carry a shared library, `remove` and `update` for dependencies, a toolchain manager.
+Built already, and on `main`: single-file programs, published packages as archives with their source, native packages that carry a library, every version of Semantic Versioning in a manifest, `@specialize`, a chain of `map` and `filter` as one loop, signatures, key agreement and passwords in `std/crypto`, Zstandard read, and an interpreter that starts sooner and takes fewer steps for a line.
+
+- **Packages:** a published package fetched from a web address, then the registry with `publish` and signatures. `remove` and `update` for dependencies, a toolchain manager.
 - **Repairs:** each gap of [Known gaps](known-gaps.md) that names no version.
 - **Documentation:** `sndl doc`, a check that compares the public signatures of two releases, and a page that explains the confusing messages of the compiler.
 - **Editors:** a language server, debug information for native debuggers, a debugger over the interpreter and then one with values and types, plugins.
 - **The language:** a slice lent for reading only, background services, an interface for a number, a channel that carries a unique value, a resource handed to a task, the rest of foreign code, quoted code (`Code<F>`), inline `asm`, vector types, and compile-time code that adds a file of source.
-- **The network:** sockets, DNS, HTTP and TLS 1.3. It builds on native packages and on the signatures of `std/crypto`.
-- **The library:** watching a directory, Zstandard, fonts, signatures and key agreement in `std/crypto`, record and replay of an effect's calls in tests, and the functions that the reviews of each package found missing.
-- **Speed:** a compiler and a test runner on several threads, `for` over a list as a plain loop, small records of numbers held in line, generic code specialized per type, fewer counts of values, and the loops of the library nearer to plain C.
-- **Single-file programs:** a file with no `main` and no manifest. Its lines are the body of the program, its declarations stand beside them, and `//:` lines at the top hold what a manifest would say. `sndl file.sndl` runs it.
+- **The network:** sockets, DNS, HTTP and TLS 1.3. `std/net` and `std/http` have addresses, URIs and headers so far.
+- **The library:** watching a directory, writing Zstandard, fonts, record and replay of an effect's calls in tests, and the functions that the reviews of each package found missing.
+- **Speed:** a compiler and a test runner on several threads, a `for` over a generator as a plain loop, small records of numbers held in line, the generic functions of core specialized per type, fewer counts of values, and the loops of the library nearer to plain C.
 - **Programs of other kinds:** `service`, `window` and `c-library`. A service builds on background services.
-- **The interpreter:** core is stored in checked form, so a program starts without core being parsed and checked again, and small repairs make each line cheaper.
+- **The interpreter:** core is loaded in checked form and no longer read from its text, so a program starts sooner.
 - **A sandbox** from the effects of `main`, Linux first.
 - `bench`.
 

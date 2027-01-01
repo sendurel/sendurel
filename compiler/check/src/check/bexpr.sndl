@@ -89,12 +89,15 @@ fn exprInner(bx: BX, ev: !Env, e: Expr, want: Want): CExpr =
       dotCallB(bx, !ev, e, want)
     EDot(dotAt, recv, name, targs, targsAt) =>
       if opFormB(bx, !ev, e, want) is Some(o) then return o
-      dotCallB(bx, !ev, e, want)
+      let c = dotCallB(bx, !ev, e, want)
+      uSteps(!ev, e, c)
+      c
     EIndex(at, recv, index) =>
       let c = indexB(bx, !ev, r, recv, index, want)
       // an index lends the collection
       uKeep(!ev, recv, 1)
       uKeep(!ev, index, 1)
+      uSteps(!ev, e, c)
       c
     EUpdate(at, recv, what) => updateB(bx, !ev, r, recv, what, want)
     EFieldSets(sets) =>
@@ -135,8 +138,10 @@ fn exprInner(bx: BX, ev: !Env, e: Expr, want: Want): CExpr =
     EIs(at, x, pat) =>
       let mark = scopeMark(ev)
       let c = exprB(bx, !ev, x, Found)
+      let lam = ev.xr.lastLam
       let u0 = uCount(ev)
       let p = bindPat(bx, !ev, pat, c.ty, false)
+      captureIs(bx, !ev, c, lam, pat)
       uPattern(!ev, x, u0, r.start)
       leaveScope(!ev, mark)
       node(r, simple(bx, !ev, r, bx.boolTy, want), KIs(c, p))
@@ -737,7 +742,7 @@ pub fn listElemOf(bx: BX, ev: Env, t: Ty): Option<Ty> =
       let e = bx.db.entries[ref]
       let ok = (ref == bx.listRef or e.name == "Array") and e.module == 0
       if ok and not args.isEmpty then Some(args[0]) else None
-    YSlice(inner) => Some(inner)
+    YSlice(inner, _) => Some(inner)
     _ => None
 
 fn listB(bx: BX, ev: !Env, r: Range, items: List<Expr>, want: Want)
@@ -1192,10 +1197,13 @@ fn unaryB(bx: BX, ev: !Env, r: Range, op: Str, operand: Expr,
         return litNode(bx, !ev, r, floatLit(bx, !ev, r, want), "-" + text,
           "FloatLiteral")
       _ => ()
+  if op == "&" or op == "!" then
+    if sliceB(bx, !ev, r, op, operand, want) is Some(c) then return c
   if op == "&" or op == "!" or op == ".." then
     let c = exprB(bx, !ev, operand, want)
     if op == "!" then
-      uChange(!ev, operand)
+      noStore(bx, !ev, c, r.start)
+      uChange(!ev, operand, mark: true)
       uMark(!ev, r.start, isPlace(bx, ev, c), c.ty)
     return node(r, c.ty, KOp(op, [if op == "!" then lentItem(bx, !ev, c)
       else c]))
@@ -1214,14 +1222,138 @@ fn unaryB(bx: BX, ev: !Env, r: Range, op: Str, operand: Expr,
     return CExpr(r, YHole, KOp(op, [c]), givens: [g])
   CExpr(r, fitW(bx, !ev, out, want, r.start), KOp(op, [c]), givens: [g])
 
+// `&a[lo..hi]` and `&s` of a slice read, `!a[lo..hi]`
+// and `!s` store, and `!a` is the whole array where a
+// slice that stores is expected. None for another
+// operand, which is then not read here.
+fn sliceB(bx: BX, ev: !Env, r: Range, op: Str, operand: Expr,
+          want: Want): Option<CExpr> =
+  let wantStore = match want
+    Checked(w) => storeSlice(ev, w)
+    _ => false
+  // what the operand is, read with no messages
+  var probe = ev
+  let pt = headOfTy(probe, exprB(bx, !probe, operand, Found).ty)
+  let slice = pt is YSlice(_, _)
+  let array = holdsItems(bx, ev, pt) and not slice
+  // `&xs[a..b]` of a list: a slice that reads, and
+  // no list of its own
+  if op == "&" and listPart(operand) then
+    if lentItems(bx, ev, pt) is Some(item) then
+      let c = exprB(bx, !ev, operand, Found)
+      return Some(node(r, fitW(bx, !ev, YSlice(item, false), want, r.start),
+        KOp("&", [c])))
+  if not slice and not (op == "!" and wantStore and array) then return None
+  // the operand reads, whatever is expected
+  let w2: Want = match want
+    Checked(w) =>
+      match headOfTy(ev, w)
+        YSlice(i, _) => Checked(YSlice(i, false))
+        _ => Found
+    _ => Found
+  let c = exprB(bx, !ev, operand, if array then Found else w2)
+  if op == "&" then
+    let t = match headOfTy(ev, c.ty)
+      YSlice(i, _) => YSlice(i, false)
+      other => other
+    return Some(node(r, fitW(bx, !ev, t, want, r.start), KOp("&", [c])))
+  if not storable(bx, ev, c) then
+    bmsg(!ev, r.start, "B61", "this slice only reads, and `!` makes one "
+      + "that stores: take it from an array, or from a slice that is "
+      + "written `![T]`")
+  // the part is changed through the slice
+  if not rootIsSlice(ev, operand) then uChange(!ev, operand, mark: true)
+  if array then
+    return Some(node(r, fitW(bx, !ev, c.ty, want, r.start), KOp("&", [c])))
+  let t = match headOfTy(ev, c.ty)
+    YSlice(i, _) => YSlice(i, true)
+    other => other
+  Some(node(r, fitW(bx, !ev, t, want, r.start), KOp("&", [c])))
+
+// Whether an operand is a part of a value, as
+// `xs[a..b]`.
+fn listPart(e: Expr): Bool =
+  match e.kind
+    EParen(x) => listPart(x)
+    EIndex(_, _, index) => index.kind is ERange(_, _, _, _, _)
+    _ => false
+
+/// The type of the items of a list that lends as a
+/// slice. A list holds a word for each item, so
+/// one of small numbers does not lend: an array of
+/// them holds them packed, and foreign code reads
+/// them so. Nor does one of data with C's layout, or
+/// of a type variable, which may be a small number.
+pub fn lentItems(bx: BX, ev: Env, t: Ty): Option<Ty> =
+  match expand(bx.db, stripMarks(headOfTy(ev, t)))
+    YNamed(ref, args, _, _) =>
+      if ref != bx.listRef or args.size != 1 then return None
+      match expand(bx.db, stripMarks(headOfTy(ev, args[0])))
+        YNamed(r2, _, _, _) =>
+          let e = bx.db.entries[r2]
+          // C's `long` is small on Windows, so it is
+          // small here on any system
+          if e.module == 0 and ["I8", "U8", "I16", "U16", "I32", "U32", "F32",
+              "Bool", "Char"].has(sizedOf(e.name, "Windows")) then
+            return None
+          if e.what == WData and e.annots.has("layout") then return None
+          Some(args[0])
+        YVar(n, _) => if isSlotName(n) then Some(args[0]) else None
+        _ => Some(args[0])
+    _ => None
+
+/// Whether items are stored through what `c` gives:
+/// an array, a slice that stores, or a part of one.
+pub fn storable(bx: BX, ev: Env, c: CExpr): Bool =
+  if storeSlice(ev, c.ty) then return true
+  match c.kind
+    KIndex(recv, _) => storable(bx, ev, recv)
+    KOp(_, _) => false
+    _ => holdsItems(bx, ev, c.ty) and not (headOfTy(ev, c.ty) is YSlice(_, _))
+
+/// Whether a place starts at the name of a slice: a
+/// change through it is one of the array it views, and
+/// not of the name.
+pub fn rootIsSlice(ev: Env, e: Expr): Bool =
+  match findLocal(ev, uRootName(e))
+    Some(l) => headOfTy(ev, l.ty) is YSlice(_, _)
+    None => false
+
+/// Whether a type is `![T]`.
+pub fn storeSlice(ev: Env, t: Ty): Bool =
+  match headOfTy(ev, t)
+    YSlice(_, st) => st
+    _ => false
+
+/// Whether the place `c` stores an item through a
+/// slice that reads: the first collection on the way
+/// back from the item is one.
+pub fn readsOnlyPlace(bx: BX, ev: Env, c: CExpr): Bool =
+  match c.kind
+    KIndex(recv, _) =>
+      match headOfTy(ev, recv.ty)
+        YSlice(_, st) => not st
+        _ => not holdsItems(bx, ev, recv.ty) and readsOnlyPlace(bx, ev, recv)
+    KField(recv, _) => readsOnlyPlace(bx, ev, recv)
+    _ => false
+
+/// B61: a store through a slice that reads.
+pub fn noStore(bx: BX, ev: !Env, c: CExpr, at: Int) =
+  if readsOnlyPlace(bx, ev, c) then
+    bmsg(!ev, at, "B61", "this stores through a slice that reads: a "
+      + "slice that stores is written `![T]`, and made with `!`, as "
+      + "`!a[lo..hi]`")
+
 /// A condition: `x is p` binds the names of
 /// `p` in what follows, through `and`.
 pub fn condB(bx: BX, ev: !Env, e: Expr): CExpr =
   match e.kind
     EIs(at, x, pat) =>
       let c = exprB(bx, !ev, x, Found)
+      let lam = ev.xr.lastLam
       let u0 = uCount(ev)
       let p = bindPat(bx, !ev, pat, c.ty, false)
+      captureIs(bx, !ev, c, lam, pat)
       uPattern(!ev, x, u0, e.range.start)
       node(e.range, bx.boolTy, KIs(c, p))
     EBinary(op, opAt, lhs, rhs) =>

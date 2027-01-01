@@ -416,7 +416,7 @@ with Db = tx          // only the block
 let t  = now()         // an operation
 let t2 = Clock.now()   // the full form
 
-effect Yield<T> =
+effect Yield<unique T> =
   .yield(x: T)
 
 // an operation that may be resumed
@@ -535,13 +535,17 @@ retry(3) { attempts += 1; fetch(url) }
 let ids = words.map(w => intern(!table, w))
 
 let xs = drain(&c, 3)   // lend
+let ch = &s.child       // a name for a borrow
 
 let buf = Array<U8>(64)  // zeros
 buf[0] = 7               // no var needed
 let names = Array<Str>(3, fill: "")
 fn checksum(bytes: &[U8]): U32 = ...
-let header = &buf[0..16]
+fn sort(xs: ![Int]) = ...
+let header = &buf[0..16]   // reads
 let body   = &buf[16..]
+let win    = !buf[16..]    // stores
+sort(!nums[..n])           // the call says so
 
 fn pop<T>(xs: !List<T>): T | empty = ...
 
@@ -953,9 +957,43 @@ extern "C"
 // a pointer
 let third = unsafe p.offset(2).load()
 
+// a call through a pointer to a function of C
+let f = unsafe q.cast<(CStr, ...) -> CInt>()
+let n = unsafe f("%d", 1)
+
+// functions that the program finds as it runs
+extern "C" late "gl"
+  fn glClear(mask: CUInt)
+
+let lib = unsafe Library.open("libGL.so.1")
+let missing = unsafe bindLate("gl",
+  name => lib.find(name))
+
+// a value that C carries as its user pointer
+let k = Kept<keep Int -> Int>(n => n + 1)
+unsafe onEvent(event, k.ptr)
+let g = unsafe Kept.at<Int -> Int>(user)
+k.release()
+
 // a data type with the layout of C
 @layout(C)
 data Timeval = (sec: CLong, usec: CLong)
+
+// an array in a struct
+@layout(C)
+data Pad = (n: CInt, axes: Array<F32, 6>)
+
+// a union, built from one member
+@layout(CUnion)
+data Event = (kind: U32, time: Timeval)
+let e = Event(kind: 1)
+
+// the address of a field
+let sec = unsafe p.field(.time.sec)
+
+// one by value
+extern "C"
+  fn later(t: Timeval): Timeval
 
 // a function that C calls
 export "C" fn answer(): CInt = 42

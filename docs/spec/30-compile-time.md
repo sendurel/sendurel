@@ -60,8 +60,8 @@ given Eq<User> =
 - A `derive` stands in the module of its interface, as a given does. Whoever sees the interface has the `derive`, with no import of its own, and an interface has at most one.
 - The names in the body of a `derive` are resolved where the `derive` is written. A name of the module that says `derives` never gets in.
 - The type variable of the `derive` stands for the type in each copy, so a lambda may say `(x: T) => f.of(x)`.
-- A `derive` is checked for each type, not once. A mistake in it shows at the `derives` line, with the copy that failed.
-- A derived given does not write its `needs`. They are the goals of its copied body: a goal on a type variable becomes a need, and a goal with no given is an error at the `derives` line that names the field.
+- A `derive` is checked for each type, not once. A mistake in it shows at the `derives` line, with the copy that failed, or at a field that the message starts with. A second line has the place in the `derive`.
+- A derived given does not write its `needs`. They are the goals of its copied body: a goal on a type variable becomes a need, and a goal with no given is an error at the field that asks for it.
 - A library function over a known list with a late lambda is not copied. So a `derive` walks fields with `for`, not with `all` or `map`.
 - A field, a case or a shape that is left in the code is a compile error, since none exists at run time. The message lists what is worked out. A known text or number is left as a constant.
 
@@ -154,6 +154,7 @@ fn getInvoice(req: Request): Response = ...
 - The last parameter may be a rest parameter, as `alias(..names: Str)`. It takes the arguments that are left, and the note holds them as a list.
 - `as Route` after the parameters names the record type of the note. `Route` is a record type of the annotation's module, public when the annotation is, with the parameters as its fields and their defaults. An annotation with no parameters gives a type of one case with no fields. The name is declared as any type's is, so a second declaration of it is a compile error. With no `as`, the note has a type that a program cannot write. A `derive` reads a note's fields with `f.note(a)`, and with `as` it may also give the whole note as a value, as `Route(method: Get, path: "/x")`.
 - A declaration says where the annotation may stand, after `on`. The places are `type`, `case`, `field`, `fn`, `operation`, `given`, `test`, `let`, `var` and `file`. An annotation in another place is a compile error. An eleventh place, `doccomment`, is for a tag inside a documentation comment: such an annotation has a last parameter `text: Str`, which takes the text after the tag. Comments has it, with the tags of core. A twelfth, `extern`, is a function of an `extern` or the `extern` itself, for `@symbol`, `@lastError` and `@systemError` of core.
+- An annotation written with no arguments stands once on a declaration. Written twice, it is a compile error.
 - Every annotation is declared, also those the compiler or the test runner reads. Core declares `inplace`, `discardable` and `builtin`, and `std/test` declares its own.
 - An annotation for the whole file is written with a file prefix at the top of the file, as in the platform example under Builds.
 - `shape<T>` exposes them. The derived `Codec` reads `@name` to choose the field name. Core declares it, with `@omit`, `@strict`, `@rest`, `@alias`, `@flatten` and `@tag`: Data formats has them.

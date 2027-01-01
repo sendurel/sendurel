@@ -30,10 +30,11 @@ import std/json
 | [math](../std/math/README.md) | Functions on numbers |
 | [net](../std/net/README.md) | IP addresses and ranges, a host with a port, URIs |
 | [numerics](../std/numerics/README.md) | Number types: integers of 128 bits, integers, floats and decimals of any size, fractions, complex numbers, 16-bit floats |
-| [os](../std/os/README.md) | Arguments, the environment, processes, the standard streams |
+| [os](../std/os/README.md) | Arguments, the environment, processes, the standard streams, libraries loaded by name |
 | [random](../std/random/README.md) | Random numbers behind an effect |
 | [search](../std/search/README.md) | Search as an effect: first, all, by depth, by breadth, cheapest first |
 | [semver](../std/semver/README.md) | Versions by Semantic Versioning: reading, order, compatible ranges |
+| [service](../std/service/README.md) | Services that stop in order, restarts, a timer that repeats |
 | [stats](../std/stats/README.md) | Mean, variance, median, quantiles, correlation |
 | [sync](../std/sync/README.md) | Channels, latches, locks, semaphores, atomic values, work in parallel |
 | [terminal](../std/terminal/README.md) | Color, keys, the mouse and the whole screen of a terminal, and a terminal in memory |
@@ -68,7 +69,7 @@ The group `ext`: official packages that are useful to many programs but not to m
 | [layout](../ext/layout/README.md) | Wrapped text, tables, short sizes and times |
 | [locale](../ext/locale/README.md) | Numbers, money, dates, plurals, lists, sorting and names in 107 languages |
 | [markdown](../ext/markdown/README.md) | Markdown as a tree, and as HTML |
-| [math](../ext/math/README.md) | Special functions: `erf`, gamma, Bessel |
+| [math](../ext/math/README.md) | Special functions such as `erf`, gamma and Bessel, least squares, eigenvalues, singular values, derivatives, primes, polynomials, integrals, distributions |
 | [msgpack](../ext/msgpack/README.md) | MessagePack, a binary data format |
 | [qr](../ext/qr/README.md) | QR codes as text or as a picture |
 | [svg](../ext/svg/README.md) | SVG drawings, read, changed and drawn as pictures of any size |

@@ -47,8 +47,9 @@
 ///   `how` and `give` what it gets there: 0 the
 ///   value, 1 the bug, 2 the exit (a `VExit`),
 ///   5 the value of a `select`, which has done
-///   its operation: a cancel that comes after
-///   it waits for the next point.
+///   its operation, or of the wait for the end
+///   of a task: a cancel that comes after it
+///   waits for the next point.
 /// - `cancel`: a cancel waits for its point;
 ///   `landed`: it has landed, so the points of
 ///   the cleanups go on; `shield` counts the
@@ -60,6 +61,11 @@
 ///   its own.
 /// - `owns`: the groups it opened that are not
 ///   over.
+/// - `started`: `start` made it, so its scope's
+///   block closes it; `enders` who waits for its
+///   end, each with its count; `owed` a bug of its
+///   scope that came while it waited for the end of
+///   a task, and `hasOwed` whether there is one.
 pub data Task = (
   state: Int,
   start: Value,
@@ -77,6 +83,10 @@ pub data Task = (
   wseq: Int,
   owns: List<Int>,
   landed: Bool = false,
+  started: Bool = false,
+  enders: List<(Int, Int)> = [],
+  hasOwed: Bool = false,
+  owed: Value = VUnit,
 )
 
 /// A group of tasks that its owner waits for:
@@ -240,7 +250,9 @@ let taskNames: List<Str> = [
   "std/time:sleep", "default.std/core:Async.giveWay",
   "std/core:schedVirtual", "std/core:schedNanos", "std/core:giveTurn",
   "std/core:giveTurnOf", "std/core:asPool", "std/core:poolProcessors",
-  "std/sync:ownThread",
+  "std/sync:ownThread", "std/core:startTask", "std/core:waitTask",
+  "std/core:stopTask", "std/core:endTask", "std/core:taskOver",
+  "std/service:timeHere",
 ]
 
 /// A call of a function of the scheduler: a
@@ -266,6 +278,16 @@ fn taskCall(m: !Machine, cur: !List<Value>, name: Str, args: List<Value>,
     "std/core:deterministic" =>
       taskCall(!m, !cur, "std/test:deterministic", args, ks, ret, tail)
     "std/core:spawn" => spawnTask(!m, !cur, args, ks, ret, tail)
+    "std/core:startTask" => startTask(!m, !cur, args, ks, ret, tail)
+    "std/core:waitTask" => waitTask(!m, !cur, args, ks, ret, tail)
+    "std/core:stopTask" =>
+      let n = nanosOf(args[1])
+      endTask(!m, !cur, args, if n < 0 then 0 else n, ks, ret, tail)
+    "std/core:endTask" => endTask(!m, !cur, args, -1, ks, ret, tail)
+    "std/core:taskOver" =>
+      jumpTo(!m, !cur, ret, [VBool(task(m, chanNo(first(args))).state == 4)],
+        tail)
+    "std/service:timeHere" => jumpTo(!m, !cur, ret, [VInt(m.tk.now)], tail)
     "std/core:timeout" => startTimeout(!m, !cur, args, ks, ret)
     "std/core:shield" => startShield(!m, !cur, args, ks, ret)
     "std/sync:channel" =>
@@ -324,6 +346,11 @@ fn taskCont(m: !Machine, cur: !List<Value>, name: Str, args: List<Value>, ks: Ca
     "$task:scopeDone" => scopeBodyEnds(!m, !cur, id, 1, v, tail)
     "$task:scopeBug" => scopeBodyEnds(!m, !cur, id, 2, v, tail)
     "$task:scopeExit" => scopeBodyEnds(!m, !cur, id, 3, v, tail)
+    "$task:scopeCancel" =>
+      // what `cancelGroup` left while the block ran
+      setGroup(!m, id, group(m, id) with (body: true))
+      cancelGroup(!m, id)
+      jumpTo(!m, !cur, ret, [v], tail)
     "$task:shieldDone" => shieldEnds(!m, !cur, 0, v, ks, ret, tail)
     "$task:shieldBug" => shieldEnds(!m, !cur, 1, v, ks, ret, tail)
     "$task:shieldExit" => shieldEnds(!m, !cur, 2, v, ks, ret, tail)
@@ -466,10 +493,13 @@ fn park(m: !Machine, what: Str, ks: CallKs, ret: Value): Int =
 fn wake(m: !Machine, id: Int, how: Int, give: Value) =
   let t = task(m, id)
   if t.state != 3 then return
-  setTask(!m, id, t with (state: 1, how: how, give: give, wseq: t.wseq + 1))
+  // the end of a task is no point: a cancel waits for
+  // the next one
+  let h = if how == 0 and t.what == endWait then 5 else how
+  setTask(!m, id, t with (state: 1, how: h, give: give, wseq: t.wseq + 1))
   // the timers of the arms not taken: the time does
   // not jump to them
-  if t.what == "select" then
+  if t.what == "select" or t.what == endWait then
     m.tk = m.tk with (timers: m.tk.timers.filter(x => x.task != id))
   pushReady(!m, id)
 
@@ -608,6 +638,8 @@ fn ownerWaits(m: !Machine, cur: !List<Value>, g: Int, tail: Bool) =
 fn taskEnds(m: !Machine, cur: !List<Value>, id: Int, how: Int, v: Value, tail: Bool) =
   let t = task(m, id)
   setTask(!m, id, t with (state: 4))
+  for (w, n) in t.enders
+    if waits(m, w, n) then endSeen(!m, w)
   let g = t.group
   if g < 0 then return pickNext(!m, !cur, tail)
   var gr = group(m, g)
@@ -635,7 +667,10 @@ fn bugToScope(m: !Machine, g: Int, v: Value) =
   let gr = group(m, g)
   if gr.body then return
   let o = task(m, gr.owner)
-  if o.state == 3 then
+  // who waits for the end of a task gets it after
+  if o.state == 3 and o.what == endWait then
+    setTask(!m, gr.owner, o with (hasOwed: true, owed: v))
+  else if o.state == 3 then
     wake(!m, gr.owner, if gr.out == 2 then 1 else 2, v)
   else if o.state == 1 then
     setTask(!m, gr.owner, o with (how: if gr.out == 2 then 1 else 2, give: v))
@@ -673,10 +708,13 @@ fn groupOver(m: !Machine, cur: !List<Value>, g: Int, now: Bool, tail: Bool) =
   pickNext(!m, !cur, tail)
 
 // Cancels the tasks of a group that are not
-// over.
+// over. A task made by `start` is left while the
+// block of its scope runs: the block leaves too, and
+// closes it at its place among the cleanups.
 fn cancelGroup(m: !Machine, g: Int) =
-  for id in group(m, g).tasks
-    cancelTask(!m, id)
+  let gr = group(m, g)
+  for id in gr.tasks
+    if gr.body or not task(m, id).started then cancelTask(!m, id)
 
 /// Cancels a task: the cancel lands at its next
 /// point, outside a `shield`. A task that waits
@@ -689,7 +727,8 @@ fn cancelTask(m: !Machine, id: Int) =
   for g in t.owns
     cancelGroup(!m, g)
   let t2 = task(m, id)
-  if t2.state == 3 and t2.shield == 0 and t2.what != "its tasks" then
+  if t2.state == 3 and t2.shield == 0 and t2.what != "its tasks"
+      and t2.what != endWait then
     wake(!m, id, 0, VUnit)
 
 // ---- scopes ----
@@ -701,7 +740,8 @@ fn startScope(m: !Machine, cur: !List<Value>, body: Value, ks: CallKs, ret: Valu
   let g = openGroup(!m, "scope", ks, ret)
   let h = VInt(g)
   let bks = CallKs(VKHost("$task:scopeBug", [h], VUnit, VUnit, VUnit, VUnit,
-    m.ctx), ks.cancel, VUnit, [], [], VKHost("$task:scopeExit", [h], VUnit,
+    m.ctx), VKHost("$task:scopeCancel", [h], ks.cancel, VUnit, ks.cancel,
+    VUnit, m.ctx), VUnit, [], [], VKHost("$task:scopeExit", [h], VUnit,
     VUnit, VUnit, VUnit, m.ctx))
   let done = VKHost("$task:scopeDone", [h], VUnit, VUnit, VUnit, VUnit, m.ctx)
   applyFn(!m, !cur, body, [VObj("scope", [h])], [], [], bks, done, false)
@@ -715,7 +755,8 @@ fn scopeBodyEnds(m: !Machine, cur: !List<Value>, g: Int, how: Int, v: Value,
   var x = gr with (body: true, bodyVal: v)
   if gr.out == 0 and how != 1 then x = x with (out: how, outVal: v)
   setGroup(!m, g, x)
-  if how != 1 then cancelGroup(!m, g)
+  if how != 1 or gr.out != 0 or cancelDue(task(m, gr.owner)) then
+    cancelGroup(!m, g)
   ownerWaits(!m, !cur, g, tail)
 
 // `s.spawn { }`: a task in the scope.
@@ -726,6 +767,68 @@ fn spawnTask(m: !Machine, cur: !List<Value>, args: List<Value>, ks: CallKs, ret:
     return raiseBug(!m, !cur, "spawn: the scope is over")
   spawnIn(!m, g, args[1], [], m.ctx)
   jumpTo(!m, !cur, ret, [VUnit], tail)
+
+// ---- a task as a resource ----
+
+// What a task waits for that ends another: a cancel
+// or a bug of its scope does not end the wait.
+let endWait: Str = "the end of a task"
+
+// `s.start { }`: a task in the scope. The value is
+// its number.
+fn startTask(m: !Machine, cur: !List<Value>, args: List<Value>, ks: CallKs, ret: Value,
+             tail: Bool) =
+  let g = chanNo(first(args))
+  if g < 0 or g >= m.tk.groups.size or not group(m, g).open then
+    return raiseBug(!m, !cur, "start: the scope is over")
+  let id = spawnIn(!m, g, args[1], [], m.ctx)
+  // while the block runs, a cancel is left to the
+  // closing
+  let off = task(m, id).cancel and group(m, g).body
+  setTask(!m, id, task(m, id) with (started: true, cancel: off))
+  jumpTo(!m, !cur, ret, [VObj("task", [VInt(id)])], tail)
+
+// Who waits for the end of the task `t` with the
+// count `w`.
+fn endTold(m: !Machine, t: Int, w: Int) =
+  let x = task(m, t)
+  setTask(!m, t, x with (enders: x.enders.push((m.tk.cur, w))))
+
+// A task that waits for the end of another goes on.
+// The bug of its scope that came meanwhile is
+// raised, unless a cancel ends the task anyway.
+fn endSeen(m: !Machine, id: Int) =
+  let t = task(m, id)
+  if not t.hasOwed then return wake(!m, id, 0, VUnit)
+  setTask(!m, id, t with (hasOwed: false, owed: VUnit))
+  if t.landed then wake(!m, id, 0, VUnit) else wake(!m, id, 1, t.owed)
+
+// `wait` of a task: a point.
+fn waitTask(m: !Machine, cur: !List<Value>, args: List<Value>, ks: CallKs, ret: Value,
+            tail: Bool) =
+  let t = chanNo(first(args))
+  if task(m, t).state == 4 then
+    return pointDone(!m, !cur, 0, VUnit, ks, ret, tail)
+  if cancelHere(m) then return deliver(!m, !cur, ret, ks, 3, VUnit, tail)
+  endTold(!m, t, park(!m, "a task", ks, ret))
+  pickNext(!m, !cur, tail)
+
+// `close` and `stop` of a task: it is canceled and
+// waited for, for at most `limit` nanoseconds, or
+// with no limit when that is below 0.
+fn endTask(m: !Machine, cur: !List<Value>, args: List<Value>, limit: Int, ks: CallKs,
+           ret: Value, tail: Bool) =
+  let t = chanNo(first(args))
+  if task(m, t).state == 4 then return jumpTo(!m, !cur, ret, [VUnit], tail)
+  cancelTask(!m, t)
+  if limit == 0 then return jumpTo(!m, !cur, ret, [VUnit], tail)
+  let w = park(!m, endWait, ks, ret)
+  endTold(!m, t, w)
+  if limit > 0 then
+    m.tk = m.tk with (seq: m.tk.seq + 1)
+    let e = Timer(m.tk.now + limit, m.tk.seq, m.tk.cur, w, -1)
+    m.tk = m.tk with (timers: m.tk.timers.push(e))
+  pickNext(!m, !cur, tail)
 
 // ---- timeout, shield, parMap, supervise ----
 

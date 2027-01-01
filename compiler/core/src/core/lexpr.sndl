@@ -39,6 +39,7 @@ pub fn exprL(lx: !LX, c: CExpr): Expr =
       if name == "value" and isCapturedTy(lx, recv.ty) then
         let (xs, rest) = callExits(c.exits)
         return Expr(at, t, EValue(exprL(!lx, recv), xs, rest))
+      if unionPathL(!lx, c) is Some(x) then return x
       Expr(at, t, EField(exprL(!lx, recv), name))
     KIndex(recv, index) => indexL(!lx, c, recv, index)
     KOp(op, operands) => opL(!lx, c, op, operands)
@@ -72,6 +73,21 @@ pub fn exprL(lx: !LX, c: CExpr): Expr =
     KSelect(arms) => selectL(!lx, c, arms)
     KUpdate(recv, names, values) => updateL(!lx, c, recv, names, values)
     KHole => unsupported(!lx, "a hole of the checker", at, t)
+
+// `e.key.code` where `e` is a union: read at once from
+// its bytes; None for any other field.
+fn unionPathL(lx: !LX, c: CExpr): Option<Expr> =
+  var path: List<Str> = []
+  var now = c
+  loop
+    match now.kind
+      KField(recv, name) =>
+        path = [name] + path
+        now = recv
+        if check.isUnion(lx.db, recv.ty) then
+          return memberL(!lx, exprL(!lx, recv), path, c.range.start)
+        if not check.isCLayout(lx.db, recv.ty) then return None
+      _ => return None
 
 /// The expressions of a list, in order.
 pub fn listL(lx: !LX, xs: List<CExpr>): List<Expr> =
@@ -190,10 +206,10 @@ fn coreCase(lx: LX, name: Str): Int =
   if ids.isEmpty or lx.db.entries[ids[0]].kids.isEmpty then return -1
   lx.db.entries[ids[0]].kids[0]
 
-// The text of a value in a text: itself when it is
-// a text, the machine's text of a number, or `show`
-// of the given the checker chose.
-fn showL(lx: !LX, v: Expr, t: Ty, spec: Str, g: Option<CGiven>, at: Int)
+/// The text of a value in a text: itself when it is
+/// a text, the machine's text of a number, or `show`
+/// of the given the checker chose.
+pub fn showL(lx: !LX, v: Expr, t: Ty, spec: Str, g: Option<CGiven>, at: Int)
     : Expr =
   let st = lx.strTy
   let gs = opGivens(lx, if g is Some(x) then [x] else [], "Show", t)
@@ -269,6 +285,7 @@ fn mapL(lx: !LX, c: CExpr, pairs: List<CExpr>): Expr =
 // dot function around it.
 fn localL(lx: !LX, c: CExpr, name: Str): Expr =
   let at = c.range.start
+  if not c.tys.isEmpty then return localValueL(!lx, c)
   var src = name
   if name == "." then
     if lx.dots.isEmpty then
@@ -280,6 +297,43 @@ fn localL(lx: !LX, c: CExpr, name: Str): Expr =
   // holds, which is not a use that moves
   let moved = not name.startsWith("$t") and (lx.moves.get(at) orelse false)
   Expr(at, c.ty, ELocal(l, moved))
+
+// A generic local function as a value: a lambda that
+// passes its givens and its types.
+fn localValueL(lx: !LX, c: CExpr): Expr =
+  let at = c.range.start
+  let (ptys, res) = match expandTy(lx, c.ty)
+    YFn(ps, r, _, _, _) => (ps, r)
+    _ => ([], YHole)
+  lx.depth += 1
+  let m = mark(lx)
+  let f = exprL(!lx, c with (tys: []))
+  var params: List<Param> = []
+  var args: List<Arg> = []
+  for (i, pt) in ptys.indexed
+    let kind = if isInOut(pt) then LSlot else LParam
+    let n = bindLocal(!lx, "$p{i}", kind)
+    params .= push(Param(n, unInOut(pt), kind))
+    args .= push(Arg(RParam(i), Expr(at, pt, ELocal(localRead(lx, "$p{i}"),
+      false))))
+  let (xs, rest) = valueExits(lx, c.ty)
+  let call = Expr(at, res, ECall(FValue(f), args + localHidden(!lx, c), xs,
+    rest))
+  leave(!lx, m)
+  lx.depth -= 1
+  Expr(at, c.ty, ELambda(params, call, false))
+
+/// The hidden arguments of a use of a generic local
+/// function: its givens, then a descriptor of each
+/// type.
+pub fn localHidden(lx: !LX, c: CExpr): List<Arg> =
+  let at = c.range.start
+  var out: List<Arg> = []
+  for (k, g) in c.givens.indexed
+    out .= push(Arg(RGiven(k), givenE(!lx, g, at)))
+  for (d, t) in c.tys.indexed
+    out .= push(Arg(RType(d), descOf(!lx, t, at)))
+  out
 
 // A declared name as a value.
 fn entryL(lx: !LX, c: CExpr, name: Str): Expr =
@@ -523,7 +577,13 @@ fn opL(lx: !LX, c: CExpr, op: Str, operands: List<CExpr>): Expr =
     return Expr(at, t, ELogic(op, a, b))
   if op == "not" then return Expr(at, t, ENot(exprL(!lx, operands[0])))
   if (op == "&" or op == "!") and operands.size == 1 then
-    return exprL(!lx, operands[0])
+    let x = exprL(!lx, operands[0])
+    // `&xs[a..b]` of a list: the slice has the type
+    // of the borrow, and the form lends the list
+    if op == "&" and x.kind is EPrim("slice", _)
+        and check.expand(lx.db, check.stripMarks(t)) is YSlice(_, _) then
+      return Expr(x.at, t, x.kind)
+    return x
   if op == ".." and operands.size == 1 then
     return unsupported(!lx, "a spread outside a list", at, t)
   if op == "::" then

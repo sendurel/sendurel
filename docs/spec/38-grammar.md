@@ -285,9 +285,11 @@ result  = ["unique"] "keep" result
         | prim | fntype
 prim    = ["resource"] named
         | "(" list([name ":"] type) ")"
+        | "(" {type ","} "..." ")"
         | "{" [type] {exit} [needs] "}"
         | "[" type "]"
         | "&" "[" type "]"
+        | "!" "[" type "]"
         | "&" prim
         | "!" prim
         | ".." Cap
@@ -295,7 +297,7 @@ named   = {name "."} Cap [targs]
 ```
 
 - `(A, B) -> C` takes two arguments, and `((A, B)) -> C` one pair.
-- `(A,)` stands only before `->`.
+- `(A,)` stands only before `->`, and so does a list that ends in `...`, which is of a function of C.
 - `resource` stands before the name of an effect.
 - `..`, exits and `needs` after a function type belong to the nearest arrow. So a `result` has no `..` of its own.
 
@@ -326,6 +328,7 @@ alias Grid = Mat<A + 1, 2 * B>
 alias Speed = Qty<Unit(m: 1, s: -1)>
 alias Block = {Int | none needs Log}
 alias Bytes2 = &[U8]
+alias Window = ![U8]
 alias Percent = Int where 0 <= it <= 100
 ```
 
@@ -451,7 +454,8 @@ place   = "type" | "case" | "field" | "fn"
 test    = "test" string
           ["(" list(param) ")"] braces
 extern  = "extern" string
-          ["lib" string] ["blocking"]
+          [("lib" | "late") string]
+          ["blocking"]
           (xfn | LINE xfn | BLOCK of {xfn})
         | "export" string [LINE] xfn
 xfn     = {annot} fn
@@ -460,7 +464,7 @@ xparams = "(" list(param) ")"
 ```
 
 - A place stands once.
-- A function of an `extern` has no `=`, and takes `xparams` for its parameters. The `...` is for a function of C with a variable number of arguments, and stands nowhere else.
+- A function of an `extern` has no `=`, and takes `xparams` for its parameters. The `...` is for a function of C with a variable number of arguments, and stands only there and in a function type.
 - `export` stands before one function, which has a body.
 - The name of a test is a string on one line, with no insertion.
 - `let` and `var` are the statements below. Below `@builtin` a `let` has a type and no `=`.

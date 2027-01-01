@@ -153,15 +153,26 @@ static int m_sigaction(int sig, const uint64_t *act, uint64_t *old) {
   }
   return 0;
 }
+static void *m_stackaddr(pthread_t t) {
+  pthread_attr_t a; void *low; size_t n;
+  pthread_getattr_np(t, &a);
+  pthread_attr_getstack(&a, &low, &n);
+  pthread_attr_destroy(&a);
+  return (char *)low + n;
+}
+static size_t m_stacksize(pthread_t t) {
+  pthread_attr_t a; void *low; size_t n;
+  pthread_getattr_np(t, &a);
+  pthread_attr_getstack(&a, &low, &n);
+  pthread_attr_destroy(&a);
+  return n;
+}
 static int m_nothing(void) { return 0; }
 
 #ifdef PROBE
-// the functions of c-probe.c, see check-cabi.sh
-#define PROBES(X) X(words) X(floats) X(backI8) X(backU8) X(backI16) \
-  X(backBool) X(backF32) X(backF64) X(extras) X(named) X(even) X(deep) \
-  X(viaWords) X(viaFloats) X(viaI8) X(viaU16) X(viaBool) X(viaF32) \
-  X(viaF64) X(keeps) X(nest) X(sizeOfMixed) X(readMixed) X(fillMixed) \
-  X(viaMixed)
+// the functions of a probe, see check-cabi.sh: a file
+// that defines PROBES(X) as X(name) for each
+#include PROBE
 #define DECL(n) void probe_##n(void) __asm__("_" #n);
 PROBES(DECL)
 #endif
@@ -187,6 +198,7 @@ static const struct { const char *name; void *f; } names[] = {
   {"_clock_gettime", (void *)m_clock}, SAME(kill)
   {"_sigaction", (void *)m_sigaction}, {"_sigaltstack", (void *)m_nothing},
   {"_setitimer", (void *)m_nothing},
+  {"_pthread_sigmask", (void *)m_nothing},
   SAME(abs) SAME(labs) SAME(atoi) SAME(atoll) SAME(toupper) SAME(tolower)
   SAME(sqrt) SAME(sqrtf) SAME(powf) SAME(ldexp) SAME(frexp) SAME(fma)
   SAME(hypot) SAME(htons) SAME(strtol) SAME(strtoul) SAME(strncmp)
@@ -194,9 +206,14 @@ static const struct { const char *name; void *f; } names[] = {
   SAME(puts) SAME(mktime) SAME(gmtime) SAME(usleep) SAME(sched_yield)
   {"_pthread_key_create", (void *)pthread_key_create},
   {"_pthread_getspecific", (void *)pthread_getspecific},
+  SAME(pthread_self)
+  {"_pthread_get_stackaddr_np", (void *)m_stackaddr},
+  {"_pthread_get_stacksize_np", (void *)m_stacksize},
   {"_pthread_setspecific", (void *)pthread_setspecific},
   {"_pthread_create", (void *)pthread_create},
   {"_pthread_join", (void *)pthread_join},
+  SAME(pthread_attr_init) SAME(pthread_attr_destroy)
+  SAME(pthread_attr_setstacksize)
   SAME(strcmp) SAME(strdup) SAME(setenv) SAME(strcpy) SAME(strncpy)
 #ifdef PROBE
 #define NAME(n) {"_" #n, (void *)probe_##n},

@@ -1,0 +1,282 @@
+// compiler/runtime/src/runtime/turns.sndl
+// Turns: a round of a loop gives way after 10 ms
+// (docs/spec/25-concurrency.md).
+//
+// Each round of a loop compares one word of the
+// process with 0, for Ctrl+C (interrupt.sndl). A
+// thread of the runtime, the timer, sets that word
+// too, when a task has run for 10 ms while another
+// one of its thread may want to run. The round that
+// sees the word calls `sndl_poll`, and so `rtTurn`
+// (sched.sndl), which gives way.
+//
+// - The timer looks at each scheduler every 5 ms. A
+//   scheduler numbers its turns. When the number is
+//   the one of 10 ms before, the turn is `due`. So a
+//   turn costs one addition and reads no clock, and
+//   it lasts from 10 to 15 ms.
+// - It looks only while a thread runs one task and
+//   has another that is ready, a timer or a wait for
+//   a descriptor; or when another thread canceled
+//   the task that runs. After two looks with none it
+//   sleeps, until a scheduler wakes it (rtTicks).
+// - It is started at the first need, so a program
+//   with one task has no second thread.
+// - A program that makes no task does not have the
+//   scheduler in its file. So the check of a loop
+//   and the wake of a task name neither `rtTurn` nor
+//   the start of the thread: the first task that is
+//   made gives the closure that calls them.
+// - It takes no lock, holds no object and runs no
+//   code of the program, so it does not count as a
+//   thread: with `greenThreads()` the program still
+//   has one, and its counts and locks stay cheap.
+//
+// The word is one for the process, and each thread
+// has a mark of its own (`sDue`). The last thread to
+// take its mark clears the word. A thread that has no
+// mark finds the word set too, and its loops are slow
+// until it is cleared. So with several threads the
+// timer takes back what is not taken in a short time,
+// and marks again at its next look.
+//
+// The block of the timer, at a word of the main
+// thread's heap words: 0 until the first task is made,
+// and 1 when there is none, or none any more.
+
+fn tickWord(): Int = sndl_heap_main() + 1984
+
+// 0 it looks, 1 it sleeps until it is woken
+fn kAsleep(): Int = 0
+fn kStop(): Int = 8
+// what wakes it: the two ends
+fn kWake(): Int = 16
+// the block of its thread, the state of the main
+// thread, and how many marks are not taken
+fn kThread(): Int = 32
+fn kMain(): Int = 40
+fn kDues(): Int = 48
+// the closure of rtTurnMain, and three words for its
+// result when it starts the thread
+fn kCode(): Int = 56
+fn kOut(): Int = 64
+// 1 once the thread is started, 2 when the system
+// gave none
+fn kOn(): Int = 88
+fn tickBytes(): Int = 96
+
+// How long it sleeps between two looks, in
+// milliseconds, and how long a turn is.
+fn tickMs(): Int = 5
+fn turnNs(): Int = 10000000
+
+// How long a mark stays when several threads run: at
+// first, and at most, when marks were not taken. The
+// most is a quarter of the time between two looks.
+fn windowNs(): Int = 200000
+fn windowMost(): Int = 1250000
+
+/// Stores a word that the timer reads with no lock.
+/// On x64 a plain store is seen whole and in its order.
+/// ARM64 needs a release there. The race check makes
+/// it an atomic step (check-threads.py).
+pub fn rtTell(p: Int, v: Int) = sndl_store(p, v)
+
+/// A thread runs a task while something else of its
+/// waits: the timer has to look. Called under the
+/// lock of the schedulers.
+pub fn rtTicks() =
+  let k = sndl_load(tickWord())
+  if k == 0 or k == 1 then return
+  if sndl_load(k + kOn()) == 0 then
+    sndl_call_into(k + kOut(), sndl_load(k + kCode()), 0)
+  else if sndl_load(k + kAsleep()) != 0
+      and sndl_atomic_cas(k + kAsleep(), 1, 0) == 1 then
+    hostWake(sndl_load(k + kWake() + 8))
+
+extern "C"
+  // the address of rtTurnMain
+  fn sndl_turn_main(): Int
+
+/// The program makes a task: the block of the timer,
+/// whose thread starts at the first need.
+pub fn rtTicksMade() =
+  if sndl_atomic_load(tickWord()) != 0 then return
+  if not hostTurns() then
+    sndl_atomic_store(tickWord(), 1)
+    return
+  // called as a closure whose table is itself
+  let f = zeroed(48)
+  sndl_store(f + 8, f)
+  sndl_store(f + 16, sndl_turn_main())
+  let k = zeroed(tickBytes())
+  sndl_store(k + kCode(), f)
+  if sndl_atomic_cas(tickWord(), 0, k) == 0 then notCounted(2)
+  else
+    // another thread was first
+    sndl_free(f)
+    sndl_free(k)
+
+// Starts the thread of the timer.
+fn tickStart() =
+  let k = sndl_load(tickWord())
+  let b = zeroed(sndl_thread_bytes())
+  notCounted(1)
+  sndl_store(k + kMain(), rtSharedState())
+  sndl_store(k + kThread(), b)
+  sndl_store(k + kOn(), 1)
+  rtHeapMade()
+  sndl_store(b, 9)
+  sndl_store(b + 8, k)
+  let woken = hostWakeTry(k + kWake())
+  if woken and hostThreadStart(b) then return
+  // none: the loops give way to nobody. The block
+  // stays, since the call of its closure runs.
+  if woken then hostWakeEnd(k + kWake())
+  notCounted(-1)
+  sndl_free(b)
+  sndl_store(k + kThread(), 0)
+  sndl_store(k + kOn(), 2)
+
+/// The end of the program, before the schedulers are
+/// given back.
+pub fn rtTicksEnd() =
+  let k = sndl_load(tickWord())
+  if k == 0 or k == 1 then return
+  schedIn()
+  sndl_atomic_store(tickWord(), 1)
+  schedOut()
+  let b = sndl_load(k + kThread())
+  if b != 0 then
+    sndl_atomic_store(k + kStop(), 1)
+    hostWake(sndl_load(k + kWake() + 8))
+    hostThreadJoin(b)
+    hostWakeEnd(k + kWake())
+    notCounted(-1)
+    sndl_free(b)
+  notCounted(-2)
+  sndl_free(sndl_load(k + kCode()))
+  sndl_free(k)
+
+/// What the timer's thread runs.
+pub fn rtTicker(k: Int) =
+  var idle = 0
+  var window = windowNs()
+  while sndl_atomic_load(k + kStop()) == 0
+    if tickAll(k, rtMonotonic(), false) then
+      idle = 0
+      let _ = sndl_atomic_cas(k + kAsleep(), 1, 0)
+      if sndl_atomic_load(k + kDues()) > 0 then
+        sndl_atomic_store(pollWord(), 1)
+        window = tickWindow(k, window)
+      tickWait(k, tickMs())
+    else
+      idle += 1
+      if idle == 1 then tickWait(k, tickMs())
+      else if idle == 2 then
+        // it says that it sleeps and looks once more:
+        // a thread that did not see that yet has its
+        // work in sight by then
+        sndl_atomic_store(k + kAsleep(), 1)
+        tickWait(k, tickMs())
+      else
+        if sndl_atomic_load(k + kAsleep()) != 0 then tickWait(k, -1)
+        idle = 0
+
+// The marks are set. With several threads those not
+// taken in a while are taken back, so that the loops
+// of the others are not slow. Gives the next window.
+fn tickWindow(k: Int, window: Int): Int =
+  if sndl_atomic_load(sndl_load(k + kMain()) + sThreads()) == 0 then return window
+  rtSleepUntil(rtMonotonic() + window)
+  if sndl_atomic_load(k + kDues()) == 0 then return windowNs()
+  let _ = tickAll(k, 0, true)
+  if sndl_atomic_load(k + kDues()) == 0 then
+    sndl_atomic_store(pollWord(), 0)
+    // a signal may have set the word meanwhile
+    if rtInterrupted() or rtEnding() then sndl_atomic_store(pollWord(), 1)
+  if 2 * window > windowMost() then windowMost() else 2 * window
+
+fn tickWait(k: Int, ms: Int) =
+  let p = rtStrNew(8)
+  let r = sndl_load(k + kWake())
+  sndl_store(p + 16, hostWakeFd(r))
+  if hostPoll(p + 16, 1, ms) > 0 then hostWakeTaken(r)
+  sndl_dec_c(p)
+
+// Each scheduler of the program: the main thread's,
+// those of the pool and of `background`. Whether one
+// needs the timer. With `back` the marks that were
+// not taken are taken back.
+fn tickAll(k: Int, now: Int, back: Bool): Bool =
+  let m = sndl_load(k + kMain())
+  let main = tickOne(k, m, now, back)
+  let pool = tickList(k, m + sPool(), m + sPoolCount(), now, back)
+  let own = tickList(k, m + sOwn(), m + sOwnCount(), now, back)
+  main or pool or own
+
+fn tickList(k: Int, tab: Int, count: Int, now: Int, back: Bool): Bool =
+  let p = sndl_atomic_load(tab)
+  if p == 0 then return false
+  let n = sndl_atomic_load(count)
+  var need = false
+  var i = 0
+  while i < n
+    let c = sndl_atomic_load(p + 16 * i + 8)
+    if c != 0 and tickOne(k, c, now, back) then need = true
+    i += 1
+  need
+
+fn tickOne(k: Int, c: Int, now: Int, back: Bool): Bool =
+  if back then
+    let mark = sndl_atomic_load(c + sDue())
+    if mark != 0 and sndl_atomic_cas(c + sDue(), mark, 0) == mark then
+      let _ = sndl_atomic_add(k + kDues(), -1)
+    return true
+  if sndl_atomic_load(c + sBusy()) == 0 then return false
+  let asked = sndl_atomic_load(c + sAsked()) != 0
+  if not asked and not othersWait(c) then return false
+  let no = sndl_atomic_load(c + sTurnNo())
+  if no != sndl_load(c + sSeenNo()) then
+    sndl_store(c + sSeenNo(), no)
+    sndl_store(c + sSeenAt(), now)
+  if (asked or now - sndl_load(c + sSeenAt()) >= turnNs())
+      and sndl_atomic_load(c + sDue()) == 0 then
+    let _ = sndl_atomic_add(k + kDues(), 1)
+    sndl_atomic_store(c + sDue(), no + 1)
+  true
+
+/// A round of a loop saw the word: whether its thread
+/// has a mark, which it takes: the number of the turn
+/// that is due and one, or 0. The word is cleared
+/// when no other thread has to see it.
+pub fn rtDueTaken(): Int =
+  let k = sndl_load(tickWord())
+  let s = sndl_load(sndl_sched())
+  let mark = if s == 0 then 0 else sndl_atomic_load(s + sDue())
+  let mine = mark != 0 and sndl_atomic_cas(s + sDue(), mark, 0) == mark
+  if mine then
+    let _ = sndl_atomic_add(k + kDues(), -1)
+  let left = if k == 0 or k == 1 then 0 else sndl_atomic_load(k + kDues())
+  if left == 0 or not threadsOn() then sndl_atomic_store(pollWord(), 0)
+  if mine then mark else 0
+
+/// The turn is over: calls `rtTurn` with the frame of
+/// `sndl_poll`, its segment and the number of the
+/// turn that is due, and one. They stand in the state
+/// of the thread, with room for the result.
+pub fn rtTurnOver(fp: Int, seg: Int, due: Int) =
+  let k = sndl_load(tickWord())
+  if k == 0 or k == 1 then return
+  let a = sndl_load(sndl_sched()) + sOver()
+  sndl_store(a, fp)
+  sndl_store(a + 8, seg)
+  sndl_store(a + 16, due)
+  sndl_call_into(a + 24, sndl_load(k + kCode()), a)
+
+/// What the closure of the timer runs: with the words
+/// of rtTurnOver at `a` the turn is over, and with 0
+/// the thread of the timer starts.
+pub fn rtTurnMain(f: Int, a: Int) =
+  if a == 0 then tickStart()
+  else rtTurn(sndl_load(a), sndl_load(a + 8), sndl_load(a + 16))

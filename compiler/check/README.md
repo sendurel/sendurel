@@ -107,7 +107,13 @@ pub fn renderDiag(db: Db, d: Diag): Str
 - `renderDiag` gives one line,
   `file:line:col: text [rule]`. A message that
   follows a chain of calls has a line more for
-  each call.
+  each call, and one with a second place has a
+  line for it (`also`), as
+  `  first declared here  file:line:col`.
+- A name that is not known is compared with those
+  that could stand there (`near.sndl`), and the
+  message ends with the nearest, as
+  `: did you mean `count`?`.
 - `db.checked` holds the checked tree of each own
   file, once the bodies are checked.
 
@@ -177,7 +183,7 @@ The first letter of a file says its subject.
 | `tyops`, `kinds` | resolved types; plain, unique, resource and pinned |
 | `r*` | a rule of declarations: `rnames`, `rdata`, `rgivens`, `rnamed`, `rannot`, `rcond`, `rforeign`, `rdoc`, and `rrest` for the others |
 | `cvals` | values in types (V) |
-| `b*`, `localdef` | bodies (B): `bodies` runs the pass, `benv` has its state, `bexpr`, `bstmt`, `bcall`, `bdot`, `blambda`, `bflow` and `bpat` a form each, `bgoals` finds givens, `blookup` functions, `bcover` missing cases, and the others one rule or form each |
+| `b*`, `localdef`, `localvar` | bodies (B): `bodies` runs the pass, `benv` has its state, `bexpr`, `bstmt`, `bcall`, `bdot`, `blambda`, `bflow` and `bpat` a form each, `bgoals` finds givens, `blookup` functions, `bcover` missing cases, and the others one rule or form each |
 | `ctree`, `cwalk` | the checked tree, and a walk over it |
 | `special` | the copies of the functions marked `@specialize`: a checked body written again for a set of types |
 | `d*` | code added at compile time (D): `dgen` adds it, `dshape`, `dexpand` and `dblock` work it out, `dask` asks the interpreter, `dneeds` finds its needs |
@@ -362,8 +368,8 @@ A derived given writes no `needs`. They are the
 goals of its copied body (`dneeds.sndl`): a goal
 on a type variable is a need, worked out over all
 the derived givens of generic types until none is
-added. A goal with no given is B29 at the
-`derives` line, naming the field.
+added. A goal with no given is B29 at the field
+that asks for it.
 
 ```
 data Box<T> = (x: T, n: Int)
@@ -439,7 +445,7 @@ The page is that of the reference.
 | R14 | a given of an interface that requires another, with no given of that one | [Givens][giv] |
 | R15 | a function with the name of a field, an observation or an operation that its first parameter's type has | [Modules][mod] |
 | R16 | a `var` of a module, or a `pub` value that writes no type | [Modules][mod] |
-| R17 | an annotation that is not declared or not imported, that stands in the wrong place, or that has wrong arguments | [Compile time][ct] |
+| R17 | an annotation that is not declared or not imported, that stands in the wrong place, that has wrong arguments or names in them that nothing declares, or that has none and stands twice on one declaration | [Compile time][ct] |
 | R18 | `@multishot` on anything but an operation of an effect | [Saved continuations][saved] |
 | R19 | an operation that leaves out the type of a parameter or of its result | [Data and codata][data] |
 | R20 | a `main` whose result is not `U8`, `U32` or nothing | [Packages][pkg] |
@@ -460,7 +466,7 @@ The page is that of the reference.
 | R35 | `resource` before a type that is no effect | [Resources][res] |
 | R36 | a type that a function of C does not take or give, or a body on one | [FFI][ffi] |
 | R37 | an `export "C"` function that C cannot call | [FFI][ffi] |
-| R38 | a type marked `@layout(C)` that has no layout in C | [FFI][ffi] |
+| R38 | a type marked `@layout(C)` or `@layout(CUnion)` that has no layout in C | [FFI][ffi] |
 | R39 | `CStr` anywhere but as a parameter of a foreign function | [FFI][ffi] |
 | R40 | `@systemError` for a target that is not Windows, or beside `@lastError` | [FFI][ffi] |
 | R41 | an in-out parameter of an operation | [State and borrowing][bor] |
@@ -472,9 +478,11 @@ The page is that of the reference.
 | R48 | a rest parameter that is in-out | [Calling functions][call] |
 | R49 | an effect with two default providers in one program | [Effects][eff] |
 | R50 | `@omit` on a field that is no `Option` | [Data formats][fmt] |
-| R51 | two imports of a file that bring one name for two types, two values, or two functions whose first parameters fit one type. One for any type, `<T>(x: T)`, may stand beside one for a particular type | [Modules and imports][mod] |
+| R51 | two imports of a file that bring one name for two types, two values, or two functions whose first parameters have one outer type. One for any type, `<T>(x: T)`, may stand beside one for a particular type | [Modules and imports][mod] |
 | R52 | a statement outside a declaration, in a file of a package or beside a `fn main` | [Modules and imports][mod] |
 | R53 | a `//:` line below the first line of code, or a `//:` or `#!` line in a file of a package | [Modules and imports][mod] |
+| R54 | an operation of an effect whose `needs` names an effect | [Effects][eff] |
+| R55 | the item of a `Set` or the key of a `Map`, in a declaration, that has no `Ord` | [Givens][giv] |
 
 ### Values in types: V
 
@@ -495,7 +503,7 @@ The page is that of the reference.
 | B02 | a name that is not known; also `package` and `shape` outside a `comptime` block | [Compile time][ct] |
 | B03 | a call for which no function is found | [Modules][mod] |
 | B04 | a type that nothing fixes |  |
-| B05 | a goal with no given | [Givens][giv] |
+| B05 | a goal with no given, or one whose givens need one another without end | [Givens][giv] |
 | B06 | a goal on a type variable that the function's `needs` does not list | [Givens][giv] |
 | B07 | a `match` that leaves a case out | [Blocks][blk] |
 | B08 | a pattern that can fail in a `let` with no `orelse`, in a `for`, in a `select` or in the place of a parameter | [Patterns][pat] |
@@ -504,7 +512,7 @@ The page is that of the reference.
 | B11 | too few or too many arguments, or a lambda with another number of parameters | [Calling functions][call] |
 | B12 | a field that the type, or one of its cases, does not have | [Data and codata][data] |
 | B13 | a clause for an operation that is not there | [Objects][obj] |
-| B14 | an object that lacks a clause | [Objects][obj] |
+| B14 | an object that lacks a clause, also one that `..` cannot forward because it takes the object over | [Objects][obj] |
 | B15 | a literal that does not fit its type | [Literals][lit] |
 | B16 | a last line with a value, in a function that writes no result type | [Functions and exits][fn] |
 | B17 | a named argument that names no parameter or names one twice, or a positional one after it that is not allowed | [Calling functions][call] |
@@ -538,14 +546,23 @@ The page is that of the reference.
 | B48 | a variadic argument that C does not take | [FFI][ffi] |
 | B49 | an item of a `Ptr` that has no size or layout in C | [FFI][ffi] |
 | B50 | a function given to C that is no `export "C"` function | [FFI][ffi] |
-| B51 | an in-out argument with no `!`, or a `!` where nothing is passed in-out | [State and borrowing][bor] |
+| B51 | an in-out argument, or one for a slice that stores, with no `!`, or a `!` where nothing is passed in-out | [State and borrowing][bor] |
 | B52 | a written number that breaks the condition of its parameter | [Data and codata][data] |
 | B53 | `break` or `continue` with no loop around it in the same function | [Blocks and control flow][blk] |
-| B54 | a bare name that operations of two effects fit | [Effects][eff] |
+| B54 | a bare name that operations of two effects fit, or an operation and a function of core, or functions of two imported modules | [Effects][eff] |
 | B55 | one literal key twice in an update | [Values and updates][val] |
 | B56 | a step `by(0)` with the zero written as a literal | [Blocks and control flow][blk] |
 | B57 | a name twice in one pattern | [Patterns][pat] |
 | B58 | two clauses for one observation or operation | [Objects][obj] |
+| B59 | a call through a `Ptr` of a type that no function of C has | [FFI][ffi] |
+| B60 | a `bindLate` whose table is no literal, or none of the package | [FFI][ffi] |
+| B62 | a lambda over several lines that is not the last argument | [Function values][fv] |
+| B63 | a clause that names `self` where its observation does not, or leaves it out where the observation takes the object over | [Objects][obj] |
+| B64 | a dot call without parentheses of a function that changes its receiver or needs an effect | [Calling functions][call] |
+| B65 | a `Kept` of a type that is not written out | [FFI][ffi] |
+| B66 | a union not built from one member, or a member changed alone | [FFI][ffi] |
+| B67 | a `p.field` that does not name a field of data with C's layout | [FFI][ffi] |
+| B61 | a store through a slice that reads, or `!` before one | [State and borrowing][bor] |
 
 ### Compile time: D
 
@@ -595,7 +612,7 @@ The page is that of the reference.
 | U07 | a resource captured by a kept function or an object | [Resources][res] |
 | U08 | a resource bound with `let` or `var` | [Resources][res] |
 | U09 | a resource that is dropped | [Resources][res] |
-| U10 | one value lent or passed in-out twice in one call | [State and borrowing][bor] |
+| U10 | one place lent or passed in-out twice in one call, or used by a function of the call | [State and borrowing][bor] |
 | U11 | a borrow, a unique type or a resource for a type variable that does not take it, at a call | [State and borrowing][bor] |
 | U12 | a `become` that is not the last thing its function does, or that lends a local | [Blocks][blk] |
 | U13 | a `close` that leaves a captured resource open | [Resources][res] |
@@ -606,6 +623,7 @@ The page is that of the reference.
 | U18 | a branch of `par` or `race` that changes a `var` from outside, or shares a value that is not plain | [Concurrency][conc] |
 | U19 | `use` of a value that is no resource | [Resources][res] |
 | U20 | a second use of the value of an `@inplace` variable, which would copy it | [Memory model][mem] |
+| U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used; an item stored into an array while a slice of it with a name is still used | [State and borrowing][bor] |
 
 ### Warnings: W
 
@@ -1019,7 +1037,23 @@ may lend:
   element of a loop, a function, a parameter of a
   lambda.
 - U10: two values lent in one call reach no common
-  state, nor does the function called.
+  state, nor does the function called. A use of a
+  local has the way to the part that is used
+  (`uSteps`, urec.sndl), so two places that part at
+  a field before any index do not meet: a lambda, a
+  block or a local function of a call may use the
+  fields that the call does not hold (`usesPlace`).
+- U21: a borrow with a name, `let c = &s.child`,
+  holds its place from its `let` to its last use
+  (`holdsOf`, ureach.sndl). A change or a move of
+  the place, of what holds it or of a part of it is
+  refused when the body can come from it to a use
+  (`usedAfterEvent`): the other arms of its
+  alternatives are skipped, a `return` ends the
+  way, and the end of a loop around a use stands
+  for the next round. A change in a local function
+  runs where the function is used. Through a slice
+  an item may be stored.
 - U04: a kept function or a clause of an object
   gives away nothing that it captured.
 

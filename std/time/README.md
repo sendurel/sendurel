@@ -52,12 +52,12 @@ pub fn fixed(t: Instant): Clock
 - `sched.clock` is the clock of a scheduler, from core: under `deterministic` it reads the virtual time.
 
 ```
-pub fn measure<T, ..R>(body: {T ..R})
+pub fn measure<pinned T, ..R>(body: {T ..R})
     : (T, Duration) ..R
     needs Clock
 ```
 
-`measure` runs the block and gives its value with the time it took, by `elapsed()`.
+`measure` runs the block and gives its value with the time it took, by `elapsed()`. The value may be unique, as an `Array` is.
 
 ```
 let (rows, took) = measure { load(path) }

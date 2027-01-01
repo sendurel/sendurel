@@ -130,7 +130,7 @@ ch.close()       // changes the channel
 - Parentheses on a dot call are a signal that something happens.
 - Reading shared state counts as changing nothing, so `cell.value` drops them, though two reads may give different values. A call that changes shared state, such as `ch.close()` on a channel, keeps them.
 - A dot call whose function takes its first parameter in-out changes the receiver, so it keeps its parentheses. See in-out arguments under State and borrowing.
-- The compiler enforces it, because it knows each function's effects. There is one correct spelling for every call.
+- A call that changes its receiver or needs an effect, written without parentheses, is a compile error. There is one correct spelling for every call.
 - A function called without a dot always takes parentheses: `now()`, `fresh()`.
 
 **Statement functions.** A function declared without parentheses around its single parameter is called the same way, and only as a whole statement. It may have named exits, and they are handled with `on` or `orelse` like those of any call.

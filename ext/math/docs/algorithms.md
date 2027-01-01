@@ -1,6 +1,6 @@
 # The algorithms of math
 
-Nine modules of `ext/math`, for primes, counting, polynomials, roots, integrals, differential equations, curves through points, least squares and distributions.
+Ten modules of `ext/math`, for derivatives, primes, counting, polynomials, roots, integrals, differential equations, curves through points, least squares and distributions.
 
 ```
 import ext/math.integrate { simpson }
@@ -16,6 +16,7 @@ Each module stands alone. A function that may fail takes a named exit, and an ar
 
 | Module | What it holds |
 | --- | --- |
+| `math.dual` | Derivatives, by numbers that carry their slope |
 | `math.primes` | Primes, factors, congruences |
 | `math.combinatorics` | Orders, choices, splittings and their counts |
 | `math.polynomial` | Polynomials with operators, their roots, interpolation |
@@ -25,6 +26,47 @@ Each module stands alone. A function that may fail takes a named exit, and an ar
 | `math.interpolate` | Lines and splines through points |
 | `math.regression` | Least squares |
 | `math.distributions` | Densities, chances, quantiles, samples |
+
+## Derivatives
+
+```
+pub data Dual =
+  (value: Float, slope: Float)
+
+pub fn variable(x: Float): Dual
+pub fn constant(x: Float): Dual
+pub fn derivative(f: Dual -> Dual,
+                  x: Float): Float
+pub fn gradient(f: List<Dual> -> Dual,
+                at: List<Float>)
+    : List<Float>
+pub fn newton(f: Dual -> Dual,
+              start: Float,
+              tolerance: Float = 1e-12,
+              steps: Int = 50): Float
+    | noConverge
+```
+
+- A `Dual` is a value with its derivative. A function written for `Dual` works out both, so the derivative has no step size and no error but rounding.
+- `+`, `-`, `*`, `/` and `**` take two `Dual`, or a `Dual` and a `Float` on either side. A literal stands beside them as it is.
+- The functions are `sqrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh` and `abs`. Each has the name of its twin in `std/math`.
+- Loops and branches work as in any function. A branch asks for `x.value`: a `Dual` has no order.
+- `gradient` calls the function once for each variable.
+- `newton` finds a root as the one of `math.roots` does, and needs no derivative.
+- A slope may be infinite, as that of `sqrt` at 0. The slope of `abs` at 0, where there is none, is 0.
+
+```
+import ext/math.dual as dual
+
+dual.derivative(x => x * x * x, 2.0)
+// 12.0
+dual.gradient(v => v[0] * v[0] * v[1],
+              [3.0, 5.0])
+// [30.0, 9.0]
+let r = dual.newton(
+  x => dual.cos(x) - x, 1.0)
+// 0.7390851332151607
+```
 
 ## Primes
 
@@ -111,6 +153,7 @@ pub fn polynomial<T>(cs: List<T>)
 - `p.at(x)` is the value at `x`. `compose(p, q)` puts `q` in for the variable of `p`.
 - `p.coefficients`, `p.degree`, `p.derivative` and `p.integral` say what they give. The zero polynomial has the degree -1.
 - `p.realRoots` gives the real roots of a polynomial over `Float`, each once. Two roots that the rounding of the coefficients hides from each other count as one.
+- `realRoots` takes the coefficients as rounded. From a degree of about 38 this may hide roots that lie near one another. For exact coefficients, `p.realRoots(0.0)` finds these too.
 - `commonDivisor` counts small remainders as zero, since floats round.
 - `through(points)` is the polynomial through the points, and `lagrange(points, x)` its value at `x`. Two points with one x take the exit `repeated`.
 
@@ -133,7 +176,7 @@ pub fn bisect(f: Float -> Float,
 ```
 
 - `brent(f, from, to)` is the one to take when the root lies between two known points. `bisect` is slower and simpler.
-- `newton(f, slope, start)` needs the derivative. `secant(f, first, second)` does without.
+- `newton(f, slope, start)` needs the derivative, and the one of `math.dual` works it out. `secant(f, first, second)` does without.
 - `fixedPoint(f, start)` finds the `x` that `f` gives back.
 - The tolerance is a distance, `1e-12` when it is not given. Near a large root, whose `Float`s lie further apart, a step of the last digit ends the search.
 - `minimum(f, from, to)` finds the lowest point of a function with one valley.

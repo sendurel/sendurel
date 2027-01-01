@@ -26,10 +26,47 @@
 //
 // A call with none of these is a plain call.
 //
+// A function of a table (`late "gl"`) is called
+// through the word that the table has for it, and so
+// is one behind a `Ptr` of a function type:
+//
+//   let $t4 = pointerCall(
+//     lateWord("me/gl gl glClear").load,
+//     "`glClear` ...", $t2, $t3)
+//
+// The text is that of the bug when the pointer is
+// null. The form has the call as that of a function
+// of C with no name (`$ptr`), whose signature is that
+// of the type of the pointer.
+//
 // The item of a `Ptr` that is data with C's layout
 // (`@layout(C)`) is read and written field by field,
 // each at its place in C, so what comes after knows
-// numbers and pointers only (`itemL`).
+// numbers and pointers only (`itemL`). An array in it
+// is read into a new one. The items of an array of
+// numbers lie as C has them, so they are copied at
+// once; those of any other are read one by one.
+//
+// A union (`@layout(CUnion)`) is held as its bytes, an
+// array: a member is read from their address each time
+// (`memberL`), and a value is built by writing one
+// member into zeros (`unionL`).
+
+//
+// Such data by value (`fn move(to: Vector2): Rect`)
+// goes to C as what it holds, a value each, and comes
+// back through room for it, whose address is the first
+// argument: the thread's own for up to 32 bytes, else
+// of `malloc`. The machine level puts the parts where C
+// takes them, by the signature.
+//
+//   let $t6 = foreignRoom()
+//   move($t6, $t1.x, $t1.y)
+//   let $t7 = Rect($t6.load, ...)
+//
+// A function of `export "C"` with such data has an
+// entry of its own (`exportEntryL`), which takes the
+// addresses.
 
 import sndl/check
 import sndl/check { CExpr, Entry, Ty, What }
@@ -42,8 +79,9 @@ data Around = (before: List<Stmt>, after: List<Stmt>)
 pub fn isForeign(lx: LX, e: Entry): Bool =
   if e.what != WExtern or e.hasBody then return false
   if lx.db.mods[e.module].pkg == "sndl/runtime" then return false
-  e.annots.has("lastError") or e.annots.has("systemError") or e.variadic
+  e.late != "" or e.annots.has("lastError") or e.annots.has("systemError") or e.variadic
     or e.blocking or e.params.any(p => isInOut(p.ty) or isCStr(lx, p.ty))
+    or check.hasStructs(lx.db, e)
 
 fn isCStr(lx: LX, t: Ty): Bool = isCoreTy(lx, t, "CStr")
 
@@ -71,18 +109,33 @@ pub fn foreignL(lx: !LX, ref: Int, args: List<Arg>, t: Ty, at: Int): Expr =
   let name = if e.symbol == "" then e.name else e.symbol
   ar.before .= push(run(at, coreCall(!lx, "foreignCall",
     [Expr(at, lx.strTy, EStr(name))], [], YUnit, at)))
+  let res = if e.hasResult then e.result else YUnit
+  let back = if check.isCLayout(lx.db, res) then res else YUnit
+  // the place of each parameter among what is passed,
+  // where data takes more than one
+  var first: List<Int> = []
+  var n = if back is YUnit then 0 else 1
+  for p in e.params
+    first .= push(n)
+    n += if check.isCLayout(lx.db, p.ty)
+      then check.cLeaves(lx.db, p.ty).size else 1
   var passed: List<Arg> = []
   for a in vals
     match a.role
       RParam(k) =>
+        let to = if k < first.size then first[k] else n + k - first.size
         if k >= e.params.size then
           // after `...`: a text goes as a `CStr` does
           let v = if isCoreTy(lx, a.value.ty, "Str")
             then textArg(!lx, !ar, a.value, at) else a.value
-          passed .= push(Arg(a.role, v))
+          passed .= push(Arg(RParam(to), v))
+        else if check.isCLayout(lx.db, e.params[k].ty) then
+          let parts = partsOfL(!lx, !ar.before, a.value, e.params[k].ty, at)
+          for (j, v) in parts.indexed
+            passed .= push(Arg(RParam(to + j), v))
         else
           let v = foreignArg(!lx, !ar, e.params[k].ty, a.value, at)
-          passed .= push(Arg(a.role, v))
+          passed .= push(Arg(RParam(to), v))
       _ => passed .= push(a)
   let errs = e.annots.has("lastError")
   let sysErrs = e.annots.has("systemError")
@@ -96,12 +149,19 @@ pub fn foreignL(lx: !LX, ref: Int, args: List<Arg>, t: Ty, at: Int): Expr =
   if sysErrs then
     ar.before .= push(run(at, coreCall(!lx, "setLastError",
       [Expr(at, wordTy, ELit("int", "0"))], [], YUnit, at)))
-  let res = if e.hasResult then e.result else YUnit
-  let isUnit = expandTy(lx, res) is YUnit
-  let call = Expr(at, res, ECall(FEntry(ref, entryName(lx, ref), []), passed,
-    [], false))
+  let room = roomL(!lx, !ar.before, back, at)
+  passed = room.map(r => Arg(RParam(0), r)) + passed
+  let given = if room.isEmpty then res else YUnit
+  let isUnit = expandTy(lx, given) is YUnit
+  let call = if e.late != "" then lateCallL(!lx, e,
+    passed.sortBy(a => slotOf(a)).map(a => a.value), given, at)
+    else Expr(at, given, ECall(FEntry(ref, entryName(lx, ref), []), passed,
+      [], false))
   var out: List<Expr> = []
-  if isUnit then ar.before .= push(run(at, call))
+  if not room.isEmpty then
+    ar.before .= push(run(at, call))
+    out .= push(roomBack(!lx, !ar.before, room[0], back, at))
+  else if isUnit then ar.before .= push(run(at, call))
   else out .= push(bound(!lx, !ar.before, call))
   if errs then
     let n = coreCall(!lx, "load", [errorAt(!lx, at)], [intTy], intTy, at)
@@ -118,16 +178,207 @@ pub fn foreignL(lx: !LX, ref: Int, args: List<Arg>, t: Ty, at: Int): Expr =
   Expr(at, t, EBlock(ar.before + ar.after
     + [Stmt(at, SExpr(Expr(at, t, kind)))]))
 
+fn slotOf(a: Arg): Int =
+  match a.role
+    RParam(i) => i
+    _ => 1 << 30
+
+// ---- data by value
+
+// What `v`, a read of a local, holds for C: its parts,
+// or itself when it is no data with C's layout.
+fn partsOfL(lx: !LX, pre: !List<Stmt>, v: Expr, t: Ty, at: Int): List<Expr> =
+  var out: List<Expr> = []
+  if check.cArray(lx.db, t) is Some((item, n)) then
+    for i in 0..n
+      let x = bound(!lx, !pre, itemOfL(!lx, v, item, i, at))
+      out = out + partsOfL(!lx, !pre, x, item, at)
+    return out
+  let ref = check.cLayoutRef(lx.db, t)
+  if ref < 0 then return [v]
+  for (f, _) in check.cFields(lx.db, ref)
+    let x = Expr(at, f.ty, EField(v, f.name))
+    out = out + partsOfL(!lx, !pre, x, f.ty, at)
+  out
+
+// Item `i` of the array `a`.
+fn itemOfL(lx: !LX, a: Expr, item: Ty, i: Int, at: Int): Expr =
+  coreCall(!lx, "itemAt", [a, byte(lx, i, at)], [item], item, at)
+
+// The most bytes that C gives back in registers, which
+// is what the block of a thread has room for.
+let threadRoom: Int = 32
+
+// The room for data of type `t` that C gives, or none
+// for `()`.
+fn roomL(lx: !LX, out: !List<Stmt>, t: Ty, at: Int): List<Expr> =
+  if t is YUnit then return []
+  let (size, _) = check.cSize(lx.db, t)
+  let p = ptrTo(lx, coreTy(lx, "U8"))
+  let room = if size <= threadRoom then coreCall(!lx, "foreignRoom", [], [],
+    p, at) else coreCall(!lx, "malloc", [Expr(at, coreTy(lx, "CSize"),
+    ELit("int", "{size}"))], [], p, at)
+  [bound(!lx, !out, room)]
+
+// The data that C left in its room.
+fn roomBack(lx: !LX, out: !List<Stmt>, room: Expr, t: Ty, at: Int): Expr =
+  let v = bound(!lx, !out, loadAt(!lx, room, 0, t, at))
+  let (size, _) = check.cSize(lx.db, t)
+  if size > threadRoom then
+    out .= push(run(at, coreCall(!lx, "free", [room], [], YUnit, at)))
+  v
+
+/// The entry of a function of `export "C"` that takes
+/// or gives data by value: it takes the address of
+/// each, that of the room for the result first.
+pub fn exportEntryL(lx: !LX, id: Int): Decl =
+  let e = entryOf(lx, id)
+  let at = e.at
+  let bytes = ptrTo(lx, coreTy(lx, "U8"))
+  let back = e.hasResult and check.isCLayout(lx.db, e.result)
+  let m = mark(lx)
+  var ps: List<Param> = []
+  var out: List<Stmt> = []
+  var room: List<Expr> = []
+  if back then
+    let n = bindLocal(!lx, tempName(!lx), LParam)
+    ps .= push(Param(n, bytes, LParam))
+    room .= push(Expr(at, bytes, ELocal(localRead(lx, n), false)))
+  var args: List<Arg> = []
+  for (i, p) in e.params.indexed
+    let data = check.isCLayout(lx.db, p.ty)
+    let t = if data then bytes else p.ty
+    let n = bindLocal(!lx, tempName(!lx), LParam)
+    ps .= push(Param(n, t, LParam))
+    let v = Expr(at, t, ELocal(localRead(lx, n), false))
+    args .= push(Arg(RParam(i), if data then loadAt(!lx, v, 0, p.ty, at)
+      else v))
+  let res = if e.hasResult then e.result else YUnit
+  let call = Expr(at, res, ECall(FEntry(id, entryName(lx, id), []), args, [],
+    false))
+  var last = call
+  if back then
+    let v = bound(!lx, !out, call)
+    storeAt(!lx, !out, room[0], 0, res, v, at)
+    last = Expr(at, YUnit, EUnit)
+  leave(!lx, m)
+  let t = if back then YUnit else res
+  DEntry(id, entryName(lx, id) + entryMark, ps, t,
+    Expr(at, t, EBlock(out + [Stmt(at, SExpr(last))])))
+
+/// What the name of such an entry has after that of
+/// its function.
+pub let entryMark: Str = "$c"
+
+// ---- a function found at run time
+
+/// The function type of a `Ptr` to a function.
+pub fn fnOfPtrL(lx: LX, t: Ty): Option<Ty> =
+  match expandTy(lx, t)
+    YNamed(_, [f], _, _) =>
+      if isCoreTy(lx, t, "Ptr") and expandTy(lx, f) is YFn(_, _, _, _, _)
+          then Some(expandTy(lx, f)) else None
+    _ => None
+
+/// A call through the pointer `p` to a function of
+/// type `ft`.
+pub fn pointerL(lx: !LX, p: Expr, ft: Ty, args: List<Expr>, t: Ty, at: Int)
+    : Expr =
+  let ps = match ft
+    YFn(ps, _, _, _, _) => ps
+    _ => []
+  let m = mark(lx)
+  var ar = Around([], [])
+  let f = bound(!lx, !ar.before, p)
+  var vals: List<Expr> = []
+  for a in args
+    vals .= push(bound(!lx, !ar.before, a))
+  let res = match ft
+    YFn(_, r, _, _, _) => r
+    _ => YUnit
+  let back = if check.isCLayout(lx.db, res) then res else YUnit
+  let room = roomL(!lx, !ar.before, back, at)
+  var passed = room
+  for (i, v) in vals.indexed
+    let dots = i >= ps.size or check.isDotsTy(ps[i])
+    let text = if dots then isCoreTy(lx, v.ty, "Str") else isCStr(lx, ps[i])
+    if dots or text then
+      passed .= push(if text then textArg(!lx, !ar, v, at) else v)
+    else passed = passed + partsOfL(!lx, !ar.before, v, ps[i], at)
+  let given = if room.isEmpty then t else YUnit
+  var last = throughL(!lx, f, "a call of a null function pointer", passed, ft,
+    given, at)
+  if not room.isEmpty then
+    ar.before .= push(run(at, last))
+    last = roomBack(!lx, !ar.before, room[0], back, at)
+  leave(!lx, m)
+  Expr(at, t, EBlock(ar.before + [Stmt(at, SExpr(last))]))
+
+// `pointerCall` of core: `why` is the text of the bug
+// when the pointer is null.
+fn throughL(lx: !LX, p: Expr, why: Str, args: List<Expr>, ft: Ty, t: Ty,
+            at: Int): Expr =
+  coreCall(!lx, "pointerCall", [p, Expr(at, lx.strTy, EStr(why))] + args,
+    [ft], t, at)
+
+// A call of `e`, a function of a table, with the
+// arguments that C takes.
+fn lateCallL(lx: !LX, e: Entry, args: List<Expr>, res: Ty, at: Int): Expr =
+  var ps: List<Ty> = []
+  for p in e.params
+    // C takes the address of an in-out word
+    ps .= push(if isInOut(p.ty) then ptrTo(lx, unInOut(p.ty)) else p.ty)
+  if e.variadic then ps .= push(YVar(check.dotsName, false))
+  let ft = YFn(ps, res, check.emptyRow(), false, false)
+  let to = ptrTo(lx, ft)
+  let name = check.exportName(e)
+  let word = lateWordL(!lx, e.module, e.late, name, to, at)
+  let p = coreCall(!lx, "load", [word], [to], to, at)
+  throughL(!lx, p, "`{name}` of the table `{e.late}` is not bound: "
+    + "`bindLate` did not find it, or did not run", args, ft, res, at)
+
+// The address of the word that the table `table` of
+// the package of module `m` has for the function
+// `name` of C.
+fn lateWordL(lx: !LX, m: Int, table: Str, name: Str, to: Ty, at: Int): Expr =
+  let key = "{lx.db.mods[m].pkg} {table} {name}"
+  coreCall(!lx, "lateWord", [Expr(at, lx.strTy, EStr(key))], [to],
+    ptrTo(lx, to), at)
+
+/// The table that a call of `bindLate` names.
+pub fn lateNameOf(c: CExpr): Str =
+  match c.kind
+    check.KText(parts, _, _, _) => if parts.size == 1 then parts[0] else ""
+    _ => ""
+
+/// What `bindLate` fills: the names in C of the
+/// table's functions, a line each, and the address of
+/// the list of their words.
+pub fn lateWordsL(lx: !LX, table: Str, at: Int): Expr =
+  let m = lx.db.files[lx.fi].module
+  let names = check.lateFns(lx.db, m, table).map(
+    id => check.exportName(entryOf(lx, id))).join("\n")
+  let key = "{lx.db.mods[m].pkg} {table} {names}"
+  let word = ptrTo(lx, ptrTo(lx, coreTy(lx, "U8")))
+  let words = coreCall(!lx, "lateTable", [Expr(at, lx.strTy, EStr(key))], [],
+    ptrTo(lx, word), at)
+  Expr(at, YTuple([lx.strTy, words.ty]),
+    ETuple([Expr(at, lx.strTy, EStr(names)), words]))
+
 /// The name of a function of `export "C"` where a
-/// `Ptr` stands: the address of its entry for C.
+/// `Ptr` stands: the address of its entry for C. With
+/// data by value the name is followed by the signature.
 pub fn exportL(lx: !LX, c: CExpr): Expr =
   let at = c.range.start
   let e = entryOf(lx, c.ref)
   let f = match expandTy(lx, c.ty)
     YNamed(_, [t], _, _) => t
     _ => YHole
-  let name = Expr(at, lx.strTy, EStr(check.exportName(e)))
-  let v = Expr(at, f, EGlobal(c.ref, entryName(lx, c.ref), []))
+  let data = check.hasStructs(lx.db, e)
+  let said = if data then " " + check.exportSig(lx.db, e) else ""
+  let name = Expr(at, lx.strTy, EStr(check.exportName(e) + said))
+  let v = Expr(at, f, EGlobal(c.ref, entryName(lx, c.ref)
+    + (if data then entryMark else ""), []))
   coreCall(!lx, "exportAddress", [name, v], [f], c.ty, at)
 
 /// A call of `load`, `store` or `offset` on a pointer
@@ -141,8 +392,8 @@ pub fn itemL(lx: !LX, name: Str, t: Ty, args: List<Arg>, res: Ty, at: Int)
     if size == 0 then return None
     let n = if name == "sizeOf" then size else align
     return Some(Expr(at, res, ELit("int", "{n}")))
-  let ref = check.cLayoutRef(lx.db, t)
-  if ref < 0 or args.size < 1 then return None
+  let whole = check.isCLayout(lx.db, t) or check.cArray(lx.db, t).isSome
+  if not whole or args.size < 1 then return None
   let m = mark(lx)
   var out: List<Stmt> = []
   var vals: List<Expr> = []
@@ -166,7 +417,12 @@ pub fn itemL(lx: !LX, name: Str, t: Ty, args: List<Arg>, res: Ty, at: Int)
 
 // The value of type `t` at `off` bytes past `p`.
 fn loadAt(lx: !LX, p: Expr, off: Int, t: Ty, at: Int): Expr =
+  if check.cArray(lx.db, t) is Some((item, n)) then
+    return loadArray(!lx, p, off, t, item, n, at)
   let ref = check.cLayoutRef(lx.db, t)
+  if check.isUnionRef(lx.db, ref) then
+    let bytes = bytesTy(lx, t)
+    return unionOf(lx, ref, loadAt(!lx, p, off, bytes, at), t, at)
   if ref < 0 then
     return coreCall(!lx, "load", [fieldAt(!lx, p, byte(lx, off, at), t, at)],
       [t], t, at)
@@ -179,7 +435,21 @@ fn loadAt(lx: !LX, p: Expr, off: Int, t: Ty, at: Int): Expr =
 // `v`, a read of a local, written there.
 fn storeAt(lx: !LX, out: !List<Stmt>, p: Expr, off: Int, t: Ty, v: Expr,
            at: Int) =
+  if check.cArray(lx.db, t) is Some((item, n)) then
+    if isBlockItem(lx, item) then
+      let from = bytesAt(!lx, arrayAt(!lx, v, item, at), item, at)
+      out .= push(run(at, copyL(!lx, moved(!lx, p, off, at), from, t, at)))
+      return
+    let (size, _) = check.cSize(lx.db, item)
+    for i in 0..n
+      let x = bound(!lx, !out, itemOfL(!lx, v, item, i, at))
+      storeAt(!lx, !out, p, off + i * size, item, x, at)
+    return
   let ref = check.cLayoutRef(lx.db, t)
+  if check.isUnionRef(lx.db, ref) then
+    let b = bytesTy(lx, t)
+    storeAt(!lx, !out, p, off, b, Expr(at, b, EField(v, unionBytes)), at)
+    return
   if ref < 0 then
     out .= push(run(at, coreCall(!lx, "store",
       [fieldAt(!lx, p, byte(lx, off, at), t, at), v], [t], YUnit, at)))
@@ -187,6 +457,125 @@ fn storeAt(lx: !LX, out: !List<Stmt>, p: Expr, off: Int, t: Ty, v: Expr,
   for (f, by) in check.cFields(lx.db, ref)
     let x = Expr(at, f.ty, EField(v, f.name))
     storeAt(!lx, !out, p, off + by, f.ty, x, at)
+
+// ---- an array and a union in data with C's layout
+
+// Whether an array has the items of this type as C has
+// them: numbers and pointers.
+fn isBlockItem(lx: LX, item: Ty): Bool =
+  not check.isCLayout(lx.db, item) and not check.cArray(lx.db, item).isSome
+
+// A new array of type `t` from what is at `off` bytes
+// past `p`.
+fn loadArray(lx: !LX, p: Expr, off: Int, t: Ty, item: Ty, n: Int, at: Int)
+    : Expr =
+  if isBlockItem(lx, item) then
+    let m = mark(lx)
+    var out: List<Stmt> = []
+    let a = bound(!lx, !out, zeroArray(!lx, t, item, at))
+    let to = bytesAt(!lx, arrayAt(!lx, a, item, at), item, at)
+    out .= push(run(at, copyL(!lx, to, moved(!lx, p, off, at), t, at)))
+    leave(!lx, m)
+    return Expr(at, t, EBlock(out + [Stmt(at, SExpr(a))]))
+  let (size, _) = check.cSize(lx.db, item)
+  var items: List<Expr> = []
+  for i in 0..n
+    items .= push(loadAt(!lx, p, off + i * size, item, at))
+  let xs = Expr(at, listOfTy(lx, item), EList(items))
+  Expr(at, t, ECall(FEntry(arrayRef(lx), "Array.from", [item]),
+    [Arg(RParam(0), xs)], [], false))
+
+// An array of numbers or pointers, all zero.
+fn zeroArray(lx: !LX, t: Ty, item: Ty, at: Int): Expr =
+  let name = tyName(lx, item)
+  let zero = if name == "Ptr" then coreCall(!lx, "nullPtr", [],
+    item0(lx, item), item, at)
+    else Expr(at, item, if name == "Bool" then ELit("bool", "false")
+      else if name == "F64" or name == "F32" then ELit("float", "0.0")
+      else ELit("int", "0"))
+  Expr(at, t, ECall(FEntry(arrayRef(lx), "Array", []), [
+    Arg(RParam(0), sizeE(!lx, t, at)), Arg(RParam(1), zero)], [], false))
+
+// What a pointer points to.
+fn item0(lx: LX, t: Ty): List<Ty> =
+  match expandTy(lx, t)
+    YNamed(_, args, _, _) => args
+    _ => []
+
+// The address of the items of the array `a`.
+fn arrayAt(lx: !LX, a: Expr, item: Ty, at: Int): Expr =
+  coreCall(!lx, "ptr", [a], [item], ptrTo(lx, item), at, on: "Array")
+
+// `p`, a pointer to bytes, `off` further.
+fn moved(lx: !LX, p: Expr, off: Int, at: Int): Expr =
+  let u = coreTy(lx, "U8")
+  coreCall(!lx, "offset", [p, byte(lx, off, at)], [u], ptrTo(lx, u), at)
+
+// Copies the bytes of a `t`.
+fn copyL(lx: !LX, to: Expr, from: Expr, t: Ty, at: Int): Expr =
+  let (size, _) = check.cSize(lx.db, t)
+  coreCall(!lx, "memcpy", [to, from, Expr(at, coreTy(lx, "CSize"),
+    ELit("int", "{size}"))], [], ptrTo(lx, coreTy(lx, "U8")), at)
+
+/// The one field that a union is held as.
+pub let unionBytes: Str = "bytes"
+
+/// The type of that field: as many bytes as the union
+/// has.
+pub fn bytesTy(lx: LX, t: Ty): Ty =
+  let (size, _) = check.cSize(lx.db, t)
+  YNamed(arrayRef(lx), [coreTy(lx, "U8"), YValue("{size}")], -1,
+    check.emptyRow())
+
+// The union `ref` of these bytes.
+fn unionOf(lx: LX, ref: Int, bytes: Expr, t: Ty, at: Int): Expr =
+  let k = entryOf(lx, ref).kids[0]
+  Expr(at, t, ECall(FEntry(k, entryName(lx, k), []),
+    [Arg(RParam(0), bytes)], [], false))
+
+/// A union built from its member `i`, of value `v`: the
+/// other bytes are zero.
+pub fn unionL(lx: !LX, i: Int, v: Expr, t: Ty, at: Int): Expr =
+  let ref = check.cLayoutRef(lx.db, t)
+  let u = coreTy(lx, "U8")
+  let bytes = bytesTy(lx, t)
+  let f = entryOf(lx, entryOf(lx, ref).kids[0]).fields[i]
+  let m = mark(lx)
+  var out: List<Stmt> = []
+  let x = bound(!lx, !out, v)
+  let a = bound(!lx, !out, zeroArray(!lx, bytes, u, at))
+  let p = bound(!lx, !out, arrayAt(!lx, a, u, at))
+  storeAt(!lx, !out, p, 0, f.ty, x, at)
+  leave(!lx, m)
+  Expr(at, t, EBlock(out + [Stmt(at, SExpr(unionOf(lx, ref, a, t, at)))]))
+
+/// The part at `path` of the union `v`, read from its
+/// bytes.
+pub fn memberL(lx: !LX, v: Expr, path: List<Str>, at: Int): Option<Expr> =
+  match check.fieldPlace(lx.db, v.ty, path)
+    Some((off, t)) =>
+      let u = coreTy(lx, "U8")
+      let m = mark(lx)
+      var out: List<Stmt> = []
+      let x = bound(!lx, !out, v)
+      let bytes = Expr(at, bytesTy(lx, v.ty), EField(x, unionBytes))
+      let p = bound(!lx, !out, arrayAt(!lx, bytes, u, at))
+      let y = bound(!lx, !out, loadAt(!lx, p, off, t, at))
+      leave(!lx, m)
+      Some(Expr(at, t, EBlock(out + [Stmt(at, SExpr(y))])))
+    None => None
+
+/// `p.field(.a.b)`: the address `p` and the place of the
+/// field in it.
+pub fn fieldL(lx: !LX, p: Expr, path: CExpr, t: Ty, at: Int): Expr =
+  let whole = match expandTy(lx, p.ty)
+    YNamed(_, [x], _, _) => x
+    _ => YHole
+  let names = check.pathFields(path).get orelse []
+  match check.fieldPlace(lx.db, whole, names)
+    Some((off, to)) =>
+      fieldAt(!lx, bytesAt(!lx, p, whole, at), byte(lx, off, at), to, at)
+    None => unsupported(!lx, "`field` with no path of fields", at, t)
 
 fn byte(lx: LX, n: Int, at: Int): Expr =
   Expr(at, coreTy(lx, "I64"), ELit("int", "{n}"))
@@ -265,16 +654,10 @@ fn ptrTo(lx: LX, t: Ty): Ty =
     YNamed(r, _, _, _) => YNamed(r, [t], -1, check.emptyRow())
     other => other
 
-// A call of a function of core by its name; of two,
-// the one on a `Ptr`.
+// A call of a function of core by its name.
 fn coreCall(lx: !LX, name: Str, args: List<Expr>, tys: List<Ty>, t: Ty,
-            at: Int): Expr =
-  let ids = (lx.db.names.get(0) orelse [:]).get(name) orelse []
-  var id = -1
-  for i in ids
-    let ps = lx.db.entries[i].params
-    let onPtr = not ps.isEmpty and tyName(lx, ps[0].ty) == "Ptr"
-    if id < 0 or onPtr then id = i
+            at: Int, on: Str = "Ptr"): Expr =
+  let id = coreId(lx, name, on)
   if id < 0 then
     return unsupported(!lx, "a foreign call with no `{name}` in core", at, t)
   var as2: List<Arg> = []
@@ -282,3 +665,18 @@ fn coreCall(lx: !LX, name: Str, args: List<Expr>, tys: List<Ty>, t: Ty,
     as2 .= push(Arg(RParam(i), a))
   Expr(at, t, ECall(FEntry(id, entryName(lx, id), tys),
     as2 + hiddenArgs(!lx, id, [], tys, at), [], false))
+
+/// A function of core by its name, or -1; of two,
+/// the one on a `Ptr`, or on `on`.
+pub fn coreId(lx: LX, name: Str, on: Str = "Ptr"): Int =
+  let ids = (lx.db.names.get(0) orelse [:]).get(name) orelse []
+  var id = -1
+  for i in ids
+    let ps = lx.db.entries[i].params
+    if id < 0 or not ps.isEmpty and firstOn(lx, ps[0].ty) == on then id = i
+  id
+
+// The name of the type of a first parameter, `Array`
+// for a slice.
+fn firstOn(lx: LX, t: Ty): Str =
+  if expandTy(lx, t) is YSlice(_, _) then "Array" else tyName(lx, t)

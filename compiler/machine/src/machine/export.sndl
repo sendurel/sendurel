@@ -11,9 +11,9 @@
 // - C may have changed the register of the thread's
 //   words, so the entry asks the system for them, by
 //   the key that the runtime made at the start
-//   (`cKeyAt`). A thread that the program did not
-//   start has none, and the program ends with a
-//   message (`strangerRoutine`).
+//   (`cKeyAt`). A thread that C started has none at
+//   its first call, and gets a block there
+//   (`adoptRoutines`).
 // - C runs on the stack that the system gave the
 //   thread (`callOnSystem`), so its record is current,
 //   and the function goes on there. What lies outside
@@ -29,7 +29,15 @@
 //   own frames, and its walk ends at the entry: it is
 //   reported, and the program ends.
 
-import sndl/form { FClass }
+//
+// Data by value (cabi.sndl) is put together in the
+// frame, unless C has it in memory, and the function
+// that is called takes the address of each, that of
+// the room for the result first (`exportEntryL` of
+// compiler/core).
+
+import sndl/form
+import sndl/form { CType, FClass }
 import sndl/x64
 import sndl/x64 { Cond, Op, Size }
 
@@ -37,10 +45,8 @@ import sndl/x64 { Cond, Op, Size }
 /// which a thread finds its own block, and 1: word
 /// 68, 0 while there is none. The runtime makes the
 /// key and sets it for each thread (foreign.sndl). It
-/// belongs to the process. The word after it, 69,
-/// counts the functions that C called on the main
-/// thread and that kept its scheduler (foreign.sndl
-/// of the runtime).
+/// belongs to the process. So do the word after it, 69,
+/// and words 73 and 74 (foreign.sndl of the runtime).
 pub let cKeyAt: Int = 544
 
 // The words of a thread that an entry keeps: the
@@ -57,26 +63,45 @@ fn blockBytes(): Int = (threadTailAt + tailBytes + 15) / 16 * 16
 fn kept(k: Int): MOpnd = mem(5, -8 * (k + 1))
 
 /// The entry of `unit`, a function of `export "C"`,
-/// for C: `C:<name>`.
-fn exportFn(p: Prog, unit: Int, name: Str, g: !G, data: !List<DItem>)
-    : MFn =
+/// for C: `C:<name>`. `sig` is its signature when it
+/// has data by value, else "".
+fn exportFn(p: Prog, unit: Int, name: Str, sig: Str, g: !G): MFn =
   let u = unitAt(p, unit)
   let abi = cAbi(g)
   let regs = cWordRegs(abi)
-  let cs = u.params.map(fp => u.vals[fp.n].cls)
+  let (types, res) = form.foreignTypes(sig)
+  let back = cBack(abi, res)
+  // the room for a result is a parameter of ours
+  let given = u.params.map(fp => u.vals[fp.n].cls)
+    .drop(if back == BackValue then 0 else 1)
+  var cs: List<CType> = []
+  for (i, c) in given.indexed
+    let data = i < types.size and types[i] is CData(_, _, _)
+    cs .= push(if data then types[i] else COne(c))
   let n = cs.size
-  let (places, _) = cPlaces(abi, cs, -1)
+  let first = if back == BackValue then 0 else 1
+  let (places, _) = cPlaces(abi, cs, -1, back)
   let saved = if abi == WinX64 then keptRegs + [6, 7] else keptRegs
   // the frame: the registers, the words, the
   // arguments as they came, the same as ours, the
   // vector registers, and what a call takes
   let atWords = saved.size
   let atIn = atWords + outerWords.size
-  let atOurs = atIn + n
-  let words = atOurs + n.larger(1)
+  let atRoom = atIn + n
+  let atOurs = atRoom + first
+  let ours = n + first
+  var words = atOurs + ours.larger(1)
+  // the data, with a word more: a part of 4 bytes is
+  // written as 8
+  var made: List<Int> = []
+  for c in cs
+    if c is CData(size, _, _) then words += (size + 7) / 8 + 1
+    made .= push(-8 * words)
+  if back is BackParts(_) then words += 5
+  let backAt = -8 * words
   let vecs = if abi == WinX64 then 8 else 0
   let vecAt = (words + 1) / 2 * 2 + 2 * vecs
-  let more = (n - 6).larger(0)
+  let more = (ours - 6).larger(0)
   let room = (more + 1) / 2 * 2
   let size = 8 * (vecAt + room.larger(4))
   var out: List<MItem> = [r(Push, [reg(5)]), r(Mov, [reg(5), reg(4)]),
@@ -85,23 +110,35 @@ fn exportFn(p: Prog, unit: Int, name: Str, g: !G, data: !List<DItem>)
     out .= push(r(Mov, [kept(i), reg(rg)]))
   for i in 0..vecs
     out .= push(r(x64.Movapd, [mem(5, 16 * i - 8 * vecAt), x(8 + i)]))
+  if back is BackRoom(inX8) then
+    out .= push(r(Mov, [kept(atRoom), reg(if inX8 then 0 else regs[0])]))
   for (i, pl) in places.indexed
     match pl
-      InWord(k) => out .= push(r(Mov, [kept(atIn + i), reg(regs[k])]))
-      InFloat(k, _) => out .= push(r(Movq, [kept(atIn + i), x(k)]))
-      _ => ()
+      Whole(q) | Address(q) =>
+        match q
+          InWord(k) => out .= push(r(Mov, [kept(atIn + i), reg(regs[k])]))
+          InFloat(k, _) => out .= push(r(Movq, [kept(atIn + i), x(k)]))
+          _ => ()
+      Parts(qs) =>
+        for q in qs
+          let to = mem(5, made[i] + q.from)
+          match q.to
+            InWord(k) => out .= push(r(Mov, [to, reg(regs[k])]))
+            InFloat(k, _) => out .= push(r(Movq, [to, x(k)]))
+            OnStack(at, _) =>
+              if not allOnStack(qs) then
+                out .= push(r(Mov, [reg(0), mem(5, 16 + at)]))
+                out .= push(r(Mov, [to, reg(0)]))
   // the thread's block
-  let first = if abi == WinX64 then 1 else 7
-  let find = if g.win then "TlsGetValue" else "pthread_getspecific"
-  out = out + [r(Mov, [reg(first), ripAt(rtWords, cKeyAt)]),
-    r(Sub, [reg(first), imm(1)]),
+  let arg0 = if abi == WinX64 then 1 else 7
+  let find = if g.win then "FlsGetValue" else "pthread_getspecific"
+  out = out + [r(Mov, [reg(arg0), ripAt(rtWords, cKeyAt)]),
+    r(Sub, [reg(arg0), imm(1)]),
     r(Call, [sym(cSym(find))])]
   if g.arm then out .= push(r(Mov, [reg(0), reg(7)]))
   out = out + [r(Test, [reg(0), reg(0)]),
     r(Jcc(CNE), [lbl(0)]),
-    r(Lea, [reg(7), rip(strLit(!g, !data, name))]),
-    r(Call, [sym("sndl_stranger")]),
-    r(Ud2, []),
+    r(Call, [sym("sndl_adopt")]),
     MLabel(0),
     r(Mov, [reg(threadReg), reg(0)])]
   for (i, w) in outerWords.indexed
@@ -110,20 +147,34 @@ fn exportFn(p: Prog, unit: Int, name: Str, g: !G, data: !List<DItem>)
   for w in outerWords
     if w != 328 and w != 400 then
       out .= push(r(Mov, [threadWord(w), imm(0)]))
-  // the scheduler: a new one, but on the main thread
-  // while threads run (foreign.sndl of the runtime)
+  // the scheduler: a new one (foreign.sndl of the
+  // runtime)
   out .= push(r(Call, [sym(rtName("rtCallbackStart"))]))
   // the arguments, as a word each
+  match back
+    BackRoom(_) =>
+      out .= push(r(Mov, [reg(0), kept(atRoom)]))
+      out .= push(r(Mov, [kept(atOurs), reg(0)]))
+    BackParts(_) =>
+      out .= push(r(Lea, [reg(0), mem(5, backAt)]))
+      out .= push(r(Mov, [kept(atOurs), reg(0)]))
+    _ => ()
   for (i, pl) in places.indexed
-    let from = match pl
-      OnStack(at, _) => 16 + at
-      _ => -8 * (atIn + i + 1)
-    out = out + takenWord(cs[i], from)
-    out .= push(r(Mov, [kept(atOurs + i), reg(0)]))
-  for j in 6..n.larger(6)
+    match pl
+      Whole(q) | Address(q) =>
+        let from = match q
+          OnStack(at, _) => 16 + at
+          _ => -8 * (atIn + i + 1)
+        out = out + takenWord(oneOf(cs[i]), from)
+      Parts(qs) =>
+        let from = if allOnStack(qs) then 16 + stackAt(qs[0].to)
+          else made[i]
+        out .= push(r(Lea, [reg(0), mem(5, from)]))
+    out .= push(r(Mov, [kept(atOurs + first + i), reg(0)]))
+  for j in 6..ours.larger(6)
     out .= push(r(Mov, [reg(0), kept(atOurs + j)]))
     out .= push(r(Mov, [mem(4, 8 * (j - 6)), reg(0)]))
-  for j in 0..n.smaller(6)
+  for j in 0..ours.smaller(6)
     out .= push(r(Mov, [reg(argRegs[j]), kept(atOurs + j)]))
   out = out + [siteMark(0),
     r(Call, [sym(codeName(p, unit))]),
@@ -142,8 +193,17 @@ fn exportFn(p: Prog, unit: Int, name: Str, g: !G, data: !List<DItem>)
       out .= push(r(Jcc(CE), [lbl(2)]))
     out .= push(r(Mov, [threadWord(w), reg(0)]))
     if w == 400 then out .= push(MLabel(2))
-  out .= push(r(Mov, [reg(0), kept(atOurs)]))
-  match u.cls
+  match back
+    BackValue => out .= push(r(Mov, [reg(0), kept(atOurs)]))
+    BackRoom(_) => out .= push(r(Mov, [reg(0), kept(atRoom)]))
+    BackParts(qs) =>
+      for q in qs
+        let from = mem(5, backAt + q.from)
+        match q.to
+          InWord(k) => out .= push(r(Mov, [reg(cBackRegs(g)[k]), from]))
+          InFloat(k, _) => out .= push(r(Movq, [x(k), from]))
+          _ => ()
+  if back == BackValue then match u.cls
     CFloat(b) =>
       out .= push(r(Movq, [x(0), reg(0)]))
       if b == 4 then out .= push(r(x64.Cvtsd2ss, [x(0), x(0)]))
@@ -156,17 +216,18 @@ fn exportFn(p: Prog, unit: Int, name: Str, g: !G, data: !List<DItem>)
   routineWith(cSym(name), true, out, [markOne(siteTop, -1)])
 
 // `sndl_c_init`, which `main` calls: the key made, in a
-// program that gives C a function. Another needs no
-// key, and nothing of the threads of C.
-fn cInit(g: G): MFn =
+// program that gives C a function, with the routines
+// for the threads of C. Another needs none of it.
+fn cInit(g: G): List<MFn> =
   if not g.wants.any(w => w.startsWith("export ")) then
-    return routine("sndl_c_init", false, [r(Ret, [])])
-  routine("sndl_c_init", false, [
+    return [routine("sndl_c_init", false, [r(Ret, [])])]
+  adoptRoutines(g) + [routine("sndl_c_init", false, [
     r(Push, [reg(5)]),
     r(Mov, [reg(5), reg(4)]),
+    r(Lea, [reg(7), rip("sndl_adopted_end")]),
     r(Call, [sym(rtName("rtForeignInit"))]),
     r(Pop, [reg(5)]),
-    r(Ret, [])])
+    r(Ret, [])])]
 
 // The word of ours, in rax, for an argument of C at
 // `from` bytes past rbp: a narrow number whole, by
@@ -185,13 +246,32 @@ fn takenWord(c: FClass, from: Int): List<MItem> =
       r(Movq, [reg(0), x(0)])]
     _ => [r(Mov, [reg(0), mem(5, from)])]
 
-// `sndl_stranger`: C called the function whose name is
-// in rdi on a thread that has no block. The runtime
-// writes the message with a block of zeros on the
-// stack, whose limit of 0 lets no stack grow, and ends
-// the program.
-fn strangerRoutine(): MFn =
-  routineWith("sndl_stranger", false, [
+// `sndl_adopt`, which an entry calls on a thread that
+// has no block: the block of the thread, made ready,
+// in rax. The runtime takes the block with one of
+// zeros on the stack, whose limit of 0 lets no stack
+// grow. The entry has kept the registers of C.
+//
+// `sndl_adopted_end`, which the system calls when a
+// thread ends, with its block in the first argument.
+// The block of a thread that the runtime started is
+// left to it.
+fn adoptRoutines(g: G): List<MFn> =
+  let given = if g.win and not g.arm then 1 else 7
+  let end: List<MItem> = [r(Push, [reg(5)]), r(Mov, [reg(5), reg(4)])]
+    + pushSaved() + (if g.win then [r(Push, [reg(6)]), r(Push, [reg(7)])]
+      else []) + [
+      r(x64.Cmp, [mem(given, 0), imm(-1)]),
+      r(Jcc(CNE), [lbl(0)]),
+      r(Mov, [reg(threadReg), reg(given)]),
+      siteMark(0),
+      r(Call, [sym(rtName("rtAdoptedEnd"))]),
+      MLabel(0)] + (if g.win then [
+      r(Mov, [reg(7), mem(5, -64)]), r(Mov, [reg(6), mem(5, -56)])] else [])
+    + [r(Lea, [reg(4), mem(5, -40)])] + popSaved() + [
+      r(Pop, [reg(5)]),
+      r(Ret, [])]
+  [routineWith("sndl_adopt", false, [
     r(Push, [reg(5)]),
     r(Mov, [reg(5), reg(4)]),
     r(Sub, [reg(4), imm(blockBytes())]),
@@ -205,5 +285,11 @@ fn strangerRoutine(): MFn =
     r(Test, [reg(0), reg(0)]),
     r(Jcc(CNE), [lbl(0)]),
     siteMark(0),
-    r(Call, [sym(rtName("rtStranger"))]),
-    r(Ud2, [])], [markOne(siteTop, -1)])
+    r(Call, [sym(rtName("rtAdoptBlock"))]),
+    r(Mov, [reg(threadReg), reg(0)]),
+    r(Call, [sym(rtName("rtAdopt"))]),
+    r(Mov, [reg(0), reg(threadReg)]),
+    r(Mov, [reg(4), reg(5)]),
+    r(Pop, [reg(5)]),
+    r(Ret, [])], [markOne(siteTop, -1)]),
+    routineWith("sndl_adopted_end", false, end, [markOne(siteTop, -1)])]

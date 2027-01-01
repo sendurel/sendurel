@@ -14,7 +14,7 @@
 
 import sndl/source { Range }
 import sndl/syntax {
-  DataBody, Decl, Exits, FnDecl, Head, Ident, ImportDecl, ImportItem,
+  Arg, DataBody, Decl, Exits, FnDecl, Head, Ident, ImportDecl, ImportItem,
   Need, Needs, Param, Type, TypeArg, TypeParams,
 }
 
@@ -28,7 +28,18 @@ fn annotNames(h: Head): List<Str> =
   var out: List<Str> = []
   for a in h.annotations
     out .= push(a.name.text)
+    if a.name.text == "layout" and layoutName(a.args) == "CUnion" then
+      out .= push(unionMark)
   out
+
+/// The name in `@layout(C)`, or "".
+fn layoutName(args: List<Arg>): Str =
+  match args
+    [Positional(v)] =>
+      match v.kind
+        EName(n) => n.text
+        _ => ""
+    _ => ""
 
 fn nameAt(n: Ident, r: Range): Int =
   if n.range.start >= 0 then n.range.start else r.start
@@ -105,7 +116,7 @@ fn packsIn(t: Type, out: !List<Str>) =
     TKeep(_, x) => packsIn(x, !out)
     TWithRest(x, _, _) => packsIn(x, !out)
     TRef(x) => packsIn(x, !out)
-    TSlice(x) => packsIn(x, !out)
+    TSlice(x, _) => packsIn(x, !out)
     TInOut(x) => packsIn(x, !out)
     TOwned(x) => packsIn(x, !out)
     _ => ()
@@ -279,7 +290,8 @@ pub fn lookupType(db: !Db, fi: Int, n: Str, at: Int): Int =
     let ids = typesOf(!db, mod).get(last) orelse []
     if ids.isEmpty then
       addMessage(!db, fi, at, "R02", "the module "
-        + "{q(db.mods[mod].display)} declares no type {q(last)}")
+        + "{q(db.mods[mod].display)} declares no type {q(last)}"
+        + nearTypeIn(!db, mod, last))
       return -1
     if isPrivateTo(db, ids[0], m) then
       addMessage(!db, fi, at, "R02", "the type {q(last)} is private to the "
@@ -301,8 +313,10 @@ pub fn lookupType(db: !Db, fi: Int, n: Str, at: Int): Int =
   if not core.isEmpty and not isPrivateTo(db, core[0], m) then
     return core[0]
   if sc.missing.has(n) or sc.missing.has("*") then return -1
-  addMessage(!db, fi, at, "R02", "no type {q(n)} is known here: it is not "
-    + "declared in the module, imported, or in core")
+  let near = nearType(!db, fi, n)
+  addMessage(!db, fi, at, "R02", "no type {q(n)} is known here"
+    + (if near != "" then near
+      else ": it is not declared in the module, imported, or in core"))
   -1
 
 /// The type a bare name means in a file, or
@@ -331,7 +345,11 @@ pub fn coreType(db: !Db, n: Str): Int =
 /// the type variables in scope.
 pub data RC = (file: Int, tvs: List<TV>)
 
+// The type variable of a name as written. One of a
+// local function hides that of the function around.
 fn findTv(rc: RC, n: Str): Option<TV> =
+  for v in rc.tvs
+    if v.src == n then return Some(v)
   for v in rc.tvs
     if v.name == n then return Some(v)
   None
@@ -424,8 +442,36 @@ fn withRow(base: Ty, row: YRow): Ty =
     YNamed(ref, as, ar, rw) => YNamed(ref, as, ar, joinRows(rw, row))
     _ => base
 
+/// The type that stands for `...` after the
+/// parameters of a function of C: its name is no
+/// name of a type variable.
+pub let dotsName: Str = "..."
+
+/// Whether a parameter in the type of a function of
+/// C is its `...`.
+pub fn isDotsTy(t: Ty): Bool =
+  match t
+    YVar(n, _) => n == dotsName
+    _ => false
+
+// A parameter of a function type. In that of a
+// function of C (`ofC`) it may be a `CStr`, and the
+// last one `...`.
+fn fnParamTy(db: !Db, rc: RC, t: Type, ofC: Bool): Ty =
+  if not ofC then return ty(!db, rc, t)
+  var x = t
+  while x.kind is TParen(i)
+    x = i
+  if x.kind is TDots then return YVar(dotsName, false)
+  db.inForeign = x.kind is TNamed(_, _, _)
+  let out = ty(!db, rc, x)
+  db.inForeign = false
+  out
+
 /// A type as written, resolved in a file.
 pub fn ty(db: !Db, rc: RC, t: Type): Ty =
+  let ofC = db.inCFn
+  db.inCFn = false
   match t.kind
     TNamed(name, args, hasArgs) => named(!db, rc, t.range, name, args)
     TList(elem) =>
@@ -438,15 +484,22 @@ pub fn ty(db: !Db, rc: RC, t: Type): Ty =
         items .= push(ty(!db, rc, x))
       YTuple(items)
     TUnit => YUnit
-    TParen(inner) => ty(!db, rc, inner)
+    // `...` where no pointer to a function of C is
+    TDots =>
+      addMessage(!db, rc.file, t.range.start, "R39", "`...` stands only in "
+        + "the type of a function of C, as `Ptr<(CStr, ...) -> CInt>`")
+      YHole
+    TParen(inner) =>
+      db.inCFn = ofC
+      ty(!db, rc, inner)
     TFn(param, result, rests, exits, needs) =>
       var ps: List<Ty> = []
       match param.kind
         TTuple(es, _) =>
           for x in es
-            ps .= push(ty(!db, rc, x))
+            ps .= push(fnParamTy(!db, rc, x, ofC))
         TUnit => ()
-        _ => ps .= push(ty(!db, rc, param))
+        _ => ps .= push(fnParamTy(!db, rc, param, ofC))
       var row = rowOf(!db, rc, exits, needs)
       for r in rests
         row = addRest(row, restName(!db, rc, r))
@@ -483,7 +536,7 @@ pub fn ty(db: !Db, rc: RC, t: Type): Ty =
     TWithRest(inner, rest, args) =>
       withRow(ty(!db, rc, inner), restRow(!db, rc, rest, args))
     TRef(inner) => YBorrow(ty(!db, rc, inner))
-    TSlice(elem) => YSlice(ty(!db, rc, elem))
+    TSlice(elem, store) => YSlice(ty(!db, rc, elem), store)
     TInOut(inner) => YInOut(ty(!db, rc, inner))
     TRest(name) =>
       let n = ".." + name.text
@@ -589,7 +642,9 @@ fn named(db: !Db, rc: RC, r: Range, name: Ident,
               direct .= push(i)
               db.byUses = db.byUses with [i: db.byUses[i] with (
                 arg: targs.size - 1)]
-          _ => targs .= push(ty(!db, rc, t))
+          _ =>
+            db.inCFn = n == "Ptr"
+            targs .= push(ty(!db, rc, t))
       ArgExits(ex) => row = joinRows(row, rowOf(!db, rc, ex, Needs(-1, [])))
       ArgNeeds(nd) => row = joinRows(row, rowOf(!db, rc, Exits(-1, []), nd))
       ArgArrow(at) => arrow = targs.size
@@ -608,13 +663,14 @@ fn named(db: !Db, rc: RC, r: Range, name: Ident,
         addMessage(!db, rc.file, r.start, "V01", "{q(n)} is a value, the `const` "
           + "parameter, and a type is expected")
         return YHole
-      return YVar(n, v.unique)
+      return YVar(v.name, v.unique)
   let ref = lookupType(!db, rc.file, n, r.start)
   if ref < 0 then return YHole
   if db.entries[ref].module == 0 and db.entries[ref].name == "CStr"
       and not foreign then
     addMessage(!db, rc.file, r.start, "R39", "`CStr` is the type of a parameter "
-      + "of a foreign function only: the call makes it from a `Str`; a "
+      + "of a foreign function, or of the function that a `Ptr` points to, "
+      + "only: the call makes it from a `Str`; a "
       + "string that C gives is a `Ptr<CChar>`, and `Str.fromCStr` "
       + "copies it")
     return YHole
@@ -628,6 +684,10 @@ fn named(db: !Db, rc: RC, r: Range, name: Ident,
     if db.entries[ref].module != db.files[rc.file].module
         and db.entries[ref].module != 0 then
       db.typeUses .= push((rc.file, r.start, ref))
+    let k = db.entries[ref]
+    if k.module == 0 and k.builtin and not targs.isEmpty
+        and (k.name == "Set" or k.name == "Map") then
+      db.keyTypes .= push((rc.file, r.start, ref, targs[0]))
   YNamed(ref, targs, arrow, row)
 
 // For each type argument a name takes: the `const`
@@ -662,9 +722,6 @@ fn notType(db: !Db, rc: RC, a: TypeArg): Bool =
   addMessage(!db, rc.file, r.start, "V01", "{q(srcText(db, rc.file, r))} is a "
     + "value, and a type is expected")
   true
-
-fn plural(n: Int, one: Str): Str =
-  if n == 1 then "1 {one}" else "{n} {one}s"
 
 // R02: the count of the arguments, the place of
 // `=>`, and exits or needs only where the type has

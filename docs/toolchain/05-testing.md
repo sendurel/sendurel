@@ -29,7 +29,7 @@ test "empty input is rejected" {
 }
 ```
 
-A failed `assert` is a `bug`, and the runner supervises each test. Under the line of a test that ended in a `bug`, the runner writes where it happened and the calls that led there. A named exit that leaves a `test` block also fails the test, and the runner reports the exit and its value. A test does not have to handle the exits it does not expect. `return` is not allowed in a test, since the test would pass with its rest not run. A lambda or a local function in a test may use it. `assert` is part of the core library, so code outside tests uses it too.
+A failed `assert` is a `bug`, and the runner supervises each test. Under the line of a test that ended in a `bug`, the runner writes where it happened and the calls that led there. A named exit that leaves a `test` block also fails the test, and the runner reports the exit and its value, as `exit odd(3)`. The value is written as `:?` writes it, and it is left out where its type has no `Show`. A test does not have to handle the exits it does not expect. `return` is not allowed in a test, since the test would pass with its rest not run. A lambda or a local function in a test may use it. `assert` is part of the core library, so code outside tests uses it too.
 
 A block that does not compile is "not built". The other blocks of the target still run. `sndl test` ends with exit code 0 only when every block was built and none failed.
 
@@ -415,7 +415,7 @@ skip       fetchRates, example 1
 ```
 
 - On a package it runs the examples of all its modules. On one file it runs those of that file, which it reads without the rest of its package.
-- An example that does not compile stops the run, as a mistake in a test file does, with a message at its line in the comment.
+- An example that does not compile is "not built", with a message at its line in the comment. The others still run.
 - `@example(run: false)` is compiled only, and listed as skipped.
 
 ## Approved results

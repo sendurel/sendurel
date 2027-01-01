@@ -34,6 +34,8 @@ pub data UReach = (
   // the function values: the events of the start and
   // the end
   frames: List<(Int, Int)>,
+  // the local function whose name stands at a place
+  fnOf: Map<Int, Int>,
 )
 
 /// Reads the record of a body.
@@ -51,7 +53,17 @@ pub fn reachOf(locals: List<ULocal>, kinds: List<Int>, evs: List<UEv>,
       let f = open[open.size - 1]
       open = open.take(open.size - 1)
       frames = frames with [f: (frames[f].0, i)]
-  UReach(locals, kinds, evs, fns, binds, frames)
+  var fnOf: Map<Int, Int> = [:]
+  // the first of a place counts, as for `localFnAt`
+  for i in 0..fns.size
+    let f = fns.size - 1 - i
+    fnOf = fnOf with [fns[f].place: f]
+  UReach(locals, kinds, evs, fns, binds, frames, fnOf)
+
+// The local function whose name stands at `place`.
+fn fnAt(rc: UReach, place: Int): Option<Int> =
+  let f = rc.fnOf.get(place) orelse return None
+  Some(f)
 
 /// Whether a local may reach state at all.
 pub fn holdsState(rc: UReach, u: Int): Bool =
@@ -61,7 +73,7 @@ pub fn holdsState(rc: UReach, u: Int): Bool =
 /// written through, so it is state also over plain items.
 pub fn isSlice(t: Ty): Bool =
   match t
-    YSlice(_) => true
+    YSlice(_, _) => true
     YTuple(items) => items.any(isSlice)
     _ => false
 
@@ -111,19 +123,68 @@ pub fn rootsOf(rc: UReach, u: Int, going: List<Int> = []): List<URoot> =
 /// of the event.
 pub fn usedRoots(rc: UReach, going: List<Int>, of: (Int) -> Bool)
     : List<URoot> =
-  var seen: List<Int> = []
+  // each local with the fields on the way to the part
+  // that is used
+  var seen: List<(Int, List<Str>)> = []
   for (i, e) in rc.evs.indexed
     if e.k != 2 and e.k != 73 and e.k != 74 then continue
     if not of(i) then continue
     if e.k == 2 then
-      if not seen.has(e.a) then seen .= push(e.a)
-    else if localFnAt(rc.fns, e.c) is Some(f) then
-      for u in rc.fns[f].uses
-        if not seen.has(u) then seen .= push(u)
+      let part = (e.a, fieldsOf(e.steps))
+      if not seen.has(part) then seen .= push(part)
+    else if fnAt(rc, e.c) is Some(f) then
+      for part in fnParts(rc, f)
+        if not seen.has(part) then seen .= push(part)
   var out: List<URoot> = []
-  for u in seen
+  for (u, path) in seen
     out = addRoots(out, rootsOf(rc, u, going).filter(r => r.how != 2)
-      .map(r => r with (how: 1)))
+      .map(r => if r.root == u and r.path.isEmpty
+        then r with (how: 1, path: path) else r with (how: 1)))
+  out
+
+// The fields of a whole way, up to its first index.
+fn fieldsOf(steps: List<Str>): List<Str> =
+  var out: List<Str> = []
+  for s in steps
+    if s == "[]" then break
+    out .= push(s)
+  out
+
+// The locals from outside that a local function uses,
+// each with the fields on the way to the part it uses,
+// also through the local functions it calls.
+fn fnParts(rc: UReach, f: Int): List<(Int, List<Str>)> =
+  var out: List<(Int, List<Str>)> = []
+  // each function is walked once, however many calls
+  // lead to it
+  var seen: Set<Int> = Set([])
+  var todo = [f]
+  while not todo.isEmpty
+    let g = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    if seen.has(g) then continue
+    seen .= add(g)
+    let fn0 = rc.fns[g]
+    for i in fn0.from + 1..fn0.to
+      let e = rc.evs[i]
+      if e.k == 2 or e.k == 72 then
+        // one of its own is bound in it
+        if rc.binds[e.a] > fn0.from and rc.binds[e.a] < fn0.to then continue
+        let part = (e.a, fieldsOf(e.steps))
+        if not out.has(part) then out .= push(part)
+      else if e.k == 73 or e.k == 74 then
+        if fnAt(rc, e.c) is Some(h) then
+          if not seen.has(h) then todo .= push(h)
+  out
+
+/// The states that the local function `f` reaches from
+/// outside it.
+pub fn fnRoots(rc: UReach, f: Int): List<URoot> =
+  var out: List<URoot> = []
+  for (u, path) in fnParts(rc, f)
+    out = addRoots(out, rootsOf(rc, u).filter(r => r.how != 2)
+      .map(r => if r.root == u and r.path.isEmpty
+        then r with (how: 1, path: path) else r with (how: 1)))
   out
 
 /// The states of what a call is lent as `x`. A function
@@ -135,6 +196,143 @@ pub fn lentRoots(rc: UReach, x: ULent): List<URoot> =
   let inside = (at: Int) => at >= x.from and at < x.to
   usedRoots(rc, [], i => inside(rc.evs[i].at) and (rc.evs[i].k != 2
     or not inside(rc.locals[rc.evs[i].a].at)))
+
+/// A borrow with a name holds a place: the local `by`
+/// was bound by event `from` to a borrow of the place at
+/// `steps` in the local `root`. `uses` has the events
+/// that use the borrow, each with the use it stands for:
+/// the end of a loop around a use stands for the next
+/// round.
+pub data UHold = (by: Int, root: Int, steps: List<Str>, from: Int,
+                  uses: List<(Int, Int)>)
+
+/// The places that the named borrows of a body hold.
+pub fn holdsOf(rc: UReach): List<UHold> =
+  var out: List<UHold> = []
+  var loops: List<(Int, Int)> = []
+  for (u, l) in rc.locals.indexed
+    let bind = rc.binds[u]
+    if bind < 0 or l.how != 0 or not (l.named or isSlice(l.ty)) then continue
+    if elemOf(rc, u) is Some(_) then continue
+    let v = valueAfter(rc, u, bind)
+    let of = if v < 0 then -1 else rc.evs[v].a
+    var places: List<(Int, List<Str>)> = []
+    for r in rootsOf(rc, u)
+      if r.root == u or r.how != 1 then continue
+      places .= push((r.root,
+        if l.named and r.root == of then l.place else r.path))
+    // a plain value holds no state, and is viewed still
+    if l.named and of >= 0 and of != u and not places.any(p => p.0 == of)
+        and not rc.locals[of].borrowed then
+      places .= push((of, l.place))
+    if places.isEmpty then continue
+    if loops.isEmpty then loops = loopsOf(rc)
+    var uses: List<(Int, Int)> = []
+    for i in useEvents(rc, u, bind)
+      uses .= push((i, i))
+      for (a, b) in loops
+        if a > bind and a < i and i < b and not uses.any(x => x.0 == b) then
+          uses .= push((b, i))
+    if uses.isEmpty then continue
+    for (root, steps) in places
+      out .= push(UHold(u, root, steps, bind, uses))
+  out
+
+// The loops of a body: the events of the start and the
+// end of each.
+fn loopsOf(rc: UReach): List<(Int, Int)> =
+  var out: List<(Int, Int)> = []
+  var open: List<Int> = []
+  for (i, e) in rc.evs.indexed
+    if e.k == 20 then open .= push(i)
+    else if e.k == 21 and not open.isEmpty then
+      out .= push((open[open.size - 1], i))
+      open = open.take(open.size - 1)
+  out
+
+// The events after `bind` that use local `u`: by its
+// name, by a local function that reaches it, or by a
+// function under a name that uses it.
+fn useEvents(rc: UReach, u: Int, bind: Int): List<Int> =
+  var by: List<Int> = [u]
+  for (g, l) in rc.locals.indexed
+    if g != u and valueUses(rc, g, u) then by .= push(g)
+  var out: List<Int> = []
+  for (i, e) in rc.evs.indexed
+    if i <= bind then continue
+    if e.k == 2 and by.has(e.a) then out .= push(i)
+    else if (e.k == 73 or e.k == 74) and fnUses(rc, e.c, u) then
+      out .= push(i)
+  out
+
+/// Whether the way of a change goes to a place or to
+/// something that holds it: `s`, `s.act` for a borrow of
+/// `s.act`. A store into an item of it, `s.act[0]`,
+/// leaves the place where it is.
+pub fn changesPlace(change: List<Str>, place: List<Str>): Bool =
+  if change.size > place.size then return false
+  for (i, s) in change.indexed
+    if s != place[i] then return false
+  true
+
+/// The first of the events `uses` that the body can
+/// come to after event `c`, with the use it stands for,
+/// or -1. The other arms of the alternatives that `c`
+/// stands in are not on the way, nor is what follows a
+/// `return`.
+pub fn usedAfterEvent(rc: UReach, c: Int, uses: List<(Int, Int)>): Int =
+  // inside a function value a jump may leave only it
+  let inLam = rc.frames.any(f => f.0 < c and c < f.1 and rc.evs[f.0].b != 4)
+  var alt = 0
+  var lam = 0
+  var loops = 0
+  var j = c + 1
+  while j < rc.evs.size
+    for (at, stands) in uses
+      if at == j then return stands
+    let e = rc.evs[j]
+    if e.k == 10 then alt += 1
+    else if e.k == 12 then
+      if alt > 0 then alt -= 1
+    else if e.k == 11 and alt == 0 then
+      // the next arm of the alternatives around
+      j = closeOf(rc, j, 10, 12)
+      continue
+    else if e.k == 20 then loops += 1
+    else if e.k == 21 then
+      if loops > 0 then loops -= 1
+    else if e.k == 30 then lam += 1
+    else if e.k == 31 then
+      if lam > 0 then lam -= 1
+    else if e.k == 40 and alt == 0 and lam == 0 and not inLam then
+      if e.b == 0 or e.b == 3 then return -1
+      if e.b == 1 or e.b == 2 then
+        let end = closeOf(rc, j, 20, 21)
+        if end >= rc.evs.size then return -1
+        // `continue` comes to the end of the round, and
+        // `break` to what follows the loop
+        if e.b == 2 then
+          j = end
+          continue
+        if loops > 0 then loops -= 1
+        j = end + 1
+        continue
+    j += 1
+  -1
+
+// The event that closes the form around event `j`, opened
+// by `open` and closed by `close`.
+fn closeOf(rc: UReach, j: Int, open: Int, close: Int): Int =
+  var depth = 0
+  var i = j + 1
+  while i < rc.evs.size
+    let k = rc.evs[i].k
+    if k == open then depth += 1
+    else if k == close then
+      if depth == 0 then return i
+      depth -= 1
+    i += 1
+  rc.evs.size
 
 /// The state that two sets share, or -1. Two different
 /// fields of one value are not the same state.
@@ -240,10 +438,84 @@ pub fn usesLocal(rc: UReach, v: Int, going: List<Int>, of: (Int) -> Bool)
     else if e.a == v or valueUses(rc, e.a, v, going) then return true
   false
 
+/// Whether the events that `of` picks use the place at
+/// `steps` of local `v`, a part of it or what holds it,
+/// also through a borrowed function that stands under a
+/// name. Two places that part at a field do not meet.
+pub fn usesPlace(rc: UReach, v: Int, steps: List<Str>, going: List<Int>,
+                 of: (Int) -> Bool): Bool =
+  var seen: Set<Int> = Set(going)
+  placeUsed(rc, v, steps, !seen, of)
+
+// `seen` has each function and each local that holds one
+// as it is walked, so that each is walked once, however
+// many calls lead to it. A function is noted below the
+// locals.
+fn placeUsed(rc: UReach, v: Int, steps: List<Str>, seen: !Set<Int>,
+             of: (Int) -> Bool): Bool =
+  for i in 0..rc.evs.size
+    if of(i) and eventUses(rc, i, v, steps, !seen) then return true
+  false
+
+// The same for the events of one local function, which
+// alone are looked at.
+fn bodyUses(rc: UReach, f: Int, v: Int, steps: List<Str>, seen: !Set<Int>)
+    : Bool =
+  for i in rc.fns[f].from + 1..rc.fns[f].to
+    if eventUses(rc, i, v, steps, !seen) then return true
+  false
+
+fn eventUses(rc: UReach, i: Int, v: Int, steps: List<Str>, seen: !Set<Int>)
+    : Bool =
+  let e = rc.evs[i]
+  if e.k != 2 and e.k != 72 and e.k != 73 and e.k != 74 then return false
+  if e.k == 73 or e.k == 74 then
+    return fnPlaceUsed(rc, e.c, v, steps, !seen)
+  // a field after an index parts nothing here: the item
+  // is taken out and stored back whole
+  if e.a == v then return not pathsPart(fieldsOf(e.steps), fieldsOf(steps))
+  valuePlaceUsed(rc, e.a, v, steps, !seen)
+
+/// Whether the local function whose name stands at
+/// `place` uses that place of local `v`.
+pub fn fnUsesPlace(rc: UReach, place: Int, v: Int, steps: List<Str>): Bool =
+  var seen: Set<Int> = Set([])
+  fnPlaceUsed(rc, place, v, steps, !seen)
+
+fn fnPlaceUsed(rc: UReach, place: Int, v: Int, steps: List<Str>,
+               seen: !Set<Int>): Bool =
+  let f = fnAt(rc, place).get orelse return false
+  if seen.has(-2 - f) then return false
+  let fn0 = rc.fns[f]
+  // one of its own: each call has another
+  if rc.binds[v] > fn0.from and rc.binds[v] < fn0.to then return false
+  seen .= add(-2 - f)
+  bodyUses(rc, f, v, steps, !seen)
+
+/// Whether the function that local `u` holds uses that
+/// place of local `v`.
+pub fn valueUsesPlace(rc: UReach, u: Int, v: Int, steps: List<Str>): Bool =
+  var seen: Set<Int> = Set([])
+  valuePlaceUsed(rc, u, v, steps, !seen)
+
+fn valuePlaceUsed(rc: UReach, u: Int, v: Int, steps: List<Str>,
+                  seen: !Set<Int>): Bool =
+  if u < 0 or seen.has(u) or not holdsLentFn(rc.locals[u].ty) then return false
+  let l = rc.locals[u]
+  let bind = rc.binds[u]
+  // the caller answers for a parameter
+  if l.how == 2 or l.how == 3 or bind < 0 then return false
+  seen .= add(u)
+  // a `var` and a pattern may hold any function above
+  if l.how == 1 or l.how == 5 then
+    return placeUsed(rc, v, steps, !seen, i =>
+      rc.frames.any(f => i > f.0 and i < f.1) or rc.evs[i].k == 74)
+  placeUsed(rc, v, steps, !seen, i => i < bind and rc.evs[i].at > l.at)
+
 /// Whether the local function whose name stands at
 /// `place` uses local `v`.
 pub fn fnUses(rc: UReach, place: Int, v: Int, going: List<Int> = []): Bool =
-  match localFnAt(rc.fns, place)
+  match fnAt(rc, place)
     Some(f) => rc.fns[f].uses.any(u => u == v or valueUses(rc, u, v, going))
     None => false
 

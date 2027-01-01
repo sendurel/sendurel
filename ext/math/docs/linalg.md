@@ -9,6 +9,8 @@ import ext/math.linalg { Mat }
 
 `Mat<R, C>` has `R` rows and `C` columns of `Float` items. A sum or a product of shapes that do not fit is a compile error. The `Matrix` of `std/math` has its sizes when the program runs, and there the same mistake is a `bug`.
 
+The module also takes a `Matrix` apart, for least squares, eigenvalues and singular values. [Decompositions](decompositions.md) has these functions.
+
 ```
 let a: Mat<2, 3> = linalg.zeros()
 let b: Mat<3, 4> = linalg.zeros()

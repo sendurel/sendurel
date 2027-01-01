@@ -46,11 +46,12 @@ The abort unwinds from wherever the task is suspended:
 
 - `use` cleanups run, so an open transaction rolls back.
 - Child tasks in `par` or a scope are canceled too.
+- A task made by `start` is canceled when its `use` closes it, so these stop one after the other (Concurrency).
 - An outgoing request in flight has its socket closed, so the upstream service sees the cancellation as well.
 
 **Rules**
 
-- Cancellation lands only at suspension points: I/O, sleeps, channel operations, and a round of a loop where the scheduler takes it as one. Code between two suspension points is never interrupted. No round is a point inside a clause of a provider that keeps state, or inside the function given to `update`.
+- Cancellation lands only at suspension points: I/O, sleeps, channel operations, and a round of a loop where the scheduler takes it as one. Code between two suspension points is never interrupted. No round is a point inside a clause of a provider that keeps state, or inside the function given to `update`. So `timeout` ends a loop that only computes, where the scheduler has turns (Concurrency).
 - The points are a fixed list, and a point counts whether or not it has to wait. A `send` that finds a receiver waiting is still a point, and so is `giveWay()` and waiting for a task. So where a cancellation can land does not depend on the run.
 - A task that is canceled before it has run still starts. It runs to its first suspension point, and the cancellation lands there, so its cleanups run like any other. The losing branch of a `race` that had not started yet is the usual case.
 - Cancellation cannot be caught. Like `bug`, it is not handled with `on`, so code cannot swallow it by accident. Only cleanups run, and the parent sees the task as canceled.

@@ -1,6 +1,6 @@
 # core.task
 
-What tasks share: `spawn`, `Shared` and `Weak`, `greenThreads` and `threadPool`, the schedulers of programs, and `deterministic`, the scheduler of tests, with its `clock`.
+What tasks share: `spawn` and `start`, `Shared` and `Weak`, `greenThreads` and `threadPool`, the schedulers of programs, and `deterministic`, the scheduler of tests, with its `clock`.
 
 `par`, `race`, `select`, `scope` and `supervise` are part of the language. Concurrency has them. Channels, `background` and `parMap` are in the `sync` package.
 
@@ -18,6 +18,33 @@ pub fn spawn<..E>(s: &Scope,
 scope s
   for url in urls
     s.spawn { fetch(url) }
+```
+
+## start
+
+```
+pub fn start<..E>(s: &Scope,
+                  body: keep {() needs ..E})
+    : Task needs Async, ..E
+
+pub resource codata Task =
+  .wait() needs Async
+  .stop(within: Duration): Bool
+    needs Async
+  .close() needs Async
+```
+
+- `start` is `spawn` that gives the task back, as a resource.
+- `close` cancels the task and waits for its end, with its cleanups done. So `use` lines stop their tasks in reverse order.
+- `wait` waits until the task has ended by itself.
+- `stop` cancels the task and waits at most `within`. It gives whether the task has ended. A `close` after it waits on.
+- A cancel or a bug that ends the scope leaves a started task to its `close`.
+
+```
+scope s
+  use log = s.start { flushLoop() }
+  serve(8080, routes)
+// serve has ended: flushLoop is stopped
 ```
 
 ## Shared
@@ -67,7 +94,7 @@ given Async = greenThreads()
 ```
 
 - The scheduler of programs, and the default provider of `Async`: a `main` that runs tasks writes nothing for it.
-- It runs every task on the thread of the program, first in, first out. A task gives way where it waits.
+- It runs every task on the thread of the program, first in, first out. A task gives way where it waits, and at a round of a loop once it has run for 10 ms (Concurrency has where).
 - `sleep` and `timeout` wait on the clock of the system. A `sleep` never ends early; it may end late. `sleep` is in `std/time`.
 - A read of the console, of standard input or of a pipe waits without holding up the other tasks, and so does the wait for a program started with `run`. A read of a file on a disk does not give way.
 - When every task waits and no timer is set, the program ends with a `bug` that names what waits.
