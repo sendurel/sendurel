@@ -279,8 +279,10 @@ expect "and built" 1 "$("$SNDL" run one.sndl 2>/dev/null)"
 "$SNDL" new acme/one --from one.sndl > /dev/null 2>&1
 expect "a package of it" 1 "$(cd one && "$SNDL" eval 2>/dev/null)"
 
-# ---- ext/schema, which the toolchain has ----
-mkdir -p "$D/shop/src/shop" "$D/shop/data"
+# ---- an example: types from a schema ----
+X="$SNDL_HOME/tests/programs/data/schema"
+mkdir -p "$D/shop/src/shop"
+cp -r "$X/lib" "$X/data" "$D/shop"
 cat > "$D/shop/package.toml" <<'X'
 [package]
 name = "acme/shop"
@@ -288,25 +290,12 @@ version = "1.0.0"
 kind = "app"
 X
 cd "$D/shop" || exit 1
-"$SNDL" add --include ext/schema > /dev/null 2>&1
+"$SNDL" add --include ext/glob > /dev/null 2>&1
 expect "add of an extended package" 0 $?
-cat > data/shop.schema <<'X'
-# Who buys.
-record Customer
-  id: Int
-  email: Str?
-  orders: [Order]
-
-record Order
-  state: State
-
-choice State
-  Open
-  Sent
-X
+"$SNDL" add --include --path lib > /dev/null 2>&1
 cat > src/shop/main.sndl <<'X'
 // src/shop/main.sndl
-import ext/schema
+import acme/schema
 import std/json
 
 include comptime {

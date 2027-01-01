@@ -383,6 +383,23 @@ let ops = comptime {
 
 `include comptime { .. }` adds the source that a block gives to the module. The block gives a `Str`, and the compiler reads it as one more file of the module.
 
+Say that a shop has its types in a file, in a form of its own:
+
+```
+# data/shop.schema
+record Customer
+  id: Int
+  email: Str?
+  orders: [Order]
+
+record Order
+  state: State
+
+choice State
+  Open
+  Sent
+```
+
 ```
 // src/shop/schema.sndl
 import acme/schema
@@ -392,15 +409,22 @@ include comptime {
     embed<Str>("data/shop.schema"))
 }
 
-fn first(): Customer =
-  Customer(1, "Ada")
+fn guest(): Customer =
+  Customer(0, None, [Order(Open)])
 ```
 
 Here `schema.types` is an ordinary function of another package. It takes the text of a schema, and gives the text of a module:
 
 ```
-pub data Customer = (id: Int, name: Str)
+pub data Customer = (
+  id: Int,
+  email: Option<Str>,
+  orders: List<Order>,
+)
+  derives Eq, Codec
 ```
+
+`Order` and `State` follow in the same way. [The example in the tests](../../tests/programs/data/schema/lib/src/schema/schema.sndl) has the whole package: it reads the schema, and names the line of a mistake in it. A format that others define, such as JSON Schema, can be read in the same way.
 
 - It stands at the top of a file, and `comptime` is on the line of `include`. A file has one `include`. `@limit(steps: n)` may stand above it.
 - The text is ordinary source. It has its own imports, its names are names of the module, and its `pub` names can be exported. It is checked as the other files are. It has no `include` of its own.
