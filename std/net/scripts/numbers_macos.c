@@ -20,6 +20,7 @@ A(EPERM==1); A(ENOENT==2); A(EINTR==4); A(EACCES==13); A(EPIPE==32); A(EAGAIN==3
 A(EAI_NONAME==8); A(EAI_NODATA==7);
 A(offsetof(struct addrinfo, ai_socktype)==8); A(offsetof(struct addrinfo, ai_addr)==32); A(offsetof(struct addrinfo, ai_next)==40); A(sizeof(struct addrinfo)==48);
 A(sizeof(((struct sockaddr_un*)0)->sun_path)==104); A(offsetof(struct sockaddr_un, sun_path)==2);
+A(ENOMEM==12); A(ENFILE==23); A(EMFILE==24); A(ENOBUFS==55); A(O_RDWR==2);
 A(O_NONBLOCK==4); A(F_SETFL==4); A(F_SETFD==2); A(FD_CLOEXEC==1); A(O_RDONLY==0);
 A(offsetof(struct sockaddr_in, sin_len)==0); A(offsetof(struct sockaddr_in, sin_family)==1); A(offsetof(struct sockaddr_in, sin_port)==2); A(offsetof(struct sockaddr_in, sin_addr)==4); A(sizeof(struct sockaddr_in)==16);
 A(offsetof(struct sockaddr_in6, sin6_port)==2); A(offsetof(struct sockaddr_in6, sin6_addr)==8); A(offsetof(struct sockaddr_in6, sin6_scope_id)==24); A(sizeof(struct sockaddr_in6)==28);

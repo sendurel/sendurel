@@ -161,6 +161,8 @@ pub fn serve<..E>(l: &Listener,
 
 - `serve` gives each connection a task. The handler owns its connection, and binds it with `use`.
 - At most `most` connections are served at a time. The next client waits until one ends.
+- **A system with no room does not end `serve`.** While `accept` is `net(NoRoom)`, `serve` waits, from 5 ms up to a second, and asks again. Room comes back when a connection ends.
+- A system limits the files a program has open, often to 1,024, so a server for many clients raises it, or gives a smaller `most`.
 - `serve` ends when it is canceled or the listener fails. The open connections are canceled then, and each one's cleanup runs.
 
 ```
@@ -269,6 +271,7 @@ pub data NetError =
   | Refused | Unreachable | TimedOut
   | Reset | Closed | InUse | Denied
   | Unsupported | Cut | UnknownHost
+  | NoRoom
   | Other(code: Int, message: Str)
 ```
 
@@ -284,6 +287,7 @@ pub data NetError =
 | `Unsupported` | This system has no such kind of place |
 | `Cut` | A datagram is longer than its room |
 | `UnknownHost` | A name has no address |
+| `NoRoom` | The system has no room for one more socket: the program has as many files open as it may, or memory is short |
 | `Other` | Any other error, with the code and the words of the system |
 
 ## Plain values, for a provider

@@ -55,6 +55,7 @@ extern "C"
   fn sysShutdown(fd: CInt, how: CInt): CInt
   @symbol("close")
   fn sysClose(fd: CInt): CInt
+  fn dup2(from: CInt, to: CInt): CInt
   @lastError
   @symbol("open")
   fn sysOpen(file: CStr, how: CInt, ...): CInt
@@ -83,6 +84,8 @@ fn errorOf(code: Int): NetError =
   else if code == eAccess or code == ePerm then Denied
   else if code == eNotFound then Refused
   else if code == eAfNoSupport then Unsupported
+  else if code == eMFile or code == eNFile
+      or code == eNoBufs or code == eNoMem then NoRoom
   else
     Other(code,
       unsafe Str.fromCStr(strerror(code.toCInt)))
@@ -93,6 +96,62 @@ fn errorOf(code: Int): NetError =
 
 fn closeFd(fd: Int) =
   let _ = unsafe sysClose(fd.toCInt)
+
+// Who is at a socket. The system gives the number
+// of a closed socket to the next one, so a socket
+// is closed only when no task is inside a call at
+// it. The value is twice the count of the tasks
+// inside, and one more once the socket is closed:
+// then no task goes in, and the one that brings
+// the value to 1 gives the number back.
+data Gate = (state: Shared<Int>)
+
+fn gate(): Gate = Gate(Shared(0))
+
+fn isOpen(g: Gate): Bool = g.state.value & 1 == 0
+
+// A task goes in: false when the socket is closed,
+// and then it is not inside.
+fn enter(g: Gate): Bool =
+  var went = false
+  g.state.update(n =>
+    went = n & 1 == 0
+    if went then n + 2 else n)
+  went
+
+fn leave(g: Gate, fd: Int) =
+  var left = 0
+  g.state.update(n =>
+    left = n - 2
+    left)
+  if left == 1 then closeFd(fd)
+
+// Closes a socket. The tasks that wait at it go
+// on, and the last of them gives the number back.
+fn shut(g: Gate, fd: Int, isStream: Bool): Bool =
+  var before = 1
+  g.state.update(n =>
+    before = n
+    if n & 1 == 0 then n + 3 else n)
+  if before & 1 != 0 then return false
+  if isStream then
+    let _ = unsafe sysShutdown(fd.toCInt, 2)
+  if before > 0 then wake(fd)
+  leave(g, fd)
+  true
+
+// Puts /dev/null at the number of a socket, which
+// closes the socket and keeps the number. A task
+// that waits there finds it ready at once.
+fn wake(fd: Int) =
+  let (f, _) = unsafe sysOpen("/dev/null",
+    openBoth.toCInt)
+  if f < 0 then return
+  let _ = unsafe dup2(f, fd.toCInt)
+  closeFd(f.toInt)
+
+// O_RDWR
+let openBoth: Int = 2
 
 fn setOption(fd: Int, level: Int, name: Int,
              value: Int): Bool =
@@ -165,30 +224,31 @@ fn nameOf(fd: Int, peer: Bool): Endpoint =
 
 fn connOf(fd: Int, peer: Place, here: Place,
           isLocal: Bool): PlainConn =
-  let isOpen = Shared(true)
+  let g = gate()
   .peer() => peer
   .local() => here
   .read(max) =>
-    if not isOpen.value then exit net(Closed)
-    hostRead(fd, max, isOpen)
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostRead(fd, max, g)
   .write(data) =>
-    if not isOpen.value then exit net(Closed)
-    hostWrite(fd, data, isOpen)
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostWrite(fd, data, g)
   .shutdown() =>
-    if isOpen.value then
-      let _ = unsafe sysShutdown(fd.toCInt, 1)
+    if not enter(g) then return
+    defer { leave(g, fd) }
+    let _ = unsafe sysShutdown(fd.toCInt, 1)
   .peerUser() =>
-    if not isLocal or not isOpen.value then exit none
+    if not isLocal or not enter(g) then exit none
+    defer { leave(g, fd) }
     hostPeerUser(fd)
   .close() =>
-    if isOpen.exchange(false) then
-      // a task that waits for it goes on
-      let _ = unsafe sysShutdown(fd.toCInt, 2)
-      closeFd(fd)
+    let _ = shut(g, fd, true)
 
 let readMost: Int = 65536
 
-fn hostRead(fd: Int, max: Int, isOpen: Shared<Bool>)
+fn hostRead(fd: Int, max: Int, g: Gate)
     : Bytes
     | end
     | net: NetError =
@@ -200,14 +260,15 @@ fn hostRead(fd: Int, max: Int, isOpen: Shared<Bool>)
     if n > 0 then
       return Bytes((&a[0..n.toInt]).toList)
     if n == 0 then exit end
+    if not isOpen(g) then exit net(Closed)
     if e.toInt == eIntr then continue
     if e.toInt != eAgain then
       exit net(errorOf(e.toInt))
     waitFd(fd, canRead)
-    if not isOpen.value then exit net(Closed)
+    if not isOpen(g) then exit net(Closed)
 
 fn hostWrite(fd: Int, data: Bytes,
-             isOpen: Shared<Bool>) | net: NetError =
+             g: Gate) | net: NetError =
   let a = data.toArray
   var done = 0
   while done < a.size
@@ -217,11 +278,12 @@ fn hostWrite(fd: Int, data: Bytes,
     if n >= 0 then
       done += n.toInt
       continue
+    if not isOpen(g) then exit net(Closed)
     if e.toInt == eIntr then continue
     if e.toInt != eAgain then
       exit net(errorOf(e.toInt))
     waitFd(fd, canWrite)
-    if not isOpen.value then exit net(Closed)
+    if not isOpen(g) then exit net(Closed)
 
 // ---- listening
 
@@ -290,20 +352,21 @@ fn leftBehind(path: Str, a: !Array<U8>, size: Int)
 
 fn listenerOf(fd: Int, at: Place, file: Str)
     : PlainListener =
-  let isOpen = Shared(true)
+  let g = gate()
   .at() => at
   .next() =>
-    if not isOpen.value then exit net(Closed)
-    hostAccept(fd, at, isOpen)
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostAccept(fd, at, g)
   .close() =>
-    if isOpen.exchange(false) then
-      if file != "" then
-        let _ = unsafe unlink(file)
-      let _ = unsafe sysShutdown(fd.toCInt, 2)
-      closeFd(fd)
+    // the file goes first: the next listener at
+    // the path may have made its own by then
+    if file != "" and isOpen(g) then
+      let _ = unsafe unlink(file)
+    let _ = shut(g, fd, true)
 
 fn hostAccept(fd: Int, at: Place,
-              isOpen: Shared<Bool>): PlainConn
+              g: Gate): PlainConn
     | net: NetError =
   var a = Array<U8>(addrRoom)
   var n = Array<CUInt>(1)
@@ -317,11 +380,14 @@ fn hostAccept(fd: Int, at: Place,
         return connOf(s, Remote(peer),
           Remote(nameOf(s, false)), false)
       return connOf(s, Local(""), at, true)
-    // a client that left before it was taken
-    if e == eIntr or e == eConnAborted then continue
+    if not isOpen(g) then exit net(Closed)
+    // a client that left before it was taken, or
+    // whose network failed: the next one is asked
+    if e == eIntr or e == eConnAborted or ofClient(e)
+        then continue
     if e != eAgain then exit net(errorOf(e))
     waitFd(fd, canRead)
-    if not isOpen.value then exit net(Closed)
+    if not isOpen(g) then exit net(Closed)
 
 // ---- datagrams
 
@@ -342,26 +408,30 @@ fn hostBind(at: Endpoint): PlainUdp | net: NetError =
   udpOf(s, nameOf(s, false))
 
 fn udpOf(fd: Int, here: Endpoint): PlainUdp =
-  let isOpen = Shared(true)
+  let g = gate()
   .at() => here
   .receive(max) =>
-    if not isOpen.value then exit net(Closed)
-    hostReceive(fd, max, isOpen)
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostReceive(fd, max, g)
   .send(to, data) =>
-    if not isOpen.value then exit net(Closed)
-    hostSendTo(fd, to, data, here.ip.isV4, isOpen)
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostSendTo(fd, to, data, here.ip.isV4, g)
   .broadcast() =>
-    if not isOpen.value then exit net(Closed)
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
     if not setOption(fd, solSocket, soBroadcast, 1)
         then exit net(Unsupported)
   .join(group) =>
-    if not isOpen.value then exit net(Closed)
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
     hostJoin(fd, group)
   .close() =>
-    if isOpen.exchange(false) then closeFd(fd)
+    let _ = shut(g, fd, false)
 
 fn hostReceive(fd: Int, max: Int,
-               isOpen: Shared<Bool>): Datagram
+               g: Gate): Datagram
     | net: NetError =
   let most = if max > 65535 then 65535 else max
   // a byte more than asked for tells a longer one
@@ -377,14 +447,15 @@ fn hostReceive(fd: Int, max: Int,
       let from = endpointOf(&a) orelse unknownEnd
       return Datagram(from,
         Bytes((&buf[0..got.toInt]).toList))
+    if not isOpen(g) then exit net(Closed)
     if e.toInt == eIntr then continue
     if e.toInt != eAgain then
       exit net(errorOf(e.toInt))
     waitFd(fd, canRead)
-    if not isOpen.value then exit net(Closed)
+    if not isOpen(g) then exit net(Closed)
 
 fn hostSendTo(fd: Int, to: Endpoint, data: Bytes,
-              v4: Bool, isOpen: Shared<Bool>)
+              v4: Bool, g: Gate)
     | net: NetError =
   // a socket of IPv6 sends to an IPv4 address in
   // the form that carries it
@@ -398,12 +469,13 @@ fn hostSendTo(fd: Int, to: Endpoint, data: Bytes,
       d.size.toCSize, sendFlags.toCInt, a.ptr,
       size.toCUInt)
     if n >= 0 then return
+    if not isOpen(g) then exit net(Closed)
     if e.toInt == eIntr then continue
     if e.toInt == eMsgSize then exit net(Cut)
     if e.toInt != eAgain then
       exit net(errorOf(e.toInt))
     waitFd(fd, canWrite)
-    if not isOpen.value then exit net(Closed)
+    if not isOpen(g) then exit net(Closed)
 
 fn hostJoin(fd: Int, group: Ip) | net: NetError =
   let b = group.toBytes
