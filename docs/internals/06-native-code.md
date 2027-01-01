@@ -57,6 +57,20 @@ A list of records of 2, 3 or 4 plain numbers, as `List<(Int, Float)>`, may have 
 - A list that is joined to another takes the form of the first, unless the first is empty. A place in a list that is lent as one word turns the list into boxes.
 - A set and a map have their items in boxes, and so has an array.
 
+A field of a record or of a case is one word too, but for a small record of 2, 3 or 4 plain numbers. Its words lie in the object of the larger one, with no box:
+
+```
+data V2 = (x: Float, y: Float)
+data Body = (pos: V2, mass: Float)
+
+header  pos.x  pos.y  mass
+```
+
+- The type that the field is declared with decides, so every code that reads the object knows it. A field of a type variable is one word, whatever it holds.
+- A tuple, a closure and a pair have boxes. So have a case of more than 20 fields, a record of `std/fs` and of `std/os`, which the runtime makes or reads, and a call of an effect as data.
+- To copy the larger object copies these words, with no count to change. Generic code gets a box that is made for it. A descriptor of a derived given says the word where each field begins.
+- A field that is lent with `!` as one word, to generic code or a function value, goes into a tuple for the call and back after it, as a variable of two words does.
+
 - A vector of 16 bytes is two words as well. It stays in one vector register where the scan has one to give.
 - An object starts with a header word. The count is in the high half, the kind and the case below it.
 - A count of 2^31 or more sticks, so it never wraps.
