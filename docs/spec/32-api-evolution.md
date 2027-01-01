@@ -24,10 +24,34 @@ match e        // another package
 ```
 
 - The same holds where a pattern must not fail: a `let` on the only case of an `open data` of another package needs an `orelse`.
-- A pattern with field names, as `(x: a, y: b)`, counts as reading the fields. It needs no default branch.
+
+**An open record** may get fields, and never a case. So another package reads it by the names of its fields, and its pattern ends in `..`, which stands for the fields to come.
+
+```
+// report/src/report/report.sndl
+pub open data Options =
+  (indent: Int,
+   strict: Bool,
+   sortKeys: Bool = false)
+```
+
+```
+// app/src/app/app.sndl
+let o = report.Options(2, true)
+
+let (indent: n, ..) = o
+let Options(strict: s, ..) = o
+```
+
+- A pattern by place, as `Options(n, _, _)`, is a compile error in another package. So is a pattern that names fields and has no `..`.
+- Such a pattern cannot fail, so it needs no default branch and no `orelse`.
+- Building the record is as for any record. A default fills a field that is not given, so a new last field with a default breaks no caller.
+- The package that declares the record may match it in every form.
+
 - **Defaults for new effects.** A function that starts to need a new effect breaks no private caller and no `main` when the effect has a default provider, declared with `given` in the effect's module. The effect is still written in `needs`, like any other, so a public caller adds it to its own clause when it upgrades: a one-line change. Effects and providers describes it.
 - **A check of versions** that compares the public signatures of two releases is planned, not in version 0.1. [The roadmap](../roadmap.md) says when. Until then the author of a package judges what breaks.
-- Adding a field to a public record whose fields are visible is a breaking change, because a function of that name in another module becomes an error.
+- Adding a field to a public record that is not open is a breaking change: a pattern by place in another package stops compiling. A new last field with a default on an open record breaks no pattern and no call that builds it.
+- A new field can still meet a function of that name that another module wrote for the record, which is an error at that function. Its author gives the function another name.
 - Adding a given with a type variable to a published interface is a breaking change, because it can overlap a given of another package.
 
 **`@obsolete`** marks a declaration that should no longer be used. Every use of it is reported with the message, and the declaration keeps working.
