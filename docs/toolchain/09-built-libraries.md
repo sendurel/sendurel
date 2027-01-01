@@ -87,7 +87,7 @@ The first set comes to be the same way: the workflow and `LIBRARIES` with `-` in
 
 ## A package without its source in the tree
 
-A package such as `ext/libsqlite3` builds from a file that the tree only pins. Its `scripts/prepare.sh <folder>` fetches the source into the folder and checks its sha256. The workflow runs it and gives the folder to `build.sh` as `S`. The rows of such a package join `LIBRARIES` together with its `prepare.sh`: a package that does not build stops the whole set.
+A package such as `ext/libsqlite3` builds from a file that the tree only pins. Its `scripts/prepare.sh <folder>` fetches the source into the folder and checks its sha256. The workflow runs it and gives the folder to `build.sh` as `S`. A package that does not build stops the whole set.
 
 ## Not decided
 
