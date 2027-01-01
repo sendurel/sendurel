@@ -328,7 +328,8 @@ let levels = filesDir().join("levels")
 What stops a build:
 
 - a `from` that is not there, that is a link, or that goes through a link;
-- a place that is a link;
+- a place that is a link, or that lies behind a link;
+- a file with a tab or a line break in its name;
 - an entry whose source is the place of another entry;
 - two programs in one folder with two files for one place;
 - two files with one place;
