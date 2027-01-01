@@ -139,7 +139,7 @@ for (i, v) in points.indexed
 let rc = unsafe draw(p, n.toCInt)
 ```
 
-- **A list has no address.** `xs.ptr` of a list is an error, whatever it holds. Copy its items, as `let a: Array<T> = [..xs]`. A slice may be a part of a list, so a function that gives C the address of a `&[T]` lets C read there and not write.
+- **A list has no address.** `xs.ptr` of a list is an error, whatever it holds. Copy its items, as `let a: Array<T> = [..xs]`. A slice may be a part of a list, so a function that gives C the address of a `&[T]` lets C read there and not write. A slice that generic code made of a list of small numbers has no address: `s.ptr` of it is a `bug`.
 - **A `Bytes` is not lent to C.** `b.toArray` copies it into an array, as one block, and the array is lent. It needs no `unsafe`.
 
 ```
