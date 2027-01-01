@@ -12,7 +12,12 @@
 # the cost of core and std. A ratio above $BOUND
 # (default 3.4) fails: a straight line is near 2,
 # and a square near 4. SNDL names the tool
-# (default out/ci/sndl). Run from the root.
+# (default out/ci/sndl). A second program is a
+# chain of `n` local functions with an in-out
+# parameter, each calling the one before twice:
+# the checker walks each of them once, and not once
+# for each way that leads to it. A check of it that
+# takes 120 s fails. Run from the root.
 T=$(realpath "${SNDL:-out/ci/sndl}")
 export SNDL_HOME=$(pwd) SNDL_CONFIG=
 BOUND=${BOUND:-3.4}
@@ -63,6 +68,22 @@ sys.stdout.write(''.join(o))
 PY
 }
 
+# chain <n>: writes $tmp/c<n>.sndl
+chain() {
+  python3 - "$1" > "$tmp/c$1.sndl" <<'PY'
+import sys
+n = int(sys.argv[1])
+o = ['// Written by check-growth.sh\n', 'fn outer(): Int =\n',
+     '  fn g0(a: Int, e: !Int): Int = a\n']
+for i in range(1, n + 1):
+    o.append(f'  fn g{i}(a: Int, e: !Int): Int =\n'
+             f'    g{i - 1}(a, !e) + g{i - 1}(a + 1, !e)\n')
+o.append(f'  var m = 0\n  g{n}(1, !m)\n')
+o.append('\nfn main() =\n  print(0)\n')
+sys.stdout.write(''.join(o))
+PY
+}
+
 # cpu <command...>: the least CPU time of two
 # runs, each with an empty cache; fails when the
 # command does
@@ -103,6 +124,28 @@ grow() {
   awk -v r="$ratio" -v m="$BOUND" 'BEGIN { exit !(r > m) }' && failed=1
 }
 
+# chained <n>: the check of chains of n and 2n
+chained() {
+  n=$1
+  for k in 1 "$n" $((n * 2)); do chain "$k"; done
+  # a check that doubles with each function does not
+  # end, so it is stopped
+  slow="chain: the check is not done after 120 s"
+  t0=$(cpu timeout 120 "$T" check "$tmp/c1.sndl") || { echo "$slow"; exit 1; }
+  t1=$(cpu timeout 120 "$T" check "$tmp/c$n.sndl") \
+    || { echo "$slow"; exit 1; }
+  t2=$(cpu timeout 120 "$T" check "$tmp/c$((n * 2)).sndl") \
+    || { echo "$slow"; exit 1; }
+  ratio=$(awk -v z="$t0" -v a="$t1" -v b="$t2" \
+    'BEGIN { a -= z; if (a < 0.05) a = 0.05; printf "%.1f", (b - z) / a }')
+  # the search for a local by its name makes this one
+  # a square
+  echo "chain: one function $t0 s, $n functions $t1 s," \
+    "$((n * 2)) functions $t2 s, ratio $ratio (bound 6)"
+  awk -v r="$ratio" 'BEGIN { exit !(r > 6) }' && failed=1
+}
+
 grow check 400
 grow build 200
+chained 100
 [ $failed -eq 0 ]

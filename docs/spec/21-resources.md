@@ -58,6 +58,7 @@ fn fileOf(fd: I32): File =
 ```
 
 - Resources close in reverse order of their `use` bindings.
+- A value that is moved into a call, a tuple, a list, a map, a field or a `with` stays the caller's until the last part is there. When a later part leaves by an exit, a `bug`, a cancel or a jump, the value is closed. That holds for a value with no name too, as `open(a)` in `pair(open(a), open(b))`.
 - Cleanup code may call an effect operation, for example to write a log line. The operation must be resumed exactly once. A handler that does not resume it, or resumes it twice, raises a `bug` in that cleanup.
 - When a handler aborts a block by not resuming, it stays installed while the block's cleanups run. An operation of that effect in a cleanup reaches the same clause, and if the clause does not resume it once, it is a `bug`. So a `yield` in the `defer` of a generator that a `for` left by `break` is a `bug`. Handlers and generators has the example.
 - Where a clause calls `resume` inside a lambda, "exactly once" is checked at run time.
@@ -195,7 +196,7 @@ conns.consume { c =>
 }
 ```
 
-A resource that a pattern takes out of a value is owned by its name: the block of the arm closes it, returns it or passes it on. In an arm for `None`, for another case with no fields or for `[]`, the value that was matched has nothing left to close.
+A resource that a pattern takes out of a value is owned by its name: the block of the arm closes it, returns it or passes it on. In an arm for `None`, for another case with no fields or for `[]`, the value that was matched has nothing left to close. The same holds for a name or `_` where the arms above take every value with a resource, as `_` below `Some(x)`.
 
 ```
 match conn
@@ -203,9 +204,52 @@ match conn
   None => ()
 ```
 
+Where the value has a name of a `use`, an arm may also take nothing and only read. The `use` then still closes the whole value. An arm that takes one part takes them all: it is an error to leave another resource.
+
+```
+use conn = find(a)
+match conn
+  Some(c) => print(c.id())
+  None => ()
+// conn is closed here
+```
+
+A part that has no name in the pattern counts too, as `_` or a field behind `..`, and so does the field beside one that moves. Nothing would close it. Only the pattern of a `use` line closes what its `_` stands for.
+
+```
+resource data Two = (a: Conn, b: Conn)
+
+match open2()
+  Two(a, _) => serve(a)   // error
+
+use t = open2()
+serve(t.a)   // error: `t.b` is left
+```
+
+With `p as x`, the name `x` and the names in `p` hold one value. It moves by one of them: `x`, or each part.
+
+The guard of an arm only reads. When it is false, the arms below still match the value, so a guard that moves one is a compile error.
+
+```
+match conn
+  Some(c) if serve(c) > 0 => 1   // error
+  Some(c) if c.id() > 0 => serve(c)
+  Some(c) => serve(c)
+  None => 0
+```
+
 A `resource data` has no `close` of its own. A resource that needs its own cleanup, as one over a pointer of C, is a `resource codata` with a `.close()`.
 
 `use` closes the value only on the paths where it is still owned, so a function can open, prepare and return a resource safely.
+
+The value may move inside a block too: in a branch of `par` or `race`, and in the block of `supervise` or `scope`. The `use` then has nothing left to close.
+
+```
+use conn = open(a)
+par
+  n = serve(conn)   // moves, and is closed there
+  m = count()
+```
 
 **A resource inside a tuple.** `use` takes a tuple pattern. Each part that is a resource is a `use` binding of its own.
 

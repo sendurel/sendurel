@@ -509,6 +509,8 @@ P5($v8: _ [word]):
 - The block of the `defer` is a lambda bound once: `$c4`. `cleanup $c4, v` calls it, and the pad goes on where the call returns. So the pads share one body.
 - `close f, v` closes the resource, unless `v` is `f` itself, the value that leaves.
 - A `use` whose resource is moved later holds it in a slot of its own. The move empties the slot, and each pad closes what the slot still holds.
+- A resource that a call or a literal takes over stays with its `use` until the line that takes it: the move stands right before that line, after the other operands. One with no name has a `use` of its own until then, and only where a later operand can leave. So `f(open(a), rest())` has a `use $h` around `rest()`.
+- A branch of `par` or `race` that gives a resource stores it in a slot of the unit around too, with a `use` that starts at `none`. The pads close what the branches that are over have left there. A branch of such a `race` gives its number, and a switch on the number takes the value out of the slot.
 - A pad of `bug` attaches a bug of its cleanup to the first one: `close f, bug v`.
 - `bug` and `cancel` are written on a call only inside a `use` or a `defer`, and on a `for` over a generator. Elsewhere they are forwarded without being written.
 

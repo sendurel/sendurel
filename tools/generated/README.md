@@ -84,6 +84,27 @@ python3 tools/generated/ranges.py --count 400
 It leaves out a step of 2^63 or more, which a
 range refuses.
 
+## Vectors
+
+`vectors.py` tries the operations of vectors and
+masks on every lane type and size. A case is a
+chain of about 12 operations, whose values start
+near the ends of the type. An operation stands in
+the function, in one of its own or in a loop. Both
+sides are compared with a model of the lanes in
+Python, bit by bit. A NaN counts as a NaN, whatever
+its bits.
+
+```
+python3 tools/generated/vectors.py --count 480
+```
+
+`--only sum,pick` keeps to some operations, and
+`--steps 30` makes longer chains. `--bytes 16`
+starts from vectors of 16 bytes only. With
+`--target linux-arm64-musl --wrap qemu-aarch64` the
+native side is ARM64 under qemu.
+
 ## Tasks on several threads
 
 `threads.py` puts `threadPool(4)` in the place of
@@ -264,6 +285,7 @@ table leaves out nothing.
 - `run.py` builds many programs as one, runs
   them and compares.
 - `ranges.py` tries ranges of integers.
+- `vectors.py` tries operations on vectors.
 - `threads.py` runs tasks on several threads.
 - `waits.py` holds many values over a wait.
 - `giveback.py` runs functions that give a value

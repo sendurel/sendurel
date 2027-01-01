@@ -802,6 +802,52 @@ run test seed.sndl
 run test seed.sndl
 grep -q 'trying the seed' $D/log
 expect "and forgotten once the run passes" 1 $?
+# an error in a module of the package that only a
+# test file imports stops the run, as a build does
+mkdir -p $D/seen/src/seen/part $D/seen/tests
+cd $D/seen || exit 1
+printf '[package]\nname = "me/seen"\nversion = "0.1.0"\nkind = "app"\n' > package.toml
+printf 'fn main() = print(1)\n' > src/seen/main.sndl
+printf 'pub fn first(): Int = 1\npub fn wrong(): Int = "text"\n' \
+  > src/seen/part/part.sndl
+printf 'import seen.part as part\n\ntest "first" { assert part.first() == 1 }\n' \
+  > tests/part.sndl
+run test
+grep -q 'part.sndl:2:23: expected `Int`, found `Str`' $D/log
+expect "an error beside the tests is shown" "0 1" "$? $code"
+expect "and no block runs" 0 "$(grep -c '^tests: ' $D/log)"
+# the line by which a runner asks to be started
+# again is not one a test can print, and what one
+# run hands on does not reach a run inside it
+mkdir -p $D/mark
+cat > $D/mark/mark.sndl <<'X'
+test "one" { assert 1 == 2 }
+test "prints a mark" {
+  print("sndl-resume: 0 0 0 0 0 0 0")
+}
+X
+cd $D/mark || exit 1
+SNDL_TEST_RESUME="1 0 0 0 0 0 0" run test mark.sndl
+grep -q '^tests: 2 blocks, 1 passed, 1 failed' $D/log
+expect "a printed mark restarts nothing" "0 1" "$? $code"
+# the text of a failed assert ends with its
+# condition, also when a `"""` text is in it
+mkdir -p $D/long
+cat > $D/long/long.sndl <<'X'
+test "a long text" {
+  let s = "x"
+  assert s.startsWith("""
+    one (
+    """)
+  print("after")
+}
+X
+cd $D/long || exit 1
+run test long.sndl
+grep -c 'print\|after' $D/log > $D/n
+expect "a failed assert ends where its condition does" 0 "$(cat $D/n)"
+grep -q 'assert failed: s.startsWith(""" one ( """)' $D/log
+expect "and has the lines of its text" 0 $?
 cd /
 rm -rf $D
 exit $bad

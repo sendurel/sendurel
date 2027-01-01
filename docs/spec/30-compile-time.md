@@ -188,6 +188,7 @@ fn rotl(x: U32, n: U32): U32 =
 - A local function cannot carry it.
 - The compiler still leaves some calls as they are: one that gives a generic function its type or its given, one that passes a literal with a count, as a text, and one of a function that calls a function it is passed. That changes speed and never the meaning.
 - Passed as a value, it is an ordinary function.
+- A copy has copies of the generic givens it uses, which need no mark. So `+` on two `V<Float>`, by a `given<T> Add<V<T>, V<T> => V<T>>`, costs in a copy what a marked function costs. Outside a copy such a given is called as it is written, for every type.
 - It never changes what a program means. A program gives the same result with every `@inline` removed.
 - `@noinline` is the opposite: the function is never put in place of a call.
 - A function cannot carry both. That is a compile error.
@@ -211,10 +212,13 @@ dot([1, 2], [3, 4])          // dot<Int>
 
 - There is one copy for each set of types, however many calls name it and whichever package they are in. A call from another package has a copy too.
 - In a copy a given is the given of the type, so `+` on two floats is the addition of the machine, as in a function written for `Float`.
+- A named given is part of the set. `dot<Int>` and `dot<Int by wrap>` have a copy each, with the givens of its call.
 - It never changes what a program means. A program gives the same result with every `@specialize` removed.
 - The function itself stays. A call takes it where a type is not known: inside another generic function without the mark, and where a type variable of the caller is in the type.
 - A marked function that calls a marked function calls its copy.
-- A call also takes the function itself when a `const` parameter is among its type parameters, when a given of the call is one the caller was passed, and when a type is nested more than 8 types deep.
+- A `const` parameter is part of the set. `total<Float, 3>` and `total<Float, 4>` have a copy each, with the number in it.
+- A given that the caller was passed itself is not known at the call. The copy is made for the types, and takes that given as a hidden argument.
+- A call also takes the function itself when a type is nested more than 8 types deep.
 - The mark is for a function with a body, at the top of a file or on a type name. On a function with no type parameter it does nothing.
 - Each copy is code in the program. The mark belongs on a small function that runs often, over numbers or the items of a list.
 - The interpreter runs the function itself.

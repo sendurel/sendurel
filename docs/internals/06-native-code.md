@@ -48,12 +48,22 @@ machine mach [--fn name] app.sndl
 
 A value is a word: a number, or the address of an object. A value of two words is a pair.
 
+A place that holds one word, as an item of a list or an argument of a function value, holds a pair in a box. Code that takes a pair out of such a place, and only reads its fields or hands it on to another such place, keeps the box and makes no new one.
+
+A list of records of 2, 3 or 4 plain numbers, as `List<(Int, Float)>`, may have them in line: the words of each item lie in the list, one item after another, with no box.
+
+- The header of the list says which it is. Its case is 0 for one word an item, and 8, 9 or 10 for 2, 3 or 4 words in line. The type does not say it, so code that reads an item looks at the header.
+- A list is in line from its first item on, when code that knows the type makes it or pushes into it. Code of a type variable makes boxes. It reads an item in line as a box that is made for it.
+- A list that is joined to another takes the form of the first, unless the first is empty. A place in a list that is lent as one word turns the list into boxes.
+- A set and a map have their items in boxes, and so has an array.
+
+- A vector of 16 bytes is two words as well. It stays in one vector register where the scan has one to give.
 - An object starts with a header word. The count is in the high half, the kind and the case below it.
 - A count of 2^31 or more sticks, so it never wraps.
 - A list, a text, a set or a map with one holder is changed in place.
 - An object of at most 1,024 bytes is a block of the runtime's own region, by its size. A larger one comes from `malloc`.
 - Generic code has one copy. A function takes the words of its arguments in the order core declares them, then the givens, then the descriptors of its type variables.
-- A function marked `@specialize` has a copy for each set of types besides, with no hidden given and no descriptor. A copy is a module of its own in the program, so it has its own object, named by the function and the types.
+- A function marked `@specialize` has a copy for each set of types besides, with no descriptor, and with a hidden given only where the caller was passed one itself. A copy is a module of its own in the program, so it has its own object, named by the function and the types.
 - A descriptor says whether the values of its type are counted objects. A record of one field is held as that field, so the descriptor of `Box<T>` follows the one of `T`.
 
 ## Who holds a value
@@ -65,6 +75,7 @@ The caller of a function gives it each argument with a count, or lends it: the c
 - A function called as a value owns what its type says. A stub in front of it drops the arguments that the function only read.
 - A part of a lent value, as `b.xs`, has no count of its own while it is only read.
 - A store into an array that lives on, `a[i] = v`, reads the array and counts nothing.
+- A slice that is only lent, as in `sum(&a[1..])`, is four words in the frame, with no object on the heap and no count. One that something may keep, as a lambda does, is an object.
 
 ## A `match` over numbers
 

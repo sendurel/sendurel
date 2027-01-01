@@ -199,7 +199,7 @@ tests = ["std/test { * }"]
 | `native` | Linking a native library declared under `[native]` and calling it through `extern`, and giving a function to C with `export "C"` |
 | `unsafe` | Raw pointers and unchecked operations |
 | `builtin` | Declaring with `@builtin` outside `core` and the runtime: binding what the compiler supplies |
-| `asm` | A function of an `extern` whose body is in assembly |
+| `asm` | A function of an `extern` whose body is in assembly, and a block of assembly in a function |
 
 ```
 [dependencies]
@@ -211,7 +211,7 @@ tests = ["std/test { * }"]
   grant = ["unsafe", "asm"] }
 ```
 
-- The compiler finds the uses in the code: `native` is a function of C in an `extern` or an `export "C"`, `asm` a function of an `extern` whose body is an `asm(...)`, `unsafe` the prefix `unsafe` and `builtin` the mark `@builtin`. A package's own code needs no grant: whoever depends on it gives one.
+- The compiler finds the uses in the code: `native` is a function of C in an `extern` or an `export "C"`, `asm` a function of an `extern` whose body is an `asm(...)` or a block `unsafe asm(...)`, `unsafe` the prefix `unsafe` and `builtin` the mark `@builtin`. A package's own code needs no grant: whoever depends on it gives one.
 - A wrapper around a C library and a package that contains assembly are different risks, and the manifest shows which one a dependency is.
 - `export "C"` needs `native` because its name counts for the whole program: it takes the place of a function of that name in each C library.
 - No package is trusted because of its name. The core library and the runtime declare their grants in their own manifests, like any other package. The distribution file approves them in advance, as described under Distributions.
@@ -279,6 +279,101 @@ interface = "console"
 - `window` links the Windows GUI subsystem, so no console window opens, and produces an app bundle on macOS. On targets with no such distinction the binary is the same.
 - A `window` app has no `Console` provider. Code that prints does not compile unless the app supplies one, for example a provider that writes to a log file.
 - The setting can differ per target, as the `[app.linux]` section shows.
+
+**Files beside the program.** The key `files` names files that the build copies, for a program to read at run time. An app lists its own under `[app]`, and a library under `[library]`.
+
+```
+[app]
+files = [
+  "settings.toml",
+  { from = "assets/levels", to = "levels" },
+  { from = "assets/sounds", to = "data/snd" },
+]
+```
+
+```
+out/bin/
+  paint
+  settings.toml
+  levels/
+  data/snd/
+```
+
+- **An entry is a path, or a pair of `from` and `to`.** `from` is a file or a folder of the package. `to` is its path beside the program, with its name. A path alone is both: the file keeps its path from the root of the package.
+- **A folder is copied whole,** with all that is under it.
+- **`from` may be a pattern,** with `*`, `?` and `**`. `*` is any run of characters in one name, `?` is one character, and `**` as a whole name is any number of names. Each file it finds keeps its path from the fixed start of the pattern, and `to` is then a folder. A name that starts with a dot is found only where the pattern writes the dot.
+
+```
+files = [
+  { from = "assets/**/*.png", to = "img" },
+]
+# assets/ui/ok.png lands at img/ui/ok.png
+```
+
+- **An app's files land beside the program,** in the folder of the program itself, with no folder between. So the program, and a C library it calls, find the structure they expect.
+- **`filesDir()` of `std/os` gives that folder.** The folder a program is started in is another one. A program that opens `levels/1.txt` by a bare path must be started in its folder, or join the path with `filesDir()`.
+
+```
+let levels = filesDir().join("levels")
+```
+
+- **The files are read with `Fs`,** as any file. A missing one is the program's to handle.
+- **The build copies what is absent or has changed.** It remembers the source of each file it copied, with its date and size, and copies again when one of them is another. So a build after a change of one file is quick.
+- **A file that the build did not copy is not its own.** One that is already beside the program stays unless its source is newer, and the build never removes it.
+- **A file that left the list is removed** from beside the program, with a folder that it leaves empty. A source is never removed: a program built into the root of its package leaves the files where they are.
+- **Two programs in one folder share a file** that comes from one source. It goes when neither lists it.
+- **A pattern does not look into `out/`** of the package, nor into the folder of the program, so a build does not find its own copies.
+- **`embed` or `files`?** `embed` for what is small and the program cannot run without. `files` for what is large, what a user may change, or what a C library opens by its path.
+
+What stops a build:
+
+- a `from` that is not there, that is a link, or that goes through a link;
+- a place that is a link, or that lies behind a link;
+- a file with a tab or a line break in its name;
+- an entry whose source is the place of another entry;
+- two programs in one folder with two files for one place;
+- two files with one place;
+- a place that is the program's own file, its notices, or a shared library that the build puts there;
+- a place that is a folder for another file.
+
+A pattern that finds no file is a warning.
+
+**A library's files.** A library lists the files it reads at run time under `[library]`. The app that uses the library says where they land.
+
+```
+# the library acme/fonts
+[library]
+files = ["data/names.txt"]
+```
+
+```
+# the app
+[app]
+files = [
+  { package = "acme/fonts", to = "fonts" },
+]
+```
+
+```
+out/bin/
+  paint
+  fonts/data/names.txt
+```
+
+- **Nothing of a library is copied until the app names a folder.** A build stops at a library with files and no entry, and prints the entry to add. This holds for every library in the program, also one that the app does not name under `[dependencies]`.
+- **`to = "."` puts them beside the program itself.** Their places must not clash with those of another package.
+- **`skip = true` leaves them out.** The library then finds no folder, and says so or goes on without.
+- **The library asks for its folder by its own name.** The program knows where the app put the files, so the library reads them whoever uses it. The call takes `io`, with `NotFound`, in a program that left them out.
+
+```
+// src/fonts/names.sndl
+let dir = filesDir("acme/fonts")
+let names = fs.readText(
+  dir.join("data/names.txt"))
+```
+
+- **`sndl test` needs no entry.** The tests of a library, and of any package that is no app, get the files of each library under `files/` and its name, beside the runner. The tests of an app get them where the app says.
+- **`sndl pack` takes them along.** The files are in the archive of a published library.
 
 **The entry point** of an app is the function named `main` in the root module of its package. It is found by its name, and no annotation marks it.
 
@@ -388,7 +483,7 @@ acme.billing-1.4.0.sndlib
 - The file is named after the group, the name and the version of the package.
 - It is a zip archive, so any tool for zip files shows what is in it. The first entry is `SNDLIB`, not compressed. It holds the word `sndlib` and the number of the format, now 1.
 - The other files follow in the order of their names, with a fixed time. The same files give the same bytes.
-- In it are the manifest, the readme, the license and notice files, `src/`, `docs/`, and what `[publish] files` names. Files of tests, `tests/`, `bench/` and files whose name begins with a dot are left out.
+- In it are the manifest, the readme, the license and notice files, `src/`, `docs/`, what `[library] files` has a build copy, and what `[publish] files` names. Files of tests, `tests/`, `bench/` and files whose name begins with a dot are left out.
 - The manifest is written anew. It has no comments and no `[dev-dependencies]`, a version or a license of the workspace is written out, and a line with a `path` and a `version` keeps the version alone.
 - A program names a source file of the package as `acme.billing-1.4.0/src/billing/invoice.sndl`, in a trace too, wherever the cache is.
 

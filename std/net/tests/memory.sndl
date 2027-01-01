@@ -1,0 +1,184 @@
+// std/net/tests/memory.sndl
+// The network in memory: the same functions with no
+// socket under them, and an order that a seed fixes.
+
+import std/io { readAll, readText, writeText }
+import std/net
+import std/net { * }
+import std/net { ConnState, PlainConn, PlainListener }
+import std/net.ip { * }
+import std/sync { parMap }
+import std/time { sleep }
+
+fn ask(host: Str, p: Int, q: Str): Str needs Connect =
+  use c = connect(host, p) orelse return "none"
+  c.writer().writeText(q) orelse bug("write")
+  c.shutdown()
+  c.reader().readText() orelse bug("read")
+
+fn answerOne(c: Conn) =
+  use own = c
+  let q = own.reader().readText() orelse return
+  own.writer().writeText("re: {q}") orelse ()
+
+fn forever(l: &Listener): List<Str> needs Async =
+  serve(l, c => answerOne(c)) orelse bug("serve")
+  []
+
+test "eight clients at once and a server, over memory" {
+  with Async = deterministic(seed: 1)
+  let m = net.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  use l = listen(80) orelse bug("listen")
+
+  let got = race
+    forever(&l)
+    (1..=8).toList.parMap(i => ask("localhost", 80, "a{i}"))
+
+  assert got == (1..=8).toList.map(i => "re: a{i}")
+}
+
+test "names, and a door that nobody opened" {
+  with Async = deterministic(seed: 2)
+  let web = ip("10.1.2.3") orelse bug("an address")
+  let m = net.memoryNet(names: ["web.test": [web]])
+  with Connect = m.connect
+  with Listen = m.listen
+  use l = listen(web.at(0)) orelse bug("listen")
+  let Remote(e) = l.at() orelse bug("a place")
+
+  assert e.ip == web and e.port >= 49152
+  assert lookup("web.test") == [web]
+  assert capture { lookup("other.test") } is Net(UnknownHost)
+  assert capture { connect("web.test", 81) } is Net(Refused)
+  assert capture { connect("127.0.0.1", e.port) } is Net(Refused)
+  assert capture { listen(e) } is Net(InUse)
+  let got = race
+    forever(&l)
+    [ask("web.test", e.port, "hi")]
+  assert got == ["re: hi"]
+}
+
+test "a read takes no more than it asks for" {
+  with Async = deterministic(seed: 3)
+  let m = net.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  use l = listen(net.anyV4.at(7)) orelse bug("listen")
+  use c = connect("localhost", 7) orelse bug("connect")
+  use s = l.accept() orelse bug("accept")
+  assert c.local() == s.peer()
+
+  c.writer().write(b"0123456789") orelse bug("write")
+  c.shutdown()
+  let from = s.reader()
+
+  assert (from.read(4) orelse bug("read")) == b"0123"
+  assert (from.read(4) orelse bug("read")) == b"4567"
+  assert (from.readAll() orelse bug("read")) == b"89"
+  assert capture { from.read(1) } is End
+}
+
+test "a closed end, and a closed listener" {
+  with Async = deterministic(seed: 4)
+  let m = net.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  let door = Listen.open(local("/run/a.sock")) orelse bug("open")
+  let c = Connect.dial(local("/run/a.sock")) orelse bug("dial")
+  let s = door.next() orelse bug("next")
+
+  s.close()
+  assert capture { c.write(b"x") } is Net(Closed)
+  assert capture { c.read(1) } is End
+  c.close()
+  door.close()
+  assert capture { door.next() } is Net(Closed)
+  assert capture { Connect.dial(local("/run/a.sock")) }
+    is Net(Refused)
+}
+
+test "datagrams in memory" {
+  with Async = deterministic(seed: 5)
+  let m = net.memoryNet()
+  with Udp = m.udp
+  use a = udp() orelse bug("udp")
+  use b = udp(port: 53) orelse bug("udp")
+
+  a.send(net.loopback.at(53), b"ping") orelse bug("send")
+  let q = b.receive() orelse bug("receive")
+  b.send(q.from, b"re: " + q.data) orelse bug("send")
+  let r = a.receive() orelse bug("receive")
+  // nobody is there, and nothing fails
+  a.send(net.loopback.at(54), b"lost") orelse bug("send")
+
+  assert q.data == b"ping"
+  assert r.data == b"re: ping"
+  assert r.from == net.loopback.at(53)
+  assert capture { udp(port: 53) } is Net(InUse)
+}
+
+// A listener whose system has no room for the first
+// connections it is asked for.
+fn tight(inner: PlainListener, fails: Shared<Int>)
+    : PlainListener =
+  .at() => inner.at()
+  .next() =>
+    if fails.value > 0 then
+      fails.update(n => n - 1)
+      exit net(NoRoom)
+    inner.next()
+  .close() => inner.close()
+
+test "serve waits while the system has no room" {
+  with Async = deterministic(seed: 5)
+  let m = net.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  let fails = Shared(3)
+  let plain = Listen.open(Remote(net.loopback.at(80)))
+    orelse bug("listen")
+  use l = net.own(tight(plain, fails))
+
+  let got = race
+    forever(&l)
+    [ask("localhost", 80, "hi")]
+
+  assert got == ["re: hi"]
+  assert fails.value == 0
+}
+
+// Waits until a connection has a state: the other
+// end's bytes take a moment.
+fn becomes(c: PlainConn, want: ConnState): Bool needs Async =
+  for _ in 0..500
+    if c.state() == want then return true
+    sleep(10.ms)
+  false
+
+// What `state` says of one end while the other
+// writes, is read, and ends.
+fn states(near: PlainConn, far: PlainConn): Str needs Async =
+  let first = near.state()
+  far.write(b"hi") orelse bug("write")
+  let came = becomes(near, Ready)
+  // it took no byte
+  let again = near.state()
+  let got = near.read(10) orelse bug("read")
+  let after = near.state()
+  far.shutdown()
+  let over = becomes(near, Gone)
+  near.close()
+  "{first} {came} {again} {got.decode orelse "?"} {after} {over} {near.state()}"
+
+test "the state of a connection in memory" {
+  with Async = deterministic(seed: 6)
+  let m = net.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  use l = listen(80) orelse bug("listen")
+  use c = connect("localhost", 80) orelse bug("connect")
+  use s = l.accept() orelse bug("accept")
+  assert states(s.plain(), c.plain()) == "Quiet true Ready hi Quiet true Gone"
+}

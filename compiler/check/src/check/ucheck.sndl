@@ -9,9 +9,10 @@
 import sndl/source
 import sndl/source { Range }
 
-// The state of a local.
-// 0 not bound yet; 1 owned; 2 moved; 3 moved on
-// some of the ways that met.
+// The state of a local is 0 when it is not bound yet,
+// else the sum of what it is on the ways that met:
+// 1 owned; 2 moved; 4 shown to be empty; 8 matched by a
+// pattern whose names gave nothing away so far.
 
 // A frame of the walk: alternatives (10), a loop
 // (20) or a function value (30).
@@ -81,6 +82,18 @@ data UWalk = (
   // the locals whose scope has ended, and the
   // uses that run while a pinned local is held
   gone: List<Int> = [],
+  // the patterns that took something out of a local: the
+  // first local that each bound, the end, and that local
+  parts: List<(Int, Int, Int)> = [],
+  // the patterns that leave a resource behind when what
+  // they bound moves: the first local, the end, where the
+  // message goes, and its text
+  left: List<(Int, Int, Int, Str)> = [],
+  // the names of `as`: the first local of the pattern
+  // before it, the end, and the name
+  wholes: List<(Int, Int, Int)> = [],
+  // the guards open: the locals bound before each
+  guards: List<Int> = [],
   pins: List<XPin> = [],
   waits: List<XPin> = [],
   // the uses that run while a resource parameter is
@@ -152,8 +165,9 @@ pub fn uniqueOut(bx: BX, ev: !Env, name: Str): UOut =
   // a local with a borrowed function in it, as the one of
   // a list, is a borrow
   let ls = ev.ur.locals.map(l =>
-    if not l.borrowed and (holdsLentFn(l.ty) or isSlice(l.ty) or l.named)
-        then l with (borrowed: true) else l)
+    let slice = hasSlice(bx.db, l.ty)
+    l with (slice: slice, stores: slice and hasSlice(bx.db, l.ty, stores: true),
+      borrowed: l.borrowed or holdsLentFn(l.ty) or slice or l.named))
   if ls.isEmpty then return UOut([], [])
   let ws = parWrites(ev) + storedBorrows(bx, ev, ls)
   var kinds: List<Int> = []
@@ -165,7 +179,7 @@ pub fn uniqueOut(bx: BX, ev: !Env, name: Str): UOut =
     let k = if l.inplace and k0 == 0 then 1 else k0
     kinds .= push(k)
     if k > 0 or l.how == 1 or l.how == 3 or l.borrowed then any = true
-  if not any then return UOut(ws, [])
+  if not any and not ev.ur.evs.any(e => e.k == 91) then return UOut(ws, [])
   let pvars = ev.tvs.filter(v => v.pinned).map(v => v.name)
   let fvars: List<Str> =
     if bx.db.mods[ev.mod].display == "std/sync" then [] else pvars
@@ -251,7 +265,10 @@ fn step(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
     w.st = w.st with [e.a: 1]
     w.mat = w.mat with [e.a: -1]
     w.depth = w.depth with [e.a: w.frames.size]
-  else if e.k == 2 then useStep(cx, !w, i, e)
+  else if e.k == 2 then
+    useStep(cx, !w, i, e)
+    // 3: the match of the pattern that made the slice
+    if e.b != 3 then storedRead(cx, !w, i, e, e.at)
   else if e.k == 3 then
     if not w.dead and w.st[e.a] != 0 then w.st = w.st with [e.a: 1]
   else if e.k == 10 or e.k == 20 then
@@ -285,11 +302,38 @@ fn step(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
     ownedStep(cx, !w, e)
     waitStep(cx, !w, i, e)
   else if e.k == 85 then
-    if not w.dead and w.st[e.a] == 1 then w.st = w.st with [e.a: 4]
+    if not w.dead and w.st[e.a] == 1 then
+      w.st = w.st with [e.a: 4]
+      partEmpty(cx, !w, e.a, i)
   else if e.k == 84 then
     scopeEnd(cx, !w, e.a)
     w.gone .= push(e.a)
   else if e.k == 86 then backStep(cx, !w, e)
+  else if e.k == 87 then leftStep(cx, !w, e)
+  else if e.k == 90 then w.wholes .= push((e.c, e.d, e.a))
+  else if e.k == 88 then w.guards .= push(e.a)
+  else if e.k == 89 and not w.guards.isEmpty then
+    w.guards = w.guards.take(w.guards.size - 1)
+  else if e.k == 91 then itemStep(cx, !w, e)
+
+// U02: an item that is not plain does not leave its
+// collection by an index, since the collection keeps it.
+fn itemStep(cx: UCtx, w: !UWalk, e: UEv) =
+  if w.dead or e.b == 1 or e.b == 2 then return
+  if e.b == 3 and not (e.c..e.d).any(u => cx.kinds[u] > 0) then return
+  if uKindTy(cx.bx, e.ty, cx.pvars) == 0 then return
+  let to = if e.what == "" then "" else " " + e.what
+  if e.a == 1 then
+    let part = e.name + "[a..b]"
+    msg(cx, !w, e.at, "U02", "{q(part)} has items that are not plain, and "
+      + "{q(e.name)} keeps them: the part moves{to} here, and may only be "
+      + "lent, as {q("&" + part)}")
+    return
+  let item = e.name + "[i]"
+  msg(cx, !w, e.at, "U02", "an index only lends {q(item)}, which is not "
+    + "plain and stays in {q(e.name)}: it moves{to} here. Lend it or name it "
+    + "as {q("&" + item)}, put another in its place with "
+    + "{q("exchange(!" + item + ", new)")}, or take it out, as `pop` does")
 
 // U22: a function gives back a borrow only of what it
 // is lent itself.
@@ -338,8 +382,18 @@ fn waitStep(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
   var lam = -1
   for (i, f) in w.frames.indexed
     if f.k == 30 and f.lam != 4 then lam = i
+  // a slice with a name that stores into a list
+  for h in cx.holds
+    if i <= h.from or cx.kinds[h.root] > 0
+        or not cx.locals[h.by].stores
+        or lam >= 0 and w.depth[h.by] <= lam
+        or usedAfterEvent(cx.state, i, h.uses) < 0 then
+      continue
+    let l = cx.locals[h.by]
+    w.waits .= push(XPin(e.a, h.by, l.name, "list", l.at))
+    return
   for l in 0..w.st.size
-    if w.st[l] != 1 and w.st[l] != 3 then continue
+    if not ownedState(w.st[l]) then continue
     // one that is lent belongs to the caller
     if cx.kinds[l] == 0 or cx.locals[l].borrowed or cx.locals[l].how == 3
         or w.gone.has(l) then continue
@@ -385,7 +439,7 @@ fn usedLater(cx: UCtx, w: UWalk, i: Int, u: Int): Bool =
     else if e.k == 10 then alts += 1
     else if e.k == 12 then
       if alts > 0 then alts -= 1 else guard = false
-    else if e.k == 13 and alts == 0 then guard = true
+    else if e.k == 89 and alts == 0 then guard = true
     else if e.k == 11 and alts == 0 and not guard then
       // another arm beside the one of `i`: on to
       // where they join
@@ -447,7 +501,7 @@ fn heldStep(cx: UCtx, w: !UWalk, e: UEv) =
   while u < w.st.size
     let l = u
     u += 1
-    if w.st[l] != 1 and w.st[l] != 3 then continue
+    if not ownedState(w.st[l]) then continue
     if w.gone.has(l) or not pinnedLocal(cx, l) then continue
     if lam >= 0 and w.depth[l] <= lam and not usedFrom(cx, w.frames[lam].ev, l)
         then continue
@@ -589,6 +643,10 @@ fn useStep(cx: UCtx, w: !UWalk, i: Int, e0: UEv) =
       if cx.kinds[p] > 0 then mode = 0
       p += 1
     if mode == 1 then return
+    if not w.parts.has((e.c, e.d, u)) then
+      w.parts .= push((e.c, e.d, u))
+      let side = besides(cx, cx.locals[u], e.steps)
+      if side != "" then w.left .= push((e.c, e.d, e.at, side))
   // the function values between the binding and
   // the use: a kept one captures it, a borrowed one
   // lends it
@@ -622,11 +680,106 @@ fn useStep(cx: UCtx, w: !UWalk, i: Int, e0: UEv) =
       + "the function around it")
     return
   if inDefer then return
+  if e.b != 3 then
+    if inGuard(w, u) then
+      let to = if e.what == "" then "" else " " + e.what
+      msg(cx, !w, e.at, "U04", "{q(l.name)} moves{to} in the guard of an arm, "
+        + "and when the guard is false, the arms below still match the "
+        + "value: a guard may only lend it")
+      // one message for one move
+      if l.how == 5 then w.st = w.st with [u: 2]
+      return
+    if cx.kinds[u] == 2 then
+      let side = besides(cx, l, e.steps)
+      if side != "" then msg(cx, !w, e.at, "U09", side)
+      givenOn(cx, !w, u, i)
   // U21: nor does a place move while a borrow holds it
   heldChange(cx, !w, i, UEv(72, a: u, b: 2, at: e.at), e.at)
-  w.st = w.st with [u: 2]
+  w.st = w.st with [u: if e.b == 3 and cx.kinds[u] == 2 then 8 else 2]
   w.mat = w.mat with [u: i]
   w.moves .= push(e.at)
+
+// Whether local `u` was there before a guard that is
+// open, or is a part of what was.
+fn inGuard(w: UWalk, u: Int): Bool =
+  if w.guards.isEmpty then return false
+  if u < w.guards[w.guards.size - 1] then return true
+  w.parts.any(((from, to, whole)) =>
+    u >= from and u < to and inGuard(w, whole))
+
+// U09, for a move of the part of `l` at `steps`: another
+// part is a resource, and nothing closes it then. The
+// text says so, or is "".
+fn besides(cx: UCtx, l: ULocal, steps: List<Str>): Str =
+  if l.borrowed then return ""
+  var t = l.ty
+  for (i, s) in steps.indexed
+    if s == "[]" then return ""
+    let fields = uFieldTys(cx.bx.db, t)
+    let way = wayOf(l.name, steps.take(i))
+    for (n, ft) in fields
+      if n != s and uKindTy(cx.bx, ft, cx.pvars) == 2 then
+        return "{q(wayOf(way, [s]))} moves out of {q(way)}, and nothing "
+          + "closes the resource {q(wayOf(way, [n]))} then: take both out "
+          + "with one pattern, and move each"
+    for (n, ft) in fields
+      if n == s then t = ft
+  ""
+
+// The pattern of event 87 leaves a resource behind. A `use`
+// closes such a part itself.
+fn leftStep(cx: UCtx, w: !UWalk, e: UEv) =
+  if w.dead or cx.locals[e.c].how == 6 then return
+  let text = "the pattern takes a part of the value over, and nothing closes "
+    + "this one, a resource of the type {q(e.what)}: give it a name, and "
+    + "move it too"
+  w.left .= push((e.c, e.d, e.at, text))
+
+// Local `u` moves at event `i`, a resource. Where a
+// pattern bound it, what the pattern leaves behind is
+// dropped (U09).
+fn givenOn(cx: UCtx, w: !UWalk, u: Int, i: Int) =
+  if cx.locals[u].how != 5 then return
+  asMoves(cx, !w, u, i, 2)
+  for (from, to, at, text) in w.left
+    if u >= from and u < to then msg(cx, !w, at, "U09", text)
+  // one message for one pattern
+  w.left = w.left.filter(x => u < x.0 or u >= x.1)
+  for (from, to, whole) in w.parts
+    if u >= from and u < to then
+      // its parts answer for it from here on
+      let st = w.st[whole]
+      if st & 8 != 0 then w.st = w.st with [whole: st & 7 | 2]
+      givenOn(cx, !w, whole, i)
+
+// Local `u` holds nothing, and so does, as far as `u`
+// goes, a name that an `as` gives the whole.
+fn partEmpty(cx: UCtx, w: !UWalk, u: Int, i: Int) =
+  asMoves(cx, !w, u, i, 4)
+  for (from, to, whole) in w.parts
+    if u >= from and u < to then
+      // no part is left to read
+      let st = w.st[whole]
+      if st & 8 != 0 and (from..to).all(p => cx.kinds[p] != 2
+          or w.st[p] & 9 == 0) then
+        w.st = w.st with [whole: st & 7 | 4]
+      partEmpty(cx, !w, whole, i)
+
+// Local `u` moves at event `i`, a resource, or holds
+// nothing: `to` is its new state. The name of an `as` and
+// the names in its pattern hold the same value: the whole
+// goes with a part, and the parts with it.
+fn asMoves(cx: UCtx, w: !UWalk, u: Int, i: Int, to: Int) =
+  for (from, end, whole) in w.wholes
+    if whole == u then
+      for p in from..end
+        if cx.kinds[p] == 2 and (w.st[p] == 1 or w.st[p] == 8) then
+          w.st = w.st with [p: to]
+          w.mat = w.mat with [p: i]
+    else if u >= from and u < end and cx.kinds[u] == 2
+        and (w.st[whole] == 1 or w.st[whole] == 8) then
+      w.st = w.st with [whole: to]
+      w.mat = w.mat with [whole: i]
 
 // A use of a `var` marked `@inplace`, whose type is
 // plain. An argument of a function counts as a read:
@@ -744,7 +897,7 @@ fn sharedBranch(cx: UCtx, w: !UWalk, u: Int, e: UEv) =
 fn reachText(cx: UCtx, u: Int, root: Int, by: Str): Str =
   let state = q(cx.locals[root].name)
   let own = if by == "" then q(cx.locals[u].name) else q(by)
-  if isSlice(cx.locals[u].ty) then
+  if cx.locals[u].slice then
     if u == root then "{own} is a slice that can be changed"
     else "{own} may reach {state}, which can be changed"
   else if u == root and by == "" then "{state} is not plain"
@@ -756,7 +909,9 @@ fn reachText(cx: UCtx, u: Int, root: Int, by: Str): Str =
 // the place no longer has. `x` is the change, and event
 // `i` is where it runs.
 fn heldChange(cx: UCtx, w: !UWalk, i: Int, x: UEv, at: Int) =
-  if w.dead or cx.holds.isEmpty then return
+  if w.dead then return
+  if x.a >= 0 and x.b != 1 and storedClause(cx, !w, x, at) then return
+  if cx.holds.isEmpty then return
   // in a local function it runs where that is used
   if at == x.at and w.frames.any(f => f.k == 30 and f.lam == 0
       and f.name != "") then return
@@ -770,20 +925,86 @@ fn heldChange(cx: UCtx, w: !UWalk, i: Int, x: UEv, at: Int) =
     let call = if x.b == 1 and cx.kinds[h.root] > 0
       then callOfMark(cx, i, x.at) else (0, 0)
     let later = usedAfterEvent(cx.state, i, h.uses.filter(u =>
-      cx.evs[u.0].at < call.0 or cx.evs[u.0].at >= call.1))
+      u.0 < 0 or cx.evs[u.0].at < call.0 or cx.evs[u.0].at >= call.1))
     if later < 0 then continue
     let root = cx.locals[h.root].name
     let by = cx.locals[h.by]
-    let what = if isSlice(by.ty) then "a slice" else "a borrow"
+    let what = if by.slice then "a slice" else "a borrow"
     let how = if x.b == 1 then "is passed in-out"
       else if x.b == 2 then "moves"
       else if changesPlace(x.steps, h.steps) then "gets a new value"
       else "is stored into"
-    msg(cx, !w, at, "U21", "{q(wayText(root, x.steps))} {how} here, and "
-      + "{q(by.name)}, {what} of {q(wayText(root, h.steps))}, is used after "
+    msg(cx, !w, at, "U21", "{q(wayOf(root, x.steps))} {how} here, and "
+      + "{q(by.name)}, {what} of {q(wayOf(root, h.steps))}, is used after "
       + "(line {lineOf(cx, cx.evs[later].at)}): a borrow with a name holds "
       + "its place until its last use")
     return
+
+// U21: a list that a slice with a name stores into is not
+// read before the last use of the slice: the value that is
+// read would change with each store. `x` is the use, and
+// `i` is where it runs.
+fn storedRead(cx: UCtx, w: !UWalk, i: Int, x: UEv, at: Int) =
+  if w.dead or storedClause(cx, !w, x, at) then return
+  if cx.holds.isEmpty then return
+  // in a local function it runs where that is used
+  if at == x.at and w.frames.any(f => f.k == 30 and f.lam == 0
+      and f.name != "") then return
+  for h in cx.holds
+    if cx.kinds[h.root] > 0 or cx.locals[h.root].slice
+        or not cx.locals[h.by].stores then continue
+    let root = cx.locals[h.root].name
+    if i <= h.from then continue
+    // the function that a name holds reads it
+    let byFn = h.root != x.a and valueUses(cx.state, x.a, h.root)
+    if h.root != x.a and not byFn then continue
+    if not byFn and stepsPart(x.steps, h.steps) then continue
+    let later = usedAfterEvent(cx.state, i, h.uses)
+    if later < 0 then continue
+    // a change there has its own message
+    for j in i..(i + 12).smaller(cx.evs.size)
+      let y = cx.evs[j]
+      if (y.k == 72 or y.k == 3) and y.at == at then return
+    let what = if byFn then root else wayOf(root, x.steps)
+    msg(cx, !w, at, "U21", "{q(what)} is read here, and "
+      + "{q(cx.locals[h.by].name)}, a slice that stores into "
+      + "{q(wayOf(root, h.steps))}, is used after (line "
+      + "{lineOf(cx, cx.evs[later].at)}): read it through the slice, or "
+      + "after its last use")
+    return
+
+// A clause of a `handle` runs in the middle of its block,
+// so it does not use a list that a slice in the block
+// stores into.
+fn storedClause(cx: UCtx, w: !UWalk, x: UEv, at: Int): Bool =
+  for h in cx.holds
+    if h.root != x.a or cx.kinds[h.root] > 0
+        or not cx.locals[h.by].stores
+        or stepsPart(x.steps, h.steps) then
+      continue
+    let inside = w.frames.any(f => f.k == 30 and f.ev >= 0
+      and cx.evs[f.ev].d > 0 and h.from >= cx.evs[f.ev].c
+      and h.from < cx.evs[f.ev].d)
+    if not inside then continue
+    let root = cx.locals[h.root].name
+    msg(cx, !w, at, "U21", "{q(wayOf(root, x.steps))} is used here, in a "
+      + "clause that may run while {q(cx.locals[h.by].name)}, a slice in the "
+      + "block, stores into {q(wayOf(root, h.steps))}: give the clause what "
+      + "it needs as an argument of the operation")
+    return true
+  // or that the block gives to a call as such a slice
+  for f in w.frames
+    if f.k != 30 or f.ev < 0 or cx.evs[f.ev].d == 0 then continue
+    for j in cx.evs[f.ev].c..cx.evs[f.ev].d
+      if cx.evs[j].k != 77 then continue
+      let y = cx.evs[j].lent.find(l => l.out == 3 and l.root == x.a
+        and not stepsPart(x.steps, l.steps)) orelse continue
+      msg(cx, !w, at, "U21", "{q(wayOf(cx.locals[x.a].name, x.steps))} is "
+        + "used here, in a clause that may run while {q(cx.evs[j].what)} "
+        + "stores into {placeText(cx, y)} through a slice: give the clause "
+        + "what it needs as an argument of the operation")
+      return true
+  false
 
 // Where the call stands that takes the place at `at`
 // in-out, marked by event `i`.
@@ -793,13 +1014,6 @@ fn callOfMark(cx: UCtx, i: Int, at: Int): (Int, Int) =
         and at < l.to) then
       return (e.a, e.b)
   (0, 0)
-
-// A place as it is written, without its indexes.
-fn wayText(root: Str, steps: List<Str>): Str =
-  var t = root
-  for s in steps
-    t = if s == "[]" then t + "[..]" else t + "." + s
-  t
 
 // A local function is used: the changes in it run here.
 fn fnChanges(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
@@ -816,6 +1030,7 @@ fn fnChanges(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
     let n = w.msgs.size
     for x in cx.evs[cx.fns[f].from..cx.fns[f].to]
       if x.k == 72 then heldChange(cx, !w, i, x, e.at)
+      else if x.k == 2 then storedRead(cx, !w, i, x, e.at)
       if w.msgs.size > n then return
     for g in cx.fns[f].calls
       todo .= push(g)
@@ -909,12 +1124,21 @@ fn inOutTwice(cx: UCtx, w: !UWalk, e: UEv): Bool =
         if stepsIndexed(x.steps, y.steps) then
           if itemsCompared(cx, x, y) then continue
           msg(cx, !w, y.from, "U10", "this may be the item of {name} that "
-            + "is passed in-out to {q(e.what)} already, and is not plain: "
+            + "is passed in-out to {q(e.what)} already, and "
+            + (if x.steps.size != y.steps.size then "one is a part of the "
+              + "other: " else "is not plain: ")
             + "the keys are of a type that the call cannot compare "
             + "before it runs")
           return true
         msg(cx, !w, y.from, "U10", "{placeText(cx, x)} is passed in-out "
           + "to {q(e.what)}, and only once in one call")
+        return true
+      if x.aparts.has(y.from) then continue
+      if x.out == 3 and y.kind == 0 and y.root == x.root
+          and not pathsPart(x.path, y.path) then
+        msg(cx, !w, y.from, "U10", "{q(e.what)} stores into {placeText(cx, x)} "
+          + "through a slice, and is given it here too: one of two parts that "
+          + "do not meet, as `!xs[..n]` and `xs[n..]`, or a copy of the list")
         return true
       if y.kind == 0 and y.root == x.root and not pathsPart(x.path, y.path) then
         msg(cx, !w, y.from, "U10", "{name} is passed in-out to {q(e.what)}, "
@@ -939,10 +1163,11 @@ fn inOutTwice(cx: UCtx, w: !UWalk, e: UEv): Bool =
   false
 
 // Whether two in-out items of one collection are plain,
-// or have indexes that a call compares: numbers, text,
-// `Bool` and `Char`.
+// and none is a part of the other, or have indexes that a
+// call compares: numbers, text, `Bool` and `Char`.
 fn itemsCompared(cx: UCtx, x: ULent, y: ULent): Bool =
-  if uKindTy(cx.bx, x.aty, cx.pvars) == 0
+  if x.steps.size == y.steps.size
+      and uKindTy(cx.bx, x.aty, cx.pvars) == 0
       and uKindTy(cx.bx, y.aty, cx.pvars) == 0 then return true
   for (i, k) in x.keys.indexed
     if i >= y.keys.size then break
@@ -951,7 +1176,25 @@ fn itemsCompared(cx: UCtx, x: ULent, y: ULent): Bool =
   true
 
 fn keyCompared(db: Db, t: Ty): Bool =
-  if isWord(db, t) then return true
+  match t
+    YTuple([of, key]) => ownKeys(db, of) and wordKey(db, key)
+    _ => false
+
+// Whether a collection finds its item as `==` of core
+// finds the key: one of core, and no `Map` whose keys
+// have a named given, as `Map<Str by noCase, Int>`.
+fn ownKeys(db: Db, t: Ty): Bool =
+  match expand(db, stripMarks(t))
+    YSlice(_, _) => true
+    YNamed(ref, args, _, _) =>
+      db.entries[ref].module == 0
+        and (db.entries[ref].name != "Map" or args.isEmpty
+          or byName(db, args[0]) < 0)
+    YHole => true
+    _ => false
+
+fn wordKey(db: Db, t: Ty): Bool =
+  if isWord(db, t) then return not isFloatKey(db, t)
   match expand(db, t)
     YNamed(ref, _, _, _) =>
       db.entries[ref].module == 0 and (db.entries[ref].name == "Str"
@@ -959,9 +1202,16 @@ fn keyCompared(db: Db, t: Ty): Bool =
     YHole => true
     _ => false
 
+// One `NaN` is the key of another, and not equal to it.
+fn isFloatKey(db: Db, t: Ty): Bool =
+  match expand(db, t)
+    YNamed(ref, _, _, _) =>
+      ["F32", "F64", "Float"].has(db.entries[ref].name)
+    _ => false
+
 // A place as it is written, without its indexes.
 fn placeText(cx: UCtx, x: ULent): Str =
-  q(wayText(cx.locals[x.root].name, x.steps))
+  q(wayOf(cx.locals[x.root].name, x.steps))
 
 fn lentText(cx: UCtx, x: ULent): Str =
   if x.root >= 0 then q(cx.locals[x.root].name)
@@ -988,7 +1238,7 @@ fn ownedHint(cx: UCtx, lam: Int, t: Ty): Str =
 fn usedAfter(cx: UCtx, w: !UWalk, u: Int, at: Int, by: Str = "") =
   let l = cx.locals[u]
   let m = w.mat[u]
-  let maybe = w.st[u] == 3 or w.st[u] == 5
+  let maybe = not [2, 8, 10].has(w.st[u])
   let here = if by == "" then "is used" else "{q(by)} uses it"
   if l.inplace then
     let me = if m >= 0 and m < cx.evs.size then cx.evs[m] else UEv(2)
@@ -1049,18 +1299,18 @@ fn joinStep(w: !UWalk) =
     mats .= push(w.mat)
   joinInto(!w, arms, mats)
 
-// Two states that differ, as one. A value that was
-// shown to be empty (4) leaves nothing to close, so it
-// is as good as one that moved: together they are 5.
+// Two states as one. A value that was shown to be empty
+// leaves nothing to close, so beside an owned one it says
+// nothing.
 fn joined(x: Int, y: Int): Int =
-  if x == 0 then y
-  else if y == 0 then x
-  else if x == 1 or y == 1 then (if x == 4 or y == 4 then 1 else 3)
-  else if x == 3 or y == 3 then 3
-  else 5
+  let both = x | y
+  if ownedState(both) then both & 11 else both
+
+// Owned, on some way at least.
+fn ownedState(st: Int): Bool = st & 1 != 0
 
 // It moved, on some way at least.
-fn wentOn(st: Int): Bool = st == 2 or st == 3 or st == 5
+fn wentOn(st: Int): Bool = st & 10 != 0
 
 // The states of the ways that met: owned where all
 // are, moved where all moved, else moved on some.
@@ -1129,7 +1379,10 @@ fn endStep(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
   if e.b == 1 or e.b == 2 then
     let j = innerLoop(w)
     if j >= 0 then
-      leftNames(cx, !w, j, i, e.at)
+      if e.c >= 0 then leftNames(cx, !w, j, i, e.at)
+      else
+        for u in 0..w.st.size
+          if w.depth[u] > j then w.st = w.st with [u: 0]
       if e.b == 2 then roundCheck(cx, !w, j)
       else
         let f = w.frames[j]
@@ -1256,7 +1509,7 @@ fn lamEnd(cx: UCtx, w: !UWalk, end: Int) =
       continue
     if l.borrowed or l.how == 3 then
       // a plain value that is lent is the value itself
-      if hardBorrow(cx, u) or isSlice(l.ty) or l.how == 3
+      if hardBorrow(cx, u) or l.slice or l.how == 3
           or l.how == 2 and not lentPlain(cx, u) then
         let by = if f.lam == 3 then "a spawned task"
           else if f.lam == 2 then "an object"
@@ -1289,6 +1542,7 @@ fn lamEnd(cx: UCtx, w: !UWalk, end: Int) =
         w.held .= push((f.group, u))
       if f.group >= 0 and w.mgroup[u] == f.group then continue
       if wentOn(w.st[u]) then usedAfter(cx, !w, u, f.at)
+      givenOn(cx, !w, u, f.ev)
       w.st = w.st with [u: 2]
       w.mat = w.mat with [u: f.ev]
       w.mgroup = w.mgroup with [u: f.group]
@@ -1397,8 +1651,36 @@ fn ownedParam(cx: UCtx, w: UWalk, u: Int): Bool =
   let l = cx.locals[u]
   (l.how == 2 or l.how == 5 or l.how == 6 and mustFinish(cx, u))
     and not l.borrowed and cx.kinds[u] == 2
-    and l.name != "resume" and (w.st[u] == 1 or w.st[u] == 3)
+    and l.name != "resume"
+    and (ownedState(w.st[u]) or l.how == 5 and w.st[u] & 8 != 0
+      and ofUse(cx, w, u))
     and (l.how == 2 or not w.gone.has(u))
+    and not (l.how == 5 and partOfUse(cx, w, u))
+
+// Whether local `u`, which a pattern bound, is a part of
+// what a name of a `use` holds, and the pattern gave no
+// part of it away so far. The `use` closes the whole
+// then.
+fn partOfUse(cx: UCtx, w: UWalk, u: Int): Bool =
+  for (from, to, whole) in w.parts
+    if u < from or u >= to then continue
+    for p in from..to
+      if cx.kinds[p] == 2 and w.st[p] & 2 != 0 then return false
+    return closesIt(cx, whole) or cx.locals[whole].how == 5
+      and partOfUse(cx, w, whole)
+  false
+
+// Whether local `u`, which a pattern bound, comes from a
+// name of a `use` that closes it.
+fn ofUse(cx: UCtx, w: UWalk, u: Int): Bool =
+  w.parts.any(((from, to, whole)) => u >= from and u < to
+    and (closesIt(cx, whole) or ofUse(cx, w, whole)))
+
+// Whether local `u` is the name of a `use` that closes it
+// at a normal end.
+fn closesIt(cx: UCtx, u: Int): Bool =
+  let l = cx.locals[u]
+  l.how == 6 and not l.borrowed and not mustFinish(cx, u)
 
 // Whether the value of a local must be finished: a `use`
 // does not close it at a normal end.
@@ -1419,7 +1701,7 @@ fn dropCheck(cx: UCtx, w: !UWalk, u: Int, at: Int, of: Str) =
   let pos = if at < 0 then l.at else at
   if l.how == 6 or finishTy(cx.bx.db, l.ty, []) then
     return finishMsg(cx, !w, u, pos, of)
-  if w.st[u] == 3 then
+  if ownedState(w.st[u]) and w.st[u] != 1 then
     let m = w.mat[u]
     let line = if m >= 0 then " (line {lineOf(cx, cx.evs[m].at)})" else ""
     msg(cx, !w, pos, "U09", "the resource {q(l.name)} is closed or passed "
@@ -1436,7 +1718,7 @@ fn dropCheck(cx: UCtx, w: !UWalk, u: Int, at: Int, of: Str) =
 fn finishMsg(cx: UCtx, w: !UWalk, u: Int, pos: Int, of: Str) =
   let l = cx.locals[u]
   let m = w.mat[u]
-  let ways = if w.st[u] != 3 then ""
+  let ways = if w.st[u] == 1 then ""
     else if m >= 0 then " on every way (it is on line "
     + "{lineOf(cx, cx.evs[m].at)})"
     else " on every way"

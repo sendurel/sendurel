@@ -35,6 +35,7 @@ All are in `src/runtime/`.
 | `cpu.sndl` | the check of the processor, SHA, CRC |
 | `cpu_arm64.sndl` | that check on ARM64 |
 | `cpu_x64.sndl` | that check on x64 |
+| `find_x64.sndl` | the search for a method of an object on x64, a routine with no convention |
 | `derived.sndl` | derived `Eq`, `Ord`, `Hash`, `Show` |
 | `digits.sndl` | hex, base32, base64, Adler-32, by words |
 | `entries.sndl` | the sorted list of a folder's entries |
@@ -61,6 +62,8 @@ All are in `src/runtime/`.
 | `lock.sndl` | locks between threads, made-once values |
 | `map.sndl` | sets and maps |
 | `mem.sndl` | objects, counts, cells, copies |
+| `netwait.sndl` | the wait of std/net for a socket (not Windows) |
+| `netwait_windows.sndl` | the same on Windows |
 | `num.sndl` | `fixed` and `parseFloat` |
 | `pow.sndl` | `x ** y` of floats |
 | `procs_linux.sndl` | processors and machine facts on Linux |

@@ -1,0 +1,424 @@
+// std/net/src/net/net.sndl
+//! Connections over TCP, datagrams over UDP, socket
+//! files and named pipes, and the names of hosts.
+//!
+//! Three effects, one for each right: `Connect`
+//! opens connections and looks up names, `Listen`
+//! takes connections, `Udp` sends and receives
+//! datagrams. `outgoing`, `incoming` and `datagrams`
+//! give the providers of the system, and `memoryNet`
+//! gives all three in memory, for a test.
+
+import std/io { IoError, Reader, Writer }
+import std/sync { Channel, channel, send, tryReceive }
+import std/time { sleep }
+import net.ip { Endpoint, Ip, PortNumber, at, fromBytes, ip, isV4,
+  port }
+
+/// Why an operation of the network failed.
+///
+/// `Denied` is also what a provider says of a place
+/// it was not given. `Cut` is a datagram longer than
+/// the room it was read into. `NoRoom` is a system
+/// that has no room for one more socket: the
+/// program has as many files open as it may, or
+/// the memory for it is short. `Status` is an
+/// answer of HTTP that a program did not take,
+/// with its status, and `Protocol` says what the
+/// other end did against the rules of a protocol.
+/// `Other` has the code of the system and its
+/// words.
+pub data NetError =
+  | Refused
+  | Unreachable
+  | TimedOut
+  | Reset
+  | Closed
+  | InUse
+  | Denied
+  | Unsupported
+  | Cut
+  | UnknownHost
+  | NoRoom
+  | Status(code: Int)
+  | Protocol(message: Str)
+  | Other(code: Int, message: Str)
+  derives Show, Eq
+
+/// Where a connection goes to or is taken: an
+/// address with a port, a socket file, or a named
+/// pipe of this machine.
+pub data Place =
+  | Remote(at: Endpoint)
+  | Local(path: Str)
+  | Pipe(name: Str)
+  derives Eq, Ord, Hash
+
+given Show<Place> =
+  .show(p) =>
+    match p
+      Remote(e) => "{e}"
+      Local(path) => path
+      Pipe(name) => r"\\.\pipe\" + name
+
+/// A socket file as a place.
+///
+/// @param(path) The path of the file.
+/// @returns The place.
+pub fn local(path: Str): Place = Local(path)
+
+/// A named pipe of this machine as a place.
+///
+/// @param(name) The name, without `\\.\pipe\`.
+/// @returns The place.
+pub fn pipe(name: Str): Place = Pipe(name)
+
+/// What waits at a connection to be read: nothing
+/// yet (`Quiet`), bytes (`Ready`), or the end
+/// (`Gone`), which is also a connection that
+/// failed or that this end closed.
+pub data ConnState =
+  | Quiet
+  | Ready
+  | Gone
+  derives Show, Eq
+
+/// One end of a connection as a plain value, which
+/// nothing closes by itself. It is for a provider
+/// that keeps connections, as a pool does; a
+/// program uses `Conn`.
+pub codata PlainConn =
+  .peer(): Place
+  .local(): Place
+  .read(max: PositiveInt): Bytes
+      | end
+      | net: NetError
+  .write(data: Bytes) | net: NetError
+  .state(): ConnState
+  .shutdown()
+  .peerUser(): Int | none
+  .close()
+
+/// A place that takes connections, as a plain
+/// value. A program uses `Listener`.
+pub codata PlainListener =
+  .at(): Place
+  .next(): PlainConn | net: NetError
+  .close()
+
+/// A datagram, with the address it came from.
+pub data Datagram = (from: Endpoint, data: Bytes)
+  derives Eq
+
+/// A socket for datagrams as a plain value. A
+/// program uses `UdpSocket`.
+pub codata PlainUdp =
+  .at(): Endpoint
+  .receive(max: PositiveInt): Datagram
+      | net: NetError
+  .send(to: Endpoint, data: Bytes)
+      | net: NetError
+  .broadcast() | net: NetError
+  .join(group: Ip) | net: NetError
+  .close()
+
+/// The right to open connections and to look up
+/// the names of hosts.
+pub effect Connect =
+  .dial(to: Place): PlainConn | net: NetError
+  .lookup(host: Str): List<Ip>
+      | net: NetError
+
+/// The right to take connections.
+pub effect Listen =
+  .open(at: Place): PlainListener
+      | net: NetError
+
+/// The right to send and to receive datagrams.
+pub effect Udp =
+  .bind(at: Endpoint): PlainUdp
+      | net: NetError
+
+/// A connection. It is closed where its `use`
+/// ends.
+///
+/// `reader()` and `writer()` may be used by two
+/// tasks at once. `shutdown()` ends the writing
+/// side, and the other end then reads to the end.
+/// `peerUser()` is the number of the user at the
+/// other end of a socket file, where the system
+/// tells it. `state()` says what waits to be read,
+/// and neither waits nor takes a byte.
+pub resource codata Conn =
+  .peer(): Place
+  .local(): Place
+  .reader(): Reader
+  .writer(): Writer
+  .state(): ConnState
+  .shutdown()
+  .peerUser(): Int | none
+  .plain(): PlainConn
+  .close()
+
+/// A place that takes connections. It is closed
+/// where its `use` ends.
+pub resource codata Listener =
+  .at(): Place
+  .accept(): Conn | net: NetError
+  .close()
+
+/// A socket for datagrams. It is closed where its
+/// `use` ends.
+///
+/// `receive()` gives a datagram of up to 65,535
+/// bytes. `broadcast()` allows sending to a
+/// broadcast address, and `join(group)` takes the
+/// datagrams of a multicast group.
+pub resource codata UdpSocket =
+  .at(): Endpoint
+  .receive(): Datagram | net: NetError
+  .send(to: Endpoint, data: Bytes)
+      | net: NetError
+  .broadcast() | net: NetError
+  .join(group: Ip) | net: NetError
+  .close()
+
+/// Makes a connection of a plain one. Whoever
+/// calls it owns the connection.
+///
+/// @param(c) The plain connection.
+/// @returns The connection, which closes `c`.
+pub fn own(c: PlainConn): Conn =
+  .peer() => c.peer()
+  .local() => c.local()
+  .reader() => readerOf(c)
+  .writer() => writerOf(c)
+  .state() => c.state()
+  .shutdown() => c.shutdown()
+  .peerUser() => c.peerUser() orelse exit none
+  .plain() => c
+  .close() => c.close()
+
+/// Makes a listener of a plain one. Whoever calls
+/// it owns the listener.
+///
+/// @param(l) The plain listener.
+/// @returns The listener, which closes `l`.
+pub fn own(l: PlainListener): Listener =
+  .at() => l.at()
+  .accept() => own(l.next())
+  .close() => l.close()
+
+/// Makes a socket of a plain one. Whoever calls it
+/// owns the socket.
+///
+/// @param(s) The plain socket.
+/// @returns The socket, which closes `s`.
+pub fn own(s: PlainUdp): UdpSocket =
+  .at() => s.at()
+  .receive() => s.receive(65535)
+  .send(to, data) => s.send(to, data)
+  .broadcast() => s.broadcast()
+  .join(group) => s.join(group)
+  .close() => s.close()
+
+fn ioOf(e: NetError): IoError =
+  match e
+    Closed => IoError.Closed
+    Denied => IoError.Denied
+    Other(code, message) => IoError.Other(code, message)
+    _ => IoError.Other(0, "{e}")
+
+fn readerOf(c: PlainConn): Reader =
+  .read(max) =>
+    c.read(max)
+      on end => exit end
+      on net(e) => exit io(ioOf(e))
+
+fn writerOf(c: PlainConn): Writer =
+  .write(data) =>
+    c.write(data) on net(e) => exit io(ioOf(e))
+  .flush() => ()
+
+/// Opens a connection to a place.
+///
+/// @param(to) The place.
+/// @returns The connection.
+/// @exit(net) Why no connection was made.
+/// @needs(Connect) Opens the connection.
+pub fn connect(to: Place): Conn
+    | net: NetError
+    needs Connect =
+  own(dial(to))
+
+/// Opens a TCP connection to an address with a
+/// port.
+///
+/// @param(to) The address and the port.
+/// @returns The connection.
+/// @exit(net) Why no connection was made.
+/// @needs(Connect) Opens the connection.
+pub fn connect(to: Endpoint): Conn
+    | net: NetError
+    needs Connect =
+  own(dial(Remote(to)))
+
+/// Opens a TCP connection to a host by its name
+/// or its address.
+///
+/// A name is looked up, and its addresses are
+/// tried in turn, those of IPv6 first. The first
+/// that answers is the connection.
+///
+/// @param(host) The name or the address.
+/// @param(port) The port.
+/// @returns The connection.
+/// @exit(net) Why no connection was made: the
+///   reason of the last address tried.
+/// @needs(Connect) Looks up the name and opens the
+///   connection.
+pub fn connect(host: Str, port: PortNumber): Conn
+    | net: NetError
+    needs Connect =
+  let found = addressIn(host) orelse lookup(host)
+  var why = NetError.UnknownHost
+  for i in inOrder(found)
+    let c = dial(Remote(i.at(port))) on net(e) =>
+      why = e
+      continue
+    return own(c)
+  exit net(why)
+
+// The address that a text is, if it is one.
+fn addressIn(host: Str): List<Ip> | none =
+  let i = ip(host) on bad(_) => exit none
+  [i]
+
+// IPv6 first, each kind in the order it came.
+fn inOrder(found: List<Ip>): List<Ip> =
+  found.filter(i => not i.isV4)
+    + found.filter(i => i.isV4)
+
+/// Takes connections at a place.
+///
+/// @param(at) The place.
+/// @returns The listener.
+/// @exit(net) Why the place cannot be listened at.
+/// @needs(Listen) Opens the place.
+pub fn listen(at: Place): Listener
+    | net: NetError
+    needs Listen =
+  own(open(at))
+
+/// Takes TCP connections at an address with a
+/// port.
+///
+/// @param(at) The address and the port. Port 0
+///   lets the system choose one, which `at()` of
+///   the listener tells.
+/// @returns The listener.
+/// @exit(net) Why the place cannot be listened at.
+/// @needs(Listen) Opens the place.
+pub fn listen(at: Endpoint): Listener
+    | net: NetError
+    needs Listen =
+  own(open(Remote(at)))
+
+/// Takes TCP connections at a port of this
+/// machine only, on `127.0.0.1`.
+///
+/// @param(port) The port, or 0 for one that the
+///   system chooses.
+/// @returns The listener.
+/// @exit(net) Why the port cannot be listened at.
+/// @needs(Listen) Opens the port.
+pub fn listen(port: PortNumber): Listener
+    | net: NetError
+    needs Listen =
+  own(open(Remote(loopback.at(port))))
+
+/// The address of this machine for itself,
+/// `127.0.0.1`.
+pub let loopback: Ip = comptime {
+  fromBytes(Bytes([127, 0, 0, 1]))
+}
+
+/// Every address of IPv4 of this machine,
+/// `0.0.0.0`.
+pub let anyV4: Ip = comptime {
+  fromBytes(Bytes([0, 0, 0, 0]))
+}
+
+/// Every address of this machine, `::`. A listener
+/// there takes IPv4 clients too.
+pub let anyV6: Ip = comptime {
+  fromBytes(Bytes(List.repeat(zeroByte, 16)))
+}
+
+let zeroByte: U8 = 0
+
+/// Opens a socket for datagrams.
+///
+/// @param(port) The port, or 0 for one that the
+///   system chooses.
+/// @param(at) The address of this machine to
+///   receive at.
+/// @returns The socket.
+/// @exit(net) Why the socket was not made.
+/// @needs(Udp) Opens the socket.
+pub fn udp(port: PortNumber = 0, at: Ip = anyV4)
+    : UdpSocket
+    | net: NetError
+    needs Udp =
+  own(bind(at.at(port)))
+
+/// Serves the connections of a listener, each in a
+/// task of its own.
+///
+/// The handler owns its connection. At most `most`
+/// connections are served at a time, and the next
+/// one waits. While the system has no room for a
+/// connection (`NoRoom`), `serve` waits and asks
+/// again. `serve` ends when it is canceled or
+/// the listener fails: the open connections are
+/// canceled then, and each one's cleanup runs.
+///
+/// @param(E) What the handler needs.
+/// @param(l) The listener.
+/// @param(handler) Serves one connection.
+/// @param(most) The most connections at a time.
+/// @exit(net) Why the listener failed.
+/// @needs(Async) Runs the tasks.
+pub fn serve<..E>(l: &Listener,
+                  handler: keep (Conn -> () needs ..E),
+                  most: PositiveInt = 1024)
+    | net: NetError
+    needs Async, ..E =
+  let slots = channel<()>(most)
+  scope s
+    loop
+      slots.send(()) orelse ()
+      s.spawn(patient(l)) { conn =>
+        defer { giveBack(slots) }
+        handler(conn)
+      }
+
+// The next connection of a listener. While the
+// system has no room for one, it waits and asks
+// again, from 5 ms up to a second: room comes back
+// when a connection ends.
+fn patient(l: &Listener): Conn
+    | net: NetError
+    needs Async =
+  var wait = 5
+  loop
+    return l.accept() on net(why) =>
+      if why != NoRoom then exit net(why)
+      sleep(wait.ms)
+      wait = if wait < 500 then wait * 2 else 1000
+      continue
+
+fn giveBack(slots: Channel<()>) =
+  slots.tryReceive()
+    on empty => ()
+    on closed => ()

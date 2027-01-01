@@ -1,0 +1,533 @@
+// std/net/src/net/host_unix.sndl
+@file:when(build.target.os != Windows)
+import net.ip { Endpoint, Ip, PortNumber, at, fromBytes, ip, isV4,
+  port, toBytes }
+
+// Sockets on Linux and macOS, over the C library.
+// Every socket is one that never waits: a call that
+// has nothing yet gives way to the other tasks
+// (`waitFd`), and is made again. The numbers that
+// differ are in host_linux.sndl and host_macos.sndl.
+
+extern "C"
+  @lastError
+  @symbol("connect")
+  fn sysConnect(fd: CInt, addr: Ptr<U8>,
+                size: CUInt): CInt
+  @lastError
+  @symbol("bind")
+  fn sysBind(fd: CInt, addr: Ptr<U8>,
+             size: CUInt): CInt
+  @lastError
+  @symbol("listen")
+  fn sysListen(fd: CInt, waiting: CInt): CInt
+  @lastError
+  @symbol("recv")
+  fn sysRecv(fd: CInt, to: Ptr<U8>, count: CSize,
+             how: CInt): CLong
+  @lastError
+  @symbol("send")
+  fn sysSend(fd: CInt, from: Ptr<U8>, count: CSize,
+             how: CInt): CLong
+  @lastError
+  @symbol("recvfrom")
+  fn sysRecvFrom(fd: CInt, to: Ptr<U8>,
+                 count: CSize, how: CInt,
+                 addr: Ptr<U8>,
+                 size: Ptr<CUInt>): CLong
+  @lastError
+  @symbol("sendto")
+  fn sysSendTo(fd: CInt, from: Ptr<U8>,
+               count: CSize, how: CInt,
+               addr: Ptr<U8>, size: CUInt): CLong
+  @lastError
+  fn setsockopt(fd: CInt, level: CInt, name: CInt,
+                value: Ptr<U8>, size: CUInt): CInt
+  @lastError
+  fn getsockopt(fd: CInt, level: CInt, name: CInt,
+                value: Ptr<U8>,
+                size: Ptr<CUInt>): CInt
+  fn getsockname(fd: CInt, addr: Ptr<U8>,
+                 size: Ptr<CUInt>): CInt
+  fn getpeername(fd: CInt, addr: Ptr<U8>,
+                 size: Ptr<CUInt>): CInt
+  @symbol("shutdown")
+  fn sysShutdown(fd: CInt, how: CInt): CInt
+  @symbol("close")
+  fn sysClose(fd: CInt): CInt
+  fn dup2(from: CInt, to: CInt): CInt
+  @lastError
+  @symbol("open")
+  fn sysOpen(file: CStr, how: CInt, ...): CInt
+  fn unlink(file: CStr): CInt
+  fn strerror(code: CInt): Ptr<CChar>
+  fn if_nametoindex(name: CStr): CUInt
+  fn freeaddrinfo(found: Ptr<U8>)
+  fn gai_strerror(code: CInt): Ptr<CChar>
+
+// the question may take seconds, so it is asked on
+// a thread of its own (`background`)
+extern "C" blocking
+  fn getaddrinfo(name: CStr, service: Ptr<U8>,
+                 hints: Ptr<U8>,
+                 found: Ptr<USize>): CInt
+
+// ---- errors
+
+fn errorOf(code: Int): NetError =
+  if code == eConnRefused then Refused
+  else if code == eNetUnreach or code == eHostUnreach
+      then Unreachable
+  else if code == eTimedOut then TimedOut
+  else if code == eConnReset or code == ePipe then Reset
+  else if code == eAddrInUse then InUse
+  else if code == eAccess or code == ePerm then Denied
+  else if code == eNotFound then Refused
+  else if code == eAfNoSupport then Unsupported
+  else if code == eMFile or code == eNFile
+      or code == eNoBufs or code == eNoMem then NoRoom
+  else
+    Other(code,
+      unsafe Str.fromCStr(strerror(code.toCInt)))
+
+// ---- sockets
+//
+// An array whose `ptr` is taken is lent in-out.
+
+fn closeFd(fd: Int) =
+  let _ = unsafe sysClose(fd.toCInt)
+
+fn leave(g: Gate, fd: Int) =
+  if left(g) then closeFd(fd)
+
+// Closes a socket: false when it was closed before.
+// The tasks that wait at it go on, and the last of
+// them gives the number back. `shutdown` wakes the
+// tasks at a connection, and on Linux at any
+// socket, whatever it answers; /dev/null wakes the
+// rest, where the program may open one more file.
+fn shut(g: Gate, fd: Int): Bool =
+  let others = shutting(g)
+  if others < 0 then return false
+  let _ = unsafe sysShutdown(fd.toCInt, 2)
+  if others > 0 then wake(fd)
+  leave(g, fd)
+  true
+
+// Puts /dev/null at the number of a socket, which
+// closes the socket and keeps the number. A task
+// that waits there finds it ready at once.
+fn wake(fd: Int) =
+  let (f, _) = unsafe sysOpen("/dev/null",
+    openBoth.toCInt)
+  if f < 0 then return
+  let _ = unsafe dup2(f, fd.toCInt)
+  closeFd(f.toInt)
+
+// O_RDWR
+let openBoth: Int = 2
+
+fn setOption(fd: Int, level: Int, name: Int,
+             value: Int): Bool =
+  var v = Array<CInt>(1)
+  v[0] = value.toCInt
+  let (r, _) = unsafe setsockopt(fd.toCInt,
+    level.toCInt, name.toCInt, v.ptr.cast<U8>(), 4)
+  r == 0
+
+// The error that waits at a socket, or 0.
+fn pendingError(fd: Int): Int =
+  var v = Array<CInt>(1)
+  var n = Array<CUInt>(1)
+  n[0] = 4
+  let (r, e) = unsafe getsockopt(fd.toCInt,
+    solSocket.toCInt, soError.toCInt,
+    v.ptr.cast<U8>(), n.ptr)
+  if r != 0 then e.toInt else v[0].toInt
+
+// Connects a new socket of a family to an address.
+fn dialAddr(family: Int, a: !Array<U8>, size: Int,
+            tcp: Bool): Int | net: NetError =
+  let (s, e0) = newSocket(family, sockStream)
+  if s < 0 then exit net(errorOf(e0))
+  var done = false
+  defer
+    if not done then closeFd(s)
+  if tcp then
+    let _ = setOption(s, ipProtoTcp, tcpNoDelay, 1)
+  loop
+    let (r, e) = unsafe sysConnect(s.toCInt, a.ptr,
+      size.toCUInt)
+    if r == 0 then break
+    if e.toInt == eIntr then continue
+    // a socket file whose listener has no room says
+    // EAGAIN, and nothing to wait for
+    if e.toInt != eInProgress then
+      exit net(errorOf(e.toInt))
+    waitFd(s, canWrite)
+    let late = pendingError(s)
+    if late != 0 then exit net(errorOf(late))
+    break
+  done = true
+  s
+
+fn hostDial(to: Place): PlainConn | net: NetError =
+  match to
+    Remote(e) =>
+      var (a, size) = addrOf(e)
+      let fam = if e.ip.isV4 then famV4 else famV6
+      let s = dialAddr(fam, !a, size, true)
+      connOf(s, to, Remote(nameOf(s, false)), false)
+    Local(path) =>
+      var (a, size) = addrOfPath(path)
+      let s = dialAddr(famLocal, !a, size, false)
+      connOf(s, to, Local(""), true)
+    Pipe(_) => exit net(Unsupported)
+
+// The address of a socket's own end, or of the
+// other.
+fn nameOf(fd: Int, peer: Bool): Endpoint =
+  var a = Array<U8>(addrRoom)
+  var n = Array<CUInt>(1)
+  n[0] = addrRoom.toCUInt
+  let r = if peer then
+      unsafe getpeername(fd.toCInt, a.ptr, n.ptr)
+    else unsafe getsockname(fd.toCInt, a.ptr, n.ptr)
+  if r != 0 then return unknownEnd
+  endpointOf(&a) orelse unknownEnd
+
+fn connOf(fd: Int, peer: Place, here: Place,
+          isLocal: Bool): PlainConn =
+  let g = gate()
+  .peer() => peer
+  .local() => here
+  .read(max) =>
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostRead(fd, max, g)
+  .write(data) =>
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostWrite(fd, data, g)
+  .state() =>
+    if not enter(g) then return Gone
+    defer { leave(g, fd) }
+    hostState(fd)
+  .shutdown() =>
+    if not enter(g) then return
+    defer { leave(g, fd) }
+    let _ = unsafe sysShutdown(fd.toCInt, 1)
+  .peerUser() =>
+    if not isLocal or not enter(g) then exit none
+    defer { leave(g, fd) }
+    hostPeerUser(fd)
+  .close() =>
+    let _ = shut(g, fd)
+
+let readMost: Int = 65536
+
+fn hostRead(fd: Int, max: Int, g: Gate)
+    : Bytes
+    | end
+    | net: NetError =
+  let room = if max > readMost then readMost else max
+  var a = Array<U8>(room)
+  loop
+    let (n, e) = unsafe sysRecv(fd.toCInt, a.ptr,
+      room.toCSize, 0)
+    if n > 0 then
+      return Bytes((&a[0..n.toInt]).toList)
+    if n == 0 then exit end
+    if not isOpen(g) then exit net(Closed)
+    if e.toInt == eIntr then continue
+    if e.toInt != eAgain then
+      exit net(errorOf(e.toInt))
+    waitFd(fd, canRead)
+    if not isOpen(g) then exit net(Closed)
+
+// What waits at a socket: a byte is looked at and
+// left there, and the call never waits.
+fn hostState(fd: Int): ConnState =
+  var a = Array<U8>(1)
+  loop
+    let (n, e) = unsafe sysRecv(fd.toCInt, a.ptr, 1,
+      peekFlags.toCInt)
+    if n > 0 then return Ready
+    if n == 0 then return Gone
+    if e.toInt == eIntr then continue
+    return if e.toInt == eAgain then Quiet else Gone
+
+// MSG_PEEK, with MSG_DONTWAIT
+let peekFlags: Int = msgPeek | msgDontWait
+
+fn hostWrite(fd: Int, data: Bytes,
+             g: Gate) | net: NetError =
+  let a = data.toArray
+  var done = 0
+  while done < a.size
+    let (n, e) = unsafe sysSend(fd.toCInt,
+      a.ptr.offset(done), (a.size - done).toCSize,
+      sendFlags.toCInt)
+    if n >= 0 then
+      done += n.toInt
+      continue
+    if not isOpen(g) then exit net(Closed)
+    if e.toInt == eIntr then continue
+    if e.toInt != eAgain then
+      exit net(errorOf(e.toInt))
+    waitFd(fd, canWrite)
+    if not isOpen(g) then exit net(Closed)
+
+// ---- listening
+
+fn hostOpen(at: Place): PlainListener
+    | net: NetError =
+  match at
+    Remote(e) =>
+      let fam = if e.ip.isV4 then famV4 else famV6
+      let (s, e0) = newSocket(fam, sockStream)
+      if s < 0 then exit net(errorOf(e0))
+      var done = false
+      defer
+        if not done then closeFd(s)
+      let _ = setOption(s, solSocket, soReuseAddr, 1)
+      // one socket for both versions
+      if fam == famV6 then
+        let _ = setOption(s, ipProtoV6, v6Only, 0)
+      let (a, size) = addrOf(e)
+      let (r, e1) = unsafe sysBind(s.toCInt, a.ptr,
+        size.toCUInt)
+      if r != 0 then exit net(errorOf(e1.toInt))
+      let (r2, e2) = unsafe sysListen(s.toCInt,
+        waitingMost.toCInt)
+      if r2 != 0 then exit net(errorOf(e2.toInt))
+      done = true
+      listenerOf(s, Remote(nameOf(s, false)), "")
+    Local(path) =>
+      var (a, size) = addrOfPath(path)
+      let (s, e0) = newSocket(famLocal, sockStream)
+      if s < 0 then exit net(errorOf(e0))
+      var done = false
+      defer
+        if not done then closeFd(s)
+      var e1 = bindPrivate(s, !a, size)
+      if e1 == eAddrInUse and leftBehind(path, !a, size)
+          then
+        let _ = unsafe unlink(path)
+        e1 = bindPrivate(s, !a, size)
+      if e1 != 0 then exit net(errorOf(e1))
+      let (r2, e2) = unsafe sysListen(s.toCInt,
+        waitingMost.toCInt)
+      if r2 != 0 then
+        let _ = unsafe unlink(path)
+        exit net(errorOf(e2.toInt))
+      done = true
+      listenerOf(s, at, path)
+    Pipe(_) => exit net(Unsupported)
+
+let waitingMost: Int = 4096
+
+// Whether the file at a path is a socket that
+// nobody listens at: one that a program left when
+// it crashed. A file that is no socket can be
+// opened, or fails in another way than a socket.
+fn leftBehind(path: Str, a: !Array<U8>, size: Int)
+    : Bool =
+  let (f, e) = unsafe sysOpen(path, openToLook.toCInt)
+  if f >= 0 then
+    closeFd(f.toInt)
+    return false
+  if e.toInt != socketOpenError then return false
+  let s = dialAddr(famLocal, !a, size, false)
+    on net(why) => return why == Refused
+  closeFd(s)
+  false
+
+fn listenerOf(fd: Int, at: Place, file: Str)
+    : PlainListener =
+  let g = gate()
+  .at() => at
+  .next() =>
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostAccept(fd, at, g)
+  .close() =>
+    // the file goes first: the next listener at
+    // the path may have made its own by then
+    if file != "" and isOpen(g) then
+      let _ = unsafe unlink(file)
+    let _ = shut(g, fd)
+
+fn hostAccept(fd: Int, at: Place,
+              g: Gate): PlainConn
+    | net: NetError =
+  var a = Array<U8>(addrRoom)
+  var n = Array<CUInt>(1)
+  loop
+    n[0] = addrRoom.toCUInt
+    let (s, e) = acceptNew(fd, !a, !n)
+    if s >= 0 then
+      if at is Remote(_) then
+        let _ = setOption(s, ipProtoTcp, tcpNoDelay, 1)
+        let peer = endpointOf(&a) orelse unknownEnd
+        return connOf(s, Remote(peer),
+          Remote(nameOf(s, false)), false)
+      return connOf(s, Local(""), at, true)
+    if not isOpen(g) then exit net(Closed)
+    // a client that left before it was taken, or
+    // whose network failed: the next one is asked
+    if e == eIntr or e == eConnAborted or ofClient(e)
+        then continue
+    if e != eAgain then exit net(errorOf(e))
+    waitFd(fd, canRead)
+    if not isOpen(g) then exit net(Closed)
+
+// ---- datagrams
+
+fn hostBind(at: Endpoint): PlainUdp | net: NetError =
+  let fam = if at.ip.isV4 then famV4 else famV6
+  let (s, e0) = newSocket(fam, sockDgram)
+  if s < 0 then exit net(errorOf(e0))
+  var done = false
+  defer
+    if not done then closeFd(s)
+  if fam == famV6 then
+    let _ = setOption(s, ipProtoV6, v6Only, 0)
+  let (a, size) = addrOf(at)
+  let (r, e1) = unsafe sysBind(s.toCInt, a.ptr,
+    size.toCUInt)
+  if r != 0 then exit net(errorOf(e1.toInt))
+  done = true
+  udpOf(s, nameOf(s, false))
+
+fn udpOf(fd: Int, here: Endpoint): PlainUdp =
+  let g = gate()
+  .at() => here
+  .receive(max) =>
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostReceive(fd, max, g)
+  .send(to, data) =>
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostSendTo(fd, to, data, here.ip.isV4, g)
+  .broadcast() =>
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    if not setOption(fd, solSocket, soBroadcast, 1)
+        then exit net(Unsupported)
+  .join(group) =>
+    if not enter(g) then exit net(Closed)
+    defer { leave(g, fd) }
+    hostJoin(fd, group)
+  .close() =>
+    let _ = shut(g, fd)
+
+fn hostReceive(fd: Int, max: Int,
+               g: Gate): Datagram
+    | net: NetError =
+  let most = if max > 65535 then 65535 else max
+  // a byte more than asked for tells a longer one
+  var buf = Array<U8>(most + 1)
+  var a = Array<U8>(addrRoom)
+  var n = Array<CUInt>(1)
+  loop
+    n[0] = addrRoom.toCUInt
+    let (got, e) = unsafe sysRecvFrom(fd.toCInt,
+      buf.ptr, (most + 1).toCSize, 0, a.ptr, n.ptr)
+    if got.toInt > most then exit net(Cut)
+    if got >= 0 then
+      let from = endpointOf(&a) orelse unknownEnd
+      return Datagram(from,
+        Bytes((&buf[0..got.toInt]).toList))
+    if not isOpen(g) then exit net(Closed)
+    if e.toInt == eIntr then continue
+    if e.toInt != eAgain then
+      exit net(errorOf(e.toInt))
+    waitFd(fd, canRead)
+    if not isOpen(g) then exit net(Closed)
+
+fn hostSendTo(fd: Int, to: Endpoint, data: Bytes,
+              v4: Bool, g: Gate)
+    | net: NetError =
+  // a socket of IPv6 sends to an IPv4 address in
+  // the form that carries it
+  let target = if not v4 and to.ip.isV4 then
+      carried(to.ip).at(to.port)
+    else to
+  let (a, size) = addrOf(target)
+  let d = data.toArray
+  loop
+    let (n, e) = unsafe sysSendTo(fd.toCInt, d.ptr,
+      d.size.toCSize, sendFlags.toCInt, a.ptr,
+      size.toCUInt)
+    if n >= 0 then return
+    if not isOpen(g) then exit net(Closed)
+    if e.toInt == eIntr then continue
+    if e.toInt == eMsgSize then exit net(Cut)
+    if e.toInt != eAgain then
+      exit net(errorOf(e.toInt))
+    waitFd(fd, canWrite)
+    if not isOpen(g) then exit net(Closed)
+
+fn hostJoin(fd: Int, group: Ip) | net: NetError =
+  let b = group.toBytes
+  // an `ip_mreq` or an `ipv6_mreq`: the group, then
+  // any interface
+  var m = Array<U8>(20)
+  for i in 0..b.size
+    m[i] = b[i]
+  let (level, name, size) = if group.isV4 then
+      (ipProtoIp, ipAddMembership, 8)
+    else (ipProtoV6, v6JoinGroup, 20)
+  let (r, e) = unsafe setsockopt(fd.toCInt,
+    level.toCInt, name.toCInt, m.ptr, size.toCUInt)
+  if r != 0 then exit net(errorOf(e.toInt))
+
+// ---- names
+
+// The addresses of a name, by the system's own
+// resolver, each once.
+fn hostLookup(name: Str): List<Ip> | net: NetError =
+  if name.isEmpty or name.bytes.has(zeroByte) then
+    exit net(UnknownHost)
+  // an `addrinfo` that asks for streams only, so
+  // that an address comes once
+  var hints = Array<U8>(48)
+  putWord32(!hints, 8, sockStream)
+  var found = Array<USize>(1)
+  let r = unsafe getaddrinfo(name, nullPtr<U8>(),
+    hints.ptr, found.ptr)
+  if r != 0 then
+    let code = r.toInt
+    if code == eaiNoName or code == eaiNoData then
+      exit net(UnknownHost)
+    exit net(Other(code,
+      unsafe Str.fromCStr(gai_strerror(r))))
+  let first = unsafe Ptr.at<U8>(found[0])
+  defer
+    unsafe freeaddrinfo(first)
+  var out: List<Ip> = []
+  var p = first
+  while not p.isNull
+    let addr = unsafe Ptr.at<U8>(
+      p.offset(aiAddrAt).cast<USize>().load())
+    if not addr.isNull then
+      let fam = unsafe familyAt(addr)
+      if fam == famV4 then
+        let i = fromBytes(unsafe Bytes.fromPtr(
+          addr.offset(4), 4))
+        if not out.has(i) then out .= push(i)
+      else if fam == famV6 then
+        let i = fromBytes(unsafe Bytes.fromPtr(
+          addr.offset(8), 16))
+        if not out.has(i) then out .= push(i)
+    p = unsafe Ptr.at<U8>(
+      p.offset(aiNextAt).cast<USize>().load())
+  if out.isEmpty then exit net(UnknownHost)
+  out
+
+// The number of a network interface by its name,
+// or 0.
+fn zoneIndex(name: Str): Int =
+  (unsafe if_nametoindex(name)).toInt

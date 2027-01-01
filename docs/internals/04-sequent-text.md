@@ -450,9 +450,10 @@ $ty7: _ [ptr] = type @List, $ty6
 ```
 
 - A leading string literal of an operation is its text. A writer puts `""` before a first atom that is a string, as in `list "" "a"`.
-- The words: `list`, `map`, `tuple`, `strcat`, `range`, `len`, `index`, `slice`, `type`, `super`, `given`, `new`, `default`, `refine`, `captured`, `handle`, `show`, `template`, `assert`, `coerce`, `par`, `race`, `task`, `arm`, `pow`, `cons`, `lcat`, `push`, `format`, `set`, `provider`, `missing`, `arith`, `const`, `callform`, `withself`, `keypath`, `probe`, `twin` and `scoped`.
+- The words: `list`, `map`, `tuple`, `strcat`, `range`, `len`, `index`, `slice`, `type`, `super`, `given`, `new`, `default`, `refine`, `captured`, `handle`, `show`, `template`, `assert`, `coerce`, `par`, `race`, `task`, `arm`, `pow`, `cons`, `lcat`, `push`, `format`, `set`, `provider`, `missing`, `arith`, `const`, `callform`, `withself`, `keypath`, `probe`, `twin`, `scoped` and `own`.
 - `type` makes the descriptor of a type, from its entry and the descriptors of its arguments.
 - `keypath` makes a key path: its text, a function that reads the part and one that gives the value with the part replaced.
+- `own` gives the list at a place, and makes it unshared there first: `$s1: List<I64> = own place xs`. A slice of it that stores changes the list of `xs` alone.
 - `withself` gives an object whose clauses see another `self`, as `inner.f(self: self)` asks: `$s4: Greeter = withself inner, self`. A call of the result calls the object's own clause, and the clauses that name `self` get the second atom.
 - `probe` does the part of a change that can end in a bug, before the change: `drop probe "slice" $s1, 0, n` checks the bounds, `"text"` and `"bytes"` check those of `x[a..]`, `"item"` one index, `"map"` and `"set"` compare the key, and `drop probe "value" @limit` makes a module value. The passes `counts` and `early` write it, and it gives nothing.
 - `twin` names two places, a variable and the copy of its value that the next call works on: `drop twin place v, place $b4.`0`.$box`. A record of two to four numbers goes into such a tuple for a function value or generic code. When a block waits in the call, the variable gets the value of the copy, and when the block goes on, the copy gets that of the variable. It gives nothing.

@@ -252,12 +252,13 @@ pub fn read<T, U, ..R>(p: &Pool<T>,
 - `p.get(h)` takes the exit `none` for a stale handle, as `get` of a `Map` does for a missing key.
 - `p[h] = v` and `p with [h: v]` change the value of a handle. A stale handle is a `bug`.
 - `p.read(h, f)` lends the value to a block, as a borrow. A stale handle is the exit `none`.
+- `p.update(h, f)` gives the value to `f` and puts what `f` gives in its place. `f` may change the value in place, so no copy of it is kept: when `f` leaves by an exit or a bug, the value is removed and `h` is stale.
 - `p.remove(h)` takes the value out and gives it. Every copy of `h` is stale from then on, and `remove` of it takes the exit `none`.
 - A slot that is freed is used again by the next `add`, the last freed first, with a new generation. A stale handle never finds the new value.
 - `p.contains(h)` is true for a handle that names a value now.
 - It has a `Seq` given of the pairs `(handle, value)` in slot order: `for (h, v) in p`. `p.size` is the number of values.
 - `Handle<T>` has `Eq`, `Hash` and `Show`, so it is a key of a `Table`. It shows as the slot and the generation, `3:1`.
-- A handle does not say which pool it came from. One of another pool with the same slot and generation names the value there.
+- A handle holds the number of its pool, so one of another pool is stale.
 
 ```
 var nodes: Pool<Node> = Pool.empty

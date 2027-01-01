@@ -60,6 +60,7 @@ given Number<Int>
 - The type must have each given that the interface needs.
 - What an interface needs comes with it. A function that `needs Number<T>` may use `+`, `*` and a literal on a `T`.
 - A need that two interfaces bring is one need: `needs Real<T>, Field<T>` has one `Number<T>`.
+- An interface may need another one more than once, for other types: `codata Scale<V, S> needs Mul<V, S => V>, Mul<S, V => V>`. A function that needs only `Scale<V, S>` has both. Interfaces of one name from two modules are two interfaces: `codata Both<T> needs a.Tag<T>, b.Tag<T>` brings each.
 
 **A value of an interface type.** An interface is a codata type, so a value of it can be written as a type, built as an object and returned. It is an ordinary value. It is passed as an argument and its operations are called with a dot. It is never installed, and the lookup of givens never finds it.
 
@@ -157,7 +158,9 @@ codata Ord<T> needs Eq<T> =
 
 - A law is a condition over the operations of the interface. It gives a `Bool`, and it has no effects and no exits.
 - It is not an operation. A given cannot replace it, and it is not in the program that ships.
-- It is checked for types like an operation with a default body.
+- It is checked for types like an operation with a default body. So it uses what the `needs` of the interface names: `a < b` takes `Ord<T>` there. Only `==` needs no such line. A type that has no `Eq` may still have a given, and `sndl test` lists a law that compares its values as not built.
+- Its name is no name of an operation of the same interface.
+- Its parameters are values that `sndl test` makes. None is in-out or has a default.
 - `sndl test` tries the laws of every given a package declares, on generated values. Testing has the rules.
 - A given is the one instance for the whole program, so a wrong `Ord<Money>` reaches every `Map` keyed by `Money`. The laws are what reports it.
 
@@ -168,7 +171,7 @@ The interfaces of core have these laws:
 - `Hash`: `equal`. Equal values have equal hashes.
 - `Seq`: `sized`. `isEmpty` is true just when `size` is 0.
 - `CodecKey`: `readBack`. The text of a key reads back as the key. It needs the `Eq` of the key.
-- `Monoid`: `neutral` and `associative`. Adding the neutral element, on either side, changes nothing. `(a + b) + c` is `a + (b + c)`, so a sum is the same however it is grouped.
+- `Monoid`: `unchanged` and `associative`. Adding the neutral element, on either side, changes nothing. `(a + b) + c` is `a + (b + c)`, so a sum is the same however it is grouped.
 
 - `Number`: `zero` and `unit`. Adding 0 and multiplying by 1 change nothing.
 - `Real`: `order`. `toFloat` keeps the order.

@@ -32,7 +32,8 @@ An instruction is an operation and its operands, the destination first, as in th
 
 - `Reg(n)` is a general register, 0 to 30. `Reg(31)` is the zero register and `Reg(32)` the stack pointer, which share a number in the word. `OX` names one at 8 bytes and `OW` at 4.
 - `OXShl(r, n)` is a register shifted left, the last operand of an operation.
-- `FReg(n)` is a register of floats: `OD` at 8 bytes, `OS` at 4. `OQ` is one at 16 bytes, whole or as words; the form says which.
+- `FReg(n)` is a register of floats: `OD` at 8 bytes, `OS` at 4. `OQ` is one at 16 bytes, whole or as lanes; the form says which. `OLane(f, k)` is one lane of it, `v0.s[2]`.
+- `Vec(VAdd, S4)` is an operation on each lane, here `add v0.4s, v1.4s, v2.4s`. `VecOp` has the operations and `Lanes` the sizes. One for lanes it does not take has no form.
 - `OMem(b, off)` is `[b, #off]`. `OPre` and `OPost` also change the base, for a pair. `OMemX(b, x, s)` is `[b, x, lsl #s]`.
 - `OMemLow(b, sym, add)` is memory at the offset of a symbol in its page, and `OLow` the offset itself. `Adrp` with `OSym` gives the page.
 - `Adr` with `OImm` gives the address that many bytes ahead of itself, a multiple of 4.
@@ -56,7 +57,7 @@ insnText(i: Insn): Str
 - A conditional branch reaches 1 MB. In a function longer than that, each is written as the contrary branch over a `b`.
 - `Code` has the bytes, the relocations, the offset of each label, -1 when not defined, and the offset of each item.
 - `insnText` writes the text that llvm-mc prints, as `ldur x0, [x29, #-8]`.
-- A relocation's kind says what the field is: a call, a jump, a page, or an offset in a page for memory of 1, 2, 4 or 8 bytes.
+- A relocation's kind says what the field is: a call, a jump, a page, or an offset in a page for memory of 1, 2, 4, 8 or 16 bytes.
 
 ## Reading text
 

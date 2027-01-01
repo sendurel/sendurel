@@ -8,27 +8,26 @@
 // The assembler knows what each instruction changes,
 // so what the convention asks is checked here:
 //
-// - a register that the convention keeps is stored
-//   before the text changes it, and loaded after;
-// - at a `ret` the stack is where it was, and the text
-//   uses at most `asmRoom` bytes of it: the routine
-//   checks no stack;
+// - a register that the convention keeps has at each
+//   `ret` what it held at the start;
+// - at each `ret` the stack is where it was, and the
+//   text uses at most `asmRoom` bytes of it: the
+//   routine checks no stack;
 // - nothing is called, and no jump leaves the text;
 // - nothing below the stack pointer is used;
 // - the text ends at a `ret` or a jump;
 // - an instruction that not every processor has
 //   needs its feature, which the function is marked
 //   with (`@cpu`).
+//
+// asmways.sndl follows the ways through the text. Here
+// each instruction is told as what it does (`Act`).
 
 import sndl/arm64
 import sndl/form
 import sndl/form { FModule, FUnit, Pos }
 import sndl/x64
 import sndl/x64 { Insn, Item, Op, Operand, Size }
-
-/// The most bytes of the stack that a text may use:
-/// far less than the margin below a segment's limit.
-let asmRoom: Int = 4096
 
 /// Whether a unit is a function in assembly.
 fn isAsmUnit(u: FUnit): Bool = u.mods.has(form.asmMark)
@@ -39,12 +38,28 @@ fn textOf(u: FUnit): (Str, List<(Str, Bytes)>) =
   for (i, m) in u.mods.indexed
     if m == form.asmMark and at < 0 then at = i
   var tables: List<(Str, Bytes)> = []
-  if at < 0 or at + 1 >= u.mods.size then return ("", tables)
+  if at >= 0 and at + 1 >= u.mods.size then return (written(u), tables)
+  if at < 0 then return ("", tables)
   var i = at + 2
   while i + 1 < u.mods.size
     tables .= push((u.mods[i], unhex(u.mods[i + 1])))
     i += 2
   (u.mods[at + 1], tables)
+
+// The text as the unit still gives it: a literal, where
+// compile time has not run, as for the runtime that
+// the compiler's own tool builds.
+fn written(u: FUnit): Str =
+  for b in u.blocks
+    for l in b.lines
+      match l
+        form.LJump(to, xs, _) =>
+          if to != form.labelDone or xs.size != 1 then continue
+          match xs[0]
+            form.ALit(x) => if x.kind == "str" then return x.text
+            _ => ()
+        _ => ()
+  ""
 
 fn unhex(s: Str): Bytes =
   let digit = (c: Int) => if c >= 97 then c - 87 else c - 48
@@ -65,6 +80,29 @@ fn tableNames(f: Str, tables: List<(Str, Bytes)>): Map<Str, Str> =
     out = out with [k: tableName(f, k)]
   out
 
+// The same for a routine with no convention: a name in
+// braces that is no table is a symbol of the runtime,
+// as in `call {sndl_nomethod}`.
+fn routineNames(f: Str, tables: List<(Str, Bytes)>, text: Str): Map<Str, Str> =
+  var out = tableNames(f, tables)
+  var rest = text
+  while true
+    let at = rest.indexOf("\{") orelse break
+    let end = rest[at..].indexOf("}") orelse break
+    let name = rest[at + 1..at + end]
+    if not out.has(name) then out = out with [name: name]
+    rest = rest[at + end + 1..]
+  out
+
+// Whether a unit is a routine with no convention.
+fn isRoutine(p: Prog, un: Int): Bool =
+  let m = modOf(p, un)
+  let u = unitAt(p, un)
+  if u.sym < 0 or u.sym >= m.syms.size then return false
+  match form.asmSig(m.syms[u.sym].on)
+    Some(x) => x.0 == "none"
+    None => false
+
 /// The code of such a unit, with its tables in the
 /// data. `asmFaults` has said what is wrong with it.
 fn asmFn(p: Prog, un: Int, g: !G, data: !List<DItem>): MFn =
@@ -73,7 +111,8 @@ fn asmFn(p: Prog, un: Int, g: !G, data: !List<DItem>): MFn =
   let (text, tables) = textOf(u)
   for (k, b) in tables
     data .= push(DItem(tableName(name, k), DRo, [DBytes(b)], align: 64))
-  let names = tableNames(name, tables)
+  let names = if isRoutine(p, un) then routineNames(name, tables, text)
+    else tableNames(name, tables)
   let f = MFn(name, false, [], [], [], 0, "", false, 0)
   if g.arm then
     let items = arm64.parse(text, names) on bad(why) =>
@@ -98,10 +137,21 @@ pub fn asmFaults(mods: List<FModule>, os: Str, arch: Str)
       let (conv, _) = form.asmSig(m.syms[u.sym].on).get orelse continue
       let why = faultOf(u, conv, os, arch)
       if why != "" then out .= push((m.path, u.at, "`{m.syms[u.sym].name}`: " + why))
-  out
+  out + blockFaults(mods, arch)
+
+/// What is wrong with the ways through a text with no
+/// tables, or "".
+pub fn textFault(text: Str, conv: Str, os: Str, arch: Str): Str =
+  let none: Map<Str, Str> = [:]
+  if arch == "Arm64" then
+    let items = arm64.parse(text, none) on bad(why) => return why
+    return armFault(items)
+  let items = x64.parse(text, none) on bad(why) => return why
+  x64Fault(items, os == "Windows" and conv == "C")
 
 fn faultOf(u: FUnit, conv: Str, os: Str, arch: Str): Str =
   let (text, tables) = textOf(u)
+  if conv == "none" then return routineFault(u, text, tables, arch)
   let names = tableNames(u.name, tables)
   if arch == "Arm64" then
     if conv != "C" then
@@ -112,7 +162,7 @@ fn faultOf(u: FUnit, conv: Str, os: Str, arch: Str): Str =
       if it is arm64.IInsn(i) then
         let why = featureFault(u, arm64.insnText(i), arm64.featureOf(i.op))
         if why != "" then return why
-    return armFault(items, os)
+    return armFault(items)
   let items = x64.parse(text, names) on bad(why) => return why
   let c = x64.assemble(items) on bad(why) => return why
   for it in items
@@ -121,65 +171,42 @@ fn faultOf(u: FUnit, conv: Str, os: Str, arch: Str): Str =
       if why != "" then return why
   x64Fault(items, os == "Windows" and conv == "C")
 
+// A routine with no convention keeps a rule of its
+// own, which only its callers know: the assembler
+// reads it, and each instruction needs its feature.
+fn routineFault(u: FUnit, text: Str, tables: List<(Str, Bytes)>, arch: Str)
+    : Str =
+  let names = routineNames(u.name, tables, text)
+  if arch == "Arm64" then
+    let items = arm64.parse(text, names) on bad(why) => return why
+    let c = arm64.assemble(items) on bad(why) => return why
+    for it in items
+      if it is arm64.IInsn(i) then
+        let why = featureFault(u, arm64.insnText(i), arm64.featureOf(i.op))
+        if why != "" then return why
+    return ""
+  let items = x64.parse(text, names) on bad(why) => return why
+  let c = x64.assemble(items) on bad(why) => return why
+  for it in items
+    if it is IInsn(i) then
+      let why = featureFault(u, x64.insnText(i), x64.featureOf(i.op))
+      if why != "" then return why
+  ""
+
 // ---- what holds for both
 
 fn featureFault(u: FUnit, insn: Str, feature: Str): Str =
   if feature == "" or u.mods.has(form.cpuMark + feature) then return ""
   "`{insn}` is not on every processor: mark the function `@cpu({feature})`"
 
-// The walk along a text: how many bytes of the stack
-// it holds, or -1 where the text does not tell; the
-// same at each label that a jump before it goes to;
-// what is stored, and what is changed and not yet
-// loaded again.
-data Walk = (depth: Int = 0, at: Map<Int, Int> = [:],
-             saved: Set<Int> = Set([]), changed: Set<Int> = Set([]),
-             // no instruction comes here from the one before
-             ended: Bool = false)
-
-fn jumps(w: !Walk, to: Int) =
-  if not w.at.has(to) then w.at = w.at with [to: w.depth]
-
-fn lands(w: !Walk, n: Int) =
-  if w.ended then w.depth = w.at.get(n) orelse -1
-  w.ended = false
-
-// Moves the stack pointer down by `n`, or up.
-fn moves(w: !Walk, n: Int): Str =
-  if w.depth < 0 then return ""
-  if w.depth + n < 0 then
-    return "the text takes more from the stack than it put there"
-  w.depth += n
-  if w.depth <= asmRoom then return ""
-  "the text uses more than {asmRoom} bytes of the stack: take the "
-    + "address of a buffer as a parameter"
-
-fn atRet(w: !Walk, name: (Int) -> Str): Str =
-  if w.depth > 0 then
-    return "at a `ret` the stack is {w.depth} bytes below where it was"
-  for r in w.changed.toList.sort
-    if not w.saved.has(r) then return keptText(name(r))
-    return "`{name(r)}` is stored and changed, and not loaded again "
-      + "before the `ret`: the convention keeps it"
-  w.ended = true
-  ""
-
-fn keptText(r: Str): Str =
-  "the text changes `{r}`, which the convention keeps: store it first and "
-    + "load it again before the `ret`"
-
-let callText: Str = "a text in assembly calls nothing and jumps only to its "
-  + "own labels"
-
 // ---- x86-64
 
 // The registers the convention keeps, as numbers: 0 to
 // 15, and 16 on for xmm0 and on. `win` is that of
 // Windows.
-fn keptX64(win: Bool): Set<Int> =
+fn keptX64(win: Bool): List<Int> =
   let own = [3, 5, 12, 13, 14, 15]
-  if win then Set(own + [6, 7] + (6..16).toList.map(x => 16 + x))
-  else Set(own)
+  if win then own + [6, 7] + (6..16).toList.map(x => 16 + x) else own
 
 fn x64Name(r: Int): Str =
   if r < 16 then x64.regName(r, B8) else "xmm{r - 16}"
@@ -207,111 +234,154 @@ fn x64Changes(i: x64.Insn): List<Int> =
     _ => []
   let one = i.op == Imul and i.args.size == 1
   let first = if one then [0, 2]
-    else if i.args.isEmpty or firstUse(i.op) == 1 then []
+    else if i.args.isEmpty or readsAll(i) then []
     else [x64Num(i.args[0])]
   (more + first).filter(r => r >= 0)
 
-fn atMemory(a: Operand): Bool = a is OMem(_, _)
+// The registers an instruction uses with no word for
+// them in its text: those it changes so, and `rcx`
+// that `xgetbv` reads. No operand of a block that
+// asks for any register gets one of them.
+fn x64Unnamed(i: x64.Insn): List<Int> =
+  match i.op
+    Cqo => [0, 2]
+    Idiv => [0, 2]
+    Div => [0, 2]
+    Mul => [0, 2]
+    Imul => if i.args.size == 1 then [0, 2] else []
+    Rdtsc => [0, 2]
+    Xgetbv => [0, 1, 2]
+    Cpuid => [0, 1, 2, 3]
+    LockCmpxchg => [0]
+    Syscall => [0, 1, 11]
+    _ => []
 
-// An operation that moves its second operand into its
-// first and does nothing else.
-fn movesOnly(op: Op): Bool =
-  firstUse(op) == 2 or op == Movd or op == Movdqu or op == Movdqa
-    or op == Movupd
-
-// Memory below the stack pointer. Linux leaves 128
-// bytes there alone, and Windows none.
-fn belowStack(a: Operand): Bool =
-  match a
-    OMem(m, _) => m.base == 4 and m.index < 0 and m.disp < 0
+// A move that gives every byte of its source: of a
+// general register, or of one of 16 bytes.
+fn wholeMove(op: Op): Bool =
+  match op
+    Mov => true
+    LoadAcq => true
+    Movdqu => true
+    Movdqa => true
+    Movupd => true
+    Movapd => true
     _ => false
 
-let belowText: Str = "the text uses memory below the stack pointer, which a "
-  + "signal may write over: move the pointer first"
+// An operation that reads all its operands, though it
+// may write registers of its own.
+fn readsAll(i: x64.Insn): Bool =
+  match i.op
+    Idiv => true
+    Div => true
+    Mul => true
+    Imul => i.args.size == 1
+    op => firstUse(op) == 1
+
+// The register of a base that stands alone, or -1.
+fn x64Base(m: x64.Mem): Int =
+  if m.index < 0 and m.base < 16 then m.base else -1
 
 fn x64Fault(items: List<Item>, win: Bool): Str =
-  let kept = keptX64(win)
-  var w = Walk()
-  for it in items
+  wayFault(x64Rows(items), Rules(keptX64(win), 4, x64Name))
+
+// What each item of a text does.
+fn x64Rows(items: List<Item>): List<List<Act>> =
+  items.map(it =>
     match it
-      ILabel(n) => lands(!w, n)
-      IInsn(i) =>
-        if w.ended then
-          w.depth = -1
-          w.ended = false
-        let why = x64Step(!w, i, kept)
-        if why != "" then return why
+      ILabel(n) => [ALabel(n)]
+      IInsn(i) => x64Acts(i)
       // bytes that nobody read
-      IBytes(_) => w.ended = false
-      IAlign(_) => ()
-  if w.ended then "" else endText()
+      _ => [])
 
-fn endText(): Str = "the text does not end at a `ret` or a jump"
-
-fn x64Step(w: !Walk, i: x64.Insn, kept: Set<Int>): Str =
+fn x64Acts(i: x64.Insn): List<Act> =
   match i.op
-    Ret => return atRet(!w, x64Name)
-    Ud2 =>
-      w.ended = true
-      return ""
-    Call => return callText
-    CallInd => return callText
-    JmpInd => return callText
-    JmpRow => return callText
-    RowEnt => return callText
+    Ret => return [ARet]
+    Ud2 => return [AEnd]
+    Call => return [AFault(callText)]
+    CallInd => return [AFault(callText)]
+    JmpInd => return [AFault(callText)]
+    JmpRow => return [AFault(callText)]
+    RowEnt => return [AFault(callText)]
     Jmp =>
       match i.args[0]
-        OLabel(n) => jumps(!w, n)
-        _ => return callText
-      w.ended = true
-      return ""
+        OLabel(n) => return [AJump(n), AEnd]
+        _ => return [AFault(callText)]
     Jcc(_) =>
       match i.args[0]
-        OLabel(n) => jumps(!w, n)
-        _ => return callText
-      return ""
+        OLabel(n) => return [AJump(n)]
+        _ => return [AFault(callText)]
+    Nop => return []
+    Prefetch => return []
     Push =>
       let r = x64Num(i.args[0])
-      if r >= 0 and not w.changed.has(r) then w.saved .= add(r)
-      return moves(!w, 8)
+      return reads(i.args)
+        + [ACopy(4, 4, -8), AStore(if r == 4 then -1 else r, 4, 0, 8)]
     Pop =>
       let r = x64Num(i.args[0])
-      if kept.has(r) then
-        if not w.saved.has(r) then return keptText(x64Name(r))
-        w.changed .= remove(r)
-      return moves(!w, -8)
+      if r == 4 then return [ALoad(4, 4, 0, 8)]
+      if r >= 0 then return [ALoad(r, 4, 0, 8), ACopy(4, 4, 8)]
+      return [ACopy(4, 4, 8)] + stores(i.args[0], -1, 8)
+    Lea =>
+      match (i.args[0], i.args[1])
+        (OReg(r, B8), OMem(m, _)) =>
+          let b = x64Base(m)
+          if b >= 0 then return [ACopy(r.n, b, m.disp)]
+        _ => ()
+      return [ASet(x64Num(i.args[0]))]
+    Add =>
+      match (i.args[0], i.args[1])
+        (OReg(r, B8), OImm(n)) => return [ACopy(r.n, r.n, n)]
+        _ => ()
+    Sub =>
+      match (i.args[0], i.args[1])
+        (OReg(r, B8), OImm(n)) => return [ACopy(r.n, r.n, 0 - n)]
+        _ => ()
+    And =>
+      match (i.args[0], i.args[1])
+        (OReg(r, B8), OImm(n)) => return [AAlign(r.n, r.n, n)]
+        _ => ()
     _ => ()
-  if i.op != Lea and i.args.any(belowStack) then return belowText
-  let to = if i.args.isEmpty then -1 else x64Num(i.args[0])
-  if i.args.size == 2 then
-    // a store and a load
-    let from = x64Num(i.args[1])
-    if atMemory(i.args[0]) and from >= 0 and movesOnly(i.op)
-        and not w.changed.has(from) then
-      w.saved .= add(from)
-    if atMemory(i.args[1]) and kept.has(to) and w.saved.has(to)
-        and w.changed.has(to) and movesOnly(i.op) then
-      w.changed .= remove(to)
-      return ""
-  if to == 4 and firstUse(i.op) != 1 then
-    match (i.op, i.args[1])
-      (Sub, OImm(n)) => return moves(!w, n)
-      (Add, OImm(n)) => return moves(!w, 0 - n)
+  if wholeMove(i.op) then
+    match (i.args[0], i.args[1])
+      (OReg(r, B8), OReg(q, B8)) => return [ACopy(r.n, q.n, 0)]
+      (OReg(r, B8), OMem(m, _)) =>
+        return [ALoad(r.n, x64Base(m), m.disp, 8)]
+      (OMem(_, _), OReg(q, B8)) => return stores(i.args[0], q.n, 8)
+      (OXmm(r), OXmm(q)) => return [ACopy(16 + r.n, 16 + q.n, 0)]
+      (OXmm(r), OMem(m, _)) =>
+        return [ALoad(16 + r.n, x64Base(m), m.disp, 16)]
+      (OMem(_, _), OXmm(q)) => return stores(i.args[0], 16 + q.n, 16)
       _ => ()
-    // the text puts it back from another register
-    w.depth = -1
-    return ""
-  for r in x64Changes(i)
-    if not kept.has(r) then continue
-    if not w.saved.has(r) then return keptText(x64Name(r))
-    w.changed .= add(r)
-  ""
+  let sets: List<Act> = x64Changes(i).map(r => ASet(r))
+  if i.args.isEmpty or readsAll(i) then return reads(i.args) + sets
+  let size = match (i.op, i.args[0])
+    (Movq, _) => 8
+    (Movsd, _) => 8
+    (Movd, _) => 4
+    (Movss, _) => 4
+    (_, OMem(_, s)) => x64.bytesOf(s)
+    _ => 0
+  reads(i.args.drop(1)) + stores(i.args[0], -1, size) + sets
+
+// Memory that is read, by an instruction whose result
+// is not followed.
+fn reads(args: List<Operand>): List<Act> =
+  var out: List<Act> = []
+  for a in args
+    if a is OMem(m, _) then out .= push(ALoad(-1, x64Base(m), m.disp, 0))
+  out
+
+fn stores(a: Operand, from: Int, size: Int): List<Act> =
+  match a
+    OMem(m, _) => [AStore(from, x64Base(m), m.disp, size)]
+    _ => []
 
 // ---- ARM64
 
 // The registers the convention keeps: x19 to x30, and
 // d8 to d15 as 64 and on.
-fn keptArm(r: Int): Bool = r >= 19 and r <= 30 or r >= 72 and r <= 79
+fn keptArm(): List<Int> = (19..31).toList + (72..80).toList
 
 fn armName(r: Int): Str = if r < 64 then "x{r}" else "d{r - 64}"
 
@@ -323,6 +393,15 @@ fn armNum(a: arm64.Operand): Int =
     OD(f) => 64 + f.n
     OS(f) => 64 + f.n
     OQ(f) => 64 + f.n
+    _ => -1
+
+// The register that a place in memory moves: the base
+// of `[x1, 16]!` and of `[x1], 16`, or -1. The stack
+// pointer is 32.
+fn armMoved(a: arm64.Operand): Int =
+  match a
+    arm64.OPre(b, _) => b.n
+    arm64.OPost(b, _) => b.n
     _ => -1
 
 fn isArmStore(op: arm64.Op): Bool =
@@ -345,73 +424,101 @@ fn armReads(op: arm64.Op): Bool =
     arm64.Prfm => true
     _ => false
 
-fn armFault(items: List<arm64.Item>, os: Str): Str =
-  var w = Walk()
-  for it in items
-    match it
-      arm64.ILabel(n) => lands(!w, n)
-      arm64.IInsn(i) =>
-        if w.ended then
-          w.depth = -1
-          w.ended = false
-        let why = armStep(!w, i)
-        if why != "" then return why
-      arm64.IBytes(_) => w.ended = false
-      arm64.IAlign(_) => ()
-  if w.ended then "" else endText()
+fn armFault(items: List<arm64.Item>): Str =
+  wayFault(armRows(items), Rules(keptArm(), 32, armName))
 
-fn armStep(w: !Walk, i: arm64.Insn): Str =
+fn armRows(items: List<arm64.Item>): List<List<Act>> =
+  items.map(it =>
+    match it
+      arm64.ILabel(n) => [ALabel(n)]
+      arm64.IInsn(i) =>
+        let acts = armActs(i)
+        if acts.any(setsX18) then [AFault("the text changes `x18`, which the "
+          + "system keeps for itself on macOS and Windows")]
+        else acts
+      _ => [])
+
+fn setsX18(a: Act): Bool =
+  match a
+    ACopy(18, _, _) => true
+    AAlign(18, _, _) => true
+    ASet(18) => true
+    ALoad(18, _, _, _) => true
+    _ => false
+
+fn armActs(i: arm64.Insn): List<Act> =
   match i.op
-    arm64.Ret => return atRet(!w, armName)
-    arm64.Brk =>
-      w.ended = true
-      return ""
-    arm64.Bl => return callText
-    arm64.Blr => return callText
-    arm64.Br => return callText
-    arm64.B => ()
+    arm64.Ret => return [ARet]
+    arm64.Brk => return [AEnd]
+    arm64.Bl => return [AFault(callText)]
+    arm64.Blr => return [AFault(callText)]
+    arm64.Br => return [AFault(callText)]
+    arm64.Pacibsp => return [ASign(30)]
+    arm64.Autibsp => return [ACheck(30)]
+    arm64.Xpaclri => return [ASet(30)]
     _ => ()
+  if i.op != arm64.Adrp and i.args.any(a => a is arm64.OSym(_, _)) then
+    return [AFault(callText)]
+  if i.op != arm64.Adr then
+    for a in i.args
+      if a is arm64.OLabel(n) then
+        return if i.op == arm64.B then [AJump(n), AEnd] else [AJump(n)]
+  if armReads(i.op) then return []
+  // the place in memory, and what moves its base
   for a in i.args
     match a
-      arm64.OLabel(n) => jumps(!w, n)
-      arm64.OSym(_, _) => if i.op != arm64.Adrp then return callText
+      arm64.OMem(b, off) => return armMemory(i, b.n, off)
+      arm64.OMemX(_, _, _) => return armMemory(i, -1, 0)
+      arm64.OMemLow(_, _, _) => return armMemory(i, -1, 0)
+      arm64.OPre(b, off) =>
+        return [ACopy(b.n, b.n, off)] + armMemory(i, b.n, 0)
+      arm64.OPost(b, off) =>
+        return armMemory(i, b.n, 0) + [ACopy(b.n, b.n, off)]
       _ => ()
-  if i.op == arm64.B then
-    w.ended = true
-    return ""
-  // the stack pointer moved by the place in memory
-  for a in i.args
-    let n = match a
-      arm64.OPre(b, off) => if b.n == 32 then off else 0
-      arm64.OPost(b, off) => if b.n == 32 then off else 0
-      arm64.OMem(b, off) =>
-        if b.n == 32 and off < 0 then return belowText
-        0
-      _ => 0
-    let why = moves(!w, 0 - n)
-    if why != "" then return why
+  if i.args.isEmpty then return []
+  let to = armNum(i.args[0])
+  let whole = i.args[0] is arm64.OX(_) or i.args[0] is arm64.OD(_)
+  if whole and i.args.size == 2 and (i.op == arm64.Mov or i.op == arm64.Fmov)
+      and (i.args[1] is arm64.OX(_)) == (i.args[0] is arm64.OX(_)) then
+    return [ACopy(to, armNum(i.args[1]), 0)]
+  if whole and i.args.size == 3 then
+    match (i.op, i.args[1], i.args[2])
+      (arm64.Add, arm64.OX(q), arm64.OImm(n)) => return [ACopy(to, q.n, n)]
+      (arm64.Sub, arm64.OX(q), arm64.OImm(n)) =>
+        return [ACopy(to, q.n, 0 - n)]
+      (arm64.And, arm64.OX(q), arm64.OImm(n)) => return [AAlign(to, q.n, n)]
+      _ => ()
+  [ASet(to)]
+
+// A load or a store at `base` and `off`. The
+// convention keeps the low 8 bytes of d8 to d15, so
+// those are what is followed of a register of floats.
+fn armMemory(i: arm64.Insn, base: Int, off: Int): List<Act> =
   let pair = i.op == arm64.Stp or i.op == arm64.Ldp
-  let regs = (if pair then i.args.take(2) else i.args.take(1))
-    .map(armNum).filter(r => r >= 0)
-  if isArmStore(i.op) then
-    for r in regs
-      if not w.changed.has(r) then w.saved .= add(r)
-    return ""
-  if armReads(i.op) then return ""
-  let load = i.op == arm64.Ldr or i.op == arm64.Ldp
-  for r in regs
-    if r == 32 then
-      match (i.op, i.args[2])
-        (arm64.Sub, arm64.OImm(n)) => return moves(!w, n)
-        (arm64.Add, arm64.OImm(n)) => return moves(!w, 0 - n)
-        _ => ()
-      w.depth = -1
-      return ""
-    if r == 18 then
-      return "the text changes `x18`, which the system keeps for itself on "
-        + "macOS and Windows"
-    if not keptArm(r) then continue
-    if not w.saved.has(r) then return keptText(armName(r))
-    if load then w.changed .= remove(r)
-    else w.changed .= add(r)
-  ""
+  let word = i.op == arm64.Str or i.op == arm64.Ldr or pair
+  if i.op == arm64.Stlxr then
+    return [AStore(-1, base, off, 8), ASet(armNum(i.args[0]))]
+  let store = isArmStore(i.op)
+  var out: List<Act> = []
+  var at = off
+  for a in i.args.take(if pair then 2 else 1)
+    let size = match a
+      arm64.OW(_) => 4
+      arm64.OS(_) => 4
+      arm64.OQ(_) => 16
+      _ => 8
+    let r = armNum(a)
+    let known = word and size >= 8
+    if store then
+      if size == 16 then out .= push(AStore(-1, base, at + 8, 8))
+      out .= push(AStore(if known then r else -1, base, at,
+        if i.op == arm64.Strb then 1
+        else if i.op == arm64.Strh then 2
+        else if size == 4 then 4 else 8))
+    else if known and r >= 0 then
+      // the base is read before it is written
+      if r == base then out .= push(ALoad(r, base, at, 8))
+      else out = [ALoad(r, base, at, 8)] + out
+    else out = [ALoad(-1, base, at, 4)] + out + [ASet(r)]
+    at += size
+  out

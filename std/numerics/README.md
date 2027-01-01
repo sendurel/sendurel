@@ -423,6 +423,7 @@ The types have the interfaces of core for numbers, so a generic function takes t
 
 - `toFloat` is the one of `Real`, and so is the `isNaN` of an `F16`.
 - `convert` from a `Float` keeps its value as far as the type can. A whole type drops the fraction.
+- `convert` keeps every digit between `BigInt`, `I128`, `U128`, `Rational`, `BigDecimal` and the exact types of core. A fraction that never ends, as 1/3, is rounded to 34 digits in a `BigDecimal`. `F16` and `BigFloat` are floats, so a value with a fraction goes through a `Float`.
 - A `BigDecimal` has no `/`, so it is no `Field`. A `Complex` has no order, so it is not `Real`.
 - None has `Floating` of `std/math`.
 - A whole literal beside a number of each type is read as one: `z * 2`. An `F16` takes one with a point too.

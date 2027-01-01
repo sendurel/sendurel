@@ -1,6 +1,6 @@
 # net
 
-Addresses for the network: IP addresses and ranges, a host with a port, and URIs.
+The network: connections over TCP, datagrams over UDP, socket files and the names of hosts, and the addresses they use: IP addresses and ranges, a host with a port, and URIs.
 
 ```
 import std/net.ip { * }
@@ -15,10 +15,11 @@ fn mayFetch(text: Str): Bool =
   e.ip.isPublic
 ```
 
-Everything here is plain values and needs no effect. The package opens no connection yet, and the module `net` itself holds nothing.
+`net.ip` and `net.uri` are plain values and need no effect. The module `net` opens connections, and each right to do so is an effect.
 
 | Page | What it holds |
 | --- | --- |
+| [net](docs/net.md) | `Connect`, `Listen` and `Udp`, connections, listeners, datagrams, socket files, the network in memory |
 | [net.ip](docs/ip.md) | `Ip`, `IpRange`, `Endpoint` and `Host` |
 | [net.uri](docs/uri.md) | `Uri`: its parts, joining, changing, one spelling |
 
@@ -34,5 +35,6 @@ Both modules read text that a stranger may have written.
 
 ## Preludes
 
+- `net`: `NetError`, `Place`, `Conn`, `ConnState`, `Listener`, `UdpSocket`, `Datagram`, `Connect`, `Listen`, `Udp`, `connect`, `listen`, `udp`, `serve`, `local`, `pipe`.
 - `net.ip`: `Ip`, `IpRange`, `Endpoint`, `Host`, `ip`, `ipRange`, `endpoint`, `host`.
 - `net.uri`: `Uri`, `uri`.

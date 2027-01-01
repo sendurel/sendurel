@@ -59,7 +59,7 @@ for cpu in "" plain; do
   found 2 "$cpu" open
   found 1 "$cpu" agree
   SNDL_CPU=$cpu valgrind -q --error-limit=no out/bin/app argon2id > seen 2>&1
-  if grep " at 0x" seen | grep -qvE "crypto.kdf:(source|segment|mixed) "; then
+  if grep " at 0x" seen | grep -qvE "crypto.kdf:(source|segment|half) "; then
     cat seen
     echo "check-secret-marks: another place in Argon2id"
     exit 1

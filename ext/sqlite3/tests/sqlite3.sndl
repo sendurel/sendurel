@@ -1,0 +1,624 @@
+// ext/sqlite3/tests/sqlite3.sndl
+// kind: run
+// Bound values, rows, transactions, what is closed on each way
+// out, a busy database, text that is not UTF-8, whole numbers
+// of 64 bits.
+
+import std/fs { Fs, hostFs }
+import std/test { expectBug }
+import std/time { sleep }
+import ext/sqlite3 { *, Begin, Failure, Mode, inMemory }
+
+// ---- values
+
+test "values of each kind come back" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  let xs = [Null, Integer(-5), Real(2.5), Text("tűz"), Text(""),
+    Blob(b"\x00\x01"), Blob(b"")]
+  let _ = db.run("create table t (v)")
+  for x in xs
+    assert db.run("insert into t values (?)", x) == 1
+  assert db.query("select v from t order by rowid").flatten == xs
+}
+
+test "a value is bound, and is never a part of the SQL" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  let _ = db.run("create table t (v)")
+  let evil = "x'); drop table t; --"
+  let _ = db.run("insert into t values (?)", Text(evil))
+  let _ = db.run("insert into t values (?)", Text("it's"))
+  assert db.query("select v from t order by rowid")
+    == [[Text(evil)], [Text("it's")]]
+  assert db.query("select count(*) from t where v = ?",
+    Text("x' or '1' = '1")) == [[Integer(0)]]
+}
+
+test "whole numbers of 64 bits" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  let most = 9_223_372_036_854_775_807
+  let least = -most - 1
+  assert db.query("select ?, ?, ? - 1", Integer(most),
+    Integer(least), Integer(most))
+    == [[Integer(most), Integer(least), Integer(most - 1)]]
+  // past 64 bits SQLite refuses a sum of whole numbers
+  let _ = db.run("create table t (n integer)")
+  let _ = db.run("insert into t values (?), (?)", Integer(most),
+    Integer(1))
+  let r = capture { db.query("select sum(n) from t") }
+  assert r is Db(e) and e.message == "integer overflow"
+  use s = db.prepare("select n from t order by n desc")
+  assert s.step()
+  assert s.int(0) == most
+}
+
+test "a text with a zero byte, and one of a megabyte" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  let zero = "a\0b"
+  let long = "ab".repeat(500_000)
+  assert db.query("select ?, length(?)", Text(zero), Text(long))
+    == [[Text(zero), Integer(1_000_000)]]
+  assert db.query("select ?", Text(long)) == [[Text(long)]]
+}
+
+test "a text that is not UTF-8" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  let _ = db.run("create table t (v text)")
+  let _ = db.run("insert into t values (cast(? as text))",
+    Blob(b"\xffA\xc3"))
+  use s = db.prepare("select v, typeof(v) from t")
+  assert s.step()
+  assert s.text(1) == "text"
+  assert s.bytes(0) == b"\xffA\xc3"
+  let r = capture { s.value(0) }
+  assert r is Db(e) and e.failure is NotUtf8
+  let t = capture { s.text(0) }
+  assert t is Db(e) and e.failure is NotUtf8
+  let q = capture { db.query("select v from t") }
+  assert q is Db(e) and e.failure is NotUtf8
+}
+
+test "a column read as another kind, as SQLite converts" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  use s = db.prepare("select 42, '7', 1.5, null, x'4142'")
+  assert s.columns.size == 5
+  assert s.step()
+  assert s.text(0) == "42"
+  assert s.int(1) == 7
+  assert s.float(2) == 1.5
+  assert s.int(2) == 1
+  assert s.isNull(3) and not s.isNull(0)
+  assert s.value(3) == Null
+  assert s.bytes(4) == b"AB"
+  assert s.text(4) == "AB"
+  assert not s.step()
+}
+
+// ---- statements
+
+test "a statement runs many times" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  let _ = db.run("create table t (n integer, s text)")
+  use add = db.prepare("insert into t values (?, ?)")
+  assert add.parameters == 2
+  assert add.columns == []
+  for i in 1..=100
+    add.bind(Integer(i), Text("row {i}"))
+    assert not add.step()
+  assert db.changes() == 1
+  assert db.lastId() == 100
+  use q = db.prepare("select n as number, s from t where n > ?")
+  assert q.columns == ["number", "s"]
+  q.bind(Integer(98))
+  assert q.step()
+  assert q.row() == [Integer(99), Text("row 99")]
+  // from the start again, with the same value
+  q.reset()
+  var seen = 0
+  while q.step()
+    seen += 1
+  assert seen == 2
+  q.bind(Integer(0))
+  seen = 0
+  while q.step()
+    seen += 1
+  assert seen == 100
+}
+
+test "the rows of a statement, one at a time" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  db.script("create table t (n); insert into t values (1), (2), (3)")
+  use s = db.prepare("select n, n * n from t where n > ?")
+  s.bind(Integer(1))
+  var sum = 0
+  for r in s.rows()
+    let Integer(sq) = r[1] orelse bug("no number")
+    sum += sq
+  assert sum == 13
+  // left early, the statement starts anew at its next bind
+  for r in s.rows()
+    break
+  s.bind(Integer(2))
+  assert toList { s.rows() } == [[Integer(3), Integer(9)]]
+}
+
+test "the number of values must fit" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  let r = capture { db.query("select ?, ?", Integer(1)) }
+  assert r is Db(e) and e.failure is Misuse
+  let r2 = capture { db.query("select 1", Integer(1)) }
+  assert r2 is Db(e) and e.failure is Misuse
+}
+
+test "one statement in a text, and a script of many" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  let two = capture { db.run("select 1; select 2") }
+  assert two is Db(e) and e.failure is Misuse
+  let none = capture { db.run("  -- nothing\n") }
+  assert none is Db(e) and e.failure is Misuse
+  let zero = capture { db.run("select 1 \0 drop table t") }
+  assert zero is Db(e) and e.failure is Misuse
+  // blanks, a comment and a `;` after it are no statement
+  assert db.run("select 1;  -- done\n") == 0
+  db.script("""
+    create table t (n integer primary key, s text);
+    -- a comment; with a semicolon
+    insert into t values (1, 'a;b');
+    insert into t values (2, 'c');
+    """)
+  assert db.query("select s from t order by n")
+    == [[Text("a;b")], [Text("c")]]
+  db.script("")
+  let bad = capture {
+    db.script("insert into t values (3, 'd'); insert into no values (1)")
+  }
+  assert bad is Db(e) and e.message == "no such table: no"
+  assert db.query("select count(*) from t") == [[Integer(3)]]
+}
+
+test "what SQLite refuses is an exit with its message" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  let r = capture { db.query("select 1 from nowhere") }
+  assert r is Db(SqliteError(Other, 1, "no such table: nowhere"))
+  let _ = db.run("create table t (n integer primary key)")
+  let _ = db.run("insert into t values (1)")
+  let c = capture { db.run("insert into t values (1)") }
+  assert c is Db(e) and e.failure is Constraint and e.code == 1555
+    and e.message == "UNIQUE constraint failed: t.n"
+  // the statement after a failure runs
+  assert db.run("insert into t values (2)") == 1
+}
+
+test "to read where no row is, is a bug" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  use s = db.prepare("select 1")
+  let before = expectBug { s.int(0) }
+  assert before.message == "the statement stands on no row"
+  assert s.step()
+  let wide = expectBug { s.int(1) }
+  assert wide.message
+    == "the row has 1 columns, and column 1 was asked"
+  assert not s.step()
+  let after = expectBug { s.value(0) }
+  assert after.message == "the statement stands on no row"
+}
+
+// ---- transactions
+
+fn count(db: &Database): Int | db: SqliteError needs Async =
+  use s = db.prepare("select count(*) from t")
+  if s.step() then s.int(0) else 0
+
+fn table(): Database | db: SqliteError needs Sqlite, Async =
+  use db = sqlite3.open("a.db")
+  let _ = db.run("create table t (n integer primary key)")
+  db
+
+fn add(db: &Database, n: Int, keep: Bool)
+    | db: SqliteError | stop needs Async =
+  use tx = db.begin()
+  let _ = db.run("insert into t values (?)", Integer(n))
+  if not keep then exit stop
+  tx.commit()
+
+test "a commit keeps, and an exit rolls back" {
+  with Sqlite = inMemory()
+  use db = table()
+  assert not db.inTransaction()
+  db.add(1, true) orelse ()
+  assert db.count() == 1
+  db.add(2, false) orelse ()
+  assert db.count() == 1
+  assert not db.inTransaction()
+  // the exit of a statement rolls back as well
+  let r = capture { db.add(1, true) }
+  assert r is Db(e) and e.failure is Constraint
+  assert not db.inTransaction()
+  db.add(3, true) orelse ()
+  assert db.count() == 2
+}
+
+test "a rollback by name, and a bug" {
+  with Sqlite = inMemory()
+  use db = table()
+  use tx = db.begin(Immediate)
+  let _ = db.run("insert into t values (1)")
+  assert db.inTransaction()
+  tx.rollback()
+  assert not db.inTransaction()
+  assert db.count() == 0
+  let b = expectBug {
+    use tx2 = db.begin()
+    let _ = db.run("insert into t values (2)")
+    if db.count() == 1 then bug("stop")
+    tx2.commit()
+  }
+  assert b.message == "stop"
+  assert not db.inTransaction()
+  assert db.count() == 0
+}
+
+test "a cancel rolls back" {
+  with Sqlite = inMemory()
+  use db = table()
+  let r = capture {
+    timeout(5.ms) {
+      use tx = db.begin()
+      let _ = db.run("insert into t values (1)")
+      sleep(2.sec)
+      tx.commit()
+    }
+  }
+  assert r is Late
+  assert not db.inTransaction()
+  assert db.count() == 0
+}
+
+test "one transaction at a time on a connection" {
+  with Sqlite = inMemory()
+  use db = table()
+  use tx = db.begin()
+  let r = capture {
+    use inner = db.begin()
+    inner.commit()
+  }
+  assert r is Db(e) and e.message
+    == "cannot start a transaction within a transaction"
+  assert db.inTransaction()
+  tx.commit()
+}
+
+// ---- what is closed
+
+test "every connection is closed: by an exit, a bug, a cancel" {
+  with Sqlite = inMemory()
+  // a database in memory is gone with its last connection
+  fn left(): Bool needs Sqlite, Async =
+    use db = sqlite3.open("a.db")
+    let n = db.query("select count(*) from sqlite_schema")
+      orelse return true
+    n != [[Integer(0)]]
+  let r = capture {
+    use db = table()
+    use s = db.prepare("select 1")
+    let _ = s.step()
+    let _ = db.run("insert into no values (1)")
+  }
+  assert r is Db(_)
+  assert not left()
+  expectBug {
+    use db = table() orelse bug("no table")
+    use s = db.prepare("select 1") orelse bug("no statement")
+    let _ = s.step() orelse false
+    bug("stop")
+  }
+  assert not left()
+  let c = capture {
+    timeout(5.ms) {
+      use db = table()
+      use s = db.prepare("select 1")
+      let _ = s.step()
+      use tx = db.begin()
+      sleep(2.sec)
+      tx.commit()
+    }
+  }
+  assert c is Late
+  assert not left()
+}
+
+test "a statement may outlive its connection's name" {
+  with Sqlite = inMemory()
+  fn ready(): Statement | db: SqliteError needs Sqlite, Async =
+    use db = sqlite3.open(":memory:")
+    db.prepare("select 7")
+  use s = ready()
+  assert s.step()
+  assert s.int(0) == 7
+}
+
+test "a transaction may outlive its connection's name" {
+  with Sqlite = inMemory()
+  use keep = sqlite3.open("a.db")
+  let _ = keep.run("create table t (n)")
+  fn started(): Transaction | db: SqliteError needs Sqlite, Async =
+    use db = sqlite3.open("a.db")
+    use tx = db.begin(Immediate)
+    let _ = db.run("insert into t values (1)")
+    tx
+  use tx = started()
+  tx.commit()
+  assert keep.query("select n from t") == [[Integer(1)]]
+  // and one that is left is rolled back, and lets the lock go
+  fn left() | db: SqliteError needs Sqlite, Async =
+    use tx2 = started()
+    let _ = keep.query("select 1 from nowhere")
+    tx2.commit()
+  let r = capture { left() }
+  assert r is Db(_)
+  assert keep.run("insert into t values (2)") == 1
+  assert keep.query("select n from t") == [[Integer(1)], [Integer(2)]]
+}
+
+test "a statement that outlives its connection steps and waits" {
+  with Sqlite = inMemory()
+  use keep = sqlite3.open("a.db")
+  keep.script("create table t (n); insert into t values (1), (2), (3)")
+  fn ready(): Statement | db: SqliteError needs Sqlite, Async =
+    use db = sqlite3.open("a.db", busy: 20.ms)
+    db.prepare("select n from t order by n")
+  use s = ready()
+  assert toList { s.rows() }.flatten
+    == [Integer(1), Integer(2), Integer(3)]
+  use tx = keep.begin(Exclusive)
+  let r = capture { s.step() }
+  assert r is Db(e) and e.failure is Busy
+  tx.rollback()
+  assert s.step()
+  assert s.int(0) == 1
+}
+
+test "a database in UTF-16 gives its texts as they went in" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  db.script("pragma encoding = 'UTF-16le'; create table t (v)")
+  assert db.query("pragma encoding") == [[Text("UTF-16le")]]
+  let texts = [Text("abc"), Text("tűz 日本"), Text(""), Text("a\0b")]
+  for t in texts
+    let _ = db.run("insert into t values (?)", t)
+  assert db.query("select v from t order by rowid").flatten == texts
+  use s = db.prepare("select v from t order by rowid")
+  assert s.step()
+  assert s.text(0) == "abc"
+  assert s.bytes(0) == b"abc"
+}
+
+test "the columns after a change of the schema" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  db.script("create table t (a, b, c); insert into t values (1, 2, 3)")
+  use s = db.prepare("select * from t")
+  assert s.columns == ["a", "b", "c"]
+  assert s.step()
+  assert s.row() == [Integer(1), Integer(2), Integer(3)]
+  s.reset()
+  let _ = db.run("alter table t drop column a")
+  assert s.step()
+  assert s.columns == ["b", "c"]
+  assert s.row() == [Integer(2), Integer(3)]
+  let wide = expectBug { s.int(2) }
+  assert wide.message
+    == "the row has 2 columns, and column 2 was asked"
+}
+
+test "run counts the rows of its own statement" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  assert db.run("create table t (n)") == 0
+  assert db.run("insert into t values (1), (2), (3)") == 3
+  assert db.run("create table u (n)") == 0
+  assert db.run("select 1") == 0
+  assert db.run("update t set n = 0 where n > 5") == 0
+  assert db.run("update t set n = n + 1") == 3
+  assert db.run("delete from t where n = 2") == 1
+  assert db.changes() == 1
+}
+
+test "after SQLite's own rollback nothing runs in the transaction" {
+  with Sqlite = inMemory()
+  use db = sqlite3.open("a.db")
+  db.script("create table t (n integer primary key on conflict rollback)")
+  use tx = db.begin()
+  let _ = db.run("insert into t values (1)")
+  let twice = capture { db.run("insert into t values (1)") }
+  assert twice is Db(e) and e.failure is Constraint
+  assert not db.inTransaction()
+  let next = capture { db.run("insert into t values (2)") }
+  assert next is Db(e) and e.failure is RolledBack
+  let read = capture { db.query("select count(*) from t") }
+  assert read is Db(e) and e.failure is RolledBack
+  tx.rollback()
+  assert db.query("select count(*) from t") == [[Integer(0)]]
+  // a commit of such a transaction says so as well
+  use tx2 = db.begin()
+  let _ = db.run("insert into t values (1)")
+  let _ = capture { db.run("insert into t values (1)") }
+  let kept = capture { tx2.commit() }
+  assert kept is Db(e) and e.failure is RolledBack
+  assert db.run("insert into t values (3)") == 1
+}
+
+// ---- where databases are
+
+test "a second connection in memory sees the same database" {
+  with Sqlite = inMemory()
+  use a = sqlite3.open("dir/a b?.db")
+  let _ = a.run("create table t (n)")
+  let _ = a.run("insert into t values (1)")
+  use b = sqlite3.open("dir/a b?.db")
+  assert b.query("select n from t") == [[Integer(1)]]
+  use other = sqlite3.open("dir/a b.db")
+  assert other.query("select count(*) from sqlite_schema")
+    == [[Integer(0)]]
+  // another provider shares nothing
+  with Sqlite = inMemory()
+  use c = sqlite3.open("dir/a b?.db")
+  assert c.query("select count(*) from sqlite_schema")
+    == [[Integer(0)]]
+}
+
+test "a file is kept, and the modes" {
+  with Fs = hostFs
+  let dir = makeTempDir("sqlite")
+  defer { removeAll(dir) orelse () }
+  let name = "{dir}/kept é.db"
+  let missing = capture { sqlite3.open(name, ReadWrite) }
+  assert missing is Db(e) and e.failure is CannotOpen
+  fn fill() | db: SqliteError needs Sqlite, Async =
+    use db = sqlite3.open(name)
+    let _ = db.run("create table t (n)")
+    let _ = db.run("insert into t values (?)", Integer(41))
+  fill()
+  use db = sqlite3.open(name, Mode.ReadOnly)
+  assert db.query("select n + 1 from t") == [[Integer(42)]]
+  let r = capture { db.run("insert into t values (1)") }
+  assert r is Db(e) and e.failure is Failure.ReadOnly
+  let folder = capture { sqlite3.open("{dir}") }
+  assert folder is Db(e) and e.failure is CannotOpen
+}
+
+// ---- a busy database
+
+test "a busy database is waited for, and other tasks run" {
+  with Fs = hostFs
+  let dir = makeTempDir("sqlite")
+  defer { removeAll(dir) orelse () }
+  let name = "{dir}/busy.db"
+  use a = sqlite3.open(name)
+  let _ = a.run("create table t (n)")
+  let ticks = Shared<Int>(0)
+  let added = Shared<Int>(0)
+  use tx = a.begin(Immediate)
+  let _ = a.run("insert into t values (1)")
+  scope s
+    s.spawn {
+      use b = sqlite3.open(name) orelse bug("no second connection")
+      let n = b.run("insert into t values (2)") orelse 0
+      added.update(k => k + n)
+    }
+    s.spawn {
+      for _ in 0..5
+        sleep(5.ms)
+        ticks.update(k => k + 1)
+    }
+    sleep(60.ms)
+    // the writer still waits, and the other task ran
+    assert added.value == 0
+    assert ticks.value > 0
+    tx.commit()
+  assert added.value == 1
+  assert a.query("select count(*) from t") == [[Integer(2)]]
+}
+
+test "the wait for a busy database has an end" {
+  with Fs = hostFs
+  let dir = makeTempDir("sqlite")
+  defer { removeAll(dir) orelse () }
+  let name = "{dir}/busy.db"
+  use a = sqlite3.open(name)
+  let _ = a.run("create table t (n)")
+  use tx = a.begin(Exclusive)
+  use b = sqlite3.open(name, busy: 30.ms)
+  let r = capture { b.run("insert into t values (2)") }
+  assert r is Db(e) and e.failure is Busy
+    and e.message == "database is locked"
+  let q = capture { b.query("select * from t") }
+  assert q is Db(e) and e.failure is Busy
+  // with no wait at all
+  use c = sqlite3.open(name, busy: 0.ms)
+  let now = capture { c.begin(Immediate) }
+  assert now is Db(e) and e.failure is Busy
+  tx.rollback()
+  assert b.run("insert into t values (2)") == 1
+}
+
+test "a cancel ends the wait for a busy database" {
+  with Fs = hostFs
+  let dir = makeTempDir("sqlite")
+  defer { removeAll(dir) orelse () }
+  let name = "{dir}/busy.db"
+  use a = sqlite3.open(name)
+  let _ = a.run("create table t (n)")
+  use tx = a.begin(Exclusive)
+  use b = sqlite3.open(name, busy: 60.sec)
+  let r = capture {
+    timeout(20.ms) { b.run("insert into t values (2)") }
+  }
+  assert r is Late
+  tx.commit()
+  assert b.run("insert into t values (3)") == 1
+  assert b.query("select n from t") == [[Integer(3)]]
+}
+
+test "where to wait cannot help, a busy database is an exit at once" {
+  with Fs = hostFs
+  let dir = makeTempDir("sqlite")
+  defer { removeAll(dir) orelse () }
+  let name = "{dir}/busy.db"
+  use a = sqlite3.open(name, busy: 60.sec)
+  use b = sqlite3.open(name, busy: 60.sec)
+  let _ = a.run("create table t (n)")
+  // both read, then both want to write: one must give way
+  use ta = a.begin()
+  use tb = b.begin()
+  assert a.query("select count(*) from t") == [[Integer(0)]]
+  assert b.query("select count(*) from t") == [[Integer(0)]]
+  let _ = a.run("insert into t values (1)")
+  let r = capture {
+    timeout(5.sec) { b.run("insert into t values (2)") }
+  }
+  assert r is Db(e) and e.failure is Busy
+  tb.rollback()
+  ta.commit()
+  assert b.query("select n from t") == [[Integer(1)]]
+}
+
+test "writers on several threads, each with its connection" {
+  with Fs = hostFs
+  with Async = threadPool(4)
+  let dir = makeTempDir("sqlite")
+  defer { removeAll(dir) orelse () }
+  let name = "{dir}/many.db"
+  use db = sqlite3.open(name)
+  let _ = db.run("create table t (writer, n)")
+  let failed = Shared<Int>(0)
+  scope s
+    for w in 0..4
+      s.spawn {
+        let r = capture {
+          use mine = sqlite3.open(name, busy: 30.sec)
+          for n in 0..50
+            let _ = mine.run("insert into t values (?, ?)",
+              Integer(w), Integer(n))
+        }
+        if not (r is Done(_)) then failed.update(k => k + 1)
+      }
+  assert failed.value == 0
+  assert db.query("select count(*), count(distinct writer) from t")
+    == [[Integer(200), Integer(4)]]
+}
+
+test "the version of the library" {
+  assert sqlite3.version().startsWith("3.")
+}

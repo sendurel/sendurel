@@ -150,7 +150,8 @@ The marked forms:
 %op E.op        an operation of an
                 effect
 %super(g, G)    the given G that g
-                brings
+                brings; `G#2` is the
+                second of its name
 %built          a given the compiler
                 builds
 %missing        a given not found
@@ -556,9 +557,10 @@ fn f(): Bool =
 - An operator on two values of a number type, `Bool`, `Char` or `Str`, whose given is built in, is a primitive.
 - A comparison through a given uses the operation of `Ord` for it, `less`, `greater`, `atMost` or `atLeast`, so no operand is swapped. `!=` is `not` of `eq`.
 
-**A copy for a set of types.** For a function marked `@specialize`, the checked body is written again for each set of types a call names, before core is made: each type variable is replaced, each given is found again for the types, and a call of a marked function inside goes to its copy. Core lowers the copy as a function with no type variable, in a file of its own beside the file of the function. So its operators on number types are primitives, and its calls through a given are direct.
+**A copy for a set of types.** For a function marked `@specialize`, the checked body is written again for each set of types a call names, before core is made: each type variable is replaced, each given is found again for the types, and a call of a marked function inside goes to its copy. The types of a call have no named given in them, since `Int by wrap` is an `Int` at run time. Its goals do, so the names are read from those, and the name of the copy has them. Core lowers the copy as a function with no type variable, in a file of its own beside the file of the function. So its operators on number types are primitives, and its calls through a given are direct. A `const` parameter is replaced by its value. A given that the call does not know, since its caller was passed it, stays a need of the copy.
 
 - A module that calls a copy lowers it. Two modules that call the same copy lower the same file, and the program keeps one.
+- A generic given that the body of a copy uses has a copy for its types too, when its own needs are known. It is a given with no needs, in a file of its own.
 - A copy is made only when every given in the body has an answer for the types. Otherwise the call goes to the function itself.
 - The interpreter and the tools of the compiler's libraries make no copies.
 

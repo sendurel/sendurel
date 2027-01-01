@@ -132,6 +132,35 @@ sed -i 's/yield(i \* i)/yield(i + 1)/' "$W/util/src/util/util.sndl"
 step "a body of util the block runs" '[1, 2, 3, 4, 5] ["left", "right"]'
 sed -i 's/right: Int/mid: Int/' "$W/util/src/util/util.sndl"
 step "a field the block reads" '[1, 2, 3, 4, 5] ["left", "mid"]'
+# a copy of a function for its types (`@specialize`) is
+# not taken for the one with a named given
+copies() {
+  cat > "$W/app/src/app/main.sndl" <<E
+// src/app/main.sndl
+given Ord<Int> as falling =
+  .less(a, b) => b < a
+
+given Eq<Int> as falling =
+  .eq(a, b) => a == b
+
+@specialize
+fn first<T>(xs: List<T>): T needs Ord<T> =
+  var m = xs[0]
+  for x in xs
+    if x < m then m = x
+  m
+
+fn main() =
+  let xs: List<$1> = [2, 3, 1]
+  print("{first(xs)}")
+E
+}
+copies Int
+step "a copy" 1
+copies "Int by falling"
+step "a copy for a named given" 3
+copies Int
+step "the first copy again" 1
 cp "$W/main.kept" "$W/app/src/app/main.sndl"
 step "for glibc" 43 "--target linux-x64-glibc"
 step "for glibc, no change" 43 "--target linux-x64-glibc"

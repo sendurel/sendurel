@@ -1,0 +1,346 @@
+// std/net/tests/tcp.sndl
+// TCP over the system's sockets, on this machine
+// only.
+
+import std/io { readAll, readText, writeText }
+import std/net
+import std/net { * }
+import std/net { ConnState, PlainConn, PlainListener, PlainUdp }
+import std/net.ip { * }
+import std/sync { parMap }
+import std/time { sleep }
+
+fn port(l: &Listener): Int =
+  match l.at()
+    Remote(e) => e.port
+    _ => 0
+
+test "a client and a server say a line each" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  use l = listen(0) orelse bug("listen")
+  let p = port(&l)
+  assert p > 0
+
+  par
+    got = one(&l)
+    answer = ask(p, "ping")
+
+  assert got == "ping"
+  assert answer == "re: ping"
+}
+
+fn one(l: &Listener): Str =
+  use c = l.accept() orelse bug("accept")
+  let q = c.reader().readText() orelse bug("read")
+  c.writer().writeText("re: {q}") orelse bug("write")
+  q
+
+fn ask(p: Int, q: Str): Str needs Connect =
+  use c = connect("127.0.0.1", p) orelse bug("connect")
+  c.writer().writeText(q) orelse bug("write")
+  c.shutdown()
+  c.reader().readText() orelse bug("read")
+
+test "nobody listens" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  let p = freePort()
+  let r = capture { connect("127.0.0.1", p) }
+  assert r is Net(Refused)
+}
+
+// a port that was free a moment ago
+fn freePort(): Int needs Listen =
+  use l = listen(0) orelse bug("listen")
+  port(&l)
+
+test "the two ends know each other" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  use l = listen(0) orelse bug("listen")
+  let p = port(&l)
+  use c = connect("127.0.0.1", p) orelse bug("connect")
+  use s = l.accept() orelse bug("accept")
+
+  assert "{c.peer()}" == "127.0.0.1:{p}"
+  assert c.local() == s.peer()
+  assert s.local() == c.peer()
+  assert capture { c.peerUser() } is None
+}
+
+test "a megabyte each way, while the other end reads" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  use l = listen(0) orelse bug("listen")
+  let p = port(&l)
+  let big = Bytes((0..1_000_000).toList.map(i => (i % 251).toU8))
+
+  par
+    got = echo(&l)
+    back = there(p, big)
+
+  assert got == 1_000_000
+  assert back == big
+}
+
+fn echo(l: &Listener): Int =
+  use c = l.accept() orelse bug("accept")
+  let all = c.reader().readAll() orelse bug("read")
+  c.writer().write(all) orelse bug("write")
+  all.size
+
+// Two tasks at one connection: its reader and its
+// writer are taken first, one for each.
+fn there(p: Int, data: Bytes): Bytes needs Connect =
+  use c = connect("127.0.0.1", p) orelse bug("connect")
+  let from = c.reader()
+  let to = c.plain()
+  par
+    _ =
+      to.write(data) orelse bug("write")
+      to.shutdown()
+    back = from.readAll() orelse bug("read")
+  back
+
+test "serve gives each connection a task" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  use l = listen(0) orelse bug("listen")
+  let p = port(&l)
+
+  let got = race
+    forever(&l)
+    (1..=20).toList.parMap(i => ask(p, "a{i}"))
+
+  assert got == (1..=20).toList.map(i => "re: a{i}")
+}
+
+fn forever(l: &Listener): List<Str> needs Async =
+  serve(l, c => answerOne(c), most: 4) orelse bug("serve")
+  []
+
+fn answerOne(c: Conn) =
+  use own = c
+  let q = own.reader().readText() orelse return
+  own.writer().writeText("re: {q}") orelse ()
+
+test "a read that waits is canceled, and the rest goes on" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  use l = listen(0) orelse bug("listen")
+  let p = port(&l)
+  use c = connect("127.0.0.1", p) orelse bug("connect")
+  use s = l.accept() orelse bug("accept")
+
+  let r = capture { timeout(50.ms) { s.reader().read(10) } }
+  assert r is Late
+
+  c.writer().writeText("still here") orelse bug("write")
+  let b = s.reader().read(100) orelse bug("read")
+  assert b == "still here".bytes
+}
+
+test "a name, and IPv6 where the machine has it" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  assert lookup("localhost").has(net.loopback)
+  assert capture { lookup("no-such-host.invalid") }
+    is Net(UnknownHost)
+  assert capture { lookup("") } is Net(UnknownHost)
+  assert both("localhost", "127.0.0.1", net.loopback) == "ok ok"
+  let six = both("::1", "127.0.0.1", net.anyV6)
+  assert six == "ok ok" or six == "none"
+}
+
+// A listener at an address, asked by two names, or
+// "none" on a machine without that kind of address.
+fn both(first: Str, second: Str, at: Ip): Str
+    needs Listen, Connect =
+  use l = listen(at.at(0))
+    on net(Unsupported) => return "none"
+    on net(_) => bug("listen")
+  let p = port(&l)
+  par
+    a = one(&l)
+    _ = ask6(first, p, "ok")
+  par
+    b = one(&l)
+    _ = ask6(second, p, "ok")
+  "{a} {b}"
+
+fn ask6(host: Str, p: Int, q: Str): Str needs Connect =
+  use c = connect(host, p) orelse bug("connect {host}")
+  c.writer().writeText(q) orelse bug("write")
+  c.shutdown()
+  c.reader().readText() orelse bug("read")
+
+test "a provider reaches only what it was given" {
+  with Listen = net.incoming(at: [ipRange("127.0.0.0/8") orelse bug("")])
+  with Connect = net.outgoing(to: [ipRange("10.0.0.0/8") orelse bug("")])
+
+  assert capture { connect("127.0.0.1", 80) } is Net(Denied)
+  assert capture { connect("localhost", 80) } is Net(Denied)
+  assert capture { connect(local("/tmp/x.sock")) } is Net(Denied)
+  assert capture { listen(net.anyV4.at(0)) } is Net(Denied)
+  assert capture { listen(local("/tmp/x.sock")) } is Net(Denied)
+  use l = listen(0) orelse bug("listen")
+}
+
+test "a server and forty clients on four threads" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  use l = listen(0) orelse bug("listen")
+  let p = port(&l)
+  with Async = threadPool(4)
+
+  let got = race
+    forever(&l)
+    (1..=40).toList.parMap(i => ask(p, "a{i}"))
+
+  assert got == (1..=40).toList.map(i => "re: a{i}")
+}
+
+// A task waits at a socket, another closes it and
+// opens a new one, which gets its number.
+
+test "a closed socket wakes its task, though its number is taken" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  with Udp = net.datagrams()
+  assert closedRead() == "closed"
+  assert closedNext() == "closed"
+  assert closedReceive() == "closed"
+}
+
+fn closedRead(): Str needs Listen, Connect, Async =
+  let l = Listen.open(Remote(net.loopback.at(0))) orelse bug("listen")
+  defer { l.close() }
+  let a = Connect.dial(l.at()) orelse bug("dial")
+  let b = l.next() orelse bug("accept")
+  defer { b.close() }
+  timeout(5000.ms) {
+    par
+      x = capture { a.read(10) }
+      y = redial(a, l.at())
+    if x is Net(Closed) then "closed" else "other"
+  } on late => "waits"
+
+fn redial(a: PlainConn, at: Place): Int needs Connect, Async =
+  sleep(50.ms)
+  a.close()
+  let b = Connect.dial(at) orelse bug("dial")
+  sleep(50.ms)
+  b.close()
+  1
+
+fn closedNext(): Str needs Listen, Async =
+  let l = Listen.open(Remote(net.loopback.at(0))) orelse bug("listen")
+  timeout(5000.ms) {
+    par
+      x = capture { l.next() }
+      y = reopen(l)
+    if x is Net(Closed) then "closed" else "other"
+  } on late => "waits"
+
+fn reopen(l: PlainListener): Int needs Listen, Async =
+  sleep(50.ms)
+  l.close()
+  let m = Listen.open(Remote(net.loopback.at(0))) orelse bug("listen")
+  sleep(50.ms)
+  m.close()
+  1
+
+fn closedReceive(): Str needs Udp, Async =
+  let u = Udp.bind(net.loopback.at(0)) orelse bug("bind")
+  timeout(5000.ms) {
+    par
+      x = capture { u.receive(10) }
+      y = rebind(u)
+    if x is Net(Closed) then "closed" else "other"
+  } on late => "waits"
+
+fn rebind(u: PlainUdp): Int needs Udp, Async =
+  sleep(50.ms)
+  u.close()
+  let v = Udp.bind(net.loopback.at(0)) orelse bug("bind")
+  sleep(50.ms)
+  v.close()
+  1
+
+// Windows waits for 64 handles at most in one call.
+
+test "an old connection gets its data among seventy that wait" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  assert amongWaiting(70) == "data"
+}
+
+fn amongWaiting(n: Int): Str needs Listen, Connect, Async =
+  let l = Listen.open(Remote(net.loopback.at(0))) orelse bug("listen")
+  let a = Connect.dial(l.at()) orelse bug("dial")
+  let b = l.next() orelse bug("accept")
+  var ends: List<PlainConn> = []
+  for i in 0..n
+    ends .= push(Connect.dial(l.at()) orelse bug("dial {i}"))
+    ends .= push(l.next() orelse bug("accept"))
+  let waits = (0..n).toList.map(i => ends[2 * i])
+  let r = timeout(5000.ms) {
+    race
+      firstOf(b)
+      idle(waits, a)
+  } on late => "late"
+  for c in ends
+    c.close()
+  a.close()
+  b.close()
+  l.close()
+  r
+
+fn firstOf(from: PlainConn): Str =
+  let _ = from.read(10) orelse b""
+  "data"
+
+fn idle(ends: List<PlainConn>, to: PlainConn): Str needs Async =
+  let _ = (0..ends.size).toList.parMap(i => waitAt(i, ends[i], to))
+  "idle"
+
+fn waitAt(i: Int, c: PlainConn, to: PlainConn): Int needs Async =
+  sleep(50.ms)
+  if i == 0 then
+    sleep(300.ms)
+    to.write(b"hello") orelse ()
+  let _ = capture { c.read(10) }
+  1
+
+// Waits until a connection has a state: the other
+// end's bytes take a moment.
+fn becomes(c: PlainConn, want: ConnState): Bool needs Async =
+  for _ in 0..500
+    if c.state() == want then return true
+    sleep(10.ms)
+  false
+
+// What `state` says of one end while the other
+// writes, is read, and ends.
+fn states(near: PlainConn, far: PlainConn): Str needs Async =
+  let first = near.state()
+  far.write(b"hi") orelse bug("write")
+  let came = becomes(near, Ready)
+  // it took no byte
+  let again = near.state()
+  let got = near.read(10) orelse bug("read")
+  let after = near.state()
+  far.shutdown()
+  let over = becomes(near, Gone)
+  near.close()
+  "{first} {came} {again} {got.decode orelse "?"} {after} {over} {near.state()}"
+
+test "the state of a connection, without waiting" {
+  with Listen = net.incoming()
+  with Connect = net.outgoing()
+  use l = listen(0) orelse bug("listen")
+  use c = connect("127.0.0.1", port(&l)) orelse bug("connect")
+  use s = l.accept() orelse bug("accept")
+  assert states(s.plain(), c.plain()) == "Quiet true Ready hi Quiet true Gone"
+}
