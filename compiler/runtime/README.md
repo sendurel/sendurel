@@ -62,6 +62,8 @@ All are in `src/runtime/`.
 | `lock.sndl` | locks between threads, made-once values |
 | `map.sndl` | sets and maps |
 | `mem.sndl` | objects, counts, cells, copies |
+| `netwait.sndl` | the wait of std/net for a socket (not Windows) |
+| `netwait_windows.sndl` | the same on Windows |
 | `num.sndl` | `fixed` and `parseFloat` |
 | `pow.sndl` | `x ** y` of floats |
 | `procs_linux.sndl` | processors and machine facts on Linux |
