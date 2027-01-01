@@ -84,7 +84,9 @@ A build writes `<output>.notices.txt` when the program owes the texts of others:
 
 `filesPlan` reads the key `files`: that of `[app]` in the manifest of the program, and that of `[library]` in the manifest of each library with a module in the program. It gives the files to copy, each with its place under the folder of the program, and stops the build for a file that is not there, for two files with one place, and for a library with files that the app gives no folder. It runs before an object is made.
 
-`putFiles` copies after the link: a file that is not there yet, or that is older than its source. The paths it copied are kept in the cache, under `files/` and the hash of the program's path. A path of the last build that the plan no longer has is removed from beside the program, with a folder it leaves empty. With no cache nothing is removed.
+`putFiles` works after the link. It keeps a record in the cache, under `files/` and the hash of the folder's path: a line for each file it copied, with the place, the source, the date and size of the source, and the programs in the folder that have the file. It first removes the files of this program that the plan no longer has and no other program has, with a folder they leave empty. Then it copies a file that is not there, or whose line names another source, date or size. A file with no line is not the build's: it is written only when its source is newer, and never removed. A file that is its own place is left alone, and a place that is a link stops the build. With no cache there is no record: a file is copied when it is absent or older, and nothing is removed.
+
+`resolve` refuses a link on the way to a source. A search by a pattern or through a folder does not enter the folder of the program, and a pattern does not enter `out` of the package.
 
 The folder of each library's files goes into the program as a text, a line for each library: `lowerRest` of `sndl/machine` takes it, and `filesDir` of `std/os` reads it. A runner of tests, and a program with no manifest of an app, gives each library `files/` and its name.
 

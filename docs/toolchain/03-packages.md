@@ -318,12 +318,19 @@ let levels = filesDir().join("levels")
 ```
 
 - **The files are read with `Fs`,** as any file. A missing one is the program's to handle.
-- **The build copies what is newer or absent,** so a build after a change of one file is quick, and a file that was changed beside the program stays. A file that left the list is removed from beside the program, with a folder that it leaves empty.
+- **The build copies what is absent or has changed.** It remembers the source of each file it copied, with its date and size, and copies again when one of them is another. So a build after a change of one file is quick.
+- **A file that the build did not copy is not its own.** One that is already beside the program stays unless its source is newer, and the build never removes it.
+- **A file that left the list is removed** from beside the program, with a folder that it leaves empty. A source is never removed: a program built into the root of its package leaves the files where they are.
+- **Two programs in one folder share a file** that comes from one source. It goes when neither lists it.
+- **A pattern does not look into `out/`** of the package, nor into the folder of the program, so a build does not find its own copies.
 - **`embed` or `files`?** `embed` for what is small and the program cannot run without. `files` for what is large, what a user may change, or what a C library opens by its path.
 
 What stops a build:
 
-- a `from` that is not there, or that is a link;
+- a `from` that is not there, that is a link, or that goes through a link;
+- a place that is a link;
+- an entry whose source is the place of another entry;
+- two programs in one folder with two files for one place;
 - two files with one place;
 - a place that is the program's own file, its notices, or a shared library that the build puts there;
 - a place that is a folder for another file.

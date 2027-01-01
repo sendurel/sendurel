@@ -26,6 +26,15 @@
 # 8. `sndl pack` takes a library's files into its
 #    archive, and a program that uses the archive
 #    gets them.
+# 9. What a build must not do: remove or write a
+#    source when the program is in the root of the
+#    package; remove a file that it did not copy;
+#    keep the content of an earlier source; find
+#    its own copies by a pattern; follow a link out
+#    of the package or write through one; stop at a
+#    place that turned from a file into a folder.
+#    Two programs in one folder share a file, and
+#    may not have two files at one place.
 # SNDL=path names the tool (default
 # out/p9/sndl). KEEP=dir keeps what was built.
 # Run from the root.
@@ -271,6 +280,74 @@ if (cd "$tmp/lib" && "$S" pack > pack.log 2>&1); then
     "./lib/data/names.txt ./lib/img/dot.txt "
   is "and finds them" "$("$tmp/packed/$O/prog" | tr '\n' ';')" "ada;dot;"
 else fail "sndl pack"; cat "$tmp/lib/pack.log"; fi
+
+# 9
+app root '  "settings.toml",\n  "k.txt",\n  { from = "*.txt", to = "t" },\n'
+echo "volume = 3" > "$tmp/root/settings.toml"; echo k > "$tmp/root/k.txt"
+build root -o prog; build root -o prog
+app root '  "k.txt",\n'
+build root -o prog
+is "a source in the program's folder stays" \
+  "$(cd "$tmp/root" && ls settings.toml k.txt t 2> /dev/null | tr '\n' ' ')" \
+  "k.txt settings.toml "
+app root '  { from = "k.txt", to = "settings.toml" },\n  "settings.toml",\n'
+if (cd "$tmp/root" && "$S" build -o prog > build.log 2>&1); then
+  fail "an entry writes over a source"
+else ok "an entry may not write over a source"; fi
+app user '  "s.txt",\n'
+echo src > "$tmp/user/s.txt"; touch -d 2020-01-01 "$tmp/user/s.txt"
+mkdir -p "$tmp/user/$O"; echo USER > "$tmp/user/$O/s.txt"
+build user
+app user ''
+build user
+is "a file the build did not copy is not removed" "$(cat "$tmp/user/$O/s.txt")" "USER"
+app swap '  { from = "new.txt", to = "x" },\n'
+echo new > "$tmp/swap/new.txt"; echo old > "$tmp/swap/old.txt"
+touch -d 2020-01-01 "$tmp/swap/old.txt"
+build swap
+app swap '  { from = "old.txt", to = "x" },\n'
+build swap
+is "another source with an older date is copied" "$(cat "$tmp/swap/$O/x")" "old"
+app own '  "**/*.txt",\n  { from = "*.txt", to = "top" },\n'
+mkdir -p "$tmp/own/as"; echo 1 > "$tmp/own/as/1.txt"; echo 2 > "$tmp/own/2.txt"
+build own; build own
+(cd "$tmp" && "$S" build own > /dev/null 2>&1; "$S" build own > /dev/null 2>&1)
+is "a pattern with no fixed start finds no copy" "$(under "$tmp/own/$O")" \
+  "./2.txt ./as/1.txt ./top/2.txt "
+mkdir -p "$tmp/outside"; echo secret > "$tmp/outside/id"
+app link '  "data/id",\n'
+ln -s ../outside "$tmp/link/data"
+stops link 'goes through `data`, a link'
+app link '  { from = "data/*", to = "p" },\n'
+stops link 'goes through `data`, a link'
+app thru '  "s.txt",\n'
+echo src > "$tmp/thru/s.txt"; echo victim > "$tmp/victim"
+touch -d 2020-01-01 "$tmp/victim"
+mkdir -p "$tmp/thru/$O"; ln -s "$tmp/victim" "$tmp/thru/$O/s.txt"
+stops thru 'a link is where the file'
+is "a build writes through no link" "$(cat "$tmp/victim")" "victim"
+app turn '  { from = "a.txt", to = "x" },\n'
+echo 1 > "$tmp/turn/a.txt"
+build turn
+app turn '  { from = "a.txt", to = "x/b.txt" },\n'
+build turn
+is "a file's place becomes a folder" "$(under "$tmp/turn/$O")" "./x/b.txt "
+app turn '  { from = "a.txt", to = "x" },\n'
+build turn
+is "and a file again" "$(under "$tmp/turn/$O")" "./x "
+app h '  "s.txt",\n'; echo h > "$tmp/h/s.txt"
+app i '  "s.txt",\n'; echo i > "$tmp/i/s.txt"
+mkdir -p "$tmp/both"
+build h -o "$tmp/both/h"
+if (cd "$tmp/i" && "$S" build -o "$tmp/both/i" > build.log 2>&1); then
+  fail "two programs have two files at one place"
+elif grep -q 'the program `h` in this folder has the file' "$tmp/i/build.log"; then
+  ok "two programs may not have two files at one place"
+else fail "two programs: the message"; cat "$tmp/i/build.log"; fi
+app h ''
+build h -o "$tmp/both/h"
+[ -e "$tmp/both/s.txt" ] && fail "a file that no program lists stays" \
+  || ok "a program that drops a file alone removes it"
 
 [ $bad = 0 ] && echo "check-files: all passed"
 exit $bad
