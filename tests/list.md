@@ -1094,6 +1094,7 @@ Each breaks one rule, which its text names.
 | T-892 | `given_item_type.sndl` | A list of Int is given where a sequence of Float is needed |
 | T-247 | `given_not_fixed.sndl` | A call that needs a given and has nothing to fix the type |
 | T-239 | `given_uses_effect.sndl` | A clause of a given that calls an effect operation |
+| T-1630 | `guard_takes.sndl` | The guard of an arm moves nothing: when it is false, the arms below match the value |
 | T-1325 | `handle_clause_twice.sndl` | Two clauses for one operation in a `handle` |
 | T-1111 | `handle_leaves_operation.sndl` | A `handle` leaves out an operation that no other handler takes |
 | T-831 | `handler_of_far_task.sndl` | A handler around a call of a function whose branches perform its operation |

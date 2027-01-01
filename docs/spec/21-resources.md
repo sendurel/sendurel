@@ -213,6 +213,16 @@ match conn
 // conn is closed here
 ```
 
+The guard of an arm only reads. When it is false, the arms below still match the value, so a guard that moves one is a compile error.
+
+```
+match conn
+  Some(c) if serve(c) > 0 => 1   // error
+  Some(c) if c.id() > 0 => serve(c)
+  Some(c) => serve(c)
+  None => 0
+```
+
 A `resource data` has no `close` of its own. A resource that needs its own cleanup, as one over a pointer of C, is a `resource codata` with a `.close()`.
 
 `use` closes the value only on the paths where it is still owned, so a function can open, prepare and return a resource safely.
