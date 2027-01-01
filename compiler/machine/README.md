@@ -640,6 +640,13 @@ and copied as nothing.
   is handed on as one word is held as its box. So a
   function that reads items of a list and passes
   them on makes no box.
+- `items.sndl` is for records of numbers that a list
+  has in line, with no box. It reads, pushes and
+  stores the words of such an item in place, after a
+  look at the header of the list. A record is kept in
+  its box only for a use that needs one.
+- `compare.sndl` writes the compare of two pairs of
+  numbers in place.
 - A given made from givens and types that are fixed
   data is fixed data itself, one object for the
   whole program (`fixedGiven`).

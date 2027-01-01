@@ -99,6 +99,8 @@ fn lineCode(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, l: FLine) =
         // its words there
         let x = prep(ux, !s, !out, !data, a)
         let c = srcCls(ux, x)
+        if words(c) == 1 and boxedItem(ux, pl) is Some(p) then
+          return callItem(ux, !s, !out, !data, "rtListPut", p.0, p.1, WSrc(x, 0))
         let pc = placeAddrCls(ux, !s, !out, !data, pl)
         let ta = newTemp(!s)
         ins(s, !out, Mov, [tmp(ta), reg(0)])
@@ -522,6 +524,18 @@ fn bindMade(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, v: Int,
         _ => ()
     _ => ()
   if bindWide(ux, !s, !out, !data, v, x) then return
+  if bindItem(ux, !s, !out, !data, v, x, xs) then return
+  match x
+    VTake(pl) =>
+      if boxedItem(ux, pl) is Some(p) then
+        // with nothing that reads it, the item is
+        // dropped where it is
+        let drop = if v < 0 or onlyReleased(ux.u, v) then "1" else "0"
+        callItem(ux, !s, !out, !data, "rtListTakeOut", p.0, p.1,
+          WSrc(SAtom(ALit(form.Lit("int", drop))), 0))
+        storeResultConvDrop(ux, !s, !out, !data, v, CPtr, true)
+        return
+    _ => ()
   let own = ux.pushCalls.get(v) orelse ""
   if own != "" then
     let atoms = match x
@@ -1335,7 +1349,13 @@ fn lowerFor(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, body: Int,
     ins(s, !out, Jcc(x64.CGE), [lbl(endL)])
     ins(s, !out, Add, [tmp(t + 1), imm(1)])
     ins(s, !out, Mov, [reg(7), tmp(t)])
-    callSym(s, !out, rtName("rtArrAt"))
+    // the words of a record are read where they are,
+    // and one word that may be a box made now has a
+    // count of its own (elemFreshOf)
+    let k = if elem >= 0 then words(valCls(ux, elem)) else 1
+    callSym(s, !out, rtName(if k >= 2 then "rtArrAtWords"
+      else if elem >= 0 and elemFreshOf(ux.p, ux.mi, ux.u, src, body)
+          then "rtArrAtOwn" else "rtArrAt"))
     if elem >= 0 then
       let tw = newTemp(!s)
       ins(s, !out, Mov, [tmp(tw), reg(0)])
@@ -1356,8 +1376,39 @@ fn lowerFor(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, body: Int,
     ins(s, !out, Mov, [reg(0), tmp(t + 1)])
     ins(s, !out, Cmp, [reg(0), mem(11, 8)])
     ins(s, !out, Jcc(x64.CGE), [lbl(if kind == forTree then more else endL)])
-    ins(s, !out, Mov, [reg(1), MX(x64.OMem(x64.Mem(11, 0, 8, 24), x64.B8))])
     ins(s, !out, Add, [tmp(t + 1), imm(1)])
+    let k = if elem >= 0 then words(valCls(ux, elem)) else 0
+    if kind == forList and k >= 2 and atomInLine(ux, src) then
+      // the words of a record, in its box or in line
+      itemAsBox(!s, !out, k)
+      readBox(s, !out, k)
+      storeResult(ux, s, !out, elem)
+      jmp(s, !out, b)
+      return forEnd(ux, !s, !out, !data, ps, end, endL)
+    let got = newLabel(!s)
+    if kind == forList and k == 1 and elemFreshOf(ux.p, ux.mi, ux.u, src, body) then
+      // one word with a count of its own: a box is made
+      // for an item in line
+      let inLine = newLabel(!s)
+      testInLine(s, !out, 11)
+      ins(s, !out, Jcc(x64.CNE), [lbl(inLine)])
+      ins(s, !out, Mov, [reg(1), MX(x64.OMem(x64.Mem(11, 0, 8, 24), x64.B8))])
+      ins(s, !out, Test, [memAt(11, 2, x64.B1), imm(1)])
+      ins(s, !out, Jcc(x64.CE), [lbl(got)])
+      ins(s, !out, Mov, [reg(11), reg(1)])
+      callSym(s, !out, "sndl_inc")
+      ins(s, !out, Jmp, [lbl(got)])
+      label(!out, inLine)
+      let n = plainVal(ux, elem)
+      if n > 0 then boxInLine(s, !out, n)
+      else
+        ins(s, !out, Mov, [reg(7), reg(11)])
+        ins(s, !out, Mov, [reg(6), reg(0)])
+        callSym(s, !out, rtName("rtInLineItem"))
+      ins(s, !out, Mov, [reg(1), reg(0)])
+    else
+      ins(s, !out, Mov, [reg(1), MX(x64.OMem(x64.Mem(11, 0, 8, 24), x64.B8))])
+    label(!out, got)
     if elem >= 0 then
       let tw = newTemp(!s)
       ins(s, !out, Mov, [tmp(tw), reg(1)])
@@ -1366,8 +1417,12 @@ fn lowerFor(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, body: Int,
   if kind == forTree then treeMore(!s, !out, t, t, more, again, endL)
   if kind == forGen and seqWalk(ux, src) is Some(_) then
     treeMore(!s, !out, t + 3, t, more, again, endL)
-  // the end: `end` takes () and the values
-  // carried
+  forEnd(ux, !s, !out, !data, ps, end, endL)
+
+// The end of a `for`: `end` takes () and the values
+// carried.
+fn forEnd(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+          ps: List<form.BParam>, end: Int, endL: Int) =
   label(!out, endL)
   var carried: List<Src> = [SAtom(ALit(form.Lit("unit", "()")))]
   for p in ps.drop(1)

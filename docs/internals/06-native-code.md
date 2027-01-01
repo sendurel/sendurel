@@ -50,6 +50,13 @@ A value is a word: a number, or the address of an object. A value of two words i
 
 A place that holds one word, as an item of a list or an argument of a function value, holds a pair in a box. Code that takes a pair out of such a place, and only reads its fields or hands it on to another such place, keeps the box and makes no new one.
 
+A list of records of 2, 3 or 4 plain numbers, as `List<(Int, Float)>`, may have them in line: the words of each item lie in the list, one item after another, with no box.
+
+- The header of the list says which it is. Its case is 0 for one word an item, and 8, 9 or 10 for 2, 3 or 4 words in line. The type does not say it, so code that reads an item looks at the header.
+- A list is in line from its first item on, when code that knows the type makes it or pushes into it. Code of a type variable makes boxes. It reads an item in line as a box that is made for it.
+- A list that is joined to another takes the form of the first, unless the first is empty. A place in a list that is lent as one word turns the list into boxes.
+- A set and a map have their items in boxes, and so has an array.
+
 - An object starts with a header word. The count is in the high half, the kind and the case below it.
 - A count of 2^31 or more sticks, so it never wraps.
 - A list, a text, a set or a map with one holder is changed in place.
