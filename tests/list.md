@@ -426,6 +426,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-016 | `int_literals.sndl` | Decimal, hexadecimal, binary and octal forms of one value |
 | T-017 | `int_overflow.sndl` | Adding past the range is a bug |
 | T-1375 | `list_lends_slice.sndl` | A list lends as a slice that reads: the whole list and a part of it, with no copy, beside an array |
+| T-1742 | `list_slice_any_type.sndl` | A list whose item type is a type variable lends as a slice, to read and to store, whatever the type stands for |
 | T-1735 | `list_store_in_place.sndl` | A store into an item of a list, and a push, in a list with one holder and with more, past its room and out of its range |
 | T-1727 | `list_storing_slice.sndl` | A list lends as a slice that stores: the stores change the list of the place, and no other name of the list sees them |
 | T-1268 | `literal_beside.sndl` | A literal takes the type of what stands beside it |
@@ -1246,7 +1247,7 @@ Each breaks one rule, which its text names.
 | T-1415 | `list_for_slice_store.sndl` | A list is lent to a function that stores through its slice: the store would change a value that another name holds too |
 | T-3426 | `list_joined_used_after.sndl` | A list of unique items is used after a `+` took it |
 | T-1379 | `list_no_storing_slice.sndl` | A slice that stores into a list is taken from a list that no variable holds |
-| T-1736 | `list_of_c_numbers.sndl` | A list of a small number of C, of data with C's layout or of a type variable does not lend as a slice, and nor does a part of one: foreign code would read other numbers |
+| T-1736 | `list_of_c_numbers.sndl` | A list of a small number of C or of data with C's layout does not lend as a slice, and nor does a part of one: foreign code would read other numbers |
 | T-1377 | `list_part_where_list.sndl` | `&xs[a..b]` of a list is a slice, and does not pass where a list is asked |
 | T-1197 | `list_pattern_text.sndl` | A list pattern for a text |
 | T-1737 | `list_ptr.sndl` | A list has no address for C, whatever it holds: it is a value, and C could change it |
