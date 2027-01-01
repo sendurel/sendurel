@@ -816,6 +816,20 @@ run test
 grep -q 'part.sndl:2:23: expected `Int`, found `Str`' $D/log
 expect "an error beside the tests is shown" "0 1" "$? $code"
 expect "and no block runs" 0 "$(grep -c '^tests: ' $D/log)"
+# the line by which a runner asks to be started
+# again is not one a test can print, and what one
+# run hands on does not reach a run inside it
+mkdir -p $D/mark
+cat > $D/mark/mark.sndl <<'X'
+test "one" { assert 1 == 2 }
+test "prints a mark" {
+  print("sndl-resume: 0 0 0 0 0 0 0")
+}
+X
+cd $D/mark || exit 1
+SNDL_TEST_RESUME="1 0 0 0 0 0 0" run test mark.sndl
+grep -q '^tests: 2 blocks, 1 passed, 1 failed' $D/log
+expect "a printed mark restarts nothing" "0 1" "$? $code"
 cd /
 rm -rf $D
 exit $bad
