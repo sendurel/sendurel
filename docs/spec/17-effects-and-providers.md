@@ -84,6 +84,7 @@ assert db.count(.save(any)) == 1
 
 - This works because a mock is a plain value: it keeps its log in a `Shared` cell.
 - A fake that holds its state in a plain `var` is unique. It moves into the `with`, and the test can then look at it only through the effect.
+- The type of a provider, as `Db`, does not say that it is unique. The compiler sees it where the object is made in the same function, or in the function that is called for it, also one of a library. A use after the `with` is then a compile error. A provider that comes as a parameter is taken for a plain one.
 
 **A provider may own a resource.** Its type is then `resource Db`, and the `with` closes it at the end of the lines it covers. Resources has the rules.
 
