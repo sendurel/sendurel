@@ -249,10 +249,11 @@ out/
 src/geo/area.sndl:7:3: in the package
 `acme/geo`: expected `Int`, found `Str` [B01]
 build: the checker gives 1 message in
-dependencies
+imported modules
 ```
 
 - The packages of `std/` are dependencies too, and `std/core` is one of every program. An error in one stops the build in the same way.
+- A module of the package's own that only a file of `tests/` imports is checked in the same way, and its errors stop `test`.
 - Warnings of a dependency are not shown. They are for the people who write it.
 - A module of a dependency is checked when a build first reads it. The cache keeps a mark for each module that has no error, so the next build checks only a module whose files changed.
 
