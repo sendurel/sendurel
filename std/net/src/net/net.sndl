@@ -10,7 +10,8 @@
 //! gives all three in memory, for a test.
 
 import std/io { IoError, Reader, Writer }
-import std/sync { Channel, channel, send, tryReceive }
+import std/sync { Channel, channel, receive, send, tryReceive,
+  trySend }
 import std/time { sleep }
 import net.ip { Endpoint, Ip, PortNumber, at, fromBytes, ip, isV4,
   port }
@@ -22,7 +23,9 @@ import net.ip { Endpoint, Ip, PortNumber, at, fromBytes, ip, isV4,
 /// the room it was read into. `NoRoom` is a system
 /// that has no room for one more socket: the
 /// program has as many files open as it may, or
-/// the memory for it is short. `Other` has the code
+/// the memory for it is short. `NoneAnswered` is a
+/// host with several addresses, none of which gave
+/// a connection. `Other` has the code
 /// of the system and its words.
 pub data NetError =
   | Refused
@@ -36,7 +39,13 @@ pub data NetError =
   | Cut
   | UnknownHost
   | NoRoom
+  | NoneAnswered(tried: List<Tried>)
   | Other(code: Int, message: Str)
+  derives Show, Eq
+
+/// An address that `connect` tried, and why it gave
+/// no connection.
+pub data Tried = (at: Endpoint, why: NetError)
   derives Show, Eq
 
 /// Where a connection goes to or is taken: an
@@ -261,37 +270,120 @@ pub fn connect(to: Endpoint): Conn
 /// or its address.
 ///
 /// A name is looked up, and its addresses are
-/// tried in turn, those of IPv6 first. The first
-/// that answers is the connection.
+/// tried in turn, one of IPv6 first and then one
+/// of each kind by turns. The next address is
+/// tried when the one before has failed, or has
+/// not answered for 250 ms and goes on trying. The
+/// first that answers is the connection, and every
+/// other try is ended and closed, also when
+/// `connect` is canceled.
 ///
 /// @param(host) The name or the address.
 /// @param(port) The port.
 /// @returns The connection.
-/// @exit(net) Why no connection was made: the
-///   reason of the last address tried.
+/// @exit(net) Why no connection was made. With
+///   one address it is the reason of that address,
+///   with several it is `NoneAnswered`, which has
+///   each address with its reason, in the order
+///   they failed.
 /// @needs(Connect) Looks up the name and opens the
 ///   connection.
+/// @needs(Async) Tries several addresses at a
+///   time.
 pub fn connect(host: Str, port: PortNumber): Conn
     | net: NetError
-    needs Connect =
+    needs Connect, Async =
   let found = addressIn(host) orelse lookup(host)
-  var why = NetError.UnknownHost
-  for i in inOrder(found)
-    let c = dial(Remote(i.at(port))) on net(e) =>
-      why = e
-      continue
-    return own(c)
-  exit net(why)
+  let ends = inOrder(found).map(i => i.at(port))
+  if ends.isEmpty then exit net(UnknownHost)
+  if ends.size == 1 then
+    return own(dial(Remote(ends[0])))
+  own(firstOf(ends))
+
+// how long `connect` waits for an address before
+// it tries the next one too
+let nextAfter: Duration = comptime { 250.ms }
+
+// one try of `connect`, as its task tells it
+data Try =
+  | Won(conn: PlainConn)
+  | Lost(t: Tried)
+
+// The first of several addresses that answers.
+fn firstOf(ends: List<Endpoint>): PlainConn
+    | net: NetError
+    needs Connect, Async =
+  // room for the answer of each, so that no task
+  // waits to tell it
+  let told = channel<Try>(ends.size)
+  let failed = channel<()>(ends.size)
+  // a connection that came after the first
+  defer { closeLeft(told) }
+  race
+    judge(told, ends.size)
+    start(ends, told, failed)
+
+// Takes the answers: the first connection, or all
+// the reasons.
+fn judge(told: Channel<Try>, count: Int): PlainConn
+    | net: NetError
+    needs Async =
+  var lost: List<Tried> = []
+  loop
+    match told.receive() orelse bug("a try told nothing")
+      Won(c) => return c
+      Lost(t) =>
+        lost .= push(t)
+        if lost.size == count then
+          exit net(NoneAnswered(lost))
+
+// Starts the tries, each when the one before has
+// failed or `nextAfter` has passed. It never ends:
+// `judge` ends the race, and the tries with it.
+fn start(ends: List<Endpoint>, told: Channel<Try>,
+         failed: Channel<()>): PlainConn
+    needs Connect, Async =
+  scope s
+    for i in 0..ends.size
+      let to = ends[i]
+      s.spawn { tryOne(to, told, failed) }
+      if i + 1 < ends.size then
+        select
+          _ = failed.receive() orelse () => ()
+          sleep(nextAfter) => ()
+  bug("every try ended and nobody took the answers")
+
+fn tryOne(to: Endpoint, told: Channel<Try>,
+          failed: Channel<()>) needs Connect =
+  let c = dial(Remote(to)) on net(why) =>
+    told.trySend(Lost(Tried(to, why))) orelse ()
+    failed.trySend(()) orelse ()
+    return
+  // no task gives way between the two lines, so a
+  // cancel finds the connection in the channel
+  told.trySend(Won(c)) orelse c.close()
+
+fn closeLeft(told: Channel<Try>) =
+  loop
+    match told.tryReceive() orelse break
+      Won(c) => c.close()
+      Lost(_) => ()
 
 // The address that a text is, if it is one.
 fn addressIn(host: Str): List<Ip> | none =
   let i = ip(host) on bad(_) => exit none
   [i]
 
-// IPv6 first, each kind in the order it came.
+// One of IPv6 first, then one of each kind by
+// turns, each kind in the order it came.
 fn inOrder(found: List<Ip>): List<Ip> =
-  found.filter(i => not i.isV4)
-    + found.filter(i => i.isV4)
+  let six = found.filter(i => not i.isV4)
+  let four = found.filter(i => i.isV4)
+  var out: List<Ip> = []
+  for i in 0..max(six.size, four.size)
+    if i < six.size then out .= push(six[i])
+    if i < four.size then out .= push(four[i])
+  out
 
 /// Takes connections at a place.
 ///

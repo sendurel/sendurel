@@ -94,7 +94,8 @@ pub let anyV6: Ip      // ::
 
 ```
 pub fn connect(host: Str, port: PortNumber)
-    : Conn | net: NetError needs Connect
+    : Conn | net: NetError
+    needs Connect, Async
 pub fn connect(to: Endpoint): Conn
     | net: NetError needs Connect
 pub fn connect(to: Place): Conn
@@ -115,7 +116,11 @@ pub data ConnState =
   | Quiet | Ready | Gone
 ```
 
-- `connect` with a name looks it up and tries its addresses in turn, those of IPv6 first. The first that answers is the connection. When none does, the exit has the reason of the last one.
+- `connect` with a name looks it up and tries its addresses in turn: one of IPv6 first, then one of each kind by turns.
+- **The next address is tried after 250 ms.** An address that has not answered by then goes on trying, and the next one starts beside it. An address that fails gives way at once. So a host whose first address is dead costs a quarter of a second, not the system's time limit.
+- **The first that answers is the connection, and every other try is closed.** That holds when `connect` is canceled or runs into a `timeout` too.
+- When no address answers, the exit is `net(NoneAnswered(tried))`: each address with its reason, in the order they failed. A host with one address has the reason of that address itself.
+- `connect` with a name needs `Async`, for the tries that run side by side.
 - A text that is an address is not looked up.
 - `shutdown()` ends the writing side. The other end then reads to the end, and may still answer.
 - The reader and the writer take the exit `io`: `Closed` for a closed connection, and `Other` with the words of the `NetError` for the rest.
@@ -282,7 +287,11 @@ pub data NetError =
   | Reset | Closed | InUse | Denied
   | Unsupported | Cut | UnknownHost
   | NoRoom
+  | NoneAnswered(tried: List<Tried>)
   | Other(code: Int, message: Str)
+
+pub data Tried =
+  (at: Endpoint, why: NetError)
 ```
 
 | Case | When |
@@ -298,6 +307,7 @@ pub data NetError =
 | `Cut` | A datagram is longer than its room |
 | `UnknownHost` | A name has no address |
 | `NoRoom` | The system has no room for one more socket: the program has as many files open as it may, or memory is short |
+| `NoneAnswered` | A host has several addresses, and none gave a connection |
 | `Other` | Any other error, with the code and the words of the system |
 
 ## Plain values, for a provider
