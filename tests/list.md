@@ -149,6 +149,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-628 | `one_field_records.sndl` | A generic record of one field, used by generic code with a number, a text, a pair and a list in it; nested, in a list, a map, a case, a closure, a generator and a task |
 | T-941 | `place_key_made_in_call.sndl` | A key made in the call that changes the item lives until the call read it |
 | T-942 | `set_has_by_order.sndl` | `has` of a set asks its `Ord`, never `Eq` |
+| T-3429 | `small_records_in_arrays.sndl` | An array of small records of numbers gives the same values as one of boxes: items, fields, slices, and an item lent to generic code |
 | T-2002 | `small_records_in_line.sndl` | A list of small records of numbers is the same value, whether it holds their words in line or their boxes |
 | T-2001 | `small_records_in_lists.sndl` | A pair or a small record read from a list, a field or a parameter, and handed on, keeps its value: no other place changes with it |
 | T-2006 | `small_records_in_records.sndl` | A small record of numbers in a field is the same value, whether its words lie in the larger record or in a box |
