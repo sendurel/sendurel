@@ -140,6 +140,7 @@ fn run(body:
 
 - `become` in a clause ends the clause, the `handle` and the function around it. The new call of `run` takes their place, so one handler is installed at any time.
 - A block of a `handle` that is one call of a function value, as `body()`, is replaced by what it calls. When that ends with `to.resume(v)`, the block of `to` goes on as the block of the handle, and no frame waits for it.
+- At that call the handle gives up the function that is its block, when the call reads nothing of it. So a block may take a function from a list and its clause may put the new continuation into the same list: the list and the continuation do not hold each other, and both are freed.
 - Ten million jumps take the memory that a thousand take.
 - Without `become` the program gives the same answer. Each jump then leaves a call of `run` and its handler behind.
 - Blocks and control flow has the rule of `become` in a clause.
