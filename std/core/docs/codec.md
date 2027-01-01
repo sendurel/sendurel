@@ -32,6 +32,7 @@ pub codata Codec<T> =
 - The cases have a P in front, which the reference does not write, so that they do not share a name with the cases of `Json` of `std/json`.
 - `Bool`, `Int`, `Float`, `Str`, `Bytes`, `Plain` itself, and a `List`, an `Option` and a `Map` of types with a `Codec` have a given.
 - `I8` to `I32` and `U8` to `U64` have a given. A number outside the type is the exit `bad`.
+- `Decimal` has a given. It is written as a text, `"19.90"`, so that no reader rounds it. It is read from a text or a whole number. A number with a fraction is the exit `bad`, unless its digits were kept, as with `Reading.Exact` of `std/json`.
 - `None` is `PNothing`, which a format leaves out or writes as its null. `PNothing` reads as `None`. So `Some(None)` of an `Option` inside an `Option` reads back as `None`.
 - A map is a record of its keys, in the map's order. Its key type needs a given `CodecKey`, below.
 - A `Float` refuses a whole number, unless the options say that the format has one kind of number.
