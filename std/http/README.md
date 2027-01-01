@@ -13,7 +13,7 @@ import std/net.uri { * }
 fn main() =
   with Connect = net.outgoing()
   with Http = http.client()
-  let u = uri("http://example.org/")
+  let u = uri("https://example.org/")
     orelse return
   let r = get(u) orelse return
   print("{r.status} {r.body.size}")
@@ -45,11 +45,11 @@ pub effect HttpServer =
 - A function that calls a web service needs `Http`. It can open no socket and serve nobody.
 - A function that serves needs `HttpServer`. It can call nobody.
 - `main` gives each right from the one below it: `http.client()` needs `Connect`, and `http.server()` needs `Listen`.
+- An address with `https` goes through TLS of `std/tls`, and the system's list of certificates is the trust unless the program gives another `Trust`. So every program with this package links the library of `ext/sndltls`.
 - A right is narrowed by a layer, a provider that wraps the one in scope: `http.only(hosts)` lets requests through to some hosts only.
 
 ## What is not there yet
 
-- **`https`.** The client takes the way to make a connection safe as a value, `secure`. Until `std/tls` provides it, an address with `https` is `net(Unsupported)`.
 - **HTTP/2,** WebSocket and server-sent events.
 - **The proxy that Windows and macOS are set to.** The client reads the variables of the environment.
 - **A route with a handler of pieces,** and gzip for an answer that is read in pieces.

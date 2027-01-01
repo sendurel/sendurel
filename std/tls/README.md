@@ -105,11 +105,11 @@ pub fn listener(l: PlainListener,
 - A task that reads never waits for one that writes, so two ends that both write much while both read do not wait for each other. `state` waits at no socket.
 - After `close`, `read` and `write` are `net(Closed)` and `state` is `Gone`. `close` may be called twice.
 - A failure of TLS is `net(Protocol(text))`. For a certificate the text begins with `certificate:` and names the doubt. The plain connection is closed then.
-- `secure` gives TLS as a `Secure` of `std/net`, which the client of `std/http` takes for `https`. The trust is that of where `secure` is called.
+- `secure` gives TLS as a `Secure` of `std/net`. The client of `std/http` takes it for `https` unless it is given another. The trust is that of where `secure` is called, so a `Trust` given before `http.client()` is the one of its connections.
 
 ```
-with Http = http.client(
-  secure: tls.secure())
+with Trust = tls.onlyRoots(roots)
+with Http = http.client()
 let r = get(uri("https://example.org/")
   orelse bug("an address"))
 ```

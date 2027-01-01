@@ -48,19 +48,45 @@ def is_test_package(d):
     return is_kind(d, "test")
 
 
+def natives(d, seen):
+    # the native packages of the toolchain that a
+    # package links: those its manifest names, and
+    # those of the packages of std/ that its source
+    # imports
+    if d in seen or not os.path.isfile(d + "/package.toml"):
+        return set()
+    seen.add(d)
+    with open(d + "/package.toml", encoding="utf-8") as f:
+        out = {n for n in re.findall(r'^"(ext/[a-z0-9-]+)"\s*=',
+                                     f.read(), re.M)
+               if is_kind(n, "native")}
+    for root, dirs, files in os.walk(d):
+        dirs[:] = [x for x in dirs
+                   if x not in ("out", "native", "source", "data")]
+        for name in files:
+            if name.endswith(".sndl"):
+                with open(os.path.join(root, name), encoding="utf-8") as f:
+                    for p in re.findall(r"^import (std/[a-z0-9-]+)",
+                                        f.read(), re.M):
+                        out |= natives(p, seen)
+    return out
+
+
 def lacks_library(d, use_eval):
     # a package over a native package of the toolchain
     # calls its library: it runs as native code, and
     # where the library is built, which the package's
-    # scripts/build.sh does
+    # scripts/build.sh does. A package that reaches
+    # one through a package of std/ needs it built
+    # too, and runs on the interpreter
     with open(d + "/package.toml", encoding="utf-8") as f:
-        names = re.findall(r'^"(ext/[a-z0-9-]+)"\s*=', f.read(), re.M)
-    for n in names:
-        if not is_kind(n, "native"):
-            continue
-        if use_eval or not glob.glob(n + "/native/*/*"):
-            return True
-    return False
+        own = [n for n in re.findall(r'^"(ext/[a-z0-9-]+)"\s*=',
+                                     f.read(), re.M)
+               if is_kind(n, "native")]
+    if use_eval:
+        return bool(own)
+    return any(not glob.glob(n + "/native/*/*")
+               for n in natives(d, set()))
 
 
 def targets(use_eval):
