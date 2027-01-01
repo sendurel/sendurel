@@ -67,11 +67,13 @@ The group `ext`: official packages that are useful to many programs but not to m
 | [image](../ext/image/README.md) | Pictures as pixels, files of six formats (PNG, JPEG, WebP, GIF, BMP, ICO), other sizes, blurs, turns and colors, shapes and lines drawn with smooth edges |
 | [jsonschema](../ext/jsonschema/README.md) | Checking JSON against a JSON Schema, and the schema of a data type |
 | [layout](../ext/layout/README.md) | Wrapped text, tables, short sizes and times |
+| [libsqlite3](../ext/libsqlite3/README.md) | The library under `sqlite3`: SQLite |
 | [locale](../ext/locale/README.md) | Numbers, money, dates, plurals, lists, sorting and names in 107 languages |
 | [markdown](../ext/markdown/README.md) | Markdown as a tree, and as HTML |
 | [math](../ext/math/README.md) | Special functions such as `erf`, gamma and Bessel, least squares, eigenvalues, singular values, derivatives, primes, polynomials, integrals, distributions |
 | [msgpack](../ext/msgpack/README.md) | MessagePack, a binary data format |
 | [qr](../ext/qr/README.md) | QR codes as text or as a picture |
+| [sqlite3](../ext/sqlite3/README.md) | SQLite databases: statements with bound values, rows, transactions |
 | [svg](../ext/svg/README.md) | SVG drawings, read, changed and drawn as pictures of any size |
 | [template](../ext/template/README.md) | Texts and HTML pages from a template with conditions and loops |
 | [text](../ext/text/README.md) | Structures that find text: words by their beginning, words nearly the same, every place of a pattern |
