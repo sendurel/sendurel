@@ -964,6 +964,10 @@ Algorithms, programs carried over from other languages, larger workloads, and pa
 
 ## Whole programs, as packages
 
+| Id | File | What it shows |
+| --- | --- | --- |
+| T-3428 | `schema/` | Data types from a schema of a few lines, with `include comptime` |
+
 ### `compiler/lower`
 
 | Id | File | What it shows |
