@@ -17,7 +17,9 @@
 # parameter, each calling the one before twice:
 # the checker walks each of them once, and not once
 # for each way that leads to it. A third is four local
-# functions with `n` calls of each other. A check of
+# functions with `n` calls of each other, and a fourth
+# `n` generic functions that hand a block on, each
+# twice, to one that installs its effect. A check of
 # these that takes 120 s fails. Run from the root.
 T=$(realpath "${SNDL:-out/ci/sndl}")
 export SNDL_HOME=$(pwd) SNDL_CONFIG=
@@ -101,6 +103,22 @@ sys.stdout.write(''.join(o))
 PY
 }
 
+# hands <n>: writes $tmp/h<n>.sndl
+hands() {
+  python3 - "$1" > "$tmp/h$1.sndl" <<'PY'
+import sys
+n = int(sys.argv[1])
+head = '<E>(p: E, f: {Int needs E}): Int needs Effect<E> ='
+o = ['// Written by check-growth.sh\n',
+     f'fn h0{head}\n  with E = p\n  f()\n']
+for i in range(1, n + 1):
+    o.append(f'\nfn h{i}{head}\n'
+             f'  h{i - 1}<E>(p, f) + h{i - 1}<E>(p, f)\n')
+o.append('\nfn main() =\n  print(0)\n')
+sys.stdout.write(''.join(o))
+PY
+}
+
 # cpu <command...>: the least CPU time of two
 # runs, each with an empty cache; fails when the
 # command does
@@ -167,4 +185,5 @@ grow check 400
 grow build 200
 checked chain c 100
 checked calls l 100
+checked hands h 100
 [ $failed -eq 0 ]
