@@ -142,6 +142,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1247 | `key_path_through.sndl` | A key path through a list and a map, printed and joined |
 | T-105 | `key_paths.sndl` | A key path read, written and composed |
 | T-960 | `larger_of_pairs.sndl` | `larger` and `smaller` of a value of two words give both its words |
+| T-3443 | `long_record.sndl` | A record made from more than a thousand values |
 | T-250 | `map_lookup.sndl` | `m[k]` against `m.get(k)`, and the bug on a key that is not there |
 | T-945 | `map_place_pair_key.sndl` | An item of a map whose key is held as two words is changed in place |
 | T-631 | `map_places.sndl` | An entry of a map as an in-out argument: a text, a list, a record and a field of it; another holder of the map keeps its values |
