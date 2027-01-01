@@ -57,6 +57,8 @@ A list of records of 2, 3 or 4 plain numbers, as `List<(Int, Float)>`, may have 
 - A list that is joined to another takes the form of the first, unless the first is empty. A place in a list that is lent as one word turns the list into boxes.
 - A set and a map have their items in boxes, and so has an array.
 
+An `F32` in a word is its 32 bits, with zeros above them. Its arithmetic is that of single precision, with no step through a double.
+
 A field of a record or of a case is one word too, but for a small record of 2, 3 or 4 plain numbers. Its words lie in the object of the larger one, with no box:
 
 ```
