@@ -301,7 +301,7 @@ sndl remove acme/csv --file count.sndl
 `sndl remove` takes the line of a package out of the `package.toml` of the working folder, under `[dependencies]` or `[dev-dependencies]`, and prints `removed` with its name. It finds the packages that are left and updates the lockfile.
 
 - It takes several names. Each must have a line, or nothing changes: the message names the lines the file has.
-- The comments above the line go with it. The rest of the file stays as it is, and so does a table that is left empty.
+- The comments directly above the line go with it. A comment above an empty line stays, since it is the title of a group. The rest of the file stays as it is, and so does a table that is left empty.
 - The lockfile loses the package, and each package that only it asked for. A package that another line or another member of the workspace still asks for stays.
 - A file that still imports the package is named on standard error, as `src/app/main.sndl:3`, and so is an entry of `[imports]`. The line is taken out all the same, and the next check says what is missing.
 - A line written as a table of its own, `[dependencies."acme/csv"]`, is not changed: the command says so, and the file is edited by hand.
