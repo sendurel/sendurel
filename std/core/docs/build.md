@@ -139,7 +139,7 @@ The compiler reads these marks. Each is an annotation of core.
 | `@when(c)` | A function, one in assembly too, a given, a test, a file | It is compiled only when `c` holds. A function of the same name with no `@when` is the default |
 | `@discardable` | A function, an operation | The result may be dropped |
 | `@inline`, `@noinline` | A function | It is always, or never, put in place of a call |
-| `@specialize` | A generic function | A call with known types takes a copy made for those types |
+| `@specialize` | A generic function, a generic given | A call with known types takes a copy made for those types |
 | `@total` | A function, an operation, a given | It must end, or it is an error |
 | `@multishot` | An operation | It may be resumed more than once |
 | `@pinned` | A type | Its values stay in the task that made them |
