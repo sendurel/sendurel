@@ -964,6 +964,7 @@ Each breaks one rule, which its text names.
 | T-565 | `array_let_write.sndl` | An array in a `let` is not replaced, and a list in one has no item written |
 | T-906 | `array_no_name_run_twice.sndl` | An array with no name yet is held where a `@multishot` operation runs |
 | T-563 | `array_no_zero.sndl` | A new array of items that have no zero |
+| T-2713 | `array_ptr_items.sndl` | An array or a slice of data with C's layout, of text or of a type variable has no address for C: its items do not lie in it as in C, and nor does a type variable say how wide an item behind a pointer is |
 | T-897 | `array_run_twice.sndl` | An array is held where a `@multishot` operation runs |
 | T-1016 | `array_write_two_branches.sndl` | Two branches of a par do not write items of one array |
 | T-1632 | `as_takes_twice.sndl` | The name of an `as` and the names in its pattern hold one value: it moves once |

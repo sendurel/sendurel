@@ -547,7 +547,7 @@ The page is that of the reference.
 | B46 | a call of a built-in type that builds no value | [Primitive types][prim] |
 | B47 | a function of C, or one that works on an address, with no `unsafe` | [FFI][ffi] |
 | B48 | a variadic argument that C does not take | [FFI][ffi] |
-| B49 | an item of a `Ptr` that has no size or layout in C | [FFI][ffi] |
+| B49 | an item of a `Ptr` that has no size or layout in C, or the address of an array whose items do not lie as in C | [FFI][ffi] |
 | B50 | a function given to C that is no `export "C"` function | [FFI][ffi] |
 | B51 | an in-out argument, or one for a slice that stores, with no `!`, or a `!` where nothing is passed in-out | [State and borrowing][bor] |
 | B52 | a written number that breaks the condition of its parameter | [Data and codata][data] |
