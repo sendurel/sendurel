@@ -407,6 +407,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-562 | `array_functions.sndl` | The functions of core on arrays and slices |
 | T-819 | `array_known_index.sndl` | An index written as a number, into an array whose type holds its size The item is read and stored the same, with or without a look at the size |
 | T-559 | `array_new.sndl` | A new array starts as zero, or as a fill `Array<T>(n)`, `Array<T>(n, fill: x)`, and a new array whose size is in its type |
+| T-3433 | `array_of_objects.sndl` | An array of texts, of records and of arrays: each item that is read or stored in a loop keeps its value |
 | T-561 | `array_places.sndl` | Writing the items of an array in place Through an in-out parameter, through a slice, and into an array inside an array |
 | T-560 | `array_small_items.sndl` | Arrays of small numbers, `Bool` and `Char` Native code holds these items packed, as C does, and reading one gives the value written |
 | T-030 | `arrays_slices.sndl` | A fixed array, a slice of it, and open-ended slices |
