@@ -113,16 +113,26 @@ Let `k` be `tally` stopped at its first `ask`, and `c` its copy. Answering 1 and
 
 - `k.copy()` borrows `k` and gives an owned continuation. So an object that holds a `Resume` can hand out a fresh copy at each observation and keep its own. `copy` is the one operation that takes a unique value by borrow and gives an owned one.
 
-**A jump between two continuations runs in constant space.** It is a goal for the version that builds `Resume` values, and is designed with them.
+**A jump between two continuations runs in constant space.** A clause takes the continuation of one side, and ends with `become` of a call that resumes the other.
 
 ```
-.swap(p, ys, that) =>
-  handle that.resume(next)
-    .swap(q, zs, k) => ...
+effect Turn =
+  .transfer(to: Side, n: Int): Msg
+
+fn run(body:
+    unique keep () -> Int needs Turn)
+    : Int =
+  handle body()
+    .transfer(to, n) =>
+      become run(() =>
+        to.resume(Msg(n, resume)))
 ```
 
-- A `handle` whose block is one `k.resume(v)`, in the last position of a clause of the same handler, replaces the installation of that clause and adds none.
-- `become k.resume(v)` ends the clause, and the answer of the continuation is the answer of the clause. No caller waits.
+- `become` in a clause ends the clause, the `handle` and the function around it. The new call of `run` takes their place, so one handler is installed at any time.
+- A block of a `handle` that is one call of a function value, as `body()`, is replaced by what it calls. When that ends with `to.resume(v)`, the block of `to` goes on as the block of the handle, and no frame waits for it.
+- Ten million jumps take the memory that a thousand take.
+- Without `become` the program gives the same answer. Each jump then leaves a call of `run` and its handler behind.
+- Blocks and control flow has the rule of `become` in a clause.
 
 **A kept continuation costs what its block uses.** While it waits it holds the frames of its block, from the operation up to the handler, and what they hold.
 
