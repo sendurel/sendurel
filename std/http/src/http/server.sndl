@@ -2,6 +2,7 @@
 // The right to answer web requests, and the
 // server of HTTP/1.1 over a listener.
 
+import std/io { IoError, Reader, Writer }
 import std/log
 import std/log { Log }
 import std/net as sockets
@@ -133,31 +134,14 @@ fn talk<..E>(c: PlainConn,
   let src = inbox(c)
   let m = limits.message
   loop
-    let bytes = timeout(limits.headTime) {
-      src.head(m.head)
-    }
-      on late =>
-        if src.waiting() > 0 then refuseWith(c, 408, "")
-        return
-      on end => return
-      on net(_) => return
-      on bad(f) => return refuse(c, f)
-    let head = readRequestHead(bytes, m)
-      on bad(f) => return refuse(c, f)
-    let asked = address(head)
-      on bad(f) => return refuse(c, f)
-    let f = framing(head)
-      on bad(x) => return refuse(c, x)
-    if f is Sized(n) and n > m.body then
-      return refuse(c, BodyTooLarge)
-    let expects = head.headers.all("Expect")
-    if not expects.isEmpty then
-      if expects.size != 1
-          or expects[0].lower != "100-continue" then
-        return refuseWith(c, 417, "")
-      if f != NoBody then
-        c.write(b"HTTP/1.1 100 Continue\r\n\r\n")
-          on net(_) => return
+    let q = nextAsked(c, src, limits, m.body)
+      on none => return
+    let head = q.head
+    let asked = q.target
+    let f = q.f
+    if q.expects then
+      c.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        on net(_) => return
     let body = timeout(limits.bodyTime) {
       readBody(&src, f, m)
     }
@@ -179,6 +163,54 @@ fn talk<..E>(c: PlainConn,
       on late => return
       on net(_) => return
     if not again then return
+
+// the first line and the headers of the next
+// request, with what they ask for
+data Asked = (head: RequestHead, target: Uri,
+              f: Framing, expects: Bool)
+
+// Reads the head of the next request. `none`
+// says that the connection is done: it closed,
+// or the request was refused, and answered so.
+fn nextAsked(c: PlainConn, src: Inbox,
+             limits: ServerLimits, most: Int): Asked
+    | none
+    needs Async =
+  let m = limits.message
+  let bytes = timeout(limits.headTime) {
+    src.head(m.head)
+  }
+    on late =>
+      if src.waiting() > 0 then refuseWith(c, 408, "")
+      exit none
+    on end => exit none
+    on net(_) => exit none
+    on bad(f) =>
+      refuse(c, f)
+      exit none
+  let head = readRequestHead(bytes, m)
+    on bad(f) =>
+      refuse(c, f)
+      exit none
+  let asked = address(head)
+    on bad(f) =>
+      refuse(c, f)
+      exit none
+  let f = framing(head)
+    on bad(x) =>
+      refuse(c, x)
+      exit none
+  if f is Sized(n) and n > most then
+    refuse(c, BodyTooLarge)
+    exit none
+  let expects = head.headers.all("Expect")
+  if not expects.isEmpty then
+    if expects.size != 1
+        or expects[0].lower != "100-continue" then
+      refuseWith(c, 417, "")
+      exit none
+  Asked(head, asked, f,
+    not expects.isEmpty and f != NoBody)
 
 fn answer<..E>(
     handler: keep (Request -> Response
@@ -275,6 +307,274 @@ fn refuseWith(c: PlainConn, status: Int,
   let a = response(status, what)
   c.write(answerBytes(a, false, false)) orelse ()
 
+// ---- bodies in pieces
+
+/// The way to answer one request with a body
+/// that is written in pieces.
+///
+/// `start` sends the status and the headers.
+/// With a `size` the body has exactly so many
+/// bytes, and without one it is sent in chunks,
+/// or until the connection closes for a client
+/// of HTTP/1.0. A request is answered once: a
+/// second `start` is a bug.
+pub codata Reply =
+  .start(status: Int, headers: Headers,
+         size: Option<Int> = None): Outgoing
+      | net: NetError
+
+/// The body of an answer on its way.
+///
+/// `writer()` takes the pieces, and `done` ends
+/// the body. An `Outgoing` that is left without
+/// `done`, by an exit, a bug or a cancel, breaks
+/// the connection off, so the client sees that
+/// the body was cut.
+@finish
+pub resource codata Outgoing =
+  .writer(): Writer
+  .finish() | net: NetError
+  .close()
+
+/// Ends the body of an answer.
+///
+/// @param(o) The body on its way.
+/// @exit(net) The client is gone, or the body
+///   was shorter than its `size`.
+pub fn done(o: Outgoing) | net: NetError =
+  use x = o
+  x.finish()
+  x.close()
+
+/// Answers with a whole answer where a handler
+/// has a `Reply`.
+///
+/// @param(to) The way to answer.
+/// @param(r) The answer.
+/// @exit(net) The client is gone.
+pub fn reply(to: Reply, r: Response)
+    | net: NetError =
+  use o = to.start(r.status, r.headers, Some(r.body.size))
+  o.writer().write(r.body)
+    on io(_) => exit net(Closed)
+  o.done()
+
+/// Serves the requests of a listener with a
+/// handler that reads the body of a request in
+/// pieces and writes the body of its answer in
+/// pieces.
+///
+/// The handler gets the request with an empty
+/// `body`, a reader of the body, and the way to
+/// answer. It answers with `start` on the
+/// `Reply`, with `reply`, or by the exit
+/// `refuse`. When it ends without an answer, or
+/// has a bug before one, the answer is 500.
+///
+/// `100 Continue` is sent when the handler first
+/// reads, so a handler that refuses by the
+/// headers never gets the body. The size of a
+/// body is not limited: the handler counts. Each
+/// read and each write may take `bodyTime`. A
+/// connection whose request was not read to its
+/// end is closed after the answer.
+///
+/// Everything else is as `serve` has it.
+///
+/// @param(E) What the handler needs.
+/// @param(l) The listener.
+/// @param(handler) Answers one request.
+/// @param(limits) What the server allows.
+/// @exit(net) Why the listener failed.
+/// @needs(Async) Runs the tasks and counts the
+///   time.
+/// @needs(Log) Logs the bug of a handler.
+pub fn servePieces<..E>(l: &Listener,
+                        handler: keep ((Request, Reader, Reply) -> ()
+                          | refuse: Response
+                          needs ..E),
+                        limits: ServerLimits = defaultServerLimits)
+    | net: NetError
+    needs Async, Log, ..E =
+  sockets.serve(l,
+    conn => talkPiecesTo(conn, handler, limits),
+    limits.most)
+
+fn talkPiecesTo<..E>(conn: Conn,
+                     handler: keep ((Request, Reader, Reply) -> ()
+                       | refuse: Response
+                       needs ..E),
+                     limits: ServerLimits)
+    needs Async, Log, ..E =
+  use c = conn
+  talkPieces(c.plain(), handler, limits)
+
+fn talkPieces<..E>(c: PlainConn,
+                   handler: keep ((Request, Reader, Reply) -> ()
+                     | refuse: Response
+                     needs ..E),
+                   limits: ServerLimits)
+    needs Async, Log, ..E =
+  let src = inbox(c)
+  loop
+    let q = nextAsked(c, src, limits, endless)
+      on none => return
+    let head = q.head
+    let body = bodyOf(src, q.f,
+      limits.message with (body: endless))
+    // 0 no answer yet, 1 on its way, 2 whole,
+    // 3 cut
+    let state: Shared<Int> = Shared(0)
+    let stays: Shared<Bool> = Shared(false)
+    let again = head.version == Http11
+      and not closes(head.headers)
+    let req = Request(head.method, q.target,
+      head.headers, b"")
+    let refused = answerPieces(handler, req,
+      requestReader(c, body, q.expects, state,
+        limits.bodyTime),
+      replyOn(c, head, again, state, stays,
+        limits.bodyTime))
+    match state.value
+      0 =>
+        let a = refused.get orelse response(500)
+        let keeps = again and body.ended()
+          and not closes(a.headers)
+        timeout(limits.bodyTime) {
+          c.write(answerBytes(a, head.method == Head,
+            keeps))
+        }
+          on late => return
+          on net(_) => return
+        if not keeps then return
+      2 =>
+        if not stays.value or not body.ended() then
+          return
+      _ => return
+
+fn answerPieces<..E>(
+    handler: keep ((Request, Reader, Reply) -> ()
+      | refuse: Response
+      needs ..E),
+    req: Request, body: Reader, to: Reply)
+    : Option<Response> needs Log, ..E =
+  supervise
+    on bug(b) =>
+      log.error("a handler has a bug: {b.message}")
+      None
+    handled(handler, req, body, to)
+
+fn handled<..E>(
+    handler: keep ((Request, Reader, Reply) -> ()
+      | refuse: Response
+      needs ..E),
+    req: Request, body: Reader, to: Reply)
+    : Option<Response> needs ..E =
+  handler(req, body, to)
+    on refuse(r) => return Some(r)
+  None
+
+// The body of a request for a handler. The
+// first read says `100 Continue` to a client
+// that waits for it.
+fn requestReader(c: PlainConn, b: Body,
+                 expects: Bool, state: Shared<Int>,
+                 wait: Duration): Reader
+    needs Async =
+  let told: Shared<Bool> = Shared(not expects)
+  .read(max) =>
+    if not told.exchange(true) then
+      if state.value != 0 then exit io(IoError.Invalid(
+        "the answer began before the body was asked for"))
+      c.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        on net(e) => exit io(ioOfNet(e))
+    timeout(wait) {
+      b.read(max)
+    }
+      on late => exit io(IoError.Other(0,
+        "the body came too slowly"))
+      on net(e) => exit io(ioOfNet(e))
+      on bad(x) => exit io(IoError.Invalid(x.describe))
+
+fn replyOn(c: PlainConn, head: RequestHead,
+           again: Bool, state: Shared<Int>,
+           stays: Shared<Bool>, wait: Duration): Reply
+    needs Async =
+  .start(status, headers, size) =>
+    if state.value != 0 then
+      bug("a request is answered twice")
+    let code = if status < 200 or status > 599
+      then 500 else status
+    let bare = code == 204 or code == 304
+    let quiet = bare or head.method == Head
+    let chunks = size is None
+      and head.version == Http11 and not bare
+    let keeps = again and not closes(headers)
+      and (bare or chunks or size is Some(_))
+    var items = withoutAll(headers, serverHeaders).items
+    if not bare then
+      match size
+        Some(n) =>
+          items .= push(("Content-Length", "{n}"))
+        None =>
+          if chunks then items .= push(
+            ("Transfer-Encoding", "chunked"))
+    if not keeps then
+      items .= push(("Connection", "close"))
+    let _ = stays.exchange(keeps)
+    let _ = state.exchange(1)
+    timeout(wait) {
+      c.write(responseBytes(code, Headers(items), b""))
+    }
+      on late =>
+        let _ = state.exchange(3)
+        exit net(TimedOut)
+      on net(e) =>
+        let _ = state.exchange(3)
+        exit net(e)
+    outgoing(c, state, quiet, chunks, size, wait)
+
+fn outgoing(c: PlainConn, state: Shared<Int>,
+            quiet: Bool, chunks: Bool,
+            size: Option<Int>, wait: Duration)
+    : Outgoing needs Async =
+  let count: Shared<Int> = Shared(0)
+  .writer() =>
+    replyWriter(c, quiet, chunks, size, count, wait)
+  .finish() =>
+    if size is Some(n) and count.value != n
+        and not (quiet and count.value == 0) then
+      exit net(Protocol(
+        "the body has {count.value} of {n} bytes"))
+    if chunks and not quiet then
+      timeout(wait) {
+        c.write(lastChunk)
+      }
+        on late => exit net(TimedOut)
+    let _ = state.exchange(2)
+  .close() =>
+    if state.value == 1 then
+      let _ = state.exchange(3)
+
+fn replyWriter(c: PlainConn, quiet: Bool,
+               chunks: Bool, size: Option<Int>,
+               count: Shared<Int>, wait: Duration)
+    : Writer needs Async =
+  .write(data) =>
+    if data.size == 0 then return
+    if size is Some(n)
+        and count.value + data.size > n then
+      bug("a body of {n} bytes gets more")
+    count.update(k => k + data.size)
+    if quiet then return
+    timeout(wait) {
+      c.write(if chunks then chunk(data) else data)
+    }
+      on late => exit io(IoError.Other(0,
+        "the client reads too slowly"))
+      on net(e) => exit io(ioOfNet(e))
+  .flush() => ()
+
 // ---- both ends in memory
 
 /// The two rights of HTTP over a network in
@@ -309,6 +609,7 @@ fn overMemory(c: Connect): Http needs Clock =
     let plan = planOf(cfg, req)
     exchange(none, cfg, plan, req, most)
       on stale => exit net(Closed)
+  .begin(req, size) => sending(none, cfg, req, size)
 
 fn serverOver(l: Listen): HttpServer =
   with Listen = l
