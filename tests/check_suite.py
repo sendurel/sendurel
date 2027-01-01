@@ -220,6 +220,16 @@ def kept_text(target, files):
     return out
 
 
+def left_out(name):
+    # the package of a file whose package is no target
+    # here, since its library is not built: its lines
+    # are kept under the package, as a target's are
+    m = re.match(r"(std|ext)/[a-z0-9-]+(?=/)", name)
+    if m and os.path.isfile(m.group(0) + "/package.toml"):
+        return m.group(0)
+    return name
+
+
 def read_kept(path, all_targets):
     # target -> its lines
     out = {}
@@ -236,7 +246,7 @@ def read_kept(path, all_targets):
                 cur = max((t for t in names
                            if name == t
                            or name.startswith((t + "/", t + ","))),
-                          key=len, default=name)
+                          key=len, default=left_out(name))
             out[cur] = out.get(cur, "") + line
     return out
 
