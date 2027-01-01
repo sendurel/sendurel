@@ -33,6 +33,7 @@ Four blocks of `samples/effects`, all for one limit. The interpreter passes them
 - Forty-three blocks of `std/os` that start another program, give it limits, read a signal or ask for the program's own file. The interpreter has no such calls, so they are not built. Compiled they pass.
 - "one mark covers the arguments" of `lang/tests/primitives/unsafe_operand`. It calls a function of C, which only compiled code does.
 - Eighteen blocks of `std/net` that open a socket of the system, in `tcp`, `udp` and `local`. A socket is a function of C, which only compiled code calls. The network in memory runs on the interpreter.
+- Three blocks of `std/http`, in `sockets`, for the same reason. The client and the server over the network in memory run on the interpreter.
 - Two blocks of `core` on `sameObject`: "a value is one object with itself" and "the two branches of a doubled tree are one object". The interpreter does not keep one object for each value.
 
 The suite leaves the packages of the compiler and the tool out for the interpreter, because one of them takes over ten minutes there. They run compiled.
