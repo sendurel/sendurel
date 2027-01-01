@@ -24,6 +24,7 @@
 #   ext/          the extended packages, when the tree has any
 #   runtime/      what each program links
 #   vendor/musl/  musl for both processors
+#   vendor/windows/  the names of the DLLs
 #   ready-built/  objects of the library and the
 #                 runtime, for this target
 #   LICENSE, LICENSE-docs, THIRD-PARTY-NOTICES,

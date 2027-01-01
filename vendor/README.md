@@ -1,6 +1,6 @@
 # vendor
 
-Files of other projects that the repository carries, each at a pinned version, so a link for Linux or Windows needs nothing installed. The toolchain carries them too, and a build takes those of the toolchain first.
+What a link takes besides the objects: files of other projects, each at a pinned version, and a list of names. The repository carries them, so a link for Linux or Windows needs nothing installed. The toolchain carries them too, and a build takes those of the toolchain first.
 
 | Folder | What | Version | License |
 | --- | --- | --- | --- |
@@ -17,12 +17,17 @@ Files of other projects that the repository carries, each at a pinned version, s
 - `musl/<arch>/BUILT` has the compiler that built the files and the sha256 of each.
 - The license of the project: `musl/COPYRIGHT`.
 
+## windows
+
+`windows/names.txt` is no file of another project. It lists the names that the DLLs of Windows give, as Windows Server 2025 has them, a name on each line. `sndl.link` looks up there which DLL has a function that a static library calls. It is a file and not a part of the tool, so the tool holds no names of functions that it does not call. To add a name, write it below its DLL.
+
 ## Size
 
 | Part | In the folder | In a clone |
 | --- | --- | --- |
 | musl for one processor | 2.7 MB | about 1 MB |
 | compiler-rt | 130 KB | about 40 KB |
+| `windows/names.txt` | 250 KB | about 80 KB |
 
 ## Moving a pin
 

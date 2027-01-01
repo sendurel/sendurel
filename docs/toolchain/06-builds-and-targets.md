@@ -253,12 +253,13 @@ With a musl target, a build on the system makes a program with no C library insi
 
 A single file that unpacks its shared libraries at first start is not offered.
 
-**Cross-compiling needs only a target setting.** The toolchain carries what each target needs as data: musl built for each Linux target, and the list of glibc's names. A call into a Windows system DLL needs only the names in its `extern` declaration, and a shared library of another system only the file's name in its package. One case does not cross: a `.lib` built with Microsoft's compiler that wants Microsoft's static runtime links only on Windows.
+**Cross-compiling needs only a target setting.** The toolchain carries what each target needs as data: musl built for each Linux target, the list of glibc's names, and the names that each DLL of Windows gives. A call into a Windows system DLL needs only the names in its `extern` declaration, and a shared library of another system only the file's name in its package. One case does not cross: a `.lib` built with Microsoft's compiler that wants Microsoft's static runtime links only on Windows.
 
 **The linker.** The toolchain has a linker of its own, written in Sendurel. It links every target, and signs a program for macOS itself.
 
 - The variable `SNDL_LINKER=lld` makes LLVM's lld link in its place.
 - lld is the program `SNDL_LLD` names, or `ld.lld`, `lld-link` or `ld64.lld` on the path.
 - musl for a static Linux program is carried under `vendor/`. `SNDL_MUSL` names another folder of it.
+- The names that the DLLs of Windows give are in `vendor/windows/names.txt`, a text file. The linker reads it when a static library goes into a program for Windows, to find the DLL of each function that the library calls.
 
 **macOS.** A program for macOS is linked by the tool and signed ad hoc, with the hardened runtime. It runs on the Mac that built it and on others, but it carries no name of a developer.

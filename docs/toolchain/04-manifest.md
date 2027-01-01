@@ -499,7 +499,7 @@ needs = ["Security.framework",
 ```
 
 - **On Linux** an entry is the name the loader looks for. A program for glibc names them. With musl the list is not read: the C library is inside the program, or is the one file of the machine's musl.
-- **On Windows** an entry is one of the DLLs that every Windows has, by its name without `.dll`. The linker knows the names that each gives. A function of the C library needs no entry. A function of a DLL that the list lacks is an error of the build, which names the DLL.
+- **On Windows** an entry is one of the DLLs that every Windows has, by its name without `.dll`. The toolchain has a list of the names that each gives, `vendor/windows/names.txt`. A function of the C library needs no entry. A function of a DLL that the list lacks is an error of the build, which names the DLL.
 - **On macOS** an entry is a full path, or the name of a framework of the system, as `Security.framework`. The program loads each, and a name is looked for in all of them when the program starts.
 - A self-contained build takes only what is a part of the system: the files of glibc itself, a DLL of Windows, a path under `/usr/lib/` or `/System/` of macOS. Another one needs `link = "system"`.
 
