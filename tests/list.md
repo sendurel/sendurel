@@ -426,6 +426,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-284 | `float_bits.sndl` | The bits of a float, a float as text with digits, `isInfinite` |
 | T-974 | `float_edges.sndl` | Floats at the edges: F32 literals, `%`, truncate, and the digits of texts |
 | T-1267 | `float_keys.sndl` | Floats as keys, in a set and in a derived order |
+| T-3432 | `float_order.sndl` | Each comparison of two floats, as a value and as a condition, with both zeros, the infinities and NaN, which stands first |
 | T-484 | `generic_literals.sndl` | A number literal in generic code takes the type of the caller |
 | T-016 | `int_literals.sndl` | Decimal, hexadecimal, binary and octal forms of one value |
 | T-017 | `int_overflow.sndl` | Adding past the range is a bug |
