@@ -761,7 +761,7 @@ mkdir -p $D/own
 cat > $D/own/own.sndl <<'X'
 import std/test { timeLimit }
 
-@timeLimit(1)
+@timeLimit(seconds: 1)
 test "loops" {
   var n = 0
   while true
@@ -778,6 +778,10 @@ pass       after
 tests: 2 blocks, 1 passed, 1 failed, 0 not built, \
 0 skipped, 0 failed as expected
 exit 1" "$(cat $D/log; echo "exit $code")"
+sed -i 's/seconds: 1/1/' own.sndl
+run test own.sndl
+grep -q 'is written `@timeLimit(seconds: 5)`' $D/log
+expect "a bare number is refused" "0 1" "$? $code"
 # a seed whose values failed is tried again
 mkdir -p $D/seed
 cat > $D/seed/seed.sndl <<'X'
