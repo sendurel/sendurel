@@ -457,6 +457,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-251 | `defer_order.sndl` | `defer` with `use`: the order of cleanup on a return, an exit and a bug |
 | T-1702 | `each_gives.sndl` | `Each` gives its items away, and takes the value that is walked |
 | T-1610 | `finish.sndl` | A value of a type marked `@finish` is finished by a function that takes it over, and closed on an exit, a bug and a cancel |
+| T-1623 | `finished_branch.sndl` | The resource of a branch that is over is closed when another branch of the `par` leaves, and when it loses a `race` |
 | T-1609 | `generic_close.sndl` | A generic function closes what a value of its type variable holds, whatever the type is |
 | T-079 | `in_out.sndl` | Pop through an in-out argument and through a dot call |
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
