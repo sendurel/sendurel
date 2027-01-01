@@ -104,6 +104,8 @@ place of `SNDL_`, and that name wins.
 | Variable | Meaning |
 | --- | --- |
 | `SNDL_STACK_MB` | megabytes of stack per thread; wins over `maxStack` |
+| `SNDL_PARK_MB` | megabytes that continuations may hold while they wait in place, 16 when not set |
+| `SNDL_PARK` | `1`: each continuation is put away as soon as it waits, for tests |
 | `SNDL_CPU` | `plain`: no routines by processor instructions |
 | `SNDL_HASH_SEED` | a number that fixes the hash key |
 | `SNDL_CGROUP` | folder read as the root of the Linux limit files, for tests |
@@ -274,6 +276,16 @@ handler that may wait, has a chain of its
 own, given back at its end. Up to 32 segments
 of the least size are kept for the next chain
 (`freeSegments`).
+
+A kept continuation waits on the segment of its
+block. When those that wait hold more than 16 MB,
+or `SNDL_PARK_MB`, the older half is put away
+(`putAway` of `cont.sndl`): the bytes of each stack
+go to the heap, and the pages go back to the system,
+which keeps their addresses. A use of the
+continuation brings them back. The segments that
+were put away do not count towards the bound. Not
+on Windows.
 
 Below a segment's limit is a margin for the
 routines and for C: 16 KB on Linux and macOS,
