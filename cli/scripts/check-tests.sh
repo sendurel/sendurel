@@ -830,6 +830,24 @@ cd $D/mark || exit 1
 SNDL_TEST_RESUME="1 0 0 0 0 0 0" run test mark.sndl
 grep -q '^tests: 2 blocks, 1 passed, 1 failed' $D/log
 expect "a printed mark restarts nothing" "0 1" "$? $code"
+# the text of a failed assert ends with its
+# condition, also when a `"""` text is in it
+mkdir -p $D/long
+cat > $D/long/long.sndl <<'X'
+test "a long text" {
+  let s = "x"
+  assert s.startsWith("""
+    one (
+    """)
+  print("after")
+}
+X
+cd $D/long || exit 1
+run test long.sndl
+grep -c 'print\|after' $D/log > $D/n
+expect "a failed assert ends where its condition does" 0 "$(cat $D/n)"
+grep -q 'assert failed: s.startsWith(""" one ( """)' $D/log
+expect "and has the lines of its text" 0 $?
 cd /
 rm -rf $D
 exit $bad
