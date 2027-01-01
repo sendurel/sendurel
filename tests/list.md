@@ -179,6 +179,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-720 | `call_arms.sndl` | A call as data in the arms of a match: with a guard, a name for the whole, a further alternative and `::`; and an exit list that ends in `..` before `needs` |
 | T-289 | `call_as_data.sndl` | `.load(42)` is the data form of an operation, also after an operator |
 | T-3010 | `call_clause.sndl` | The clause `call(c: Call<E>)` of a `handle` takes each operation of an effect that has no clause of its own, and `c.pass()` makes the call again around the `handle` |
+| T-3018 | `call_set.sndl` | The clause `call(c: Call<..R>)` of a `handle` takes each call of each effect of a rest, with the given `Effect<..R>`: `c.text`, `c.pass()`, a rest passed on, a named effect beside the rest, a default provider, a kept call |
 | T-731 | `clause_bug_paths.sndl` | A bug of a clause leaves by the handler from wherever it is raised: catchers of the block are passed, catchers of the clause are not |
 | T-884 | `clause_cleanup_after_rest.sndl` | A `defer` or a `use` of a clause that ends with `resume` runs when the rest of the block is over |
 | T-630 | `clause_leaves.sndl` | A clause of a `handle` that may leave by an exit, a `return` or the exit of a call before the `resume` it ends with |
@@ -1078,6 +1079,12 @@ Each breaks one rule, which its text names.
 | T-1158 | `call_not_imported/` | A function of another module is imported before a dot call |
 | T-1159 | `call_private/` | A private function is not found through the type from outside |
 | T-1431 | `call_same_place.sndl` | A lambda or a local function of a call does not use the place that the call holds, a part of it or what holds it |
+| T-3020 | `call_set_beside.sndl` | A clause for one operation beside the clause `call` for a rest |
+| T-3019 | `call_set_no_given.sndl` | The clause `call` for a rest in a function that does not write `needs Effect<..R>` |
+| T-3024 | `call_set_pass_rest.sndl` | `c.pass()` of a call of a rest in a public function that does not write `needs ..R` |
+| T-3021 | `call_set_reply.sndl` | The clause `call` for a rest resumes with the answer of one effect |
+| T-3022 | `call_set_unique.sndl` | A rest whose calls are taken as values is filled with an effect that has an operation with a unique value |
+| T-3023 | `call_set_variable.sndl` | A call of a set of effects given for the type variable of a function, which stands for one effect |
 | T-944 | `capture_case_missing.sndl` | A `match` of a captured value has no arm for an exit |
 | T-1160 | `captured_case_built.sndl` | A case of a captured value is not built by hand |
 | T-1161 | `case_name_small.sndl` | A case whose name starts with a small letter |

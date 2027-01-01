@@ -395,6 +395,7 @@ match c
 
 - A call compares with `==`, hashes and shows when its arguments do.
 - In generic code, where `E` is a type variable, a `Call<E>` is passed, stored, compared by `isOf`, written by `text` and forwarded by `send`.
+- `Call<..R>` is a call of one of the effects of a rest. It is passed, stored, written by `text` and made again by `pass`, with the given `Effect<..R>`. Handlers and generators has the clause that makes one.
 
 **What the function may do.**
 
