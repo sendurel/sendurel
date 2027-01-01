@@ -162,6 +162,7 @@ pub resource codata File =
   .writeAt(offset: NonNegInt, data: Bytes)
       | io: IoError
   .size(): Int | io: IoError
+  .setSize(size: NonNegInt) | io: IoError
   .close()
 
 pub data FileInfo =
@@ -184,6 +185,7 @@ pub data FileKind =
 - `writeAt` is for a file that was made, or opened with `modify`. On a file from `open` or from `append` it is a `bug`: a file that appends writes at its end only.
 - A file from `modify` is read and written at offsets only. Its `reader()` and `writer()` are a `bug`.
 - `size()` is the size of the file in bytes.
+- `setSize(size)` cuts the file to `size` bytes, or lengthens it with zeros. It moves no reader and no writer: a writer that stood past the new end leaves zeros before what it writes next. It is for the same files as `writeAt`, and a `bug` on the others. A negative `size` is a `bug`.
 - `size` of a `FileInfo` is in bytes. `info` follows a link and describes what it points to.
 
 ```
