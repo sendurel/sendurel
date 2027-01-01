@@ -31,6 +31,8 @@ sndl add <group/name> --allow <effect,...>
 sndl add ... --file <file>
 sndl remove <group/name>... [--file <file>]
 sndl expand [input] [--target <name>]
+sndl doc [--open | --json | --check] [input]
+sndl doc <group/name>
 sndl pack [folder]
 sndl clean [input]
 sndl config [key]
@@ -58,6 +60,7 @@ sndl help
 - `fmt` puts source files in the one layout and prints the names of those it changed. With `--check` it changes nothing, and exits with 1 when a file would change. An input is a folder, with every file under it, or a file.
 - `add` writes a dependency into `package.toml` of the working folder. It finds the package first, and writes nothing when that fails. `--allow` and `--grant` name what the package may do, `--version` the versions the line takes, and `--dev` writes it under `[dev-dependencies]`. The options are on the Tooling page, under "Adding a dependency".
 - `expand` prints the source that the blocks of `include` give, as `<path>#included`. It checks nothing and writes no file.
+- `doc` writes the pages of a package under `out/doc/<group>/<name>/`, with `--json` prints the model of its declarations, and with `--check` checks the links and runs the examples. A word that is no folder names a dependency. It checks the declarations and no body (`build.declaredUnit`); the library `compiler/doc` makes the model and the pages, and `src/cli/doc.sndl` has the command. [Documentation](../docs/toolchain/10-documentation.md) has the rules.
 - `remove` takes the line of a dependency out of `package.toml` of the working folder, and brings the lockfile in step. It takes several names, and changes nothing when one has no line. A file that still imports the package is named. The rules are on the Tooling page, under "Removing a dependency", and `src/cli/remove.sndl` has the code.
 - `pack` writes the archive of a package to `out/pack/<group>.<name>-<version>.sndlib` and prints its hash. The Packages page has what it holds, under "Published form".
 - `clean` removes `out/`. Of a folder that `SNDL_OUT` names it removes only what the tool makes, `bin`, `debug`, `pack`, `test` and `received`, and the folder itself when nothing else is in it.
@@ -140,6 +143,8 @@ cd sendurel-0.1.0
 `cli/scripts/check-eval.sh` checks `sndl eval` on small programs.
 
 `cli/scripts/check-examples.sh` checks the examples of doc comments that `sndl test` runs.
+
+`cli/scripts/check-doc.sh` checks `sndl doc` on the package under `compiler/doc/data/shop`: the model and the pages against the kept texts of `compiler/doc/data/kept`, the same bytes from two runs, the links, `--check` with a broken link and a failing example, the pages of a dependency, and the script of the search, when node is there. `--accept` writes the kept texts anew.
 
 `cli/scripts/check-modes.sh` checks the debug and the release build: where each writes, what `build.debug` says, and the signs of a debug program.
 
