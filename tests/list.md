@@ -416,6 +416,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-016 | `int_literals.sndl` | Decimal, hexadecimal, binary and octal forms of one value |
 | T-017 | `int_overflow.sndl` | Adding past the range is a bug |
 | T-1375 | `list_lends_slice.sndl` | A list lends as a slice that reads: the whole list and a part of it, with no copy, beside an array |
+| T-1735 | `list_store_in_place.sndl` | A store into an item of a list, and a push, in a list with one holder and with more, past its room and out of its range |
 | T-1727 | `list_storing_slice.sndl` | A list lends as a slice that stores: the stores change the list of the place, and no other name of the list sees them |
 | T-1268 | `literal_beside.sndl` | A literal takes the type of what stands beside it |
 | T-900 | `literal_beside_two_givens.sndl` | A number literal beside an operator whose type has two givens A type that is multiplied by itself and by a number takes a literal as the number |
