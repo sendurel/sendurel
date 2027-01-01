@@ -17,8 +17,10 @@
 #                    then lack their library, and the
 #                    suite leaves their tests out.
 #                    A library that is there and is not
-#                    the published one stays, with a
-#                    warning: it was built here.
+#                    the published one is replaced by
+#                    it. Where none is fetched it
+#                    stays, with a warning: it was
+#                    built here.
 #   strip <folder> <target>
 #                    in the staged copy of an archive,
 #                    removes each library that is not

@@ -49,7 +49,7 @@ This puts each library of the target in `ext/<name>/native/<target>/`, where a b
 
 - A fetched file with another sha256 than its row is removed, and the command fails. CI and the release script stop there.
 - When `set` is not the name that fits the source of the tree, or a row has `-`, that library is not fetched, and the command says so. In CI it is a warning on the run. The packages over it are then left out of the suite.
-- A library that is in the tree already and is not the published one stays, with a warning: it was built on the machine. An archive never carries it.
+- A library that is in the tree already and is not the published one is replaced by the published one. Where none is fetched, because the set does not fit or the row has `-`, it stays, with a warning: it was built on the machine. An archive never carries it.
 - `libraries.py check` fails in that case. The job of a release runs it, so the archive of a release lacks no library.
 
 Three places fetch:
@@ -66,13 +66,14 @@ Three places fetch:
 
 | Job | Rights | What |
 | --- | --- | --- |
-| `build` | Reads the repository | Builds each package for its targets with the compilers that the workflow pins, and hands the files over as an artifact |
+| `build` | Reads the repository | Builds each package for its targets, and hands the files over as an artifact |
 | `publish` | Writes releases | Takes the artifact and publishes the pre-release. It checks out nothing and runs no code of the tree |
 
 - A person starts it by hand, on `main`. No push and no pull request starts it, from a fork or from the repository.
 - Both jobs ask for the repository `sendurel/sendurel` and the branch `main`, so a run on another branch does nothing.
 - A run ends early when the set of its source is published already.
-- Each action is named by the hash of its commit, and the tools from PyPI by the sha256 of their files (`tools/ci/libraries-tools.txt`).
+- Each action is named by the hash of its commit, and the tools from PyPI by the sha256 of their files (`tools/ci/libraries-tools.txt`). Rust has its version (`tools/ci/libraries-rust.txt`).
+- The C compilers of Ubuntu's packages, `musl-gcc`, `gcc` and MinGW, which build `ext/libsqlite3` for four targets, have no version here: they are those of the machine's image, and they are not in the name of a set.
 - The source of the build's code runs in `build`, which cannot write. This includes the build scripts of the Rust crates.
 
 ## Changing pinned source
