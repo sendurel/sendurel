@@ -268,7 +268,7 @@ A lock of the system is taken on an open file, and holds between open files: of 
 - On Linux and macOS the lock holds among the programs that ask for it: a program that does not ask reads and writes the file all the same. On Windows the system also refuses the reads and writes of other open files while one holds the lock alone, and every write while it is shared, also of the file that holds it; they take `io` with `Other`.
 - `memoryFs` keeps locks between its open files. It does not wait: `lock` of a file whose lock is held takes `io` with `Other`.
 
-The two kinds are apart by what they are asked of. A lock of the system is asked of a `File`: `f.lock()`. A lock file is made at a `Path`: `lock(p)`.
+The two kinds are apart by their names and by what they are asked of. A lock of the system is asked of a `File`: `f.lock()`. A lock file is made at a `Path`: `lockFile(p)`. The older name of it, `lock(p)`, is obsolete: a call of it is reported with a warning that names `lockFile`.
 
 ## Lock files
 
@@ -277,12 +277,12 @@ pub resource codata LockFile =
   .path(): Path
   .close() needs Fs
 
-use l = lock(path("work.lock"))
+use l = lockFile(path("work.lock"))
   on taken => return
   on io(e) => exit io(e)
 ```
 
-`lock(p)` makes the file with `createNew`, so only one of two programs gets it, and `close` removes it. The system knows nothing of such a lock. A program that is killed leaves the file behind, which a lock of the system never does. A lock file works on every disk, also on one shared over a network, where a lock of the system may not.
+`lockFile(p)` makes the file with `createNew`, so only one of two programs gets it, and `close` removes it. The system knows nothing of such a lock. A program that is killed leaves the file behind, which a lock of the system never does. A lock file works on every disk, also on one shared over a network, where a lock of the system may not.
 
 ## Temporary files
 
