@@ -83,6 +83,28 @@ jobs.trySend(job)
   on closed => return stopping()
 ```
 
+## A channel as a reader and a writer
+
+```
+pub fn channelReader(c: Channel<Bytes>)
+    : Reader
+    needs Async
+pub fn channelWriter(c: Channel<Bytes>)
+    : Writer
+    needs Async
+```
+
+A pipe is a channel of chunks with a writer at one end and a reader at the other. The task that writes closes the channel when it is done, and the reader ends there. A write after that takes `io` with `Closed`.
+
+```
+let c = channel<Bytes>(4)
+par
+  _ = produce(c)
+  total = consume(c)
+```
+
+The capacity of the channel is how far the writer may run ahead.
+
 ## Work in the background and in parallel
 
 ```
