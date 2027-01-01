@@ -55,7 +55,11 @@ A list of records of 2, 3 or 4 plain numbers, as `List<(Int, Float)>`, may have 
 - The header of the list says which it is. Its case is 0 for one word an item, and 8, 9 or 10 for 2, 3 or 4 words in line. The type does not say it, so code that reads an item looks at the header.
 - A list is in line from its first item on, when code that knows the type makes it or pushes into it. Code of a type variable makes boxes. It reads an item in line as a box that is made for it.
 - A list that is joined to another takes the form of the first, unless the first is empty. A place in a list that is lent as one word turns the list into boxes.
-- A set and a map have their items in boxes, and so has an array.
+- A set and a map have their items in boxes.
+
+An array of such records is in line too, with the same cases in its header. Code that knows the type, and code of a type variable whose descriptor says it, makes it so. An array of a tuple or of a generic record that only code of a type variable made has boxes, so code that reads or stores an item looks at the header here as well.
+
+An array stays as it was made, because its slices read the same words. An item that is lent as one word, as `!a[i]` to a generic function, goes into a box for the call, and its words go back when the call ends, also by a bug or an exit.
 
 An `F32` in a word is its 32 bits, with zeros above them. Its arithmetic is that of single precision, with no step through a double.
 
