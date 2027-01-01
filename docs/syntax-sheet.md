@@ -1066,7 +1066,7 @@ extern "sysv64"
 @cpu(Crc32cNi)
 extern "sysv64"
   fn step(c: U32, w: U64): U32 =
-    asm(stepText())
+    asm(comptime { stepText() })
 
 let c2 = if cpu.has(Crc32cNi) then
     unsafe step(c, w)

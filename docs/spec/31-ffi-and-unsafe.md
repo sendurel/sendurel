@@ -432,7 +432,7 @@ let n = unsafe addOne(41)
 - `lib`, `late` and `blocking` do not stand on such a block, nor `@symbol` or `@inline` on the function.
 - **Only native code runs it.** The interpreter and compile time stop at the call with a bug that names the function. A default in Sendurel serves both, as [Builds and targets](../toolchain/06-builds-and-targets.md) shows.
 
-**The text** is any `Str` known at compile time: a literal, a call of a function that builds it, or `embed("sum.s")`. It has the syntax of Intel on x86-64 and that of ARM on ARM64.
+**The text** is a literal with no insertion, an `embed("sum.s")`, or a `comptime` block that gives a `Str`. Any other expression is a compile error. It has the syntax of Intel on x86-64 and that of ARM on ARM64.
 
 ```
 extern "sysv64"
@@ -450,6 +450,18 @@ extern "sysv64"
       2:
       ret
       """)
+```
+
+A function builds the text in a `comptime` block, so that the call shows when it runs:
+
+```
+fn steps(n: Int): Str =
+  "add rdi, 1\n".repeat(n)
+    + "mov rax, rdi\nret"
+
+extern "sysv64"
+  fn addFour(x: I64): I64 =
+    asm(comptime { steps(4) })
 ```
 
 - One instruction stands on a line, and `//` begins a comment.
