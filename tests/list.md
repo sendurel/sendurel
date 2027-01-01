@@ -445,6 +445,11 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-260 | `text_offsets.sndl` | Text sliced by byte offset, walked with `offsets`, and rebuilt from characters |
 | T-028 | `tuples.sndl` | Tuples built, destructured and compared |
 | T-1269 | `unsafe_operand.sndl` | `unsafe` is a name elsewhere, and one mark covers its operand |
+| T-3402 | `vector_floats.sndl` | Lanes of floats: arithmetic, NaN, rounding and conversions |
+| T-3403 | `vector_masks.sndl` | Masks: asked, joined, changed and stored |
+| T-3404 | `vector_memory.sndl` | Vectors read from and stored into containers, and the places that are a bug |
+| T-3405 | `vector_values.sndl` | Vectors as values: kept in data, lists, maps and functions, and in generic code |
+| T-3401 | `vector_whole_lanes.sndl` | Each operation on lanes of whole numbers against the same operation on each number, written by a script |
 | T-1731 | `view_types.sndl` | A data type that holds a slice is a view: a borrow of what the slice is made from |
 
 ### `resources`
@@ -1255,6 +1260,7 @@ Each breaks one rule, which its text names.
 | T-1706 | `map_gives_borrow.sndl` | `map` gives back the borrow of a unique object |
 | T-1705 | `map_takes_over.sndl` | A function that takes its argument over is given to `map`, which lends |
 | T-874 | `mark_as_not.sndl` | The mark `!` where no argument is passed in-out |
+| T-3417 | `mask_cast_size.sndl` | A mask cast to wider lanes |
 | T-228 | `match_missing_case.sndl` | A `match` that misses a case |
 | T-1626 | `match_takes_half.sndl` | An arm that takes one resource of a pattern takes them all, also where the value has a name of a `use` |
 | T-637 | `member_need_missing.sndl` | A clause cannot show a value of the member's own type variable without a need |
@@ -1498,6 +1504,19 @@ Each breaks one rule, which its text names.
 | T-547 | `value_unit_mismatch.sndl` | Meters and seconds in one sum |
 | T-550 | `value_wrong_type.sndl` | A value of another type than the parameter's |
 | T-241 | `var_after_keep.sndl` | A `var` used after it moved into a kept function |
+| T-3412 | `vector_call_size.sndl` | A call that makes a vector of five lanes |
+| T-3416 | `vector_cast_size.sndl` | A cast to lanes of another size |
+| T-3420 | `vector_half_of_16.sndl` | The half of a vector of 16 bytes |
+| T-3422 | `vector_ieee_whole.sndl` | An IEEE comparison of whole numbers |
+| T-3418 | `vector_lane_index.sndl` | A lane that the vector does not have |
+| T-3410 | `vector_lane_type.sndl` | A vector of texts |
+| T-3413 | `vector_literal_size.sndl` | A list of two numbers for four lanes |
+| T-3414 | `vector_literal_spread.sndl` | A spread in the literal of a vector |
+| T-3419 | `vector_load_list.sndl` | Narrow lanes from a list |
+| T-3423 | `vector_load_ptr.sndl` | `Simd.loadPtr` with no `unsafe` |
+| T-3421 | `vector_order.sndl` | `<` on two vectors |
+| T-3415 | `vector_plus_whole.sndl` | `+` on lanes of whole numbers |
+| T-3411 | `vector_size.sndl` | A vector of three lanes |
 | T-1732 | `view_kept.sndl` | A data type that holds a slice is stored, captured by a task, or outlives what it is made from |
 | T-1144 | `view_of_codata.sndl` | A view whose target is a codata type |
 | T-1235 | `view_with_effect.sndl` | A view that needs an effect |
