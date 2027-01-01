@@ -1,0 +1,273 @@
+// compiler/check/src/check/basm.sndl
+// An `asm(...)` inside a function: a block of assembly
+// with operands. Its text is known when the program is
+// compiled, as that of a whole function is. After the
+// text come the operands, each a call:
+//
+//   c: inout(reg, c)      a value in, a value out
+//   w: input(reg, w)      a value in
+//   output<U32>(eax)      a value out
+//   k: table(rounds)      the address of a constant
+//   n: number(16)         a number in the text
+//   options: [wipe]
+//
+// The first argument of an operand is a class, `reg`
+// or `vec`, or a register of the target. The checker
+// reads the form and the types. The registers, and
+// what the text does, are the assembler's, which
+// knows the target (asmblock.sndl of
+// compiler/machine).
+//
+// The checked tree has the form `asm`, whose parts
+// are the text, with the values of the tables and the
+// numbers behind it in a tuple, the operands as a
+// text, and the values that go in. The block gives
+// nothing, its one output, or a tuple of them.
+
+import sndl/source { Range }
+import sndl/syntax {
+  Arg, Block, Expr, ExprKind, Params, Stmt, StmtKind, TypeArg,
+}
+
+/// The words of an option of a block.
+pub let asmOptions: List<Str> = ["wipe"]
+
+// An operand as it is written: its word, its name,
+// the class or the register, the type in `<>` and the
+// value.
+data AsmOp = (word: Str, name: Str, place: Str, ty: Option<Ty>,
+              value: Option<Expr>, at: Int)
+
+/// Whether a call is an `asm(...)`.
+pub fn isAsmCall(callee: Expr, args: List<Arg>): Bool =
+  match callee.kind
+    EName(n) => n.text == "asm" and not args.isEmpty
+    _ => false
+
+/// Whether `asm` names nothing here: it is no reserved
+/// word, so a local, a value or a function of that
+/// name is what a call means.
+pub fn asmFree(bx: BX, ev: Env): Bool =
+  findLocal(ev, "asm") is None and valueEntry(bx, ev, "asm") < 0
+    and scopeFns(bx, ev, "asm").isEmpty
+
+/// B150: a block of assembly in a function.
+pub fn asmBlockB(bx: BX, ev: !Env, r: Range, args: List<Arg>,
+                 blocks: List<Expr>): CExpr =
+  let at = r.start
+  if ev.inUnsafe == 0 and not hasMsg(ev, at, "B47") then
+    bmsg(!ev, at, "B47", "a block of assembly runs what the compiler can't "
+      + "check: write `unsafe asm(...)`")
+  if not blocks.isEmpty then
+    bmsg(!ev, at, "B150", "an `asm(...)` takes no block")
+  var text: Option<Expr> = None
+  var ops: List<AsmOp> = []
+  var opts: List<Str> = []
+  for (i, a) in args.indexed
+    match a
+      Positional(v) =>
+        if i == 0 then
+          textFits(bx, !ev, v)
+          text = Some(v)
+        else if operandOf(bx, !ev, "", v) is Some(op) then ops .= push(op)
+      Named(nr, name, v) =>
+        if i == 0 then
+          bmsg(!ev, nr.start, "B150", "an `asm(...)` takes its text first")
+        else if name.text == "options" then optionsOf(!ev, v, !opts)
+        else if operandOf(bx, !ev, name.text, v) is Some(op) then
+          if ops.any(o => o.name == name.text) then
+            bmsg(!ev, nr.start, "B150", "two operands of the block have the "
+              + "name {q(name.text)}")
+          ops .= push(op)
+      Spread(sr, _) =>
+        bmsg(!ev, sr.start, "B150", "an `asm(...)` takes no `..`")
+  // the text, and behind it the values that are known
+  // when the program is compiled
+  var items: List<Expr> = []
+  if text is Some(t) then items .= push(t)
+  for o in ops
+    if o.word == "table" or o.word == "number" then
+      if o.value is Some(v) then items .= push(v)
+  let known = asmKnown(bx, !ev, r, items)
+  if items.size > 1 then constsFit(bx, !ev, ops, items, zonk(ev, known.ty))
+  // the values that go in, and the types that come out
+  var ins: List<CExpr> = []
+  var outs: List<Ty> = []
+  var spec: List<Str> = []
+  for o in ops
+    if o.word == "table" then spec .= push("t:{o.name}")
+    else if o.word == "number" then spec .= push("n:{o.name}")
+    else
+      var inTy = YHole
+      if o.value is Some(v) then
+        // a literal is of the type in `<>`, else an
+        // `Int` or a `Float`
+        let lit = v.kind is EInt(_) or v.kind is EFloat(_)
+        let c = exprB(bx, !ev, v,
+          if lit and o.ty is Some(t) then Checked(t) else Found)
+        if zonk(ev, c.ty) is YVar(n, _) then defaultNumber(bx, !ev, slotId(n))
+        inTy = zonk(ev, c.ty)
+        fitsBlock(bx, !ev, inTy, v.range.start, o)
+        ins .= push(c)
+      if o.word != "input" then
+        let t = o.ty.get orelse inTy
+        if o.ty is Some(_) then fitsBlock(bx, !ev, t, o.at, o)
+        outs .= push(t)
+      let w = if o.word == "input" then "i" else if o.word == "output" then "o"
+        else "io"
+      spec .= push("{w}:{o.name}:{o.place}")
+  for f in (if ev.entry >= 0 then cpuHeld(bx.db.entries[ev.entry].cpu) else [])
+    spec .= push("cpu:{f}")
+  for w in opts
+    spec .= push("opt:{w}")
+  let ty = if outs.isEmpty then YUnit else if outs.size == 1 then outs[0]
+    else YTuple(outs)
+  let told = node(r, bx.strTy, KText([spec.join(";")], [], [], []))
+  node(r, ty, KForm("asm", [known, told] + ins, []))
+
+// The text and the constants of a block as one value
+// that compile time gives: the text, or a tuple of it
+// and them.
+fn asmKnown(bx: BX, ev: !Env, r: Range, items: List<Expr>): CExpr =
+  if items.isEmpty then return node(r, bx.strTy, KText([""], [], [], []))
+  let one = items.size == 1
+  let e = if one then items[0] else Expr(r, ETuple(items))
+  let known = e.kind is EText(_, _) or e.kind is EComptime(_)
+  let st = Stmt(r, SExpr(e))
+  let whole = if known then e else Expr(r, EComptime(Expr(r,
+    EBraces(Params(r.start, []), false, Block(r, [st])))))
+  let m0 = ev.slots.size
+  let c = exprB(bx, !ev, whole, if one then Checked(bx.strTy) else Found)
+  endStmt(bx, !ev, m0, c.ty, r.start)
+  c
+
+// B150: a table is `Bytes` or a list of numbers, and a
+// number is an `Int`.
+fn constsFit(bx: BX, ev: !Env, ops: List<AsmOp>, items: List<Expr>, t: Ty) =
+  match t
+    YTuple(ts) =>
+      if ts.size != items.size then return
+      fitTo(bx, !ev, ts[0], bx.strTy, items[0].range.start)
+      var i = 1
+      for o in ops
+        if o.word != "table" and o.word != "number" or o.value is None then
+          continue
+        if i >= ts.size then return
+        if o.word == "number" then
+          fitTo(bx, !ev, ts[i], bx.intTy, items[i].range.start)
+        else if not isTable(bx.db, ts[i]) and not hasHole(ts[i]) then
+          bmsg(!ev, items[i].range.start, "B150", "a table is `Bytes` or a "
+            + "`List` of numbers, and this is {q(tyText(bx.db, ts[i], false))}")
+        i += 1
+    _ => ()
+
+// The words that make an operand.
+let operandWords: List<Str> = ["input", "output", "inout", "table", "number"]
+
+let operandText: Str = "an operand of a block is `input(reg, x)`, "
+  + "`inout(reg, x)`, `output<T>(reg)`, `table(t)` or `number(n)`"
+
+// An operand, read from the call that makes it.
+fn operandOf(bx: BX, ev: !Env, name: Str, e: Expr): Option<AsmOp> =
+  let at = e.range.start
+  let (callee, args) = match e.kind
+    ECall(c, xs, true, blocks) =>
+      if not blocks.isEmpty then
+        bmsg(!ev, at, "B150", operandText)
+        return None
+      (c, xs)
+    _ =>
+      bmsg(!ev, at, "B150", operandText)
+      return None
+  var ty: Option<Ty> = None
+  let word = match callee.kind
+    EName(n) => n.text
+    ETypeApp(n, targs, _) =>
+      for (k, a) in targs.indexed
+        match a
+          ArgType(t) => if k == 0 then ty = Some(resolveTy(bx, !ev, t))
+          _ => ()
+      if targs.size != 1 or ty is None then
+        bmsg(!ev, at, "B150", "an operand takes one type, as in "
+          + "`output<U32>(eax)`")
+      n.text
+    _ => ""
+  if not operandWords.has(word) then
+    bmsg(!ev, at, "B150", operandText)
+    return None
+  var vals: List<Expr> = []
+  for a in args
+    match a
+      Positional(v) => vals .= push(v)
+      _ =>
+        bmsg(!ev, at, "B150", "`{word}` takes its arguments by their place")
+        return None
+  if word == "table" or word == "number" then
+    if vals.size != 1 or ty is Some(_) then
+      bmsg(!ev, at, "B150", "`{word}` takes one value, as in "
+        + (if word == "table" then "`k: table(rounds)`"
+          else "`n: number(16)`"))
+      return None
+    if name == "" then
+      bmsg(!ev, at, "B150", "a `{word}` has a name that the text uses, as "
+        + "in `k: {word}(x)`")
+      return None
+    return Some(AsmOp(word, name, "", None, Some(vals[0]), at))
+  let want = if word == "output" then 1 else 2
+  if vals.size != want then
+    bmsg(!ev, at, "B150", "`{word}` takes "
+      + (if want == 1 then "a class or a register, as in `output<U32>(eax)`"
+        else "a class or a register and a value, as in `{word}(reg, x)`"))
+    return None
+  let place = match vals[0].kind
+    EName(n) => n.text
+    _ => ""
+  if place == "" then
+    bmsg(!ev, vals[0].range.start, "B150", "the first argument of `{word}` "
+      + "is `reg`, `vec` or a register of the processor")
+    return None
+  if (place == "reg" or place == "vec") and name == "" then
+    bmsg(!ev, at, "B150", "an operand in a register that the compiler "
+      + "chooses has a name that the text uses, as in "
+      + "`x: {word}({place}, ...)`")
+    return None
+  if word == "output" and ty is None then
+    bmsg(!ev, at, "B150", "an `output` says its type, as in "
+      + "`output<U32>({place})`")
+    return None
+  if word == "input" and ty is Some(_) then
+    bmsg(!ev, at, "B150", "an `input` has the type of its value, and takes "
+      + "none in `<>`")
+    return None
+  Some(AsmOp(word, name, place, ty, if want == 2 then Some(vals[1]) else None,
+    at))
+
+// B150: what a register holds: a number, a `Bool` or
+// a `Ptr<T>`.
+fn fitsBlock(bx: BX, ev: !Env, t: Ty, at: Int, o: AsmOp) =
+  if hasHole(t) or fitsC(bx.db, t) then return
+  match expand(bx.db, t)
+    YNamed(ref, _, _, _) =>
+      let e = bx.db.entries[ref]
+      if e.module == 0 and ["Bool", "Int", "Float", "Char"].has(e.name) then
+        return
+    _ => ()
+  bmsg(!ev, at, "B150", "an operand of a block is a number, a `Bool` or a "
+    + "`Ptr<T>`, in one register, and this is "
+    + "{q(tyText(bx.db, t, false))}")
+
+// The words in `options: [...]`.
+fn optionsOf(ev: !Env, e: Expr, out: !List<Str>) =
+  let items = match e.kind
+    EList(xs) => xs
+    _ =>
+      bmsg(!ev, e.range.start, "B150", "the options of a block are a list, "
+        + "as in `options: [wipe]`")
+      return
+  for x in items
+    let w = match x.kind
+      EName(n) => n.text
+      _ => ""
+    if not asmOptions.has(w) then
+      bmsg(!ev, x.range.start, "B150", "an option of a block is `wipe`")
+    else if not out.has(w) then out .= push(w)
