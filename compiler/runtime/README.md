@@ -51,6 +51,7 @@ All are in `src/runtime/`.
 | `host_windows.sndl` | the same on Windows |
 | `hostfs.sndl` | files and processes (not Windows) |
 | `hostfs_windows.sndl` | the same on Windows |
+| `image.sndl` | a value as bytes, as it lies in memory |
 | `input.sndl` | standard input and the output writers |
 | `interrupt.sndl` | Ctrl+C, the terminate signal, `quit` |
 | `io.sndl` | console, `bug`, arguments, test lines |

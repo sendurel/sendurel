@@ -132,7 +132,8 @@ pub data SurfaceFile =
   (path: Str, text: Str)
 
 pub data KeptSurface =
-  (texts: List<Str>, id: Str)
+  (texts: List<Str>, id: Str,
+   key: Str = "")
 
 pub fn moduleSurface(
     db: Db, m: Int): List<SurfaceFile>
@@ -202,6 +203,12 @@ check.checkLoaded(!db, StopAll)
   of each module that is not the unit's own, by the
   texts of its files, and gives `None` for one to
   read from its files.
+- `tables` keeps what the checker worked out of a
+  surface, as bytes by a key: core's part of the
+  table, and the trees of each other surface. `key`
+  of a `KeptSurface` names the surface there. With
+  none of it, or in a compiler that makes no such
+  bytes, the same is worked out each time.
 - A module read by its surface is marked `surface`
   in the table, `surfaceId` has the hash that `kept`
   gave with it, and `diskText` gives the text of a
@@ -209,6 +216,7 @@ check.checkLoaded(!db, StopAll)
   are not checked, and the lowering leaves the
   module out.
 - `readWhole` reads the files of a module after all.
+  Core's part of the table is then taken back.
 - `readSettled` reads a module of the unit itself by
   its surface, when the caller knows that a check of
   it gives no message. The module is then `settled`
@@ -247,7 +255,8 @@ The first letter of a file says its subject.
 | --- | --- |
 | `check`, `load`, `manifest`, `builtin` | the entry; the files of a unit; what it reads of `package.toml`; what the compiler declares for core |
 | `surface` | the surface of a module |
-| `ahead` | texts parsed on several threads |
+| `ready` | core's part of the table, worked out before the files of the unit are read |
+| `ahead` | texts parsed on several threads, and trees that are kept |
 | `include` | the text of an `include` as a file of its module, and the unit that runs the block |
 | `passes` | what a module passes on with `pub import`, and R116 |
 | `facts` | what X17 and X22 ask of the bodies of a module |
@@ -298,7 +307,10 @@ is.
 
 The loader reads the unit's files and follows
 their imports first, in this order: core, then
-each import, depth first.
+each import, depth first. Core's declarations and
+derives are worked out before the unit's files are
+read, when core is read by its surface
+(`ready.sndl`): they ask nothing of the unit.
 
 With `threads` of `loadUnit` above 1, several
 threads parse the files and check the bodies. Each
