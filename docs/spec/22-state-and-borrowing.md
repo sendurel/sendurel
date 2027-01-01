@@ -332,7 +332,7 @@ fn fresh(p: &Pair): &Counter =
   c   // error: `c` ends here
 ```
 
-A borrow fills no type variable: `List<&Counter>` is an error. There are two exceptions, which store nothing: the item of a generator that lends, `Yield<&Counter>`, and the item of an `Index`. A tuple holds no borrow either, but for the two slices of core's `split`. An alias does not hide a borrow: a name for `&Counter` or for a function type without `keep` counts as the type itself.
+A borrow fills no type variable: `List<&Counter>` is an error. There are two exceptions, which store nothing: the item of a generator that lends, `Yield<&Counter>`, and the item of an `Index`. A tuple holds no borrow either, but for the two slices of core's `split`, and a data type holds a slice only. An alias does not hide a borrow: a name for `&Counter` or for a function type without `keep` counts as the type itself.
 
 **Slices.** A slice is a borrowed view of part of an array: a pointer and a length, with no copy. It follows the borrowing rules, so it cannot be stored or outlive the call. There are two kinds. `&[T]` reads. `![T]` reads and stores.
 
@@ -440,6 +440,33 @@ print(act[0])
 s.act = other      // fine: `act` is done
 ```
 
+**A data type that holds a slice is a view.** It is a borrow itself, of what its slices are made from, as a type that holds a unique value is unique. So a column of a matrix is a type of a library.
+
+```
+data Matrix<T> =
+  (items: List<T>, rows: Int, cols: Int)
+
+data Column<T> =
+  (items: &[T], first: Int, step: Int,
+   size: Int)
+
+fn col<T>(m: &Matrix<T>, j: Int)
+    : Column<T> =
+  Column(&m.items, j, m.cols, m.rows)
+
+given<T> Index<Column<T>, Int => T> =
+  .index(c, i) => c.items[c.first + i * c.step]
+
+let c = m.col(1)   // `m` is lent
+print(c[0] + c[2])
+```
+
+- The type is written with no mark: a `Column<T>` is what `&Column<T>` would be. A message shows it with the `&`.
+- A view is made, gets a name with `let`, is passed on and is given back by the rules of a borrow. What it is made from is lent until its last use: under a `&[T]` it gets no store, and under a `![T]` the view has it alone.
+- A view is in no list and no other data type but a view. It fills no type variable, no kept function or task captures it, and a `var` does not name it. `given` of an interface may have it as its type, as `Index` above.
+- A view whose slices only read plain items may be passed twice in one call, as `dot(c, c)`.
+- `with` makes no new view of one, and nothing is derived for it. Its parts go into the constructor again.
+- A view that is to be kept holds the list or the array itself, and not a slice.
 
 **In-out arguments.** A parameter marked `!` is passed in and handed back. The call site repeats the mark, so a change to a variable is always visible where it happens.
 
