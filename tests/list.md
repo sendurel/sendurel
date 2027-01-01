@@ -1062,6 +1062,7 @@ Each breaks one rule, which its text names.
 | T-3013 | `call_clause_form.sndl` | The clause `call` of a `handle` with no effect in the type of its parameter |
 | T-3016 | `call_clause_no_provider.sndl` | `c.pass()` in the clause `call` of a `handle` makes the call again around it, where nothing provides the effect |
 | T-3015 | `call_clause_second.sndl` | A `handle` with two clauses `call` |
+| T-3017 | `call_clause_task.sndl` | An operation in a branch of `par`, in the block of a `handle` with the clause `call`: the handler stays in its task, as with a clause of the operation's own |
 | T-3012 | `call_clause_twice.sndl` | The clause `call` of a `handle` resumes its block twice |
 | T-3011 | `call_clause_unique.sndl` | The clause `call` of a `handle` would answer an operation that gives a resource: a `Call` holds plain values only |
 | T-3014 | `call_clause_variable.sndl` | The clause `call` of a `handle` for a type variable |
