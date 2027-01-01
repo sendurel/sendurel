@@ -8,7 +8,7 @@ interpreter, native code and a model of the lanes in Python must agree bit
 for bit, and a native program must leave no object behind.
 
   vectors.py [--seed N] [--count N] [--batch N] [--jobs N] [--show N]
-             [--quick] [--steps N] [--only OP,OP]
+             [--quick] [--steps N] [--only OP,OP] [--bytes N]
 """
 import argparse
 import math
@@ -223,13 +223,13 @@ def text_of(x, t):
 
 
 class Case:
-    def __init__(self, seed, steps, only):
+    def __init__(self, seed, steps, only, sizes):
         self.r = random.Random(seed)
-        self.seed, self.only = seed, only
+        self.seed, self.only, self.sizes = seed, only, sizes
         self.vals, self.lines, self.want, self.fns = [], [], [], []
         self.n = 0
         t = self.r.choice(list(TYPES))
-        self.start(t, self.r.choice([16, 16, 32, 64]))
+        self.start(t, self.r.choice(self.sizes))
         for _ in range(steps):
             self.step()
 
@@ -280,7 +280,6 @@ class Case:
         size, _, flt = TYPES[v.t]
         if flt:
             # the bits of a NaN are not fixed
-            u = 'U32' if size == 4 else 'U64'
             self.say('bare%s(%s)' % (v.t, '%s.toList' % v.name),
                      '[%s]' % ', '.join(
                          str(7 if x != x else bits_of(x, v.t))
@@ -341,7 +340,7 @@ class Case:
     def step(self):
         r = self.r
         if r.random() < .12:
-            self.start(r.choice(list(TYPES)), r.choice([16, 16, 32, 64]))
+            self.start(r.choice(list(TYPES)), r.choice(self.sizes))
             return
         a = r.choice(self.vals[-12:])
         ops = MASK_OPS if a.mask else OPS
@@ -757,8 +756,8 @@ def program(cases):
 
 
 def batch(job):
-    seeds, steps, only, native = job
-    cases = [Case(s, steps, only) for s in seeds]
+    seeds, steps, only, sizes, native = job
+    cases = [Case(s, steps, only, sizes) for s in seeds]
     bad = []
     with tempfile.TemporaryDirectory() as d:
         path, exe = d + '/vectors.sndl', d + '/vectors'
@@ -806,15 +805,17 @@ def main():
     p.add_argument('--quick', action='store_true',
                    help='only the interpreter')
     p.add_argument('--only', default='', help='these operations only')
+    p.add_argument('--bytes', type=int, help='vectors that start as large')
     p.add_argument('--show', type=int)
     a = p.parse_args()
     only = [x for x in a.only.split(',') if x]
+    sizes = [a.bytes] if a.bytes else [16, 16, 32, 64]
     if a.show is not None:
-        c = Case(a.show, a.steps, only)
+        c = Case(a.show, a.steps, only, sizes)
         print(program([c]) + ''.join('// %s\n' % x for x in c.want), end='')
         return
     seeds = list(range(a.seed, a.seed + a.count))
-    jobs = [(seeds[i:i + a.batch], a.steps, only, not a.quick)
+    jobs = [(seeds[i:i + a.batch], a.steps, only, sizes, not a.quick)
             for i in range(0, len(seeds), a.batch)]
     n = 0
     with ProcessPoolExecutor(a.jobs) as ex:
