@@ -107,7 +107,7 @@ cd sendurel-0.1.0
 
 ## Source
 
-`src/cli/` holds the commands. `src/settings/` reads and changes the settings, and `src/approve/` keeps the approved results of tests. `tests/settings.sndl` and `tests/approve.sndl` check them.
+`src/cli/` holds the commands. `src/cli/testparts.sndl` runs the blocks of a runner in several processes: its head says how. `SNDL_TEST_PAUSE` is the time in milliseconds after which a run counts as long, 200 when it is not set, for checks. `src/settings/` reads and changes the settings, and `src/approve/` keeps the approved results of tests. `tests/settings.sndl` and `tests/approve.sndl` check them.
 
 ## Checks
 
