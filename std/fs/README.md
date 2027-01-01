@@ -163,6 +163,10 @@ pub resource codata File =
       | io: IoError
   .size(): Int | io: IoError
   .setSize(size: NonNegInt) | io: IoError
+  .lock(shared: Bool = false) | io: IoError
+  .tryLock(shared: Bool = false): Bool
+      | io: IoError
+  .unlock()
   .close()
 
 pub data FileInfo =
@@ -235,6 +239,29 @@ for c in watch(path("src"))
 
 `watch` looks at the tree every `every` and gives what differs: the kind, the size and the time of each path. It does not ask the system to tell it, so a change that is undone between two looks is not seen. It does not return.
 
+## Locks
+
+```
+use f = modify(path("counter"))
+f.lock()
+let n = f.readAt(0, 8)
+f.writeAt(0, next(n))
+f.unlock()
+```
+
+A lock of the system is taken on an open file, and holds between open files: of one program or of several.
+
+- `lock()` waits until it has the lock. While it waits the other tasks run, and a cancel ends the wait.
+- `tryLock()` does not wait. It gives `true` when it has the lock.
+- With `shared: true` many files hold the lock at once. Without it one holds it alone, and no sharer beside it.
+- `unlock()` gives the lock back, and so does `close`. The system gives it back too when the program ends, however it ends.
+- A file holds one lock at most. Asking again while it holds one is a `bug`: `unlock` first. Between the two another file may take it.
+- Any file takes a lock, also one from `open`.
+- On Linux and macOS the lock holds among the programs that ask for it: a program that does not ask reads and writes the file all the same. On Windows the system also refuses the reads and writes of other open files while one holds the lock alone, and their writes while it is shared; they take `io` with `Other`.
+- `memoryFs` keeps locks between its open files. It does not wait: `lock` of a file whose lock is held takes `io` with `Other`.
+
+The two kinds are apart by what they are asked of. A lock of the system is asked of a `File`: `f.lock()`. A lock file is made at a `Path`: `lock(p)`.
+
 ## Lock files
 
 ```
@@ -247,7 +274,7 @@ use l = lock(path("work.lock"))
   on io(e) => exit io(e)
 ```
 
-`lock` makes the file with `createNew`, so only one of two programs gets it, and `close` removes it. The system does not enforce such a lock. A program that is killed leaves the file behind.
+`lock(p)` makes the file with `createNew`, so only one of two programs gets it, and `close` removes it. The system knows nothing of such a lock. A program that is killed leaves the file behind, which a lock of the system never does. A lock file works on every disk, also on one shared over a network, where a lock of the system may not.
 
 ## Temporary files
 
@@ -460,7 +487,7 @@ The exit `io` carries the `IoError` of `io`.
 
 - `readBytes`, `readText` and `copy` hold the whole file in memory. For a large file, use `io.copy` over `open` and `create`. Do not do that with two names of one file: `create` empties it.
 - There is no seeking: `readAt` and `writeAt` name the place each time.
-- There is no lock that the system enforces.
+- A lock of the system covers the whole file: there is none for a part of it.
 - `memoryFs` is for tests: `list` and `remove` look at every entry, so a tree of many thousand entries is slow.
 
 ## Prelude

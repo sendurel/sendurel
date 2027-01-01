@@ -357,7 +357,8 @@ a failure.
   gives only by a call, as the memory of the
   machine and the groups of the user.
 - Files: `makeHardLink`, `owner`, `setOwner`, `modify`,
-  `writeAt` and `setSize`.
+  `writeAt`, `setSize`, and `lock`, `tryLock` and
+  `unlock` of a file.
 - Memory: the address of an array, and a read or
   a write through a pointer.
 - `std/terminal` on the real screen.
