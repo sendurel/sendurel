@@ -180,7 +180,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-720 | `call_arms.sndl` | A call as data in the arms of a match: with a guard, a name for the whole, a further alternative and `::`; and an exit list that ends in `..` before `needs` |
 | T-289 | `call_as_data.sndl` | `.load(42)` is the data form of an operation, also after an operator |
 | T-3010 | `call_clause.sndl` | The clause `call(c: Call<E>)` of a `handle` takes each operation of an effect that has no clause of its own, and `c.pass()` makes the call again around the `handle` |
-| T-3018 | `call_set.sndl` | The clause `call(c: Call<..R>)` of a `handle` takes each call of each effect of a rest, with the given `Effect<..R>`: `c.text`, `c.pass()`, a rest passed on, a named effect beside the rest, a default provider, a kept call |
+| T-3018 | `call_set.sndl` | The clause `call(c: Call<..R>)` of a `handle` takes each call of each effect of a rest, with the given `Effect<..R>`: `c.text`, `c.pass()`, a rest passed on, a named effect beside the rest, a default provider, a kept call, an answer of another effect or of another rest |
 | T-731 | `clause_bug_paths.sndl` | A bug of a clause leaves by the handler from wherever it is raised: catchers of the block are passed, catchers of the clause are not |
 | T-884 | `clause_cleanup_after_rest.sndl` | A `defer` or a `use` of a clause that ends with `resume` runs when the rest of the block is over |
 | T-630 | `clause_leaves.sndl` | A clause of a `handle` that may leave by an exit, a `return` or the exit of a call before the `resume` it ends with |
