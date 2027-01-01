@@ -4,7 +4,7 @@
 
 import sndl/check
 import sndl/check {
-  CBlock, CClause, CExpr, CStmtKind, Ty,
+  CBlock, CClause, CExpr, CStmtKind, Ty, YRow,
 }
 
 // An object: its clauses, and what it delegates to.
@@ -15,11 +15,11 @@ fn objectL(lx: !LX, b: CBlock): Expr =
   var other: List<Stmt> = []
   var withs: List<Region> = []
   let scopes = scopesOf(!lx, b)
+  var enters: List<Stmt> = []
   for s in b.stmts
     match s.kind
       SKClause(c) =>
-        let k = clauseL(!lx, c, false)
-        cs .= push(inScope(lx, scopes, c, k))
+        cs .= push(inScope(!lx, scopes, c, !enters))
       SKWith(effect, p, None) => regionL(!lx, !other, !withs, effect, p, at)
       SKForm(w, parts, _) =>
         if w.startsWith("delegate") and not parts.isEmpty then
@@ -27,7 +27,7 @@ fn objectL(lx: !LX, b: CBlock): Expr =
         else other = other + stmtsL(!lx, [s], YUnit, at)
       _ => other = other + stmtsL(!lx, [s], YUnit, at)
   let obj = Expr(at, b.ty, EObject(cs, ds))
-  let kept = keptFns(!lx, cs)
+  let kept = keptFns(!lx, b, cs) + enters
   if other.isEmpty and withs.isEmpty and scopes.isEmpty and kept.isEmpty then
     return obj
   regionsL(lx, other, withs, scopes, kept, obj)
@@ -36,11 +36,13 @@ fn objectL(lx: !LX, b: CBlock): Expr =
 // object run, as the parameter `f: keep {Str needs
 // ..E}` of the function that makes it: it runs in the
 // scope where the object is made too. These lines give
-// it that scope, under its own name.
-fn keptFns(lx: !LX, cs: List<OpClause>): List<Stmt> =
+// it that scope, under its own name. So does one that
+// needs the effect of a type variable: no line names it.
+fn keptFns(lx: !LX, b: CBlock, cs: List<OpClause>): List<Stmt> =
+  let vars = scopeVars(lx, b)
   var fs: List<Expr> = []
   for c in cs
-    openFns(lx, c.body, !fs)
+    openFns(lx, vars, c.body, !fs)
   var out: List<Stmt> = []
   for f in fs
     match f.kind
@@ -49,19 +51,44 @@ fn keptFns(lx: !LX, cs: List<OpClause>): List<Stmt> =
       _ => ()
   out
 
+// The type variables whose effect the clauses of the
+// object take from its scope by the functions they read:
+// those of a clause that does not run there as a whole.
+fn scopeVars(lx: LX, b: CBlock): List<Str> =
+  var out: List<Str> = []
+  for s in b.stmts
+    if s.kind is SKClause(c) then
+      if entersScope(lx, c) then continue
+      for v in check.needVars(YRow([], scopeNeeds(lx, c), []))
+        if not out.has(v) then out .= push(v)
+  out
+
+// Whether a function needs the effect of one of `vars`.
+// More than five parameters are not passed on.
+fn needsVar(lx: LX, vars: List<Str>, t: Ty): Bool =
+  if vars.isEmpty then return false
+  let (n, row) = match expandTy(lx, t)
+    YFn(ps, _, row, _, _) => (ps.size, row)
+    YBlock(_, row, _, _) => (0, row)
+    _ => return false
+  n <= 5 and check.needVars(row).any(v => vars.has(v))
+
 // The functions with open effects that a clause reads
 // and that stand around it.
-fn openFns(lx: LX, e: Expr, out: !List<Expr>) =
+fn openFns(lx: LX, vars: List<Str>, e: Expr, out: !List<Expr>) =
   match e.kind
     ELocal(l, _) =>
-      if l.kind == LSlot or not openEffects(lx, e.ty) then return
+      // `$enter` has the scope already
+      if l.kind == LSlot or l.name.startsWith("$enter")
+          or not (openEffects(lx, e.ty) or needsVar(lx, vars, e.ty)) then
+        return
       if not lx.binds.any(b => b.name == l.name) then return
       for x in out
         if x.kind is ELocal(l2, _) and l2.name == l.name then return
       out .= push(e with (kind: ELocal(Local(l.name, l.kind, false), false)))
     _ => ()
   for x in exprKids(e)
-    openFns(lx, x, !out)
+    openFns(lx, vars, x, !out)
 
 // A `with` among the lines of an object: its effect
 // and provider, and the line after it, by its number.
@@ -78,6 +105,7 @@ fn scopesOf(lx: !LX, b: CBlock): List<(Ty, Str)> =
     match s.kind
       SKClause(c) =>
         for t in scopeNeeds(lx, c)
+          if t is YVar(_, _) then continue
           let r = check.effectRef(t)
           if not out.any(x => check.effectRef(x.0) == r) then
             out .= push((t, bindLocal(!lx, "$scope", LLet)))
@@ -90,18 +118,69 @@ fn scopeNeeds(lx: LX, c: CClause): List<Ty> =
   if lx.subNames.isEmpty then ts
   else ts.map(t => check.subst(t, lx.subNames, lx.subTys))
 
-// The clause under the providers it needs. A block
+// Whether a clause runs as a whole in the scope of its
+// object: it needs the effect of a type variable, which
+// no line names. An operation whose needs have a rest or
+// a type variable would lose the providers of its caller.
+fn entersScope(lx: LX, c: CClause): Bool =
+  if not scopeNeeds(lx, c).any(t => t is YVar(_, _)) or c.op < 0 then
+    return false
+  not check.unnamedNeeds(lx.db.entries[c.op].row)
+
+// The scope of an object, as a function that runs a block
+// in it: `scoped f => f(), 2`, bound beside the object.
+// Gives the call of it with the body of a clause. What
+// the operation needs is its caller's: the clause takes
+// those providers first, and the body runs under them.
+fn enterL(lx: !LX, c: CClause, body: Expr, enters: !List<Stmt>): Expr =
+  let at = body.at
+  let row = lx.db.entries[c.op].row with (rests: ["R"])
+  let (xs, _) = callExits(row)
+  let ft = YBlock(body.ty, row, false, false)
+  let et = YFn([ft], body.ty, row, true, false)
+  let name = bindLocal(!lx, "$enter", LLet)
+  let p = bindLocal(!lx, "$body", LParam)
+  let f = Expr(at, ft, ELocal(Local(p, LParam, false), false))
+  let run = Expr(at, body.ty, ECall(FValue(f), [], xs, true))
+  let enter = Expr(at, et, ELambda([Param(p, ft, LParam)], run, false))
+  enters .= push(Stmt(at, SLet(Pat(at, et, PName(name)), scopedL(!lx, enter, 2))))
+  let e = Expr(at, et, ELocal(Local(name, LLet, true), false))
+  var ss: List<Stmt> = []
+  var inner = body
+  for t in row.needs
+    if check.effectRef(t) < 0 then continue
+    let n = bindLocal(!lx, "$caller", LLet)
+    ss .= push(Stmt(at, SLet(Pat(at, t, PName(n)), inForce(lx, t, at))))
+    inner = Expr(at, body.ty, EProvide(t,
+      Expr(at, t, ELocal(Local(n, LLet, true), false)), inner))
+  let b = Expr(at, ft, ELambda([], inner, true))
+  let call = Expr(at, body.ty, ECall(FValue(e), [Arg(RParam(0), b)], xs, true))
+  if ss.isEmpty then call
+  else Expr(at, body.ty, EBlock(ss.push(Stmt(at, SExpr(call)))))
+
+// The provider of an effect that is in force, or none.
+fn inForce(lx: LX, t: Ty, at: Int): Expr =
+  let ref = check.effectRef(t)
+  let g = Expr(at, t, EGlobal(ref, entryName(lx, ref), []))
+  let one = Expr(at, coreTy(lx, "Int"), ELit("int", "1"))
+  Expr(at, t, EPrim("provider", [g, one]))
+
+// A clause under the providers it needs. A block
 // that the operation takes has those of its caller
 // (`scopedL`).
-fn inScope(lx: LX, scopes: List<(Ty, Str)>, c: CClause, k: OpClause)
+fn inScope(lx: !LX, scopes: List<(Ty, Str)>, c: CClause, enters: !List<Stmt>)
     : OpClause =
+  let whole = entersScope(lx, c)
+  let k = clauseL(!lx, c, false, within: whole)
   var body = k.body
   for t in scopeNeeds(lx, c)
+    if t is YVar(_, _) then continue
     let r = check.effectRef(t)
     for (e, n) in scopes
       if check.effectRef(e) != r then continue
       let p = Expr(body.at, e, ELocal(Local(n, LLet, true), false))
       body = Expr(body.at, body.ty, EProvide(e, p, body))
+  if whole then body = enterL(!lx, c, body, !enters)
   k with (body: body)
 
 fn regionL(lx: !LX, out: !List<Stmt>, withs: !List<Region>, effect: Ty,
@@ -121,12 +200,7 @@ fn regionsL(lx: LX, pre: List<Stmt>, withs: List<Region>,
   let at = obj.at
   var ss = pre + kept
   for (t, n) in scopes
-    // the provider in force, or none
-    let ref = check.effectRef(t)
-    let g = Expr(at, t, EGlobal(ref, entryName(lx, ref), []))
-    let one = Expr(at, coreTy(lx, "Int"), ELit("int", "1"))
-    let v = Expr(at, t, EPrim("provider", [g, one]))
-    ss .= push(Stmt(at, SLet(Pat(at, t, PName(n)), v)))
+    ss .= push(Stmt(at, SLet(Pat(at, t, PName(n)), inForce(lx, t, at))))
   ss .= push(Stmt(at, SExpr(obj)))
   for w in withs.reverse
     let e = Expr(at, obj.ty, EProvide(w.effect, w.provider,
@@ -152,13 +226,13 @@ fn ownedL(lx: !LX, b: CBlock, inner: Ty): Expr =
   let from = lx.binds.size
   var withs: List<Region> = []
   let scopes = scopesOf(!lx, b)
+  var enters: List<Stmt> = []
   var cs: List<OpClause> = []
   var ds: List<Delegate> = []
   for s in b.stmts
     match s.kind
       SKClause(c) =>
-        let k0 = clauseL(!lx, c, false)
-        let k = inScope(lx, scopes, c, k0)
+        let k = inScope(!lx, scopes, c, !enters)
         let ka = k.body.at
         cs .= push(k with (body: Expr(ka, k.body.ty, EBlock([
           Stmt(ka, SExpr(guard)), Stmt(ka, SExpr(k.body))]))))
@@ -193,7 +267,7 @@ fn ownedL(lx: !LX, b: CBlock, inner: Ty): Expr =
   body .= push(Stmt(at, SExpr(unitE(at))))
   let op = closeOp(lx, b.ty)
   cs .= push(OpClause(op, "close", [], Expr(at, YUnit, EBlock(body))))
-  let kept = keptFns(!lx, cs)
+  let kept = keptFns(!lx, b, cs) + enters
   leave(!lx, m)
   let obj = Expr(at, b.ty, EObject(cs, ds))
   regionsL(lx, pre, withs, scopes, kept, obj)

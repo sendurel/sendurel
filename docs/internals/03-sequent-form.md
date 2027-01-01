@@ -642,6 +642,7 @@ drop scoped $s2, 3
 ```
 
 - An object that keeps a function with such a type takes it by `scoped f, 2`, and the function runs under the providers of the place where the object was made.
+- A clause that needs the effect of a type variable, as one that calls `g: keep {Int needs E}`, runs there as a whole, for no name says at compile time which provider to take. The object keeps a function that only runs the block it is given, taken by `scoped f, 2`, and the body of the clause is that block. What the operation itself needs is taken from the caller before, and is in force in the block.
 - When the block of a `handle` stops at the operation, the handlers that stopped with it answer nothing. The clause takes the block by `scoped f, 1`, which leaves the providers of the stopped part.
 
 **A handler.** `handle` adds a prompt. The handled block and each clause are units of their own, and one line starts the handler.
