@@ -23,6 +23,7 @@ The package is in the group `ext`. The module `math` itself holds nothing. Each 
 | [math.interpolate](docs/algorithms.md) | lines and splines through points |
 | [math.regression](docs/algorithms.md) | lines and polynomials by least squares |
 | [math.distributions](docs/algorithms.md) | distributions of chance |
+| [math.space](docs/space.md) | vectors, matrices of 4 by 4 and quaternions for 3D graphics, over `F32` |
 | [math.statistics](docs/statistics.md) | weighted, geometric and harmonic mean, and the mode |
 
 ```
