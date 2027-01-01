@@ -185,6 +185,51 @@ A `Mock` is a plain value. Its provider can be installed with `with`, and the mo
 
 Only an effect and a codata value can be replaced. A call of a plain function is fixed when the program is compiled.
 
+## Record and replay
+
+A tape keeps the calls that a real provider answered, with their answers. A replay answers the same calls again and calls nothing.
+
+```
+pub fn tape<E>(): Tape<E>
+    needs Effect<E>
+pub fn recorded<E>(real: E,
+                   into: Tape<E>): E
+    needs Effect<E>
+pub fn replayed<E>(t: Tape<E>): E
+    needs Effect<E>
+pub fn taped<E>(t: Tape<E>): List<Str>
+```
+
+```
+// tests/game.sndl
+import std/test { recorded, replayed, tape }
+
+effect Dice =
+  .roll(sides: Int): Int
+
+fn game(): Int needs Dice =
+  roll(6) + roll(20)
+
+test "the game runs the same again" {
+  let t = tape<Dice>()
+  let first =
+    with Dice =
+      recorded(realDice(), into: t)
+    game()
+  let again =
+    with Dice = replayed(t)
+    game()
+  assert again == first
+}
+```
+
+- `recorded(real, into: t)` is a provider. It hands each call to `real`, and writes the call and its answer to the end of the tape. An answer that is an exit is written too. A call that ends in a `bug` writes nothing.
+- `replayed(t)` is a provider that answers from the tape. Each call must be the next one of the tape. Another call is a `bug`: "the tape has .roll(20) here, not .roll(8)". So is a call after the last one: "the tape has no call left for .roll(6)".
+- Two calls are compared by their text, as `c.text` writes it. Two arguments that show alike pass as the same.
+- Each provider made by `replayed` starts at the first call of the tape, so one tape replays many times.
+- `t.taped` gives the text of each call on the tape, in order.
+- A tape is of one effect and lives in memory. Two effects take two tapes, and the order between their calls is not compared.
+
 ## A console that records
 
 ```
@@ -363,6 +408,7 @@ test "the help text" {
 ## Limits
 
 - Only an effect and a codata value can be replaced by a mock. An operation with type variables of its own has no stub.
+- A replay does not run a block that a call takes as an argument, so what the block did in the recording does not happen again. A replay that ends before the tape does is not seen.
 - The tests of a program run one after another, in one process. A test that never ends stops the run, unless `sndl test --timeout 60` gives each test a limit. The run ends at the test that passes it, since no code can be stopped from outside.
 - A smaller failing value is looked for by its draws. It is the smallest that the search meets, which may not be the smallest there is.
 
@@ -372,9 +418,10 @@ test "the help text" {
 
 ```
 mock  spy  any  where
+tape  recorded  replayed
 expectBug  step  recorder
 Arbitrary  arbitrary  forAll
 verify  verifyBytes  verifyCount
 ```
 
-`on`, `returns`, `exits`, `count`, `calls`, `order` and `provider` are called with a dot on a mock or a stub and need no import.
+`on`, `returns`, `exits`, `count`, `calls`, `order` and `provider` are called with a dot on a mock or a stub and need no import. So is `taped` on a tape.
