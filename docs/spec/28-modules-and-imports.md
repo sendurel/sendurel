@@ -52,7 +52,7 @@ import billing.tax { * }
 ```
 
 - The module always comes first. An editor can then complete the names that follow.
-- An import brings in the module. Its prefix is the path as written, without the group: `random`, `billing.tax`. An import with braces gives the prefix too, unless the file already has a function or a value of that name.
+- An import brings in the module. Its prefix is the path as written, without the group: `random`, `billing.tax`. An import with braces gives the prefix too, unless the module has a function or a value of that name, which gets a warning.
 - An import brings in one module. `import billing` gives the directory `billing` and not its child `billing.tax`, which needs a line of its own.
 - `as` after the path gives the module another prefix.
 - A type and its cases are reached through the prefix too, in a value and in a pattern. The type may be left out before a case.
@@ -79,7 +79,7 @@ import std/time.calendar {
 ```
 
 - An import is required before a module can be used, even with its full prefix. Module names such as `text`, `time` and `log` are also natural names for variables, and the import line says which of them are modules in this file. It also means that adding a dependency cannot change the meaning of a file nobody touched.
-- A parameter or a local binding may hide the prefix of an imported module, in its own scope. After `import std/time`, `let time = now()` is allowed, and `time.` then means the local value until the end of its block.
+- A parameter or a local binding may hide the prefix of an imported module, in its own scope. After `import std/time`, `let time = now()` is allowed, and `time.` then means the local value until the end of its block. The name gets a warning. Rename it, or give the import another prefix with `as`.
 - A top-level declaration with the name of a prefix is a compile error, such as `fn math()` beside `import std/math`. Rename one, or import with `as`.
 - The core library is imported into every file without being written.
 - The formatter sorts imports and removes one when it is certain that the file does not use it. The Tooling page has the order.
