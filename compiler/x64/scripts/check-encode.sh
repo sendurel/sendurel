@@ -30,14 +30,21 @@ if [ -z "$X64_TOOL" ]; then
   "$S" build -o "$M" compiler/x64/tools/main.sndl \
     > /dev/null || exit 2
 fi
+# llvm-mc writes the number of a comparison into the
+# name: `cmpleps a, b` is `cmpps a, b, 2`
+i=0
+for c in eq lt le unord neq nlt nle ord; do
+  echo "s/^cmp$c(ps|pd) ([^\t]*[^ \t])/cmp\\1 \\2, $i/"
+  i=$((i + 1))
+done > "$tmp/alias"
 "$M" corpus > "$tmp/corpus" || exit 2
 n=$(wc -l < "$tmp/corpus")
 cut -f1 "$tmp/corpus" > "$tmp/in.s"
 $MC -show-encoding "$tmp/in.s" 2> "$tmp/mc.err" |
   grep 'encoding:' |
   sed -e 's/^\t//' -e "$LOCK" -e 's/\t/ /' \
-    -e 's/ *# encoding: /\t/' -e 's/A/0x00/g' \
-  > "$tmp/mc"
+    -e 's/ *# encoding: /\t/' -e 's/A/0x00/g' |
+  sed -E -f "$tmp/alias" > "$tmp/mc"
 # llvm-mc's text and bytes against ours
 cut -f1,2 "$tmp/corpus" > "$tmp/ours"
 if [ "$(wc -l < "$tmp/mc")" -ne "$n" ]; then
@@ -59,7 +66,7 @@ cut -f2 "$tmp/corpus" | tr -d '[]' | tr ',' ' ' \
 $MC --disassemble "$tmp/hex" 2> "$tmp/dis.err" |
   grep -v '^\s*\.text' | sed -e '/^\tlock$/{N;s/\n\t/ /;}' \
   -e 's/^\t//' -e 's/\t/ /' \
-  -e 's/ *#.*$//' > "$tmp/mcdis"
+  -e 's/ *#.*$//' | sed -E -f "$tmp/alias" > "$tmp/mcdis"
 cut -f3,4 "$tmp/corpus" > "$tmp/ourdis"
 paste "$tmp/ourdis" "$tmp/mcdis" | awk -F'\t' '
   { if ($2 == "ok") back++; else { badr++;
