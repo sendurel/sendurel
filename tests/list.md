@@ -632,6 +632,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-690 | `literal_default_type.sndl` | A number literal in a generic argument is an `Int`, also in a given and in the default of a parameter |
 | T-1340 | `literal_in_case.sndl` | A number inside a case takes its type from the parameter |
 | T-1502 | `literal_in_generic_code.sndl` | A literal is an argument where the parameter's type is open |
+| T-3435 | `many_cases.sndl` | A long row of cases: each one is found, compared and ordered, with and without fields, and with an `Eq` of its own |
 | T-635 | `member_needs.sndl` | A clause uses a need that its member brings, `.text<U>(x: U): Str needs Show<U>`: of an object, of a given, with the needs around it |
 | T-634 | `member_type_vars.sndl` | A member with a type variable of its own |
 | T-1345 | `named_key_store.sndl` | `m[k] = v` on a map whose key type names a given |
