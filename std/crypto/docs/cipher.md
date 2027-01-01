@@ -107,3 +107,20 @@ These are for a protocol or a format that says which nonce to use. The nonce is 
 - The interpreter, and so compile-time code, promises nothing about time.
 
 There is no encryption without a tag here, as AES-CTR or AES-CBC, on purpose: a change of such data is not found.
+
+## The encryption of zip archives
+
+```
+pub fn winzipSeal(password: &Secret<Bytes>,
+    data: Bytes, bits: Int = 256): Bytes
+    needs Entropy
+pub fn winzipOpen(password: &Secret<Bytes>,
+    sealed: Bytes, bits: Int = 256): Bytes
+    | wrongPassword | forged
+```
+
+These are the AES of WinZip for one entry of a zip archive (AE-1 and AE-2), which `std/archive` uses. Use them for nothing else: the format makes the key from the password with 1,000 rounds of PBKDF2 and SHA-1, so a short password is found by trying. For other data take `seal` of a `Key`.
+
+- `winzipSeal` gives a new salt, two bytes that tell a wrong password, the encrypted bytes and a check of 10 bytes. `bits` is 128, 192 or 256; any other is a `bug`.
+- `winzipOpen` checks before it decrypts. A wrong password is `wrongPassword`, but about one in 65,536 passes that and is `forged`. Changed or cut bytes are `forged`.
+- There is no counter mode without its check.
