@@ -411,6 +411,18 @@ scale(!xs[1..], 0.5)  // [2.0, 2.0, 3.0]
 - A call that is given such a slice is not given the list a second time, nor a value that holds the list. Two parts whose bounds keep them apart do go into one call, as `add(!xs[..k], &xs[k..])`. An item or a size may be read for another argument: `scale(!xs, xs[0])`.
 - No `@multishot` operation runs while such a slice is held: both runs would change one list.
 
+**A list pattern fits a slice,** and the rest is a slice of the same kind. Nothing is copied.
+
+```
+fn sum(xs: &[Int]): Int =
+  match xs
+    []        => 0
+    x :: rest => x + sum(rest)
+```
+
+- The rest holds what the slice is made from, as a slice with a name does. `[first, ..middle, last]` gives `middle` so too.
+- A slice only lends its items, so a pattern takes out no item that is unique.
+
 **Slices side by side.**
 
 - Any number of `&[T]` of plain items view one array at a time. They may overlap, go into one call, and each into a branch of a `par`.
