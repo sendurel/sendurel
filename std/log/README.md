@@ -299,7 +299,7 @@ pub fn inBackground<T>(
 inBackground({ serve() })
 ```
 
-The entries of the block go to another task, which writes them to the log around the call. At most `capacity` wait, and then the block waits: none is dropped. All are written before the call returns.
+The entries of the block go to another task, which writes them to the log around the call. At most `capacity` wait, and then the block waits: none is dropped. All are written before the call returns, also when the block ends by a bug or is canceled.
 
 ## A rotating file that programs share
 
