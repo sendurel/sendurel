@@ -751,6 +751,7 @@ The page is that of the reference.
 | W08 | a clause that only passes its operation on and yet stays as a level | [Handlers][hand] |
 | W09 | a `note`, whose text is never shown | [Diagnostics][diag] |
 | W10 | `pub` in a program file | [Modules and imports][mod] |
+| W11 | parentheses on a dot call that only gives a value | [Calling functions][call] |
 | W71 | a `notImplemented()`, with the type that is expected there | [Bugs and assertions][bug] |
 | W72 | a `*` that brings a name of core, which it hides | [Modules and imports][mod] |
 | W73 | a local with the name of the prefix of an import, or a function or a value of the module with that of an import with braces | [Modules and imports][mod] |
