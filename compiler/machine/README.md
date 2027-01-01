@@ -319,6 +319,16 @@ register is chosen in it and no pass changes it.
 - `cpu.has(F)` of core is a bit of the word
   `sndl_cpu`, read in place. Where the word is
   empty the runtime asks the processor.
+- A function of an `extern "none"` is a routine of
+  the runtime with no convention. Its symbol is its
+  plain name, so the code written here calls it as
+  it calls a routine of `rt.sndl`. A name in braces
+  that is no table is a symbol, as in
+  `call {sndl_nomethod}`. Of such a text only the
+  instructions and their features are checked.
+- Where compile time has not run, as for the
+  runtime in this library's own tool, the text is
+  read from the unit when it is a literal.
 
 ## Blocks of assembly
 

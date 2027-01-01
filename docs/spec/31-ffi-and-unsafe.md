@@ -419,6 +419,7 @@ let n = unsafe addOne(41)
 - **Numbers, `Bool` and `Ptr<T>`** cross, each in a register. An `Int` does not, as in any `extern`: write `I64`. Those past the registers of the convention are on the stack, where it puts them.
 - **A call needs `unsafe`,** and a package that others depend on needs the grant `asm` for the function.
 - `lib`, `late` and `blocking` do not stand on such a block, nor `@symbol` or `@inline` on the function.
+- **`extern "none"` is the runtime's.** It stands before a routine that follows no convention, which only the code that the compiler writes enters. Anywhere else it is a compile error.
 - **Only native code runs it.** The interpreter and compile time stop at the call with a bug that names the function. A default in Sendurel serves both, as [Builds and targets](../toolchain/06-builds-and-targets.md) shows.
 
 **The text** is a literal with no insertion, an `embed("sum.s")`, or a `comptime` block that gives a `Str`. Any other expression is a compile error. It has the syntax of Intel on x86-64 and that of ARM on ARM64.
