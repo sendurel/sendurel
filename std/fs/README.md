@@ -125,6 +125,8 @@ pub effect Fs =
       | io: IoError
   .linkInfo(path: Path): FileInfo
       | io: IoError
+  .setModified(path: Path, time: Instant)
+      | io: IoError
 ```
 
 The operations are called by their bare names once `Fs` is imported: `exists(p)`. The full form is `Fs.exists(p)`.
@@ -196,6 +198,7 @@ pub data FileKind =
 - `size()` is the size of the file in bytes.
 - `setSize(size)` cuts the file to `size` bytes, or lengthens it with zeros. It moves no reader and no writer: a writer that stood past the new end leaves zeros before what it writes next. It is for the same files as `writeAt`, and a `bug` on the others. A negative `size` is a `bug`.
 - `size` of a `FileInfo` is in bytes. `info` follows a link and describes what it points to.
+- `setModified(path, time)` sets the time of the last change, which `info` gives as `modified`. It follows a link, and sets the time of a directory too. The disk keeps as much of the nanoseconds as it can. The time of the last read is left as it is, and has no operation.
 
 ```
 fn save(p: Path, data: Bytes)
@@ -453,11 +456,11 @@ pub fn rooted(dir: Path): Fs needs Fs
 - `memoryFs` reads a path from `/`, with its `.` and `..` folded: `in.txt`, `/in.txt` and `/a/../in.txt` are one file. It has links, and follows at most 40 of them for one path: a ring of links is `io`.
 - `memoryFs` keeps a mode for each file and directory: `0o644` for a new file, `0o755` for a new directory, `0o600` and `0o700` for a temporary file and directory. It checks the owner's flags, as a disk does for a user who is not root. Reading a file without `read`, writing one without `write`, and making or removing an entry in a directory without `write` take `io` with `Denied`.
 - In `memoryFs` every entry belongs to user `0` and group `0` until `setOwner` changes it. `setOwner` takes any text and refuses nobody.
-- In `memoryFs` the working directory is `/`, the temporary one is `/tmp`, and every file is as old as 1970: it keeps no clock.
+- In `memoryFs` the working directory is `/`, the temporary one is `/tmp`, and a file is as old as 1970 until `setModified` gives it another time: it keeps no clock, and a write changes no time.
 - In `memoryFs` the names of temporary files and directories count up from 1, as `/tmp/obj1.o` for the prefix `obj` and the suffix `.o`, so a test sees the same paths each time.
 - `memoryFs` refuses what a disk refuses: a path below a file, a directory moved into itself, a path with a zero byte, and a separator in the name of a temporary entry. It has no limit on the length of a name.
 - A directory in `memoryFs` behaves as on a real disk. `create` takes `io` with `NotFound` when the directory is missing, so a test finds code that forgot `makeDir`. The files given at the start imply their directories.
-- `readOnly(dir)` wraps the `Fs` around it. It passes on what reads under `dir` (`mode` and `owner` too), and answers everything else with `io` and `Denied`, also `setMode`, `setOwner`, `createTemp` and `makeTempDir`.
+- `readOnly(dir)` wraps the `Fs` around it. It passes on what reads under `dir` (`mode` and `owner` too), and answers everything else with `io` and `Denied`, also `setMode`, `setOwner`, `setModified`, `modify`, `createTemp` and `makeTempDir`.
 - `rooted(dir)` wraps the `Fs` around it too, and passes on reading and writing under `dir`, `setMode` and `setOwner` too. Nothing under it can touch a file outside.
 
 **A directory nothing leaves.** A path is under `dir` by where it really leads, not by its text. `rooted` and `readOnly` ask `resolve` for the real path of each path they get, and refuse one that is not `dir` or under it:
