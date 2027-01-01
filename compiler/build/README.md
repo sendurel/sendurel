@@ -198,6 +198,7 @@ The key of a module's object is a hash of:
 - whether its test blocks are kept, when it has some,
 - the seed of the numbers,
 - the surface of each module the module names, of core and of the runtime,
+- the surface of each copy of a `@specialize` function that it names,
 - the hash of the module's binary form, after the pass `counts`.
 
 A `comptime` block runs before the keys are made, and its value is in the form of its module. So a change to a function the block calls makes the object again when the value changes, also when the module's own files did not.
