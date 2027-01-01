@@ -390,6 +390,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 
 | Id | File | What it shows |
 | --- | --- | --- |
+| T-2800 | `array_beside_var.sndl` | An item of an array in an in-out slot, read and stored beside a `var` that is read The item is the same with or without a count of the array around the read or the store |
 | T-899 | `array_float_items.sndl` | The items of an array of `Float`, read and stored An item is read and stored the same in the array itself, through a borrow and through a slice, and an index out of range is a bug |
 | T-562 | `array_functions.sndl` | The functions of core on arrays and slices |
 | T-819 | `array_known_index.sndl` | An index written as a number, into an array whose type holds its size The item is read and stored the same, with or without a look at the size |
