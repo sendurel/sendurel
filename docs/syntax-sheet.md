@@ -1072,6 +1072,19 @@ let c2 = if cpu.has(Crc32cNi) then
     unsafe step(c, w)
   else plainStep(c, w)
 
+// a block of assembly with operands
+@when(build.target.arch == X64)
+fn stamp(seed: U64): (U64, U32) =
+  unsafe asm(r"""
+    rdtsc
+    xor {s}, rax
+    """,
+    s: inout(reg, seed),
+    output<U32>(edx),
+    k: table(squares),
+    n: number(16),
+    options: [wipe])
+
 // the default, and a version for a target
 fn turn(x: U32): U32 = plain(x)
 @when(build.target.arch == Arm64)

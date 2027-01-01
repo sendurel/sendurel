@@ -12,6 +12,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 
 | Id | File | What it shows |
 | --- | --- | --- |
+| T-3200 | `blocks.sndl` | Blocks of assembly with operands in a function, on both processors |
 | T-1902 | `cpu_features.sndl` | A function that needs a feature of the processor, and what the program knows after it asked |
 | T-1900 | `whole_function.sndl` | Functions written in assembly, on both processors |
 
@@ -967,6 +968,17 @@ Each breaks one rule, which its text names.
 | T-563 | `array_no_zero.sndl` | A new array of items that have no zero |
 | T-897 | `array_run_twice.sndl` | An array is held where a `@multishot` operation runs |
 | T-1016 | `array_write_two_branches.sndl` | Two branches of a par do not write items of one array |
+| T-3208 | `asm_block_call.sndl` | A block calls nothing |
+| T-3207 | `asm_block_feature.sndl` | A block with an instruction that not every processor has |
+| T-3210 | `asm_block_no_operand.sndl` | A name in the text that is no operand of the block |
+| T-3201 | `asm_block_no_unsafe.sndl` | A block of assembly stands behind unsafe |
+| T-3203 | `asm_block_operand_type.sndl` | An operand of a block is held in one register |
+| T-3202 | `asm_block_output_type.sndl` | An output of a block says its type |
+| T-3204 | `asm_block_ret.sndl` | A block has no ret |
+| T-3209 | `asm_block_same_register.sndl` | Two operands of a block have one register |
+| T-3205 | `asm_block_stack.sndl` | A block leaves the stack pointer where it was |
+| T-3206 | `asm_block_thread.sndl` | A block does not change the register of the thread |
+| T-3211 | `asm_block_unknown.sndl` | A block with an instruction the assembler does not know |
 | T-1906 | `asm_call.sndl` | A text in assembly calls nothing |
 | T-1907 | `asm_feature.sndl` | An instruction that not every processor has |
 | T-1904 | `asm_kept_register.sndl` | A register that the convention keeps is changed |

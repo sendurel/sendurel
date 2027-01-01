@@ -485,6 +485,102 @@ On ARM64 two instructions read the address: `adrp x3, {t}`, then `add x3, x3, :l
 
 What the text does with memory is not checked. That is what the `unsafe` at the call says.
 
+## A block of assembly
+
+An `asm(...)` inside a function is a block: a few instructions in the middle of code in Sendurel. After the text come its operands, and the compiler puts each into a register.
+
+```
+@when(build.target.arch == X64)
+@cpu(Crc32cNi)
+fn step(c: U32, w: U64): U32 =
+  unsafe asm(r"crc32 {c:64}, {w}",
+    c: inout(reg, c),
+    w: input(reg, w))
+```
+
+- **A block stands behind `unsafe`,** and a package that others depend on needs the grant `asm` for it.
+- **The block has no convention.** Nothing comes in or goes out but the operands, and the text ends at its last line, with no `ret`.
+- `asm` is no reserved word. Where a function or a value of that name is in scope, `asm(...)` is a call of it, and no block.
+- **Only native code runs it.** The function stands under `@when` for its processor, and a default in Sendurel serves the interpreter and compile time, as for a function in assembly.
+
+**An operand** is a call of one of five words.
+
+| Operand | What it is |
+| --- | --- |
+| `x: input(reg, v)` | The value `v` goes in |
+| `x: output<T>(reg)` | A value of type `T` comes out |
+| `x: inout(reg, v)` | `v` goes in, and the register comes out with the type of `v` |
+| `x: inout<T>(reg, v)` | The same, and what comes out is a `T` |
+| `k: table(t)` | The address of the constant `t` goes in |
+| `n: number(16)` | A number known at compile time, written into the text |
+
+- **The first argument is the place:** `reg` for a general register that the compiler chooses, `vec` for a register of floats, or the name of a register, as in `output<U32>(eax)`.
+- **`{x}` in the text is the register of the operand `x`,** at the size of its type. `{x:32}` is the same register at another width, in bits. A number is written as it is. Braces around a name that is no operand are an error.
+- An operand in `reg` or `vec` has a name. One in a named register may have none, since the text names the register.
+- **Each operand has a register of its own.** The compiler takes none that the text names or that another operand has.
+- **The types are numbers, `Bool`, `Char` and `Ptr<T>`,** each in one register. `Int` and `Float` are allowed here. An `F32` takes `vec`. A literal that goes in has the type in `<>`, else it is an `Int` or a `Float`.
+- **The text may change a register that went in.** After the block the value of the program is as it was: the register was a copy.
+- A table and a number follow the rules of a table of a function in assembly, and so does the text: a literal, an `embed` or a `comptime` block.
+
+**The value of the block** is what comes out: nothing, the one value, or a tuple of the outputs in the order they are written.
+
+```
+// two values out of named registers
+@when(build.target.arch == X64)
+fn stamp(): (U32, U32) =
+  unsafe asm("rdtsc",
+    output<U32>(eax),
+    output<U32>(edx))
+```
+
+```
+let ks: List<U32> = [2, 3, 5, 7]
+
+// a table, a loop and a number
+@when(build.target.arch == X64)
+fn sum(n: I64): U32 =
+  unsafe asm(r"""
+    xor {s}, {s}
+    1:
+    add {s}, dword ptr [{k} + {n}*4 - 4]
+    sub {n}, {one}
+    jnz 1b
+    """,
+    k: table(ks),
+    n: input(reg, n),
+    s: output<U32>(reg),
+    one: number(1))
+```
+
+**What the compiler works out.** The assembler knows what each instruction changes, so a block lists no register that it changes and no flag. Around a block no value of the program is held in a register. These are compile errors:
+
+- the stack pointer is not where it was at the end of the block, the text uses more than 4,096 bytes of the stack, or it uses memory below the stack pointer;
+- the text changes the register of the frame or of the thread: `rbp` and `r15`, and on ARM64 `x29` and `x28`. On ARM64 `x18` is never changed, and `x19` to `x30` are stored before and loaded again;
+- the text has a `ret`, calls something, asks the system, or jumps out of itself, or it ends at a jump;
+- an instruction that not every processor has, in a function without the mark for it;
+- two operands name one register, or an operand names one that no operand may have: the stack pointer, those above, and on ARM64 `x15` and up.
+
+With `.byte` in the text the assembler knows nothing of those bytes. What they do to the stack and to the registers above is not checked.
+
+**`options: [wipe]`** puts 0 into every register that the block changed or got, but those that come out. A block that works on a key leaves none of it behind in a register.
+
+```
+@when(build.target.arch == X64)
+fn mix(key: U64, x: U64): U64 =
+  unsafe asm(r"""
+    mov rdx, {key}
+    xor rdx, {x}
+    mov {r}, rdx
+    """,
+    key: input(reg, key),
+    x: input(reg, x),
+    r: output<U64>(reg),
+    options: [wipe])
+```
+
+- A fault in a block ends the process, as one in any native code does.
+- A block leaves the direction flag, the rounding of floats and the x87 registers as they were. The compiler does not check that.
+
 ## What the processor has
 
 Two processors of one architecture differ. `cpu.has(F)` asks for a feature as the program runs, and the mark `@cpu(F)` says that a function needs one.
@@ -505,7 +601,7 @@ fn next(crc: U32, w: U64): U32 =
   else plainStep(crc, w)
 ```
 
-- A text uses the instructions that every processor of the target has, and those of the features its function is marked with.
+- A text uses the instructions that every processor of the target has, and those of the features its function is marked with. A block in a function follows the same rule with the marks of its function.
 - `@cpu(Avx2, Fma)` names several. The mark stands on a function of an `extern`, before a whole `extern`, or on a function in Sendurel.
 - **A marked function is used only where the program knows of the feature:** in the block of an `if cpu.has(F)`, after an `if not cpu.has(F)` that leaves, or in a function with the same mark. `and`, `or` and `not` are followed, and so are the guard of an arm and the condition of a `while`. Any other use is a compile error.
 - What is known there is known in a lambda too, and a marked function may be a value there. The features do not change while the program runs, so the value stays right wherever it goes.

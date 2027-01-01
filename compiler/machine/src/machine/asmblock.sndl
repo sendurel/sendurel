@@ -1,0 +1,620 @@
+// compiler/machine/src/machine/asmblock.sndl
+// A block of assembly in a function: the call of the
+// symbol of such blocks (`form.isAsmBlock`), with the
+// text, what the checker read of the operands, and
+// the values that go in.
+//
+// The operands, one entry each, between `;`:
+//
+//   i:<name>:<place>    a value goes in
+//   o:<name>:<place>    a value comes out
+//   io:<name>:<place>   both, in one register
+//   t:<name>            a table: its address goes in
+//   n:<name>            a number, written in the text
+//   cpu:<F>             a feature the function is
+//                       marked with
+//   opt:wipe            the option
+//   c:<classes>         of the values that go in
+//   r:<classes>         of the values that come out
+//   T:<name>=<hex>      the bytes of a table
+//   N:<name>=<number>   a number
+//
+// A place is `reg`, `vec` or the name of a register.
+// Each operand gets a register of its own: the one it
+// names, else one that neither an operand nor the
+// text names. `{name}` in the text becomes the
+// register at the size of the operand's type, and
+// `{name:32}` at another.
+//
+// The assembler of the target reads the text, and
+// what it knows of each instruction is checked here:
+//
+// - the stack pointer is where it was at the end, and
+//   the text uses at most `asmRoom` bytes of it;
+// - the frame's and the thread's register stay, and
+//   on ARM64 those that C keeps are loaded again;
+// - nothing is called, no jump leaves the text, and
+//   there is no `ret`;
+// - an instruction that not every processor has needs
+//   its feature.
+//
+// The code is the bytes in place. To the scan it is a
+// call that reads its registers (`rawReads`): no
+// register holds a value over it.
+
+import sndl/arm64
+import sndl/form
+import sndl/form { Atom, FArg, FClass, FModule, FUnit, Pos }
+import sndl/x64
+import sndl/x64 { Item, Op, Operand, Size }
+
+// ---- the bytes as an instruction
+
+let rawPrefix: Str = "$asm:"
+
+fn hexOf(b: Bytes): Str =
+  let digits = "0123456789abcdef"
+  var out: List<Str> = []
+  for x in b
+    let n = x.toInt
+    out .= push(digits[n >> 4..(n >> 4) + 1] + digits[n & 15..(n & 15) + 1])
+  out.join("")
+
+/// The instruction that is the bytes of a block. It
+/// reads the registers of `reads` (`regBit`).
+pub fn rawInsn(b: Bytes, reads: Int): MInsn =
+  MInsn(Call, [MX(x64.OSym(rawPrefix + hexOf(b))), imm(reads)])
+
+fn rawText(i: MInsn): Str =
+  if i.op != Call or i.args.size != 2 then return ""
+  match i.args[0]
+    MX(OSym(s)) => if s.startsWith(rawPrefix) then s else ""
+    _ => ""
+
+/// Whether an instruction is the bytes of a block.
+pub fn isRaw(i: MInsn): Bool = rawText(i) != ""
+
+/// The registers it reads.
+pub fn rawReads(i: MInsn): Int =
+  match i.args[1]
+    MX(OImm(v)) => v
+    _ => 0
+
+/// Its bytes.
+pub fn rawBytes(i: MInsn): Bytes = unhex(rawText(i)[rawPrefix.byteSize..])
+
+// ---- the operands
+
+// An operand. `kind` is `i`, `o`, `io`, `t` or `n`.
+// `reg` is the number of its register at the machine
+// level, of a register of floats when `vec`; -1
+// before it has one. `inc` and `outc` are the classes
+// of the value that goes in and that comes out.
+data BOp = (kind: Str, name: Str, place: Str, vec: Bool = false,
+            reg: Int = -1, inc: Str = "", outc: Str = "")
+
+fn goesIn(o: BOp): Bool = o.kind == "i" or o.kind == "io"
+
+fn comesOut(o: BOp): Bool = o.kind == "o" or o.kind == "io"
+
+// What the checker and the compile time said.
+data BSpec = (ops: List<BOp>, cpu: List<Str>, wipe: Bool,
+              tables: Map<Str, Bytes>, numbers: Map<Str, Int>)
+
+fn specOf(spec: Str): BSpec =
+  var ops: List<BOp> = []
+  var cpu: List<Str> = []
+  var wipe = false
+  var tables: Map<Str, Bytes> = [:]
+  var numbers: Map<Str, Int> = [:]
+  var inc: List<Str> = []
+  var outc: List<Str> = []
+  for e in spec.split(";")
+    let ps = e.split(":")
+    if ps.size < 2 then continue
+    match ps[0]
+      "i" => if ps.size == 3 then ops .= push(BOp("i", ps[1], ps[2]))
+      "o" => if ps.size == 3 then ops .= push(BOp("o", ps[1], ps[2]))
+      "io" => if ps.size == 3 then ops .= push(BOp("io", ps[1], ps[2]))
+      "t" => ops .= push(BOp("t", ps[1], "reg"))
+      "n" => ops .= push(BOp("n", ps[1], ""))
+      "cpu" => cpu .= push(ps[1])
+      "opt" => if ps[1] == "wipe" then wipe = true
+      "c" => inc = ps[1].split(",")
+      "r" => outc = ps[1].split(",")
+      "T" =>
+        let kv = ps[1].split("=")
+        if kv.size == 2 then tables = tables with [kv[0]: unhex(kv[1])]
+      "N" =>
+        let kv = ps[1].split("=")
+        if kv.size == 2 then
+          numbers = numbers with [kv[0]: kv[1].parseInt orelse 0]
+      _ => ()
+  var ni = 0
+  var no = 0
+  var out: List<BOp> = []
+  for o in ops
+    var x = o
+    if goesIn(o) then
+      if ni < inc.size then x = x with (inc: inc[ni])
+      ni += 1
+    if comesOut(o) then
+      if no < outc.size then x = x with (outc: outc[no])
+      no += 1
+    if o.kind == "t" then x = x with (inc: "u8")
+    out .= push(x)
+  BSpec(out, cpu, wipe, tables, numbers)
+
+// The bytes of a class as the checker wrote it.
+fn classBytes(c: Str): Int =
+  if c.byteSize == 2 then c[1..].parseInt orelse 8 else 8
+
+fn classOf(c: Str): FClass =
+  let b = classBytes(c)
+  if c.startsWith("f") then CFloat(b)
+  else if c.startsWith("i") then CInt(b, true)
+  else CInt(b, false)
+
+// ---- the registers
+
+// The words of a text, in lower case, but those in
+// `{...}`.
+fn blockWords(text: Str): List<Str> =
+  var out: List<Str> = []
+  var cur: List<Str> = []
+  var inName = false
+  for c in text.chars.toList
+    if c == '{' then inName = true
+    let word = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+      or c.isDigit or c == '_'
+    if word and not inName then cur .= push("{c}")
+    else if not cur.isEmpty then
+      out .= push(cur.join("").lower)
+      cur = []
+    if c == '}' then inName = false
+  if not cur.isEmpty then out .= push(cur.join("").lower)
+  out
+
+// The register of a name of x86-64: whether it is one
+// of floats, and its number; -1 for no register.
+fn x64RegOf(w: Str): (Bool, Int) =
+  if w.startsWith("xmm") then
+    let n = w[3..].parseInt orelse -1
+    return (true, if n >= 0 and n < 16 then n else -1)
+  for n in 0..16
+    for s in [B1, B2, B4, B8]
+      if x64.regName(n, s) == w then return (false, n)
+  for n in 20..24
+    if x64.regName(n, B1) == w then return (false, n - 20)
+  (false, -1)
+
+// The registers of ARM64 an operand may have, as the
+// numbers of the machine level (`armReg`).
+let armOperand: List<Int> = [7, 6, 2, 1, 8, 9, 70, 71, 0, 10, 11, 3, 12, 13, 14]
+
+// The number of ARM64 of one of them.
+fn armOf(m: Int): Int =
+  for (x, r) in armOperand.indexed
+    if r == m then return x
+  -1
+
+fn armRegOf(w: Str): (Bool, Int) =
+  if w.byteSize < 2 then return (false, -1)
+  let n = w[1..].parseInt orelse return (false, -1)
+  let head = w[0..1]
+  if head == "x" or head == "w" then
+    return (false, if n >= 0 and n < armOperand.size then armOperand[n] else -1)
+  if ["v", "q", "d", "s", "h", "b"].has(head) then
+    return (true, if n >= 0 and n < 31 then n else -1)
+  (false, -1)
+
+fn regOf(w: Str, arm: Bool): (Bool, Int) =
+  if arm then armRegOf(w) else x64RegOf(w)
+
+// The registers an operand with no name takes, in
+// order.
+fn poolOf(arm: Bool, vec: Bool): List<Int> =
+  if vec then
+    if arm then (0..8).toList + (16..31).toList else (0..16).toList
+  else if arm then armOperand
+  else [0, 1, 2, 6, 7, 8, 9, 10, 11, 3, 12, 13, 14]
+
+fn regKey(vec: Bool, n: Int): Int = if vec then 100 + n else n
+
+// Gives each operand its register.
+fn placed(sp: BSpec, text: Str, arm: Bool): List<BOp> | bad: Str =
+  var taken: Set<Int> = Set([])
+  for w in blockWords(text)
+    let (vec, n) = regOf(w, arm)
+    if n >= 0 then taken .= add(regKey(vec, n))
+  var out: List<BOp> = []
+  // those that name one first
+  var named: Set<Int> = Set([])
+  for o in sp.ops
+    if o.kind == "n" or o.place == "reg" or o.place == "vec" then
+      out .= push(o with (vec: o.place == "vec"))
+      continue
+    let (vec, n) = regOf(o.place.lower, arm)
+    if n < 0 or not poolOf(arm, vec).has(n) then
+      exit bad("`{o.place}` is no register that an operand may have here")
+    if named.has(regKey(vec, n)) then
+      exit bad("two operands have the register `{o.place}`")
+    named .= add(regKey(vec, n))
+    taken .= add(regKey(vec, n))
+    out .= push(o with (vec: vec, reg: n))
+  var all: List<BOp> = []
+  for o in out
+    if o.kind == "n" or o.reg >= 0 then
+      all .= push(o)
+      continue
+    var got = -1
+    for n in poolOf(arm, o.vec)
+      if got < 0 and not taken.has(regKey(o.vec, n)) then got = n
+    if got < 0 then
+      exit bad("there is no register left for the operand `{o.name}`")
+    taken .= add(regKey(o.vec, got))
+    all .= push(o with (reg: got))
+  for o in all
+    if o.vec or o.kind == "n" then continue
+    if o.inc == "f4" or o.outc == "f4" then
+      exit bad("the operand `{o.name}` is an `F32`: it takes `vec`")
+  all
+
+// The name of an operand's register at a width in
+// bits; 0 is that of its type.
+fn regText(o: BOp, bits: Int, arm: Bool): Str | bad: Str =
+  let cls = if o.inc != "" then o.inc else o.outc
+  let own = if o.kind == "io" and classBytes(o.outc) > classBytes(cls)
+    then classBytes(o.outc) else classBytes(cls)
+  let b = if bits == 0 then own * 8 else bits
+  if o.vec then
+    if not arm then
+      if bits != 0 and bits != 128 then
+        exit bad("`{o.name}:{bits}`: a register of floats has 128 bits here")
+      return "xmm{o.reg}"
+    return match b
+      32 => "s{o.reg}"
+      64 => "d{o.reg}"
+      128 => "v{o.reg}"
+      _ => exit bad("`{o.name}:{bits}`: the widths are 32, 64 and 128")
+  if arm then
+    return match b
+      64 => "x{armOf(o.reg)}"
+      32 => "w{armOf(o.reg)}"
+      16 => "w{armOf(o.reg)}"
+      8 => "w{armOf(o.reg)}"
+      _ => exit bad("`{o.name}:{bits}`: the widths are 32 and 64")
+  match b
+    8 => x64.regName(o.reg, B1)
+    16 => x64.regName(o.reg, B2)
+    32 => x64.regName(o.reg, B4)
+    64 => x64.regName(o.reg, B8)
+    _ => exit bad("`{o.name}:{bits}`: the widths are 8, 16, 32 and 64")
+
+// The text with the registers and the numbers of its
+// operands. `{x}` that is no operand stays.
+fn filled(text: Str, ops: List<BOp>, numbers: Map<Str, Int>, arm: Bool)
+    : Str | bad: Str =
+  var out: List<Str> = []
+  var rest = text
+  while true
+    let at = rest.indexOf("\{") orelse break
+    let end = rest[at..].indexOf("}") orelse break
+    let inner = rest[at + 1..at + end]
+    let ps = inner.split(":")
+    out .= push(rest[0..at])
+    rest = rest[at + end + 1..]
+    var found = false
+    for o in ops
+      if o.name != ps[0] or o.name == "" then continue
+      found = true
+      if o.kind == "n" then
+        let n = numbers.get(o.name) orelse
+          exit bad("the number `{o.name}` is not known")
+        out .= push("{n}")
+      else
+        let bits = if ps.size > 1
+          then ps[1].parseInt orelse exit bad("`{inner}`: the width is a number")
+          else 0
+        let t = regText(o, bits, arm) on bad(why) => exit bad(why)
+        out .= push(t)
+    if not found then out .= push("\{" + inner + "}")
+  out .= push(rest)
+  out.join("")
+
+// ---- the check
+
+let blockRet: Str = "a block has no `ret`: it ends at its last line"
+
+let blockStack: Str = "at the end of the block the stack pointer is not "
+  + "where it was"
+
+fn blockFeature(cpu: List<Str>, insn: Str, feature: Str): Str =
+  if feature == "" or cpu.has(feature) then return ""
+  "`{insn}` is not on every processor: mark the function `@cpu({feature})`"
+
+// What is wrong with the items of a block of x86-64,
+// and the registers it changes, floats from 16 on.
+// `all` when bytes stand in it that nobody read.
+fn x64Block(items: List<Item>, cpu: List<Str>): (Str, Set<Int>, Bool) =
+  var w = Walk()
+  var ch: Set<Int> = Set([])
+  var all = false
+  let none: Set<Int> = Set([])
+  for it in items
+    match it
+      ILabel(n) => lands(!w, n)
+      IInsn(i) =>
+        if w.ended then
+          w.depth = -1
+          w.ended = false
+        let f = blockFeature(cpu, x64.insnText(i), x64.featureOf(i.op))
+        if f != "" then return (f, ch, all)
+        if i.op == Ret then return (blockRet, ch, all)
+        if i.op == Syscall then
+          return ("a block asks nothing of the system: `syscall`", ch, all)
+        for r in x64Changes(i)
+          if r == 5 or r == 15 then
+            return ("the text changes `{x64Name(r)}`, which the running "
+              + "code needs", ch, all)
+          if r != 4 then ch .= add(r)
+        let why = x64Step(!w, i, none)
+        if why != "" then return (why, ch, all)
+      IBytes(_) =>
+        w.ended = false
+        all = true
+      IAlign(_) => ()
+  if w.ended then
+    return ("the block ends at a jump: the code after it must run", ch, all)
+  if w.depth != 0 then return (blockStack, ch, all)
+  ("", ch, all)
+
+fn armBlock(items: List<arm64.Item>, cpu: List<Str>): (Str, Set<Int>, Bool) =
+  var w = Walk()
+  var ch: Set<Int> = Set([])
+  var all = false
+  for it in items
+    match it
+      arm64.ILabel(n) => lands(!w, n)
+      arm64.IInsn(i) =>
+        if w.ended then
+          w.depth = -1
+          w.ended = false
+        let f = blockFeature(cpu, arm64.insnText(i), arm64.featureOf(i.op))
+        if f != "" then return (f, ch, all)
+        if i.op == arm64.Ret then return (blockRet, ch, all)
+        if not isArmStore(i.op) and not armReads(i.op) then
+          let pair = i.op == arm64.Stp or i.op == arm64.Ldp
+          for a in (if pair then i.args.take(2) else i.args.take(1))
+            let r = armNum(a)
+            if r == 28 or r == 29 then
+              return ("the text changes `x{r}`, which the running code "
+                + "needs", ch, all)
+            if keptArm(r) and not w.saved.has(r) then
+              return ("the text changes `{armName(r)}`, which the running "
+                + "code keeps: store it first and load it again before the "
+                + "end of the block", ch, all)
+            if r >= 0 and r != 32 then ch .= add(r)
+        let why = armStep(!w, i)
+        if why != "" then return (why, ch, all)
+      arm64.IBytes(_) =>
+        w.ended = false
+        all = true
+      arm64.IAlign(_) => ()
+  if w.ended then
+    return ("the block ends at a jump: the code after it must run", ch, all)
+  if w.depth != 0 then return (blockStack, ch, all)
+  for r in w.changed.toList.sort
+    return ("`{armName(r)}` is stored and changed, and not loaded again "
+      + "before the end: the running code needs it", ch, all)
+  ("", ch, all)
+
+// The lines that put 0 into what the block changed or
+// got, but what comes out.
+fn wipeLines(ops: List<BOp>, ch: Set<Int>, all: Bool, arm: Bool): Str =
+  var regs: Set<Int> = ch
+  if all then
+    if arm then
+      for r in 0..18
+        regs .= add(r)
+      for r in 0..32
+        regs .= add(64 + r)
+    else
+      for r in 0..32
+        if r != 4 and r != 5 and r != 15 then regs .= add(r)
+  let base = if arm then 64 else 16
+  for o in ops
+    if o.kind == "n" then continue
+    let r = if o.vec then base + o.reg
+      else if arm then armOf(o.reg) else o.reg
+    if comesOut(o) then regs .= remove(r)
+    else regs .= add(r)
+  var out: List<Str> = []
+  for r in regs.toList.sort
+    if arm then
+      if r >= 64 then
+        let v = "v{r - 64}.16b"
+        out .= push("eor {v}, {v}, {v}")
+      else if r < 19 then out .= push("eor x{r}, x{r}, x{r}")
+    else if r >= 16 then out .= push("pxor xmm{r - 16}, xmm{r - 16}")
+    else
+      let n = x64.regName(r, B4)
+      out .= push("xor {n}, {n}")
+  out.join("\n")
+
+// A block as its code: the bytes, the operands with
+// their registers, and the tables.
+data Block = (bytes: Bytes, ops: List<BOp>, tables: Map<Str, Bytes>)
+
+// The bytes of a text, what is wrong with it, and
+// what it changes.
+fn assembled(text: Str, cpu: List<Str>, arm: Bool)
+    : (Bytes, Set<Int>, Bool) | bad: Str =
+  let names: Map<Str, Str> = [:]
+  if arm then
+    let items = arm64.parse(text, names) on bad(why) => exit bad(why)
+    let (why, ch, all) = armBlock(items, cpu)
+    if why != "" then exit bad(why)
+    let c = arm64.assemble(items) on bad(why) => exit bad(why)
+    if not c.relocs.isEmpty then exit bad("a block names no symbol")
+    return (c.bytes, ch, all)
+  let items = x64.parse(text, names) on bad(why) => exit bad(why)
+  let (why, ch, all) = x64Block(items, cpu)
+  if why != "" then exit bad(why)
+  let c = x64.assemble(items) on bad(why) => exit bad(why)
+  if not c.relocs.isEmpty then exit bad("a block names no symbol")
+  (c.bytes, ch, all)
+
+fn blockOf(text: Str, spec: Str, arm: Bool): Block | bad: Str =
+  let sp = specOf(spec)
+  let ops = placed(sp, text, arm) on bad(why) => exit bad(why)
+  for o in ops
+    if o.kind == "t" and not sp.tables.has(o.name) then
+      exit bad("the table `{o.name}` is not known")
+  let full = filled(text, ops, sp.numbers, arm) on bad(why) => exit bad(why)
+  let (b, ch, all) = assembled(full, sp.cpu, arm) on bad(why) => exit bad(why)
+  if not sp.wipe then return Block(b, ops, sp.tables)
+  let more = full + "\n" + wipeLines(ops, ch, all, arm)
+  let (b2, _, _) = assembled(more, sp.cpu, arm) on bad(why) => exit bad(why)
+  Block(b2, ops, sp.tables)
+
+// ---- the faults
+
+fn litOf(a: Atom): Option<Str> =
+  match a
+    ALit(l) => if l.kind == "str" then Some(l.text) else None
+    _ => None
+
+// Whether a unit is of a declaration that is left out
+// for this target (`keepWhen` of compiler/form).
+fn leftOut(m: FModule, u: FUnit): Bool =
+  var x = u
+  while x.parent >= 0 and x.parent < m.units.size
+    x = m.units[x.parent]
+  x.mods.has(form.droppedMark)
+
+/// What is wrong with the blocks of assembly of
+/// `mods` for the processor `arch`: the path of the
+/// module, the place of the block and the text.
+pub fn blockFaults(mods: List<FModule>, arch: Str): List<(Str, Pos, Str)> =
+  var out: List<(Str, Pos, Str)> = []
+  for m in mods
+    if not m.syms.any(form.isAsmBlock) then continue
+    for u in m.units
+      if leftOut(m, u) then continue
+      for b in u.blocks
+        for l in b.lines
+          match l
+            LBind(_, _, VCall(ASym(s), args), _, at) =>
+              if not form.isAsmBlock(m.syms[s]) or args.size < 2 then continue
+              // a text that could not be made has its
+              // message
+              let text = litOf(args[0].a).get orelse continue
+              let spec = litOf(args[1].a).get orelse continue
+              let _ = blockOf(text, spec, arch == "Arm64") on bad(why) =>
+                out .= push((m.path, at, "a block of assembly: " + why))
+                continue
+            _ => ()
+  out
+
+// ---- the code
+
+fn regBits(o: BOp): Int = regBit(if o.vec then 16 + o.reg else o.reg)
+
+/// The code of a block: the values into their
+/// registers, the bytes, and what comes out as the
+/// value of the call.
+pub fn asmBlock(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                args: List<FArg>): FClass =
+  let text = if args.size > 0 then litOf(args[0].a).get orelse "" else ""
+  let spec = if args.size > 1 then litOf(args[1].a).get orelse "" else ""
+  var failed = false
+  if args.size < 2 or litOf(args[0].a) is None then
+    noteNotBuilt(!s.g, "a block of assembly whose text is not known")
+    failed = true
+  let b = blockOf(text, spec, s.g.arm) on bad(why) =>
+    noteNotBuilt(!s.g, "a block of assembly: {why}")
+    failed = true
+    Block(Bytes([]), [], [:])
+  if failed then
+    ins(s, !out, Ud2, [])
+    let sp = specOf(spec)
+    let n = sp.ops.count(comesOut)
+    ins(s, !out, Mov, [reg(0), imm(0)])
+    ins(s, !out, Mov, [reg(1), imm(0)])
+    if n == 0 then return CUnit
+    let cs = sp.ops.filter(comesOut).map(o => classOf(o.outc))
+    if n == 1 then return cs[0]
+    if n == 2 then return CPair(cs[0], cs[1])
+    return CPtr
+  // the values, each where nothing of the loads
+  // changes it
+  var srcs: List<(BOp, Src)> = []
+  var k = 2
+  for o in b.ops
+    if not goesIn(o) then continue
+    if k < args.size then
+      srcs .= push((o, prep(ux, !s, !out, !data, args[k].a)))
+    k += 1
+  var reads = 0
+  for (o, x) in srcs
+    if not o.vec then continue
+    loadSrc(ux, !s, !out, !data, x, 0, 11)
+    ins(s, !out, Movq, [xmm(o.reg), reg(11)])
+    if o.inc == "f4" then ins(s, !out, x64.Cvtsd2ss, [xmm(o.reg), xmm(o.reg)])
+    reads = reads | regBits(o)
+  // rax last
+  for (o, x) in srcs
+    if o.vec or o.reg == 0 then continue
+    loadSrc(ux, !s, !out, !data, x, 0, o.reg)
+    reads = reads | regBits(o)
+  for o in b.ops
+    if o.kind != "t" then continue
+    s.g.nlit += 1
+    let name = ".Lk{s.g.nlit}"
+    data .= push(DItem(name, DRo, [DBytes(b.tables.get(o.name) orelse Bytes([]))],
+      align: 64))
+    ins(s, !out, Lea, [reg(o.reg), rip(name)])
+    reads = reads | regBits(o)
+  for (o, x) in srcs
+    if o.vec or o.reg != 0 then continue
+    loadSrc(ux, !s, !out, !data, x, 0, 0)
+    reads = reads | regBits(o)
+  out .= push(MI(rawInsn(b.bytes, reads), s.at))
+  // what comes out, into words of the frame
+  let outs = b.ops.filter(comesOut)
+  var ts: List<Int> = []
+  for o in outs
+    let t = newTemp(!s)
+    ts .= push(t)
+    if not o.vec then ins(s, !out, Mov, [tmp(t), reg(o.reg)])
+  for (j, o) in outs.indexed
+    if not o.vec then continue
+    if o.outc == "f4" then ins(s, !out, x64.Cvtss2sd, [xmm(o.reg), xmm(o.reg)])
+    ins(s, !out, Movq, [reg(0), xmm(o.reg)])
+    ins(s, !out, Mov, [tmp(ts[j]), reg(0)])
+  let cs = outs.map(o => classOf(o.outc))
+  for (j, c) in cs.indexed
+    match c
+      CInt(8, _) => ()
+      CInt(_, _) =>
+        ins(s, !out, Mov, [reg(0), tmp(ts[j])])
+        wrapRax(s, !out, c)
+        ins(s, !out, Mov, [tmp(ts[j]), reg(0)])
+      _ => ()
+  if outs.isEmpty then return CUnit
+  if outs.size == 1 then
+    ins(s, !out, Mov, [reg(0), tmp(ts[0])])
+    return cs[0]
+  if outs.size == 2 then
+    ins(s, !out, Mov, [reg(1), tmp(ts[1])])
+    ins(s, !out, Mov, [reg(0), tmp(ts[0])])
+    return CPair(cs[0], cs[1])
+  // a tuple of plain words
+  ins(s, !out, Mov, [reg(7), imm(outs.size)])
+  ins(s, !out, Mov, [reg(6), imm(header(1, kTuple, outs.size, 0))])
+  callSym(s, !out, rtName("rtObj"))
+  for (j, t) in ts.indexed
+    ins(s, !out, Mov, [reg(1), tmp(t)])
+    ins(s, !out, Mov, [mem(0, 8 + 8 * j), reg(1)])
+  CPtr
