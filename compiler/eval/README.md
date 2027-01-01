@@ -356,8 +356,8 @@ a failure.
   on Windows and macOS the facts the system
   gives only by a call, as the memory of the
   machine and the groups of the user.
-- Files: `makeHardLink`, `owner`, `setOwner`, `modify`
-  and `writeAt`.
+- Files: `makeHardLink`, `owner`, `setOwner`, `modify`,
+  `writeAt` and `setSize`.
 - Memory: the address of an array, and a read or
   a write through a pointer.
 - `std/terminal` on the real screen.
