@@ -407,6 +407,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-262 | `raw_delimiter.sndl` | Raw literals with their own delimiter, holding quotes and braces |
 | T-1417 | `slice_from_array_only.sndl` | A slice of small numbers at a parameter that is not the first is taken from an array: the items of a list or of `Bytes` are copied into one first |
 | T-1720 | `slice_in_frame.sndl` | A slice that is only lent lives in the frame of the function that makes it, and stays right through calls, operations, `resume` twice, tasks and a loop |
+| T-1733 | `slice_patterns.sndl` | A list pattern on a slice: the items before and after the rest, and the rest as a slice, with nothing copied |
 | T-1367 | `slice_two_kinds.sndl` | `&[T]` reads and `![T]` stores: the call says which, a part is lent on, slices that read stand side by side, and two parts go into one call when their bounds keep them apart |
 | T-612 | `store_past_end.sndl` | A store past the end of a list, of bytes or of an array is a bug of the kind `IndexOutOfRange`, and what it was given is not lost |
 | T-026 | `str_functions.sndl` | Trim, split, join, upper and stripPrefix |
@@ -1306,6 +1307,7 @@ Each breaks one rule, which its text names.
 | T-871 | `slice_in_type_variable.sndl` | A slice fills a type variable, and gets a name that nothing follows |
 | T-868 | `slice_lent_twice.sndl` | One slice is lent twice in one call |
 | T-1372 | `slice_parts_overlap.sndl` | Two parts of one array in one call, one of them stores, and the bounds do not show that they are apart |
+| T-1734 | `slice_pattern_kept.sndl` | The rest of a pattern on a slice is a slice too: it holds what the slice is made from, and does not outlive it |
 | T-1371 | `slice_reads_marked.sndl` | `!` before a slice that reads makes none that stores |
 | T-1368 | `slice_reads_store.sndl` | An item is stored through a slice that reads |
 | T-1437 | `slice_reads_to_store.sndl` | A slice that reads is given where one that stores is expected |
