@@ -110,6 +110,7 @@ pub resource codata Conn =
   .shutdown()
   .peerUser(): Int | none
   .plain(): PlainConn
+  .split(): (ReadHalf, WriteHalf)
   .close()
 
 pub data ConnState =
@@ -132,18 +133,46 @@ if kept.state() != Quiet then
   kept.close()
 ```
 
-**Two tasks at one connection.** A `Conn` is a resource, so two branches of a `par` may not both use it. Take what each needs before the `par`: a reader for one, and the plain connection for the other.
+### Two tasks at one connection
+
+A `Conn` is a resource, so two branches of a `par` may not both use it. `split()` gives its two halves, each a resource of its own.
 
 ```
 use c = connect(at)
-let from = c.reader()
-let to = c.plain()
+use (from, to) = c.split()
 par
-  _ =
-    to.write(question)
-    to.shutdown()
-  answer = from.readAll()
+  _ = ask(to, question)
+  answer = from.reader().readAll()
+
+fn ask(to: WriteHalf, q: Bytes) =
+  use w = to
+  w.writer().write(q)
 ```
+
+```
+pub resource codata ReadHalf =
+  .peer(): Place
+  .local(): Place
+  .reader(): Reader
+  .state(): ConnState
+  .peerUser(): Int | none
+  .close()
+
+pub resource codata WriteHalf =
+  .peer(): Place
+  .local(): Place
+  .writer(): Writer
+  .close()
+```
+
+- **Closing the writing half ends the writing side,** as `shutdown()` does. The other side reads to the end, and may still answer.
+- Closing the reading half sends nothing. What still comes is dropped when the connection is closed.
+- **The connection is closed when the second half is closed,** in either order.
+- A connection is split once, and the halves are not joined again. After `split()` the `Conn` knows its places and its state only: its reader, its writer, `shutdown()`, `plain()` and a second `split()` are a bug, and its `close` does nothing.
+- An exit or a cancel in one branch of the `par` ends the other branch, so both halves close.
+- A half goes to a task as a connection does: a function takes it and binds it with `use`.
+- A named pipe has one end for both ways, so closing its writing half sends nothing.
+- `plain()` is for a provider that keeps connections. Its value is not a resource, and nothing closes it by itself.
 
 ## Listening
 
