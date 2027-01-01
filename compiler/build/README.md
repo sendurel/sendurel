@@ -389,6 +389,8 @@ Past the bound, at most once an hour, a build removes the entries used longest a
 
 `compiler/build/scripts/check-options.sh` checks the keys of `[build]` in a manifest on Linux x64: what each one changes in a program, that a target's section wins, and that a changed key builds again with the same cache.
 
+`compiler/build/scripts/check-threads.sh` checks `threads`: the same program and the same cache for 1, 2, 3 and 9 threads, the same message when an object cannot be written, and a build that is interrupted.
+
 `compiler/build/scripts/check-growth.sh` checks that a check and a build of twice the source take about twice the time, over programs it writes itself. It fails above a ratio of 3.4, where a straight line is near 2 and a square near 4.
 
 `cli/scripts/check-ready.sh` checks the ready-built files with the tool.
