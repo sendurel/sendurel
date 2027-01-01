@@ -5,6 +5,7 @@
 # each file with test blocks, with their number, and
 # under it a line for each block that does not pass.
 # A target with no block has the line `none`.
+import glob
 import os
 import re
 import signal
@@ -34,12 +35,32 @@ def tested(package):
         os.path.isdir(t) and any(f.endswith(".sndl") for f in os.listdir(t))
 
 
-def is_test_package(d):
+def is_kind(d, kind):
     m = d + "/package.toml"
     if not os.path.isfile(m):
         return False
     with open(m, encoding="utf-8") as f:
-        return re.search(r'^kind\s*=\s*"test"', f.read(), re.M) is not None
+        return re.search(r'^kind\s*=\s*"%s"' % kind, f.read(),
+                         re.M) is not None
+
+
+def is_test_package(d):
+    return is_kind(d, "test")
+
+
+def lacks_library(d, use_eval):
+    # a package over a native package of the toolchain
+    # calls its library: it runs as native code, and
+    # where the library is built, which the package's
+    # scripts/build.sh does
+    with open(d + "/package.toml", encoding="utf-8") as f:
+        names = re.findall(r'^"(ext/[a-z0-9-]+)"\s*=', f.read(), re.M)
+    for n in names:
+        if not is_kind(n, "native"):
+            continue
+        if use_eval or not glob.glob(n + "/native/*/*"):
+            return True
+    return False
 
 
 def targets(use_eval):
@@ -52,11 +73,15 @@ def targets(use_eval):
     out = []
     for p in sorted(os.listdir("std")):
         d = "std/" + p
-        if not p.startswith(".") and os.path.isdir(d):
+        if not p.startswith(".") and os.path.isdir(d) \
+                and not lacks_library(d, use_eval):
             out.append((d, d))
     for p in sorted(os.listdir("ext")) if os.path.isdir("ext") else []:
         d = "ext/" + p
-        if os.path.isfile(d + "/package.toml"):
+        # a native package may have nothing to test
+        if os.path.isfile(d + "/package.toml") \
+                and (tested(d) or not is_kind(d, "native")) \
+                and not lacks_library(d, use_eval):
             out.append((d, d))
     for top, dirs, files in os.walk("tests"):
         dirs.sort()
@@ -319,7 +344,9 @@ def main(args):
                     print("    " + l[:200])
     gone = []
     if not only and not part:
-        gone = [t for t in kept if t not in new]
+        gone = [t for t in kept if t not in new
+                and not (os.path.isfile(t + "/package.toml")
+                         and lacks_library(t, use_eval))]
         for t in gone:
             print("GONE %s" % t)
     print("check-suite%s: %d targets, %d blocks, %d pass, %d do not; "
