@@ -10,6 +10,7 @@ import std/fs
 import std/fs { Fs, path }
 import std/os
 import std/os { Env, Process }
+import std/sync { parMap }
 import sndl/check
 import sndl/check { Db, Stop }
 import sndl/eval
@@ -70,6 +71,10 @@ import sndl/source
 ///   (`sndl run --copies`).
 /// - `chains`: list where a chain of walks over a
 ///   collection was cut (`sndl build --chains`).
+/// - `threads`: how many modules are made into
+///   machine code at once, each on a thread of
+///   its own. The program is the same for every
+///   number.
 /// - `keepObjects`: leave the objects beside
 ///   the output.
 /// - `specialize`: a function marked
@@ -99,6 +104,7 @@ pub data Options = (
   copies: Bool = false,
   specialize: Bool = true,
   chains: Bool = false,
+  threads: Int = 1,
 )
 
 /// What a build did: the modules, how many
@@ -336,6 +342,8 @@ fn buildWith(o: Options, p: machine.Prog, surfaces: List<Str>, seed: Int,
   let dir = if o.cache != "" then o.cache + "/obj" else ""
   let tm = o.times
   var t0 = Clock.now().unixMs
+  var found: List<Option<ModuleOut>> = []
+  var missing: List<Making> = []
   for (i, m) in p.mods.indexed
     let testing = o.testing and hasTests(m)
     let key = objectKey(o, m, surfaces[i], testing, seed)
@@ -345,18 +353,22 @@ fn buildWith(o: Options, p: machine.Prog, surfaces: List<Str>, seed: Int,
     if dir != "" and cached == None then
       cached = takeReady(rd, key, file)
       if cached != None then ready += 1
-    match cached
-      Some(mo) =>
-        outs .= push(mo)
-        kept += 1
-      None =>
-        let (bytes, mo) = makeObject(o, p, i, testing, seed)
-          on bad(t) => exit bad(Failure([], t))
-        writeCached(file, bytes, metaText(mo))
-          on bad(t) => exit bad(Failure([], t))
-        outs .= push(mo)
-        made += 1
+    if cached == None then
+      missing .= push(Making(i, file, testing))
+      made += 1
+    else
+      kept += 1
+    found .= push(cached)
     objs .= push(file + ".o")
+  let news = makeObjects(o, p, missing, seed)
+    on bad(t) => exit bad(Failure([], t))
+  var at = 0
+  for f in found
+    match f
+      Some(mo) => outs .= push(mo)
+      None =>
+        outs .= push(news[at].out)
+        at += 1
   if tm then
     printError("objects {(Clock.now().unixMs - t0)} ms")
     t0 = Clock.now().unixMs
@@ -440,6 +452,64 @@ fn makeObject(o: Options, p: machine.Prog, i: Int, testing: Bool,
     unwind: o.target.os == "Windows")
     on bad(t) => exit bad("{p.mods[i].path}: {t}")
   (bytes, mc.out)
+
+// An object to make: the module by its number,
+// the file under which it is kept, and whether
+// its test blocks are in it.
+data Making = (at: Int, file: Str, testing: Bool = false)
+
+// What the object of a module needs, and the hash
+// of the object when it was asked for.
+data Made = (out: ModuleOut, sum: Str)
+
+// The most threads a pool has.
+let mostThreads = 255
+
+// Makes and writes objects, as many at once as the
+// options say. The results are in the order of
+// `todo`, and so is the message when more than one
+// fails: nothing tells how many threads there were.
+// One thread works without a pool.
+fn makeObjects(o: Options, p: machine.Prog, todo: List<Making>, seed: Int,
+               sums: Bool = false): List<Made> | bad: Str
+    needs Fs, Clock =
+  let n = smaller(smaller(o.threads, todo.size), mostThreads)
+  var out: List<Made> = []
+  if n < 2 then
+    for w in todo
+      out .= push(makeWritten(o, p, w, seed, sums) on bad(t) => exit bad(t))
+    return out
+  // the largest first: one that is begun last
+  // would leave the other threads with nothing
+  let order = (0..todo.size).toList.sortBy(
+    j => p.mods[todo[j].at].units.size, order: Descending)
+  let made = onThreads(o, p, order.map(j => todo[j]), seed, sums, n)
+  var place = List.repeat(0, todo.size)
+  for (k, j) in order.indexed
+    place = place with [j: k]
+  for k in place
+    match made[k]
+      Ok(mo) => out .= push(mo)
+      Err(t) => exit bad(t)
+  out
+
+// Each free thread takes the next module. Without
+// the limit every module would be begun at once,
+// and one that is begun stays on its thread.
+fn onThreads(o: Options, p: machine.Prog, todo: List<Making>, seed: Int,
+             sums: Bool, n: Int): List<Result<Made, Str>> needs Fs, Clock =
+  with Async = threadPool(n)
+  parMap(todo, limit: n, f: w =>
+    let r = makeWritten(o, p, w, seed, sums) on bad(t) => return Err(t)
+    Ok(r))
+
+// Makes one object and writes it.
+fn makeWritten(o: Options, p: machine.Prog, w: Making, seed: Int,
+               sums: Bool): Made | bad: Str needs Fs, Clock =
+  let (bytes, mo) = makeObject(o, p, w.at, w.testing, seed)
+    on bad(t) => exit bad(t)
+  writeCached(w.file, bytes, metaText(mo)) on bad(t) => exit bad(t)
+  Made(mo, if sums then hashBytes(bytes) else "")
 
 // The surfaces each module's object reads, as
 // one text for each module: the hash of the
