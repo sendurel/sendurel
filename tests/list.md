@@ -231,6 +231,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1254 | `resume_shares_cell.sndl` | Two copies of a continuation share a `Shared` cell |
 | T-069 | `through_parameters.sndl` | Map called with a function that needs an effect |
 | T-1128 | `type_from_rest.sndl` | A type variable found only in the rest of a continuation |
+| T-3002 | `unnamed_drop_order.sndl` | The kept continuations of a list or a tuple with no name end the last one first |
 | T-784 | `walk_leaks.sndl` | A bug or a cancel that walks out of a `supervise` or a resumed block leaves no object |
 | T-252 | `with_block.sndl` | The block form of `with`, a second provider that hides the first, and where each ends |
 | T-616 | `with_in_a_clause.sndl` | A clause that resumes keeps its own `with` after the `resume`, and gives it back at its end |
