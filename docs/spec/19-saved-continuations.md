@@ -90,7 +90,7 @@ fn next<T>(
 - Inside the clause, where the operation is known, a copy of the `resume` of an operation that is not `@multishot` is a compile error. A kept continuation does not say its operation, so a copy of one elsewhere is checked when it runs, and is a `bug`.
 - A name that holds a continuation of effects with no `@multishot` operation, as a `Pull` does, is not held where a `@multishot` operation is performed. The rest of the block may run more than once, and the continuation only once. It is a compile error.
 - The same holds for a value with no name: a list that a `for` walks, and a value that a call lends with `&`.
-- A function whose type is marked `unique` runs once, and may hold such a continuation. Held where a `@multishot` operation is performed and used on a way after it, it is a compile error too. One that was called before and is not used again is fine, and so is one used only in another arm of the `if` or `match`.
+- A function whose type is marked `unique` runs once, and may hold such a continuation. Held where a `@multishot` operation is performed and used on a way after it, it is a compile error too. One that was called before and is not used again is fine, and so is one used only in another arm of the `if` or `match`. In a loop the next round counts, and so do the arms below a guard that performs the operation.
 
 ```
 fn run(g: unique keep () -> Int)
