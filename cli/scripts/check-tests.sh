@@ -802,6 +802,20 @@ run test seed.sndl
 run test seed.sndl
 grep -q 'trying the seed' $D/log
 expect "and forgotten once the run passes" 1 $?
+# an error in a module of the package that only a
+# test file imports stops the run, as a build does
+mkdir -p $D/seen/src/seen/part $D/seen/tests
+cd $D/seen || exit 1
+printf '[package]\nname = "me/seen"\nversion = "0.1.0"\nkind = "app"\n' > package.toml
+printf 'fn main() = print(1)\n' > src/seen/main.sndl
+printf 'pub fn first(): Int = 1\npub fn wrong(): Int = "text"\n' \
+  > src/seen/part/part.sndl
+printf 'import seen.part as part\n\ntest "first" { assert part.first() == 1 }\n' \
+  > tests/part.sndl
+run test
+grep -q 'part.sndl:2:23: expected `Int`, found `Str`' $D/log
+expect "an error beside the tests is shown" "0 1" "$? $code"
+expect "and no block runs" 0 "$(grep -c '^tests: ' $D/log)"
 cd /
 rm -rf $D
 exit $bad
