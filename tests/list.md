@@ -452,6 +452,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1704 | `index_item_lent.sndl` | An `Index` that lends a unique item |
 | T-1364 | `index_lends.sndl` | `Index` lends its collection, so a unique type takes `s[i]` |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
+| T-1624 | `moved_in_block.sndl` | A resource of a `use` that moves inside a branch of `par` or `race`, or inside the block of `supervise` or `scope`, is closed once |
 | T-077 | `object_var.sndl` | A counter object that captures a var |
 | T-772 | `owned_provider.sndl` | A provider of the type `resource E` owns the resources its clauses capture. `with` takes it over and closes it after the lines it covers, on every way out: the end, an exit, a `return`, a bug and a cancel. A plain provider fits where one is expected |
 | T-775 | `owned_provider_values.sndl` | A `resource Db` as a value like others: in a list, an `Option`, a field, a loop, with a plain provider in its place, and one that owns another |

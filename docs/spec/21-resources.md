@@ -207,6 +207,15 @@ A `resource data` has no `close` of its own. A resource that needs its own clean
 
 `use` closes the value only on the paths where it is still owned, so a function can open, prepare and return a resource safely.
 
+The value may move inside a block too: in a branch of `par` or `race`, and in the block of `supervise` or `scope`. The `use` then has nothing left to close.
+
+```
+use conn = open(a)
+par
+  n = serve(conn)   // moves, and is closed there
+  m = count()
+```
+
 **A resource inside a tuple.** `use` takes a tuple pattern. Each part that is a resource is a `use` binding of its own.
 
 ```
