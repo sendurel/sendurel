@@ -131,6 +131,7 @@ under<Clock, Bool>(fixed(noon)) {
 - The provider is in force for the rest of the scope, for every use of the effect that `A` stands for, as with an effect written by name.
 - A block that needs `A`, called where nothing installs `A`, is a compile error.
 - A function that installs no provider writes `needs A`. A call of it then needs the effect that it gives `A`.
+- An object keeps the provider of its place for `A` too: a clause that calls a function that needs `A` runs it under the `with A = a` around the object.
 
 **Bare names that meet.** An operation is found as a function is, by its name and the type of its first argument.
 

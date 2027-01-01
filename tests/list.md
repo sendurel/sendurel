@@ -218,6 +218,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-677 | `multishot_same_name.sndl` | Of two effects with an operation of one name, a clause answers the one the block uses |
 | T-1354 | `need_fills_type.sndl` | A function value whose type says a need fills the type variable of the need of a parameter |
 | T-1252 | `needs_of_givens_only.sndl` | A private function that lists a given has its effects worked out |
+| T-3441 | `object_scope.sndl` | An object keeps the provider that a type variable stands for, whatever its clause does |
 | T-694 | `on_takes_all.sndl` | An `on` clause whose pattern takes every value apart takes the exit out of the function, also in the compiled form |
 | T-3006 | `once_function_before.sndl` | A function whose type is marked `unique`, called before a `@multishot` operation and not used after it: the rest of the block may run more than once |
 | T-1122 | `one_name_two_operations.sndl` | Two operations of one name, told apart by the first argument |
