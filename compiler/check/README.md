@@ -1097,6 +1097,9 @@ around the call installs it, and X12 for a block
 whose type does not name `A`. A call of a function
 with `needs A` needs the effect it gives `A`, as if
 the signature named that effect.
+A kept lambda may run after the `with`, so its type
+names `A`, X11 when it does not (`keptOver`,
+xsolve.sndl).
 
 ```
 fn run<A>(body: {Int needs A}): Int =
