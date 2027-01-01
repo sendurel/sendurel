@@ -33,7 +33,7 @@ pub fn encode<T>(value: T,
 `DecodeError` is core's, with `Codec`:
 
 ```
-pub data DecodeError =
+pub open data DecodeError =
   (message: Str, path: Str)
 ```
 
@@ -61,7 +61,7 @@ let s = json.encode(u)
 The options of one run: those the derived `Codec` reads, and what JSON does alone on text.
 
 ```
-pub data Options =
+pub open data Options =
   (codec: CodecOptions,
    indent: Int,
    reading: Reading,
@@ -371,7 +371,7 @@ pub data Change =
   | Test(path: Str, value: Json)
   derives Eq
 
-pub data PatchError =
+pub open data PatchError =
   (change: Int, message: Str)
   derives Eq
 
