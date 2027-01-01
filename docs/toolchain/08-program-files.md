@@ -59,7 +59,7 @@ A line that starts with `//:` is a line of the manifest. After the mark and one 
 | `[build]`, `[build.TARGET]` | As in a package |
 | `[vars]`, `[imports]` | As in a package |
 | `[package]` | `name`, `version` and the describing keys |
-| `[app]` | `interface = "console"` alone |
+| `[app]` | `interface = "console"` and `files`, whose paths start at the folder of the file |
 
 `kind`, `exports`, `[preludes]`, `[native]` and `[publish]` are refused: they are for a package with a `package.toml`. The name may have no group, as `name = "count"`.
 

@@ -66,6 +66,31 @@ let page = fs.readText(dir.join("help.txt"))
   orelse "no help"
 ```
 
+## The copied files
+
+```
+pub fn filesDir(package: Str = ""): Path
+    | io: IoError needs Env
+```
+
+- `filesDir()` gives the folder of the files that the build copied for the program, as `files` under `[app]` of its manifest says: the folder of the program's own file.
+- With the name of a library it gives the folder of that library's files, where the app put them. A library names itself: `filesDir("acme/fonts")`.
+- It takes `io` where `programFile` does, and `NotFound` for a library whose files the program does not have: it has none to copy, or the app leaves them out.
+- In an app bundle of macOS the folder is `Contents/Resources`, beside `Contents/MacOS` with the program.
+- Nothing says that the folder or a file in it is there. Reading one is `Fs`'s.
+- On the interpreter a call ends the program with a message, as one of `programFile` does.
+
+```
+with Fs = fs.hostFs
+let dir = filesDir()
+  on io(_) => fail("where am I?")
+let level = fs.readText(
+  dir.join("levels", "1.txt"))
+  orelse "no level"
+```
+
+[Packages](../../docs/toolchain/03-packages.md), "Files beside the program", has the rules of the key.
+
 ## The PATH
 
 ```
