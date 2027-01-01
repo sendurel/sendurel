@@ -581,6 +581,9 @@ let header = &buf[0..16]   // reads
 let body   = &buf[16..]
 let win    = !buf[16..]    // stores
 sort(!nums[..n])           // the call says so
+// a list too: `&xs`, and `!xs` of a `var`
+var xs = [3, 1, 2]
+sort(!xs[1..])             // [3, 1, 2]
 
 fn pop<T>(xs: !List<T>): T | empty = ...
 

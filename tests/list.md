@@ -416,6 +416,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-016 | `int_literals.sndl` | Decimal, hexadecimal, binary and octal forms of one value |
 | T-017 | `int_overflow.sndl` | Adding past the range is a bug |
 | T-1375 | `list_lends_slice.sndl` | A list lends as a slice that reads: the whole list and a part of it, with no copy, beside an array |
+| T-1727 | `list_storing_slice.sndl` | A list lends as a slice that stores: the stores change the list of the place, and no other name of the list sees them |
 | T-1268 | `literal_beside.sndl` | A literal takes the type of what stands beside it |
 | T-900 | `literal_beside_two_givens.sndl` | A number literal beside an operator whose type has two givens A type that is multiplied by itself and by a number takes a literal as the number |
 | T-296 | `literal_text.sndl` | Escapes, insertions and the forms of a text over several lines |
@@ -1203,15 +1204,18 @@ Each breaks one rule, which its text names.
 | T-853 | `lent_twice_two_loops.sndl` | The elements of two loops over one list are lent in one call |
 | T-1413 | `list_for_slice.sndl` | A list of small numbers where a slice is expected, at a parameter that is not the first: only an array of them holds them packed |
 | T-1415 | `list_for_slice_store.sndl` | A list is lent to a function that stores through its slice: the store would change a value that another name holds too |
-| T-1379 | `list_no_storing_slice.sndl` | A list lends as a slice that reads only: a slice that stores is taken from an array |
+| T-1379 | `list_no_storing_slice.sndl` | A slice that stores into a list is taken from a list that no variable holds |
 | T-1736 | `list_of_c_numbers.sndl` | A list of a small number of C, of data with C's layout or of a type variable does not lend as a slice, and nor does a part of one: foreign code would read other numbers |
 | T-1377 | `list_part_where_list.sndl` | `&xs[a..b]` of a list is a slice, and does not pass where a list is asked |
 | T-1197 | `list_pattern_text.sndl` | A list pattern for a text |
 | T-1737 | `list_ptr.sndl` | A list has no address for C, whatever it holds: it is a value, and C could change it |
 | T-382 | `list_read_moves_item.sndl` | The block of a list's `read` moves out the element it borrows |
+| T-1730 | `list_slice_run_twice.sndl` | A slice that stores into a list is held where a `@multishot` operation runs |
 | T-1378 | `list_small_no_slice.sndl` | A list of small numbers does not lend as a slice: it holds a word for each item, and an array holds them packed |
+| T-1728 | `list_stored_and_lent.sndl` | A call stores into a list through a slice, and is given the list a second time |
 | T-1376 | `list_stored_beside_part.sndl` | A list is stored into while a part of it, lent as a slice with a name, is still used |
 | T-682 | `list_two_rests.sndl` | A list pattern with two rests |
+| T-1729 | `list_used_while_stored.sndl` | A list is used while a slice that stores into it has a name that is still used |
 | T-1198 | `literal_minus_unsigned.sndl` | A negative literal for an unsigned type |
 | T-1199 | `literal_no_default.sndl` | A literal with several candidates and none for its default |
 | T-245 | `literal_too_big.sndl` | A literal that does not fit its type |

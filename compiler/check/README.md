@@ -688,7 +688,7 @@ The page is that of the reference.
 | U07 | a resource captured by a kept function or an object | [Resources][res] |
 | U08 | a resource bound with `let` or `var` | [Resources][res] |
 | U09 | a resource that is dropped | [Resources][res] |
-| U10 | one place lent or passed in-out twice in one call, or used by a function of the call | [State and borrowing][bor] |
+| U10 | one place lent or passed in-out twice in one call, or used by a function of the call; a list given to a call beside a slice that stores into it | [State and borrowing][bor] |
 | U11 | a borrow, a unique type or a resource for a type variable that does not take it, at a call | [State and borrowing][bor] |
 | U12 | a `become` that is not the last thing its function does, or that lends a local | [Blocks][blk] |
 | U13 | a `close` that leaves a captured resource open | [Resources][res] |
@@ -699,7 +699,7 @@ The page is that of the reference.
 | U18 | a branch of `par` or `race` that changes a `var` from outside, or shares a value that is not plain | [Concurrency][conc] |
 | U19 | `use` of a value that is no resource | [Resources][res] |
 | U20 | a second use of the value of an `@inplace` variable, which would copy it | [Memory model][mem] |
-| U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used; an item stored into an array while a slice of it with a name is still used | [State and borrowing][bor] |
+| U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used; an item stored into an array while a slice of it with a name is still used; a list used while a slice that stores into it has a name that is still used, or by a clause around the block | [State and borrowing][bor] |
 | U22 | a function that gives back a borrow of what it owns or made, or a name for a borrow of a value that has none | [State and borrowing][bor] |
 | U32 | a value that must be finished, still owned at a normal end of its block | [Resources][res] |
 | U33 | `close` by name of a type marked `@finish`, outside its module | [Resources][res] |
@@ -1173,7 +1173,12 @@ may lend:
   way, and the end of a loop around a use stands
   for the next round. A change in a local function
   runs where the function is used. Through a slice
-  an item may be stored.
+  an item may be stored. A list that a slice stores
+  into (`&!` in the checked body) is not read either
+  (`storedRead`), nor used by a clause around the
+  block (`storedClause`). Core makes the list of the
+  place unshared once, when the slice is made, so a
+  second holder would see the stores.
 - U22: a call whose result is a borrow counts as a
   local with no name (`uGives`, urec.sndl). `made`
   has the arguments that the call is lent, and the

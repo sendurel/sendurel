@@ -388,8 +388,28 @@ dot(&xs[1..], &m)    // a list, an array
 - A function of the list, or of an interface that a list has, is found first: `xs.size` is the size of the list. One over a `&[T]` is called for a list only when no other has the name.
 - A part with a name holds the list as it holds an array: `let part = &xs[1..]`, and till the last use of `part` the list gets no new value and no item is stored into it.
 - A list holds a word for each item, and an array holds small numbers packed. So a list of `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `F32`, `Bool` or `Char` does not lend as a slice. Nor does a list of a number type of C that is as small on any system, such as `CInt` and `CLong`, of data marked `@layout(C)`, or of a type variable, which may be any of these. `let a: Array<T> = [..xs]` copies its items into an array.
-- A list does not lend as a `![T]`. A slice that stores is taken from an array.
 - `Bytes` does not pass where a slice is expected: `b.toArray` copies the bytes into an array.
+
+**A list lends as a slice that stores**, from a place: a `var` or an in-out parameter, followed by any fields and indexes. The stores change the list of that place.
+
+```
+fn scale(xs: ![Float], by: Float) =
+  for i in 0..xs.size
+    xs[i] *= by
+
+var xs = [1.0, 2.0, 3.0]
+let old = xs
+scale(!xs, 2.0)       // [2.0, 4.0, 6.0]
+scale(!xs[1..], 0.5)  // [2.0, 2.0, 3.0]
+// `old` is still [1.0, 2.0, 3.0]
+```
+
+- A list is a value, so no other name of it sees the stores. The slice is made of a list that has one holder: a list that is shared is copied once, when the slice is made. Every store through the slice is then in place.
+- `!xs` and `!xs[a..b]` of a list that is in no such place, as one of a `let`, is a compile error: the stores would be lost.
+- `![T]` is the slice and `!List<T>` the variable. The size of the list does not change through a slice.
+- While a slice that stores into a list has a name that is still used, the list is not used at all, by its name or by a function that reads it: `let old = xs` would give a value that changes with the next store. This is a compile error. Read the items through the slice, or use the list after the last use of the slice. A clause of a `handle` does not use the list either, when a slice in the block stores into it.
+- A call that is given such a slice is not given the list a second time, nor a value that holds the list. Two parts whose bounds keep them apart do go into one call, as `add(!xs[..k], &xs[k..])`. An item or a size may be read for another argument: `scale(!xs, xs[0])`.
+- No `@multishot` operation runs while such a slice is held: both runs would change one list.
 
 **Slices side by side.**
 
