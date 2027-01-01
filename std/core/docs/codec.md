@@ -15,7 +15,7 @@ pub data Plain =
   | PTagged(name: Str, value: Plain)
   | PWide(Str)
 
-pub data DecodeError =
+pub open data DecodeError =
   (message: Str, path: Str)
 
 pub codata Codec<T> =
@@ -119,7 +119,7 @@ data Account =
 ## The options of a run
 
 ```
-pub data CodecOptions =
+pub open data CodecOptions =
   (names: Naming,
    matching: Matching,
    unknown: Unknown,

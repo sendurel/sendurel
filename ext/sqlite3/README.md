@@ -239,7 +239,7 @@ Two connections cannot write one database at the same time. The second one waits
 ## Errors
 
 ```
-pub data SqliteError = (
+pub open data SqliteError = (
   failure: Failure,
   code: Int,
   message: Str,

@@ -297,7 +297,7 @@ t.finish()
 An archive that a program did not make itself may be broken, or made to do harm. Reading it takes the exit `bad` and never a `bug`.
 
 ```
-pub data ArchiveError =
+pub open data ArchiveError =
   | Corrupt(message: Str)
   | TooLarge(limit: Int)
   | Checksum

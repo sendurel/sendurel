@@ -89,7 +89,7 @@ for x in xml.elements(&file, "line")
 ## Options
 
 ```
-pub data Options =
+pub open data Options =
   (codec: CodecOptions, indent: Int,
    declared: Bool, space: Str,
    spaces: List<(Str, Str)>,

@@ -74,6 +74,8 @@ pub effect Log =
 - A new operation or a new given can meet a name in the same way: a bare call in another module may then fit two effects, or two interfaces of one type may offer the name. It is an error at that call, which its author writes in the full form. None of these clashes makes the addition a breaking change.
 - Adding a given with a type variable to a published interface is a breaking change, because it can overlap a given of another package.
 
+**The libraries of this repository** mark as open every error type that an exit carries, as `ParseError` and `IoError`, and every record of options, as the `Options` of `std/json`. A program that looks inside such an error has a default branch, and one that reads such a record names its fields.
+
 **What breaks a caller in another package,** and what does not:
 
 | Change | Breaks |
