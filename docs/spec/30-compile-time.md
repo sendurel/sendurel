@@ -211,6 +211,7 @@ dot([1, 2], [3, 4])          // dot<Int>
 
 - There is one copy for each set of types, however many calls name it and whichever package they are in. A call from another package has a copy too.
 - In a copy a given is the given of the type, so `+` on two floats is the addition of the machine, as in a function written for `Float`.
+- A named given is part of the set. `dot<Int>` and `dot<Int by wrap>` have a copy each, with the givens of its call.
 - It never changes what a program means. A program gives the same result with every `@specialize` removed.
 - The function itself stays. A call takes it where a type is not known: inside another generic function without the mark, and where a type variable of the caller is in the type.
 - A marked function that calls a marked function calls its copy.
