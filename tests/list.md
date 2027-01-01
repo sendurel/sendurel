@@ -1007,6 +1007,7 @@ Each breaks one rule, which its text names.
 | T-3206 | `asm_block_thread.sndl` | A block does not change the register of the thread |
 | T-3211 | `asm_block_unknown.sndl` | A block with an instruction the assembler does not know |
 | T-1906 | `asm_call.sndl` | A text in assembly calls nothing |
+| T-3212 | `asm_extern_none.sndl` | A routine with no convention outside the runtime |
 | T-1907 | `asm_feature.sndl` | An instruction that not every processor has |
 | T-1904 | `asm_kept_register.sndl` | A register that the convention keeps is changed |
 | T-1911 | `asm_loop_push.sndl` | A loop in assembly pushes, and the stack moves in each round |
