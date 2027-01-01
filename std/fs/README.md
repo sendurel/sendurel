@@ -196,7 +196,7 @@ pub fn move(from: Path, to: Path)
     | io: IoError needs Fs
 ```
 
-- `copyTree` copies a file, a link or a directory with all it holds, with the modes. A link stays a link. A special file is `Invalid`, and so is a `to` inside `from`.
+- `copyTree` copies a file, a link or a directory with all it holds, with the modes. A link stays a link. A special file is `Invalid`, and so is a `to` that is `from` or lies inside it, also when a link, `..` or another spelling leads there. Nothing is written then.
 - `move` is a `rename` on one disk. To another disk it copies and then removes the source.
 
 ## Watching a directory
