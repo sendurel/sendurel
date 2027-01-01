@@ -279,7 +279,7 @@ pub fn service(base: Uri, headers: Headers
   let outer = Http
   .fetch(req, most) =>
     let target = base.join(req.target)
-    wholeLocation(target, outer.fetch(
+    wholeLocation(base, target, outer.fetch(
       forService(base, headers, req, target), most))
   .begin(req, size) =>
     let target = base.join(req.target)
@@ -299,11 +299,15 @@ fn forService(base: Uri, headers: Headers,
       hs = Headers(hs.items.push((k, v)))
   Request(req.method, target, hs, req.body)
 
-// The answer with its `Location` as a whole
-// address, so that who follows it need not know
-// the address that the layer asked. The step is
+// The answer with a `Location` that who follows
+// it can read without the address that the
+// layer asked: a path from the root when the
+// step stays at the service, so that it is the
+// same place to `send` as the request was, and
+// a whole address otherwise. The step is
 // checked here, as `send` checks it.
-fn wholeLocation(asked: Uri, r: Response): Response
+fn wholeLocation(base: Uri, asked: Uri, r: Response)
+    : Response
     | net: NetError =
   let s = r.status
   if s != 301 and s != 302 and s != 303
@@ -312,9 +316,19 @@ fn wholeLocation(asked: Uri, r: Response): Response
   let where = r.headers.get("Location")
     on none => return r
   let to = stepTo(asked, where)
+  let text = if sameOrigin(base, to) then pathOf(to)
+    else "{to}"
   r with (headers: Headers(r.headers.items.map(
-    ((k, v)) => if same(k, "Location") then (k, "{to}")
+    ((k, v)) => if same(k, "Location") then (k, text)
       else (k, v))))
+
+// the path and the query of an address, as the
+// first line of a request names them
+fn pathOf(u: Uri): Str =
+  let pathText = if u.path == "" then "/" else u.path
+  match toOption { u.query }
+    Some(q) => "{pathText}?{q}"
+    None => pathText
 
 // ---- the proxy
 
@@ -322,9 +336,11 @@ fn wholeLocation(asked: Uri, r: Response): Response
 /// none, or one that the program names.
 ///
 /// `Found` reads the variables `http_proxy`,
-/// `https_proxy` and `no_proxy` of the
-/// environment, and the same in capitals, when
-/// the client is made.
+/// `https_proxy`, `all_proxy` and `no_proxy` of
+/// the environment, and the same in capitals,
+/// when the client is made. A proxy with another
+/// scheme than `http` is not supported: each
+/// request that would go through it takes `net`.
 pub data Proxy =
   | Found
   | Direct
@@ -352,10 +368,15 @@ fn found(): Proxies needs Env =
   let secure = variable("https_proxy")
   let secure2 = if secure != "" then secure
     else variable("HTTPS_PROXY")
+  let all = variable("all_proxy")
+  let all2 = if all != "" then all
+    else variable("ALL_PROXY")
   let skip = variable("no_proxy")
   let skip2 = if skip != "" then skip
     else variable("NO_PROXY")
-  Proxies(proxyAt(plain2), proxyAt(secure2),
+  Proxies(
+    proxyAt(if plain2 != "" then plain2 else all2),
+    proxyAt(if secure2 != "" then secure2 else all2),
     skip2.split(",").map(s => s.trim.lower)
       .filter(s => s != ""))
 
@@ -368,7 +389,6 @@ fn proxyAt(text: Str): Option<Uri> =
   let whole = if text.contains("://") then text
     else "http://" + text
   let u = uri(whole) orelse return None
-  if lowerScheme(u) != "http" then return None
   Some(u)
 
 // Whether a host is in the list of those that
@@ -441,7 +461,7 @@ fn guard(p: Pool): Guard =
   .close() => p.close()
 
 fn pool(idle: Duration, life: Duration,
-        perHost: Int): Pool needs Clock =
+        perHost: Int, inAll: Int): Pool needs Clock =
   let kept: Shared<Map<Key, List<Idle>>> =
     Shared([:])
   .take(k) =>
@@ -470,11 +490,71 @@ fn pool(idle: Duration, life: Duration,
           taken = true
           m with [k: Idle(c, born, now) :: xs])
     if not taken then c.close()
+    // the connections of hosts that are not
+    // asked again would wait for good
+    // and a program that asks many hosts would
+    // hold a connection to each: over `inAll`,
+    // those that waited longest go
+    var old: List<PlainConn> = []
+    kept.update(m =>
+      old = []
+      var count = 0
+      var out: Map<Key, List<Idle>> = [:]
+      for (key, xs) in m.entries
+        let live = xs.filter(x => now - x.since < idle
+          and now - x.born < life)
+        for x in xs
+          if not (now - x.since < idle
+              and now - x.born < life) then
+            old .= push(x.conn)
+        count += live.size
+        if not live.isEmpty then
+          out = out with [key: live]
+      while count > inAll
+        var first: Option<Key> = None
+        var least = now
+        for (key, xs) in out.entries
+          // the last of a list waited longest
+          let x = xs[xs.size - 1]
+          if first is None or x.since < least then
+            first = Some(key)
+            least = x.since
+        let key = first.get orelse break
+        let xs = out.get(key) orelse []
+        old .= push(xs[xs.size - 1].conn)
+        let rest = xs.take(xs.size - 1)
+        out = if rest.isEmpty then out.remove(key)
+          else out with [key: rest]
+        count -= 1
+      out)
+    for x in old
+      x.close()
   .close() =>
     let all = kept.exchange([:])
     for (_, xs) in all.entries
       for x in xs
         x.conn.close()
+
+// A kept connection that is still good: one
+// that has nothing to read. An end, or bytes
+// that no request asked for, close it, and the
+// next is looked at.
+fn takeQuiet(kept: Pool, k: Key): Idle
+    | none
+    needs Async =
+  loop
+    let x = kept.take(k)
+    if isQuiet(x.conn) then return x
+    x.conn.close()
+
+fn isQuiet(c: PlainConn): Bool needs Async =
+  let _ = timeout(1.ms) {
+    c.read(1)
+  }
+    on late => return true
+    on end => return false
+    on net(_) => return false
+  false
 
 // a pool that keeps nothing
 fn noPool(): Pool =
@@ -491,7 +571,9 @@ fn noPool(): Pool =
 /// `idle`, or was opened longer ago than `life`,
 /// is closed and not used again, so a changed
 /// address of a host is seen. At most `perHost`
-/// connections wait for one host.
+/// connections wait for one host, and at most
+/// `inAll` for all hosts: beyond that, the one
+/// that waited longest is closed.
 ///
 /// A request is sent once. Only when a kept
 /// connection turns out to be closed is it sent
@@ -503,6 +585,8 @@ fn noPool(): Pool =
 /// @param(life) How long a connection is used.
 /// @param(perHost) The most connections that
 ///   wait for one host.
+/// @param(inAll) The most connections that wait,
+///   for all hosts together.
 /// @param(proxy) Which proxy is used.
 /// @param(through) A place that every
 ///   connection goes to, as a socket file. The
@@ -519,16 +603,19 @@ fn noPool(): Pool =
 /// @needs(Clock) Tells how long a connection has
 ///   waited.
 /// @needs(Env) Reads the variables of the proxy.
+/// @needs(Async) Looks at a kept connection
+///   before it is used again.
 pub fn client(idle: Duration = 60.sec,
               life: Duration = 5.minutes,
               perHost: PositiveInt = 32,
+              inAll: PositiveInt = 100,
               proxy: Proxy = Found,
               through: Option<Place> = None,
               secure: Secure = noSecure(),
               limits: Limits = defaultLimits)
     : resource Http
-    needs Connect, Clock, Env =
-  let kept = pool(idle, life, perHost)
+    needs Connect, Clock, Env, Async =
+  let kept = pool(idle, life, perHost, inAll)
   use g = guard(kept)
   let proxies = proxiesOf(proxy)
   let cfg = Setup(proxies, through, secure, limits)
@@ -566,11 +653,11 @@ fn planOf(cfg: Setup, req: Request): Plan
     else h
   let hostHeader = if p == usualPort(s) then bracketed
     else "{bracketed}:{p}"
-  let pathText = if u.path == "" then "/" else u.path
-  let origin = match toOption { u.query }
-    Some(q) => "{pathText}?{q}"
-    None => pathText
+  let origin = pathOf(u)
   let proxy = proxyFor(cfg, secure, h, p)
+  if proxy is Some(x) and lowerScheme(x) != "http" then
+    exit net(Protocol(
+      "a proxy with the scheme {lowerScheme(x)} is not supported"))
   let via = match cfg.through
     Some(place) => "{place}"
     None => match proxy
@@ -596,10 +683,10 @@ fn exchange(kept: Pool, cfg: Setup, plan: Plan,
             req: Request, most: Int): Response
     | net: NetError
     | stale
-    needs Connect, Clock =
+    needs Connect, Clock, Async =
   var reused = true
   var born = Clock.elapsed()
-  let c = match toOption { kept.take(plan.key) }
+  let c = match toOption { takeQuiet(kept, plan.key) }
     Some(x) =>
       born = x.born
       x.conn
@@ -612,33 +699,47 @@ fn exchange(kept: Pool, cfg: Setup, plan: Plan,
   let asked = not req.headers.has("Accept-Encoding")
     and not req.headers.has("Range")
     and req.method != Head
-  let bytes = requestBytes(req.method, plan.target,
-    outHeaders(req, plan, asked), req.body)
+  let headBytes = requestBytes(req.method, plan.target,
+    outHeaders(req, plan, asked), b"")
     on bad(f) => exit net(Protocol(f.describe))
-  c.write(bytes) on net(e) =>
-    if reused then exit stale
-    exit net(e)
+  let safe = req.method.isSafeToRepeat
+  // A request whose head did not go out whole
+  // was not run, so it may be sent again. Once
+  // the head is out, only a method that is safe
+  // to repeat may.
+  var failed: Option<NetError> = None
+  var again = reused
+  if safe or req.body.size == 0 then
+    c.write(headBytes + req.body)
+      on net(e) => failed = Some(e)
+    if not safe and failed is None then again = false
+  else
+    c.write(headBytes) on net(e) => failed = Some(e)
+    if failed is None then
+      again = false
+      c.write(req.body) on net(e) => failed = Some(e)
+  // An answer may be there though the write
+  // failed: a server that refuses a body says so
+  // and closes.
   let src = inbox(c)
   let head = firstHead(&src, cfg.limits)
     on end =>
-      if reused and req.method.isSafeToRepeat then
-        exit stale
-      exit net(Closed)
+      if again then exit stale
+      exit net(failed.get orelse Closed)
     on net(e) =>
-      if reused and req.method.isSafeToRepeat
-          and src.waiting() == 0 then
-        exit stale
-      exit net(e)
+      if again and src.waiting() == 0 then exit stale
+      exit net(failed.get orelse e)
   let f = framing(head, req.method)
     on bad(x) => exit net(Protocol(x.describe))
   let body = readBody(&src, f,
     cfg.limits with (body: most))
     on bad(x) => exit net(Protocol(x.describe))
-  let again = head.version == Http11
+  let keeps = head.version == Http11
     and f != UntilClose
     and not closes(head.headers)
     and src.waiting() == 0
-  if again then
+    and failed is None
+  if keeps then
     done = true
     kept.give(plan.key, c, born)
   unpacked(Response(head.status, head.headers, body),

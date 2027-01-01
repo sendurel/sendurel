@@ -80,19 +80,21 @@ pub fn client(
     idle: Duration = 60.sec,
     life: Duration = 5.minutes,
     perHost: PositiveInt = 32,
+    inAll: PositiveInt = 100,
     proxy: Proxy = Found,
     through: Option<Place> = None,
     secure: Secure = noSecure(),
     limits: Limits = defaultLimits)
     : resource Http
-    needs Connect, Clock, Env
+    needs Connect, Clock, Env, Async
 ```
 
 It is one provider, made in `main`. Its `with` closes the connections that wait.
 
-- **It keeps connections** for each scheme, host and port, and the requests of all tasks share them. At most `perHost` wait for one host.
+- **It keeps connections** for each scheme, host and port, and the requests of all tasks share them. At most `perHost` wait for one host, and at most `inAll` for all hosts: beyond that, the one that waited longest is closed.
 - **`idle` and `life` end a connection.** One that waited longer than `idle`, or was opened longer ago than `life`, is closed. So a changed address of a host is seen.
 - A connection goes back to the pool only when its answer was read to the end and nothing came after it.
+- **A kept connection is looked at before it is used.** One that the server closed meanwhile, or that has bytes which no request asked for, is closed, and the request takes another.
 - **`through`** sends every connection to one place, as a socket file. The host of an address then fills the header `Host` only.
 - **`limits`** is the most that the first line and the headers of an answer may have.
 - **`secure`** makes a connection safe for `https`. `noSecure()` refuses, with `net(Unsupported)`.
@@ -101,7 +103,9 @@ It is one provider, made in `main`. Its `with` closes the connections that wait.
 
 **gzip.** An answer that comes packed because the client asked is unpacked, and `most` counts the unpacked bytes. A request that names `Accept-Encoding` itself gets the bytes as they came.
 
-**A request is sent once.** Only when a kept connection turns out to be closed is it sent again, on a new one: always when it could not be written, and for the methods that are safe to repeat when no byte of an answer came.
+**A request is sent once.** Only when a kept connection turns out to be closed in the moment of the request is it sent again, on a new one: always when its first line and headers did not go out whole, and after that only for the methods that are safe to repeat, when no byte of an answer came.
+
+**An answer is read though the request could not be written whole.** A server that refuses a large body says so and closes, and the program gets that answer.
 
 **Names are looked up by `Connect`.** To keep a server that fetches what its users name away from private addresses, narrow the right below: `net.outgoing(to: ranges)` checks each address after the name was looked up.
 
@@ -114,13 +118,13 @@ pub data Proxy =
   | Via(at: Uri)
 ```
 
-- **`Found`** reads the variables `http_proxy`, `https_proxy` and `no_proxy` when the client is made, and the same in capitals. A program needs no `Env` of its own for it.
+- **`Found`** reads the variables `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy` when the client is made, and the same in capitals. A program needs no `Env` of its own for it.
 - **`Direct`** uses none, and **`Via(u)`** uses the one named, for every host.
 - A request for `http` goes to the proxy with its whole address. One for `https` asks the proxy for a way through, with `CONNECT`, and TLS runs inside it.
 - The user and password of the proxy's address go as `Proxy-Authorization: Basic`.
 - `no_proxy` is a list with commas: `*`, a name, which also stands for the hosts under it, an address, or a range as `10.0.0.0/8`, each with or without a port.
 - `HTTP_PROXY` in capitals is not read when `REQUEST_METHOD` is set: a CGI program gets the header `Proxy` of its caller under that name.
-- A proxy with another scheme than `http` is not used.
+- A proxy with another scheme than `http`, as `socks5`, is not supported. A request that would go through it is `net(Protocol(..))`, and never goes out directly.
 
 ## Layers
 
