@@ -22,7 +22,7 @@ fn main() =
 - A cancel ends a wait, and the `use` closes the connection. `timeout` is the only limit on time.
 - Small writes are sent at once. A write to a closed connection is an error and no signal. A program started from this one does not get the sockets.
 
-On Windows nothing of this page is built yet: every place is `net(Unsupported)`. The interpreter has the network in memory only.
+The interpreter has the network in memory only: a socket of the system is for compiled code.
 
 ## Three rights
 
@@ -183,7 +183,22 @@ use l = listen(local("/run/my/app.sock"))
 - A socket file is made for its owner only.
 - It is removed when its listener closes.
 - **A file that a crashed program left is taken over:** it is removed when it is a socket and nobody answers on it. Where somebody answers, `listen` is `net(InUse)`. A file that is no socket is never removed.
-- A path has at most 107 bytes on Linux and 103 on macOS.
+- A path has at most 107 bytes on Linux and Windows, and 103 on macOS.
+- On Windows the file has the rights of its folder, and a name of a zone is not looked up.
+
+## Named pipes
+
+```
+use c = connect(pipe("docker_engine"))
+use l = listen(pipe("my-app"))
+```
+
+- A pipe is a place of Windows, `\\.\pipe\` and its name. On another system it is `net(Unsupported)`.
+- It is a `Conn` like any other, so a protocol runs over it with no change.
+- **A pipe has one end for both ways.** `shutdown()` does nothing there, so a protocol over a pipe must say where a message ends.
+- A listener takes no client from another machine.
+- A server may learn who its client is, and may not act as the client.
+- `peerUser()` is `none`.
 
 ## Datagrams
 
@@ -311,5 +326,7 @@ pub fn own(s: PlainUdp): UdpSocket
 Not decided:
 
 - All names of this page.
+- What `listen` says of a pipe that another program has.
+- Who may open a pipe that a program listens at.
 - Whether `connect` with a name tries the next address after 250 ms, before the first has answered.
 - A socket joined to one peer, `udp(to: peer)`, and the interface of a multicast group.
