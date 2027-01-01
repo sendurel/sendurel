@@ -464,6 +464,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-078 | `borrow.sndl` | A borrow with &, and a slice of a buffer |
 | T-1703 | `borrow_result.sndl` | A function gives back a borrow of what it is lent |
 | T-1362 | `borrow_with_a_name.sndl` | `let c = &place` names a borrow, which holds its place until its last use |
+| T-1627 | `bug_before_use.sndl` | A parameter, and a name that a pattern binds, is closed when a bug or a cancel comes before the function moves it |
 | T-1430 | `call_other_fields.sndl` | A lambda, a block or a local function of a call uses the fields that the call does not hold |
 | T-520 | `capture_resource.sndl` | A resource that an object of a resource type captures moves into the object: the function that made it no longer closes it, and the object's `close` does, once. The parts of a tuple bound with `use` are each a binding of their own |
 | T-074 | `cleanup_bug.sndl` | A bug inside one cleanup does not stop the others |
