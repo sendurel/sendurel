@@ -22,7 +22,8 @@ log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 for f in "${files[@]}"; do
   f=${f##*/}
-  echo "${f%.*}"
+  # check-native.sh names a package with its ending
+  echo "${f%.sndl}"
 done | xargs -P "$jobs" -n 20 \
   compiler/machine/scripts/check-native.sh > "$log" 2>&1
 bad=$?
