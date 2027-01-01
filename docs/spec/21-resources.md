@@ -203,7 +203,7 @@ match conn
   None => ()
 ```
 
-Where the value has a name of a `use`, an arm may also take nothing and only read. The `use` then still closes the whole value. An arm that takes one part takes them all: it is an error to leave another resource that the pattern names.
+Where the value has a name of a `use`, an arm may also take nothing and only read. The `use` then still closes the whole value. An arm that takes one part takes them all: it is an error to leave another resource.
 
 ```
 use conn = find(a)
@@ -212,6 +212,20 @@ match conn
   None => ()
 // conn is closed here
 ```
+
+A part that has no name in the pattern counts too, as `_` or a field behind `..`, and so does the field beside one that moves. Nothing would close it. Only the pattern of a `use` line closes what its `_` stands for.
+
+```
+resource data Two = (a: Conn, b: Conn)
+
+match open2()
+  Two(a, _) => serve(a)   // error
+
+use t = open2()
+serve(t.a)   // error: `t.b` is left
+```
+
+With `p as x`, the name `x` and the names in `p` hold one value. It moves by one of them: `x`, or each part.
 
 The guard of an arm only reads. When it is false, the arms below still match the value, so a guard that moves one is a compile error.
 

@@ -955,6 +955,7 @@ Each breaks one rule, which its text names.
 | T-563 | `array_no_zero.sndl` | A new array of items that have no zero |
 | T-897 | `array_run_twice.sndl` | An array is held where a `@multishot` operation runs |
 | T-1016 | `array_write_two_branches.sndl` | Two branches of a par do not write items of one array |
+| T-1632 | `as_takes_twice.sndl` | The name of an `as` and the names in its pattern hold one value: it moves once |
 | T-879 | `assert_exclamation.sndl` | `assert !ok`, as other languages write it |
 | T-843 | `assert_orelse_value.sndl` | A value after `orelse` on an `assert`, which is dropped |
 | T-895 | `assign_tuple.sndl` | An assignment to a tuple, or to the result of a call |
@@ -1243,6 +1244,7 @@ Each breaks one rule, which its text names.
 | T-1405 | `parentheses_effect.sndl` | A dot call that needs an effect keeps its parentheses, also when the effect is worked out |
 | T-1404 | `parentheses_receiver_changes.sndl` | A dot call that changes its receiver keeps its parentheses |
 | T-827 | `parmap_local_fn.sndl` | A function given to `parMap` changes a `var` through a local one |
+| T-1631 | `part_left_behind.sndl` | What takes one part of a value takes each part that is a resource: a field, and a part of a pattern with no name |
 | T-248 | `partial_exits.sndl` | A private function that writes one of its exits and not the other |
 | T-477 | `pattern_call_effect.sndl` | A function with an effect in a record pattern |
 | T-478 | `pattern_call_uncovered.sndl` | A match whose one arm names a function that has an exit |

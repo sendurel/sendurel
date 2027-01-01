@@ -334,7 +334,7 @@ fn main() =
   visit(&d, 2) orelse print("shut")
 ```
 
-U09 also says "is dropped at the end of" when no line closes the resource at all.
+U09 also says "is dropped at the end of" when no line closes the resource at all. It says "nothing closes" where a part of a value is taken, and another part that is a resource stays behind, as in `Two(a, _) => a.close()`.
 
 ### U10
 
