@@ -757,6 +757,10 @@ and copied as nothing.
   stores the words of such an item in place, after a
   look at the header of the list. A record is kept in
   its box only for a use that needs one.
+- `cases.sndl` makes `==` one compare of two words,
+  where the type derives its `Eq` and has no case
+  with fields, or a case with none is written out.
+  It runs before the counts.
 - `compare.sndl` writes the compare of two pairs of
   numbers in place.
 - A given made from givens and types that are fixed
