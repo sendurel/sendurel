@@ -837,7 +837,8 @@ compiler/machine/scripts/check-memory.sh
   lists the cases that end with live objects
   other than
   their `// live: N`; with `LIVE=strict` they
-  fail.
+  fail. With `POISON=1` each case runs with
+  `SNDL_POISON=1`, and the compiler without.
 - `check-windows.sh` builds every case and the
   tool for Windows and checks each program
   against its object (`verify-pe.py`), its unwind

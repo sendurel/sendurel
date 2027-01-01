@@ -27,6 +27,9 @@
 # The `sndl` tool (MACHINE=out/p9/sndl) reads no
 # SNDL_LIBC: a case with `// env: SNDL_LIBC=glibc`
 # is built with `--target linux-x64-glibc`.
+# POISON=1 runs each program, and not the compiler,
+# with SNDL_POISON=1: it keeps the memory it frees
+# and fills it, so a later use shows.
 # A case with `// x64: only` runs on Linux x64 alone.
 # With TARGET=linux-arm64 the programs are built
 # for that target, and RUNNER runs them, such as
@@ -52,6 +55,8 @@ M=${MACHINE:-out/p6/machine}
 RUNNER=${RUNNER:-}
 LIMIT=${LIMIT:-20}
 export SNDL_RUNNER="$RUNNER"
+poison=
+[ -z "${POISON:-}" ] || poison=SNDL_POISON=1
 X=compiler/machine/tests/native.d
 sys=$(uname -s)
 case "$sys" in
@@ -158,7 +163,7 @@ for f in $X/*.sndl ${win:+$X/windows.d/*.sndl}; do
   ok=1
   if [ "$runner" -gt 0 ]; then
     # shellcheck disable=SC2086
-    env SNDL_LIVE=1 $envs $M test $topts "$f" > "$tmp/out" \
+    env SNDL_LIVE=1 $poison $envs $M test $topts "$f" > "$tmp/out" \
       2> "$tmp/err0"
     got=$?
   elif [ "$fails" -gt 0 ]; then
@@ -180,7 +185,7 @@ for f in $X/*.sndl ${win:+$X/windows.d/*.sndl}; do
     # shellcheck disable=SC2086
     (ulimit -v $mem
       # shellcheck disable=SC2163
-      export SNDL_LIVE=1 $envs
+      export SNDL_LIVE=1 $poison $envs
       limited $LIMIT $RUNNER "$tmp/prog$exe" $args) \
       < "$input" > "$tmp/out" 2> "$tmp/err0"
     got=$?
@@ -274,7 +279,7 @@ for d in $X/*.pkg; do
     continue
   fi
   if $M build ${TARGET:+--target $TARGET} -o "$tmp/prog$exe" "$d" > /dev/null 2> "$tmp/berr" \
-    && limited $LIMIT $RUNNER "$tmp/prog$exe" > "$tmp/out" 2> "$tmp/err" \
+    && limited $LIMIT env $poison $RUNNER "$tmp/prog$exe" > "$tmp/out" 2> "$tmp/err" \
     && plain "$tmp/out" && plain "$tmp/err" \
     && cmp -s "$tmp/out" "$d/expected.out" && [ ! -s "$tmp/err" ]
   then passed=$((passed + 1))
