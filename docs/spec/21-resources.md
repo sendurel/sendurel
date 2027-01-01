@@ -139,6 +139,8 @@ A resource value must end up in exactly one of five places:
 - A field of another resource, whose `close` then closes it. An object of a resource type that captures a resource holds it the same way: the resource moves in, and the object's `close` closes it. An object of any other type, and a kept function, may not capture one.
 - A `with` line, for a provider that owns a resource. It closes the provider at the end of the lines it covers.
 
+To lend a resource is none of them. So one that an expression makes and that is only lent there, as `open(path).read()`, is an error: bind it with `use` first. So is a pattern on it that takes nothing out, as `find(a) is Some(_)`. So is a pattern that leaves a case with a resource to nobody, as `way() is One(c)` where `Two` holds one too.
+
 **A provider that owns a resource.** An object of an effect captures no resource. `resource Db`, for an effect `Db`, is the type of a provider that does. It is a resource like any other: not copied, not dropped, and closed once.
 
 ```

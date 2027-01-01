@@ -1397,6 +1397,7 @@ Each breaks one rule, which its text names.
 | T-1208 | `resource_in_out.sndl` | A resource is not passed in-out |
 | T-380 | `resource_list_dropped.sndl` | A list of resources is dropped without being closed |
 | T-229 | `resource_not_used.sndl` | A resource that is not bound with `use` |
+| T-1628 | `resource_only_lent.sndl` | A resource with no name that is only lent: nothing closes it |
 | T-1108 | `resource_open_on_exit.sndl` | An exit leaves a function before it closes its resource |
 | T-378 | `resource_unique_var.sndl` | A resource fills a type variable marked `unique` |
 | T-1209 | `rest_by_name.sndl` | A rest parameter is not passed by name |
