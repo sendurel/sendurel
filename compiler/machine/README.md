@@ -730,7 +730,8 @@ and copied as nothing.
 - After them, two passes of the machine leave
   out what the counts showed to be idle:
   `reads.sndl` the counts around a value that is
-  read out of a variable and only looked at, and
+  read out of a variable, a list or an object that
+  lives on, and is only looked at, and
   `unmade.sndl` the givens of core made only to
   call a function that reads nothing of them.
   For x86-64 `vectors.sndl` runs before these two

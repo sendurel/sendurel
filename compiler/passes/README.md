@@ -233,7 +233,8 @@ rule of the counts read the result.
   that the unit only reads has no count of its
   own: a field, a part that a `switch` binds,
   an item of a list or a set in a `for`
-  (`borrows.sndl`).
+  (`borrows.sndl`). A parameter of a block has
+  none when each jump to it passes such a part.
 - A value dies after the line of its last use.
   A use that keeps it takes its count; the
   last such use takes the value's own.

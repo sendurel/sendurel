@@ -283,6 +283,7 @@ fn keep(xs: List<Int>)
 The function gets `xs` with one count and gives it away twice, so it needs one more. The second use takes the count the function had.
 
 - A value is released after its last use on each path, not at the end of the function.
+- What a parameter of a label gets needs no count when each jump to it passes a part of something lent. So a variable that walks down a lent tree, as in `while t is Node(l, _, _)`, counts nothing.
 - A parameter that a function only reads is lent: neither side counts. The machine finds these over the whole program.
 - A rule beside the pass checks its work: a value released twice, a leak, a use after the last count. The tests run it.
 
