@@ -37,6 +37,8 @@ exports = [
 [package]           what the package is
 [dependencies]      what the code uses
 [dev-dependencies]  what tests use
+[include-dependencies]
+                    what `include` uses
 [preludes]          names for import m { * }
 [imports]           imports of every file
 [vars]              build variables
@@ -339,6 +341,20 @@ The same lines as `[dependencies]`, for the tests only: the `tests/` folder and 
 ```
 
 **A package of kind `test`** may stand here and not under `[dependencies]`, so its helpers reach no release program. Only another `test` package lists it under `[dependencies]`. A `test` package has no `[dev-dependencies]` of its own: all it uses is under `[dependencies]`.
+
+## [include-dependencies]
+
+The packages that only the blocks of `include comptime { .. }` use, such as one that makes source from a schema. Compile-time programming has the construct.
+
+```
+[include-dependencies]
+"acme/schema" = { path = "../schema" }
+```
+
+- A line is as one of `[dependencies]`, with no `allow` and no `grant`: a block uses no effect of the host.
+- The imports of such a package stand in files with an `include`, and the block alone sees them.
+- A package under `[dependencies]` is there for the blocks too, and does not stand here as well.
+- `sndl pack` leaves the section out. An archive holds the source the blocks gave, so a program that depends on it does not get these packages. A package from a folder or a repository runs its blocks in your build, and its lines are followed. A file `<name>.included.sndl` there must hold what the block gives.
 
 ## [preludes]
 
@@ -764,7 +780,7 @@ dependencies = ["acme/csv"]
 - A package from a folder has no `hash`: it is built from its source.
 - `effects` and `grants` are what the lines of your own manifest allow and grant: to the package a line names, and to every package that one uses.
 - The tool writes the file when a package of the build comes from a repository or an archive. A build of folders only has nothing to pin, and gets no lockfile.
-- The packages of `[dev-dependencies]` are in it too.
+- The packages of `[dev-dependencies]` and `[include-dependencies]` are in it too.
 - Commit the file. `check`, `build`, `run`, `test` and `add` update it when the manifest changes, and print each commit and each hash they pin.
 - A name is locked once.
 

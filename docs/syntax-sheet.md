@@ -996,6 +996,12 @@ let crc = comptime { buildTable() }
 // more than 1 million steps
 @limit(steps: 50_000_000)
 let big = comptime { buildBigTable() }
+
+// source for the module, from a block
+include comptime {
+  proto.module(embed<Str>("data/a.proto"))
+}
+
 let schema: Str =
   embed("data/schema.sql")
 

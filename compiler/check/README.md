@@ -247,6 +247,7 @@ The first letter of a file says its subject.
 | --- | --- |
 | `check`, `load`, `manifest`, `builtin` | the entry; the files of a unit; what it reads of `package.toml`; what the compiler declares for core |
 | `surface` | the surface of a module |
+| `include` | the text of an `include` as a file of its module, and the unit that runs the block |
 | `passes` | what a module passes on with `pub import`, and R116 |
 | `facts` | what X17 and X22 ask of the bodies of a module |
 | `db`, `table`, `entries`, `decls` | the table of answers and the declarations in it |
@@ -356,6 +357,31 @@ is dropped.
 
 A message that follows a chain of calls gives one
 line for each call after its first line.
+
+## The text of an include
+
+`include comptime { .. }` adds a file of source to
+its module (`include.sndl`). The loader needs the
+text before any name is resolved, and the checker
+has no interpreter. So `loadUnit` takes a `maker`,
+which gets an `Include` and gives an `Included`: the
+text, or its mistakes.
+
+- `includeUnit` makes the unit that runs the block:
+  the imports of its file that name other packages,
+  and the block as the module value `$included`.
+  `sndl/eval` has `runInclude`, and `sndl/build` a
+  maker that keeps the texts.
+- The text is the file `<path>#included`. It is no
+  made file, as `#derived` is: the surface and the
+  keys of the module hold it.
+- A mistake of a block is put into the table with the
+  messages. While there is one, the messages on
+  unknown names are left out.
+- Where a dependency has `<path>.included.sndl`
+  beside the file, as an archive has, that is the text
+  and no block runs. In the unit itself the block
+  runs, and the two must be equal.
 
 ## Code added at compile time
 

@@ -30,6 +30,7 @@ sndl add ext/<name>
 sndl add <group/name> --allow <effect,...>
 sndl add ... --file <file>
 sndl remove <group/name>... [--file <file>]
+sndl expand [input] [--target <name>]
 sndl pack [folder]
 sndl clean [input]
 sndl config [key]
@@ -56,6 +57,7 @@ sndl help
 - A package of kind `test` is checked by `build`, which makes nothing, and refused by `run`.
 - `fmt` puts source files in the one layout and prints the names of those it changed. With `--check` it changes nothing, and exits with 1 when a file would change. An input is a folder, with every file under it, or a file.
 - `add` writes a dependency into `package.toml` of the working folder. It finds the package first, and writes nothing when that fails. `--allow` and `--grant` name what the package may do, `--version` the versions the line takes, and `--dev` writes it under `[dev-dependencies]`. The options are on the Tooling page, under "Adding a dependency".
+- `expand` prints the source that the blocks of `include` give, as `<path>#included`. It checks nothing and writes no file.
 - `remove` takes the line of a dependency out of `package.toml` of the working folder, and brings the lockfile in step. It takes several names, and changes nothing when one has no line. A file that still imports the package is named. The rules are on the Tooling page, under "Removing a dependency", and `src/cli/remove.sndl` has the code.
 - `pack` writes the archive of a package to `out/pack/<group>.<name>-<version>.sndlib` and prints its hash. The Packages page has what it holds, under "Published form".
 - `clean` removes `out/`. Of a folder that `SNDL_OUT` names it removes only what the tool makes, `bin`, `debug`, `pack`, `test` and `received`, and the folder itself when nothing else is in it.
@@ -126,6 +128,8 @@ cd sendurel-0.1.0
 `cli/scripts/check-program.sh` checks program files: the body and its exit code, the manifest in the file, its lockfile, `#!`, `sndl <file>`, `add --file` and `new --from`. It needs git and no network.
 
 `cli/scripts/check-archives.sh` checks `sndl pack` and dependencies by the file of an archive. It needs python3, and no network.
+
+`cli/scripts/check-include.sh` checks `include comptime { .. }` with the tool: `sndl expand`, the cache of the texts, the messages, `[include-dependencies]`, and packages from a folder, an archive and a repository. It needs git and python3, and no network.
 
 `cli/scripts/check-ext.sh` checks the extended packages on a toolchain it makes with two of them: the line with a version alone, the messages, `sndl add ext/<name>`, the notice, a version taken from the workspace, and the same bytes wherever the toolchain is.
 
