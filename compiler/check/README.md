@@ -247,6 +247,7 @@ The first letter of a file says its subject.
 | --- | --- |
 | `check`, `load`, `manifest`, `builtin` | the entry; the files of a unit; what it reads of `package.toml`; what the compiler declares for core |
 | `surface` | the surface of a module |
+| `ahead` | texts parsed on several threads |
 | `include` | the text of an `include` as a file of its module, and the unit that runs the block |
 | `passes` | what a module passes on with `pub import`, and R116 |
 | `facts` | what X17 and X22 ask of the bodies of a module |
@@ -298,6 +299,20 @@ is.
 The loader reads the unit's files and follows
 their imports first, in this order: core, then
 each import, depth first.
+
+With `threads` of `loadUnit` above 1, several
+threads parse the files and check the bodies. Each
+round over the bodies reads a table that does not
+change, and its answers are joined in the order of
+the files. So the messages and the checked tree do
+not depend on the number. A large file is cut into
+parts of whole declarations. The rules on the whole
+unit, and the exits, run on one thread.
+
+`Db` may have no more than 79 fields, for the kept
+compiler counts the holders of a later one wrong. A
+new field goes into a record of its own, as those of
+`Reading`.
 
 ## The checked tree
 
