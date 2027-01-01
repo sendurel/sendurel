@@ -231,9 +231,21 @@ The runtime is Sendurel source, lowered with the program. A call of the runtime 
 - `shadowStack = false` in the manifest of the program leaves out the request on Linux and the mark on Windows ([The manifest](../toolchain/04-manifest.md), "[build] and [build.TARGET]").
 - A Windows program has unwind information for every function, on x64 and on arm64, so a debugger can walk its stack. On arm64 it says where a return address is signed.
 
+## Lines and frames for a debugger
+
+A program for Linux on x64 has the sections of DWARF 4 that a debugger and a profiler read: `.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_ranges`, `.debug_aranges` and `.debug_frame`. [Builds and targets](../toolchain/06-builds-and-targets.md), "A debugger", says what a debugger shows with them.
+
+- **The compiler writes no DWARF.** An object has one section `.sndl_debug`, which is not loaded and has no relocations. It lists the files, and for each function its symbol, its name for a debugger, its file, its size, the line and column at each distance from its start, and the rules of its frame.
+- **The linker writes the sections,** after it has placed the code and left out what nothing reaches. Every address is final, so the sections have no relocations, and a function that was left out has no lines. There is one unit for each file of each object.
+- **The lines are those of a bug's trace.** The first row after the prologue is always written: a breakpoint on a function stops there. The return of a function keeps the line before it.
+- **The rules of a frame** come from the same stretches as the unwind information of Windows: after each `push`, each change of `rsp` and the move to `rbp`, and again at each way out. They are in `.debug_frame`, which is not loaded, and not in `.eh_frame`.
+- **The first frame on the stack of a generator, a task or a waiting block** is `sndl_gen_entry`. Its rule reads the stack that waits out of the record of the block, so the walk goes on there.
+- **The same input gives the same bytes.** The sections hold no time and no path of the machine.
+
 ## Not built
 
-- Unwind tables, but for Windows. A bug walks records on the stack for its trace.
+- Unwind tables that the program itself reads. A bug walks records on the stack for its trace.
+- Lines and frames for a debugger, but for Linux on x64.
 - An operation of more than 18 arguments. The build stops and says so.
 - An operation with type variables of its own, taken as data by a handler over a whole effect.
 - A copy of a continuation while a function of the runtime that calls program code waits inside the block. It is a bug that says so.
