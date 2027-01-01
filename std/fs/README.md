@@ -487,6 +487,17 @@ An archive is unpacked under `rooted(dir)`, so a name such as `../x` in it fails
 
 The check and the operation are two steps. A program that can change the directory at the same moment can put a link between them. `rooted` is for names from outside, not for a directory an attacker writes to while it is served.
 
+## Names that are not UTF-8
+
+A `Path` is text, and Linux takes any bytes as a name. `hostFs` gives such a name as text all the same, and finds the file again by it:
+
+- A byte that is part of no UTF-8 is two characters in the text: one of U+FDD8 to U+FDDF for its high half, then one of U+FDE0 to U+FDEF for its low half. Unicode keeps these for the inside of a program, and no text has them. The byte `ff` is `"\u{FDDF}\u{FDEF}"`.
+- On the way to the system each such pair is its byte again. So a path from `list`, `readLink`, `resolve` or `workDir` opens the file it names, and `rename` and `remove` take it.
+- A name that holds one of U+FDD8 to U+FDDF itself comes back with the three bytes of that character written as pairs: the text differs from the one that made it, and names the same file.
+- `name`, `extension`, `join` and the other functions of a path treat a pair as the two characters it is.
+- macOS refuses a name that is not UTF-8, as `io` with `Other`. On Windows a name is UTF-16: one with half a pair of UTF-16 alone is listed with U+FFFD in its place, and that text finds no file.
+- `memoryFs` has text only.
+
 ## Errors
 
 The exit `io` carries the `IoError` of `io`.
