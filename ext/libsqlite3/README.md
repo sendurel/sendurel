@@ -11,9 +11,13 @@ The library of [SQLite](https://sqlite.org), as a native package. It has no code
 | --- | --- |
 | `linux-x64-musl`, `linux-x64-glibc` | A static library, inside the program |
 | `linux-arm64-musl`, `linux-arm64-glibc` | The same; `scripts/build.sh` builds it, and it was not tried |
-| `windows-x64`, `windows-arm64`, `macos-arm64` | Not yet |
+| `windows-x64` | A static library, inside the program. It is built, and was not run |
+| `windows-arm64` | The same, once a library is built for it |
+| `macos-arm64` | The library of the system, `/usr/lib/libsqlite3.dylib`. Its version is the system's. It is built, and was not run |
 
-A program for Linux needs nothing installed, and is about 1.5 MB larger.
+A program for Linux or Windows needs nothing installed, and is about 1.5 MB larger.
+
+A program for Linux that is built over the system's libraries, with `link = "system"`, takes the system's `libsqlite3.so.0` instead.
 
 ## The built library
 
@@ -28,7 +32,7 @@ S=/tmp/sqlite \
 
 - It writes `native/<target>/libsqlite3.a`, which git does not keep.
 - `S` names the folder with `sqlite3.c`. The script checks the file's sha256 against the one of version 3.55.0.
-- It needs a C compiler for each target: `musl-gcc`, `gcc`, and the cross compilers of GCC for ARM64 and for MinGW. `CC_linux_x64_musl=...` names another one.
+- It needs a C compiler for each target: `musl-gcc`, `gcc`, and the cross compilers of GCC for ARM64 and for MinGW. The archive for Windows is one of MinGW, `libsqlite3.a`. `CC_linux_x64_musl=...` names another one.
 - Where no library is built, the tests of `sqlite3` are left out of the suite.
 - `scripts/prepare.sh` fetches `sqlite3.c` of version 3.55.0 from sqlite.org into the folder. A file with another sha256 than the one in `build.sh` is not kept.
 - `AR` names another archiver. The script takes `llvm-ar` where there is one, which the library for `windows-arm64` needs. `zig cc -target aarch64-windows-gnu` builds that one, and `zig cc -target aarch64-linux-musl` the one for `linux-arm64-musl`.
