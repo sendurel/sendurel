@@ -639,6 +639,8 @@ The page is that of the reference.
 | B90 | a `var` whose value is a borrow or a slice | [State and borrowing][bor] |
 | B61 | a store through a slice that reads, or `!` before one | [State and borrowing][bor] |
 | B110 | a function marked `@cpu` where the program has not asked for the feature, or a marked `main` | [FFI][ffi] |
+| B140 | a clause `call` of a `handle` whose parameter does not name one effect, or a second one | [Handlers and generators][hand] |
+| B141 | a clause `call` of a `handle` that would answer an operation with a unique value | [Handlers and generators][hand] |
 | B150 | a block of assembly whose operands are not written as `input`, `output`, `inout`, `table` or `number`, or one of a type that no register holds | [FFI][ffi] |
 | B151 | a use in Sendurel of a routine of an `extern "none"` | [FFI][ffi] |
 | B160 | a `Simd` or a `Mask` whose lane is no number type, or whose size is not 16, 32 or 64 bytes | [Primitive types][prim] |
