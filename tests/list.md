@@ -472,6 +472,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-311 | `cleanup_order.sndl` | When a defer runs, in which order, and what it reads |
 | T-826 | `cleanup_past_endless_loop.sndl` | A `defer` and a `use` before a `loop` that only a bug ends: their cleanup runs, with what it reads still there |
 | T-1270 | `close_early_and_restart.sndl` | A resource closed on one path only, and cleanups of each try |
+| T-1634 | `close_with_effect.sndl` | A `close` that needs an effect finds the provider of the function that closes the value |
 | T-381 | `collection_close.sndl` | A collection of resources and a record of two close last item first |
 | T-441 | `collection_close_bug.sndl` | A bug in one item's close does not leave the others open |
 | T-440 | `collection_close_wide.sndl` | Results, pairs and nested collections of resources close |
@@ -1086,6 +1087,7 @@ Each breaks one rule, which its text names.
 | T-894 | `clause_in_out.sndl` | A clause marks a parameter `!` |
 | T-605 | `clause_of_generic_effect.sndl` | A clause of a generic effect that uses its parameter as another type than its block gives |
 | T-1324 | `clause_twice.sndl` | Two clauses for one observation of an object |
+| T-1633 | `close_needs_effect.sndl` | The end of a `use` counts as a call of `close`: the function that may close a value needs what its `close` needs |
 | T-584 | `codec_alias_taken.sndl` | An `@alias` that is the name of another field |
 | T-585 | `codec_flatten_number.sndl` | `@flatten` on a field that is not written as fields |
 | T-586 | `codec_flatten_unnamed.sndl` | `@flatten` on a field with no name |

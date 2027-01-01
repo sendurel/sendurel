@@ -270,6 +270,28 @@ fn openLog(dir: Path): File | io: IoError =
   f   // returned: the caller owns it
 ```
 
+**A `close` that needs an effect.** The end of a `use` counts as a call of `close`. So a function that closes a value needs what the `close` of its type needs.
+
+```
+// src/shop/entry.sndl
+resource codata Entry =
+  .id(): Int
+  .close() needs Ledger
+
+pub fn read(e: Entry): Int needs Ledger =
+  use own = e
+  own.id()
+
+// gives it on, and never closes it
+pub fn make(n: Int): Entry = entry(n)
+```
+
+- The same holds for a `with` that owns its provider, and for a `race`, which closes the values of the branches that lose.
+- A list, an `Option`, a tuple or a `resource data` needs what the values in it need.
+- A call of a function with a type variable marked `pinned` needs it where the function takes the value over and does not give it back, as `consume`, `send` and `spawn` do. `s.channel<Entry>(n)` needs it too, since the scope closes what is left in the channel.
+- As for a call, a private function with no written effect has the need worked out, and a public one names it (X02).
+- The provider is the one around the `use`, and not one that a later `with` installs.
+
 **A value that must be finished.** For a file, `close` is the right end on every path. For a transaction it means to roll back, so a forgotten `commit` would lose the work in silence. A resource type marked `@finish`, an annotation of core, has one more rule: a value of it may not be still owned where its block ends normally.
 
 ```
