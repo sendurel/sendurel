@@ -46,6 +46,8 @@ exports = [
 [app]               how an app runs
 [app.TARGET]        the same, for a target
 [app.service]       a service's registration
+[library]           what a library brings
+[library.TARGET]    the same, for a target
 [publish]           what the archive holds
 ```
 
@@ -573,10 +575,38 @@ interface = "console"
 | `interface` | text | `console`, `window` or `service` |
 | `entry` | text | Another function to start at |
 | `stopTimeout` | text | For a service: how long a stop may take |
+| `files` | list | Files that the build copies beside the program |
 
 - `interface` is `console` when absent.
 - `entry` is `main` of the root module when absent.
 - `[app.TARGET]` takes the same keys for one target, as `[app.linux]` or `[app.windows]`, and wins over `[app]` there.
+
+**`files`** names what the build copies beside the program. An entry is a path, a pair of `from` and `to`, or a line for the files of a library.
+
+```
+[app]
+files = [
+  "settings.toml",
+  { from = "assets/levels", to = "levels" },
+  { from = "assets/**/*.png", to = "img" },
+  { package = "acme/fonts", to = "fonts" },
+  { package = "acme/maps", skip = true },
+]
+```
+
+| Entry | Says |
+| --- | --- |
+| A path | A file, a folder or a pattern of the package. It keeps its path from the root of the package |
+| `from` and `to` | `from` is a file, a folder or a pattern of the package. `to` is its place under the folder of the program |
+| `package` and `to` | The folder for the files of that library. `"."` is the folder of the program |
+| `package` and `skip = true` | The files of that library are left out |
+
+- A path is written with `/`. `from` stays in the package, and `to` stays under the folder of the program: a path from the root, a drive or a `..` that leaves is an error.
+- For a file or a folder, `to` is its new path, with its name. For a pattern, `to` is a folder, and `"."` is the folder of the program.
+- Two files or folders with one `to` are an error, and so are two entries for one library.
+- `files` under `[app.TARGET]` replaces the list of `[app]` on that target.
+
+[Packages](03-packages.md), "Files beside the program", has the rules.
 
 **`[app.service]`** is what the build tool writes into the registration of a service: a systemd unit, a launchd list or a Windows service entry.
 
@@ -594,6 +624,31 @@ restart     = "on-failure"
 | `restart` | text | When it is started again: `never`, `on-failure` or `always` |
 
 [Packages](03-packages.md), "App interface" and "Services", has the rules.
+
+## [library]
+
+Only for `kind = "library"`.
+
+```
+[library]
+files = [
+  "data/names.txt",
+  { from = "data/glyphs/*.bin", to = "glyphs" },
+]
+
+[library.windows]
+files = ["data/names-windows.txt"]
+```
+
+| Key | Type | Says |
+| --- | --- | --- |
+| `files` | list | Files of the library that a build copies for a program that uses it |
+
+- An entry is a path, or a pair of `from` and `to`, as under `[app]`. A library has no entry for another package.
+- `to` is a place under the folder that the app gives the library's files.
+- `[library.TARGET]` replaces the list for one target.
+
+[Packages](03-packages.md), "Files beside the program", has the rules.
 
 ## [publish]
 
