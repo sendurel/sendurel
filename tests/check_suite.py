@@ -263,6 +263,53 @@ def kept_there(target, text, system):
     return out or ("%s\tnone\n" % target if text else "")
 
 
+def kept_elsewhere(text, system):
+    # the kept lines of the files that are not built
+    # for the system
+    out, keep = "", False
+    for line in text.splitlines(True):
+        if not line.startswith("  "):
+            keep = not built_there(line.split("\t")[0], system)
+        out += line if keep else ""
+    return out
+
+
+def joined(a, b):
+    # the lines of two sets of files, in the order of
+    # the files
+    if not a or not b or a.endswith("\tnone\n"):
+        return b or a
+    parts = []
+    for line in (a + b).splitlines(True):
+        if line.startswith("  "):
+            parts[-1] += line
+        else:
+            parts.append(line)
+    return "".join(sorted(parts, key=lambda p: p.split("\t")[0]))
+
+
+def unkept(target, text, system):
+    # the files with tests that only another system
+    # builds and that have no kept line. That system
+    # would be the first to see it
+    have = {l.split("\t")[0] for l in text.splitlines()
+            if not l.startswith("  ")}
+    names = [target]
+    for d in ("src", "tests"):
+        for top, dirs, files in os.walk(target + "/" + d):
+            # programs that a test reads
+            dirs[:] = [x for x in dirs if not x.endswith(".d")]
+            names += [top.replace(os.sep, "/") + "/" + f for f in files]
+    out = []
+    for n in sorted(names):
+        if n.endswith(".sndl") and n not in have \
+                and not built_there(n, system):
+            with open(n, encoding="utf-8") as f:
+                if re.search(r'^test "', f.read(), re.M):
+                    out.append(n)
+    return out
+
+
 def differences(old, new, files):
     # what differs between the kept lines of a target
     # and its new ones, with the detail of a failure
@@ -342,6 +389,14 @@ def main(args):
             if not files:
                 for l in text.strip().splitlines()[:3]:
                     print("    " + l[:200])
+        missing = unkept(t, kept.get(t, ""), system)
+        if missing:
+            if new[t] == old:
+                differ += 1
+                print("DIFFERS %s" % t)
+            for n in missing:
+                print("  no line: %s, which another system builds: "
+                      "write its number of blocks" % n)
     gone = []
     if not only and not part:
         gone = [t for t in kept if t not in new
@@ -364,7 +419,8 @@ def main(args):
         print("written: %s" % own)
         return 0
     if "--accept" in flags:
-        kept.update(new)
+        for t in new:
+            kept[t] = joined(new[t], kept_elsewhere(kept.get(t, ""), system))
         for t in gone:
             del kept[t]
         os.makedirs(KEPT, exist_ok=True)
