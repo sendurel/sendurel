@@ -19,6 +19,7 @@ let r = race
 - `race` keeps the result of the first branch to end and aborts the rest. A branch ends by a value or by a named exit, and either one ends the race. `timeout` is a race of this kind.
 - The branches of a `race` that give a value give one type, as the branches of an `if` and a `match` do. Branches of different types are wrapped in a data type of the program's own. A branch that ends by an exit gives no value, so `timeout` needs no second type.
 - Like `par`, it is left only after the losing branches have ended and their cleanups have run, so a `shield` in a loser delays the result.
+- A branch may give a resource. When another branch of the `par` leaves after it, or when the branch loses the `race`, the resource is closed.
 - Canceling a task aborts its continuation, so its `use` cleanups run.
 
 **Network requests.** A request suspends its task while it waits, and the worker runs other tasks meanwhile. The code reads like blocking code.
