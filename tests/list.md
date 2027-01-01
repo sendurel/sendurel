@@ -642,6 +642,7 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 | T-1132 | `named_over_wildcard/` | A name listed in braces wins over one that `*` brings |
 | T-110 | `opaque_alias/` | An opaque data type with a checked constructor, and an alias |
 | T-728 | `open_data/` | A match on the open data of another package has a fallback |
+| T-1512 | `same_named_interfaces/` | Interfaces of one name from two modules are two interfaces |
 | T-1279 | `which_name/` | Which of several functions of one name a call takes, over a package and a library |
 
 ### `samples`
