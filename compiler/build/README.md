@@ -260,7 +260,15 @@ The cache keeps the surface of each module (`compiler/check/README.md`), under a
 3. The unit is checked, then the modules of its dependencies that were read from their files.
 4. When a rule or the lowering asked for a body that was cut, that module is read from its files too, and the unit is checked again.
 
-So a build checks and lowers only what changed. A module of the unit itself has a mark of its own, an empty file under `checked/`, once a check of the unit found no error and no message in that module. While its key holds, the module is read by its surface as well. These are always read from their files: the module with `main`, a module with a warning, one that calls `embed`, and every module of a run of tests. The key of a module holds the surfaces of all modules of its package, so the rules that look at several modules see each change of a declaration. When a derive of the unit has a known call, every module is.
+So a build checks and lowers only what changed. A module of the unit itself has a mark of its own, an empty file under `checked/`, once a check of the unit found no error and no message in that module. While its key holds, the module is read by its surface as well. These are always read from their files: the module with `main`, a module with a warning, one that calls `embed` outside an `include`, and every module of a run of tests. The key of a module holds the surfaces of all modules of its package, so the rules that look at several modules see each change of a declaration. When a derive of the unit has a known call, every module is.
+
+The cache also keeps the text that the block of each `include` gave (`include.sndl`):
+
+```
+<cache>/include/<k0k1>/<key>
+```
+
+The key is a hash of the compiler, the target, the manifest, and the block with the imports it sees. The entry has the lines of an index for the packages the block used and the files it embedded, then the text. The block runs again when a line no longer holds. The index of a program has the same lines.
 
 `checkedUnit` gives a unit that is checked, and `programOnMachine` one that is ready for the interpreter too. With no cache they read every module from its files.
 

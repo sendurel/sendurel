@@ -364,7 +364,7 @@ let logo:   Bytes = embed("data/logo.png")
 let pages         = embedDir("data/pages")
 
 let ops = comptime {
-  parseOps(embed("data/ops.h"))
+  parseOps(embed<Str>("data/ops.h"))
 }
 ```
 
@@ -378,6 +378,55 @@ let ops = comptime {
 - A `comptime` block can parse an embedded file into a value, such as a table.
 - Only the value a `comptime` block gives is in the program. A file the block read with `embed` on the way is not, and neither is anything it built and dropped. An `embed` at module level is in the program whole.
 - `embedHash("data/big.bin")` gives the hash of a file as `Bytes`, and the file itself is not in the program. The hash is SHA-256, and a second argument asks for SHA-512; more can be added. The path follows the rules of `embed`, and the call counts as one step. The second argument is a `HashKind`, with the cases `Sha256` and `Sha512`.
+
+## Generated source
+
+`include comptime { .. }` adds the source that a block gives to the module. The block gives a `Str`, and the compiler reads it as one more file of the module.
+
+```
+// src/shop/schema.sndl
+import acme/schema
+
+include comptime {
+  schema.types(
+    embed<Str>("data/shop.schema"))
+}
+
+fn first(): Customer =
+  Customer(1, "Ada")
+```
+
+Here `schema.types` is an ordinary function of another package. It takes the text of a schema, and gives the text of a module:
+
+```
+pub data Customer = (id: Int, name: Str)
+```
+
+- It stands at the top of a file, and `comptime` is on the line of `include`. A file has one `include`. `@limit(steps: n)` may stand above it.
+- The text is ordinary source. It has its own imports, its names are names of the module, and its `pub` names can be exported. It is checked as the other files are. It has no `include` of its own.
+- `derive` and `include` do two different things. A `derive` fills in the operations of a type that is there. An `include` adds functions and types.
+
+**What the block sees**
+
+- The block runs before the names of its package are known. So it names other packages and `embed`, and nothing of its own package.
+- It sees the imports of its file that name another package. A package that only such blocks use stands under `[include-dependencies]` of the manifest, and the other code of the file does not see it.
+- It reads files with `embed`, `embedDir` and `embedHash`, which take files of the package the block is in. An argument `embed("..")` needs its type written, as `embed<Str>("..")`.
+- It does not read the build: the text is one for every build. A block that reads `build`, or reaches a name with one declaration per target, is a compile error. The text may hold declarations under `@when`.
+- The limit of steps and the rules on exits, bugs and the system are those of every `comptime` block.
+
+**Messages.** The text is the file `src/shop/schema.sndl#included`. A message about it has the line in that text, and below it the line of the `include`:
+
+```
+src/shop/schema.sndl#included:1:38: no type
+`Strr` is known here [...]
+  included here  src/shop/schema.sndl:3:1
+```
+
+`sndl expand` prints the text, also when it has a mistake.
+
+**When it runs.** The compiler keeps the text in its cache. The block runs again when it, an import of its file, a package it uses or a file it read has changed.
+
+**In a published package.** `sndl pack` runs the block and puts the text into the archive beside the file, as `schema.included.sndl` for `schema.sndl`. A program that depends on the archive reads that text. The block does not run there, and neither its packages nor the files it reads are needed. A name that ends in `.included.sndl` is for this alone.
 
 ## Values in types
 

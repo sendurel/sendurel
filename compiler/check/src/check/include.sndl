@@ -1,0 +1,417 @@
+// compiler/check/src/check/include.sndl
+// `include comptime { .. }`: a block whose text is
+// one more file of its module.
+//
+// The block runs before any name of its package is
+// resolved. So it is checked and run as a unit of
+// its own (`includeUnit`): the imports of its file
+// that name other packages, and the block as the
+// module value `$included`. The caller of `loadUnit`
+// runs that unit (`Include` in, `Included` out), since
+// the checker has no interpreter.
+//
+// The text is the file `<path>#included`. It is a file
+// of the module as one on disk is, and not one that
+// the checker made from others: the surface and the
+// keys of the module hold it.
+//
+// A published package keeps the text, as
+// `<path without .sndl>.included.sndl` beside the
+// file. A program that depends on the package reads
+// that, and the block does not run.
+
+import std/fs { Fs }
+import sndl/source
+import sndl/source { Range }
+import sndl/syntax
+import sndl/syntax {
+  Decl, Expr, FileTree, Ident, ImportDecl, IncludeDecl, Pat, PatKind, Stmt, StmtKind,
+  Type, TypeKind,
+}
+
+/// The block of an `include`, for who runs it.
+/// - `file`, `text`: the file it stands in;
+/// - `decls`: the imports the block sees, and the
+///   block as a module value;
+/// - `at`: where the `include` starts;
+/// - `pkg`: the package of the module, as `Mod.pkg`;
+/// - `chain`: the files whose blocks wait for this
+///   one.
+///
+/// The others are those of `loadUnit`.
+pub data Include = (
+  file: Str,
+  text: Str,
+  decls: List<Decl>,
+  at: Int,
+  pkg: Str,
+  chain: List<Str>,
+  os: Str,
+  arch: Str,
+  std: Str,
+  given: Map<Str, Str>,
+  unpacked: Set<Str> = Set([]),
+)
+
+/// A mistake of a block: where it stands in the file
+/// of the `include`, its rule and its text.
+pub data IncludeFault = (at: Int, rule: Str, text: Str)
+
+/// What a block gave: its text, or its mistakes. `reads`
+/// says what the text was made from, as the caller
+/// keeps it: the table has it in `includeReads`.
+pub data Included = (
+  text: Str = "",
+  faults: List<IncludeFault> = [],
+  reads: List<Str> = [],
+)
+
+/// An `include` that was read.
+/// - `file`: the file it stands in, `text` its text;
+/// - `own`: whether the file is the unit's own;
+/// - `kept`: the file of a published package that
+///   holds the text, or "" where the block ran.
+pub data IncludeText = (file: Str, text: Str, own: Bool, kept: Str)
+
+/// The name of the module value that the unit of a
+/// block has.
+pub let includedName: Str = "$included"
+
+/// The module of the unit of a block.
+pub let includeModule: Str = "$include"
+
+/// The rule of a message about an `include`.
+pub let includeRule: Str = "include"
+
+let includeMark: Str = "#included"
+
+/// No block is run: where one stands is a message. It
+/// is for a check with no interpreter.
+pub fn noIncludes(i: Include): Included =
+  Included(faults: [IncludeFault(i.at, includeRule,
+    "the block of this `include` is not run here")])
+
+/// The path of the text of an `include`, from the
+/// path of the file it stands in.
+pub fn includedPath(file: Str): Str = file + includeMark
+
+/// The file whose `include` gave a text, from the
+/// path of the text or of what was made from it; ""
+/// for another file.
+pub fn includingFile(path: Str): Str =
+  let at = path.indexOf(includeMark) orelse return ""
+  path[0..at]
+
+/// The file that holds the text of an `include` of
+/// `file` in a published package.
+pub fn keptIncludeOf(file: Str): Str =
+  source.withoutEnding(file) + keptEnding
+
+/// The file whose `include` a kept text is of.
+pub fn ofKeptInclude(file: Str): Str =
+  file[0..file.byteSize - keptEnding.byteSize] + ".sndl"
+
+let keptEnding: Str = ".included.sndl"
+
+/// Whether the name of a file is that of a kept text.
+pub fn isKeptInclude(file: Str): Bool = file.endsWith(keptEnding)
+
+/// The `include` lines of a file.
+pub fn includesIn(tree: FileTree): List<IncludeDecl> =
+  var out: List<IncludeDecl> = []
+  for d in tree.decls
+    if d is DInclude(i) then out .= push(i)
+  out
+
+// Whether a text may have an `include`: most have not,
+// and are not parsed for it. Both words are on one
+// line, with any space between.
+fn mayInclude(text: Str): Bool =
+  text.contains("include") and text.contains("comptime")
+    and text.split("\n").any(l => l.contains("include")
+      and l.contains("comptime") and not l.trim.startsWith("//"))
+
+/// A text with its `include` lines as blanks. What a
+/// block reads with `embed` is known from its run, so
+/// it is no file that a build does not see.
+pub fn withoutIncludes(text: Str): Str =
+  if not mayInclude(text) then return text
+  var out = ""
+  var from = 0
+  for i in includesIn(syntax.typedTree(syntax.parse(text), text))
+    out = out + text[from..i.range.start]
+    from = i.range.end
+  out + text[from..]
+
+/// The line that says where the `include` of a text
+/// stands, to follow a message in the text; "" for a
+/// message in another file.
+pub fn includedFrom(db: Db, path: Str): Str =
+  let file = includingFile(path)
+  if file == "" then return ""
+  for (fi, f) in db.files.indexed
+    if f.path != file then continue
+    for i in includesIn(f.tree)
+      return also(db, "included here", fi, i.range.start)
+  ""
+
+// ---- in the loader ----
+
+// The text of the `include` of a file that is read into
+// module `m`; None for a file with none, and for one
+// whose block has a mistake. The mistakes go to
+// `faults`.
+fn includeOf<..E>(db: !Db, file: Str, text: Str, m: Int,
+                  maker: (keep Include -> Included needs ..E),
+                  faults: !List<(Str, IncludeFault)>): Option<Str>
+    needs Fs, ..E =
+  if not mayInclude(text) then return None
+  let p = syntax.parse(text)
+  let tree = syntax.typedTree(p, text)
+  let all = includesIn(tree)
+  if all.isEmpty or p.messages.any(x => x.isError) then return None
+  let one = all[0]
+  let at = one.range.start
+  for i in all.drop(1)
+    faults .= push((file, IncludeFault(i.range.start, includeRule,
+      "a file has one `include`: join the two texts in one block, or put "
+      + "this one in another file of the module")))
+  let md = db.mods[m]
+  let toml = manifestFileOf(onDisk(db, file))
+  let keptFile = keptIncludeOf(file)
+  var kept: Option<Str> = None
+  if existsPath(onDisk(db, keptFile)) then
+    kept = Some(readText(onDisk(db, keptFile)) on bad(t) =>
+      faults .= push((file, IncludeFault(at, includeRule, t)))
+      return None)
+  // a program that depends on an archive reads the kept
+  // text. So does a check of the files of the archive
+  // alone, whose manifest does not name the packages
+  // that its blocks use
+  if kept is Some(t) then
+    let listed = allListed(tree, toml)
+    if db.unpacked.has(md.pkg) or md.own and not listed then
+      db.includes .= push(IncludeText(file, t, md.own, keptFile))
+      return Some(t)
+    if not listed then
+      faults .= push((file, IncludeFault(at, includeRule, "{q(md.pkg)} has "
+        + "the files of a published package, and its manifest does not name "
+        + "what this block uses: depend on the archive, with `url`")))
+      return None
+  if db.includeChain.has(file) then
+    faults .= push((file, IncludeFault(at, includeRule, "the block of this "
+      + "`include` needs its own text: "
+      + db.includeChain.push(file).join(" needs "))))
+    return None
+  var bad: List<Expr> = []
+  var asks: List<Expr> = []
+  dvCalls(one.block, true, !asks, !bad)
+  if not asks.isEmpty then
+    faults .= push((file, IncludeFault(asks[0].range.start, includeRule,
+      "the block of an `include` runs before its package is read, so it "
+      + "cannot ask `package` for declarations")))
+    return None
+  let r = maker(Include(file, text, unitDecls(tree, one, md.pkg,
+    ownNameIn(toml)), at, md.pkg, db.includeChain, db.os, db.arch, db.std,
+    db.given, db.unpacked))
+  db.includeReads = db.includeReads + r.reads
+  for f in r.faults
+    faults .= push((file, f))
+  if not r.faults.isEmpty then return None
+  if kept is Some(t) and t != r.text then
+    faults .= push((file, IncludeFault(at, includeRule, "`{keptFile}` "
+      + "holds another text than this block gives: it is the kept text of "
+      + "a published package, which `sndl pack` writes; remove it")))
+  db.includes .= push(IncludeText(file, r.text, md.own, ""))
+  Some(r.text)
+
+// Adds the text of an `include` beside the file it
+// stands in, when that is read for the target.
+fn addIncluded(db: !Db, file: Str, text: Str, m: Int) =
+  if not db.mods[m].files.any(fi => db.files[fi].path == file) then return
+  let fi = db.files.size
+  addFile(!db, includedPath(file), text, m)
+  if fi >= db.files.size then return
+  for i in includesIn(db.files[fi].tree)
+    addMessage(!db, fi, i.range.start, includeRule,
+      "the text of an `include` has no `include` of its own: the block that "
+      + "gives it can give the source itself")
+
+// Puts the mistakes of includes into the table, once
+// their files are in it.
+fn tellFaults(db: !Db, faults: List<(Str, IncludeFault)>) =
+  for (file, f) in faults
+    var fi = -1
+    for (i, x) in db.files.indexed
+      if x.path == file then fi = i
+    // a file for another system has no place
+    let text = if fi < 0 then "{file}: {f.text}" else f.text
+    // a message of another module stops a build by
+    // this rule alone
+    db.includeFails .= add((fi, f.at))
+    let own = fi >= 0 and db.mods[db.files[fi].module].own
+    addMessage(!db, fi, f.at, if own then f.rule else includeRule, text)
+
+// Whether a message says that a name is unknown only
+// because the block of an `include` gave no text. The
+// message on the block is enough then.
+fn fromFailedInclude(db: Db, d: Diag): Bool =
+  not db.includeFails.isEmpty
+    and (isUnknown(d.message.rule) or d.message.rule == "R29")
+    and not db.includeFails.has((d.file, d.message.range.start))
+
+// Whether a rule is one on a name that is not known.
+fn isUnknown(rule: Str): Bool =
+  ["B02", "B03", "B19", "B21", "R02"].has(rule)
+
+// Whether the manifest names every package that the
+// imports of a file do.
+fn allListed(tree: FileTree, toml: Str): Bool needs Fs =
+  let text = if toml == "" then "" else manifestText(toml) orelse ""
+  let names = (dependencyLines(text) + devDependencyLines(text)
+    + includeDependencyLines(text)).map(l => l.name)
+  importsOf(tree).all(i =>
+    let pkg = importKey("", i.path.text).split("|")[0]
+    not pkg.contains("/") or pkg.startsWith("std/")
+      or pkg == manifestName(text) or names.has(pkg))
+
+fn ownNameIn(toml: Str): Str needs Fs =
+  if toml == "" then "" else manifestName(manifestText(toml) orelse "")
+
+// The declarations of the unit of a block: each import
+// of another package, and the block as a module value.
+fn unitDecls(tree: FileTree, i: IncludeDecl, pkg: Str, own: Str): List<Decl> =
+  var out: List<Decl> = []
+  for d in tree.decls
+    match d
+      DImport(x) =>
+        let from = importKey(pkg, x.path.text).split("|")[0]
+        if from != pkg and from != own then out .= push(d)
+      _ => ()
+  let r = Range(i.range.start, i.range.start)
+  let text = Type(r, TNamed(Ident("Str", r), [], false))
+  let name = Pat(r, PName(Ident(includedName, r)))
+  out.push(DLet(i.head with (doc: None), Stmt(i.range,
+    SLet(name, Some(text), r.start, i.block))))
+
+// ---- the unit of a block ----
+
+/// The unit that runs the block of an `include`, to be
+/// checked as one that `loadUnit` gives. `core`, `kept`
+/// and `maker` are as there; `maker` runs the blocks of
+/// the packages the block names.
+pub fn includeUnit<..E>(i: Include, core: List<SurfaceFile> = [],
+                        kept: (keep List<Str> -> Option<KeptSurface>
+                          needs ..E) = noSurfaces,
+                        maker: keep Include -> Included needs ..E
+                          = noIncludes): Db
+    needs Fs, ..E =
+  var db = newDb(i.os, i.std, i.arch)
+  db.given = i.given
+  db.unpacked = i.unpacked
+  db.includeChain = i.chain.push(i.file)
+  loadCore(!db, false, core, kept, maker)
+  let m = newModule(!db, includeModule, "", i.pkg, true)
+  db.files .= push(CFile(i.file, source.source(i.file, i.text),
+    FileTree(Range(0, i.text.byteSize), None, i.decls), [], m))
+  db.mods[m] = db.mods[m] with (files: [db.files.size - 1])
+  let file = onDisk(db, i.file)
+  db.base = baseOf(file)
+  let toml = manifestFileOf(file)
+  if toml != "" then
+    db.includeToml = toml
+    let dir = if toml == file then db.base else packageDirOf(file)
+    readDepsOf(!db, dir, toml)
+    let text = manifestText(toml) orelse ""
+    readLines(!db, dir, devDependencyLines(text))
+    let all = listedIn(manifestName(text), dependencyLines(text)
+      + devDependencyLines(text) + includeDependencyLines(text))
+    db.listed = db.listed with ["": all, i.pkg: all]
+  followImports(!db, kept, maker)
+  db
+
+/// Where the block of an `include` and the imports it
+/// sees stand in its file: what its text is made of.
+pub fn includeDecls(i: Include): List<Range> =
+  var out: List<Range> = []
+  for d in i.decls
+    match d
+      DImport(x) => out .= push(x.range)
+      DLet(_, s) => out .= push(s.range)
+      _ => ()
+  out
+
+/// The mistakes of the unit of a block, checked, for
+/// `Included`. `more` has the errors of the packages it
+/// depends on, as lines.
+pub fn includeFaults(db: Db, i: Include, more: List<Str>)
+    : List<IncludeFault> =
+  var out: List<IncludeFault> = []
+  for d in buildMessages(db)
+    let m = d.message
+    if m.rule.startsWith("W") then continue
+    if d.file < 0 or db.files[d.file].path != i.file then
+      out .= push(IncludeFault(i.at, includeRule, renderDiag(db, d)))
+      continue
+    let unknown = isUnknown(m.rule)
+    out .= push(IncludeFault(m.range.start, m.rule, if unknown then
+        m.text + "; the block of an `include` names other packages and "
+          + "`embed`, and nothing of its own package"
+      else m.text))
+  for l in more
+    out .= push(IncludeFault(i.at, includeRule, l))
+  out
+
+// ---- the packages of [include-dependencies] ----
+
+// Takes the imports that only the block of an
+// `include` uses out of a file: the code beside the
+// block does not see them, and a program that reads
+// the kept text does not have the packages. In a file
+// with no `include` such an import is a mistake.
+fn dropIncludeImports(db: !Db, fi: Int) =
+  let f = db.files[fi]
+  let md = db.mods[f.module]
+  if md.name == includeModule then return
+  let only = db.includeOnly.get(if md.own then "" else md.pkg)
+    orelse Set([])
+  let here = not includesIn(f.tree).isEmpty
+  let fromKept = db.includes.any(x => x.file == f.path and x.kept != "")
+  if only.isEmpty and not fromKept then return
+  let tests = isTestFile(db, f.path)
+  let owner = if md.own then "" else md.pkg
+  let unlisted: Str -> Bool = pkg =>
+    let names = db.listed.get(owner) orelse return false
+    not names.has(pkg)
+  let gone: ImportDecl -> Bool = i =>
+    let pkg = importKey(md.pkg, i.path.text).split("|")[0]
+    if only.has(pkg) then not (tests and db.devDeps.has(pkg))
+    else fromKept and pkg.contains("/") and not pkg.startsWith("std/")
+      and pkg != md.pkg and unlisted(pkg)
+  var decls: List<Decl> = []
+  for d in f.tree.decls
+    match d
+      DImport(i) =>
+        if not gone(i) then
+          decls .= push(d)
+          continue
+        if here then continue
+        let pkg = importKey(md.pkg, i.path.text).split("|")[0]
+        if md.own then
+          addMessage(!db, fi, i.path.range.start, "load", "{q(pkg)} is under "
+            + "[include-dependencies], which only the block of an `include` "
+            + "uses" + includedFrom(db, f.path))
+      _ => decls .= push(d)
+  if decls.size == f.tree.decls.size then return
+  db.files[fi] = f with (tree: f.tree with (decls: decls))
+
+// A file that ends as a kept text does, where no file
+// with an `include` stands beside it.
+fn strayKept(db: !Db, files: List<Str>) =
+  for f in files
+    if not isKeptInclude(f) then continue
+    let of = ofKeptInclude(f)
+    if db.includes.any(x => x.file == of) then continue
+    addMessage(!db, -1, 0, includeRule, "{f}: a name that ends in "
+      + "`{keptEnding}` is for the text of an `include`, which `sndl pack` "
+      + "writes, and {q(of)} has none")

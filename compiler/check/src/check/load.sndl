@@ -40,13 +40,16 @@ fn joinPath(a: Str, b: Str): Str =
   else if a.endsWith("/") then a + b
   else a + "/" + b
 
-// The .sndl files directly in a folder, sorted.
+// The .sndl files directly in a folder, sorted. The
+// kept text of an `include` is none: it is read with
+// the file beside it (include.sndl).
 fn filesIn(dir: Str): List<Str> needs Fs =
   let entries = list(path(dir)) orelse return []
   var out: List<Str> = []
   for p in entries
     let n = fs.name(p)
-    if source.isSourceFile(n) then out .= push(joinPath(dir, n))
+    if source.isSourceFile(n) and not isKeptInclude(n) then
+      out .= push(joinPath(dir, n))
   out.sort
 
 // The folders directly in a folder, sorted. A name
@@ -66,6 +69,18 @@ pub fn filesUnder(dir: Str): List<Str> needs Fs =
   var out = filesIn(dir)
   for d in foldersIn(dir)
     out = out + filesUnder(d)
+  out.sort
+
+// Every file under a folder whose name is that of a
+// kept text.
+fn keptUnder(dir: Str): List<Str> needs Fs =
+  let entries = list(path(dir)) orelse return []
+  var out: List<Str> = []
+  for p in entries
+    let full = joinPath(dir, fs.name(p))
+    if isKeptInclude(full) then out .= push(full)
+  for d in foldersIn(dir)
+    out = out + keptUnder(d)
   out.sort
 
 /// Whether a file under a folder holds a test
@@ -196,12 +211,16 @@ fn readDepsOf(db: !Db, dir: Str, toml: Str) needs Fs =
   let own = manifestName(text)
   if own.contains("/") and not db.deps.has(own) then
     db.deps = db.deps with [own: dir]
-  db.listed = db.listed with [own: listedIn(own, dependencyLines(text))]
+  let lines = dependencyLines(text)
+  db.listed = db.listed with [own: listedIn(own, lines)]
+  let only = includeDependencyLines(text).filter(l =>
+    not lines.any(x => x.name == l.name))
+  db.includeOnly = db.includeOnly with [own: Set(only.map(l => l.name))]
   let tests = manifestKind(text) == "test"
   if tests and hasTable(text, "dev-dependencies") then
     addMessage(!db, -1, 0, "load", "{toml}: a package of kind `test` has no "
       + "[dev-dependencies]: list them under [dependencies]")
-  for line in dependencyLines(text)
+  for line in lines
     let name = line.name
     let d = folderOf(db, dir, line)
     if d == "" or db.deps.has(name) then continue
@@ -209,6 +228,17 @@ fn readDepsOf(db: !Db, dir: Str, toml: Str) needs Fs =
     if not tests and isTestPackage(d) then
       addMessage(!db, -1, 0, "load", "{toml}: {q(name)} is a package of kind "
         + "`test`: list it under [dev-dependencies], for the tests only")
+    readDeps(!db, d)
+  // the blocks of a package that a block names need
+  // the packages under them too, and only there
+  if not db.includeChain.isEmpty then readLines(!db, dir, only)
+
+// The package of each line, and those it depends on.
+fn readLines(db: !Db, dir: Str, lines: List<DepLine>) needs Fs =
+  for line in lines
+    let d = folderOf(db, dir, line)
+    if d == "" or db.deps.has(line.name) then continue
+    db.deps = db.deps with [line.name: d]
     readDeps(!db, d)
 
 // The packages the files of a package may import:
@@ -236,6 +266,8 @@ fn readDevDeps(db: !Db, dir: Str, toml: Str) needs Fs =
   // lines are those of both tables
   let all = listedIn(own, dependencyLines(text) + lines)
   db.listed = db.listed with ["": all, own: all]
+  db.includeOnly = db.includeOnly with [
+    "": db.includeOnly.get(own) orelse Set([])]
   for line in lines
     let name = line.name
     let d = folderOf(db, dir, line)
@@ -247,7 +279,9 @@ fn readDevDeps(db: !Db, dir: Str, toml: Str) needs Fs =
 // Whether a file is for the tests alone: one of
 // `tests/` of the unit's package, or a `.test.sndl`.
 fn isTestFile(db: Db, file: Str): Bool =
-  source.isTestFile(file) or placeOf(db.base, file).startsWith("tests/")
+  let of = includingFile(file)
+  source.isTestFile(if of == "" then file else of)
+    or placeOf(db.base, file).startsWith("tests/")
 
 // Whether a module is of the unit's package: one
 // of its own, or one that a test file imports.
@@ -410,33 +444,62 @@ fn readInto(db: !Db, file: Str, m: Int) needs Fs =
 // When `kept` has the surface of their texts, the
 // surface is read in place of them, and each file
 // keeps its text beside it.
-fn readModule<..E>(db: !Db, files: List<Str>, m: Int,
-                   kept: keep List<Str> -> Option<KeptSurface> needs ..E)
+fn readModule<..E>(db: !Db, disk: List<Str>, m: Int,
+                   kept: (keep List<Str> -> Option<KeptSurface> needs ..E),
+                   maker: keep Include -> Included needs ..E)
     needs Fs, ..E =
   let pkg = db.mods[m].pkg
   // a run of tests that tries the laws and the
   // examples of a package reads them from its files
   let tried = db.lawPkg is Some(p) and p == pkg
   var texts: List<Str> = []
-  if not tried then
-    for f in files
-      let t = readText(onDisk(db, f)) orelse break
-      // R53 and the rule on UTF-8 look at the file
-      if t.contains("\u{FFFD}") then break
-      texts .= push(t)
-  let s = if tried or texts.size < files.size then None else kept(texts)
+  // each file, and after it the text of its `include`
+  var files: List<Str> = []
+  var faults: List<(Str, IncludeFault)> = []
+  var odd = false
+  for f in disk
+    files .= push(f)
+    let t = readText(onDisk(db, f)) on bad(_) =>
+      odd = true
+      continue
+    // R53 and the rule on UTF-8 look at the file
+    if t.contains("\u{FFFD}") then odd = true
+    texts .= push(t)
+    if includeOf(!db, f, t, m, maker, !faults) is Some(made) then
+      files .= push(includedPath(f))
+      texts .= push(made)
+  let s = if tried or odd then None else kept(texts)
   match s
     Some(k) =>
       for (i, f) in files.indexed
         let id = db.files.size
-        addFile(!db, f, k.texts[i], m)
+        let of = includingFile(f)
+        if of == "" then addFile(!db, f, k.texts[i], m)
+        else addIncluded(!db, of, k.texts[i], m)
         if id < db.files.size then
           db.files[id] = db.files[id] with (disk: Some(texts[i]))
       db.mods[m] = db.mods[m] with (surface: true, surfaceId: k.id)
     None =>
-      db.mods[m] = db.mods[m] with (asked: texts)
+      db.mods[m] = db.mods[m] with (asked: if tried or odd then [] else texts)
       for f in files
-        readInto(!db, f, m)
+        let of = includingFile(f)
+        if of == "" then readInto(!db, f, m)
+        else
+          let x = db.includes.find(x => x.file == of) orelse continue
+          addIncluded(!db, of, x.text, m)
+  tellFaults(!db, faults)
+
+// The unit's own files, or files of its tests, each
+// with the text of its `include`.
+fn readOwn<..E>(db: !Db, files: List<Str>, m: Int,
+                maker: keep Include -> Included needs ..E) needs Fs, ..E =
+  var faults: List<(Str, IncludeFault)> = []
+  for f in files
+    readInto(!db, f, m)
+    let t = readText(onDisk(db, f)) orelse continue
+    if includeOf(!db, f, t, m, maker, !faults) is Some(made) then
+      addIncluded(!db, f, made, m)
+  tellFaults(!db, faults)
 
 /// Reads the files of a module in place of its
 /// surface, before the unit is checked
@@ -455,6 +518,7 @@ pub fn readWhole(db: !Db, m: Int) needs Fs =
       syntax.typedTree(p, text), p.messages, m)
     for x in p.messages
       db.diags .= push(Diag(fi, x with (rule: "parse")))
+    dropIncludeImports(!db, fi)
   let md = db.mods[m]
   db.mods[m] = md with (own: inUnit(md), surface: false, settled: false)
 
@@ -473,6 +537,7 @@ pub fn readSettled(db: !Db, m: Int, texts: List<Str>) =
     let p = syntax.parse(texts[i])
     db.files[fi] = CFile(f.path, source.source(f.path, texts[i]),
       syntax.typedTree(p, texts[i]), p.messages, m, Some(diskText(f)))
+    dropIncludeImports(!db, fi)
   db.mods[m] = db.mods[m] with (own: false, surface: true, settled: true)
 
 fn isUtf8(file: Str): Bool needs Fs =
@@ -497,7 +562,8 @@ pub fn noSurfaces(texts: List<Str>): Option<KeptSurface> = None
 // itself, its files are those of the surface, and
 // no file of core is read.
 fn loadCore<..E>(db: !Db, own: Bool, core: List<SurfaceFile>,
-                 kept: keep List<Str> -> Option<KeptSurface> needs ..E)
+                 kept: (keep List<Str> -> Option<KeptSurface> needs ..E),
+                 maker: keep Include -> Included needs ..E)
     needs Fs, ..E =
   let m = newModule(!db, "core", "std/core", "std/core", own)
   addFile(!db, "<builtin>", builtinSource(), m)
@@ -506,7 +572,7 @@ fn loadCore<..E>(db: !Db, own: Bool, core: List<SurfaceFile>,
       readInto(!db, f, m)
     return
   if core.isEmpty then
-    readModule(!db, unitFilesUnder(db, "std/core/src"), m, kept)
+    readModule(!db, unitFilesUnder(db, "std/core/src"), m, kept, maker)
     return
   for f in core
     addFile(!db, f.path, f.text, m)
@@ -548,13 +614,14 @@ fn testPackageOf(file: Str): Str needs Fs =
   ""
 
 // The unit's own files, as modules.
-fn loadOwn(db: !Db, target: Str) needs Fs =
+fn loadOwn<..E>(db: !Db, target: Str,
+                maker: keep Include -> Included needs ..E) needs Fs, ..E =
   let t = trimSlash(target)
   if isFileTarget(t) then
     let m = newModule(!db, "", "", "", true)
     db.lone = true
     let fi = db.files.size
-    readInto(!db, t, m)
+    readOwn(!db, [t], m, maker)
     if fi < db.files.size then takeProgram(!db, fi, t)
     db.root = testPackageOf(t)
     return
@@ -567,8 +634,7 @@ fn loadOwn(db: !Db, target: Str) needs Fs =
       db.root = t
       return
     let m = newModule(!db, "", "", pkg, true)
-    for f in filesUnder(t)
-      readInto(!db, f, m)
+    readOwn(!db, filesUnder(t), m, maker)
     return
   // a library is imported by its full name, by
   // its tests too, so no short name loads it
@@ -578,13 +644,15 @@ fn loadOwn(db: !Db, target: Str) needs Fs =
     let name = moduleNameOf(src, f)
     let m = db.index.get("{pkg}|{name}") orelse
       newModule(!db, name, displayOf(pkg, name), pkg, true)
-    readInto(!db, f, m)
+    readOwn(!db, [f], m, maker)
+  strayKept(!db, keptUnder(src))
 
 // A module of the package at `root`, for a test
 // file of the package; whether the package has it.
 fn loadFromRoot<..E>(db: !Db, key: Str,
-                     kept: keep List<Str> -> Option<KeptSurface>
-                       needs ..E): Bool
+                     kept: (keep List<Str> -> Option<KeptSurface>
+                       needs ..E),
+                     maker: keep Include -> Included needs ..E): Bool
     needs Fs, ..E =
   let parts = key.split("|")
   if parts[0] != "" or db.root == "" then return false
@@ -593,7 +661,7 @@ fn loadFromRoot<..E>(db: !Db, key: Str,
   let files = withTests(db, "", filesIn(dir))
   if files.isEmpty then return false
   let m = newModule(!db, parts[1], parts[1], "", false)
-  readModule(!db, files, m, kept)
+  readModule(!db, files, m, kept, maker)
   true
 
 /// The module an import names, seen from a
@@ -622,8 +690,10 @@ pub fn importKey(fromPkg: Str, imp: Str): Str =
 // package a dependency gives. A module with no files is kept, marked
 // not found.
 fn loadGroup<..E>(db: !Db, key: Str,
-                  kept: keep List<Str> -> Option<KeptSurface>
-                    needs ..E) needs Fs, ..E =
+                  kept: (keep List<Str> -> Option<KeptSurface>
+                    needs ..E),
+                  maker: keep Include -> Included needs ..E)
+    needs Fs, ..E =
   let parts = key.split("|")
   let pkg = parts[0]
   let name = parts[1]
@@ -643,7 +713,7 @@ fn loadGroup<..E>(db: !Db, key: Str,
   if files.isEmpty then
     db.mods = db.mods with [m: db.mods[m] with (found: false)]
     return
-  readModule(!db, files, m, kept)
+  readModule(!db, files, m, kept, maker)
 
 /// The imports of a file that name a path.
 pub fn importsOf(tree: FileTree): List<ImportDecl> =
@@ -703,18 +773,24 @@ fn ownStdOf(t: Str): (Str, Str) needs Fs =
 /// wins over a `path` of a manifest. `core` is
 /// the surface of core, read in place of its
 /// files; with none, and for a unit of core's
-/// own package, the files are read. `kept` gives
+/// own package, the files are read. `unpacked`
+/// names the packages of `given` whose folder
+/// has the files of an archive. `kept` gives
 /// the surfaces of the modules that are not the
-/// unit's own.
+/// unit's own. `maker` runs the block of an
+/// `include` (include.sndl).
 pub fn loadUnit<..E>(target: Str, os: Str = "Linux", std: Str = "",
                      more: List<Str> = [], run: TestRun = TestRun(),
                      arch: Str = "X64", given: Map<Str, Str> = [:],
                      core: List<SurfaceFile> = [],
-                     kept: keep List<Str> -> Option<KeptSurface> needs ..E
-                       = noSurfaces)
+                     unpacked: Set<Str> = Set([]),
+                     kept: (keep List<Str> -> Option<KeptSurface> needs ..E)
+                       = noSurfaces,
+                     maker: keep Include -> Included needs ..E = noIncludes)
     : Db needs Fs, ..E =
   var db = newDb(os, std, arch)
   db.given = given
+  db.unpacked = unpacked
   db.run = run
   let t = trimSlash(target)
   if run.laws != NoLaws and source.isSourceFile(t) then
@@ -729,8 +805,8 @@ pub fn loadUnit<..E>(target: Str, os: Str = "Linux", std: Str = "",
   // a unit of core's own package reads the files:
   // its messages and its examples are in them
   loadCore(!db, isCore, if db.stdPkg == "std/core" then [] else core,
-    if db.stdPkg == "std/core" then noSurfaces else kept)
-  if not isCore then loadOwn(!db, t)
+    if db.stdPkg == "std/core" then noSurfaces else kept, maker)
+  if not isCore then loadOwn(!db, t, maker)
   // the test files of the same package, each
   // a module of its own beside the target's
   let extra = if more.isEmpty and not source.isSourceFile(t)
@@ -738,7 +814,7 @@ pub fn loadUnit<..E>(target: Str, os: Str = "Linux", std: Str = "",
     else more
   for (i, f) in extra.indexed
     let m = newModule(!db, "$test{i + 1}", trimSlash(f), "", true)
-    readInto(!db, trimSlash(f), m)
+    readOwn(!db, [trimSlash(f)], m, maker)
   db.base = baseOf(t)
   if not isCore then
     db.manifest = manifestFileOf(t)
@@ -746,17 +822,29 @@ pub fn loadUnit<..E>(target: Str, os: Str = "Linux", std: Str = "",
       let dir = if db.program is Some(_) then db.base else packageDirOf(t)
       readDepsOf(!db, dir, db.manifest)
       readDevDeps(!db, dir, db.manifest)
-  if run.laws != NoLaws then loadForLaws(!db, t, kept)
+  if run.laws != NoLaws then loadForLaws(!db, t, kept, maker)
+  followImports(!db, kept, maker)
+  db
+
+// Loads what the files import, file by file, until
+// every import is loaded, then what the manifests say
+// of the modules, and the messages of the parser.
+fn followImports<..E>(db: !Db,
+                      kept: (keep List<Str> -> Option<KeptSurface>
+                        needs ..E),
+                      maker: keep Include -> Included needs ..E)
+    needs Fs, ..E =
   var i = 0
   loop
     // the provider of `verify`, once a file uses it
     if i >= db.files.size then
       if not wantsBaselines(db) then break
-      loadGroup(!db, "std/test|test.baselines", kept)
+      loadGroup(!db, "std/test|test.baselines", kept, maker)
       continue
     addExamples(!db, i)
     let f = db.files[i]
     let pkg = db.mods[f.module].pkg
+    dropIncludeImports(!db, i)
     addImports(!db, i)
     for imp in importsOf(db.files[i].tree)
       let key = importKey(pkg, imp.path.text)
@@ -764,8 +852,8 @@ pub fn loadUnit<..E>(target: Str, os: Str = "Linux", std: Str = "",
       let own = ownModule(db, key)
       // no second module of the same files
       if own >= 0 then db.index = db.index with [key: own]
-      else if isGroupPackage(key) then loadGroup(!db, key, kept)
-      else if loadFromRoot(!db, key, kept) then ()
+      else if isGroupPackage(key) then loadGroup(!db, key, kept, maker)
+      else if loadFromRoot(!db, key, kept, maker) then ()
       else
         // a module of the unit's package that it
         // does not have
@@ -782,7 +870,6 @@ pub fn loadUnit<..E>(target: Str, os: Str = "Linux", std: Str = "",
       db.diags .= push(Diag(fi, p with (rule: "parse")))
   for m in db.mods
     if not m.found then reportMissing(!db, m)
-  db
 
 // The imports of `[imports]` of its package's
 // manifest, added to a file after its own: those of
@@ -794,7 +881,9 @@ pub fn loadUnit<..E>(target: Str, os: Str = "Linux", std: Str = "",
 fn addImports(db: !Db, fi: Int) needs Fs =
   let f = db.files[fi]
   let m = db.mods[f.module]
-  let toml = if ofPackage(m) then db.manifest
+  let block = m.name == includeModule
+  let toml = if block then db.includeToml
+    else if ofPackage(m) then db.manifest
     else
       let root = db.deps.get(m.pkg) orelse ""
       if root == "" then "" else joinPath(root, "package.toml")
@@ -805,6 +894,7 @@ fn addImports(db: !Db, fi: Int) needs Fs =
   let (all, tests) = db.imports.get(toml) orelse (([], []))
   let entries = if isTestFile(db, f.path) then all + tests else all
   if entries.isEmpty then return
+  let own = if block then ownNameIn(toml) else ""
   var taken: Set<Str> = Set([])
   for i in importsOf(f.tree)
     for n in boundBy(i)
@@ -818,7 +908,11 @@ fn addImports(db: !Db, fi: Int) needs Fs =
         + "what stands after `import` on an import line")
       continue
     for i in importsOf(syntax.typedTree(parsed, line))
-      if importKey(m.pkg, i.path.text) == "{m.pkg}|{m.name}" then continue
+      let key = importKey(m.pkg, i.path.text)
+      if key == "{m.pkg}|{m.name}" then continue
+      // the block sees nothing of its own package
+      if block and (key.startsWith(m.pkg + "|")
+          or key.startsWith(own + "|")) then continue
       var added = i with (path: i.path with (range: Range(0, 0)))
       match i.items
         None =>
@@ -873,10 +967,12 @@ fn withTests(db: Db, pkg: Str, files: List<Str>): List<Str> =
 // values, and the modules of the package a test
 // file belongs to when their laws are tried.
 fn loadForLaws<..E>(db: !Db, t: Str,
-                    kept: keep List<Str> -> Option<KeptSurface>
-                      needs ..E) needs Fs, ..E =
+                    kept: (keep List<Str> -> Option<KeptSurface>
+                      needs ..E),
+                    maker: keep Include -> Included needs ..E)
+    needs Fs, ..E =
   if not db.index.has("std/test|test") then
-    loadGroup(!db, "std/test|test", kept)
+    loadGroup(!db, "std/test|test", kept, maker)
   if db.run.laws != PackageLaws or not source.isSourceFile(t) then return
   let dir = packageAbove(t)
   if dir == "" then return
@@ -889,9 +985,9 @@ fn loadForLaws<..E>(db: !Db, t: Str,
   for f in filesUnder(src)
     let key = "{pkg}|{moduleNameOf(src, f)}"
     if db.index.has(key) then continue
-    if pkg != "" then loadGroup(!db, key, kept)
+    if pkg != "" then loadGroup(!db, key, kept, maker)
     else
-      let _ = loadFromRoot(!db, key, kept)
+      let _ = loadFromRoot(!db, key, kept, maker)
 
 // The package folder above the `tests/` a file is
 // in; "" for none.

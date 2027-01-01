@@ -60,6 +60,9 @@ pub data Manifest = (
   build: Map<Str, Build>,
   app: Option<AppSettings>,
   publish: Publish,
+  library: Map<Str, List<FileEntry>>,
+  includeDependencies:
+    Map<Str, Dependency>,
 )
 ```
 
