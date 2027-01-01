@@ -34,7 +34,10 @@
 #    of the package or write through one; stop at a
 #    place that turned from a file into a folder.
 #    Two programs in one folder share a file, and
-#    may not have two files at one place.
+#    may not have two files at one place. A copy
+#    that became the source stays, a link on the
+#    way to a place stops the build, and so does a
+#    tab in a name.
 # SNDL=path names the tool (default
 # out/p9/sndl). KEEP=dir keeps what was built.
 # Run from the root.
@@ -348,6 +351,23 @@ app h ''
 build h -o "$tmp/both/h"
 [ -e "$tmp/both/s.txt" ] && fail "a file that no program lists stays" \
   || ok "a program that drops a file alone removes it"
+
+app moved '  { from = "data/a.txt", to = "a.txt" },\n'
+mkdir -p "$tmp/moved/data"; echo only > "$tmp/moved/data/a.txt"
+build moved -o prog
+mv "$tmp/moved/data/a.txt" "$tmp/moved/a.txt"
+app moved '  "a.txt",\n'
+build moved -o prog; build moved -o prog
+is "a copy that became the source stays" "$(cat "$tmp/moved/a.txt" 2>&1)" "only"
+app way '  { from = "s.txt", to = "d/s.txt" },\n'
+echo src > "$tmp/way/s.txt"; mkdir -p "$tmp/way/$O" "$tmp/far"
+echo far > "$tmp/far/s.txt"; touch -d 2020-01-01 "$tmp/far/s.txt"
+ln -s "$tmp/far" "$tmp/way/$O/d"
+stops way 'on the way is a link'
+is "a build writes through no link on the way" "$(cat "$tmp/far/s.txt")" "far"
+app tab '  "t",\n'
+mkdir -p "$tmp/tab/t"; echo 1 > "$tmp/tab/t/a"; echo 2 > "$tmp/tab/t/a"$'\t'"b"
+stops tab 'has a tab or a line break in its name'
 
 [ $bad = 0 ] && echo "check-files: all passed"
 exit $bad
