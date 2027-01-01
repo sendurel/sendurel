@@ -22,6 +22,7 @@ fn main() =
 | Page | What it holds |
 | --- | --- |
 | [The client](docs/client.md) | `Http`, `get`, `send`, redirects, `client` and its pool, the proxy, the layers `only`, `service` and `patient` |
+| [Bodies in pieces](docs/pieces.md) | `open`, `begin` and `done` for a client, `servePieces` and `Reply` for a server |
 | [The server](docs/server.md) | `HttpServer`, `listen`, `serve` and its limits, routes, layers, `loopback` |
 | [Messages as bytes](docs/wire.md) | `Request`, `Response`, `Method`, and how HTTP/1.1 is read and written |
 | [Headers](docs/headers.md) | `Headers`: names and values that are safe to send |
@@ -32,6 +33,9 @@ fn main() =
 pub effect Http =
   .fetch(req: Request,
          most: Int = bodyLimit): Response
+      | net: NetError
+  .begin(req: Request,
+         size: Option<Int> = None): Sending
       | net: NetError
 pub effect HttpServer =
   .serveAt(at: Place): PlainListener
@@ -47,8 +51,8 @@ pub effect HttpServer =
 
 - **`https`.** The client takes the way to make a connection safe as a value, `secure`. Until `std/tls` provides it, an address with `https` is `net(Unsupported)`.
 - **HTTP/2,** WebSocket and server-sent events.
-- **A body in pieces.** A request and an answer hold their whole body, up to a limit.
 - **The proxy that Windows and macOS are set to.** The client reads the variables of the environment.
+- **A route with a handler of pieces,** and gzip for an answer that is read in pieces.
 - **Cookies,** and the layers for compression, CORS and the files of a folder.
 - A server does not send `Date`, and does not cancel a handler when its client leaves.
 

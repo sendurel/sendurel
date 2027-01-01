@@ -1,0 +1,233 @@
+// std/http/tests/pieces.sndl
+// Bodies in pieces: a request that is written and an
+// answer that is read piece by piece, on both ends, over
+// a network in memory.
+
+import std/http
+import std/http { * }
+import std/http { Incoming, Proxy, Reply, Sending }
+import std/io { Reader, readAll }
+import std/log { Log, noLog }
+import std/net as sockets
+import std/net { * }
+import std/net.uri { * }
+import std/time { sleep }
+
+fn u(text: Str): Uri = uri(text) orelse bug("an address: {text}")
+
+fn h(pairs: List<(Str, Str)>): Headers = headers(pairs) orelse bug("headers")
+
+// the size of a body and the number of its pieces, or `cut`
+fn counted(body: Reader): Str =
+  var n = 0
+  var pieces = 0
+  loop
+    let piece = body.read(1000)
+      on end => break
+      on io(_) => return "cut after {n}"
+    n += piece.size
+    pieces += 1
+  "{n} in {pieces}"
+
+fn numbers(to: Reply, size: Option<Int>, upTo: Int) | refuse: Response =
+  use o = to.start(200, h([("Content-Type", "text/plain")]), size)
+    on net(_) => exit refuse(response(500))
+  for k in 0..upTo
+    o.writer().write("{k}\n".bytes) on io(_) => exit refuse(response(500))
+  o.done() orelse ()
+
+fn broken(to: Reply) | refuse: Response =
+  use o = to.start(200, Headers.empty())
+    on net(_) => exit refuse(response(500))
+  o.writer().write(b"half") on io(_) => exit refuse(response(500))
+  if fails() then ()
+  o.done() orelse ()
+
+fn fails(): Bool = bug("the handler breaks")
+
+fn site(seen: Shared<List<Str>>, req: Request, body: Reader, to: Reply)
+    | refuse: Response =
+  match req.target.path
+    "/count" =>
+      let said = counted(body)
+      seen.update(xs => xs.push(said))
+      to.reply(ok(said)) orelse ()
+    "/numbers" => numbers(to, None, 3)
+    "/sized" => numbers(to, Some(6), 3)
+    "/short" => numbers(to, Some(60), 3)
+    "/broken" => broken(to)
+    "/early" => exit refuse(response(413, "too much"))
+    "/moved" => exit refuse(Response(302, h([("Location", "/numbers")]), b""))
+    "/nothing" => ()
+    _ => exit refuse(response(404, "nothing there"))
+
+fn forever(l: &Listener, seen: Shared<List<Str>>): List<Str> needs Async, Log =
+  http.servePieces(l, (req, body, to) => site(seen, req, body, to)) orelse bug("serve")
+  []
+
+fn counting(inner: Connect, n: Shared<Int>): Connect =
+  .dial(to) =>
+    n.update(k => k + 1)
+    inner.dial(to)
+  .lookup(host) => inner.lookup(host)
+
+// sends a body in pieces and gives the answer
+fn upload(pieces: List<Str>, size: Option<Int>): Str needs Http =
+  use s = http.begin(request(Put, u("http://localhost/count")), size) orelse bug("begin")
+  for p in pieces
+    s.writer().write(p.bytes) orelse bug("write")
+  use a = s.done() on net(e) => return "{e}"
+  (a.whole() orelse bug("whole")).text
+
+// reads an answer in pieces of at most three bytes
+fn download(path: Str): List<Str> needs Http =
+  use a = http.open(request(Get, u("http://localhost{path}"))) orelse bug("open")
+  var out = ["{a.status()}"]
+  loop
+    let piece = a.read(3)
+      on end => break
+      on net(e) => return out.push("{e}")
+    out .= push(piece.decodeLossy)
+  out
+
+fn allOf(path: Str): Str needs Http =
+  use a = http.open(request(Get, u("http://localhost{path}"))) orelse bug("open")
+  (a.reader().readAll() orelse bug("read")).decodeLossy
+
+fn clientSide(): List<Str> needs Http =
+  [upload(["ab", "cde", "f"], None),
+    upload(["ab", "cde"], Some(5)),
+    upload(["ab"], Some(5)),
+    download("/numbers").join("|"),
+    download("/sized").join("|"),
+    download("/moved").join("|"),
+    download("/nothing").join("|"),
+    download("/short")[0],
+    (get(u("http://localhost/early")) orelse bug("get")).text,
+    allOf("/sized")]
+
+test "a request and an answer in pieces, through the client" {
+  let sched = deterministic(seed: 3)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let m = sockets.memoryNet()
+  let dials = Shared(0)
+  with Connect = counting(m.connect, dials)
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(80) orelse bug("listen")
+  with Http = http.client(proxy: Direct)
+  let seen: Shared<List<Str>> = Shared([])
+
+  let got = race
+    forever(&l, seen)
+    clientSide()
+
+  // the answers with a known end leave their connection to the next request
+  assert dials.value == 3
+  assert got[0] == "6 in 3"
+  assert got[1] == "5 in 2"
+  assert got[2] == "Protocol(message: \"the body has 2 of 5 bytes\")"
+  assert got[3] == "200|0\n|1\n|2\n"
+  assert got[4] == "200|0\n|1\n|2\n"
+  assert got[5] == "200|0\n|1\n|2\n"
+  assert got[6] == "500"
+  assert got[7] == "200"
+  assert got[8] == "too much"
+  assert got[9] == "0\n1\n2\n"
+  // the server saw the third body cut
+  assert seen.value == ["6 in 3", "5 in 2", "cut after 2"]
+}
+
+// sends bytes on a connection of its own and gives all that comes back
+fn raw(bytes: Bytes, wait: Duration = 0.sec): Str needs Connect, Async =
+  use c = connect("localhost", 80) orelse bug("connect")
+  c.writer().write(bytes) orelse bug("write")
+  if wait > 0.sec then sleep(wait)
+  else c.shutdown()
+  (c.reader().readAll() orelse bug("read")).decodeLossy
+
+fn body(answer: Str): Str = (answer.split("\r\n\r\n").drop(1)).join("\r\n\r\n")
+
+fn wire(): List<Str> needs Connect, Async =
+  [raw(b"GET /numbers HTTP/1.1\r\nHost: a\r\n\r\n"),
+    raw(b"GET /numbers HTTP/1.0\r\n\r\n"),
+    raw(b"HEAD /numbers HTTP/1.1\r\nHost: a\r\n\r\n"),
+    raw(b"GET /sized HTTP/1.1\r\nHost: a\r\n\r\n"),
+    raw(b"GET /short HTTP/1.1\r\nHost: a\r\n\r\n"),
+    raw(b"GET /broken HTTP/1.1\r\nHost: a\r\n\r\n"),
+    raw(b"PUT /early HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+      1.sec),
+    raw(b"PUT /count HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello"),
+    raw(b"PUT /count HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+      + b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\nGET /sized HTTP/1.1\r\nHost: a\r\n\r\n"),
+    raw(b"PUT /count HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nzz\r\n"),
+    raw(b"PUT /early HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhelloGET /sized HTTP/1.1\r\nHost: a\r\n\r\n")]
+
+test "what a server with bodies in pieces writes" {
+  let sched = deterministic(seed: 5)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let m = sockets.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(80) orelse bug("listen")
+  let seen: Shared<List<Str>> = Shared([])
+
+  let got = race
+    forever(&l, seen)
+    wire()
+
+  // in chunks, and the connection stays
+  assert got[0].contains("Transfer-Encoding: chunked\r\n")
+  assert not got[0].contains("Connection: close")
+  assert body(got[0]) == "2\r\n0\n\r\n2\r\n1\n\r\n2\r\n2\n\r\n0\r\n\r\n"
+  // a client of HTTP/1.0 reads to the end of the connection
+  assert got[1].contains("Connection: close\r\n")
+  assert not got[1].contains("chunked")
+  assert body(got[1]) == "0\n1\n2\n"
+  // no body for HEAD
+  assert got[2].contains("Transfer-Encoding: chunked\r\n")
+  assert body(got[2]) == ""
+  assert got[3].contains("Content-Length: 6\r\n")
+  assert body(got[3]) == "0\n1\n2\n"
+  // a body that ends early is not made whole
+  assert got[4].contains("Content-Length: 60\r\n")
+  assert body(got[4]) == "0\n1\n2\n"
+  assert body(got[5]) == "4\r\nhalf\r\n"
+  // refused by the headers: the body is not asked for
+  assert got[6].startsWith("HTTP/1.1 413 ")
+  assert not got[6].contains("100 Continue")
+  assert got[6].contains("Connection: close\r\n")
+  assert got[7].startsWith("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 ")
+  assert body(body(got[7])) == "5 in 1"
+  // two requests on one connection
+  assert got[8].split("HTTP/1.1 200 ").size == 3
+  assert got[8].endsWith("0\n1\n2\n")
+  // a chunk that is not in the form
+  assert body(got[9]).startsWith("cut after 3")
+  // a body that was not read closes the connection
+  assert got[10].split("HTTP/1.1 ").size == 2
+}
+
+fn mock(): Http =
+  .fetch(req, most) => ok("whole")
+  .begin(req, size) => http.buffered(req, r => ok("{r.method} {r.body.size}"))
+
+test "a provider with whole requests serves the calls in pieces" {
+  with Http = mock()
+  use s = http.begin(request(Post, u("http://a.test/x"))) orelse bug("begin")
+  s.writer().write(b"abc") orelse bug("write")
+  s.writer().write(b"de") orelse bug("write")
+  use a = s.done() orelse bug("done")
+  assert a.status() == 200
+  assert (a.read(4) orelse bug("read")) == b"POST"
+  assert (a.reader().readAll() orelse bug("read")) == b" 5"
+  use b = http.open(request(Get, u("http://a.test/y"))) orelse bug("open")
+  assert (http.given(ok("x")).whole() orelse bug("whole")).text == "x"
+  assert (b.whole(3) on net(e) => response(500, "{e}")).text
+    == "Protocol(message: \"the body is too large\")"
+}
