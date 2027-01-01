@@ -557,6 +557,9 @@ sort(!nums[..n])           // the call says so
 // a list too: `&xs`, and `!xs` of a `var`
 var xs = [3, 1, 2]
 sort(!xs[1..])             // [3, 1, 2]
+// a type with a slice in it is a borrow
+data Window = (items: &[Int], at: Int)
+let w = Window(&xs, 1)     // holds `xs`
 
 fn pop<T>(xs: !List<T>): T | empty = ...
 

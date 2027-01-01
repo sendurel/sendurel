@@ -416,6 +416,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-260 | `text_offsets.sndl` | Text sliced by byte offset, walked with `offsets`, and rebuilt from characters |
 | T-028 | `tuples.sndl` | Tuples built, destructured and compared |
 | T-1269 | `unsafe_operand.sndl` | `unsafe` is a name elsewhere, and one mark covers its operand |
+| T-1731 | `view_types.sndl` | A data type that holds a slice is a view: a borrow of what the slice is made from |
 
 ### `resources`
 
@@ -1383,6 +1384,7 @@ Each breaks one rule, which its text names.
 | T-547 | `value_unit_mismatch.sndl` | Meters and seconds in one sum |
 | T-550 | `value_wrong_type.sndl` | A value of another type than the parameter's |
 | T-241 | `var_after_keep.sndl` | A `var` used after it moved into a kept function |
+| T-1732 | `view_kept.sndl` | A data type that holds a slice is stored, captured by a task, or outlives what it is made from |
 | T-1144 | `view_of_codata.sndl` | A view whose target is a codata type |
 | T-1235 | `view_with_effect.sndl` | A view that needs an effect |
 | T-1236 | `view_with_exit.sndl` | A view that takes an exit |

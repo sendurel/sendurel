@@ -1062,6 +1062,12 @@ may lend:
   block (`storedClause`). Core makes the list of the
   place unshared once, when the slice is made, so a
   second holder would see the stores.
+- A view, a data type with a slice in a field, has
+  `view` in its entry (`workOutViews`, tyops.sndl).
+  `openLent` writes `&Column` for its name wherever a
+  value of it goes, so the rules of a borrow hold for
+  it. `slice` and `stores` of a local say that there
+  is a slice in its type.
 - U23: an index into a collection of core that gives
   an item leaves event 87 (`uItem`, urec.sndl), and
   `uKeep` marks it when the place it stands in lends
