@@ -213,7 +213,7 @@ effect Search =
   .fail(): Never
 ```
 
-The `needs` of an operation holds givens only. An effect there is a compile error: a provider that needs another effect gets it where the object is made.
+The `needs` of an operation holds givens only. An effect there is a compile error, and so is a type variable that stands for one: a provider that needs another effect gets it where the object is made. An operation that takes a block of any effects has a rest, `.run<..E>(f: {Int needs ..E}): Int needs ..E`.
 
 **Declaring what a function needs.** Inside a module the compiler infers the effects. A public function states them in a `needs` clause at the end of its signature.
 
