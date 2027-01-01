@@ -11,22 +11,27 @@
 //   $s14 = index($s9, i)
 //   release $s9
 //
-// `s` is a slot, also one that the caller lent. The
-// value is what `s` holds, or a field of it, or of
-// a field. A `hold` goes with its `release` when
-// both are in one block and each line from the load
-// to the `release` is one that runs no code of the
-// program, gives the value to no one and changes
-// nothing in `s`: a load, a field, arithmetic, a
-// copy of another value, the size or an item of a
-// list, an array, a text or `Bytes`.
+// `s` is a slot, also one that the caller lent, or a
+// value that lives on. What is read is what it holds, a
+// field of it, an item of a list or an array, or such a
+// part of a part. A `hold` goes with the `release` on
+// each way from it when no line between them runs code of
+// the program that could change `s`, gives the value to
+// someone, or changes what it was read from.
+//
+// The blocks are walked as a tree: one that several
+// jumps reach starts with nothing known. So a value has
+// to end before such a block, or it keeps its count.
 //
 // It runs before the stores (stores.sndl): with the
 // count of the record gone, a store into an array
 // that is its field is a plain one.
 
 import sndl/form
-import sndl/form { Atom, CapKind, FLine, FModule, FUnit, Val }
+import sndl/form {
+  Atom, CapKind, FClass, FLine, FModule, FType, FUnit, Place, Val,
+}
+import sndl/passes
 
 /// The program with no counts around such reads.
 pub fn plainReads(p: Prog): Prog =
@@ -49,109 +54,383 @@ pub fn plainReads(p: Prog): Prog =
     mods .= push(m with (units: us))
   p with (mods: mods)
 
-fn unitReads(p: Prog, mi: Int, u: FUnit, no: Set<Int>): FUnit =
-  if u.slots.isEmpty then return u
-  var hosts: Option<Map<Int, Str>> = None
+fn unitReads(p: Prog, mi: Int, u0: FUnit, no: Set<Int>): FUnit =
+  let u = lastReads(u0)
+  if passes.takesResume(u) then return u
+  var any = false
+  for blk in u.blocks
+    for l in blk.lines
+      if l is LRelease(_, _) then any = true
+  if not any then return u
+  let cx = ReadCx(p, mi, u, hostGivens(p, mi, u), no)
+  // a block that only one line goes on to is looked
+  // at as what follows that line
+  var ins: List<Int> = List.repeat(0, u.blocks.size)
+  for blk in u.blocks
+    for l in blk.lines
+      for k in passes.lineGoes(l).0
+        if form.blockOf(u, k) is Some(b) then
+          ins[b] += if l is LLoop(_, _, _) or l is LFor(_, _, _, _, _, _) then 2
+            else 1
+  var sum = Sum(Map.empty, Map.empty)
+  for (b, k) in ins.indexed
+    if k != 1 then
+      var work: List<(Int, Reads)> = [(b, loopReads(cx, b))]
+      var n = 0
+      while n < work.size
+        let (b1, st0) = work[n]
+        n += 1
+        for (to, st) in blockReads(cx, b1, st0, !sum)
+          if form.blockOf(u, to) is Some(k) and ins[k] == 1 then
+            work .= push((k, st))
+  // a value that another line names too keeps its count
+  var all: Map<Int, Int> = [:]
+  for blk in u.blocks
+    for l in blk.lines
+      for x in passes.lineUses(p.mods[mi], l)
+        if sum.seen.has(x) then all = all with [x: (all.get(x) orelse 0) + 1]
+  var gone: Set<Int> = Set.empty
+  var lent: Set<Int> = Set.empty
+  for (at, c) in sum.counts
+    if c.stays or c.ends.isEmpty or all[c.val] != sum.seen[c.val] then continue
+    for e in c.ends
+      gone .= add(e)
+    let l = u.blocks[at / lineMost].lines[at % lineMost]
+    if l is LHold(_, _) then gone .= add(at) else lent .= add(at)
+  if gone.isEmpty then return u
   var blocks = u.blocks
-  var changed = false
   for (b, blk) in u.blocks.indexed
-    if not blk.lines.any(l => slotRead(l) >= 0) then continue
-    let hs = match hosts
-      Some(h) => h
-      None =>
-        let h = hostGivens(p, mi, u)
-        hosts = Some(h)
-        h
-    let gone = readsOf(p, mi, u, hs, no, blk.lines)
-    if gone.isEmpty then continue
-    changed = true
     var out: List<FLine> = []
     for (i, l) in blk.lines.indexed
-      if not gone.has(i) then out .= push(l)
+      let at = b * lineMost + i
+      if gone.has(at) then continue
+      out .= push(if lent.has(at) then lentRead(l) else l)
     blocks[b] = blk with (lines: out)
-  if changed then u with (blocks: blocks) else u
+  u with (blocks: blocks)
 
-// The slot a line loads, or -1.
-fn slotRead(l: FLine): Int =
+// The last read of a variable takes its value:
+//
+//   $s1 = load at
+//   hold $s1                =>   $s1 = take at
+//   $c = take at
+//   release $c
+fn lastReads(u: FUnit): FUnit =
+  var blocks = u.blocks
+  for (b, blk) in u.blocks.indexed
+    let ls = blk.lines
+    var out: List<FLine> = []
+    var i = 0
+    while i < ls.size
+      let at = i
+      i += 1
+      if at + 3 < ls.size and ls[at] is LBind(h, v, VLoad(s), xs, pos)
+          and ls[at + 1] is LHold(a, _) and a == AVal(v)
+          and ls[at + 2] is LBind(_, c, VTake(pl), _, _)
+          and pl == Place(s, []) and ls[at + 3] is LRelease(e, _)
+          and e == AVal(c) then
+        out .= push(LBind(h, v, VTake(pl), xs, pos))
+        i = at + 4
+      else out .= push(ls[at])
+    if out.size != ls.size then blocks[b] = blk with (lines: out)
+  u with (blocks: blocks)
+
+// A line of a unit as one number: its block times this,
+// and its place there.
+let lineMost: Int = 16777216
+
+// The line that reads an item, with no count for it.
+fn lentRead(l: FLine): FLine =
   match l
-    LBind(_, v, VLoad(s), _, _) => if v >= 0 then s else -1
-    _ => -1
+    LBind(h, v, VDot(g, _, args), xs, at) =>
+      LBind(h, v, VDot(g, "indexLent", args), xs, at)
+    _ => l
 
-// The lines of the counts that a block needs not.
-fn readsOf(p: Prog, mi: Int, u: FUnit, hosts: Map<Int, Str>, no: Set<Int>,
-           ls: List<FLine>): Set<Int> =
-  var gone: Set<Int> = Set.empty
-  // the slot that each value was read out of
-  var from: Map<Int, Int> = [:]
-  // the line that held each of them
-  var held: Map<Int, Int> = [:]
-  for (i, l) in ls.indexed
+// What a value was read out of, which holds it: a slot,
+// a value, what a `for` walks through, or a module value.
+data Root =
+  | RSlot(n: Int)
+  | RVal(n: Int)
+  | RLoop(n: Int)
+  | RModule
+  derives Eq
+
+// A value that needs no count as long as its root lives:
+// `item` when an item of an array is on the way to it,
+// which a store may replace.
+data Read = (root: Root, item: Bool)
+
+// The unit that is looked at, the givens of the runtime
+// in it, and the slots that another function may change.
+data ReadCx = (p: Prog, mi: Int, u: FUnit, hosts: Map<Int, Str>, no: Set<Int>)
+
+// What is known before a line.
+data Reads = (
+  from: Map<Int, Read>,
+  // the line that gave each of them its count
+  held: Map<Int, Int>,
+  // the values made on the way that have a count
+  made: Set<Int>,
+  // those read out of a slot of `no`
+  open: Set<Int>,
+  // the types and the givens of the runtime
+  fixed: Set<Int>,
+)
+
+fn noReads(): Reads = Reads(Map.empty, Map.empty, Set.empty, Set.empty, Set.empty)
+
+// What is known at the start of block `b`. In the body of
+// a `for` the item is a part of what the loop walks
+// through, which lives until the loop ends.
+fn loopReads(cx: ReadCx, b: Int): Reads =
+  let none = noReads()
+  if not form.isForBody(cx.u, b) then return none
+  let ls = cx.u.blocks[b - 1].lines
+  let ps = cx.u.blocks[b].params
+  match ls[ls.size - 1]
+    LFor(body, src, _, _, _, _) =>
+      if ps.isEmpty or ps[0].val < 0
+          or elemFreshOf(cx.p, cx.mi, cx.u, src, body) then return none
+      let root = match src
+        AVal(n) => RLoop(n)
+        ASym(_) => RModule
+        _ => return none
+      let t = match src
+        AVal(n) => coreName(cx, cx.u.vals[n].ty)
+        _ => "List"
+      if not ["List", "Set", "Array"].has(t) then return none
+      none with (from: [ps[0].val: Read(root, t == "Array")])
+    _ => none
+
+// The name of a type of core, lent or not, or "".
+fn coreName(cx: ReadCx, t: FType): Str = passes.coreType(cx.p.mods[cx.mi], t)
+
+// A count that a line gives to value `val`: the lines
+// that take it away, and whether it is needed.
+data Count = (val: Int, ends: List<Int>, stays: Bool)
+
+// What was found: the counts by their lines, and how
+// often a value is named while its root lives.
+data Sum = (counts: Map<Int, Count>, seen: Map<Int, Int>)
+
+// Walks through a block, and gives the labels it goes on
+// to with what is known there.
+fn blockReads(cx: ReadCx, b: Int, st0: Reads, sum: !Sum): List<(Int, Reads)> =
+  var st = st0
+  var to: List<(Int, Reads)> = []
+  for (i, l) in cx.u.blocks[b].lines.indexed
+    let at = b * lineMost + i
+    for x in passes.lineUses(cx.p.mods[cx.mi], l)
+      if st.from.has(x) then
+        sum.seen = sum.seen with [x: (sum.seen.get(x) orelse 0) + 1]
     match l
-      LBind(_, v, VLoad(s), _, _) =>
-        if v >= 0 and not no.has(s) then from = from with [v: s]
-      LBind(_, v, VField(AVal(r), _), _, _) =>
-        let s = from.get(r) orelse -1
-        if v >= 0 and s >= 0 then from = from with [v: s]
-      LBind(_, _, VField(_, _), _, _) => ()
       LHold(AVal(x), _) =>
         // a second one is not looked at
-        if from.has(x) then
-          if held.has(x) then
-            held .= remove(x)
-            from .= remove(x)
-          else held = held with [x: i]
+        if st.from.has(x) then
+          if st.held.has(x) then settle(!st, !sum, st.from.remove(x))
+          else
+            st.held = st.held with [x: at]
+            sum.counts = sum.counts with [at: Count(x, [], false)]
       LHold(_, _) => ()
       LRelease(AVal(x), _) =>
-        let h = held.get(x) orelse -1
+        let h = st.held.get(x) orelse -1
         if h >= 0 then
-          gone .= add(h)
-          gone .= add(i)
-          held .= remove(x)
-        else
+          let c = sum.counts[h]
+          sum.counts = sum.counts with [h: c with (ends: c.ends + [at])]
+          st.held .= remove(x)
+        else if st.from.has(x) then
           // its last count may be this one
-          from = [:]
-          held = [:]
-      LBind(_, _, VTake(pl), _, _) =>
-        // the record of the slot may be made anew
-        for (v, s) in from
-          if s == pl.slot then
-            from .= remove(v)
-            held .= remove(v)
+          settle(!st, !sum, Map.empty)
+        else if not st.fixed.has(x) and not isText(cx, x) then
+          settle(!st, !sum, given(cx, st, st.from, [AVal(x)]))
+      LRelease(_, _) => ()
+      LJoin(_, _) => ()
       LPut(pl, a, _) =>
         // the place is empty since its `take`
-        for (v, s) in from
-          if s == pl.slot or a == AVal(v) then
-            from .= remove(v)
-            held .= remove(v)
-      LBind(_, _, VAtom(a), xs, _) =>
-        // a copy of another value, as a `var` that is
-        // read, gives none of these on
-        let other = match a
-          AVal(x) => not from.has(x)
-          _ => true
-        if not form.exitsEmpty(xs) or not other then
-          from = [:]
-          held = [:]
-      LBind(_, _, v, xs, _) =>
-        if not form.exitsEmpty(xs) or not onlyReads(p, mi, hosts, v) then
-          from = [:]
-          held = [:]
-      _ =>
-        from = [:]
-        held = [:]
-  gone
+        settle(!st, !sum, given(cx, st, stored(st.from, pl.slot), [a]))
+      LStore(s, a, _) =>
+        settle(!st, !sum, given(cx, st, stored(st.from, s), [a]))
+      LSlot(s, a, _) =>
+        settle(!st, !sum, given(cx, st, stored(st.from, s), [a]))
+      LBind(_, v, x, xs, _) =>
+        valueReads(cx, !st, !sum, at, v, x)
+        for k in form.exitsLabels(xs)
+          to .= push((k, st))
+      LBr(_, _, yes, no, _) =>
+        settle(!st, !sum, given(cx, st, st.from, yes.vals + no.vals))
+        return to + [(yes.label, st), (no.label, st)]
+      LSwitch(_, a, arms, _) =>
+        for arm in arms
+          settle(!st, !sum, given(cx, st, st.from, arm.to.vals))
+        for arm in arms
+          var at = st
+          if a is AVal(r) then
+            let parts = match arm.pat
+              PCase(_, xs) => xs
+              PBind(x) => [x]
+              _ => []
+            for x in parts
+              if x < 0 then continue
+              if st.open.has(r) then at.open .= add(x)
+              else at.from = at.from with [x: readFrom(st, r)]
+          to .= push((arm.to.label, at))
+        return to
+      // a bug: what the frame holds is dropped
+      LFail(_, _, _) => return to
+      _ => settle(!st, !sum, Map.empty)
+  settle(!st, !sum, Map.empty)
+  to
+
+// What is read from now on. A count whose value is not
+// among it stays.
+fn settle(st: !Reads, sum: !Sum, from: Map<Int, Read>) =
+  st.from = from
+  for (v, h) in st.held
+    if from.has(v) then continue
+    let c = sum.counts[h]
+    sum.counts = sum.counts with [h: c with (stays: true)]
+    st.held .= remove(v)
+
+// The line at `at` that binds `v` to `x`.
+fn valueReads(cx: ReadCx, st: !Reads, sum: !Sum, at: Int, v: Int, x: Val) =
+  match x
+    VLoad(s) =>
+      if v < 0 then return
+      if cx.no.has(s) then st.open .= add(v)
+      else st.from = st.from with [v: Read(RSlot(s), false)]
+    VField(AVal(r), _) =>
+      if v < 0 then return
+      if st.open.has(r) then st.open .= add(v)
+      else st.from = st.from with [v: readFrom(st, r)]
+    VField(_, _) => ()
+    VArith(_, _, _) => ()
+    VCmp(_, _, _, _) => ()
+    VConv(_, _, _) => ()
+    VTake(pl) =>
+      // the record of the slot may be made anew
+      settle(!st, !sum, stored(st.from, pl.slot))
+      if v >= 0 then st.made .= add(v)
+    VAtom(ASym(_)) =>
+      // a module value lives as long as the program
+      if v >= 0 then st.from = st.from with [v: Read(RModule, false)]
+    VAtom(a) =>
+      // the count goes to the new name
+      settle(!st, !sum, given(cx, st, st.from, [a]))
+      if a is AVal(r) and st.open.has(r) and v >= 0 then st.open .= add(v)
+    _ =>
+      if isFixed(cx, x) then
+        if v >= 0 then st.fixed .= add(v)
+        return
+      if itemRead(cx, x) is Some(r) and v >= 0 then
+        // an item that is an object
+        let o = match r.0
+          AVal(n) =>
+            if st.open.has(n) then return
+            readFrom(st, n)
+          _ => Read(RModule, false)
+        st.from = st.from with [v: o with (item: o.item or r.1)]
+        st.held = st.held with [v: at]
+        sum.counts = sum.counts with [at: Count(v, [], false)]
+        return
+      if onlyReads(cx, x) then return
+      if not (x is VMake(_, _) or x is VCall(_, _) or x is VDot(_, _, _)
+          or x is VOp(_, _, _)) then
+        return settle(!st, !sum, Map.empty)
+      // a call: the variables it is given may be other
+      // ones after it
+      var from = st.from
+      for a in form.valAtoms(x)
+        match a
+          APlace(pl) => from = stored(from, pl.slot)
+          AUnit(n) =>
+            from = given(cx, st, from,
+              passes.capturedOf(cx.p.mods[cx.mi], n).map(c => AVal(c)))
+          _ => ()
+      from = given(cx, st, from, atomsKept(cx, x))
+      if not (x is VMake(_, _)) then from = without(from, r => r.item)
+      settle(!st, !sum, from)
+      if v >= 0 and freshVal(cx.p, cx.mi, cx.u, x) then st.made .= add(v)
+
+// What a field of value `r`, or an item of it, is read
+// out of.
+fn readFrom(st: Reads, r: Int): Read =
+  st.from.get(r) orelse Read(RVal(r), false)
+
+fn without(from: Map<Int, Read>, f: Read -> Bool): Map<Int, Read> =
+  var out = from
+  for (v, r) in from
+    if f(r) then out .= remove(v)
+  out
+
+// After a change of slot `s`. What was read out of a
+// value may hang on a variable too, as no line says what
+// that value came from.
+fn stored(from: Map<Int, Read>, s: Int): Map<Int, Read> =
+  without(from, r => r.root == RSlot(s) or r.root is RVal(_))
+
+// After a line that keeps these atoms: a value goes with
+// its count, and so does what was read out of it.
+fn given(cx: ReadCx, st: Reads, from: Map<Int, Read>, atoms: List<Atom>)
+    : Map<Int, Read> =
+  var out = from
+  for a in atoms
+    match a
+      AVal(x) =>
+        if not form.isCounted(cx.u.vals[x].cls) then continue
+        out = without(out, r => r.root == RLoop(x))
+        if out.has(x) then out .= remove(x)
+        else if st.made.has(x) then out = without(out, r => r.root == RVal(x))
+        else out = without(out, r => r.root is RVal(_))
+      _ => ()
+  out
+
+// The atoms that a value keeps.
+fn atomsKept(cx: ReadCx, x: Val): List<Atom> =
+  let flags = keepsOf(cx.p, cx.mi, cx.u, cx.hosts, x)
+  var out: List<Atom> = []
+  for (k, a) in form.valAtoms(x).indexed
+    if k >= flags.size or flags[k] then out .= push(a)
+  out
+
+// Whether a value is a text or `Bytes`, which holds no
+// other object.
+fn isText(cx: ReadCx, x: Int): Bool =
+  ["Str", "Bytes"].has(coreName(cx, cx.u.vals[x].ty))
+
+// Whether a line's value is a type, or a given that the
+// runtime has.
+fn isFixed(cx: ReadCx, v: Val): Bool =
+  match v
+    VOp(w, _, _) => w == "type"
+    VCall(ASym(sy), _) => target(cx.p, cx.mi, sy) is TgHostGiven(_)
+    _ => false
+
+// The list or the array that a value reads an item of,
+// when each item is an object with a count, and whether
+// it is an array.
+fn itemRead(cx: ReadCx, v: Val): Option<(Atom, Bool)> =
+  match v
+    VDot(g, "index", args) =>
+      let m = hostMethod(hostKey(cx.p, cx.mi, cx.hosts, g), "index")
+      if m != "rtListIndex" and m != "rtArrIndex" or args.size != 2 then
+        return None
+      let c = match args[0].a
+        AVal(n) => itemsCls(cx.p, cx.mi, cx.u.vals[n].ty)
+        ASym(sy) =>
+          match target(cx.p, cx.mi, sy)
+            TgGlobal(g) => itemsCls(cx.p, cx.p.unitMod[g], unitAt(cx.p, g).result)
+            _ => CWord
+        _ => CWord
+      if form.isCounted(c) and not mayBeInLine(c) then
+        Some((args[0].a, m == "rtArrIndex"))
+      else None
+    _ => None
 
 // Whether a line's value runs no code of the
 // program and keeps none of what it reads.
-fn onlyReads(p: Prog, mi: Int, hosts: Map<Int, Str>, v: Val): Bool =
+fn onlyReads(cx: ReadCx, v: Val): Bool =
   match v
     VArith(_, _, _) => true
     VCmp(_, _, _, _) => true
     VConv(_, _, _) => true
     VOp(w, t, _) => w == "type" or w == "slice" and t.startsWith("frame")
-    VCall(ASym(sy), _) => target(p, mi, sy) is TgHostGiven(_)
-    VDot(g, name, _) =>
-      ["rtListIndex", "rtListSize", "rtListIsEmpty", "rtArrIndex", "rtArrSize",
-        "rtArrIsEmpty", "rtBytesIndex", "rtStrByteSize"]
-        .has(hostMethod(hostKey(p, mi, hosts, g), name))
-    _ => false
+    _ => readsPart(cx.p, cx.mi, cx.hosts, v)
