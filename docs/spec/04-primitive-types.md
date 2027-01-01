@@ -20,6 +20,7 @@ A small set of types is known to the compiler and implemented by intrinsics. Eve
 | `{T}` | A suspended block |
 | `&T`, `&[T]` and `![T]` | A borrow, a borrowed slice that reads, and one that stores |
 | `Array<T>` and `Array<T, N>` | Contiguous storage, sized at run time or in the type |
+| `Simd<T, N>` and `Mask<T, N>` | A vector of `N` numbers, and a yes or a no for each of its lanes |
 | `Ptr<T>` | A raw pointer, usable only in `unsafe` code |
 
 `Int` is another name for `I64`, `Float` for `F64` and `Byte` for `U8`. `Int` is 64 bits on every target, so a program computes the same on each. A larger number is a `BigInt` of `std/math`.
@@ -134,3 +135,25 @@ Saturating arithmetic stops at the largest or the smallest value of the type. It
 Checked arithmetic takes the exit `overflow` where an operator is a `bug`: `checkedAdd`, `checkedSub` and `checkedMul` of core.
 
 The wrapping operators `+%`, `-%` and `*%` go through the interfaces `WrapAdd`, `WrapSub` and `WrapMul` of core, so a type of a library can define them. Operators has the list.
+
+**Vectors.** A `Simd<T, N>` holds `N` numbers of one type, its lanes, and an operation works on all of them.
+
+```
+let a: F64x4 = [1.0, 2.0, 3.0, 4.0]
+let b = a * a + F64x4.splat(0.5)
+assert b[3] == 16.5
+assert b.gt(a).count == 4
+```
+
+- A lane is an `I8` to `I64`, a `U8` to `U64`, an `F32` or an `F64`. A vector has 16, 32 or 64 bytes. Any other lane or size is a compile error.
+- Each vector has a short name of its lane and their number: `U8x16` is `Simd<U8, 16>`, and `F64x8` the widest one of `F64`.
+- A list literal builds a vector where one is expected, and it must have one item for each lane.
+- Lanes of floats have `+`, `-`, `*`, `/` and the sign. Lanes of whole numbers have `+%`, `-%` and `*%`, which wrap, `saturatingAdd` and `saturatingSub`, which stop at the ends of the type, and the bit operators. `+` on them is a compile error, as no operation reports an overflow in one lane. A shift moves every lane by the same count.
+- `==` on two vectors is one `Bool`. `a.eq(b)`, `a.lt(b)` and their like give a `Mask<T, N>`, which has a yes or a no for each lane and is asked with `any`, `all`, `count` and `first`. They follow the plain `==` and `<` of the lane. `a.ieeeLt(b)` and its like compare as IEEE 754 does.
+- A vector has no order: `<` on two vectors is a compile error.
+- `v[i]` reads a lane. An index that is not a lane is a `bug`, and a compile error when it is written as a number.
+- `F64x4.load(xs, at: i)` takes lanes that lie side by side in an `Array`. Of a `List` it takes lanes of 64 bits only, because an item of a list has 8 bytes.
+- `v.cast<U>()` reads the same bits as other lanes, so it keeps the size in bytes. The first lane is at the lowest place on every target.
+- The result of an operation is the same on every target, down to the order in which `v.sum` adds.
+
+[core.simd](../../std/core/docs/simd.md) has every operation.

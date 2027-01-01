@@ -359,4 +359,7 @@ given Add<Int, Int => Int> =
 | Compile time | `shape<T>`, `callSite()`, `embed` |
 | Hints | Unreachable, likely, prefetch |
 
-**Vector types** and their intrinsics are planned, not in version 0.1. [The roadmap](../roadmap.md) says when.
+**A vector is its words.** A `Simd<T, N>` and a `Mask<T, N>` are 2, 4 or 8 words of 64 bits, with lane 0 in the low bits of the first. The compiler supplies six functions, which make a vector of its words and give them back, `simdOf2` to `simdIn8`. Every operation is code of `core.simd` over the words, and so is its meaning for every back end.
+
+- 16 bytes are two words in registers, as a small record is. 32 bytes are four. 64 bytes are an object of 8 words.
+- Where the lane or the size is a type variable, the vector is an object, whatever its size.
