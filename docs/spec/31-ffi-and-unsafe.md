@@ -125,9 +125,20 @@ if p.isNull then ...
 | `nullPtr<T>()` | The zero pointer | no |
 
 - There are no operators on a `Ptr`. `offset` counts items, as C does, and takes a negative count.
-- `T` is a number, a `Bool`, a `Char`, a pointer or a data type with C's layout, each of its own width.
+- `T` is a number, a `Bool`, a `Char`, a pointer or a data type with C's layout, each of its own width. `load`, `store` and `offset` need it written out: a type parameter has no width.
 - **An array lives while its address is in use.** `unsafe a.ptr` gives the address of the first item of an array or a slice. The array then lives to the end of the scope of `a`, or until `a` gets another value, also when the code does not use `a` again. An array with no name lives to the end of the block. The address is not valid after that.
 - **C writes into a buffer through `a.ptr`.** There is no other way to lend an array to C.
+- **An array of C structs is an array of bytes.** `a.ptr` takes an array or a slice of numbers, `Bool`, `Char` or pointers, which lie in it as in C. An array holds any other item apart, also data marked `@layout(C)`, and its `ptr` is an error. Make the room in bytes, and write each item:
+
+```
+let n = points.size
+var room = Array<U8>(n * sizeOf<Point>())
+let p = unsafe room.ptr.cast<Point>()
+for (i, v) in points.indexed
+  unsafe p.offset(i).store(v)
+let rc = unsafe draw(p, n.toCInt)
+```
+
 - **A list has no address.** `xs.ptr` of a list is an error, whatever it holds. Copy its items, as `let a: Array<T> = [..xs]`. A slice may be a part of a list, so a function that gives C the address of a `&[T]` lets C read there and not write.
 - **A `Bytes` is not lent to C.** `b.toArray` copies it into an array, as one block, and the array is lent. It needs no `unsafe`.
 
