@@ -804,6 +804,43 @@ an object that names its code and holds the
 words it captured, so `passes.captureDescs` runs
 before compile time does.
 
+## Lines and frames for a debugger
+
+- An object has a section `.sndl_debug`
+  (`debug.sndl`). It is not
+  loaded and has no relocations. The linker
+  makes the sections of DWARF from it, with the
+  final addresses.
+- It lists the files. For each function it has
+  the symbol, the name a debugger shows, the
+  file, the size, the rows of its lines and
+  the rules of its frame.
+- The name is the module, from the folders of
+  the file after `src/`, and the name of a
+  bug's trace: `billing.invoice.total`. A unit
+  inside a function has its number, `total$3`.
+- A row is the distance from the row before,
+  the line and the column. The positions are
+  those of the sites. An instruction with none
+  has the line before it, and so has the return
+  of a function. The row of the first
+  instruction after the prologue is always
+  there.
+- The rules of the frame are instructions of
+  DWARF's call frame, from the stretches of
+  `winunwind.sndl`: where the caller's frame
+  is after each `push`, each change of `rsp`
+  and the move to `rbp`, and again after each
+  way out in the middle of the code.
+- `sndl_gen_entry` has a rule that reads the
+  stack that waits out of the block's record,
+  so a debugger goes on from a generator's
+  stack to the code that waits for it.
+- A function of the runtime has no rows, so a
+  step goes over it.
+- For ARM64 it has the names only: no rows and
+  no rules. The linker makes nothing of it.
+
 ## What is not built
 
 - There is no `.eh_frame`.
