@@ -384,7 +384,7 @@ dot(&xs[1..], &m)    // a list, an array
 - `&xs` where a list or a type variable is expected stays the list. It is a slice only where a slice is expected.
 - A function of the list, or of an interface that a list has, is found first: `xs.size` is the size of the list. One over a `&[T]` is called for a list only when no other has the name.
 - A part with a name holds the list as it holds an array: `let part = &xs[1..]`, and till the last use of `part` the list gets no new value and no item is stored into it.
-- A list holds a word for each item, and an array holds small numbers packed. So a list of `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `F32`, `Bool` or `Char` does not lend as a slice. `let a: Array<T> = [..xs]` copies its items into an array.
+- A list holds a word for each item, and an array holds small numbers packed. So a list of `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `F32`, `Bool` or `Char` does not lend as a slice. Nor does a list of a number type of C that is as small on any system, such as `CInt` and `CLong`, of data marked `@layout(C)`, or of a type variable, which may be any of these. `let a: Array<T> = [..xs]` copies its items into an array.
 - `Bytes` does not pass where a slice is expected: `b.toArray` copies the bytes into an array.
 
 **A list lends as a slice that stores**, from a place: a `var` or an in-out parameter, followed by any fields and indexes. The stores change the list of that place.
@@ -453,7 +453,7 @@ s.act = other      // fine: `act` is done
 
 ```
 data Matrix<T> =
-  (items: List<T>, rows: Int, cols: Int)
+  (items: Array<T>, rows: Int, cols: Int)
 
 data Column<T> =
   (items: &[T], first: Int, step: Int,

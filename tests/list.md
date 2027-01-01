@@ -1129,8 +1129,10 @@ Each breaks one rule, which its text names.
 | T-1413 | `list_for_slice.sndl` | A list of small numbers where a slice is expected, at a parameter that is not the first: only an array of them holds them packed |
 | T-1415 | `list_for_slice_store.sndl` | A list is lent to a function that stores through its slice: the store would change a value that another name holds too |
 | T-1379 | `list_no_storing_slice.sndl` | A slice that stores into a list is taken from a list that no variable holds |
+| T-1736 | `list_of_c_numbers.sndl` | A list of a small number of C, of data with C's layout or of a type variable does not lend as a slice, and nor does a part of one: foreign code would read other numbers |
 | T-1377 | `list_part_where_list.sndl` | `&xs[a..b]` of a list is a slice, and does not pass where a list is asked |
 | T-1197 | `list_pattern_text.sndl` | A list pattern for a text |
+| T-1737 | `list_ptr.sndl` | A list has no address for C, whatever it holds: it is a value, and C could change it |
 | T-382 | `list_read_moves_item.sndl` | The block of a list's `read` moves out the element it borrows |
 | T-1730 | `list_slice_run_twice.sndl` | A slice that stores into a list is held where a `@multishot` operation runs |
 | T-1378 | `list_small_no_slice.sndl` | A list of small numbers does not lend as a slice: it holds a word for each item, and an array holds them packed |
