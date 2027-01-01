@@ -84,6 +84,38 @@ fn sh#(v: Q4): Str = "{v.a},{v.b},{v.c},{v.d}"
          lambda v, d: (v[0] + 1, v[1], v[2] + d, v[3]),
          lambda v: '%d,%d,%d,%d' % v,
          field=('.d += %d', lambda v, d: (v[0], v[1], v[2], v[3] + d))),
+    Kind('X', 'I32x4', '''fn mk#(n: Int): I32x4 =
+  let m: I32x4 = [1, 0, 2, 0]
+  let p: I32x4 = [0, 1, 0, 3]
+  I32x4.splat(n.toI32) *% m +% p
+fn key#(v: I32x4): Int =
+  let l = v.toList
+  l[0].toInt + l[1].toInt + l[2].toInt + l[3].toInt
+fn bump#(v: !I32x4, d: Int) =
+  let m: I32x4 = [1, 0, 0, 1]
+  v = v +% I32x4.splat(d.toI32) *% m
+fn sh#(v: I32x4): Str = v.toList.map(x => "{x}").join(",")
+''', lambda n: (n, 1, n * 2, 3), sum,
+         lambda v, d: (v[0] + d, v[1], v[2], v[3] + d),
+         lambda v: '%d,%d,%d,%d' % v),
+    Kind('N', '(Int, Float)', '''fn mk#(n: Int): (Int, Float) = (n, 1.5)
+fn key#(v: (Int, Float)): Int = v.0 + (v.1.truncate orelse 0)
+fn bump#(v: !(Int, Float), d: Int) =
+  v = (v.0 + d, v.1 + 1.0)
+fn sh#(v: (Int, Float)): Str = "{v.0}~{v.1.truncate orelse 0}"
+''', lambda n: (n, 1), lambda v: v[0] + v[1],
+         lambda v, d: (v[0] + d, v[1] + 1), lambda v: '%d~%d' % v),
+    Kind('M', 'M3', '''data M3 = (a: U8, b: I32, c: Float)
+fn mk#(n: Int): M3 = M3((n % 256).toU8, n.toI32 - 20, 0.5)
+fn key#(v: M3): Int = v.a.toInt + v.b.toInt + (v.c.truncate orelse 0)
+fn bump#(v: !M3, d: Int) =
+  v.b += d.toI32
+  v.c += 1.0
+fn sh#(v: M3): Str = "{v.a}.{v.b}.{v.c.truncate orelse 0}"
+''', lambda n: (n % 256, n - 20, 0), lambda v: v[0] + v[1] + v[2],
+         lambda v, d: (v[0], v[1] + d, v[2] + 1),
+         lambda v: '%d.%d.%d' % v,
+         field=('.a = %d', lambda v, d: (d, v[1], v[2]))),
     Kind('S', 'Str', '''fn mk#(n: Int): Str = "s{n}"
 fn key#(v: Str): Int = v.byteSize
 fn bump#(v: !Str, d: Int) =
@@ -145,6 +177,9 @@ fn each#(xs: &[$T]) needs Yield<Int> =
     yield(key#(xs[i]) + i)
 '''
 
+# `LISTS=0` stores through slices of arrays only.
+LISTS = os.environ.get('LISTS') != '0'
+
 HEAD = '''import std/test { expectBug }
 fn viaG<T>(xs: &[T], f: (&[T]) -> Int): Int = f(xs)
 fn storeG<T>(xs: ![T], f: (![T]) -> ()) = f(!xs)
@@ -165,6 +200,11 @@ def rec(vals, k):
         return k.key(vals[0])
     m = len(vals) // 2
     return rec(vals[:m], k) * 5 + rec(vals[m:], k)
+
+
+def m(t):
+    """The receiver of a method that stores: a list's part says `!`."""
+    return '(!%s)' % t if t.startswith('l[') else t
 
 
 class Unit:
@@ -207,6 +247,8 @@ class Unit:
         k = self.k
         n = {'I': lambda: v, 'F': lambda: v, 'B': lambda: v,
              'P': lambda: v[0], 'V': lambda: v[0], 'Q': lambda: v[0],
+             'X': lambda: v[0], 'N': lambda: v[0],
+             'M': lambda: v[1] + 20,
              'S': lambda: int(v[1:]), 'T': lambda: v[0],
              'L': lambda: v[0]}[k.name]()
         assert k.mk(n) == v
@@ -271,7 +313,11 @@ class Unit:
             n = len(self.c[x])
             if n < least:
                 return None
-        if self.r.random() < .25 and not least:
+        if LISTS and self.k.lends and len(self.c['l']) >= max(least, 1) \
+                and self.r.random() < .4:
+            # a slice of a list of a `var` stores into that list
+            x, n = 'l', len(self.c['l'])
+        elif self.r.random() < .25 and not least:
             return x, x, 0, n
         t, lo, hi = self.bounds(n, least)
         return '%s[%s]' % (x, t), x, lo, hi
@@ -413,7 +459,7 @@ class Unit:
     def fill(self):
         t, x, lo, hi = self.dst()
         v = self.k.mk(self.r.randint(0, 40))
-        self.emit('%s.fill(%s)' % (t, self.mk_text(v)))
+        self.emit('%s.fill(%s)' % (m(t), self.mk_text(v)))
         for i in range(lo, hi):
             self.c[x][i] = v
 
@@ -421,12 +467,12 @@ class Unit:
         r = self.r
         t, x, lo, hi = self.dst()
         y = 'b' if x == 'a' else 'a'
-        got = self.src(names=y + 'l')
+        got = self.src(names='ab' if x == 'l' else y + 'l')
         u, vals = got
         if len(vals) > hi - lo:
-            self.emit('let _ = expectBug { %s.copyFrom(%s) }' % (t, u))
+            self.emit('let _ = expectBug { %s.copyFrom(%s) }' % (m(t), u))
             return
-        self.emit('%s.copyFrom(%s)' % (t, u))
+        self.emit('%s.copyFrom(%s)' % (m(t), u))
         self.c[x][lo:lo + len(vals)] = vals
 
     def swap(self):
@@ -437,7 +483,7 @@ class Unit:
         t, x, lo, hi = got
         if r.random() < .5:
             i, j = r.randrange(hi - lo), r.randrange(hi - lo)
-            self.emit('%s.swapAt(%d, %d)' % (t, i, j))
+            self.emit('%s.swapAt(%d, %d)' % (m(t), i, j))
             c = self.c[x]
             c[lo + i], c[lo + j] = c[lo + j], c[lo + i]
         else:
@@ -448,12 +494,12 @@ class Unit:
         r = self.r
         t, x, lo, hi = self.dst()
         if r.random() < .3:
-            self.emit('%s.sort(order: Descending, less: less#)' % t)
+            self.emit('%s.sort(order: Descending, less: less#)' % m(t))
             # stable: equal items keep their order
             self.c[x][lo:hi] = sorted(self.c[x][lo:hi],
                                       key=lambda v: -(self.k.key(v) // 4))
         else:
-            self.emit('%s.sort(less: less#)' % t)
+            self.emit('%s.sort(less: less#)' % m(t))
             self.c[x][lo:hi] = sorted(self.c[x][lo:hi],
                                       key=lambda v: self.k.key(v) // 4)
 
