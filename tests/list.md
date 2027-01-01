@@ -584,6 +584,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-007 | `delegation.sndl` | An object that forwards all but one operation with ..inner |
 | T-310 | `derived_givens.sndl` | What a derived Eq, Ord and Show do, case by case |
 | T-271 | `derived_meaning.sndl` | What derived `Ord`, `Show` and `Codec` give for a record and for cases |
+| T-1513 | `equality_from_order_inside.sndl` | The `Ord` or the `Hash` of a container brings its `Eq` |
 | T-1001 | `exits_passed_through.sndl` | The exit of a function that a generic function gives back |
 | T-1346 | `exits_through_private.sndl` | A way out of a private function has its type, also where the file does not write the word for one |
 | T-1010 | `forward_types.sndl` | ..inner between two types: the observations both have |
