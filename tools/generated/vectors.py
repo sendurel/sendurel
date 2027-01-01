@@ -9,6 +9,7 @@ for bit, and a native program must leave no object behind.
 
   vectors.py [--seed N] [--count N] [--batch N] [--jobs N] [--show N]
              [--quick] [--steps N] [--only OP,OP] [--bytes N]
+             [--target T] [--wrap PROGRAM]
 """
 import argparse
 import math
@@ -756,7 +757,7 @@ def program(cases):
 
 
 def batch(job):
-    seeds, steps, only, sizes, native = job
+    seeds, steps, only, sizes, native, target, wrap = job
     cases = [Case(s, steps, only, sizes) for s in seeds]
     bad = []
     with tempfile.TemporaryDirectory() as d:
@@ -767,12 +768,12 @@ def batch(job):
         code, out, err = sh([EVAL, 'run', path], timeout=600)
         runs['interpreter'] = (out, tail(err, code))
         if native:
-            code, out, err = sh([SNDL, 'build', path, '-o', exe], timeout=600,
-                                env={'SNDL_OUT': d + '/o'})
+            code, out, err = sh([SNDL, 'build'] + target + ['-o', exe, path],
+                                timeout=600, env={'SNDL_OUT': d + '/o'})
             if code != 0:
                 bad.append((seeds[0], 'build', tail(out + err, code)))
             else:
-                code, out, err = sh([exe], timeout=60, env={
+                code, out, err = sh(wrap + [exe], timeout=60, env={
                     'SNDL_POISON': '1', 'SNDL_LIVE': '1'})
                 runs['native'] = (out, tail(err, code))
                 if 'live objects: 0\n' not in err:
@@ -806,6 +807,9 @@ def main():
                    help='only the interpreter')
     p.add_argument('--only', default='', help='these operations only')
     p.add_argument('--bytes', type=int, help='vectors that start as large')
+    p.add_argument('--target', help='build for it, such as linux-arm64-musl')
+    p.add_argument('--wrap', default='',
+                   help='what runs a program, such as qemu-aarch64')
     p.add_argument('--show', type=int)
     a = p.parse_args()
     only = [x for x in a.only.split(',') if x]
@@ -814,8 +818,10 @@ def main():
         c = Case(a.show, a.steps, only, sizes)
         print(program([c]) + ''.join('// %s\n' % x for x in c.want), end='')
         return
+    target = ['--target', a.target] if a.target else []
     seeds = list(range(a.seed, a.seed + a.count))
-    jobs = [(seeds[i:i + a.batch], a.steps, only, sizes, not a.quick)
+    jobs = [(seeds[i:i + a.batch], a.steps, only, sizes, not a.quick,
+             target, a.wrap.split())
             for i in range(0, len(seeds), a.batch)]
     n = 0
     with ProcessPoolExecutor(a.jobs) as ex:

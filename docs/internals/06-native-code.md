@@ -57,7 +57,7 @@ A list of records of 2, 3 or 4 plain numbers, as `List<(Int, Float)>`, may have 
 - A list that is joined to another takes the form of the first, unless the first is empty. A place in a list that is lent as one word turns the list into boxes.
 - A set and a map have their items in boxes, and so has an array.
 
-- A vector of 16 bytes is two words as well. On x86-64 it stays in one vector register where the scan has one to give.
+- A vector of 16 bytes is two words as well. It stays in one vector register where the scan has one to give.
 - An object starts with a header word. The count is in the high half, the kind and the case below it.
 - A count of 2^31 or more sticks, so it never wraps.
 - A list, a text, a set or a map with one holder is changed in place.

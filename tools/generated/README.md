@@ -100,7 +100,10 @@ python3 tools/generated/vectors.py --count 480
 ```
 
 `--only sum,pick` keeps to some operations, and
-`--steps 30` makes longer chains.
+`--steps 30` makes longer chains. `--bytes 16`
+starts from vectors of 16 bytes only. With
+`--target linux-arm64-musl --wrap qemu-aarch64` the
+native side is ARM64 under qemu.
 
 ## Tasks on several threads
 
