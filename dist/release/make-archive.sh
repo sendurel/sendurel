@@ -99,18 +99,17 @@ esac
 
 # the built libraries of the native packages, each
 # checked against dist/release/LIBRARIES. An archive
-# carries those of its own target, and lacks the
-# ones that are not published yet: the job of a
-# release refuses that (libraries.py check)
+# carries the published ones of its own target, and
+# lacks the ones that are not published yet or were
+# built here: the job of a release refuses a tree
+# with a library that is not published (libraries.py
+# check)
 echo "== the built libraries"
 "$PY" tools/ci/libraries.py fetch "$TARGET"
 
 echo "== the library, the runtime and musl"
 "$PY" dist/release/stage.py "$D"
-for N in "$D"/ext/*/native/*/; do
-  [ -d "$N" ] || continue
-  [ "$(basename "$N")" = "$TARGET" ] || rm -rf "$N"
-done
+"$PY" tools/ci/libraries.py strip "$D" "$TARGET"
 # the commit, which `sndl --version` prints
 git rev-parse HEAD > "$D/COMMIT"
 cat > "$D/README.md" <<X
