@@ -1394,6 +1394,7 @@ Each breaks one rule, which its text names.
 | T-1358 | `program_gives_text.sndl` | A program whose last line is a text |
 | T-1359 | `program_manifest_late.sndl` | A line of the manifest below the first line of code |
 | T-1422 | `program_name_in_function.sndl` | A function beside the body of a program that reads a name of the body |
+| T-3440 | `provider_after_with.sndl` | A provider that keeps state is used by its name after the `with` that took it |
 | T-825 | `provider_keeps_inout.sndl` | A function returns a provider that changes its in-out parameter |
 | T-618 | `provider_state_block.sndl` | A provider that keeps state runs a function whose effects are open |
 | T-361 | `provider_state_waits.sndl` | A provider that keeps state waits in a clause |
