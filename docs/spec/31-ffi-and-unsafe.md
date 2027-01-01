@@ -128,7 +128,7 @@ if p.isNull then ...
 - `T` is a number, a `Bool`, a `Char`, a pointer or a data type with C's layout, each of its own width.
 - **An array lives while its address is in use.** `unsafe a.ptr` gives the address of the first item of an array or a slice. The array then lives to the end of the scope of `a`, or until `a` gets another value, also when the code does not use `a` again. An array with no name lives to the end of the block. The address is not valid after that.
 - **C writes into a buffer through `a.ptr`.** There is no other way to lend an array to C.
-- **A list has no address.** `xs.ptr` of a list is an error, whatever it holds. Copy its items, as `let a: Array<T> = [..xs]`. A slice may be a part of a list, so a function that gives C the address of a `&[T]` lets C read there and not write.
+- **A list has no address.** `xs.ptr` of a list is an error, whatever it holds. Copy its items, as `let a: Array<T> = [..xs]`. A slice may be a part of a list, so a function that gives C the address of a `&[T]` lets C read there and not write. A slice that generic code made of a list of small numbers has no address: `s.ptr` of it is a `bug`.
 - **A `Bytes` is not lent to C.** `b.toArray` copies it into an array, as one block, and the array is lent. It needs no `unsafe`.
 
 ```

@@ -62,6 +62,7 @@ What the compiler is known to get wrong or not to build, with the program that s
 | A lambda with a need, called in a `lazy` that a list, an `Option` or a record holds, as `[lazy { ((z: Int) => ask(z))(3) }]` | It is accepted in a function without the provider, and the program stops at the operation | A compile error, as for `[lazy { asks(3) }]` |
 | A list of lambdas in an `Option` whose type is written, as `let h: Option<List<keep (Int) -> Int needs Ask>> = Some([(z: Int) => asks(z)])` | It is refused (X11), though the type says the need | It is accepted |
 | `x ** y` of two floats, as `2.9 ** 3.0` | The last bit of the result can be wrong, for about one in nine of the cubes tried | The float nearest to the exact power, as the C library gives |
+| An item read through a slice of a list of small numbers, such as a `List<I32>` that generic code lends, in a compiled program | Right, and up to 7 times as slow as in the list itself, since each read is a call | About the same time |
 | A store in an `Array<T>` in a generic function, in a compiled program | 7 times as slow as in a function for one type | About the same time |
 | A list given to an operation of an object whose clause changes it, as `ys = a.add(ys, x)` | The clause changes a copy: 40,000 pushes onto a list take 0.9 s, and 0.3 ms by a function | It is changed in place, as by a function |
 | `run` and `start` of a program that holds much memory | A start costs 1.6 ms with nothing held and 5.2 ms with 300 MB, since `fork` copies the page tables | The same cost at any size |
