@@ -151,7 +151,7 @@ The marked forms:
                 effect
 %super(g, G)    the given G that g
                 brings; `G#2` is the
-                second of its interface
+                second of its name
 %built          a given the compiler
                 builds
 %missing        a given not found
