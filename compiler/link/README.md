@@ -67,7 +67,8 @@ A Linux program has these parts, each kind of memory on pages of its own:
 
 - An imported function is called through a stub in `.plt`, which jumps through the name's slot in `.got`. The loader fills every slot at start. Nothing is bound later.
 - A position independent program lists each address the loader must move in `.rela.dyn`. One in read-only memory stops the link.
-- `.debug_*` sections are kept and relocated. A `.symtab` names the symbols, for a debugger, unless the job's `symbols` is false.
+- `.debug_*` sections of the objects are kept and relocated. A `.symtab` names the symbols, for a debugger, unless the job's `symbols` is false.
+- When no object has a `.debug_info` and the job's `debug` is true, the linker writes the sections of DWARF 4 itself, for x64 (`dwarf.sndl`): `.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_ranges`, `.debug_aranges` and `.debug_frame`. It reads the section `.sndl_debug` of each object, which names each function by its symbol and gives its name, file, lines and the rules of its frame, and writes them with the final addresses, only for the functions that stay. The section itself is not in the program. The sections are not loaded, and the same objects give the same bytes.
 - `.note.gnu.build-id` has the build id: 16 bytes, a hash of the whole file as it is with zeros in their place. A debugger finds the file by it, and the `sndl` tool names itself by it.
 - Sections are not merged by content. A section of the job's own objects, of musl or of a static library that nothing reaches is left out.
 
@@ -132,6 +133,7 @@ pub data Job = (
   needs: List<Str> = [],
   beside: Bool = false,
   loads: Bool = false,
+  debug: Bool = true,
 )
 ```
 
@@ -147,6 +149,7 @@ pub data Job = (
 - With `beside`, a program that loads libraries looks for them in its own folder first: a run path of `$ORIGIN`.
 - With `loads`, a program for musl has no C library inside. It names musl's loader and asks for the C library's names from `libc.so`, with no versions, as a program of Alpine does. Its start is the one of a program for glibc.
 - Without `symbols`, a program for Linux or macOS holds no names of its own functions and data. One for Windows never does.
+- Without `debug`, the own linker writes no lines and frames for a debugger.
 
 `Kit` is what the toolchain carries for a link: the folder of musl and the names its `libc.a` defines. `noKit` is empty, for a link that needs none.
 
