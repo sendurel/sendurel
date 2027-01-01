@@ -27,6 +27,12 @@ fn boom(how: Int, at: Int, k: Int): Int | fail: Str =
   if at != k then return k
   if how == 1 then exit fail("leave")
   bug("boom")
+effect Gate =
+  .pass(): Int
+fn gated(how: Int, at: Int, k: Int): Int | fail: Str needs Gate =
+  let a = pass()
+  let b = boom(how, at, k)
+  a + b + pass()
 fn verdict(o: Shared<List<Int>>, c: Shared<List<Int>>, how: Int,
            at: Int): Str =
   if o.value.sort() == c.value.sort() then return "ok"
@@ -71,6 +77,18 @@ fn slow#(o: Shared<List<Int>>, c: Shared<List<Int>>, n: Int,
   let _ = boom(how, at, k)
   giveWay()
   mk#(o, c, n)
+fn gen#(o: Shared<List<Int>>, c: Shared<List<Int>>, n: Int)
+    needs Yield<Int> =
+  use r = mk#(o, c, n)
+  yield(1)
+  yield(2)
+  done#(r)
+fn held#(o: Shared<List<Int>>, c: Shared<List<Int>>, n: Int): Int
+    needs Gate =
+  use r = mk#(o, c, n)
+  let a = pass()
+  done#(r)
+  a
 fn put#(xs: List<$T>, c: $T, x: Int): List<$T> =
   use all = xs
   use own = c
@@ -80,7 +98,7 @@ fn all#(xs: List<$T>) = xs.consume(c => done#(c))
 
 # The parts in which nothing leaves beside a resource that has no
 # `use` yet. `SIBLING=0` writes only these.
-APART = [1, 7, 8, 13, 14, 18, 21, 22, 23, 24, 25, 26, 29, 30]
+APART = [1, 7, 8, 13, 14, 18, 21, 22, 23, 24, 25, 26, 29, 30, 32, 33, 34, 35]
 
 # The parts of a unit. `$R` opens a resource, `$B` may leave, `@` is
 # the number of the part.
@@ -146,6 +164,15 @@ PARTS = [
     ['use w@ = race', '  $R', '  slow#(o, c, $N, how, at, $K)',
      'let v@ = $B', 'done#(w@)'],
     ['use w@ = race', '  $R', '  $R', 'let v@ = $B', 'done#(w@)'],
+    ['let h@ = handle gated(how, at, $K)', '  .pass() =>',
+     '    use c = $R', '    let r = resume(1)', '    done#(c)', '    r',
+     '  done(x) => x'],
+    ['var p@ = pull { gen#(o, c, $N) }', 'let _ = next(!p@)',
+     'let v@ = $B'],
+    ['use c@ = $R', 'let h@ = handle gated(how, at, $K)',
+     '  .pass() => resume(c@.id())', '  done(x) => x', 'done#(c@)'],
+    ['let k@ = handle held#(o, c, $N)', '  .pass() => 1',
+     '  done(x) => x', 'let v@ = $B'],
 ]
 SELECT = 26
 
