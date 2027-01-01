@@ -452,6 +452,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-024 | `str_raw.sndl` | Raw and triple-quoted strings, with indentation removed |
 | T-025 | `str_views.sndl` | The size of one text in characters and in bytes |
 | T-260 | `text_offsets.sndl` | Text sliced by byte offset, walked with `offsets`, and rebuilt from characters |
+| T-3431 | `text_walk.sndl` | A `for` over the characters of a text, alone and with their offsets, left early, joined with other walks, and with each item kept |
 | T-028 | `tuples.sndl` | Tuples built, destructured and compared |
 | T-1269 | `unsafe_operand.sndl` | `unsafe` is a name elsewhere, and one mark covers its operand |
 | T-3402 | `vector_floats.sndl` | Lanes of floats: arithmetic, NaN, rounding and conversions |
