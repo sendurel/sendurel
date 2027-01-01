@@ -420,6 +420,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-486 | `decimal_formats.sndl` | A Decimal takes the format specifiers of a number |
 | T-488 | `decimal_patterns.sndl` | A Decimal literal in a pattern fits every equal value |
 | T-018 | `div_by_zero.sndl` | Division by zero is a bug |
+| T-3430 | `f32_bits.sndl` | An `F32` is the nearest single number after each operation, in a variable, a record, an array, a list and a value made at compile time |
 | T-020 | `float_basics.sndl` | Exponent form, Float.infinity, and Float.nan in comparisons |
 | T-284 | `float_bits.sndl` | The bits of a float, a float as text with digits, `isInfinite` |
 | T-974 | `float_edges.sndl` | Floats at the edges: F32 literals, `%`, truncate, and the digits of texts |
