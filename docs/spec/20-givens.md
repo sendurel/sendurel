@@ -60,6 +60,7 @@ given Number<Int>
 - The type must have each given that the interface needs.
 - What an interface needs comes with it. A function that `needs Number<T>` may use `+`, `*` and a literal on a `T`.
 - A need that two interfaces bring is one need: `needs Real<T>, Field<T>` has one `Number<T>`.
+- An interface may need another one more than once, for other types: `codata Scale<V, S> needs Mul<V, S => V>, Mul<S, V => V>`. A function that needs only `Scale<V, S>` has both.
 
 **A value of an interface type.** An interface is a codata type, so a value of it can be written as a type, built as an object and returned. It is an ordinary value. It is passed as an argument and its operations are called with a dot. It is never installed, and the lookup of givens never finds it.
 

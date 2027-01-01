@@ -150,7 +150,8 @@ The marked forms:
 %op E.op        an operation of an
                 effect
 %super(g, G)    the given G that g
-                brings
+                brings; `G#2` is the
+                second of its interface
 %built          a given the compiler
                 builds
 %missing        a given not found
