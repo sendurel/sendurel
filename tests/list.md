@@ -235,6 +235,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-523 | `provider_value.sndl` | A call on a provider kept in a value needs no effect, also with a call in its arguments, and the name of an effect read as a value needs it |
 | T-1335 | `pull_in_objects.sndl` | Objects that hold a pull, made and dropped inside each other |
 | T-820 | `pulled_left.sndl` | A block that holds a generator given to `pull` and does not go on |
+| T-3035 | `rest_joined.sndl` | A rest stands for what all the arguments that name it bring, held in a list, an `Option` or a record, and through an alias |
 | T-326 | `resume_copy.sndl` | `k.copy()` gives a second continuation |
 | T-608 | `resume_generic.sndl` | A block that waits inside a generic function, which holds values of its type, resumed more than once |
 | T-325 | `resume_kept.sndl` | `resume` kept as a value and resumed later |
@@ -1441,9 +1442,13 @@ Each breaks one rule, which its text names.
 | T-1628 | `resource_only_lent.sndl` | A resource with no name that is only lent: nothing closes it |
 | T-1108 | `resource_open_on_exit.sndl` | An exit leaves a function before it closes its resource |
 | T-378 | `resource_unique_var.sndl` | A resource fills a type variable marked `unique` |
+| T-3038 | `rest_alias_exit.sndl` | An alias with a rest for exits: the exit that its use writes is not taken where the function is called |
+| T-3039 | `rest_alias_needs.sndl` | An alias with a rest for effects: the effect that its use writes is not provided where the function is called |
 | T-1209 | `rest_by_name.sndl` | A rest parameter is not passed by name |
 | T-991 | `rest_dropped.sndl` | A public function that calls a parameter with `..R` and writes no `..R` after its result |
+| T-3037 | `rest_held_lambda.sndl` | A lambda held in a list needs an effect, and the function that the call gives back is called with no provider |
 | T-1137 | `rest_in_out.sndl` | A rest parameter that is in-out |
+| T-3036 | `rest_second_argument.sndl` | The second argument that names a rest brings an effect that `main` does not provide; the first one needs nothing |
 | T-854 | `result_is_borrow.sndl` | A function that is lent nothing gives a borrow back |
 | T-665 | `result_not_kept.sndl` | A function that is given back is kept, so its type says `keep` |
 | T-668 | `resume_captured.sndl` | A kept function may not call `resume(v)` |
