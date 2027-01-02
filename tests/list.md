@@ -61,6 +61,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-624 | `pack_calls.sndl` | A pack of types over functions of any number of parameters, with exits and effects |
 | T-1244 | `package_position.sndl` | What `package` tells about a function and a test |
 | T-3449 | `quoted_code.sndl` | Quoted code: a parameter of the type `Code<F>` takes a lambda with its source, and the function still runs |
+| T-3461 | `quoted_package.sndl` | `package.quoted(passedTo: f)` lists the quoted code that a package gives to a function, at compile time, so that one test reads every piece |
 | T-122 | `quoted_rules.sndl` | A rule that rewrites a quoted expression |
 | T-480 | `refinement_constants.sndl` | Computed constants of a refinement, checked when compiling |
 | T-460 | `shape_block.sndl` | `shape<T>` in a comptime block, on its own and in a table |
@@ -1453,6 +1454,7 @@ Each breaks one rule, which its text names.
 | T-3452 | `quoted_code_result.sndl` | Quoted code is not the type of a result |
 | T-3455 | `quoted_code_stored.sndl` | Quoted code is not stored |
 | T-3450 | `quoted_code_value.sndl` | Quoted code is written where it is given |
+| T-3462 | `quoted_package_run_time.sndl` | `package.quoted` outside a `comptime` block |
 | T-793 | `race_changes_var.sndl` | A branch of `race` changes a `var` from outside |
 | T-830 | `race_two_branches_object.sndl` | Two branches of `race` use one object that keeps state |
 | T-1206 | `range_assigned.sndl` | A range is no index to store at |

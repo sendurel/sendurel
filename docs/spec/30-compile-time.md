@@ -315,6 +315,7 @@ pub data TestInfo =
 - `f.module` is the name an import writes for the module, and the same wherever the compiler was started.
 - `f.position` is a `Position`, a record of core with `file`, `line` and `column`: the place of the `fn`. `Site`, the record of a call site, stays apart.
 - `package.tests()` and `package.functions(annotated: a)` give their lists sorted by module path, then by position in the file.
+- `package.quoted(passedTo: f)` gives the quoted code given to a function. "Quoted code" below has it.
 - It adds values and givens. A `comptime` block gives a value, and a `derive` gives a given. Nothing adds a function, a type, an effect or a provider with a new name, and nothing changes or removes a declaration.
 - So every name of a program is in its source, and names are resolved before any compile-time code runs.
 - Test discovery is a `comptime` value over the `test` declarations.
@@ -644,6 +645,29 @@ users.filter(u =>
 - For a function with no mark `bodyOf` leaves with `none`, and the library refuses the call or runs it.
 - The body comes with the bodies of the marked functions it calls itself.
 - The cost: the tree and the source of a marked function stand in the program once for each quoted piece that calls it.
+
+**A check in a test.** `package.quoted(passedTo: f)` gives the quoted code that the package gives to the functions named `f`. It is read in a `comptime` block, as `package.functions` is.
+
+```
+test "every query translates" {
+  let all = comptime {
+    package.quoted(passedTo: filter)
+  }
+  for q in all
+    assert capture { toSql(q.expr) }
+      is Done(_)
+}
+```
+
+```
+pub data Quoted =
+  (text: Str, site: Site, tree: Str)
+```
+
+- The list is a `List<Quoted>`, a record of core. `q.text` is the source, `q.site` the place, and `q.expr` of `std/code` the tree.
+- It has every quoted argument of every call of a function of that name in the files of the package, sorted by module path, then by position in the file.
+- No call was made. So a name of the function around is a `Held`, also one that a call would take as `Outside`.
+- So one test translates every query of a package, and a refusal fails it with the place of the query.
 
 `assert` and `nameOf` of core take quoted code too, and the compiler supplies both:
 

@@ -327,6 +327,28 @@ Call(_, args) =>
 - The exit is `none` for a function with no mark, for a node that is no `Call` or `Global`, and for a node that a library made with `node`.
 - The names of a body are its parameters and what it binds. A name of a module is a `Global`.
 
+## Every quoted piece of a package
+
+```
+pub fn expr(q: Quoted): Expr
+```
+
+`package.quoted(passedTo: f)` lists, at compile time, the quoted code that a package gives to the functions named `f`. `q.expr` is the tree of one.
+
+```
+test "every query translates" {
+  let all = comptime {
+    package.quoted(passedTo: filter)
+  }
+  for q in all
+    assert capture { toSql(q.expr) }
+      is Done(_)
+}
+```
+
+- `Quoted` is a record of core: `text`, `site` and `tree`, the tree as the compiler wrote it.
+- No call was made, so a name of the function around the code is a `Held`.
+
 ## Refusing
 
 ```
