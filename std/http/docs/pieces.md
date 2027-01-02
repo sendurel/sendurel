@@ -148,7 +148,7 @@ pub fn servePieces<..E>(l: &Listener,
     limits: ServerLimits
       = defaultServerLimits)
     | net: NetError
-    needs Async, Log, ..E
+    needs Async, Clock, Log, ..E
 ```
 
 ```

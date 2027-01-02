@@ -1,6 +1,6 @@
 # HTTP/2
 
-The parts of HTTP/2 under the client and the server: the coding of headers by RFC 7541, the frames of RFC 9113, and a connection with its streams over any `PlainConn`. The client and the server do not speak HTTP/2 yet; these parts are what they will be built on.
+The parts of HTTP/2 under the client and the server: the coding of headers by RFC 7541, the frames of RFC 9113, and a connection with its streams over any `PlainConn`. The server speaks HTTP/2 with them to a client that starts with it, which [The server](server.md) describes. The client does not speak HTTP/2 yet.
 
 ## The coding of headers
 
@@ -290,6 +290,7 @@ pub resource codata H2Stream =
   .write(data: Bytes, end: Bool = false)
       | lost: Lost
   .reset(code: ErrorCode)
+  .plain(): PlainStream
   .close()
 
 pub data StreamEvent =
@@ -307,6 +308,8 @@ pub data Lost = (
 - `write` waits while the other end's windows are full. After `stallTime` without room it resets the stream with `CANCEL`.
 - A stream that is closed before both ends have sent their last frame is reset.
 - `Lost` says why a stream or the connection is over. `whole` is true when the connection is over. `untouched` is true when the other end did nothing with the stream, so its request may be sent again.
+
+`plain()` gives the same operations as a plain value, `PlainStream`, for a reader and a writer that live inside the `use` of the stream. Nothing closes it.
 
 One task uses a stream. A stream checks no header names: the pseudo-headers and the rules of a request and an answer belong to the client and the server above it.
 
@@ -330,7 +333,8 @@ pub data H2Limits = (
   resets: Int = 200,
   resetsPerSecond: Int = 20,
   settingsTime: Duration = 10.sec,
-  stallTime: Duration = 30.sec)
+  stallTime: Duration = 30.sec,
+  idleTime: Option<Duration> = None)
 ```
 
 | Limit | What it holds against | Over it |
@@ -342,6 +346,7 @@ pub data H2Limits = (
 | `resets`, `resetsPerSecond` | Streams that are opened and reset again and again. | The connection ends with `ENHANCE_YOUR_CALM`. |
 | `settingsTime` | Settings that get no answer. | The connection ends with `SETTINGS_TIMEOUT`. |
 | `stallTime` | A window held at zero. | The stream is reset with `CANCEL`. |
+| `idleTime` | A connection that stays without a stream. The server sets it to its `headTime`. | The connection ends with `NO_ERROR`. |
 
 `controls` frames may come at once, and `controlsPerSecond` more each second. `resets` counts the same way.
 
@@ -362,4 +367,4 @@ A fault of one stream resets that stream, and the connection goes on: more data 
 
 Priorities are read and not used.
 
-`scripts/h2_serve.sndl` is a small server over a socket for tools that test from outside, such as h2spec and curl.
+`scripts/h2_serve.sndl` is a small server over a socket for tools that test from outside, such as h2spec and curl. It is `http.serve` with one handler.

@@ -1,0 +1,525 @@
+// std/http/tests/h2_server.sndl
+// The server with a client that starts with HTTP/2: requests written as
+// frames by hand, over a network in memory.
+
+import std/http
+import std/http { * }
+import std/http { Reply, ServerLimits, defaultLimits, defaultServerLimits }
+import std/http.h2 { ErrorCode, Frame, H2Limits, clientPreface, firstFrame,
+  frameBytes }
+import std/http.hpack { HeaderField, decode, decoder, encode, encoder }
+import std/io { Reader }
+import std/log { Log, noLog }
+import std/net as sockets
+import std/net { * }
+import std/net { PlainConn }
+import std/time { sleep }
+
+fn field(name: Str, value: Str): HeaderField =
+  HeaderField(name.bytes, value.bytes)
+
+fn get(path: Str): List<HeaderField> =
+  [field(":method", "GET"), field(":scheme", "http"), field(":path", path),
+    field(":authority", "localhost")]
+
+fn post(path: Str): List<HeaderField> =
+  [field(":method", "POST"), field(":scheme", "http"), field(":path", path),
+    field(":authority", "localhost")]
+
+// HEADERS of a request, whole
+fn asks(s: Int, fields: List<HeaderField>, end: Bool = true): Frame =
+  let (_, block) = encoder(0).encode(fields)
+  Headers(s, block, end, true)
+
+// a step of the client: it says frames, or it waits for a frame of the
+// server
+data Step =
+  | Say(frames: List<Frame>)
+  | Pong
+  | Ended(stream: Int)
+  | WasReset(stream: Int)
+  | Leave
+
+fn reached(step: Step, f: Frame): Bool =
+  match step
+    Pong     => f is Ping(true, _)
+    Ended(s) =>
+      (f is Data(t, _, true, _) and t == s)
+        or (f is Headers(u, _, true, _, _) and u == s)
+        or (f is ResetStream(v, _) and v == s)
+    WasReset(s) => f is ResetStream(t, _) and t == s
+    // a stream ends with its last frame or a reset
+    _ => false
+
+fn say(c: PlainConn, frames: List<Frame>) =
+  var bytes = b""
+  for f in frames
+    bytes = bytes + frameBytes(f)
+  c.write(bytes) orelse ()
+
+// plays the steps, and gives every frame the server sent until it closed
+fn played(c: PlainConn, start: Bytes, steps: List<Step>): List<Frame> =
+  c.write(start) orelse ()
+  var out: List<Frame> = []
+  var buffer = b""
+  for step in steps
+    if step is Say(frames) then
+      say(c, frames)
+      continue
+    if step is Leave then
+      c.shutdown()
+      continue
+    // the frame may have come before the step
+    while not out.any(f => reached(step, f))
+      loop
+        let (f, n) = firstFrame(buffer, 16777215) orelse break
+        buffer = buffer[n..]
+        out .= push(f)
+      if out.any(f => reached(step, f)) then break
+      let piece = c.read(65536)
+        orelse bug("closed before the frame, after {out.size}")
+      buffer = buffer + piece
+  loop
+    loop
+      let (f, n) = firstFrame(buffer, 16777215) orelse break
+      out .= push(f)
+      buffer = buffer[n..]
+    let piece = c.read(65536) orelse break
+    buffer = buffer + piece
+  out
+
+fn hello(values: List<(Int, Int)> = []): Bytes =
+  clientPreface + frameBytes(SettingsFrame(false, values))
+    + frameBytes(SettingsFrame(true, []))
+
+// what came on a stream
+data Came = (status: Str, headers: List<HeaderField>, body: Bytes,
+             reset: Option<ErrorCode>)
+
+// what the frames of a server say of a stream
+fn came(frames: List<Frame>, stream: Int): Came =
+  var d = decoder()
+  var status = ""
+  var headers: List<HeaderField> = []
+  var body = b""
+  var reset: Option<ErrorCode> = None
+  for f in frames
+    match f
+      Headers(s, block, _, _, _) =>
+        let got = d.decode(block) orelse bug("a block of the server")
+        d = got.next
+        if s == stream then
+          for h in got.fields
+            if h.name == b":status" then status = h.value.decodeLossy
+            else headers .= push(h)
+      Data(s, data, _, _) =>
+        if s == stream then body = body + data
+      ResetStream(s, code) =>
+        if s == stream then reset = Some(code)
+      _ => ()
+  Came(status, headers, body, reset)
+
+fn valueOf(c: Came, name: Str): Str =
+  for h in c.headers
+    if h.name == name.bytes then return h.value.decodeLossy
+  ""
+
+fn ending(frames: List<Frame>): Option<ErrorCode> =
+  var out: Option<ErrorCode> = None
+  for f in frames
+    if f is GoAway(_, code, _) then out = Some(code)
+  out
+
+fn calm(frames: List<Frame>): Bool =
+  not (ending(frames) is Some(c) and c != NoError)
+
+// ---- the server
+
+fn page(req: Request): Response | refuse: Response needs Async =
+  match req.target.path
+    "/hello" => ok("hello")
+    "/echo" => ok("{req.method} {req.target} {req.body.size}")
+    "/headers" =>
+      ok("{req.headers.get("Host") orelse "-"}|{req.headers.get("Cookie") orelse "-"}")
+    "/none" => response(204)
+    "/bug" => bug("the handler breaks")
+    "/no" => exit refuse(response(403, "no"))
+    "/big" => Response(200, Headers.empty(), Bytes.repeat(b'b', 700000))
+    "/slow" =>
+      sleep(20.sec)
+      ok("slow")
+    "/cookie" =>
+      Response(200, headers([("Set-Cookie", "a=b"), ("Connection", "close"),
+        ("X-Mixed", "kept")]) orelse bug("headers"), b"")
+    _ => response(404, "nothing")
+
+fn forever(l: &Listener, limits: ServerLimits, pieces: Bool): List<Frame>
+    needs Async, Clock, Log =
+  if pieces then http.servePieces(l, site, limits) orelse bug("serve")
+  else http.serve(l, page, limits) orelse bug("serve")
+  []
+
+// the size of a body and the number of its pieces, or `cut`
+fn counted(body: Reader): Str =
+  var n = 0
+  var pieces = 0
+  loop
+    let piece = body.read(1000)
+      on end => break
+      on io(_) => return "cut after {n}"
+    n += piece.size
+    pieces += 1
+  "{n} in {pieces}"
+
+fn numbers(to: Reply, size: Option<Int>, breaks: Bool) | refuse: Response =
+  use o = to.start(200, Headers.empty(), size)
+    on net(_) => exit refuse(response(500))
+  for k in 0..3
+    o.writer().write("{k}\n".bytes) on io(_) => exit refuse(response(500))
+  if breaks and fails() then ()
+  o.done() orelse ()
+
+fn fails(): Bool = bug("the handler breaks")
+
+fn site(req: Request, body: Reader, to: Reply) | refuse: Response =
+  match req.target.path
+    "/count" => to.reply(ok(counted(body))) orelse ()
+    "/numbers" => numbers(to, None, false)
+    "/sized" => numbers(to, Some(6), false)
+    "/broken" => numbers(to, None, true)
+    "/early" => exit refuse(response(413, "too much"))
+    "/silent" => ()
+    _ => exit refuse(response(404))
+
+fn client(start: Bytes, steps: List<Step>): List<Frame>
+    needs Connect =
+  use c = connect("localhost", 80) orelse bug("connect")
+  played(c.plain(), start, steps)
+
+// the frames the server sends to a client that plays the steps
+fn served(steps: List<Step>, limits: ServerLimits = defaultServerLimits,
+          start: Bytes = hello(), pieces: Bool = false): List<Frame>
+    needs Async, Clock, Log =
+  let m = sockets.memoryNet()
+  with Connect = m.connect
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(80) orelse bug("listen")
+  race
+    forever(&l, limits, pieces)
+    client(start, steps)
+
+// the same for requests that are each one HEADERS frame: the answers by
+// their streams, 1, 3, 5 and so on, after a ping was answered
+fn answers(requests: List<List<HeaderField>>,
+           limits: ServerLimits = defaultServerLimits): List<Came>
+    needs Async, Clock, Log =
+  var frames: List<Frame> = []
+  for i in 0..requests.size
+    frames .= push(asks(2 * i + 1, requests[i]))
+  var steps = [Say(frames)]
+  for i in 0..requests.size
+    steps .= push(Ended(2 * i + 1))
+  let all = served(steps.push(Leave), limits)
+  var out: List<Came> = []
+  for i in 0..requests.size
+    out .= push(came(all, 2 * i + 1))
+  out
+
+test "requests over HTTP/2 and their answers" {
+  let sched = deterministic(seed: 1)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let got = answers([get("/hello"), get("/echo?a=b"), get("/none"),
+    get("/nothing"), get("/bug"), get("/no"), get("/cookie"),
+    [field(":method", "HEAD")] + get("/hello").drop(1)])
+  assert got[0].status == "200" and got[0].body == b"hello"
+  assert valueOf(got[0], "content-length") == "5"
+  assert got[1].body == b"GET http://localhost/echo?a=b 0"
+  assert got[2].status == "204" and valueOf(got[2], "content-length") == ""
+  assert got[3].status == "404"
+  assert got[4].status == "500"
+  assert got[5].status == "403" and got[5].body == b"no"
+  // names are small, and what speaks of one connection is left out
+  assert valueOf(got[6], "set-cookie") == "a=b"
+  assert valueOf(got[6], "x-mixed") == "kept"
+  assert valueOf(got[6], "connection") == ""
+  assert got[7].status == "200" and got[7].body == b""
+  assert valueOf(got[7], "content-length") == "5"
+}
+
+// the request of a GET with more fields; a name that starts with a colon
+// goes to the front
+fn plus(more: List<(Str, Str)>, path: Str = "/hello"): List<HeaderField> =
+  var front: List<HeaderField> = []
+  var back: List<HeaderField> = []
+  for (k, v) in more
+    if k.startsWith(":") then front .= push(field(k, v))
+    else back .= push(field(k, v))
+  front + get(path) + back
+
+// a GET without one of its fields
+fn without(name: Str): List<HeaderField> =
+  get("/hello").filter(f => f.name != name.bytes)
+
+fn path(p: Str): List<HeaderField> = without(":path") + [field(":path", p)]
+
+test "requests that are not in the form reset their stream" {
+  let sched = deterministic(seed: 2)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let wrong = [
+    plus([("X-Upper", "v")]), plus([(":what", "x")]),
+    plus([(":status", "200")]),
+    // a pseudo-header after a header
+    without(":authority") + [field("x", "y"), field(":authority", "localhost")],
+    plus([("connection", "close")]), plus([("keep-alive", "x")]),
+    plus([("transfer-encoding", "chunked")]), plus([("upgrade", "h2c")]),
+    plus([("proxy-connection", "x")]), plus([("te", "gzip")]),
+    path(""), path("hello"), path("*"), path("/a#b"),
+    without(":method"), without(":scheme"), without(":path"),
+    plus([(":method", "GET")]), plus([(":scheme", "http")]),
+    plus([(":path", "/")]), plus([(":authority", "localhost")]),
+    plus([("host", "other")]),
+    without(":authority") + [field(":authority", "me@localhost")],
+    plus([("x", " v")]), plus([("x", "v\t")]), plus([("a b", "v")]),
+    plus([("", "v")]), plus([("x", "a\nb")]),
+    plus([("content-length", "abc")]),
+    plus([("content-length", "0"), ("content-length", "1")]),
+    without(":method") + [field(":method", "GE T")],
+    // a CONNECT names no scheme and no path
+    [field(":method", "CONNECT")] + get("/hello").drop(1)]
+  let got = answers(wrong + [get("/hello")])
+  for i in 0..wrong.size
+    assert got[i].reset is Some(code) and code == ProtocolError
+    assert got[i].status == ""
+  // the connection goes on
+  assert got[wrong.size].status == "200"
+}
+
+test "requests in the form that the server does not answer" {
+  let sched = deterministic(seed: 3)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  var many: List<(Str, Str)> = []
+  for i in 0..101
+    many .= push(("x-{i}", "v"))
+  let got = answers([
+    [field(":method", "CONNECT"), field(":authority", "localhost:80")],
+    without(":scheme") + [field(":scheme", "ftp")],
+    without(":authority"),
+    plus([("expect", "something")]),
+    plus(many),
+    path("/" + "a".repeat(8000)),
+    plus([("content-length", "9000000")])])
+  assert got.map(c => c.status) == ["501", "400", "400", "417", "431", "414",
+    "413"]
+  // a header list over the limit of the headers
+  let small = defaultServerLimits with (
+    message: defaultLimits with (head: 4000))
+  let long = answers([plus([("x-long", "v".repeat(6000))]), get("/hello")],
+    small)
+  assert long.map(c => c.status) == ["431", "200"]
+}
+
+test "what a request may have" {
+  let sched = deterministic(seed: 4)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let got = answers([
+    plus([("te", "trailers")]),
+    plus([("host", "LOCALHOST")], "/headers"),
+    plus([("cookie", "a=1"), ("cookie", "b=2")], "/headers"),
+    [field(":method", "GET"), field(":scheme", "http"),
+      field(":path", "/headers"), field("host", "localhost")],
+    [field(":method", "OPTIONS"), field(":scheme", "http"),
+      field(":path", "*"), field(":authority", "localhost")],
+    plus([("content-length", "0"), ("content-length", "0")])])
+  assert got[0].status == "200"
+  assert got[1].body == b"LOCALHOST|-"
+  assert got[2].body == b"localhost|a=1; b=2"
+  assert got[3].status == "200"
+  assert got[4].status == "404"
+  assert got[5].status == "200"
+}
+
+test "a body and its length" {
+  let sched = deterministic(seed: 5)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let five = post("/echo") + [field("content-length", "5")]
+  let (_, trailers) = encoder(0).encode([field("x-sum", "5")])
+  let (_, pseudo) = encoder(0).encode([field(":path", "/")])
+  let all = served([Say([
+    asks(1, five, end: false), Data(1, b"12345", true),
+    asks(3, five, end: false), Data(3, b"123", true),
+    asks(5, five, end: false), Data(5, b"1234567", true),
+    asks(7, post("/echo"), end: false), Data(7, b"12", false),
+    Data(7, b"3", false), Headers(7, trailers, true, true),
+    asks(9, post("/echo"), end: false), Data(9, b"12", false),
+    Headers(9, pseudo, true, true),
+    asks(11, post("/echo") + [field("expect", "100-continue")], end: false)]),
+    // the server says that it wants the body
+    Ended(1), Ended(3), Ended(5), Ended(7), Ended(9),
+    Say([Data(11, b"1234", true)]), Ended(11), Leave])
+  assert came(all, 1).body == b"POST http://localhost/echo 5"
+  assert came(all, 3).reset is Some(c) and c == ProtocolError
+  assert came(all, 5).reset is Some(c) and c == ProtocolError
+  assert came(all, 7).body == b"POST http://localhost/echo 3"
+  assert came(all, 9).reset is Some(c) and c == ProtocolError
+  assert came(all, 11).body == b"POST http://localhost/echo 4"
+  assert calm(all)
+}
+
+test "a body over the limit" {
+  let sched = deterministic(seed: 6)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let small = defaultServerLimits with (
+    message: defaultLimits with (body: 1000))
+  let all = served([Say([asks(1, post("/echo"), end: false),
+    Data(1, Bytes.repeat(b'x', 600), false),
+    Data(1, Bytes.repeat(b'x', 600), false)]), Ended(1), Leave], small)
+  assert came(all, 1).status == "413"
+}
+
+test "bodies in pieces over HTTP/2" {
+  let sched = deterministic(seed: 7)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let all = served([Say([
+    asks(1, post("/count"), end: false),
+    Data(1, Bytes.repeat(b'x', 2500), true),
+    asks(3, get("/numbers")), asks(5, get("/sized")), asks(7, get("/broken")),
+    asks(9, get("/early")), asks(11, get("/silent")),
+    asks(13, [field(":method", "HEAD")] + get("/sized").drop(1)),
+    asks(15, post("/count") + [field("expect", "100-continue")], end: false)]),
+    Ended(1), Ended(3), Ended(5), Ended(7), Ended(9), Ended(11), Ended(13),
+    Say([Data(15, b"abc", true)]), Ended(15), Leave], pieces: true)
+  assert came(all, 1).body == b"2500 in 3"
+  assert came(all, 3).body == b"0\n1\n2\n"
+  assert valueOf(came(all, 3), "content-length") == ""
+  assert came(all, 5).body == b"0\n1\n2\n"
+  assert valueOf(came(all, 5), "content-length") == "6"
+  // an answer that was cut is seen as cut
+  assert came(all, 7).reset is Some(c) and c == InternalError
+  assert came(all, 9).status == "413"
+  assert came(all, 11).status == "500"
+  assert came(all, 13).body == b"" and valueOf(came(all, 13), "content-length") == "6"
+  assert came(all, 15).body == b"3 in 1"
+  assert calm(all)
+}
+
+// ---- a hostile client
+
+test "streams that are opened and reset again and again" {
+  let sched = deterministic(seed: 8)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let limits = defaultServerLimits with (second: H2Limits(resets: 10))
+  var again: List<Frame> = []
+  for i in 0..30
+    again .= push(asks(2 * i + 1, get("/slow")))
+    again .= push(ResetStream(2 * i + 1, Cancel))
+  let all = served([Say(again)], limits)
+  assert ending(all) is Some(c) and c == EnhanceYourCalm
+}
+
+test "a header block with no end" {
+  let sched = deterministic(seed: 9)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  var many: List<Frame> = [Headers(1, Bytes.repeat(0x82.toU8, 1000), false, false)]
+  for _ in 0..100
+    many .= push(Continuation(1, Bytes.repeat(0x82.toU8, 1000), false))
+  let all = served([Say(many)])
+  assert ending(all) is Some(c) and c == EnhanceYourCalm
+  // and with parts that bring nothing
+  var empty: List<Frame> = [Headers(1, b"", false, false)]
+  for _ in 0..600
+    empty .= push(Continuation(1, b"", false))
+  let other = served([Say(empty)])
+  assert ending(other) is Some(c) and c == EnhanceYourCalm
+}
+
+test "header lists that grow" {
+  let sched = deterministic(seed: 10)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  // one entry of the table, named again and again: 400 bytes unpack to
+  // more than a megabyte
+  let (e, first) = encoder().encode(plus([("x-big", "v".repeat(3000))]))
+  let (_, same) = e.encode([field("x-big", "v".repeat(3000))])
+  var block = first
+  for _ in 0..400
+    block = block + same
+  let all = served([Say([Headers(1, block, true, true), asks(3, get("/hello"))]),
+    Ended(1), Ended(3), Leave])
+  assert came(all, 1).status == "431"
+  assert came(all, 3).status == "200"
+  assert calm(all)
+}
+
+test "a window that never opens" {
+  let sched = deterministic(seed: 11)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let limits = defaultServerLimits with (second: H2Limits(stallTime: 5.sec))
+  // the window of each stream is zero
+  let all = served([Say([asks(1, get("/big")), asks(3, get("/none"))]),
+    WasReset(1), Leave], limits, start: hello([(4, 0)]))
+  assert came(all, 1).reset is Some(c) and c == Cancel
+  assert came(all, 3).status == "204"
+  assert Clock.elapsed() >= 5.sec and Clock.elapsed() < 10.sec
+  // the window of the connection is never given back
+  let other = served([Say([asks(1, get("/big"))]), WasReset(1), Leave], limits,
+    start: hello([(4, 1000000)]))
+  assert came(other, 1).reset is Some(c) and c == Cancel
+  assert came(other, 1).body.size == 65535
+}
+
+test "more streams than the server allows" {
+  let sched = deterministic(seed: 12)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let limits = defaultServerLimits with (second: H2Limits(streams: 2))
+  let all = served([Say([asks(1, get("/slow")), asks(3, get("/slow")),
+    asks(5, get("/slow"))]), Ended(1), Ended(3), Ended(5), Leave], limits)
+  assert came(all, 1).body == b"slow" and came(all, 3).body == b"slow"
+  assert came(all, 5).reset is Some(c) and c == RefusedStream
+}
+
+test "a client that is slow or silent" {
+  let sched = deterministic(seed: 13)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  // no request: the server leaves after `headTime`
+  let idle = served([])
+  assert ending(idle) is Some(c) and c == NoError
+  assert Clock.elapsed() >= 30.sec and Clock.elapsed() < 70.sec
+  // a body that does not come
+  let slow = served([Say([asks(1, post("/echo"), end: false)]), Ended(1), Leave])
+  assert came(slow, 1).status == "408"
+}
+
+test "a start that is no HTTP/2" {
+  let sched = deterministic(seed: 14)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let all = served([], start: b"PRI * HTTP/2.0\r\n\r\nXX\r\n\r\n")
+  assert all.isEmpty
+}
