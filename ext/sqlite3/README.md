@@ -226,6 +226,7 @@ let rows = db.querySql(sql"""
 
 - `runSql`, `querySql` and `prepareSql` do what `run`, `query` and `prepare` do.
 - `q.text` and `q.values` are there for a program that writes a statement to a log.
+- Each database package has a `sql` of its own, with its own check and values. A program that uses two imports one under another name, as `import ext/sqlite3 { sql as lite }`, and writes `lite"select ..."`.
 - Only `sql"..."` makes a `Sql`. So the text of one is text that the program itself wrote, and never text from outside.
 
 **The connection keeps the statement.** `runSql` and `querySql` make a statement ready at its first use, and the connection keeps it until it closes. The next call with the same text binds the new values and runs.

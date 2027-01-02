@@ -258,6 +258,13 @@ let ask  = prompt"Summarize: {doc}"
 - The function decides how values are inserted: as query parameters, as escaped HTML, or as delimited sections of a prompt. Injection is ruled out by construction.
 - An unprefixed literal such as `"total: {n}"` is the plain case and uses `Show`.
 - A template takes no specifier: `sql"{n:04}"` is a compile error.
+- The function is written by its bare name: `db.sql"..."`, with a module's name in front, is not a template. Two template functions of one name, as the `sql` of two database packages, are told apart by the import.
+
+```
+import ext/sqlite3 { sql as lite }
+
+let q = lite"select {id}"
+```
 
 **The values have a type.** A template function takes a `TemplateOf<V>` of core as its first parameter, and `V` is the type of its values.
 
