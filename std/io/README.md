@@ -32,6 +32,9 @@ pub unique codata Reader =
   .read(max: PositiveInt): Bytes
       | end
       | io: IoError
+  .readInto(into: ![U8]): Int
+      | end
+      | io: IoError
 ```
 
 - `read(max)` gives at least one byte and at most `max`.
@@ -47,6 +50,21 @@ loop
     on end => break
   total += chunk.size
 ```
+
+`readInto(into)` puts the bytes at the start of a slice that is lent to it, and gives how many came. It makes no `Bytes`.
+
+```
+var buf = Array<U8>(4096)
+var used = 0
+loop
+  let n = r.readInto(!buf[used..])
+    on end => break
+  used += n
+```
+
+- It gives at least one byte, at most the size of the slice, and takes the exits of `read`.
+- A slice with no room is a `bug`: the loop above must empty `buf`, or leave, before it is full.
+- A file, a connection and the standard input of Linux and macOS write into the array itself. A reader written by hand has `readInto` from its `read`, with the bytes copied.
 
 A reader has a position, so a function that reads borrows it: `r: &Reader`.
 

@@ -32,8 +32,9 @@ Four blocks of `samples/effects`, all for one limit. The interpreter passes them
 - An in-out item of a map with a written `Ord`, by a key that is equal to one in the map and not the same, as `grow(!m[K(1, "y")])` where the map has `K(1, "x")`. The program stops with "the key is not in the map". Compiled it is right.
 - Forty-three blocks of `std/os` that start another program, give it limits, read a signal or ask for the program's own file. The interpreter has no such calls, so they are not built. Compiled they pass.
 - "one mark covers the arguments" of `lang/tests/primitives/unsafe_operand`. It calls a function of C, which only compiled code does.
-- Twenty blocks of `std/net` that open a socket of the system, in `tcp`, `udp` and `local`. A socket is a function of C, which only compiled code calls. The network in memory runs on the interpreter.
+- Twenty-one blocks of `std/net` that open a socket of the system, in `tcp`, `udp` and `local`. A socket is a function of C, which only compiled code calls. The network in memory runs on the interpreter.
 - Four blocks of `std/http`, in `sockets`, for the same reason. The client and the server over the network in memory run on the interpreter.
+- "the disk of the machine" of `std/fs`, in `sync`, and "a file of the machine" of `std/io`, in `readinto`. For the files of the machine the interpreter has no `sync`, `syncDir` and `readInto`, so they are not built. Compiled they pass.
 - Two blocks of `core` on `sameObject`: "a value is one object with itself" and "the two branches of a doubled tree are one object". The interpreter does not keep one object for each value.
 
 The suite leaves the packages of the compiler and the tool out for the interpreter, because one of them takes over ten minutes there. They run compiled.

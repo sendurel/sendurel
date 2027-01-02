@@ -337,6 +337,8 @@ pub codata PlainConn =
   .local(): Place
   .read(max: PositiveInt): Bytes
       | end | net: NetError
+  .readInto(into: ![U8]): Int
+      | end | net: NetError
   .write(data: Bytes) | net: NetError
   .state(): ConnState
   .shutdown()
