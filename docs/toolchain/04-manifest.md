@@ -330,6 +330,7 @@ this toolchain has no package
 
 - An extended package is a dependency as any other: it has a line, it may use no effect that the line does not allow, and its notices go with the program.
 - An extended package names another extended package the same way, in its own manifest.
+- A package that moved from `ext/` into `std/` needs no line any more. A line or an import that still names it under `ext/` is told of the package of that name in `std/`. An import of a package that `ext/` has, with no line for it, is told of the line.
 - `sndl add ext/events` writes the line, with the version of the one that is there: its first two numbers.
 - A pre-release of the toolchain's own package fits where its release will: `"0.2"` takes 0.2.0-dev. The line can bring no other, since the toolchain settles which one is there.
 - The line stays as it is when the extended packages come from a registry.

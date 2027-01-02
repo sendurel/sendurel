@@ -19,6 +19,8 @@
 #    dependency that uses it needs its `allow`.
 # 6. `build` writes a program anew while the one of
 #    the last build still runs.
+# 7. A package of ext/ that is not there is told of
+#    the one in std/, and one that is of its line.
 # SNDL=path names the tool (default
 # out/p9/sndl). Run from the root.
 S=$(realpath "${SNDL:-out/p9/sndl}")
@@ -186,6 +188,31 @@ wait $!
 expect "build: a pipe as the output stays a pipe" 0 \
   "$(test -p pipe && cmp -s piped out/bin/r; echo $?)"
 kill $running 2>/dev/null
+
+# 7
+mkdir -p "$tmp/mv/src/mv"
+printf '[package]\nname = "local/mv"\nversion = "0.1.0"\nkind = "app"\n' \
+  > "$tmp/mv/package.toml"
+printf '// src/mv/main.sndl\nimport ext/markdown\n\nfn main() =\n  ()\n' \
+  > "$tmp/mv/src/mv/main.sndl"
+cd "$tmp/mv" || exit 1
+expect "moved: an import is told of the package in std" 1 \
+  "$("$S" check 2>&1 | grep -c 'and `std/` has `std/markdown`')"
+expect "moved: so is sndl add" 1 \
+  "$("$S" add ext/markdown 2>&1 | grep -c 'and `std/` has `std/markdown`')"
+# ext/math is there, beside std/math: its line is
+# missing
+sed -i 's#ext/markdown#ext/math#' src/mv/main.sndl
+expect "moved: a package of ext with no line is told of the line" 1 \
+  "$("$S" check 2>&1 | grep -c 'sndl add ext/math')"
+expect "moved: and not of std" 0 \
+  "$("$S" check 2>&1 | grep -c 'std/math')"
+printf '\n[dependencies]\n"ext/markdown" = "0.1"\n' >> package.toml
+expect "moved: so is a line of the manifest" 1 \
+  "$("$S" check 2>&1 | grep -c 'and `std/` has `std/markdown`')"
+sed -i 's#ext/markdown#ext/nothere#' package.toml
+expect "moved: a package that never was gets the list" 1 \
+  "$("$S" check 2>&1 | grep -c 'it has `ext/')"
 
 [ $bad = 0 ] && echo "check-modes: all passed"
 exit $bad
