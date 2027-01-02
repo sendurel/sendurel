@@ -97,13 +97,26 @@ regex("{price}\\b")
 **A pattern made at compile time.** A pattern that the program writes itself can be read while the program is built.
 
 ```
-let date: Regex = comptime {
-  regex("(\\d+)-(\\d+)")
-    orelse bug("wrong pattern")
+let date = comptime {
+  regex(r"(\d+)-(\d+)")
 }
+
+fn isZip(s: Str): Bool =
+  let zip = comptime { regex(r"\d{5}") }
+  zip.matches(s)
 ```
 
-- A pattern that cannot be read is a compile error.
+- A pattern that cannot be read is a compile error at the block. The message shows the exit of `regex` with what is wrong and where.
+
+```
+let zip = comptime { regex(r"\d{5") }
+// compile error: an exit leaves this
+// comptime block: exit bad(Invalid(
+// message: "expected }", at: 4))
+```
+
+- The block stands as the value of a module constant or inside a function. The exit `bad` of `regex` does not leave the block, so the function around it declares no exit.
+- There is no literal of its own for a pattern: it is the call `regex` with a raw text.
 - The `Regex` is static data. The program does nothing for it when it starts.
 - Reading a pattern costs far more than one short search. So a pattern is made once, at compile time or before a loop, and not for each search.
 
