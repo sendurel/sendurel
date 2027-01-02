@@ -21,6 +21,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | Id | File | What it shows |
 | --- | --- | --- |
 | T-060 | `block_return.sndl` | Return and exit in a block leave the enclosing function |
+| T-3450 | `block_return_measure.sndl` | Return in the block of a library function leaves the function |
 | T-059 | `blocks.sndl` | Blocks in braces, with and without parameters |
 | T-061 | `builder.sndl` | A small document builder written as an effect with scoped words |
 | T-300 | `call_forms.sndl` | A rest parameter, a spread, defaults and statement functions |
