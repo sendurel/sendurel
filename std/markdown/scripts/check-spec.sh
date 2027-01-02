@@ -1,5 +1,5 @@
 #!/bin/sh
-# ext/markdown/scripts/check-spec.sh <folder>
+# std/markdown/scripts/check-spec.sh <folder>
 # Runs the examples of CommonMark and of GitHub's
 # Markdown, from the texts that fetch.sh downloads.
 # Run from the root; SNDL=path is the tool (default
@@ -18,9 +18,9 @@ version = "0.1.0"
 kind    = "app"
 
 [dependencies]
-"ext/markdown" = "0.1"
+"std/markdown" = "0.1"
 P
-cp ext/markdown/scripts/check_spec.sndl "$T/src/app/main.sndl"
+cp std/markdown/scripts/check_spec.sndl "$T/src/app/main.sndl"
 cd "$T"
 SNDL_HOME=$R "$S" build > log 2>&1 || { cat log; exit 1; }
 run() {
