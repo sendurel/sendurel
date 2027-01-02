@@ -209,7 +209,7 @@ gdb_frames() {
 }
 if command -v gdb > /dev/null; then
   same "gdb: the breakpoints, the callers and three steps" "$kept_gdb" \
-    "$(gdb -q -batch -x "$tmp/gdb.txt" out/lines 2>&1 | gdb_frames)"
+    "$(timeout 120 gdb -q -batch -x "$tmp/gdb.txt" out/lines 2>&1 | gdb_frames)"
 else echo "skip gdb: not installed"
 fi
 
@@ -235,7 +235,7 @@ continue
 bt
 continue
 P
-  got=$(lldb -b -s "$tmp/lldb.txt" out/lines 2>&1 |
+  got=$(timeout 120 lldb -b -s "$tmp/lldb.txt" out/lines 2>&1 |
     grep '^ *\** *frame #' | grep ' at ' | grep -v ' at pull.sndl' |
     sed -e 's/^ *\** *frame //' -e 's/: 0x[0-9a-f]* [^`]*`/ /' \
       -e 's/:[0-9]*$//' -e 's/\$[0-9]*/$N/' | uniq)
@@ -309,7 +309,7 @@ if command -v wine > /dev/null && command -v winedbg > /dev/null &&
   # gdb asks until Wine's debugger listens
   got=""
   n=0
-  while [ -z "$got" ] && [ $n -lt 45 ]; do
+  while [ -z "$got" ] && [ $n -lt 45 ] && kill -0 $q 2> /dev/null; do
     sleep 2; n=$((n + 1))
     got=$(timeout 200 gdb -q -batch -x "$tmp/gdb-win.txt" out/lines.exe 2>&1 |
       gdb_frames)
@@ -330,7 +330,7 @@ if command -v llvm-dwarfdump > /dev/null && command -v lldb > /dev/null; then
       sed 's/^[^:]*: \([a-z]*\).*/\1/')"
   expect "macOS, lldb: a line is found" \
     "lines.shapes.area at shapes.sndl:12" \
-    "$(lldb -b -o 'breakpoint set -f shapes.sndl -l 12' out/lines-mac 2>&1 |
+    "$(timeout 60 lldb -b -o 'breakpoint set -f shapes.sndl -l 12' out/lines-mac 2>&1 |
       sed -n 's/.*`\(lines.shapes.area\) + [0-9]* at \(shapes.sndl:12\).*/\1 at \2/p')"
   "$S" build --target macos-arm64 --strip -o out/stripped-mac > /dev/null 2>&1
   expect "macOS: build --strip has no debug segment" 0 \
