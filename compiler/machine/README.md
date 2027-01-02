@@ -441,6 +441,15 @@ register is chosen in it and no pass changes it.
   ways to a place hold different things, the text
   is not read: a function then has no unwind
   data, and a routine of the runtime is refused.
+- The routines with no mark for the walk of a bug
+  and no switch of stacks are such texts: those of
+  counts and of blocks (`counts_x64.sndl` and
+  `counts_arm64.sndl` of the runtime), `sndl_find`,
+  and small routines of exits, frames and
+  continuations (`routines_x64.sndl`,
+  `routines_arm64.sndl`). The text for ARM64 is
+  the translation of the routine as
+  `machine text` prints it.
 
 ## Blocks of assembly
 
