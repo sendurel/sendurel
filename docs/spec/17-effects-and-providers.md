@@ -239,7 +239,7 @@ fn tag<T>(x: T): Str
 ```
 - A need that is written and never used is allowed on a public function and a warning on a private one, as an exit is.
 - An effect with a type argument is one effect in a scope: the nearest handler takes a `yield` of any type, and a type that does not fit is a compile error there. A function that would need both `Yield<Int>` and `Yield<Str>` is refused.
-- The effects of a function passed as an argument are not listed. They pass through, as described under generic code below.
+- The effects of a function passed as an argument are not listed one by one. A public function writes them as a rest, `..R`, and in a private function they pass through. [Function values](16-function-values.md) has the rest, and generic code is described below.
 - A change to the clause is a change to the public signature.
 
 **Generic code needs no effect annotations.** Function parameters are second-class: they can be called but not stored. Whatever `f` needs or exits through therefore belongs to the caller.
