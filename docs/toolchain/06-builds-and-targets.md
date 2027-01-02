@@ -199,6 +199,7 @@ A build has one of two modes, `debug` or `release`.
 - **A program means the same in both, and is as safe.** Every check of the language is in both: an index, a whole number that overflows, a division, a cast, a full stack. So are `assert`, the order of evaluation, the results of floats, when memory is freed, and the marks of the program. A test that passes in one mode passes in the other.
 - **The modes differ in what serves the developer:** how long a build takes against how fast the program is, and the data for a debugger.
 - **Code sees the mode as `build.debug`,** and in no other way. Nothing in core or the standard library changes a result by it.
+- **`debugPrint` is the one exception.** A release build prints nothing for it, and leaves out a `debugPrint` that stands on a line of its own, with its argument. Such a line may only look at things, so the rest of the program does the same in both modes; a bug in its argument ends a debug build only. Bugs and assertions has the rule.
 
 | Command | Mode | Writes to |
 | --- | --- | --- |
