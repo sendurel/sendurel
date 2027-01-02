@@ -23,7 +23,10 @@
 # each processor): on Linux they take turns between
 # the program with musl, with glibc, and with musl
 # and an object for each module, as the `sndl`
-# tool builds it (SNDL_SPLIT=1). What
+# tool builds it (SNDL_SPLIT=1). A case with
+# `// env: SNDL_LIBC=glibc` is built with glibc
+# alone: it looks up functions as it runs, and a
+# static program of musl has none to find. What
 # differs from one run to the next is drawn from
 # its number: freed memory is filled in most
 # (SNDL_POISON=1), some are held to one or two
@@ -170,6 +173,9 @@ def allCases():
     # what only Linux on x64 has
     if TARGET not in ("", "linux-x64", "linux-x64-musl", "linux-x64-glibc"):
         fs = [f for f in fs if "// x64: only\n" not in open(f).read()]
+    # what only a program with glibc can do
+    if TARGET and not TARGET.endswith("-glibc"):
+        fs = [f for f in fs if "// env: SNDL_LIBC=glibc\n" not in open(f).read()]
     fs += [d for d in sorted(glob.glob(CASES + "*.pkg"))
         if os.path.exists(d + "/expected.out")
         and (os.path.basename(d).startswith("threads") or any("threadPool" in open(f).read()
@@ -252,7 +258,8 @@ def run(case, prog, i, limit, first):
 
 def stress(case, runs, jobs, limit, dir):
     progs = []
-    for libc in [""] if TARGET else ["musl", "glibc", "split"]:
+    both = ["glibc"] if case.env.get("SNDL_LIBC") == "glibc" else ["musl", "glibc", "split"]
+    for libc in [""] if TARGET else both:
         to = "%s/%s%s%s" % (dir, case.name, "-" + libc if libc else "",
             "-%d.exe" % os.getpid() if WINDOWS else "")
         bad = case.build(to, libc)

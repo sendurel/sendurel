@@ -213,6 +213,8 @@ The key is the package's name. The value is a version, or a table with these key
 - **`allow`** caps the effects the package may use. If it starts needing another in an update, the build fails.
 - A dependency with no `allow` may use no effect. A package that needs one fails the build until the line names it. The lockfile records what the lines allow each package.
 - An effect counts when the toolchain supplies a provider for it, as `Fs`, `Clock`, `Random`, `Entropy` or `Console`. A package uses one when a function of it needs it, or when its code reaches such a provider, as `fs.hostFs`, itself or through a function it calls. An effect whose provider only a caller can write, as `Yield` or an effect the package declares, needs no line.
+- **A list of the toolchain names the effects that need no `allow`.** Today it has one, `Log` of `std/log`. A dependency that needs `Log` builds with no line for it, and `sndl pack` does not list `Log` among the effects of a package. It stays a need in the signatures, and the program chooses where the entries go. Another effect of the same package, as `Fs`, still needs its line. The list is the file `resources/no-allow.toml` of `std/core`, and a package cannot add to it.
+- **A call of `debugPrint` counts as a use of `Console`.** A dependency that calls it needs `allow = ["Console"]`. The package that is being built calls it with no line.
 - What a dependency's own dependencies use counts as its own: its line names everything that comes with it.
 
 ```
@@ -371,6 +373,16 @@ encoding          = []
 - The key is the module's path. The value lists bare names it declares.
 - A module with no entry has no prelude, and `*` on it from another package is a compile error. An empty list is a prelude with no names.
 - Adding a name to a prelude is a breaking change.
+- The text `"all"` in place of the list is every public name of the module. Any other text is an error.
+
+```
+# a package of bindings
+[preludes]
+numpy = "all"
+```
+
+- With `"all"`, each new public name of the module is a breaking change: it may hide a name in a file that imports `*`.
+- A name that `*` brings and that hides one of core is a warning in the file that imports it, as for any prelude.
 
 ## [imports]
 
@@ -546,7 +558,7 @@ signReturns = false
 | `link` | `self-contained`, `system` | A program that needs nothing installed, or one over the system's libraries |
 | `signReturns` | `true`, `false` | Whether functions sign the return addresses they put on the stack |
 | `shadowStack` | `true`, `false` | Whether the program asks the system for a shadow stack |
-| `symbols` | `true`, `false` | Whether the program's file holds the names of its functions |
+| `symbols` | `true`, `false` | Whether the program's file holds the names of its functions and the data for a debugger |
 | `maxStack` | a size, as `"256 MB"` | How much the stack may hold |
 
 `self-contained` is the default. Builds and targets, "Executables and the system interface", has what each means.
@@ -555,7 +567,7 @@ signReturns = false
 
 **`shadowStack`** is `true` when absent. It is for Linux and Windows on x64, where the processor can keep the return addresses a second time. With `false` a program for Linux does not ask the kernel for one, and a program for Windows is not marked as one that works with them. A program needs that when a library of C it links leaves frames in its own way, since a shadow stack stops such a program: one that switches stacks by itself, or calls `longjmp` of a C library that does not know shadow stacks. A return address that was overwritten is then not caught. [Native code](../internals/06-native-code.md), "The marks of the program", has the rest.
 
-**`symbols`** is `true` when absent. With `false` the file of a program for Linux or macOS has no table of the names of its functions and data, which makes it smaller. A program for Windows never has that table.
+**`symbols`** is `true` when absent. With `false` the file of a program for Linux or macOS has no table of the names of its functions and data, and no lines and frames for a debugger, which makes it smaller. A program for Windows never has that table, and with `false` it has no lines and frames for a debugger. `sndl build --strip` does the same for one build.
 
 - The program runs the same. The trace of a bug names functions, files and lines from tables of the program's own, which stay.
 - A debugger, a profiler and `nm` show addresses where they showed names.
@@ -564,7 +576,7 @@ signReturns = false
 
 - The variable `SNDL_STACK_MB`, in megabytes, wins over the manifest when the program runs, since who runs a program knows the machine.
 
-**Where a key stands.** A key under a target where it would do nothing is an error, since such a line misleads: `signReturns` under a name that is only x64 or macOS, `shadowStack` under one that is only ARM64 or macOS, and `symbols` under Windows. `[build]` may hold any of them; it says something only for the targets that have the thing.
+**Where a key stands.** A key under a target where it would do nothing is an error, since such a line misleads: `signReturns` under a name that is only x64 or macOS, and `shadowStack` under one that is only ARM64 or macOS. `[build]` may hold any of them; it says something only for the targets that have the thing.
 
 **Whose manifest counts.**
 

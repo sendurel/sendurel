@@ -67,7 +67,8 @@ A Linux program has these parts, each kind of memory on pages of its own:
 
 - An imported function is called through a stub in `.plt`, which jumps through the name's slot in `.got`. The loader fills every slot at start. Nothing is bound later.
 - A position independent program lists each address the loader must move in `.rela.dyn`. One in read-only memory stops the link.
-- `.debug_*` sections are kept and relocated. A `.symtab` names the symbols, for a debugger, unless the job's `symbols` is false.
+- `.debug_*` sections of the objects are kept and relocated. A `.symtab` names the symbols, for a debugger, unless the job's `symbols` is false.
+- When no object has a `.debug_info` and the job's `debug` is true, the linker writes the sections of DWARF 4 itself (`dwarf.sndl`): `.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_ranges`, `.debug_aranges` and `.debug_frame`. It reads the section `.sndl_debug` of each object, which names each function by its symbol and gives its name, file, lines and the rules of its frame, and writes them with the final addresses, only for the functions that stay. The section itself is not in the program. The frame of `sndl_gen_entry`, whose caller is on another stack, goes by a shared record with the mark of a signal's frame. The sections are not loaded, and the same objects give the same bytes.
 - `.note.gnu.build-id` has the build id: 16 bytes, a hash of the whole file as it is with zeros in their place. A debugger finds the file by it, and the `sndl` tool names itself by it.
 - Sections are not merged by content. A section of the job's own objects, of musl or of a static library that nothing reaches is left out.
 
@@ -75,7 +76,7 @@ A program for Windows leaves out what nothing reaches from the entry, in the ELF
 
 A section `.pdata` of an ELF object, the entries that say how to unwind a function, is kept with the function and does not keep it. The linker sorts the entries by address. A relocation `R_X86_64_32` in it is an address from the base of the program.
 
-A Windows program has `.text`, then the read-only sections and `.idata`, then `.data` and `.bss`, then `.reloc`.
+A Windows program has `.text`, then the read-only sections and `.idata`, then `.data` and `.bss`, then `.reloc`. After it come the sections of DWARF that the linker writes from the `.sndl_debug` of the objects, as for Linux, unless the job's `debug` is false. Each starts at the next page of the addresses, so there is no gap, and is not loaded; its long name is in the table of strings. An object of ELF written as COFF keeps its `.sndl_debug` as a section that is no part of the program.
 
 - An ELF object becomes COFF section by section. `.rodata` and `.data.rel.ro` go to `.rdata`, `.data` to `.data`, `.bss` to `.bss`. `R_X86_64_64` becomes `ADDR64`; `PC32` and `PLT32` become `REL32`, the addend written into the field; `GOTPCREL` becomes `REL32` to the slot `__imp_name`.
 
@@ -93,6 +94,7 @@ With `SNDL_LINK_MAP` naming a file, a Linux link writes its map there: the addre
 
 - The objects are read as for Linux, and each name that none defines is looked up, with the `_` of C before it, among the names of `libSystem.B.dylib`.
 - The sections that the entry reaches go into three segments: `__TEXT` for code and data that never changes, `__DATA_CONST` for the pointers to names and for data that is read only once its addresses are set, and `__DATA` for the rest. Each starts at a page of 16 KB.
+- Before `__LINKEDIT` stands `__DWARF`, when the job's `debug` is true and an object has a `.sndl_debug`: the sections of DWARF as for Linux, named `__debug_info` and so on. It has bytes in the file, no size in memory and no rights, and each section is marked as a debugger's (`S_ATTR_DEBUG`), so nothing of it is loaded. The fixups count it among the segments, with nothing to set. It is not tested on a Mac.
 - `__LINKEDIT` holds the chained fixups, the names the program gives others (`__mh_execute_header` and the entry), the starts of the functions, the symbols and the signature, in the order dyld wants them.
 - Refused, each with a message: thread-local storage, a section of start or end routines (`.init_array`), `.eh_frame`, and an address in data that is not at a multiple of 4.
 
@@ -132,6 +134,7 @@ pub data Job = (
   needs: List<Str> = [],
   beside: Bool = false,
   loads: Bool = false,
+  debug: Bool = true,
 )
 ```
 
@@ -147,6 +150,7 @@ pub data Job = (
 - With `beside`, a program that loads libraries looks for them in its own folder first: a run path of `$ORIGIN`.
 - With `loads`, a program for musl has no C library inside. It names musl's loader and asks for the C library's names from `libc.so`, with no versions, as a program of Alpine does. Its start is the one of a program for glibc.
 - Without `symbols`, a program for Linux or macOS holds no names of its own functions and data. One for Windows never does.
+- Without `debug`, the own linker writes no lines and frames for a debugger.
 
 `Kit` is what the toolchain carries for a link: the folder of musl and the names its `libc.a` defines. `noKit` is empty, for a link that needs none.
 

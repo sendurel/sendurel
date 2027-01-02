@@ -1,0 +1,206 @@
+// compiler/lsp/src/lsp/hover.sndl
+// What an editor shows for the name under the
+// pointer, and where that name is declared.
+
+import sndl/check
+import sndl/check { Db, Entry, Ty, What, YExit }
+import sndl/source
+import sndl/source { Range, Source }
+import sndl/syntax { DocComment }
+
+/// A place in a file: the path of the file as the
+/// table has it, its text on disk, and the range.
+pub data Place = (path: Str, src: Source, range: Range)
+
+/// What is shown for the place `at` of file `fi`:
+/// a text in Markdown, and the range it is about.
+/// A declaration is shown with its signature as its
+/// file writes it, the exits and effects that the
+/// checker worked out where it writes none, and its
+/// doc comment. A local is shown with its type, and
+/// any other expression as its type alone.
+///
+/// @param(db) The table of a check.
+/// @param(fi) The file.
+/// @param(at) The place, in bytes.
+/// @returns The text and the range.
+/// @exit(none) Nothing is known of the place.
+pub fn hoverAt(db: !Db, fi: Int, at: Int): (Str, Range) | none =
+  match meaningAt(!db, fi, at)
+    MEntry(ref, r) => (entryText(db, ref), r)
+    MLocal(b, r) =>
+      let word = if b.word == "" or b.word == "fn" then "" else b.word + " "
+      (code(["{word}{b.name}: {tyOf(db, b.ty)}"]), r)
+    MField(_, f, ty, r) => (code(["{f.name}: {tyOf(db, ty)}"]), r)
+    MValue(ty, r) =>
+      if check.isHole(ty) then exit none
+      (code([tyOf(db, ty)]), r)
+    MNothing => exit none
+
+/// Where the name at the place `at` of file `fi` is
+/// declared: the declaration of the unit or of a
+/// dependency whose source is there, or the place
+/// that binds a local.
+///
+/// @param(db) The table of a check.
+/// @param(fi) The file.
+/// @param(at) The place, in bytes.
+/// @returns The place of the name's declaration.
+/// @exit(none) The place names nothing that has one.
+pub fn definitionAt(db: !Db, fi: Int, at: Int): Place | none =
+  match meaningAt(!db, fi, at)
+    MEntry(ref, _) => placeOfEntry(db, ref)
+    MLocal(b, _) =>
+      if b.at < 0 then exit none
+      let f = db.files[fi]
+      Place(f.path, f.src, Range(b.at, wordEnd(f.src.text, b.at)))
+    MField(owner, field, _, _) =>
+      let e = db.entries[owner]
+      let (src, _) = onDisk(db, e) orelse exit none
+      let f = db.files[e.file]
+      let at2 = source.offsetOf(src, source.lineCol(f.src, field.at))
+      Place(f.path, src, Range(at2, wordEnd(src.text, at2)))
+    _ => exit none
+
+/// The place of the name of an entry's declaration.
+pub fn placeOfEntry(db: Db, ref: Int): Place | none =
+  let e = db.entries[ref]
+  let (src, at) = onDisk(db, e) orelse exit none
+  Place(db.files[e.file].path, src, Range(at, wordEnd(src.text, at)))
+
+fn code(lines: List<Str>): Str = "```sendurel\n" + lines.join("\n") + "\n```"
+
+/// A type as a signature writes it.
+pub fn tyOf(db: Db, t: Ty): Str = check.tyText(db, t, false)
+
+// A declaration: its signature, what was worked out
+// for it, its doc comment and its module.
+fn entryText(db: Db, ref: Int): Str =
+  let e = db.entries[ref]
+  var lines = [plainName(e)]
+  var doc = ""
+  if toOption { onDisk(db, e) } is Some((src, at)) then
+    let tree = diskTree(db.files[e.file], src)
+    if toOption { writtenAt(tree, at) } is Some(w) then
+      lines = signatureOf(src, w)
+      if w.doc is Some(d) then doc = docText(src, d)
+  let more = workedOut(db, ref)
+  var out = code(lines + more)
+  if not more.isEmpty then
+    out = out + "\n\nThe checker worked out "
+      + (if more.size == 1 then "the last line" else "the last lines")
+      + " from the body."
+  if doc != "" then out = out + "\n\n" + doc
+  let m = db.mods[e.module]
+  if m.display != "" and not m.own then out = out + "\n\n`{m.display}`"
+  out
+
+// An entry with no text to show: what it is and its
+// name.
+fn plainName(e: Entry): Str =
+  let word = match e.what
+    WFn => "fn"
+    WTypeFn => "fn"
+    WValue => "let"
+    WVar => "var"
+    WData => "data"
+    WRefine => "data"
+    WCodata => "codata"
+    WEffect => "effect"
+    WAlias => "alias"
+    WGiven => "given"
+    WProvider => "given"
+    WAnnotation => "annotation"
+    WExtern => "extern fn"
+    _ => ""
+  if word == "" then e.name else "{word} {e.name}"
+
+/// What the checker worked out of a function that
+/// its signature does not write, as lines that go on
+/// the signature: the result, each exit, and the
+/// effects.
+///
+/// @param(db) The table of a check.
+/// @param(ref) The entry of a function.
+/// @returns The lines, none for a signature that
+/// writes all it has.
+pub fn workedOut(db: Db, ref: Int): List<Str> =
+  let (result, exits, needs) = workedParts(db, ref)
+  var out: List<Str> = []
+  if result != "" then out .= push("    : {result}")
+  for x in exits
+    out .= push("    | {x}")
+  if not needs.isEmpty then out .= push("    needs " + needs.join(", "))
+  out
+
+/// The same in parts: the result, or "" when it is
+/// written or nothing; the exits, each as `name: T`;
+/// and the effects.
+pub fn workedParts(db: Db, ref: Int): (Str, List<Str>, List<Str>) =
+  let e = db.entries[ref]
+  if not (e.what == WFn or e.what == WTypeFn) or not check.isInner(e) then
+    return ("", [], [])
+  // a function with no result type gives no value
+  let result = ""
+  var exits: List<Str> = []
+  if e.row.exits.isEmpty then
+    for x in db.exitsOf.get(ref) orelse []
+      exits .= push(exitText(db, x))
+  var needs: List<Str> = []
+  if e.row.needs.isEmpty then
+    for t in db.worked.get(ref) orelse []
+      needs .= push(tyOf(db, t))
+    // the pass over the effects keeps them by name
+    if needs.isEmpty then needs = db.xneeds.get(ref) orelse []
+  (result, exits, needs)
+
+fn exitText(db: Db, x: YExit): Str =
+  match x.ty
+    Some(t) => "{x.name}: {tyOf(db, t)}"
+    None => x.name
+
+// A doc comment as Markdown: its text, then its
+// tags, each on a line.
+fn docText(src: Source, d: DocComment): Str =
+  var out: List<Str> = []
+  for t in d.tags
+    let name = t.annotation.name.text
+    let written = src.text[t.annotation.range.start..t.annotation.range.end]
+    let open = written.indexOf("(") orelse -1
+    let arg = if open >= 0 and written.endsWith(")")
+      then written[open + 1..written.byteSize - 1] else ""
+    let text = oneLine(t.text)
+    if name == "example" then
+      out .= push("```sendurel\n" + dedented(t.text) + "\n```")
+    else if name == "returns" then out .= push("Returns: " + text)
+    else if name == "param" then out .= push("- `{arg}`: {text}")
+    else if name == "exit" then out .= push("- exit `{arg}`: {text}")
+    else if name == "needs" then out .= push("- needs `{arg}`: {text}")
+    else out .= push("- `{written}`: {text}")
+  // the tags that are items of a list stand together
+  var parts = [beforeTags(d.text)]
+  var list: List<Str> = []
+  for l in out
+    if l.startsWith("- ") then
+      list .= push(l)
+      continue
+    if not list.isEmpty then parts .= push(list.join("\n"))
+    list = []
+    parts .= push(l)
+  if not list.isEmpty then parts .= push(list.join("\n"))
+  parts.filter(l => l != "").join("\n\n")
+
+// The text of a doc comment up to its first tag.
+fn beforeTags(text: Str): Str =
+  var kept: List<Str> = []
+  for l in text.split("\n")
+    if l.trim.startsWith("@") then break
+    kept .= push(l)
+  kept.join("\n").trim
+
+fn oneLine(text: Str): Str =
+  text.split("\n").map(l => l.trim).filter(l => l != "").join(" ")
+
+fn dedented(text: Str): Str =
+  let lines = text.split("\n").filter(l => l.trim != "")
+  lines.map(l => l.trim).join("\n")
