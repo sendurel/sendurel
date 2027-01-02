@@ -212,7 +212,11 @@ xs.take(-1)           // error
 - No caller converts, and `n` is an `Int` in the body.
 - The condition is checked when the function starts, also in a call through a function value. For an operation of a codata type, an effect or an interface it is checked at the call, so it holds for every provider and every given.
 - A value that does not fit is a `bug`, since the caller made a mistake. It names the parameter, the value and the condition.
-- A number written at the call that does not fit is a compile error.
+- A number written at the call that does not fit is a compile error, wherever the call stands.
+- Any other constant is checked at compile time where the call runs whenever its function does, and one that does not fit is a compile error there: `xs.take(base * -1)`. A constant is what it is for a refinement, above. The default of a parameter is checked in the same way.
+- A call that may be left out is left to the run: one in an `if`, a `match`, a loop, a lambda, a handler or the right side of `and`, `or` and `orelse`, and one in the block of `supervise`. So is a call after something that may leave its function: a `return` or another jump, a call that can take an exit or needs an effect, an `assert` and a `bug`. So `if width > 0 then xs.take(width - 1)` compiles with a `width` of zero.
+- A condition that compile time does not work out, by its limit of steps or by what it does not reach, is left to the run too.
+- Two conditions are left to the run of the program also for a constant: one over a type variable of the function around, and one whose `needs` the call does not fill, as `NonZero<Float>`.
 - The predicate has the rules of a refinement's. An alias may have type parameters: `alias Filled<T> = List<T> where not it.isEmpty`.
 - An alias that names itself is a compile error, since it stands for no type. A type that holds itself is a `data` type.
 - It stands only as the whole type of a parameter that a function or an operation of a module declares. Elsewhere nothing would check it, so a field, a result, a `let`, a list's item, a rest parameter, a lambda, a local function, a function of C and another alias take none.
