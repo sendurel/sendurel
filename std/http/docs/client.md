@@ -84,9 +84,11 @@ pub fn client(
     proxy: Proxy = Found,
     through: Option<Place> = None,
     secure: Secure = noSecure(),
-    limits: Limits = defaultLimits)
+    limits: Limits = defaultLimits,
+    priorKnowledge: Bool = false,
+    second: H2Limits = H2Limits())
     : resource Http
-    needs Connect, Clock, Env
+    needs Async, Connect, Clock, Env
 ```
 
 It is one provider, made in `main`. Its `with` closes the connections that wait.
@@ -108,6 +110,27 @@ It is one provider, made in `main`. Its `with` closes the connections that wait.
 **An answer is read though the request could not be written whole.** A server that refuses a large body says so and closes, and the program gets that answer.
 
 **Names are looked up by `Connect`.** To keep a server that fetches what its users name away from private addresses, narrow the right below: `net.outgoing(to: ranges)` checks each address after the name was looked up.
+
+## HTTP/2
+
+```
+// src/main.sndl
+with Http = http.client(priorKnowledge: true)
+```
+
+With `priorKnowledge`, the client speaks HTTP/2 to every address with `http`, without asking first. It is for servers that are known to speak it, as one behind a proxy of the same system, and for tests. A server that speaks only HTTP/1.1 answers such a client with an error. The program does not change: `get`, `send`, `open` and `begin` are the same.
+
+- **One connection for a host.** All requests to one scheme, host and port are streams of one connection, at the same time. `perHost` and `inAll` do not count it.
+- **No task reads the connection.** A request that waits for its answer reads, also for the others. So a client that asks nothing reads nothing.
+- **`idle` and `life`** are as above. A connection that is too old takes no new request, and is closed when its last answer has ended.
+- **A server that leaves.** After its `GOAWAY` the next request opens a new connection. A request that the server says it did not start is sent again, up to three times, whatever its method.
+- **A server that allows no more streams.** The request waits until another has ended.
+- **A request that is canceled** resets its stream. The others go on.
+- **What it writes.** The first line goes as `:method`, `:scheme`, `:authority` and `:path`, and the names of the headers in small letters. `authorization`, `proxy-authorization`, `cookie` and `set-cookie` never enter the table of the header coding.
+- **What it refuses**, with `net(Protocol(..))` and a reset of the stream: an answer without `:status`, with another pseudo-header, with a header of a connection, with a name in capitals, or with a body that is not as long as its `content-length`.
+- An answer with a status below 200 is passed over, as in HTTP/1.1.
+- **`second`** has the limits of a connection, as in [HTTP/2](http2.md).
+- A request through a proxy, and one to an address with `https`, use HTTP/1.1.
 
 ## The proxy
 
@@ -186,3 +209,6 @@ pub fn gitHub(base: Uri, token: Headers)
 - Whether `client` shows `Env` in what it needs, or reads the variables in another way.
 - The numbers: 60 seconds, 5 minutes, 32 connections, 32 MB, 10 redirects, and those of `patient`.
 - Whether `perHost` should also limit the connections that are in use.
+- The name `priorKnowledge`, and whether it is one setting for all hosts or a list of hosts.
+- Whether `client` shows `Async` in what it needs.
+- Whether a client has more than one connection of HTTP/2 to a host whose limit of streams is reached.
