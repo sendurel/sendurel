@@ -301,6 +301,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1741 | `lent_place_open_value.sndl` | A place that is lent a value takes one whose type is not known yet: a name in a lambda, the result of a generic call, an empty list |
 | T-685 | `let_drop_on.sndl` | `let _ =` takes the value of a call and the values of its `on` clauses |
 | T-040 | `let_orelse.sndl` | `let` with a pattern and `orelse` |
+| T-3449 | `literal_first.sndl` | A number literal as the first argument takes the type of the second one, where functions of one name take two of one type |
 | T-969 | `local_function_arguments.sndl` | A local function takes named arguments in any order, and defaults worked out at the call |
 | T-320 | `local_functions.sndl` | The local functions of a block see each other in any order |
 | T-995 | `local_rest_arguments.sndl` | A local function takes the arguments left over, as a function of a module does |
