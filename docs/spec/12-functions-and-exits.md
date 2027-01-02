@@ -46,6 +46,7 @@ fn odd(n: Int): Bool | low: Int =
 - An exit that is written and never taken is allowed on a public function and a warning on a private one.
 - `orelse` handles every alternate exit with one value. `on` handles a named exit.
 - After a chain of calls, one `orelse` takes the exits of every call in it. The compiler warns where it takes exits of different names from more than one call, since an `orelse` meant for the last call would hide an error of an earlier one. An `on` clause for each exit says which is meant.
+- One call may have `none` and an exit of another name, as `| none | fail: Str`. An `orelse` after it takes both, so a fault reads as no value. The compiler warns there too. `on none =>` takes the one that is meant, and the other goes on.
 - Exits are not only for errors. A function can use one to report a cheaper outcome:
 
 ```

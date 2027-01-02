@@ -777,7 +777,7 @@ The page is that of the reference.
 | W03 | an effect a private function writes and never uses | [Effects][eff] |
 | W04 | a use of what is marked `@obsolete` | [API evolution][api] |
 | W05 | a `debugPrint` left in the code | [Bugs and assertions][bug] |
-| W06 | one `orelse` for exits of different names from several calls | [Functions and exits][fn] |
+| W06 | one `orelse` for exits of different names from several calls, or for `none` and another exit of one call | [Functions and exits][fn] |
 | W07 | an operator or a `for` that uses the default given, on a local whose type names another | [Givens][giv] |
 | W08 | a clause that only passes its operation on and yet stays as a level | [Handlers][hand] |
 | W09 | a `note`, whose text is never shown | [Diagnostics][diag] |
