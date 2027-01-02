@@ -174,6 +174,8 @@ keep {T needs ..E}   // effects only
 - The same variable can be used again: in another `keep` type, in a type argument such as `Lazy<T ..R>`, or at the end of the function's own signature.
 - More can be listed beside it, as in `keep A -> B ..R needs Log`.
 - A rest may stand inside another type, as in `fs: List<keep Int -> Int ..R>`. What any function in the list does fills it. A function that calls one of them writes the rest after its result, also when it is private.
+- A rest stands for what all the arguments that name it bring together. With `rows: List<Row<..E>>` and `rest: Option<keep (Int -> Str needs ..E)>`, a call whose list needs nothing and whose `rest` needs `Db` fills `E` with `Db`. A function that the call gives back, of the type `keep (Int -> Str needs ..E)`, then needs `Db` where it is called.
+- An alias may declare a rest, and a use writes what stands there: with `alias Handler<..X> = keep Str -> Bool | ..X`, the type `Handler<| refuse: Str>` is `keep Str -> Bool | refuse: Str`. A use that writes nothing has nothing there.
 - The rest follows the value, and the exits follow the rest: `{T ..R | none}`. A block with no value and a rest writes `()` for the value: `{() ..R}`.
 - The needs of a block type stand inside its braces, last: `{T | none needs Log}`, `{() needs Html}`. A `needs` after the closing brace is refused, since after a result type it would belong to the function.
 - With `needs ..E` the function passed in must have no exits left. `spawn` is declared this way, so a spawned block handles its own exits.
