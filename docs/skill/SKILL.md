@@ -5,7 +5,7 @@ description: Write, read and fix Sendurel programs (.sndl files, package.toml, t
 
 # Writing Sendurel
 
-Sendurel is not Rust, Go, Haskell or Python. Do not write from habit. Read this page, then check every construct you are unsure of in `docs/syntax-sheet.md`. The reference is `docs/spec/`, and the library is `std/<package>/README.md`, with more pages in `std/<package>/docs/` for some.
+Sendurel is not Rust, Go, Haskell or Python. Do not write from habit. Read this page, then check every construct you are unsure of in `docs/syntax-sheet.md`. The reference is `docs/spec/`, and the library is `std/<package>/README.md` and `ext/<package>/README.md`, with more pages in the `docs/` folder of some.
 
 The language is an experiment. Syntax changes. When this page and the syntax sheet disagree, the sheet wins.
 
@@ -19,7 +19,7 @@ sndl run -- a b
 
 Run `sndl check` after each change. Fix the first message first. A message has file, line, column, text and a code such as `[B01]`.
 
-Do not guess a library function. Find it with a search in `std/*/README.md`, `std/*/docs/` and `std/*/src/`.
+Do not guess a library function. Find it with a search in `std/*/README.md`, `std/*/docs/` and `std/*/src/`, and the same under `ext/`.
 
 ## Layout
 
@@ -30,7 +30,7 @@ tests/<name>.sndl
 ```
 
 - A file starts with a path comment: `// src/app/main.sndl`.
-- A package name is `group/name`: a to z, 0 to 9 and `-`. Its modules use `_`.
+- A package name is `group/name`: a to z, 0 to 9 and `-`. Its modules use `_`, and so does an import of it: the package `acme/time-zones` has `src/time_zones/` and is `import acme/time_zones`.
 - `import billing`, `import std/json`, `import acme/greet`, `import billing { total }`. An import is needed before a module is used. Core needs none.
 - Everything is private unless marked `pub`.
 - Indentation is two spaces. A block is the lines indented under its head. There are no braces for blocks, except after a call (`retry(3) { ... }`) and for `test`.
@@ -135,7 +135,9 @@ with Clock = systemClock()
 let t = now()
 ```
 
-- `print` needs `Console`, files need `Fs`. A `main` gets the host's providers.
+- `print` needs `Console`, and files need `Fs`.
+- A `main` gets the effects that have a default provider, with no line: `Console`, `Clock`, and `Async` for tasks.
+- The rest of the machine is installed by a line in `main`, or the build fails with X08. Files are `with Fs = fs.hostFs`, connections `with Connect = net.outgoing()` and `with Listen = net.incoming()`, and random numbers `with Random = random.systemRandom()`. The README of the package names its provider.
 - A test replaces a provider with `with Clock = fixed`. That is how to test code that reads the time or files. A test that uses an effect with no provider, as `Fs`, does not compile.
 - A public function writes its `needs`. A private one has them worked out.
 
@@ -201,7 +203,7 @@ test "hello" {
 }
 ```
 
-A test file imports what it tests. It sees only `pub` names. `expectBug { xs[9] }` catches a bug, and comes from `import std/test { expectBug }`. `return` is not allowed in a test: let the exit fail the test, or write `orelse bug("why")`.
+A test file imports what it tests. A test of a library imports it by the package's whole name, `import acme/greet { hello }`, and a test of an app by the module's name, as above. It sees only `pub` names. `expectBug { xs[9] }` catches a bug, and comes from `import std/test { expectBug }`. `return` is not allowed in a test: let the exit fail the test, or write `orelse bug("why")`.
 
 ## Habits that fail
 
@@ -209,7 +211,9 @@ A test file imports what it tests. It sees only `pub` names. `expectBug { xs[9] 
 - Do not write `Result` and `?` for a failure. Write an exit.
 - Do not add a lifetime, a `mut` or a `&` to a signature unless the page of borrowing says so (`docs/spec/22-state-and-borrowing.md`).
 - List a library's modules under `exports` in its `package.toml`. Another package can import no other.
-- Do not invent a package. The packages are the folders of `std/`: core, archive, cli, collections, compress, configuration, crypto, csv, encoding, fs, graphs, http, io, json, log, math, net, numerics, os, random, search, semver, service, stats, sync, terminal, test, text, time, toml, uuid, xml and yaml. `net` has addresses and URIs and `http` has headers: there are no sockets, no client and no server. There is no `db`.
+- Do not invent a package. The packages are the folders of `std/`: core, archive, cli, collections, compress, configuration, crypto, csv, encoding, fs, graphs, http, io, json, log, math, net, numerics, os, random, search, semver, service, stats, sync, terminal, test, text, time, toml, uuid, xml and yaml. `net` has connections over TCP, datagrams over UDP, addresses and URIs. `http` has a client and a server with routes: `std/http/docs/client.md` and `server.md`.
+- The extended packages are the folders of `ext/`: cbor, collections, color, diff, emoji, glob, graphs, image, jsonschema, layout, libsqlite3, locale, markdown, math, msgpack, qr, sqlite3, svg, template, text, translate, tui, xlsx and zones. A program names one in `[dependencies]`, as `"ext/sqlite3" = "0.1"`. The database is `ext/sqlite3`, whose README has the `grant` and the `allow` of its line.
+- A dependency uses no effect of the machine unless its line allows it: `allow = ["Fs"]`. `docs/toolchain/04-manifest.md` has the rule.
 - Do not import a case alone. `NotFound` comes with `import std/io { IoError }`, and `open` with `import std/fs { Fs }`.
 - Do not write `note "..."` after a call. It is a warning: its text is never shown.
 - Do not trust a long example from memory. Check it with `sndl check`.
