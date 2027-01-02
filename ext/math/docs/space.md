@@ -34,9 +34,15 @@ a.dot(b)       a.norm
 a.normalized   a.distance(b)
 a.lerp(b, t)   v.xyz
 a.cross(b)     // Vec3
+
+a.times(b)     // part by part
+a.min(b)       a.max(b)
+v[i]           v[i] = k
 ```
 
 - The vector type of `std/math` is `Vec2` and `Vec4` of `Float`. Those here are of `F32`, as graphics cards take them.
+- `times`, `min` and `max` work on each part: `color.times(light)` is the color under a light, and `a.min(b)` and `a.max(b)` are the corners of the box around two points.
+- `v[0]` is `x`, and `v[2]` is `z`. A number that is no part is a `bug`.
 - `normalized` of the zero vector gives NaNs.
 
 ## Matrices
