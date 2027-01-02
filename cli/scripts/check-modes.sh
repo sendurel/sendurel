@@ -11,6 +11,12 @@
 #    same bytes in both modes, and its modules
 #    are not made again for the second.
 # 4. Both flags together are refused.
+# 5. `debugPrint`: a debug build prints its lines,
+#    a release build none; a line of its own is
+#    left out there with its argument, and a value
+#    is still given back. Each use is a warning,
+#    which `warn.debugPrint = false` turns off. A
+#    dependency that uses it needs no `allow`.
 # SNDL=path names the tool (default
 # out/p9/sndl). Run from the root.
 S=$(realpath "${SNDL:-out/p9/sndl}")
@@ -81,6 +87,52 @@ expect "no module made again for the second mode" "0 made" "$made"
 # 4
 expect "both flags are refused" 2 \
   "$("$S" build --release --debug > /dev/null 2>&1; echo $?)"
+
+# 5
+mkdir -p "$tmp/d/src/d" "$tmp/lib/src/lib"
+printf '[package]\nname = "local/lib"\nversion = "0.1.0"\nkind = "library"\nexports = ["lib"]\n' \
+  > "$tmp/lib/package.toml"
+cat > "$tmp/lib/src/lib/lib.sndl" <<'P'
+// src/lib/lib.sndl
+pub fn twice(n: Int): Int =
+  debugPrint(n)
+  debugPrint(n * 2)
+P
+{
+  printf '[package]\nname = "local/d"\nversion = "0.1.0"\nkind = "app"\n'
+  printf '[dependencies]\n"local/lib" = { path = "../lib" }\n'
+} > "$tmp/d/package.toml"
+cat > "$tmp/d/src/d/main.sndl" <<'P'
+// src/d/main.sndl
+import local/lib
+
+fn main() =
+  let xs = [1, 2]
+  debugPrint(xs[5])
+  let n = debugPrint(xs.size + 1)
+  print(lib.twice(n))
+P
+cd "$tmp/d" || exit 1
+"$S" build > "$tmp/d.out" 2>&1
+expect "debugPrint: a dependency needs no allow" 0 "$?"
+expect "debugPrint: each use is a warning" 2 \
+  "$(grep -c 'main.sndl.*\[W05\]' "$tmp/d.out")"
+expect "debugPrint: a release build prints no line of it" 6 \
+  "$(out/bin/d 2>&1)"
+"$S" build --debug > /dev/null 2>&1
+expect "debugPrint: a debug build runs a line of its own" 1 \
+  "$(out/debug/d 2>&1 | grep -c 'IndexOutOfRange\|out of range')"
+sed -i '/xs\[5\]/d' src/d/main.sndl
+expect "debugPrint: a debug build prints the place and the value" \
+  "src/d/main.sndl:6: 3|../lib/src/lib/lib.sndl:3: 3|../lib/src/lib/lib.sndl:4: 6|6|" \
+  "$("$S" run 2>&1 | grep -v 'W05' | tr '\n' '|')"
+printf '[warn]\ndebugPrint = false\n' > "$tmp/quiet.toml"
+expect "debugPrint: the setting turns the warning off" 0 \
+  "$(SNDL_CONFIG=$tmp/quiet.toml "$S" build 2>&1 | grep -c W05)"
+expect "debugPrint: so does its variable" 0 \
+  "$(SNDL_WARN_DEBUGPRINT=false "$S" check 2>&1 | grep -c W05)"
+expect "debugPrint: the warning is there again" 1 \
+  "$("$S" check 2>&1 | grep -c W05)"
 
 [ $bad = 0 ] && echo "check-modes: all passed"
 exit $bad

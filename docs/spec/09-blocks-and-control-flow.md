@@ -262,7 +262,7 @@ fn serve(job: Job): Int =
 ```
 
 - An in-out parameter of the current function may be lent on: `become f(!x)`. A `var` of the current function may not, because it ends with the call that `become` replaces.
-- A `for` around it is left first. A generator the loop reads ends, with its `defer` blocks, before the call.
+- A `for` around it is left first. A generator the loop reads ends, with its `defer` blocks, before the call. The arguments are read where `become` stands, so before those blocks run. An in-out parameter that is lent on shows the callee what they wrote.
 - A borrow follows the same rule. `become f(&c)` is a compile error when `c` is a local or a `var` of the current function, because `c` ends with the frame. A borrow the function was given may be passed on. A local is every name the body binds: by a pattern, a `var` or a `use`, anywhere in the body, also inside a lambda. A local that shadows a parameter is a local.
 - A plain call in tail position stays an ordinary call. The compiler may turn it into a jump, and promises nothing.
 - In a trace, the frame that used `become` is replaced by the one it called.

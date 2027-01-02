@@ -213,6 +213,7 @@ The key is the package's name. The value is a version, or a table with these key
 - **`allow`** caps the effects the package may use. If it starts needing another in an update, the build fails.
 - A dependency with no `allow` may use no effect. A package that needs one fails the build until the line names it. The lockfile records what the lines allow each package.
 - An effect counts when the toolchain supplies a provider for it, as `Fs`, `Clock`, `Random`, `Entropy` or `Console`. A package uses one when a function of it needs it, or when its code reaches such a provider, as `fs.hostFs`, itself or through a function it calls. An effect whose provider only a caller can write, as `Yield` or an effect the package declares, needs no line.
+- **`Log` needs no `allow`.** A dependency that needs `Log` of `std/log` builds with no line for it, and `sndl pack` does not list `Log` among the effects of a package. It stays a need in the signatures, and the program chooses where the entries go. Another effect of the same package, as `Fs`, still needs its line.
 - What a dependency's own dependencies use counts as its own: its line names everything that comes with it.
 
 ```
@@ -371,6 +372,16 @@ encoding          = []
 - The key is the module's path. The value lists bare names it declares.
 - A module with no entry has no prelude, and `*` on it from another package is a compile error. An empty list is a prelude with no names.
 - Adding a name to a prelude is a breaking change.
+- The text `"all"` in place of the list is every public name of the module. Any other text is an error.
+
+```
+# a package of bindings
+[preludes]
+numpy = "all"
+```
+
+- With `"all"`, each new public name of the module is a breaking change: it may hide a name in a file that imports `*`.
+- A name that `*` brings and that hides one of core is a warning in the file that imports it, as for any prelude.
 
 ## [imports]
 
