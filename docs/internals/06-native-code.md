@@ -246,6 +246,7 @@ A program for Linux or Windows has the sections of DWARF 4 that a debugger and a
 
 ## Not built
 
+- A way for lldb on Windows to find the callers past `sndl_gen_entry`. It walks by `.pdata`, whose codes cannot name a caller on another stack.
 - Unwind tables that the program itself reads. A bug walks records on the stack for its trace.
 - An operation of more than 18 arguments. The build stops and says so.
 - An operation with type variables of its own, taken as data by a handler over a whole effect.
