@@ -399,7 +399,8 @@ def main(args):
             if not files:
                 for l in text.strip().splitlines()[:3]:
                     print("    " + l[:200])
-        missing = unkept(t, kept.get(t, ""), system)
+        # the interpreter runs no file of one system
+        missing = [] if use_eval else unkept(t, kept.get(t, ""), system)
         if missing:
             if new[t] == old:
                 differ += 1
