@@ -219,7 +219,13 @@ fn sPlaces(): Int = 656
 // the first ring are there since a turn was over.
 fn sNewAt(): Int = 664
 fn sLong(): Int = 672
-fn stateBytes(): Int = 680
+// What wakes the thread to which this one gave a
+// task, written once the lock is given back, or 0.
+// And whether the thread looks for a task some
+// times before it sleeps (kSpins).
+fn sToWake(): Int = 680
+fn sSpins(): Int = 688
+fn stateBytes(): Int = 696
 
 /// The task that runs, or 0 for the first of a thread.
 pub fn rtTaskHere(): Int =
@@ -327,8 +333,23 @@ pub fn rtThreadsOn() =
 fn lockTake(m: Int, s: Int) =
   var turn = 0
   while sndl_atomic_cas(m + sLock(), 0, s) != 0
+    // only read while it is taken, so that the
+    // thread that has it keeps the line
     rtSpin(turn)
     turn += 1
+    while sndl_atomic_load(m + sLock()) != 0
+      rtSpin(turn)
+      turn += 1
+
+// The lock is free from here on. A thread that this
+// one wakes is told after it: the call of the system
+// takes longer than all that is done under the lock.
+fn lockGive(m: Int, s: Int) =
+  let w = sndl_load(s + sToWake())
+  sndl_atomic_store(m + sLock(), 0)
+  if w != 0 then
+    sndl_store(s + sToWake(), 0)
+    hostWake(w)
 
 /// Takes the lock of the output: what one thread
 /// writes between `rtOutIn` and `rtOutOut` is not
@@ -385,7 +406,7 @@ pub fn schedOut() =
   sndl_store(s + sDepth(), d - 1)
   if d == 1 then
     let m = mainState()
-    if sndl_load(m + sThreads()) != 0 then sndl_atomic_store(m + sLock(), 0)
+    if sndl_load(m + sThreads()) != 0 then lockGive(m, s)
 
 /// Gives the lock back whole, before a task runs
 /// or the thread sleeps: how often it was held.
@@ -396,7 +417,7 @@ pub fn schedLeave(): Int =
   if d == 0 then return 0
   sndl_store(s + sDepth(), 0)
   let m = mainState()
-  if sndl_load(m + sThreads()) != 0 then sndl_atomic_store(m + sLock(), 0)
+  if sndl_load(m + sThreads()) != 0 then lockGive(m, s)
   d
 
 /// Takes it again as `schedLeave` left it.
@@ -1183,15 +1204,24 @@ fn loadOf(s: Int): Int =
 
 // The ring of a thread is also written by a wake
 // from another thread, which then wakes the
-// thread if it sleeps.
+// thread if it sleeps. One that is awake looks at
+// its ring under the lock before it sleeps.
 fn pushReady(s: Int, t: Int) =
   schedIn()
   pushIn(s, t)
   notIdle(s)
-  if s != sndl_load(sndl_sched()) and sndl_load(s + sWoken()) == 0 then
-    sndl_store(s + sWoken(), 1)
-    hostWake(sndl_load(s + sWakeWrite()))
+  if s != sndl_load(sndl_sched()) and sndl_load(s + sAsleep()) != 0
+      and sndl_load(s + sWoken()) == 0 then wakeThread(s)
   schedOut()
+
+// Wakes the thread `c` when this one gives the lock
+// back.
+fn wakeThread(c: Int) =
+  sndl_store(c + sWoken(), 1)
+  let w = sndl_load(c + sWakeWrite())
+  let s = rtSched()
+  if sndl_load(s + sToWake()) == 0 then sndl_store(s + sToWake(), w)
+  else hostWake(w)
 
 // A thread that slept with nothing to wait for
 // has a task, or is awake.
@@ -1830,6 +1860,7 @@ fn pickNext(s: Int): Int =
       // until a descriptor is ready, the next
       // timer is due, a signal comes, or another
       // thread wakes a task of this one
+      if looksOn(s) then continue
       if sleepsIdle(s) then return deadlock(s)
       sndl_store(s + sAsleep(), 1)
       lookFds(s, realWaitMs(s))
@@ -1838,6 +1869,29 @@ fn pickNext(s: Int): Int =
       continue
     if waitReal(s) then continue
     return deadlock(s)
+
+// How often a thread looks for a task before it
+// sleeps: some 30 microseconds, about what it takes to
+// sleep and to be woken.
+fn kSpins(): Int = 640
+
+// Two tasks of two threads that wait for each other in
+// turn would sleep and wake at each message. So a
+// thread that was woken by another looks for its next
+// task for a moment, with the lock free, before it
+// sleeps again. When none came in that time, it sleeps
+// at once until it is woken so again. Whether the
+// caller has to look anew.
+fn looksOn(s: Int): Bool =
+  if sndl_load(s + sSpins()) == 0 then return false
+  let d = schedLeave()
+  var turn = 0
+  while turn < kSpins() and sndl_atomic_load(s + sCount()) == 0
+    rtSpin(turn)
+    turn += 1
+  schedBack(d)
+  if turn == kSpins() then sndl_store(s + sSpins(), 0)
+  true
 
 // A thread of the pool with no ready task takes one
 // over from another: a task that has not run yet,
@@ -1948,8 +2002,7 @@ fn wakeTaker(v: Int) =
     if c != 0 and c != v and sndl_load(c + sAsleep()) != 0
         and sndl_load(c + sWoken()) == 0 and freshAt(v, j + 1, true) >= 0 then
       sndl_store(m + sLooking(), c)
-      sndl_store(c + sWoken(), 1)
-      hostWake(sndl_load(c + sWakeWrite()))
+      wakeThread(c)
       return
     j += 1
 
@@ -2272,6 +2325,7 @@ fn lookFds(s: Int, ms: Int) =
     if wake != 0 and sndl_load(p + 16) / 281474976710656 != 0 then
       hostWakeTaken(wake)
       sndl_store(s + sWoken(), 0)
+      sndl_store(s + sSpins(), 1)
     // a task that goes on takes its nodes out of
     // the list, so the walk starts anew
     loop
