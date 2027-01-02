@@ -1048,10 +1048,15 @@ name. A host effect is one whose provider the
 toolchain supplies: a `@builtin` value or function
 of its type, a default provider in a package of
 std/ other than core, or `Console` and `Clock` of
-core. A package uses one when a declaration of its
+core. An effect that the list of the standard
+library names is none:
+`std/core/resources/no-allow.toml` has them by
+package, and the checker has no name of one. A
+package uses a host effect when a declaration of its
 loaded modules needs it, or when its code names a
 provider of it, itself or through functions of
-std/ it names. What its own dependencies use
+std/ it names. A call of core's `debugPrint` is a
+use of `Console`. What its own dependencies use
 counts too. A package of std/ is not checked. The
 code of a dependency is checked for this only
 where it can reach an effect that some line does
