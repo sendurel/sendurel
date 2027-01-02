@@ -514,7 +514,7 @@ effect Give =
   .give(x: Int)
 
 data Step =
-  | More(x: Int, k: Resume<(), () ..Give>)
+  | More(x: Int, k: Resume<(), () needs Give>)
   | End
 ```
 

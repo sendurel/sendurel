@@ -226,6 +226,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-443 | `mock_values.sndl` | A mock and a spy of operations with exits, pairs, floats and objects; the text of a call; an effect with a type parameter; a generic operation |
 | T-677 | `multishot_same_name.sndl` | Of two effects with an operation of one name, a clause answers the one the block uses |
 | T-1354 | `need_fills_type.sndl` | A function value whose type says a need fills the type variable of the need of a parameter |
+| T-3031 | `needs_in_type.sndl` | The effects of a type argument are written as at the end of a signature: `Resume<Int, Int \| odd: Int needs Ask>` |
 | T-1252 | `needs_of_givens_only.sndl` | A private function that lists a given has its effects worked out |
 | T-3441 | `object_scope.sndl` | An object keeps the provider that a type variable stands for, whatever its clause does |
 | T-694 | `on_takes_all.sndl` | An `on` clause whose pattern takes every value apart takes the exit out of the function, also in the compiled form |
@@ -1193,6 +1194,7 @@ Each breaks one rule, which its text names.
 | T-704 | `doc_tag_twice.sndl` | Two `@param` tags for one parameter |
 | T-1173 | `dot_function_alone.sndl` | A dot function where no function type is expected |
 | T-1174 | `dot_function_count.sndl` | A dot function where two parameters are expected |
+| T-3032 | `dots_before_effect.sndl` | An effect after two dots in the argument of a type |
 | T-225 | `dropped_value.sndl` | A call whose value is dropped without `let _ =` |
 | T-1708 | `each_walked_twice.sndl` | A value with an `Each` is walked twice |
 | T-3462 | `effect_call_no_fallback/` | A match on a call of another package's effect that has no fallback |
