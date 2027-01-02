@@ -258,7 +258,9 @@ int main(int argc, char **argv) {
   c = f + 32;
   for (uint32_t i = 0; i < n; c += U32(c, 4), i++) {
     uint32_t cmd = U32(c, 0);
-    if (cmd == 0x19 && U64(c, 24) >= base)
+    // a segment with no size in memory, as the
+    // debugger's, is not loaded
+    if (cmd == 0x19 && U64(c, 24) >= base && U64(c, 32))
       memcpy(m + (U64(c, 24) - base), f + U64(c, 40), U64(c, 48));
     if (cmd == 0x80000034) fix = f + U32(c, 8);
     if (cmd == 0x80000028) entry = U64(c, 8);
