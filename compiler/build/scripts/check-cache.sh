@@ -250,6 +250,59 @@ else
   echo "after another program: DIFFERENT bytes"
   fails=$((fails + 1))
 fi
+# an entry says the same whatever program made it. The
+# first program of a new cache may keep its own core
+# under another key, as the derive of `asks` does with
+# its known call: then the runtime is the first to keep
+# the core that the next program reads. `SPECIALIZE=off`
+# does the same. A table holds addresses, and an index
+# the places of a program, so these are not compared.
+cat > "$W/asks.sndl" <<'E'
+codata Named<T> =
+  .tag(x: T): Str
+
+fn loud(s: Str): Str = s.upper
+
+derive Named<T> =
+  let name = loud(typeName<T>())
+  .tag(x) => "{name}"
+
+data P = (n: Int) derives Named
+
+fn main() = print(P(1).tag)
+E
+cat > "$W/next.sndl" <<'E'
+fn main() =
+  let b = Bytes.repeat(7, 3)
+  print("{b.size} {[3, 1, 2].sort}")
+E
+cd "$W"
+SNDL_CACHE_DIR="$W/empty" "$SNDL" build next.sndl -o "$W/next" \
+  > /dev/null 2>&1
+SNDL_CACHE_DIR="$W/asked" "$SNDL" build asks.sndl -o "$W/asks.out" \
+  > /dev/null 2>&1
+SNDL_CACHE_DIR="$W/plain" SNDL_SPECIALIZE=off "$SNDL" build asks.sndl \
+  -o "$W/asks.out" > /dev/null 2>&1
+for c in asked plain; do
+  SNDL_CACHE_DIR="$W/$c" "$SNDL" build next.sndl -o "$W/$c.out" \
+    > /dev/null 2>&1
+  other=0
+  both=0
+  for k in forms obj surface checked; do
+    for f in $(cd "$W/empty" && find $k -type f); do
+      [ -f "$W/$c/$f" ] || continue
+      both=$((both + 1))
+      cmp -s "$W/empty/$f" "$W/$c/$f" || other=$((other + 1))
+    done
+  done
+  if cmp "$W/next" "$W/$c.out" && [ "$other" -eq 0 ] \
+      && [ "$both" -gt 0 ]; then
+    echo "a cache that was filled, $c: same bytes, same entries"
+  else
+    echo "a cache that was filled, $c: DIFFERENT, $other of $both entries"
+    fails=$((fails + 1))
+  fi
+done
 cd "$ROOT"
 # pruning: the cache is summed at most once an
 # hour, so the mark of the last sum goes first

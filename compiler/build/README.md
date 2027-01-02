@@ -247,6 +247,8 @@ The key of a module's forms is a hash of:
 
 So a change inside a body lowers its own module again, and no other. A change to a signature lowers the modules that read it too. Nothing in a form is a number of the table of the whole program, so an entry serves every program that has the module.
 
+An entry has the same bytes whatever program made it, so a build gives the same program with an empty cache and with a filled one. What else a form depends on is part of its key: a build with no copies of marked functions (`SNDL_SPECIALIZE=off`) has keys of its own. The runtime is lowered with the options of the program, since both keep core under one key.
+
 An entry is a few lines of text, then each form after a line `file <bytes>`. It lists the modules its lowering reached, so the order of the modules is the one a full lowering gives. The form of a copy of a function marked `@specialize` that the module calls follows a line `copy <bytes>`: each module that calls a copy keeps it, and the program takes one. A module that calls `embed` is not kept. A form that is damaged, or of another version of the format, is not read, and its module is lowered again. `formBytes` and `formOf` are the only functions that know the format. The tool of `compiler/form` prints an entry as text, with `main print <entry>`.
 
 An empty file `<key>.<mods>.none` says that no form of a program that loads the modules `<mods>` reached the module.
