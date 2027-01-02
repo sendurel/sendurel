@@ -46,7 +46,7 @@ sndl help
 
 - An input is a package's folder or a file. The default is the working folder. A folder with a `workspace.toml` and no package stands for its members in `check`, `build`, `test` and `clean`; `run` and `eval` take one package.
 - An input that is not there is an error with exit code 1. One word more than a command takes, an option it does not have and an option with no value are errors with exit code 2, and nothing is done.
-- `lsp` is the language server, which an editor starts: [Editors](../docs/toolchain/10-editors.md) says what it does. It reads the protocol on the standard input and ends with 0 after `shutdown` and `exit`, and with 1 when the input ends without them.
+- `lsp` is the language server, which an editor starts: [Editors](../docs/toolchain/11-editors.md) says what it does. It reads the protocol on the standard input and ends with 0 after `shutdown` and `exit`, and with 1 when the input ends without them.
 - `config` shows each setting with its value and where the value comes from, changes the settings file, or prints its path. The keys and the file are on the Tooling page, under "The settings file".
 - `new` makes a folder with an app: its manifest, `src/<name>/main.sndl`, a test under `tests/`, a README and a `.gitignore`. `init` does the same in the working folder; with no name the name is the folder's. A name with no group takes the group `new.group` sets; `init` takes `local` when none is set, and `new` then refuses it. A license set in `new.license` goes into the manifest.
 - `check` prints the checker's messages and builds nothing. For a package it reads `src/`. `sndl test`, or `check` with a file, checks a file of `tests/`.

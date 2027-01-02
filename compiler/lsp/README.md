@@ -6,7 +6,7 @@ What a language server answers from a checked unit: the messages, hover, the pla
 import sndl/lsp
 ```
 
-`sndl lsp` of [the tool](../../cli/README.md) is the server. It holds the texts and starts the checks. This library reads the table and the checked trees of [`sndl/check`](../check/README.md), and has no parser and no checker of its own. [Editors](../../docs/toolchain/10-editors.md) says what a user sees.
+`sndl lsp` of [the tool](../../cli/README.md) is the server. It holds the texts and starts the checks. This library reads the table and the checked trees of [`sndl/check`](../check/README.md), and has no parser and no checker of its own. [Editors](../../docs/toolchain/11-editors.md) says what a user sees.
 
 ```
 let (text, range) = lsp.hoverAt(!db, fi, at)

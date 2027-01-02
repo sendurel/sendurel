@@ -106,6 +106,7 @@ What surrounds the language: the tool, packages, tests and builds.
 | [Program files](toolchain/08-program-files.md) | A program of one file: its manifest, its lockfile, `#!` |
 | [The built libraries of native packages](toolchain/09-built-libraries.md) | Where the library of a native package of ours is built, kept and fetched |
 | [Documentation](toolchain/10-documentation.md) | `sndl doc`: the pages of a package, the model of its declarations, the check of links and examples |
+| [Editors](toolchain/11-editors.md) | The language server `sndl lsp`: what it does, its settings, and how to set it up in Neovim, Helix and Sublime Text |
 
 ## 4. The libraries
 
