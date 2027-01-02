@@ -224,7 +224,7 @@ pub data Origin =
   | InVariable(name: Str)
   | InArgument(name: Str)
 
-pub data Problem =
+pub open data Problem =
   (message: Str, key: Str,
    origin: Option<Origin>)
 

@@ -53,7 +53,7 @@ m = m with [k: m[k] + [x]]
 
 **One family of collections.** `List`, `Map` and `Set` have value semantics, and there is no second, mutable family beside them. A collection that is not shared grows and changes in place.
 
-**Two forms of operation.** An operation that only produces the changed collection returns it: `add`, `remove`, `reverse`, `sortBy`, `filter`. An operation that also hands something back takes the collection in-out: `pop`, or taking the smallest item of a priority queue. No operation exists in both forms, so no name is needed twice.
+**Two forms of operation.** An operation that only produces the changed collection returns it: `add`, `remove`, `reverse`, `sortBy`, `filter`. An operation that also hands something back takes the collection in-out: `pop`, or taking the smallest item of a priority queue. For a list no operation exists in both forms, so no name is needed twice. A slice has no value to give back, so `sort`, `fill` and `swapAt` of a slice change it in place, and so does `swap` of two places. `reserve` changes only the room of a list, and takes it in-out.
 
 ```
 seen .= add(m)          // returns a new set
@@ -63,7 +63,7 @@ let job = todo.pop()    // in-out
 **Representation**
 
 - `List` is one flat buffer with spare room at both ends. Indexing takes constant time. Adding or removing at either end is cheap when the list is not shared, so `x :: xs` stays fast.
-- Matching `x :: rest` makes `rest` a view into the same storage. Nothing is copied.
+- Matching `x :: rest` on a slice makes `rest` a part of it. On a list `rest` is a list of its own, and the items are not copied where the matched list is given up. No two values share a buffer.
 - `Map` and `Set` are tree-shaped and reuse node by node. A key needs `Ord`. Walking a map or a set gives the keys in ascending order, the same on every run. A shared one costs a few nodes for each update, not a full copy. They are the collections that search branches, nested `with` updates and snapshots change a little at a time.
 - A shared `List` is copied once at its first update. The copy is unshared, so later updates are in place again.
 
@@ -80,7 +80,7 @@ The exact form is provisional. Tree-shaped collections take no capacity.
 
 **Search needs no special care.** Resuming a search branch twice makes the values it holds shared. The next update in each branch copies, so every branch gets its own version.
 
-**Checking it at compile time.** `@inplace` on a `var` asks the compiler to prove that every update of that variable happens in place. Anything that would keep a second reference alive is then a compile error. The rule is the one of a unique value, inside this function only: binding the value to another name, storing it, or capturing it in a kept function is the error, when the variable is used again before it gets a new value. The type does not change, and the value is plain to everyone else. An argument of a call counts as a read, also when the function keeps it, as `push` does with an item. So does a field, as in `let c = page.counts`.
+**Checking it at compile time.** `@inplace` on a `var` asks the compiler to prove that every update of that variable happens in place. It stands on a `var` only. Anything that would keep a second reference alive is then a compile error. The rule is the one of a unique value, inside this function only: binding the value to another name, storing it, or capturing it in a kept function is the error, when the variable is used again before it gets a new value. The type does not change, and the value is plain to everyone else. An argument of a call counts as a read, also when the function keeps it, as `push` does with an item. So does a field, as in `let c = page.counts`.
 
 ```
 @inplace var dist: Map<Node, Int> = Map.empty
@@ -96,7 +96,7 @@ print(before)
 
 Use it on the tables of a hot loop, where a silent copy would change the cost of the whole algorithm.
 
-**Unique types stay for other things.** A type is unique when it wraps a resource or a fixed buffer, as `Array` does, or when it is a codata type declared `unique`, whose objects may capture a `var`. Unique types are not the way to get fast collections.
+**Unique types stay for other things.** A type is unique when it has a fixed buffer, as `Array` does, or when it is a codata type declared `unique`, whose objects may capture a `var`. Unique types are not the way to get fast collections.
 
 ## Shared and weak references
 

@@ -70,6 +70,7 @@ The runtime has no public interface. Programs use it through core.
 | `time` | Providers of core's `Clock`, time zones, calendars, formatting |
 | `log` | `Log`, sinks, structured fields |
 | `json`, `toml`, `xml`, `yaml` | Parsing, writing, codecs |
+| `markdown` | Markdown as a tree, as HTML and as Markdown |
 | `text` | Regular expressions, grapheme segmentation and other Unicode data, templates, conversions between encodings |
 | `search` | The search effect: `choose`, `require`, `search.first`, `search.all` |
 | `test` | Mocks, fixtures, property tests |

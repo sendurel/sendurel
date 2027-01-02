@@ -276,7 +276,7 @@ pub fn images(data: Bytes,
 A file that a program did not make itself may be broken, or made to do harm. Reading it takes the exit `bad` and never a `bug`.
 
 ```
-pub data ImageError =
+pub open data ImageError =
   | Corrupt(message: Str)
   | Truncated
   | TooLarge(limit: Int)
