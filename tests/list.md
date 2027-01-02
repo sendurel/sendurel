@@ -503,12 +503,12 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-381 | `collection_close.sndl` | A collection of resources and a record of two close last item first |
 | T-441 | `collection_close_bug.sndl` | A bug in one item's close does not leave the others open |
 | T-440 | `collection_close_wide.sndl` | Results, pairs and nested collections of resources close |
-| T-1611 | `consume.sndl` | `consume` hands each item of a list over, and closes the rest when its block leaves early |
 | T-1271 | `copy_on_change.sndl` | A capacity changes no result, and a held value is copied |
 | T-251 | `defer_order.sndl` | `defer` with `use`: the order of cleanup on a return, an exit and a bug |
 | T-1702 | `each_gives.sndl` | `Each` gives its items away, and takes the value that is walked |
 | T-1610 | `finish.sndl` | A value of a type marked `@finish` is finished by a function that takes it over, and closed on an exit, a bug and a cancel |
 | T-1623 | `finished_branch.sndl` | The resource of a branch that is over is closed when another branch of the `par` leaves, and when it loses a `race` |
+| T-3491 | `for_gives.sndl` | A `for` over `xs.taken`, a generator or a channel of resources owns each item, and what is left is closed when the loop is left early |
 | T-1609 | `generic_close.sndl` | A generic function closes what a value of its type variable holds, whatever the type is |
 | T-079 | `in_out.sndl` | Pop through an in-out argument and through a dot call |
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
@@ -1222,6 +1222,10 @@ Each breaks one rule, which its text names.
 | T-990 | `fn_items_untyped.sndl` | A list with no type written, of functions that need an effect |
 | T-973 | `fn_of_if_untyped.sndl` | A `let` with no type written, whose value is an `if` of two functions, one with an exit |
 | T-989 | `fn_types_in_list.sndl` | A list of functions that need an effect, given where a list of functions with none is expected |
+| T-3493 | `for_gives_close_needs.sndl` | A `for` that is given its items may close those that are left, so its function needs what their `close` needs |
+| T-3492 | `for_gives_dropped.sndl` | The body of a `for` that is given its items drops one |
+| T-3498 | `for_gives_multishot.sndl` | A `@multishot` operation does not run in a `for` that gives items away |
+| T-3494 | `for_gives_no_name.sndl` | A `for` or a clause that owns an item gives each resource a name |
 | T-1179 | `for_pattern_fails.sndl` | The pattern of a `for` that can fail |
 | T-1139 | `foreign_exit.sndl` | A foreign function that writes an exit |
 | T-1180 | `format_digits_kind.sndl` | A format specifier with digits and the kind `x` |

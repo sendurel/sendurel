@@ -191,12 +191,12 @@ use conns = [open(a), open(b)]
 // closed on every path: b, then a
 ```
 
-`consume` hands each item of a list over to a block, the first one first. A `for` only lends them. Where the block leaves early, by an exit, a bug or a cancel, the items that are left are closed.
+`conns.taken` is the list as a value that a `for` takes over, so the body of the loop owns each item, the first one first. A `for` over the list itself only lends them. A `break`, a `return`, an exit, a bug and a cancel close the items that are left. A generator that yields resources and a channel of them are walked the same way. The pattern of such a loop gives each resource a name, and so does a clause of `handle` that is given one: `for _ in conns.taken` is a compile error, since nothing would close the item.
 
 ```
-conns.consume { c =>
+for c in conns.taken
+  if full() then break
   s.spawn(c) { own => serve(own) }
-}
 ```
 
 A resource that a pattern takes out of a value is owned by its name: the block of the arm closes it, returns it or passes it on. In an arm for `None`, for another case with no fields or for `[]`, the value that was matched has nothing left to close. The same holds for a name or `_` where the arms above take every value with a resource, as `_` below `Some(x)`.
@@ -290,7 +290,7 @@ pub fn make(n: Int): Entry = entry(n)
 
 - The same holds for a `with` that owns its provider, and for a `race`, which closes the values of the branches that lose.
 - A list, an `Option`, a tuple or a `resource data` needs what the values in it need.
-- A call of a function with a type variable marked `resource` or `pinned` needs it where the function takes the value over and does not give it back, as `consume`, `send` and `spawn` do. `s.channel<Entry>(n)` needs it too, since the scope closes what is left in the channel.
+- A call of a function with a type variable marked `resource` or `pinned` needs it where the function takes the value over and does not give it back, as `send` and `spawn` do. A `for` that takes a value over needs it too, since a loop that is left early closes what is left. `s.channel<Entry>(n)` needs it too, since the scope closes what is left in the channel.
 - As for a call, a private function with no written effect has the need worked out, and a public one names it (X02).
 - The provider is the one around the `use`, and not one that a later `with` installs.
 
@@ -317,7 +317,7 @@ fn save(db: &Db, u: User)
 - **A function that takes the value over finishes it,** as `tx.commit()`. So does a `return` of the value, a task or a channel that gets it, and a value that holds it. An observation and a `&Tx` only lend it.
 - **On a named exit, a bug and a cancel** the `use` closes the value. So `tx.insert(u)`, which may take an exit, needs no word of its own.
 - **`close` by name is for the module of the type.** A function of that module ends the value with it. Any other module has to say which way it means, and the message names the public functions of the type's module that take the value.
-- A `resource data` with such a value in a field is marked `@finish` too, and so is the type of an object that captures one. A collection of them must be finished as well: `txs.consume(tx => tx.commit())`.
+- A `resource data` with such a value in a field is marked `@finish` too, and so is the type of an object that captures one. A collection of them must be finished as well, as a `for` over `txs.taken` that commits each does.
 - A type variable marked `resource` or `pinned` may stand for such a value. So the body of the function passes each `T` on, on every normal way.
 - Only a resource type takes the mark.
 
