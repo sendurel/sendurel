@@ -1198,6 +1198,7 @@ Each breaks one rule, which its text names.
 | T-989 | `fn_types_in_list.sndl` | A list of functions that need an effect, given where a list of functions with none is expected |
 | T-3451 | `for_gives_close_needs.sndl` | A `for` that is given its items may close those that are left, so its function needs what their `close` needs |
 | T-3450 | `for_gives_dropped.sndl` | The body of a `for` that is given its items drops one |
+| T-3452 | `for_gives_no_name.sndl` | A `for` or a clause that owns an item gives each resource a name |
 | T-1179 | `for_pattern_fails.sndl` | The pattern of a `for` that can fail |
 | T-1139 | `foreign_exit.sndl` | A foreign function that writes an exit |
 | T-1180 | `format_digits_kind.sndl` | A format specifier with digits and the kind `x` |

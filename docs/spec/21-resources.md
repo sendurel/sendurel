@@ -191,7 +191,7 @@ use conns = [open(a), open(b)]
 // closed on every path: b, then a
 ```
 
-`conns.taken` is the list as a value that a `for` takes over, so the body of the loop owns each item, the first one first. A `for` over the list itself only lends them. A `break`, a `return`, an exit, a bug and a cancel close the items that are left. A generator that yields resources and a channel of them are walked the same way.
+`conns.taken` is the list as a value that a `for` takes over, so the body of the loop owns each item, the first one first. A `for` over the list itself only lends them. A `break`, a `return`, an exit, a bug and a cancel close the items that are left. A generator that yields resources and a channel of them are walked the same way. The pattern of such a loop gives each resource a name, and so does a clause of `handle` that is given one: `for _ in conns.taken` is a compile error, since nothing would close the item.
 
 ```
 for c in conns.taken
