@@ -88,7 +88,8 @@ fn step(s: State): State =
 // src/app.sndl:3: State(count: 4)
 ```
 
-- **It needs no effect.** There is no `needs Console` above it, and a package that uses it needs no `allow`. So it works deep in a chain of calls and in a public function, with no change to a signature. It writes past any provider of `Console`.
+- **It needs no effect.** There is no `needs Console` above it. So it works deep in a chain of calls and in a public function, with no change to a signature. It writes past any provider of `Console`.
+- **In a dependency it counts as `Console`.** A package that another one depends on, and that calls `debugPrint`, builds only when its line in the manifest has `allow = ["Console"]`. Your own package needs nothing for it.
 - **A release build prints nothing.** Where the value is used, as in the second line above, the argument still runs and the value is given back.
 - **On a line of its own it is left out of a release build, with its argument.** `debugPrint(s.count)` above does not run there. A line of its own is one whose value nothing takes: a line that is not the last of its block, or the last line of a block that gives no value.
 - **A line of its own may only look.** Its argument changes no variable from before the line, needs no effect, takes no resource over, and no exit leaves it. Otherwise it is a compile error, in both modes, so the two builds do the same.

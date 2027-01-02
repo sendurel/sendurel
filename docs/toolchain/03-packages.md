@@ -166,7 +166,7 @@ exports = ["billing", "billing.tax"]
 - A package is named by its group and its name. The groups in these examples are made up.
 - `version` is a version of [Semantic Versioning](https://semver.org), declared by the author and checked by the compiler. If the exported surface changed incompatibly and only the patch number was raised, the build fails.
 - A dependency in the same repository is named by its folder, as `"acme/money" = { path = "../money" }`. The tool builds it from its source.
-- `allow` caps the effects a dependency may use. If `yaml` starts needing `Net` in an update, the build fails. With no `allow`, a dependency may use no effect: a package that does I/O needs the line. `Log` is the exception: a dependency logs with no line.
+- `allow` caps the effects a dependency may use. If `yaml` starts needing `Net` in an update, the build fails. With no `allow`, a dependency may use no effect: a package that does I/O needs the line. The toolchain lists the effects that need no line. Today that is `Log`: a dependency logs with no line. A `debugPrint` in a dependency counts as `Console`.
 - `grant` permits a dependency to link native code or use `unsafe`.
 - A dependency may come from a git repository, at a tag or a commit: `{ git = "https://example.org/csv", tag = "v1.2.0" }`.
 - Or from the file of an archive: `{ url = "../dist/acme.csv-1.2.0.sndlib" }`.
