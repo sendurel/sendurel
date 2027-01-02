@@ -276,6 +276,7 @@ pub fn sql(t: TemplateOf<Value>): Query =
 
 - `t.parts` holds the fixed parts, one more than the values. `t.values` holds one `V` for each insertion, in order.
 - `Template` is `TemplateOf<Shown>`: each value is the text that its `Show` writes. A function that only escapes or quotes takes it, and every type with `Show` is a value of it.
+- `Template` is an alias, so it names the type only. A template made by hand, and a pattern over one, is written with the type's own name: `TemplateOf(["a"], [])`.
 
 **A conversion makes a value.** A given of the interface `TemplateValue<T, V>` of core says how a `T` becomes a `V`. The compiler looks for it at each insertion, as for any given.
 
