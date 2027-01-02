@@ -252,7 +252,7 @@ gdb out/bin/app
 - `sndl build --strip` leaves all of it out, with the table of names, as `symbols = false` in the manifest does. A bug's trace is the same without it.
 - A program that lld links has none of it.
 
-- **On Windows** gdb and lldb read it from the program's file. Visual Studio and WinDbg read a `.pdb`, which is not written.
+- **On Windows** gdb and lldb read it from the program's file. Visual Studio and WinDbg read a `.pdb`, which is not written. lldb on Windows takes the callers from the unwind information of Windows, which cannot say that a generator's or a task's caller is on another stack: there its list ends at `sndl_gen_entry`. gdb goes on.
 
 - **On macOS** it is in a segment `__DWARF` of the program's file, which is not loaded. lldb reads it there, with no `.dSYM` beside the program. It is not tested on a Mac yet.
 
