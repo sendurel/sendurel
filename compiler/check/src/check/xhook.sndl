@@ -21,6 +21,18 @@ pub fn isEffectTy(db: Db, t: Ty): Bool =
       ref >= 0 and db.entries[ref].what == WEffect
     _ => false
 
+/// Whether a call is of core's `pass`, which makes the
+/// call again that a clause `call` has.
+pub fn isPass(bx: BX, sig: Sig): Bool =
+  sig.entry >= 0 and sig.name == "pass"
+    and bx.db.entries[sig.entry].module == 0
+
+/// The effects of a list of needs, and its type
+/// variables: each stands for an effect, and a slot
+/// among them may be one at the end.
+pub fn needsNow(bx: BX, ev: Env, ns: List<Ty>): List<Ty> =
+  ns.map(n => zonk(ev, n)).filter(n => effectNeed(bx.db, n))
+
 /// The effects of a list of needs.
 pub fn effectsOf(db: Db, ns: List<Ty>): List<Ty> =
   ns.filter(n => isEffectTy(db, n))
@@ -95,7 +107,7 @@ fn xArgAt(bx: BX, sig: Sig, k: Int, row: YRow, keep: Bool, src: Int,
   let needs = effectsOf(bx.db, row.needs)
   XArg(k, pname, src, ref, exitsTo, needsTo, row.exits.map(x => x.name),
     needs, at, closed: row.rests.isEmpty and not keep, frame: frame,
-    row: YRow(row.exits, needs, []))
+    row: YRow(row.exits, row.needs, []))
 
 /// What an argument that is a function gives
 /// parameter `k` of a call: as written, and as
@@ -178,7 +190,7 @@ pub fn xLentToLocal(bx: BX, ev: !Env, l: Local, ps: List<Ty>,
     for f in xTaken(!ev, Some(c), cargs[i].at)
       out .= push(XArg(k, pname, 0, f, 0, 1, row.exits.map(x => x.name),
         needs, cargs[i].at, closed: true, frame: f,
-        row: YRow(row.exits, needs, [])))
+        row: YRow(row.exits, row.needs, [])))
   let name = writtenName(l.name)
   if not out.isEmpty then xUse(!ev, XUse(9, 0, at, -1, args: out, name: name))
 
@@ -231,7 +243,7 @@ pub fn xLocalFit(bx: BX, ev: !Env, l: Local, want: Want, at: Int) =
   let xf = xFitOpen(!ev, q(l.name), YHole, at)
   xSet(!ev, xf, xFrame(ev, xf) with (flag: 0))
   let cap = ev.capExits
-  xFrameUse(!ev, l.frame, l.name, emptyRow(), at, l.tvars, l.tys)
+  xLocalUse(!ev, l, at)
   ev.capExits = cap
   xFitClose(!ev, xf)
 
@@ -416,8 +428,12 @@ fn rowGap(bx: BX, ev: Env, found: YRow, want: YRow): Str =
   for x in found.exits
     if not want.exits.any(y => y.name == x.name) then
       return "can leave through {q(x.name)}"
-  for n in effectsOf(bx.db, found.needs)
-    if not want.needs.any(m => effectRef(m) == effectRef(n)) then
+  let names = want.needs.map(m => zonk(ev, m))
+  for n in needsNow(bx, ev, found.needs)
+    let says = match n
+      YVar(v, _) => isSlotName(v) or needVars(YRow([], names, [])).has(v)
+      _ => names.any(m => effectRef(m) == effectRef(n))
+    if not says then
       return "needs {q(showTy(bx, ev, n))}"
   ""
 
@@ -426,7 +442,10 @@ fn rowGap(bx: BX, ev: Env, found: YRow, want: YRow): Str =
 pub fn xCallUse(bx: BX, ev: !Env, sig: Sig, inst: Inst,
                 args: List<XArg>, left: List<Int>, at: Int,
                 rowFilled: List<Str> = []) =
-  var needs = effectsOf(bx.db, inst.needs)
+  // what core's `pass` needs of its `E` is a use of its
+  // own (`isPass`)
+  var needs = if isPass(bx, sig) then effectsOf(bx.db, inst.needs)
+    else needsNow(bx, ev, inst.needs)
   let onValue = ev.xr.onValue
   ev.xr.onValue = false
   if sig.kind == 2 and not onValue then
@@ -443,10 +462,34 @@ pub fn xCallUse(bx: BX, ev: !Env, sig: Sig, inst: Inst,
         filled = filled + realRests(pr)
     let rs = realRests(bx.db.entries[sig.entry].row)
     if rs.any(r => not filled.has(r)) then xUse(!ev, XUse(6, 0, at, -1))
+  xTakenOver(bx, !ev, sig, inst, at)
   if inst.exits.isEmpty and needs.isEmpty and args.isEmpty
       and not isWorkedFn(bx.db, sig.entry) and left.isEmpty then return
   xUse(!ev, XUse(0, 0, at, sig.entry, exits: inst.exits, needs: needs,
     tvars: sig.tvars, tys: inst.slots, args: args, left: left))
+
+// A call that takes a value of a type variable marked
+// `pinned` over, and gives it back nowhere, may close it,
+// as `consume` does. So may the scope that makes a channel
+// for such values.
+fn xTakenOver(bx: BX, ev: !Env, sig: Sig, inst: Inst, at: Int) =
+  if sig.entry < 0 or sig.entry >= bx.db.entries.size then return
+  let vars = bx.db.entries[sig.entry].tvars.filter(v => v.pinned)
+  for v in vars
+    let k = strIdx(sig.tvars, v.name)
+    if k < 0 or k >= inst.slots.size then continue
+    let holds = (t: Ty) => uKindTy(bx, t, [v.name]) == 2
+    var takes = false
+    var back = holds(sig.result)
+    for p in sig.params
+      match p.ty
+        YInOut(i) => if holds(i) then back = true
+        YBorrow(_) => ()
+        YSlice(_, _) => ()
+        _ => if holds(p.ty) then takes = true
+    let named = sig.params.any(p => tyVars(p.ty).has(v.name))
+    let makes = not named and tyVars(sig.result).has(v.name)
+    if not back and (takes or makes) then xCloses(!ev, inst.slots[k], at)
 
 /// `resume(v)`: what is left of the exits of the
 /// handled block, whose frame is `frame`.
@@ -476,7 +519,12 @@ fn xRowUse(bx: BX, ev: !Env, row: YRow, keep: Bool, callee: Option<Local>,
   let needs = effectsOf(bx.db, row.needs)
   if callee is Some(l) then
     if l.frame >= 0 then
-      xFrameUse(!ev, l.frame, l.name, emptyRow(), at, l.tvars, l.tys)
+      xLocalUse(!ev, l, at)
+      // the type of a lambda in a `let` names a type
+      // variable, which no set holds
+      let vars = row.needs.filter(n => zonk(ev, n) is YVar(_, _))
+      if not vars.isEmpty then
+        xUse(!ev, XUse(5, 0, at, -1, name: "local", needs: vars))
       return
     if l.pidx >= 0 then
       let isPub = ev.entry >= 0 and bx.db.entries[ev.entry].isPub
@@ -489,8 +537,9 @@ fn xRowUse(bx: BX, ev: !Env, row: YRow, keep: Bool, callee: Option<Local>,
     let name = if callee is Some(l) then l.name else "a function"
     xUse(!ev, XUse(7, 0, at, -1, name: name))
   xOpenRests(bx, !ev, row, at)
-  if row.exits.isEmpty and needs.isEmpty then return
-  xUse(!ev, XUse(5, 0, at, -1, exits: row.exits, needs: needs))
+  let all = needsNow(bx, ev, row.needs)
+  if row.exits.isEmpty and all.isEmpty then return
+  xUse(!ev, XUse(5, 0, at, -1, exits: row.exits, needs: all))
 
 // A call that runs what fills the rests of a row.
 fn xOpenRests(bx: BX, ev: !Env, row: YRow, at: Int) =
@@ -512,6 +561,13 @@ pub fn ranRests(ev: Env, f: Int): List<Str> =
       k = xFrame(ev, k).parent
     if k == f then out .= push(u.name)
   out
+
+// A use of a local function. `needs E` of a generic one
+// is what the use gives `E`.
+fn xLocalUse(ev: !Env, l: Local, at: Int) =
+  xFrameUse(!ev, l.frame, l.name, emptyRow(), at, l.tvars, l.tys)
+  if l.varNeeds.isEmpty then return
+  xUse(!ev, XUse(5, 0, at, -1, name: "local", needs: l.varNeeds))
 
 /// A call of a function that has a frame. `row`: what a
 /// parameter's type names of it already.

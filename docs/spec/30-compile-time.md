@@ -188,6 +188,7 @@ fn rotl(x: U32, n: U32): U32 =
 - A local function cannot carry it.
 - The compiler still leaves some calls as they are: one that gives a generic function its type or its given, one that passes a literal with a count, as a text, and one of a function that calls a function it is passed. That changes speed and never the meaning.
 - Passed as a value, it is an ordinary function.
+- A copy has copies of the generic givens it uses, which need no mark. So `+` on two `V<Float>`, by a `given<T> Add<V<T>, V<T> => V<T>>`, costs in a copy what a marked function costs. Outside a copy such a given is called as it is written, for every type.
 - It never changes what a program means. A program gives the same result with every `@inline` removed.
 - `@noinline` is the opposite: the function is never put in place of a call.
 - A function cannot carry both. That is a compile error.
@@ -211,11 +212,15 @@ dot([1, 2], [3, 4])          // dot<Int>
 
 - There is one copy for each set of types, however many calls name it and whichever package they are in. A call from another package has a copy too.
 - In a copy a given is the given of the type, so `+` on two floats is the addition of the machine, as in a function written for `Float`.
+- A named given is part of the set. `dot<Int>` and `dot<Int by wrap>` have a copy each, with the givens of its call.
 - It never changes what a program means. A program gives the same result with every `@specialize` removed.
 - The function itself stays. A call takes it where a type is not known: inside another generic function without the mark, and where a type variable of the caller is in the type.
 - A marked function that calls a marked function calls its copy.
-- A call also takes the function itself when a `const` parameter is among its type parameters, when a given of the call is one the caller was passed, and when a type is nested more than 8 types deep.
-- The mark is for a function with a body, at the top of a file or on a type name. On a function with no type parameter it does nothing.
+- A `const` parameter is part of the set. `total<Float, 3>` and `total<Float, 4>` have a copy each, with the number in it.
+- A given that the caller was passed itself is not known at the call. The copy is made for the types, and takes that given as a hidden argument.
+- A call also takes the function itself when a type is nested more than 8 types deep.
+- The mark is for a function with a body, at the top of a file or on a type name, and for a generic given. On one with no type parameter it does nothing.
+- A marked given has a copy of its operations for each set of types. So `a * b` of two `Matrix<Float>` runs code written for `Float`, also outside of a copy. Inside a copy every generic given has one, with or without the mark.
 - Each copy is code in the program. The mark belongs on a small function that runs often, over numbers or the items of a list.
 - The interpreter runs the function itself.
 
@@ -360,7 +365,7 @@ let logo:   Bytes = embed("data/logo.png")
 let pages         = embedDir("data/pages")
 
 let ops = comptime {
-  parseOps(embed("data/ops.h"))
+  parseOps(embed<Str>("data/ops.h"))
 }
 ```
 
@@ -374,6 +379,79 @@ let ops = comptime {
 - A `comptime` block can parse an embedded file into a value, such as a table.
 - Only the value a `comptime` block gives is in the program. A file the block read with `embed` on the way is not, and neither is anything it built and dropped. An `embed` at module level is in the program whole.
 - `embedHash("data/big.bin")` gives the hash of a file as `Bytes`, and the file itself is not in the program. The hash is SHA-256, and a second argument asks for SHA-512; more can be added. The path follows the rules of `embed`, and the call counts as one step. The second argument is a `HashKind`, with the cases `Sha256` and `Sha512`.
+
+## Generated source
+
+`include comptime { .. }` adds the source that a block gives to the module. The block gives a `Str`, and the compiler reads it as one more file of the module.
+
+Say that a shop has its types in a file, in a form of its own:
+
+```
+# data/shop.schema
+record Customer
+  id: Int
+  email: Str?
+  orders: [Order]
+
+record Order
+  state: State
+
+choice State
+  Open
+  Sent
+```
+
+```
+// src/shop/schema.sndl
+import acme/schema
+
+include comptime {
+  schema.types(
+    embed<Str>("data/shop.schema"))
+}
+
+fn guest(): Customer =
+  Customer(0, None, [Order(Open)])
+```
+
+Here `schema.types` is an ordinary function of another package. It takes the text of a schema, and gives the text of a module:
+
+```
+pub data Customer = (
+  id: Int,
+  email: Option<Str>,
+  orders: List<Order>,
+)
+  derives Eq, Codec
+```
+
+`Order` and `State` follow in the same way. [The example in the tests](../../tests/programs/data/schema/lib/src/schema/schema.sndl) has the whole package: it reads the schema, and names the line of a mistake in it. A format that others define, such as JSON Schema, can be read in the same way.
+
+- It stands at the top of a file, and `comptime` is on the line of `include`. A file has one `include`. `@limit(steps: n)` may stand above it.
+- The text is ordinary source. It has its own imports, its names are names of the module, and its `pub` names can be exported. It is checked as the other files are. It has no `include` of its own.
+- `derive` and `include` do two different things. A `derive` fills in the operations of a type that is there. An `include` adds functions and types.
+
+**What the block sees**
+
+- The block runs before the names of its package are known. So it names other packages and `embed`, and nothing of its own package.
+- It sees the imports of its file that name another package. A package that only such blocks use stands under `[include-dependencies]` of the manifest, and the other code of the file does not see it.
+- It reads files with `embed`, `embedDir` and `embedHash`, which take files of the package the block is in. An argument `embed("..")` needs its type written, as `embed<Str>("..")`.
+- It does not read the build: the text is one for every build. A block that reads `build`, or reaches a name with one declaration per target, is a compile error. The text may hold declarations under `@when`.
+- The limit of steps and the rules on exits, bugs and the system are those of every `comptime` block.
+
+**Messages.** The text is the file `src/shop/schema.sndl#included`. A message about it has the line in that text, and below it the line of the `include`:
+
+```
+src/shop/schema.sndl#included:1:38: no type
+`Strr` is known here [...]
+  included here  src/shop/schema.sndl:3:1
+```
+
+`sndl expand` prints the text, also when it has a mistake.
+
+**When it runs.** The compiler keeps the text in its cache. The block runs again when it, an import of its file, a package it uses or a file it read has changed.
+
+**In a published package.** `sndl pack` runs the block and puts the text into the archive beside the file, as `schema.included.sndl` for `schema.sndl`. A program that depends on the archive reads that text. The block does not run there, and neither its packages nor the files it reads are needed. A name that ends in `.included.sndl` is for this alone.
 
 ## Values in types
 

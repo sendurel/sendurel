@@ -50,7 +50,12 @@ pub fn lwExpr(lw: !LW, e: Expr): Atom =
       if name == "value" and lwIsRefined(lw.db, r.ty) then
         return lwBindV(!lw, VOp("coerce", "", [a]), e.ty, at)
       lwBindV(!lw, lwFieldVal(!lw, a, r.ty, name), e.ty, at)
-    EPrim(op, args) => lwPrim(!lw, e, op, args)
+    EPrim(op, args) =>
+      if op != putPrim then return lwPrim(!lw, e, op, args)
+      let a = lwExpr(!lw, args[1])
+      if lwPlacePath(!lw, args[0]) is Some(p) then
+        lwEmit(!lw, LPut(p, a, lwPos(lw, at)))
+      unitLit()
     ELogic(_, _, _) => lwBoolOf(!lw, e)
     ENot(v) =>
       let a = lwExpr(!lw, v)
@@ -64,10 +69,10 @@ pub fn lwExpr(lw: !LW, e: Expr): Atom =
       let atoms = lwExprs(!lw, items)
       lwBindV(!lw, VOp("list", "", atoms), e.ty, at)
     EMap(pairs, ord) =>
-      var atoms: List<Atom> = []
+      var xs: List<Expr> = []
       for (k, v) in pairs
-        atoms .= push(lwExpr(!lw, k))
-        atoms .= push(lwExpr(!lw, v))
+        xs = xs + [k, v]
+      let atoms = lwExprs(!lw, xs)
       let o = match ord
         Some(x) => lwExpr(!lw, x)
         None => ALit(Lit("none", "none"))
@@ -87,12 +92,7 @@ pub fn lwExpr(lw: !LW, e: Expr): Atom =
         else false
       let more: List<Atom> = if uns then [ALit(Lit("int", "1"))] else []
       lwBindV(!lw, VOp("range", op, [a, b] + more), e.ty, at)
-    EUpdate(v, fields) =>
-      var a = lwExpr(!lw, v)
-      for (name, x) in fields
-        let b = lwExpr(!lw, x)
-        a = lwBindV(!lw, VUpdate(a, name, b), e.ty, at)
-      a
+    EUpdate(v, fields) => lwUpdate(!lw, e, v, fields)
     ELambda(ps, body, braces) => lwLambda(!lw, e, ps, body, braces)
     EBlock(ss) => lwBlock(!lw, ss, e.ty, at)
     EIf(c, y, n) => lwIf(!lw, e, c, y, n)
@@ -151,13 +151,6 @@ pub fn lwNb(lw: !LW, what: Str, at: Int): Atom =
   lwNotBuilt(!lw, what, at)
   ALit(Lit("none", "none"))
 
-/// Lowers expressions in order.
-pub fn lwExprs(lw: !LW, xs: List<Expr>): List<Atom> =
-  var out: List<Atom> = []
-  for x in xs
-    out .= push(lwExpr(!lw, x))
-  out
-
 /// A read of a local: a value, or the load
 /// of its slot.
 pub fn lwLocal(lw: !LW, name: Str, t: Ty, at: Int): Atom =
@@ -195,16 +188,18 @@ fn lwGlobal(lw: !LW, id: Int, t: Ty, at: Int): Atom =
   if lwIsRestCase(lw, id) then return ASym(lwNumSym(!lw, e.parent, "rest"))
   ASym(s)
 
-/// A literal of a type. An `F32` is held as an F64, so
-/// its number is the nearest one that 32 bits hold.
+/// A literal of a type. That of an `F32` is the nearest
+/// number that 32 bits hold, and ends in `s`, for
+/// single: the text alone says how wide it is.
 pub fn lwNumber(lw: LW, kind: Str, text: Str, t: Ty): Lit =
   if kind != "float" or lwClass(lw.db, t) != CFloat(4) then
     return Lit(kind, text)
   let plain = text.replace("_", "")
-  let x = parseFloat(plain) orelse return Lit(kind, text)
+  // an infinity and a NaN have names here
+  let x = parseFloat(plain) orelse return Lit(kind, plain + "s")
   let y = nearestF32(plain, x)
-  if y == x then return Lit(kind, text)
-  Lit(kind, if y.isInfinite then "inf" else "{y}")
+  if y == x then return Lit(kind, plain + "s")
+  Lit(kind, if y.isInfinite then "infs" else "{y}s")
 
 // The `F32` nearest to the number that `text` says,
 // as a `Float`. `x` is the `Float` nearest to it.
@@ -373,6 +368,11 @@ fn lwIsNumClass(c: FClass): Bool = isIntClass(c) or isFloatClass(c)
 
 fn lwPrim(lw: !LW, e: Expr, op: Str, args: List<Expr>): Atom =
   let at = e.at
+  // the list of a place, for a slice that stores
+  if op == "own" then
+    let p = lwPlaceOf(!lw, args[0])
+    return lwBindV(!lw, VOp("own", "", [p]), e.ty, at)
+  if op == "asm" then return lwAsmBlock(!lw, e, args)
   var atoms = lwExprs(!lw, args)
   // the text of a number goes by its type, which a
   // literal alone does not say: `{U64.max}`
@@ -453,7 +453,8 @@ fn lwPlaceOf(lw: !LW, e: Expr): Atom =
       lwEmit(!lw, LSlot(s, a, lwPos(lw, e.at)))
       APlace(Place(s, []))
 
-fn lwPlacePath(lw: !LW, e: Expr): Option<Place> =
+/// The place of a variable that `e` is, when it is one.
+pub fn lwPlacePath(lw: !LW, e: Expr): Option<Place> =
   match e.kind
     ELocal(l, _) =>
       match lwLookup(!lw, l.name)
@@ -534,7 +535,13 @@ pub fn lwCall(lw: !LW, e: Expr, callee: Callee, args: List<Arg>,
   var recv: Option<Atom> = None
   var recvTy: Option<Ty> = None
   var defaults: List<(Int, Int, List<Expr>, Ty)> = []
-  for a in args
+  // what moves into the call belongs to this unit until
+  // the call starts
+  var h = lwOperands0(lw)
+  let last = if args.any(a => a.value.kind is EDefault(_, _, _, _)) then
+      args.size
+    else lwLastLeaving(lw.db, args.map(a => a.value))
+  for (i, a) in args.indexed
     match a.value.kind
       EDefault(did, _, k, gs) =>
         defaults .= push((did, k, gs, a.value.ty))
@@ -544,13 +551,15 @@ pub fn lwCall(lw: !LW, e: Expr, callee: Callee, args: List<Arg>,
       RParam(k) =>
         let want = lwInOutWords(lw, callee, id, k)
         let x = if want >= 0 then lwLent(!lw, a.value, want)
-          else lwExpr(!lw, a.value)
+          else lwOperand(!lw, !h, a.value, i < last
+            and lwTakesOver(lw, callee, a.role))
         pos .= push((k, x))
       RRecv =>
         let want = if callee is FValue(_) then -1
           else lwInOutWords(lw, callee, id, 0)
         let x = if want >= 0 then lwLent(!lw, a.value, want)
-          else lwExpr(!lw, a.value)
+          else lwOperand(!lw, !h, a.value, i < last
+            and lwTakesOver(lw, callee, a.role))
         recv = Some(x)
         recvTy = Some(a.value.ty)
       // the object with another `self`, then the
@@ -657,6 +666,7 @@ pub fn lwCall(lw: !LW, e: Expr, callee: Callee, args: List<Arg>,
     let (vn, vr) = lwValueCallExits(lw, cx, cr, e.at)
     cx = vn
     cr = vr
+  lwTaken(!lw, h)
   let x = lwCallExits(!lw, cx, cr)
   // right before the call, since another call would end it
   for (_, a) in pos
@@ -825,16 +835,7 @@ pub fn lwEntrySym(lw: !LW, id: Int): Int =
 
 // The positional arguments by their number.
 fn lwPosArgs(pos: List<(Int, Atom)>): List<FArg> =
-  var out: List<FArg> = []
-  var k = 0
-  var left = pos.size
-  while left > 0 and k < 1000
-    for (j, x) in pos
-      if j == k then
-        out .= push(FArg("", x))
-        left -= 1
-    k += 1
-  out
+  pos.sortBy(p => p.0).map(p => FArg("", p.1))
 
 // What a call gives, by its callee.
 fn lwCallVal(lw: !LW, callee: Callee, id: Int, fval: Atom,
@@ -906,3 +907,33 @@ pub fn lwEmitCall(lw: !LW, v: Val, xs: Exits, t: Ty, at: Int): Atom =
     lwEmit(!lw, LBind(BDrop, -1, v, xs, lwPos(lw, at)))
     return unitLit()
   lwBindX(!lw, v, xs, t, at)
+
+// A block of assembly in a function: a call of the
+// symbol `asmBlockName`, which no code has. It takes
+// the text, the operands as a text (basm.sndl of
+// compiler/check) and the values that go in. Behind
+// the operands stand here the classes of the values
+// that go in (`c:`) and of those that come out (`r:`),
+// as a signature of C writes them.
+fn lwAsmBlock(lw: !LW, e: Expr, args: List<Expr>): Atom =
+  if args.size < 2 then
+    lwNotBuilt(!lw, "a block of assembly the checker did not read", e.at)
+    return unitLit()
+  let spec = match args[1].kind
+    EStr(v) => v
+    _ => ""
+  let atoms = lwExprs(!lw, [args[0]] + args.drop(2))
+  let ins = args.drop(2).map(a => sigClass(lwClass(lw.db, a.ty)))
+  var outs: List<Str> = []
+  let n = spec.split(";").count(w => w.startsWith("o:") or w.startsWith("io:"))
+  match e.ty
+    YTuple(ts) =>
+      if n > 1 then outs = ts.map(t => sigClass(lwClass(lw.db, t)))
+      else if n == 1 then outs = [sigClass(lwClass(lw.db, e.ty))]
+    _ => if n == 1 then outs = [sigClass(lwClass(lw.db, e.ty))]
+  let told = spec + ";c:" + ins.join(",") + ";r:" + outs.join(",")
+  let s = addSym(!lw.m, Sym(SExtern, "std/core", "core.cpu", asmBlockName,
+    asmBlockOn))
+  let fargs = [FArg("", atoms[0]), FArg("", strLit(told))]
+    + atoms.drop(1).map(a => FArg("", a))
+  lwEmitCall(!lw, VCall(ASym(s), fargs), noExits(), e.ty, e.at)

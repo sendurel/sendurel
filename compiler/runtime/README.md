@@ -35,6 +35,7 @@ All are in `src/runtime/`.
 | `cpu.sndl` | the check of the processor, SHA, CRC |
 | `cpu_arm64.sndl` | that check on ARM64 |
 | `cpu_x64.sndl` | that check on x64 |
+| `find_x64.sndl` | the search for a method of an object on x64, a routine with no convention |
 | `derived.sndl` | derived `Eq`, `Ord`, `Hash`, `Show` |
 | `digits.sndl` | hex, base32, base64, Adler-32, by words |
 | `entries.sndl` | the sorted list of a folder's entries |
@@ -50,6 +51,7 @@ All are in `src/runtime/`.
 | `host_windows.sndl` | the same on Windows |
 | `hostfs.sndl` | files and processes (not Windows) |
 | `hostfs_windows.sndl` | the same on Windows |
+| `image.sndl` | a value as bytes, as it lies in memory |
 | `input.sndl` | standard input and the output writers |
 | `interrupt.sndl` | Ctrl+C, the terminate signal, `quit` |
 | `io.sndl` | console, `bug`, arguments, test lines |
@@ -72,6 +74,8 @@ All are in `src/runtime/`.
 | `seq.sndl` | `Seq`, `Eq`, `Ord`, `Show`, hashes |
 | `signals.sndl` | signals read from a list |
 | `tables.sndl` | the tables of numbers of the assembly |
+| `testlimit.sndl` | the time limit of a test |
+| `testsplit.sndl` | tests that several processes share |
 | `text.sndl` | text and how values are shown |
 | `thread.sndl` | threads, and probes used by tests |
 | `timer.sndl` | timers and `sleep` |
@@ -105,6 +109,8 @@ place of `SNDL_`, and that name wins.
 | Variable | Meaning |
 | --- | --- |
 | `SNDL_STACK_MB` | megabytes of stack per thread; wins over `maxStack` |
+| `SNDL_PARK_MB` | megabytes that continuations may hold while they wait in place, 16 when not set |
+| `SNDL_PARK` | `1`: each continuation is put away as soon as it waits, for tests |
 | `SNDL_CPU` | `plain`: no routines by processor instructions |
 | `SNDL_HASH_SEED` | a number that fixes the hash key |
 | `SNDL_CGROUP` | folder read as the root of the Linux limit files, for tests |
@@ -116,6 +122,7 @@ place of `SNDL_`, and that name wins.
 | `SNDL_POISON` | set: fill freed blocks, to catch late use |
 | `SNDL_LIVE` | set: print how many objects were not freed |
 | `SNDL_LIVE_BLOCKS` | set: name test blocks that left objects |
+| `SNDL_TEST_MARK`, `SNDL_TEST_RESUME`, `SNDL_TEST_SPLIT` | what `sndl test` says to a runner (`testlimit.sndl`, `testsplit.sndl`) |
 
 ## Windows
 
@@ -226,6 +233,11 @@ drops the module values made
 `live objects: N` on stderr: the objects
 not freed.
 
+`rtLasting` gives an object, and all it holds, a
+count that sticks. No thread writes the count
+again, and the object is never freed. The
+compiler uses it for what its threads read.
+
 With `SNDL_POISON` set, the bytes of a freed
 block are filled with 0x5A, so a use of a
 freed object shows as a wrong value or a
@@ -275,6 +287,16 @@ handler that may wait, has a chain of its
 own, given back at its end. Up to 32 segments
 of the least size are kept for the next chain
 (`freeSegments`).
+
+A kept continuation waits on the segment of its
+block. When those that wait hold more than 16 MB,
+or `SNDL_PARK_MB`, the older half is put away
+(`putAway` of `cont.sndl`): the bytes of each stack
+go to the heap, and the pages go back to the system,
+which keeps their addresses. A use of the
+continuation brings them back. The segments that
+were put away do not count towards the bound. Not
+on Windows.
 
 Below a segment's limit is a margin for the
 routines and for C: 16 KB on Linux and macOS,

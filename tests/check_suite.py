@@ -5,6 +5,7 @@
 # each file with test blocks, with their number, and
 # under it a line for each block that does not pass.
 # A target with no block has the line `none`.
+import glob
 import os
 import re
 import signal
@@ -34,12 +35,32 @@ def tested(package):
         os.path.isdir(t) and any(f.endswith(".sndl") for f in os.listdir(t))
 
 
-def is_test_package(d):
+def is_kind(d, kind):
     m = d + "/package.toml"
     if not os.path.isfile(m):
         return False
     with open(m, encoding="utf-8") as f:
-        return re.search(r'^kind\s*=\s*"test"', f.read(), re.M) is not None
+        return re.search(r'^kind\s*=\s*"%s"' % kind, f.read(),
+                         re.M) is not None
+
+
+def is_test_package(d):
+    return is_kind(d, "test")
+
+
+def lacks_library(d, use_eval):
+    # a package over a native package of the toolchain
+    # calls its library: it runs as native code, and
+    # where the library is built, which the package's
+    # scripts/build.sh does
+    with open(d + "/package.toml", encoding="utf-8") as f:
+        names = re.findall(r'^"(ext/[a-z0-9-]+)"\s*=', f.read(), re.M)
+    for n in names:
+        if not is_kind(n, "native"):
+            continue
+        if use_eval or not glob.glob(n + "/native/*/*"):
+            return True
+    return False
 
 
 def targets(use_eval):
@@ -52,11 +73,15 @@ def targets(use_eval):
     out = []
     for p in sorted(os.listdir("std")):
         d = "std/" + p
-        if not p.startswith(".") and os.path.isdir(d):
+        if not p.startswith(".") and os.path.isdir(d) \
+                and not lacks_library(d, use_eval):
             out.append((d, d))
     for p in sorted(os.listdir("ext")) if os.path.isdir("ext") else []:
         d = "ext/" + p
-        if os.path.isfile(d + "/package.toml"):
+        # a native package may have nothing to test
+        if os.path.isfile(d + "/package.toml") \
+                and (tested(d) or not is_kind(d, "native")) \
+                and not lacks_library(d, use_eval):
             out.append((d, d))
     for top, dirs, files in os.walk("tests"):
         dirs.sort()
@@ -195,6 +220,16 @@ def kept_text(target, files):
     return out
 
 
+def left_out(name):
+    # the package of a file whose package is no target
+    # here, since its library is not built: its lines
+    # are kept under the package, as a target's are
+    m = re.match(r"(std|ext)/[a-z0-9-]+(?=/)", name)
+    if m and os.path.isfile(m.group(0) + "/package.toml"):
+        return m.group(0)
+    return name
+
+
 def read_kept(path, all_targets):
     # target -> its lines
     out = {}
@@ -211,7 +246,7 @@ def read_kept(path, all_targets):
                 cur = max((t for t in names
                            if name == t
                            or name.startswith((t + "/", t + ","))),
-                          key=len, default=name)
+                          key=len, default=left_out(name))
             out[cur] = out.get(cur, "") + line
     return out
 
@@ -236,6 +271,53 @@ def kept_there(target, text, system):
             keep = built_there(line.split("\t")[0], system)
         out += line if keep else ""
     return out or ("%s\tnone\n" % target if text else "")
+
+
+def kept_elsewhere(text, system):
+    # the kept lines of the files that are not built
+    # for the system
+    out, keep = "", False
+    for line in text.splitlines(True):
+        if not line.startswith("  "):
+            keep = not built_there(line.split("\t")[0], system)
+        out += line if keep else ""
+    return out
+
+
+def joined(a, b):
+    # the lines of two sets of files, in the order of
+    # the files
+    if not a or not b or a.endswith("\tnone\n"):
+        return b or a
+    parts = []
+    for line in (a + b).splitlines(True):
+        if line.startswith("  "):
+            parts[-1] += line
+        else:
+            parts.append(line)
+    return "".join(sorted(parts, key=lambda p: p.split("\t")[0]))
+
+
+def unkept(target, text, system):
+    # the files with tests that only another system
+    # builds and that have no kept line. That system
+    # would be the first to see it
+    have = {l.split("\t")[0] for l in text.splitlines()
+            if not l.startswith("  ")}
+    names = [target]
+    for d in ("src", "tests"):
+        for top, dirs, files in os.walk(target + "/" + d):
+            # programs that a test reads
+            dirs[:] = [x for x in dirs if not x.endswith(".d")]
+            names += [top.replace(os.sep, "/") + "/" + f for f in files]
+    out = []
+    for n in sorted(names):
+        if n.endswith(".sndl") and n not in have \
+                and not built_there(n, system):
+            with open(n, encoding="utf-8") as f:
+                if re.search(r'^test "', f.read(), re.M):
+                    out.append(n)
+    return out
 
 
 def differences(old, new, files):
@@ -317,9 +399,20 @@ def main(args):
             if not files:
                 for l in text.strip().splitlines()[:3]:
                     print("    " + l[:200])
+        # the interpreter runs no file of one system
+        missing = [] if use_eval else unkept(t, kept.get(t, ""), system)
+        if missing:
+            if new[t] == old:
+                differ += 1
+                print("DIFFERS %s" % t)
+            for n in missing:
+                print("  no line: %s, which another system builds: "
+                      "write its number of blocks" % n)
     gone = []
     if not only and not part:
-        gone = [t for t in kept if t not in new]
+        gone = [t for t in kept if t not in new
+                and not (os.path.isfile(t + "/package.toml")
+                         and lacks_library(t, use_eval))]
         for t in gone:
             print("GONE %s" % t)
     print("check-suite%s: %d targets, %d blocks, %d pass, %d do not; "
@@ -337,7 +430,8 @@ def main(args):
         print("written: %s" % own)
         return 0
     if "--accept" in flags:
-        kept.update(new)
+        for t in new:
+            kept[t] = joined(new[t], kept_elsewhere(kept.get(t, ""), system))
         for t in gone:
             del kept[t]
         os.makedirs(KEPT, exist_ok=True)

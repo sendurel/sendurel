@@ -84,6 +84,27 @@ python3 tools/generated/ranges.py --count 400
 It leaves out a step of 2^63 or more, which a
 range refuses.
 
+## Vectors
+
+`vectors.py` tries the operations of vectors and
+masks on every lane type and size. A case is a
+chain of about 12 operations, whose values start
+near the ends of the type. An operation stands in
+the function, in one of its own or in a loop. Both
+sides are compared with a model of the lanes in
+Python, bit by bit. A NaN counts as a NaN, whatever
+its bits.
+
+```
+python3 tools/generated/vectors.py --count 480
+```
+
+`--only sum,pick` keeps to some operations, and
+`--steps 30` makes longer chains. `--bytes 16`
+starts from vectors of 16 bytes only. With
+`--target linux-arm64-musl --wrap qemu-aarch64` the
+native side is ARM64 under qemu.
+
 ## Tasks on several threads
 
 `threads.py` puts `threadPool(4)` in the place of
@@ -132,7 +153,9 @@ reported for a batch, by its first unit.
 `giveback.py` writes small functions and methods
 that take or make a value, put it in shared
 collections and give it back. They are short, so
-a wrong register shows as a wrong result. One
+a wrong register shows as a wrong result. One in
+three reads an item out of a collection instead, in
+a clause of a given, an operation or a function. One
 program holds 25 of them, and 400 take about a
 minute.
 
@@ -216,6 +239,23 @@ python3 tools/generated/localfns.py --count 400
 
 It has the options of `objects.py`, but for `--shapes`.
 
+## Resources and patterns
+
+`patterns.py` writes functions that open resources,
+bind them with `use`, match them, move them in `par`,
+`race`, `supervise`, `scope` and loops, and leave in
+all ways. Each resource counts its opening and its
+close, and both are compared after each run.
+
+```sh
+SNDL=out/gen/sndl python3 tools/generated/patterns.py
+python3 tools/generated/patterns.py --change
+```
+
+With `--change`, each function gets a small random
+change. The checker may refuse it then. What it takes
+still closes each resource once.
+
 ## What it reports
 
 One line for each program that is not right:
@@ -264,6 +304,7 @@ table leaves out nothing.
 - `run.py` builds many programs as one, runs
   them and compares.
 - `ranges.py` tries ranges of integers.
+- `vectors.py` tries operations on vectors.
 - `threads.py` runs tasks on several threads.
 - `waits.py` holds many values over a wait.
 - `giveback.py` runs functions that give a value
@@ -274,6 +315,8 @@ table leaves out nothing.
   and called under another.
 - `localfns.py` runs local functions with defaults and
   named arguments.
+- `patterns.py` runs functions that match and move
+  resources.
 - `shrink.py` makes a failing program smaller.
 
 A new construct needs three parts: a way to

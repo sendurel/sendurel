@@ -199,7 +199,7 @@ pub fn remove(d: Document,
 - A line keeps how it was written: `text` is the header or the value, `head` is what stands before a value, as `name    = `, and `note` what follows it, as ` # its name`.
 - `render` gives the text back as it was read. The lines end as the first line of the text did, in LF or CR LF, and a mark of the byte order stays.
 - `set` changes the value of a key of a table and keeps the line's comments. A new key goes after the last key of its table, and a new table at the end. `table` is `[]` for the keys before the first header. A table is found by its header or by the dotted keys that make it, and in an array of tables the last row is meant. It is `bad` when the result would not be TOML, as for a key of an inline table, or would nest too deep.
-- `remove` takes a key away with its comments. It finds the table as `set` does.
+- `remove` takes a key away with the comments directly above it. A comment above an empty line stays. It finds the table as `set` does.
 - `tree` gives the value as a `Toml`.
 
 ```

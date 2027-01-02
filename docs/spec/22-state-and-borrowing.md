@@ -238,10 +238,10 @@ each(!s.order, x => print(total(s)))
 **What lends without `&`.**
 
 - A dot call passes its receiver as the first parameter takes it. An operation of a codata type and a `&` parameter lend it, `c.next()`; a `!` parameter takes it in-out; any other parameter takes it over, so `c.consume()` moves `c`. A dot call that lends on a field path lends the root: `self.inner.next()` lends `self`.
-- An operator lends its operands: `a == b` leaves `a` and `b` as they are. A `+` whose value is a resource takes its operands, since the list it gives holds their items: `xs + [w]` moves `xs`.
-- `match c` and `c is P` lend `c`, unless a pattern binds a part that is not plain. Then the parts are taken out, and `c` is moved.
+- An operator lends its operands: `a == b` leaves `a` and `b` as they are. A `+` of two collections whose items are not plain takes its operands, since the one it gives holds their items: `xs + [w]` moves `xs`.
+- `match c` and `c is P` lend `c`, unless a pattern binds a part that is not plain. Then the parts are taken out, and `c` is moved. `match &c` and `&c is P` take nothing out: each part is a name for a borrow, and `c` gets no new value while the name is still used. `let (d, n) = &c` does the same, and `c` may be a place such as `xs[0]`.
 - `for c in cs` lends `cs`, and the body gets each element as a borrow. So do `map`, `flatMap`, `any`, `all`, `count` and `fold`: `cs.map(c => c.next())` leaves `cs` owned. A type whose items are taken out one by one has a given of `Each` in place of `Seq`. There the `for` takes the value over, and the body owns each item.
-- An index lends its collection and its key: `xs[i]` leaves `xs` owned.
+- An index lends its collection and its key: `xs[i]` leaves `xs` owned. The item stays where it is, so one that is not plain is lent too.
 
 **A part of a unique value.**
 
@@ -249,7 +249,7 @@ each(!s.order, x => print(total(s)))
 - Moving a part that is not plain moves the whole binding, and the other parts are dropped.
 - Core's `swap(!a, !b)` and `exchange(!a, new)` change a part and leave the whole where it is. `exchange` gives the value the place had.
 - A pattern that binds the parts takes them all at once: `let Route(path, h) = r`.
-- An element leaves a collection by an operation that removes it, as `pop` does.
+- An element leaves a collection by an operation that removes it, as `pop` does. An index does not take it out: `let c = cs[0]` is an error, and so is a part, `cs[1..]`, that is not lent. `let c = &cs[0]` names the element, and `exchange(!cs[0], new)` gives it and puts another in its place. The result of a call is nobody else's, so `counters()[0]` may be moved.
 - A collection lends one element to a block with `read`, the name `Shared` uses. The block gets the element as a borrow, as the block of `Shared.read` gets the contents, and the element stays where it is. A missing index or key is the exit `none`.
 
 ```
@@ -292,9 +292,9 @@ c.next()
 - The name holds its place until it is used for the last time. Till then the place gets no new value, does not move and is not passed in-out, by its own name or as a part of what holds it. Nor does a part of the place.
 - The places apart from it stay free: `s.n += 1`.
 - A call is not given the place and the name together, as it is not given one value twice.
-- After the last use the place is free again. A use far below can turn an earlier line into an error, so the message names both lines. The other arms of an `if` or a `match` are not on the way, nor is what follows a `return`. A use in a loop counts for the next round.
+- After the last use the place is free again. A use far below can turn an earlier line into an error, so the message names both lines. The other arms of an `if` or a `match` are not on the way, nor is what follows a `return`. A use in a loop counts for the next round, and one in a lambda for its next run. A `defer` uses it when its block is left, and a `for` at each round uses the generator, the slice or the borrow that it walks.
 - A borrow of a resource may have a name too: `let d = &house.door`. The name owns nothing, so nothing is closed by it.
-- Only `let` names a borrow. A `var` does not.
+- Only `let` names a borrow or a slice. A `var` does not: `var p = &a[1..]` is a compile error.
 
 ```
 let c = &s.child
@@ -332,7 +332,7 @@ fn fresh(p: &Pair): &Counter =
   c   // error: `c` ends here
 ```
 
-A borrow fills no type variable: `List<&Counter>` is an error. There are two exceptions, which store nothing: the item of a generator that lends, `Yield<&Counter>`, and the item of an `Index`. A tuple holds no borrow either, but for the two slices of core's `split`. An alias does not hide a borrow: a name for `&Counter` or for a function type without `keep` counts as the type itself.
+A borrow fills no type variable: `List<&Counter>` is an error. There are two exceptions, which store nothing: the item of a generator that lends, `Yield<&Counter>`, and the item of an `Index`. A tuple holds no borrow either, but for the two slices of core's `split`, and a data type holds a slice only. An alias does not hide a borrow: a name for `&Counter` or for a function type without `keep` counts as the type itself.
 
 **Slices.** A slice is a borrowed view of part of an array: a pointer and a length, with no copy. It follows the borrowing rules, so it cannot be stored or outlive the call. There are two kinds. `&[T]` reads. `![T]` reads and stores.
 
@@ -387,9 +387,56 @@ dot(&xs[1..], &m)    // a list, an array
 - `&xs` where a list or a type variable is expected stays the list. It is a slice only where a slice is expected.
 - A function of the list, or of an interface that a list has, is found first: `xs.size` is the size of the list. One over a `&[T]` is called for a list only when no other has the name.
 - A part with a name holds the list as it holds an array: `let part = &xs[1..]`, and till the last use of `part` the list gets no new value and no item is stored into it.
-- A list holds a word for each item, and an array holds small numbers packed. So a list of `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `F32`, `Bool` or `Char` does not lend as a slice. `let a: Array<T> = [..xs]` copies its items into an array.
-- A list does not lend as a `![T]`. A slice that stores is taken from an array.
+- A list holds a word for each item, and an array holds small numbers packed. So a list of `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `F32`, `Bool` or `Char` does not lend as a slice. Nor does a list of a number type of C that is as small on any system, such as `CInt` and `CLong`, or of data marked `@layout(C)`. `let a: Array<T> = [..xs]` copies its items into an array.
+- **In generic code a `List<T>` lends, whatever `T` stands for.** A slice knows how its items are held, so reads and stores through it are right for a small number too. Only the address of such items is not there for C: when a generic function lends its list of small numbers to a function that takes `s.ptr`, that is a `bug`, and its message says to copy the items into an array.
+
+```
+fn largest<T>(xs: List<T>): T
+    needs Ord<T> =
+  largestOf(&xs[1..], xs[0])
+
+fn largestOf<T>(s: &[T], x: T): T
+    needs Ord<T> =
+  var most = x
+  for y in s
+    if y > most then most = y
+  most
+```
+
 - `Bytes` does not pass where a slice is expected: `b.toArray` copies the bytes into an array.
+
+**A list lends as a slice that stores**, from a place: a `var` or an in-out parameter, followed by any fields and indexes. The stores change the list of that place.
+
+```
+fn scale(xs: ![Float], by: Float) =
+  for i in 0..xs.size
+    xs[i] *= by
+
+var xs = [1.0, 2.0, 3.0]
+let old = xs
+scale(!xs, 2.0)       // [2.0, 4.0, 6.0]
+scale(!xs[1..], 0.5)  // [2.0, 2.0, 3.0]
+// `old` is still [1.0, 2.0, 3.0]
+```
+
+- A list is a value, so no other name of it sees the stores. The slice is made of a list that has one holder: a list that is shared is copied once, when the slice is made. Every store through the slice is then in place.
+- `!xs` and `!xs[a..b]` of a list that is in no such place, as one of a `let`, is a compile error: the stores would be lost.
+- `![T]` is the slice and `!List<T>` the variable. The size of the list does not change through a slice.
+- While a slice that stores into a list has a name that is still used, the list is not used at all, by its name or by a function that reads it: `let old = xs` would give a value that changes with the next store. This is a compile error. Read the items through the slice, or use the list after the last use of the slice. A clause of a `handle` does not use the list either, when a slice in the block stores into it.
+- A call that is given such a slice is not given the list a second time, nor a value that holds the list. Two parts whose bounds keep them apart do go into one call, as `add(!xs[..k], &xs[k..])`. An item or a size may be read for another argument: `scale(!xs, xs[0])`.
+- No `@multishot` operation runs while such a slice is held: both runs would change one list.
+
+**A list pattern fits a slice,** and the rest is a slice of the same kind. Nothing is copied.
+
+```
+fn sum(xs: &[Int]): Int =
+  match xs
+    []        => 0
+    x :: rest => x + sum(rest)
+```
+
+- The rest holds what the slice is made from, as a slice with a name does. `[first, ..middle, last]` gives `middle` so too.
+- A slice only lends its items, so a pattern takes out no item that is unique.
 
 **Slices side by side.**
 
@@ -420,6 +467,33 @@ print(act[0])
 s.act = other      // fine: `act` is done
 ```
 
+**A data type that holds a slice is a view.** It is a borrow itself, of what its slices are made from, as a type that holds a unique value is unique. So a column of a matrix is a type of a library.
+
+```
+data Matrix<T> =
+  (items: List<T>, rows: Int, cols: Int)
+
+data Column<T> =
+  (items: &[T], first: Int, step: Int,
+   size: Int)
+
+fn col<T>(m: &Matrix<T>, j: Int)
+    : Column<T> =
+  Column(&m.items, j, m.cols, m.rows)
+
+given<T> Index<Column<T>, Int => T> =
+  .index(c, i) => c.items[c.first + i * c.step]
+
+let c = m.col(1)   // `m` is lent
+print(c[0] + c[2])
+```
+
+- The type is written with no mark: a `Column<T>` is what `&Column<T>` would be. A message shows it with the `&`.
+- A view is made, gets a name with `let`, is passed on and is given back by the rules of a borrow. What it is made from is lent until its last use: under a `&[T]` it gets no store, and under a `![T]` the view has it alone.
+- A view is in no list and no other data type but a view. It fills no type variable, no kept function or task captures it, and a `var` does not name it. `given` of an interface may have it as its type, as `Index` above.
+- A view whose slices only read plain items may be passed twice in one call, as `dot(c, c)`.
+- `with` makes no new view of one, and nothing is derived for it. Its parts go into the constructor again.
+- A view that is to be kept holds the list or the array itself, and not a slice.
 
 **In-out arguments.** A parameter marked `!` is passed in and handed back. The call site repeats the mark, so a change to a variable is always visible where it happens.
 
@@ -458,8 +532,8 @@ let x = pop(!todo)
 - An index of the place runs after the right side, and once. In `xs[next(!i)] += read()`, `read` runs first, then `next` a single time.
 - Another argument of the same call may read the variable, as in `f(!x, g(x))`. All arguments are worked out before the call starts, so `g` gets the value from before the change.
 - A place cannot be passed in-out twice in one call, lent to another parameter, or used by a lambda or a block of the same call. Nor can a list together with one of its items: `swap(!s.a, !s.a)` is a compile error.
-- Two items of one collection may both be passed, as in `swap(!xs[i], !xs[j])`. The indexes are compared before the call. When they are equal and the item is not plain, the call is a `bug`: both parameters would own one item. A plain item may be passed twice, and is stored left to right, so the second store wins. An index that is no literal and no name of a `let` runs before the other arguments then.
-- The call compares numbers, text, a `Bool` and a `Char`. Two items that are not plain, under keys of another type, are a compile error in one call.
+- Two items of one collection may both be passed, as in `swap(!xs[i], !xs[j])`. The indexes are compared before the call. When they are equal and the item is not plain, the call is a `bug`: both parameters would own one item. A plain item may be passed twice: both parameters are then one place, and each sees what the other stores. An item may not be passed beside a part of itself, as in `f(!m[i], !m[j][0])`: with equal indexes that is a `bug` too, plain or not. An index that is no literal and no name of a `let` runs before the other arguments then.
+- The call compares whole numbers, text, a `Bool` and a `Char`. Two items that are not plain, or an item and a part of it, are a compile error in one call under keys of another type. So they are in a `Map` whose keys have a named given, as `Map<Str by noCase, Counter>`, and in a collection that is not core's: two keys that differ may find one item there.
 - Two different fields of one record are two places. A call may change one and be lent the other, as in `up(!s.order, &s.act[0..])`, also where a name stands for the slice: `let act = &s.act[0..]` and then `up(!s.order, act)`. A lambda of the call may use the other fields too. Two items of one list, and two slices of one array, do not count so.
 - The function that is called may not use the place by its own name, as a local function could: it would have two names for one variable. It may use the other fields. A number, a `Bool` or a `Char` may be used there.
 - A clause of a `handle` around the call may read the variable while it runs. It sees it as the last finished change left it.

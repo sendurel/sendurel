@@ -3,6 +3,169 @@
 // `.eh_frame_hdr`, which finds the entry of an
 // address.
 
+import sndl/elf
+
+// A record of `.eh_frame`, from `at` to `end`.
+// `cie` is where the record begins that an entry
+// of a function goes by, -1 for such a shared
+// record itself, and -2 for the mark of the end.
+data FrameRec = (at: Int, end: Int, cie: Int)
+
+// The records of an `.eh_frame` section, or none
+// when it has a form that is not read here.
+fn frameRecords(b: Bytes): List<FrameRec> =
+  var out: List<FrameRec> = []
+  var at = 0
+  while at + 4 <= b.size
+    let len = num(b, at, 4)
+    if len == 0 then
+      out .= push(FrameRec(at, at + 4, -2))
+      at += 4
+      continue
+    if len == 0xffffffff or len < 4 or at + 4 + len > b.size then
+      return []
+    let id = num(b, at + 4, 4)
+    let cie = if id == 0 then -1 else at + 4 - id
+    if cie < -1 then return []
+    out .= push(FrameRec(at, at + 4 + len, cie))
+    at += 4 + len
+  if at != b.size then return []
+  out
+
+// A record of `.eh_frame` for the link: `code`
+// is the object and section of its function,
+// (-1, -1) for a record that has none, or whose
+// function the link does not have. `names` are
+// the sections that it and its shared record
+// name besides: the table of a function for
+// exceptions, and the routine that reads it.
+data FramePart = (rec: FrameRec, code: (Int, Int),
+                  names: List<(Int, Int)>, isEntry: Bool)
+
+// The records of section `si` of object `oi`,
+// an `.eh_frame` with the relocation sections
+// `tables`. None when it is not read, or when an
+// entry names its function in no relocation:
+// the section is then kept as it is, with all
+// that it names.
+fn frameParts(objs: List<Obj>, globs: List<Glob>, oi: Int, si: Int,
+              tables: List<Int>): List<FramePart> =
+  let o = objs[oi]
+  let recs = frameRecords(o.file.sections[si].data)
+  if recs.isEmpty then return []
+  // where each record starts, to find the record
+  // of a place
+  var code: List<(Int, Int)> = List.repeat((-1, -1), recs.size)
+  var found = List.repeat(false, recs.size)
+  var names: List<List<(Int, Int)>> = List.repeat([], recs.size)
+  var k = 0
+  for rsi in tables
+    for r in elf.relocations(o.file, o.file.sections[rsi])
+      let off = bits(r.offset)
+      if k >= recs.size or off < recs[k].at then k = 0
+      while k < recs.size and off >= recs[k].end
+        k += 1
+      if k >= recs.size then return []
+      let to = sectionOf(objs, globs, oi, bits(r.symbol))
+      if recs[k].cie >= 0 and off == recs[k].at + 8 then
+        code[k] = to
+        found[k] = true
+      else
+        let (toO, toS) = to
+        if toO >= 0 then names[k] = names[k] + [to]
+  var at: Map<Int, Int> = [:]
+  for (i, r) in recs.indexed
+    at = at with [r.at: i]
+  var out: List<FramePart> = []
+  for (i, r) in recs.indexed
+    if r.cie < 0 then
+      out .= push(FramePart(r, (-1, -1), [], false))
+      continue
+    if not found[i] then return []
+    let c = at.get(r.cie) orelse return []
+    if recs[c].cie != -1 then return []
+    out .= push(FramePart(r, code[i], names[i] + names[c], true))
+  out
+
+// Takes out of each `.eh_frame` the entries of
+// the functions that the link left out, and a
+// shared record that no entry goes by any more.
+// The relocations of the section move with it.
+fn trimFrames(objs: !List<Obj>, globs: List<Glob>,
+              live: List<List<Bool>>) =
+  var oi = 0
+  while oi < objs.size
+    let o = objs[oi]
+    var secs = o.file.sections
+    var changed = false
+    for (si, s) in o.file.sections.indexed
+      if s.name != ".eh_frame" or bits(s.flags) & 2 == 0
+          or not live[oi][si] then continue
+      var tables: List<Int> = []
+      for (ti, t) in o.file.sections.indexed
+        if t.kind == elf.shtRela and bits(t.info) == si then
+          tables .= push(ti)
+      let parts = frameParts(objs, globs, oi, si, tables)
+      if parts.isEmpty then continue
+      // which records stay
+      var stay = List.repeat(false, parts.size)
+      var used: Set<Int> = Set([])
+      var gone = 0
+      for (i, p) in parts.indexed
+        if not p.isEntry then continue
+        let (toO, toS) = p.code
+        if toO >= 0 and live[toO][toS] then
+          stay[i] = true
+          used .= add(p.rec.cie)
+        else gone += 1
+      if gone == 0 then continue
+      for (i, p) in parts.indexed
+        if p.rec.cie == -2 then stay[i] = true
+        else if p.rec.cie == -1 and used.has(p.rec.at) then stay[i] = true
+      // the new bytes, and where each record is now
+      var moved: Map<Int, Int> = [:]
+      var size = 0
+      for (i, p) in parts.indexed
+        if stay[i] then
+          moved = moved with [p.rec.at: size]
+          size += p.rec.end - p.rec.at
+      var data = List.repeat(0.toU8, size)
+      for (i, p) in parts.indexed
+        if not stay[i] then continue
+        let to = moved.get(p.rec.at) orelse 0
+        var b = p.rec.at
+        while b < p.rec.end
+          data[to + b - p.rec.at] = s.data[b]
+          b += 1
+        if p.isEntry then
+          let c = moved.get(p.rec.cie) orelse 0
+          set(!data, to + 4, to + 4 - c, 4)
+      secs[si] = s with (data: Bytes(data), size: size.wrapU64)
+      for ti in tables
+        let t = o.file.sections[ti]
+        var rows: List<U8> = []
+        var k = 0
+        var e = 0
+        while e + 24 <= t.data.size
+          let off = num(t.data, e, 8)
+          if k >= parts.size or off < parts[k].rec.at then k = 0
+          while k < parts.size and off >= parts[k].rec.end
+            k += 1
+          if k < parts.size and stay[k] then
+            let to = (moved.get(parts[k].rec.at) orelse 0)
+              + off - parts[k].rec.at
+            put(!rows, to, 8)
+            var b = 8
+            while b < 24
+              rows .= push(t.data[e + b])
+              b += 1
+          e += 24
+        secs[ti] = t with (data: Bytes(rows), size: rows.size.wrapU64)
+      changed = true
+    if changed then
+      objs[oi] = o with (file: o.file with (sections: secs))
+    oi += 1
+
 // The number of frame entries in the bytes
 // of an `.eh_frame` section.
 fn countFdes(b: Bytes): Int =

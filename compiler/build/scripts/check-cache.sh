@@ -132,6 +132,35 @@ sed -i 's/yield(i \* i)/yield(i + 1)/' "$W/util/src/util/util.sndl"
 step "a body of util the block runs" '[1, 2, 3, 4, 5] ["left", "right"]'
 sed -i 's/right: Int/mid: Int/' "$W/util/src/util/util.sndl"
 step "a field the block reads" '[1, 2, 3, 4, 5] ["left", "mid"]'
+# a copy of a function for its types (`@specialize`) is
+# not taken for the one with a named given
+copies() {
+  cat > "$W/app/src/app/main.sndl" <<E
+// src/app/main.sndl
+given Ord<Int> as falling =
+  .less(a, b) => b < a
+
+given Eq<Int> as falling =
+  .eq(a, b) => a == b
+
+@specialize
+fn first<T>(xs: List<T>): T needs Ord<T> =
+  var m = xs[0]
+  for x in xs
+    if x < m then m = x
+  m
+
+fn main() =
+  let xs: List<$1> = [2, 3, 1]
+  print("{first(xs)}")
+E
+}
+copies Int
+step "a copy" 1
+copies "Int by falling"
+step "a copy for a named given" 3
+copies Int
+step "the first copy again" 1
 cp "$W/main.kept" "$W/app/src/app/main.sndl"
 step "for glibc" 43 "--target linux-x64-glibc"
 step "for glibc, no change" 43 "--target linux-x64-glibc"
@@ -175,6 +204,53 @@ for c in "build" "build --no-cache" run check; do
 done
 cp "$W/list.kept" "$L"
 step "the error in core gone" 43
+# the order of the modules is the same whatever another
+# program left in the cache: acme/mid reaches `left` and
+# `right`, and the other program loads `right` first
+for p in left right mid one other; do
+  mkdir -p "$W/$p/src/$p"
+  kind=library
+  case $p in one|other) kind=app ;; esac
+  printf '[package]\nname = "acme/%s"\nversion = "0.1.0"\nkind = "%s"\n' \
+    $p $kind > "$W/$p/package.toml"
+done
+for p in left right mid; do
+  printf 'exports = ["%s"]\n' $p >> "$W/$p/package.toml"
+done
+for p in left right; do
+  printf '// src/%s/%s.sndl\npub fn size(): Int = 21\n' $p $p \
+    > "$W/$p/src/$p/$p.sndl"
+done
+for p in mid one other; do
+  printf '\n[dependencies]\n"acme/left" = { path = "../left" }\n"acme/right" = { path = "../right" }\n' \
+    >> "$W/$p/package.toml"
+done
+for p in one other; do
+  printf '"acme/mid" = { path = "../mid" }\n' >> "$W/$p/package.toml"
+done
+cat > "$W/mid/src/mid/mid.sndl" <<'E'
+// src/mid/mid.sndl
+import acme/left
+import acme/right
+
+pub fn both(): Int = left.size() + right.size()
+E
+printf '// src/one/main.sndl\nimport acme/mid\n\nfn main() = print(mid.both())\n' \
+  > "$W/one/src/one/main.sndl"
+printf '// src/other/main.sndl\nimport acme/right\nimport acme/mid\n\nfn main() = print(mid.both())\n' \
+  > "$W/other/src/other/main.sndl"
+cd "$W/other"
+"$SNDL" build -o "$W/other.out" > /dev/null 2>&1
+cd "$W/one"
+"$SNDL" build -o "$W/cached" > /dev/null 2>&1
+"$SNDL" build --no-cache -o "$W/fresh" > /dev/null 2>&1
+if cmp "$W/cached" "$W/fresh"; then
+  echo "after another program: same bytes"
+else
+  echo "after another program: DIFFERENT bytes"
+  fails=$((fails + 1))
+fi
+cd "$ROOT"
 # pruning: the cache is summed at most once an
 # hour, so the mark of the last sum goes first
 rm -f "$W/cache/pruned"

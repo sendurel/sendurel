@@ -154,8 +154,12 @@ pub fn resolveTy(bx: BX, ev: !Env, t: Type, ofC: Bool = false): Ty =
   var db = bx.db
   db.diags = []
   db.inCFn = ofC
+  db.simdTypes = []
   let from = db.byUses.size
   let r = ty(!db, RC(ev.fi, ev.tvs), t)
+  for (_, at, v) in db.simdTypes
+    let why = simdMisfit(db, v)
+    if why != "" then bmsg(!ev, at, "B160", why)
   for d in db.diags
     ev.msgs .= push(d)
   // R26 at once: the tables are built
@@ -603,12 +607,22 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
       // is taken from, with no mark
       if not a.written and storeSlice(ev, pt) then
         if headOfTy(ev, pt) is YSlice(pi, _) then pw = YSlice(pi, false)
-        if storable(bx, ev, c) then
+        if storesList(bx, ev, c) then
+          nodes = nodes with [i: Some(listStore(bx, !ev, a.e, c, a.at))]
+        else if storable(bx, ev, c) then
           if not rootIsSlice(ev, a.e) then uChange(!ev, a.e, mark: true)
         else
           bmsg(!ev, a.at, "B61", "{q(sig.name)} stores through the slice "
             + "before the dot, and this one only reads")
-      fitTo(bx, !ev, c.ty, pw, a.at)
+      // `!xs` of a list, read before the function was found
+      var ct = c.ty
+      if a.written and storeSlice(ev, pt) then
+        if (c.kind, a.e.kind) is (KOp("!", [x]), EUnary(_, e)) then
+          if storesList(bx, ev, x) then
+            let s = listStore(bx, !ev, e, x, a.at, noted: true)
+            nodes = nodes with [i: Some(s)]
+            ct = s.ty
+      fitTo(bx, !ev, ct, pw, a.at)
       if ownedOf(bx, ev, pw) is Some(_) then
         nodes = nodes with [i: Some(ownPlain(bx, ev, c, pw))]
     else
@@ -629,6 +643,9 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
     // a lend or a move into the call
     if readsOnly(bx, ev, sig, ps[k].ty) then uKeep(!ev, a.e, 1)
     else uArg(!ev, ps[k].ty, a.e, sig.name)
+    let reads = isBorrowTy(ps[k].ty) or readsOnly(bx, ev, sig, ps[k].ty)
+    if reads and nodes[i] is Some(c) then
+      uOnlyLent(bx, !ev, c)
     uEs .= push(a.e)
     uPts .= push(ps[k].ty)
     // what an in-out parameter stores comes back
@@ -656,7 +673,7 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
       cEs .= push(a.e)
       cPts .= push(ps[target[i]].ty)
       cNodes .= push(nodes[i])
-  uCall(!ev, cEs, cPts, sig.name, r,
+  uCall(bx, !ev, cEs, cPts, sig.name, r,
     mark: if sig.entry >= 0 and bx.db.entries[sig.entry].annots.has("builtin")
       then "builtin" else "", cs: cNodes)
   if want is Checked(w) then
@@ -665,7 +682,7 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
     let later = headOfTy(ev, w) is YVar(_, _) and (holdsRest(inst.result)
       or sig.kind == 3 and restOf(bx, inst.result))
     if not later then
-      let _ = tryUnify(bx, !ev, inst.result, w)
+      let _ = tryUnify(bx, !ev, inst.result, lentWant(bx, ev, inst.result, w))
   settleVals(bx, !ev, pends, at, false)
   var done: List<Bool> = []
   var early: List<CGiven> = []
@@ -674,6 +691,8 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
     early .= push(CGiven(n, -1, ""))
   for (i, n) in inst.needs.indexed
     if fixesAfter(ev, n) then defaultBefore(bx, !ev, n)
+    // a given over a rest waits for what fills the rest
+    if not setRests(zonk(ev, n)).isEmpty then continue
     let g = solveGoal(bx, !ev, n, at, false, 0)
     if g.how != "" and g.how != "?" then
       if g.given >= 0 then takeAfter(bx, !ev, n, g.given, g.tys)
@@ -714,11 +733,16 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
     // what the argument can leave by: a lambda's
     // exits, or a function's
     if isLambdaExpr(a.e) then
+      // and the given `Effect<..R>` of the callee is
+      // made from what the function needs
+      let overSet = inst.needs.any(n => not setRests(zonk(ev, n)).isEmpty)
       let carries = not restsWithin(bx.db, sig.result).isEmpty
-        or sig.kind == 3 and restOf(bx, sig.result)
+        or sig.kind == 3 and restOf(bx, sig.result) or overSet
       let needs = if ev.xr.lastLam >= 0 and carries
         then needsOfFrame(bx, ev, ev.xr.lastLam) else []
-      argRows .= push((k, YRow(ev.capExits.drop(cmark), needs, [])))
+      let passed = if ev.xr.lastLam >= 0 and overSet
+        then restsOfFrame(bx, ev, ev.xr.lastLam) else []
+      argRows .= push((k, YRow(ev.capExits.drop(cmark), needs, passed)))
     else
       let id = namedFn(bx, nodes[i])
       if id >= 0 then
@@ -751,6 +775,7 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
   settleVals(bx, !ev, pends, at, true)
   // an unmarked type variable takes a plain type
   uPlainVars(bx, !ev, sig, inst, at)
+  simdCall(bx, !ev, sig, inst, at)
   checkVals(bx, !ev, sig, inst, at)
   // a size left open by an argument that was
   // refused says nothing more
@@ -802,11 +827,20 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
         if id >= inst.mark and numericOf(ev, slotTy(id)) == 0 then
           let _ = unifyB(bx, !ev, slotTy(id), YHole)
   var givens: List<CGiven> = []
+  // a given over a rest of the callee, `Effect<..R>`,
+  // is chosen when the arguments have filled the rest
+  let ownRests: List<Str> = if sig.entry < 0 then []
+    else bx.db.entries[sig.entry].tvars.filter(v => v.rest).map(v => v.name)
+  var lateSets: List<Int> = []
   for (i, n) in inst.needs.indexed
     if done[i] then
       givens .= push(early[i])
       continue
     if reported then continue
+    if setRests(zonk(ev, n)).any(r => ownRests.has(r)) then
+      lateSets .= push(givens.size)
+      givens .= push(CGiven(zonk(ev, n), -1, ""))
+      continue
     givens .= push(solveGoal(bx, !ev, n, at, true, 0))
   if not reported then idleNames(bx, !ev, sig, inst, givens, at)
   var dgivens: List<CDefault> = []
@@ -835,6 +869,10 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
   // fill: in its result, and at the call when its
   // own row has them
   let fills = restFills(bx, ev, sig, target, nodes, argRows)
+  let setFills = withRests(bx, ev, sig, fills, argRows)
+  for i in lateSets
+    givens = givens with [i: solveGoal(bx, !ev, fillRests(givens[i].goal,
+      setFills), at, true, 0)]
   var fillOut: List<YExit> = []
   if not fills.isEmpty and sig.entry >= 0 then
     let er = bx.db.entries[sig.entry].row
@@ -880,6 +918,24 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
   if not (needRow.exits.isEmpty and nNeeds.isEmpty) then
     xUse(!ev, XUse(5, 0, at, -1, exits: needRow.exits, needs: nNeeds,
       name: "given"))
+  // `c.pass()` makes the call again, so it needs the
+  // effect of `c`. The checker's own line for a
+  // clause `call` passes only to a clause of the
+  // same `handle`.
+  if isPass(bx, sig) then
+    var own = false
+    if not nodes.isEmpty and nodes[0] is Some(first) then
+      match first.kind
+        KLocal(n) => own = n == "$call"
+        _ => ()
+    var again = needsNow(bx, ev, inst.needs)
+    // a call of a set: its effects, and its rests
+    for n in inst.needs
+      if effectsOfSet(zonk(ev, n)) is Some((es, rs)) then
+        again = again + es.filter(e => effectNeed(bx.db, e))
+        if not own then xPassRest(bx, !ev, rs, at)
+    if not own and not again.isEmpty then
+      xUse(!ev, XUse(5, 0, at, -1, needs: again, name: "pass"))
   let carry = xCarried(bx, sig, xargs)
   ev.xr.carry = -1
   if carry is Some(xa) then
@@ -914,7 +970,7 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
   for d in dgivens
     own -= d.givens.size
   var result = if fills.isEmpty then inst.result
-    else fillRests(zonk(ev, inst.result), fills)
+    else fillRests(fillSets(zonk(ev, inst.result), setFills), fills)
   // `Task(f)`: the value of a case carries what its
   // fields brought
   if sig.kind == 3 and not fills.isEmpty then
@@ -941,9 +997,33 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
     let h = headOfTy(ev, result)
     if h is YBorrow(_) or h is YSlice(_, _) then
       uGives(bx, !ev, given, cEs, cPts, sig.name + "(..)", r)
-  CExpr(r, result, KCall(None, args, places), ref: sig.entry,
+  // B143: a set of effects for a type variable of a
+  // function that is not core's
+  if sig.entry >= 0 and bx.db.entries[sig.entry].module != 0 then
+    for (i, s) in inst.slots.indexed
+      if effectsOfSet(zonk(ev, s)) is None then continue
+      bmsg(!ev, at, "B143", "{q(slotName(sig, i))} of {q(sig.name)} stands "
+        + "for one effect, and the call is of a set of effects: a function "
+        + "over a set writes a rest, as in `Call<..R>`")
+      break
+  CExpr(r, result, KCall(None, args, places),
+    ref: forSet(bx, ev, sig.entry, inst.slots),
     tys: inst.slots, givens: givens.take(own), defaults: dgivens,
     exits: YRow(callExits, [], rests))
+
+// `c.text` and `c.pass()` of a call of a set of
+// effects, `Call<..R>`: the functions of core that
+// ask the call itself, which knows its effect.
+fn forSet(bx: BX, ev: Env, entry: Int, tys: List<Ty>): Int =
+  if entry < 0 or tys.isEmpty then return entry
+  let e = bx.db.entries[entry]
+  if e.module != 0 or e.what != WFn then return entry
+  if e.name != "text" and e.name != "pass" then return entry
+  if not (e.builtin or e.annots.has("builtin")) then return entry
+  if effectsOfSet(zonk(ev, tys[0])) is None then return entry
+  let other = coreNamed(bx, if e.name == "text" then "setText"
+    else "setPass", WFn)
+  if other < 0 then entry else other
 
 /// Whether the parameters of an entry are checked
 /// against their conditions at its call: those of an
@@ -1058,8 +1138,9 @@ fn restFills(bx: BX, ev: Env, sig: Sig, target: List<Int>,
               if mine.any(y => y.name == x.name) then continue
               let t = if x.ty is Some(u) then Some(zonk(ev, u)) else None
               mine .= push(YExit(x.name, t))
-            let more = arow.needs.filter(n => isEffectTy(bx.db, n)
-              and not prow.needs.any(m => effectRef(m) == effectRef(n)))
+            let named = needsNow(bx, ev, prow.needs)
+            let more = needsNow(bx, ev, arow.needs).filter(n =>
+              not named.any(m => sameNeed(m, n)))
             out .= push((v.name, YRow(mine, more, [])))
         None =>
           if i >= nodes.size then continue
@@ -1075,6 +1156,14 @@ fn restFills(bx: BX, ev: Env, sig: Sig, target: List<Int>,
 // the parameter does not name itself. None where
 // neither names `v` or the value leaves it open.
 fn restIn(bx: BX, param: Ty, value: Ty, v: Str): Option<YRow> =
+  // `Call<..R>` takes the set of the call it is given
+  if effectsOfSet(param) is Some((pes, prs)) then
+    if not prs.has(v) then return None
+    if effectsOfSet(value) is Some((ves, vrs)) then
+      let named = pes.map(effectRef)
+      return Some(YRow([], ves.filter(n => not named.has(effectRef(n))),
+        vrs, needRests: vrs))
+    return None
   match (expand(bx.db, stripMarks(param)), expand(bx.db, stripMarks(value)))
     (YNamed(_, ps, _, prow), YNamed(_, vs, _, vrow)) =>
       if prow.rests.has(v) then
@@ -1127,12 +1216,51 @@ fn fillRow(row: YRow, fills: List<(Str, YRow)>): YRow =
         for x in by.exits
           if not exits.any(y => y.name == x.name) then exits .= push(x)
         for d in by.needs
-          if not needs.any(y => effectRef(y) == effectRef(d)) then
+          if not needs.any(y => sameNeed(y, d)) then
             needs .= push(d)
     if not found then rests .= push(v)
+  // a rest that stands for a rest of the caller, in a
+  // set of effects
+  var needRests = row.needRests.filter(v =>
+    not fills.any(p => p.0 == v))
+  for v in row.rests
+    for (n, by) in fills
+      if n != v then continue
+      for r in by.rests
+        if not rests.has(r) then rests .= push(r)
+        if by.needRests.has(r) and not needRests.has(r) then
+          needRests .= push(r)
   YRow(exits, needs, rests,
-    row.exitRests.filter(v => not fills.any(p => p.0 == v)),
-    row.needRests.filter(v => not fills.any(p => p.0 == v)))
+    row.exitRests.filter(v => not fills.any(p => p.0 == v)), needRests)
+
+// The fills with the rests of the caller that a
+// function given for a rest passes on, for a set of
+// effects: `traced(body)` fills `..R` with the `..Q`
+// of `body`.
+fn withRests(bx: BX, ev: Env, sig: Sig, fills: List<(Str, YRow)>,
+             argRows: List<(Int, YRow)>): List<(Str, YRow)> =
+  var out: List<(Str, YRow)> = []
+  for (v, by) in fills
+    var rests = by.rests
+    for (k, arow) in argRows
+      if k < 0 or k >= sig.params.size then continue
+      let pt = stripMarks(unInOut(sig.params[k].ty))
+      if fnRowOf(bx, ev, pt) is Some((prow, _)) then
+        if not prow.rests.has(v) then continue
+        for r in realRests(arow)
+          if not prow.rests.has(r) and not rests.has(r) then
+            rests .= push(r)
+    out .= push((v, by with (rests: rests, needRests: rests)))
+  out
+
+// A type with the rests of its sets of effects filled.
+fn fillSets(t: Ty, fills: List<(Str, YRow)>): Ty =
+  if effectsOfSet(t) is Some(_) then return fillRests(t, fills)
+  match t
+    YNamed(ref, args, arrow, row) =>
+      YNamed(ref, args.map(a => fillSets(a, fills)), arrow, row)
+    YTuple(items) => YTuple(items.map(a => fillSets(a, fills)))
+    _ => t
 
 fn slotId0(s: Ty, ev: Env): Int =
   match headOfTy(ev, s)
@@ -1331,7 +1459,7 @@ pub fn callValue(bx: BX, ev: !Env, callee: CExpr, cargs: List<CArg>,
           uArg(!ev, p, a.e, "the function value")
         else if a.pre is None then args .= push(exprB(bx, !ev, a.e, Found))
       uLentTwice(bx, !ev, uEs, uPs, "the function value")
-      uCall(!ev, uEs, uPs, "the function value", r, by: local)
+      uCall(bx, !ev, uEs, uPs, "the function value", r, by: local)
       ev.lastNeeds = row.needs
       if local is Some(l) then ev.lastNeeds = row.needs + l.needs
       yieldsOfNeeds(bx, !ev, row.needs)
@@ -1746,6 +1874,9 @@ fn resumeAsFn(bx: BX, ev: Env, rt: Ty, want: Want): Option<Ty> =
 
 /// A type the file sees by name, or -1.
 pub fn typeNamed(bx: BX, ev: Env, name: Str): Int =
+  // a type that the checker itself names
+  let hidden = entryNamed(name, "$e")
+  if hidden >= 0 then return hidden
   let own = (bx.db.types.get(ev.mod) orelse [:]).get(name) orelse []
   if not own.isEmpty then return own[0]
   let sc = bx.db.scopes.get(ev.fi) orelse FileScope([:], [:], [:], [:],

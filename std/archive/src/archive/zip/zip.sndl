@@ -15,7 +15,8 @@ import std/compress {
   CompressError, Level, Method,
   defaultLevel }
 import std/compress.flate as flate
-import std/crypto { crc32 }
+import std/crypto { Entropy, crc32, secret }
+import std/crypto.cipher { winzipOpen, winzipSeal }
 import std/fs
 import std/fs { File, FileKind, Fs, Path }
 import std/io
@@ -97,8 +98,17 @@ pub resource codata Archive =
 data Record = (
   entry: Entry, flags: Int, method: Int,
   crc: Int, packed: Int, offset: Int,
-  rawName: Int)
+  rawName: Int, lock: Lock)
 
+// how an entry is encrypted with AES: the
+// version of the format, 1 or 2, and the
+// strength, 1 to 3 for a key of 128, 192 or
+// 256 bits. Both are 0 where it is not.
+data Lock = (version: Int, strength: Int)
+
+let unlockedEntry = Lock(0, 0)
+let aesMethod = 99
+let aesExtra = 0x9901
 let localMark = 0x04034B50
 let sizesMark = 0x08074B50
 let centralMark = 0x02014B50
@@ -113,9 +123,12 @@ let locatorMark = 0x07064B50
 ///   may unpack, beside stored entries.
 /// @param(limits) How much it may hold.
 /// @param(password) The password of the
-///   entries that are encrypted, by the old
-///   way of zip (ZipCrypto).
-/// @returns The archive, a resource.
+///   entries that are encrypted, with AES or
+///   by the old way of zip (ZipCrypto).
+/// @returns The archive, a resource. Of a
+///   split archive `p` names the last part,
+///   `name.zip`, and the others stand beside
+///   it as `name.z01` and on.
 /// @exit(io) The file cannot be read.
 /// @exit(bad) It is no zip archive, it is
 ///   broken, or it is above a limit.
@@ -132,23 +145,26 @@ pub fn open(p: Path,
   // its provider
   let outer = Fs
   use f = fs.open(p)
-  let size = f.size()
+  let parts = partsOf(p, &f)
   let (records, _, _) = listOf(
-    (at, n) => f.readAt(at, n), size, limits,
-    methods)
+    (at, n) => chunk(outer, &f, parts, at, n),
+    parts.size, limits, methods, parts.starts,
+    password)
   let byName = nameIndex(records)
   .entries() => records.map(.entry)
   .read(name) =>
     let i = byName.get(name) orelse exit missing
-    bytesOf((at, n) => f.readAt(at, n),
+    bytesOf(
+      (at, n) => chunk(outer, &f, parts, at, n),
       records[i], methods, limits, password)
   .open(name) =>
     let i = byName.get(name) orelse exit missing
-    streamOf((at, n) => partOfFile(outer, p, at, n),
+    streamOf(
+      (at, n) => partOfFile(outer, parts, at, n),
       records[i], methods, password)
   .fs() =>
     readOnlyFs(records.map(r => item(r.entry)), name =>
-      fromFile(outer, p, name, byName,
+      fromFile(outer, parts, name, byName,
         records, methods, limits, password))
   .limits() => limits
   .close() => f.close()
@@ -179,11 +195,12 @@ pub fn openFs(p: Path,
     | io: IoError
     | bad: ArchiveError
     needs Fs =
+  let outer = Fs
   use f = fs.open(p)
-  let size = f.size()
+  let parts = partsOf(p, &f)
   let (records, _, _) = listOf(
-    (at, n) => f.readAt(at, n), size, limits,
-    methods)
+    (at, n) => chunk(outer, &f, parts, at, n),
+    parts.size, limits, methods, parts.starts)
   let byKey = keyIndex(records)
   let inner = readOnlyFs(
     records.map(r => item(r.entry)), noBytes)
@@ -194,18 +211,19 @@ pub fn openFs(p: Path,
     let i = byKey.get(k)
       orelse exit io(NotFound)
     let data = bytesOf(
-      (at, n) => f.readAt(at, n),
+      (at, n) => chunk(outer, &f, parts, at, n),
       records[i], methods, limits, b"")
       on bad(e) => exit io(
         IoError.Invalid(archive.text(e)))
     bytesFile(data)
-  .create(q) => inner.create(q)
-  .createNew(q) => inner.createNew(q)
-  .append(q) => inner.append(q)
+  .create(q, m) => inner.create(q, m)
+  .createNew(q, m) => inner.createNew(q, m)
+  .append(q, m) => inner.append(q, m)
+  .modify(q) => inner.modify(q)
   .exists(q) => inner.exists(q)
   .info(q) => inner.info(q)
   .list(d) => inner.list(d)
-  .makeDir(d) => inner.makeDir(d)
+  .makeDir(d, m) => inner.makeDir(d, m)
   .remove(q) => inner.remove(q)
   .rename(from, to) => inner.rename(from, to)
   .workDir() => inner.workDir()
@@ -226,6 +244,8 @@ pub fn openFs(p: Path,
     inner.makeHardLink(file, at)
   .readLink(q) => inner.readLink(q)
   .linkInfo(q) => inner.linkInfo(q)
+  .setModified(q, time) =>
+    inner.setModified(q, time)
 
 // the provider that lists the entries never
 // reads one
@@ -261,7 +281,7 @@ pub fn read(data: Bytes,
     : Archive | bad: ArchiveError =
   let (records, _, _) = listOf(
     (at, n) => part(data, at, n), data.size,
-    limits, methods)
+    limits, methods, [], password)
   let byName = nameIndex(records)
   .entries() => records.map(.entry)
   .read(name) =>
@@ -371,16 +391,93 @@ fn writeFile(target: Path, r: &Reader)
 // up to n bytes of a file at an offset; the
 // file is opened in the file system the
 // archive is in
-fn partOfFile(outer: Fs, p: Path, at: Int,
+fn partOfFile(outer: Fs, parts: Parts, at: Int,
               n: Int): Bytes | io: IoError =
   with Fs = outer
-  use g = fs.open(p)
-  g.readAt(at, n)
+  use g = fs.open(parts.paths[0])
+  chunk(outer, &g, parts, at, n)
+
+// The files of an archive: one, or the parts of
+// a split archive in their order. `starts` is
+// where each part begins in the whole, and is
+// empty for one file.
+data Parts = (paths: List<Path>,
+              starts: List<Int>, size: Int)
+
+// The parts of the archive whose last part is
+// `p`, as its end record counts them. What is
+// no end record is left to [listOf].
+fn partsOf(p: Path, f: &File): Parts
+    | io: IoError
+    | bad: ArchiveError
+    needs Fs =
+  let size = f.size()
+  let span = if size > 65557 then 65557 else size
+  let tail = f.readAt(size - span, span)
+  var disk = 0
+  var at = tail.size - 22
+  while at >= 0
+    if le32(tail, at) == endMark
+        and at + 22 + le16(tail, at + 20)
+        <= tail.size then
+      disk = le16(tail, at + 4)
+      // zip64: the number is in its own record
+      if disk == 0xFFFF and at >= 20
+          and le32(tail, at - 20) == locatorMark then
+        disk = le32(tail, at - 20 + 16) - 1
+      break
+    at -= 1
+  if disk <= 0 or disk == 0xFFFF then
+    return Parts([p], [], size)
+  if disk > 65534 then
+    exit bad(Corrupt("too many parts"))
+  var paths: List<Path> = []
+  var starts: List<Int> = []
+  var total = 0
+  for k in 1..disk + 1
+    let part = partPath(p, k)
+    paths .= push(part)
+    starts .= push(total)
+    total += fs.info(part).size
+  paths .= push(p)
+  starts .= push(total)
+  Parts(paths, starts, total + size)
+
+// `name.z01` beside `name.zip`, and on
+fn partPath(last: Path, k: Int): Path =
+  let digits = if k < 10 then "0{k}" else "{k}"
+  fs.withExtension(last, "z{digits}")
+
+// up to `n` bytes at a place in the whole.
+// `only` is the file of an archive in one.
+fn chunk(outer: Fs, only: &File, parts: Parts,
+         at: Int, n: Int)
+    : Bytes | io: IoError =
+  if parts.starts.size == 0 then
+    return only.readAt(at, n)
+  with Fs = outer
+  var out = b""
+  for (k, start) in parts.starts.indexed
+    let stop =
+      if k + 1 < parts.starts.size
+          then parts.starts[k + 1]
+      else parts.size
+    let from = at + out.size
+    if out.size >= n or from < start
+        or from >= stop then
+      continue
+    let room = stop - from
+    let want =
+      if n - out.size < room then n - out.size
+      else room
+    use g = fs.open(parts.paths[k])
+    out = out + g.readAt(from - start, want)
+  out
 
 // the bytes of an entry for the provider of
 // an archive in a file: the file is opened
 // again, in the file system the archive is in
-fn fromFile(outer: Fs, p: Path, name: Str,
+fn fromFile(outer: Fs, parts: Parts, name: Str,
             byName: Map<Str, Int>,
             records: List<Record>,
             methods: List<Method>, limits: Limits,
@@ -389,8 +486,8 @@ fn fromFile(outer: Fs, p: Path, name: Str,
   let i = byName.get(name)
     orelse exit io(NotFound)
   with Fs = outer
-  use g = fs.open(p)
-  bytesOf((at, n) => g.readAt(at, n),
+  use g = fs.open(parts.paths[0])
+  bytesOf((at, n) => chunk(outer, &g, parts, at, n),
     records[i], methods, limits, password)
     on bad(e) =>
       exit io(IoError.Invalid(archive.text(e)))
@@ -434,7 +531,9 @@ fn isList(b: Bytes): Bool =
 fn listOf<..R>(
     get: (Int, Int) -> Bytes ..R,
     size: Int, limits: Limits,
-    methods: List<Method>)
+    methods: List<Method>,
+    starts: List<Int> = [],
+    password: Bytes = b"")
     : (List<Record>, Int, Int) ..R
     | bad: ArchiveError =
   // the end record is the last thing in the
@@ -458,9 +557,11 @@ fn listOf<..R>(
   // how far the archive starts into the file:
   // its own numbers count from there
   var shift = 0
-  if le16(tail, at + 4) != 0
+  let split = starts.size > 0
+  if not split and le16(tail, at + 4) != 0
       and le16(tail, at + 4) != 0xFFFF then
     exit bad(Unsupported("an archive in several parts"))
+  var listDisk = le16(tail, at + 6)
   let endAt = size - span + at
   if count == 0xFFFF or listSize == 0xFFFFFFFF
       or listAt == 0xFFFFFFFF then
@@ -472,6 +573,9 @@ fn listOf<..R>(
     if loc.size == 20
         and le32(loc, 0) == locatorMark then
       var bigAt = le64(loc, 8)
+      if split then
+        bigAt = placed(
+          starts, size, le32(loc, 4), bigAt)
       var big =
         if bigAt < 0 or bigAt > endAt then b""
         else get(bigAt, 56)
@@ -489,6 +593,9 @@ fn listOf<..R>(
       count = le64(big, 32)
       listSize = le64(big, 40)
       listAt = le64(big, 48)
+      listDisk = le32(big, 20)
+  if split then
+    listAt = placed(starts, size, listDisk, listAt)
   if count < 0 or count > limits.entries then
     exit bad(TooLarge(limits.entries))
   // compared this way round, a number near
@@ -501,7 +608,7 @@ fn listOf<..R>(
   // a list that is not where it is said to be
   // is just before the end record, and what
   // was put before the archive moved it
-  if shift == 0 and count > 0
+  if not split and shift == 0 and count > 0
       and listAt + listSize < endAt
       and not isList(get(listAt, 4))
       and isList(get(endAt - listSize, 4)) then
@@ -529,6 +636,9 @@ fn listOf<..R>(
     var packed = le32(list, p + 20)
     var full = le32(list, p + 24)
     var offset = le32(list, p + 42)
+    var disk = le16(list, p + 34)
+    var method = le16(list, p + 10)
+    var lock = unlockedEntry
     // zip64: the numbers that did not fit
     // follow in an extra field, in this
     // order
@@ -552,7 +662,25 @@ fn listOf<..R>(
         if offset == 0xFFFFFFFF
             and q + 8 <= x + 4 + n then
           offset = le64(list, q)
+          q += 8
+        if disk == 0xFFFF
+            and q + 4 <= x + 4 + n then
+          disk = le32(list, q)
+      if id == aesExtra and method == aesMethod
+          then
+        if n < 7 then
+          exit bad(Corrupt("a broken extra field"))
+        lock = Lock(le16(list, x + 4),
+          list[x + 8].toInt)
+        if lock.version < 1 or lock.version > 2
+            or lock.strength < 1
+            or lock.strength > 3 then
+          exit bad(Unsupported(
+            "an entry that is encrypted in a new way"))
+        method = le16(list, x + 9)
       x += 4 + n
+    if split and offset >= 0 then
+      offset = placed(starts, size, disk, offset)
     if full < 0 or packed < 0 or offset < 0
         or offset > listAt - shift or packed > listAt
         or offset + shift + 30 + nameSize + packed
@@ -583,12 +711,12 @@ fn listOf<..R>(
       kind, full, unix & 0o7777,
       dosTime(le16(list, p + 14),
         le16(list, p + 12)),
-      le16(list, p + 10), packed,
+      method, packed,
       le32(list, p + 16).toU32)
     records = records + [Record(
       entry, le16(list, p + 8),
-      le16(list, p + 10), le32(list, p + 16),
-      packed, offset, nameSize)]
+      method, le32(list, p + 16),
+      packed, offset, nameSize, lock)]
     p = next
   // a list that goes on would be read short,
   // and other tools would see more files
@@ -607,15 +735,32 @@ fn listOf<..R>(
   // the target of a link is its bytes
   var out: List<Record> = []
   for r in records
+    // with no password an encrypted link has
+    // no target
+    let shut = r.flags & 1 != 0
+      and password.size == 0
     if r.entry.kind is Link(_) and r.entry.size <= 4096
-        then
+        and not shut then
       let target =
-        bytesOf(get, r, methods, limits, b"")
+        bytesOf(get, r, methods, limits, password)
       let t = target.decode orelse target.decodeLossy
       out = out + [r with (entry:
         r.entry with (kind: Link(t)))]
     else out = out + [r]
   (out, listAt, listSize)
+
+// a place in a part as a place in the whole,
+// which has `size` bytes
+fn placed(starts: List<Int>, size: Int,
+          disk: Int, at: Int): Int
+    | bad: ArchiveError =
+  if disk < 0 or disk >= starts.size then
+    exit bad(Corrupt("a part that is not there"))
+  // compared this way round, a number near the
+  // largest is no overflow
+  if at < 0 or at > size - starts[disk] then
+    exit bad(Corrupt("a place that is not inside its part"))
+  starts[disk] + at
 
 // the time of an entry: a date and a time of
 // day with no zone, read as UTC
@@ -662,7 +807,9 @@ fn bytesOf<..R>(
   var packed = get(dataAt, r.packed)
   if packed.size != r.packed then
     exit bad(Corrupt("an entry that ends before its size"))
-  if r.flags & 1 != 0 then
+  if r.lock.strength > 0 then
+    packed = opened(r, packed, password)
+  else if r.flags & 1 != 0 then
     let (keys, rest) = unlocked(
       packed.take(12), head, r, password)
     let (_, clear) =
@@ -684,7 +831,10 @@ fn bytesOf<..R>(
       exit bad(Corrupt(compress.text(e)))
   if data.size != r.entry.size then
     exit bad(Corrupt("an entry smaller than its size"))
-  if crc32(data).toInt != r.crc then
+  // the second version of AES keeps no CRC,
+  // and its own check has passed
+  if r.lock.version != 2
+      and crc32(data).toInt != r.crc then
     exit bad(Checksum)
   data
 
@@ -709,7 +859,12 @@ fn streamOf(
       methods.find(m => m.id == r.method)
         orelse exit bad(Unsupported("packing method {r.method}"))
   var bytes = packedReader(get, dataAt, r.packed)
-  if r.flags & 1 != 0 then
+  // AES is checked as a whole, so its bytes
+  // are read and held first
+  if r.lock.strength > 0 then
+    bytes = io.reader(
+      opened(r, get(dataAt, r.packed), password))
+  else if r.flags & 1 != 0 then
     let start = get(dataAt, 12)
     let (keys, rest) =
       unlocked(start, head, r, password)
@@ -732,7 +887,8 @@ fn streamOf(
         ended = true
         if total != r.entry.size then
           broken = "an entry smaller than its size"
-        else if check.toInt != r.crc then
+        else if r.lock.version != 2
+            and check.toInt != r.crc then
           broken = archive.text(ArchiveError.Checksum)
         if broken != "" then
           exit io(IoError.Invalid(broken))
@@ -797,9 +953,9 @@ fn decrypted(start: Keys, data: Bytes)
 fn unlocked(start: Bytes, head: Bytes,
             r: Record, password: Bytes)
     : (Keys, Int) | bad: ArchiveError =
-  if r.method == 99 then
-    exit bad(Unsupported(
-      "an entry that is encrypted with AES"))
+  if r.method == aesMethod then
+    exit bad(Corrupt(
+      "an entry with AES and no extra field"))
   if password.size == 0 then
     exit bad(Unsupported(
       "an entry that is encrypted"))
@@ -820,6 +976,21 @@ fn unlocked(start: Bytes, head: Bytes,
   if clear[11].toInt != want then
     exit bad(Corrupt("the password is wrong"))
   (after, 12)
+
+// the packed bytes of an entry with AES
+fn opened(r: Record, packed: Bytes,
+          password: Bytes)
+    : Bytes | bad: ArchiveError =
+  if password.size == 0 then
+    exit bad(Unsupported(
+      "an entry that is encrypted"))
+  let key = secret(password)
+  winzipOpen(&key, packed,
+    64 + 64 * r.lock.strength)
+    on wrongPassword =>
+      exit bad(Corrupt("the password is wrong"))
+    on forged =>
+      exit bad(ArchiveError.Checksum)
 
 fn decrypting(src: Reader, start: Keys)
     : Reader =
@@ -885,23 +1056,42 @@ data Written = (
   name: Bytes, flags: Int,
   method: Int, date: Int,
   time: Int, crc: Int, packed: Int,
-  size: Int, offset: Int, attrs: Int)
+  size: Int, offset: Int, attrs: Int,
+  lock: Lock = Lock(0, 0))
+
+// the method an entry is listed with: with AES
+// the way it is packed is in the extra field
+fn listedMethod(w: Written): Int =
+  if w.lock.strength > 0 then aesMethod
+  else w.method
+
+fn lockField(out: !List<U8>, w: Written) =
+  if w.lock.strength == 0 then return
+  putLe(!out, aesExtra, 2)
+  putLe(!out, 7, 2)
+  putLe(!out, w.lock.version, 2)
+  putLe(!out, 0x4541, 2)
+  putLe(!out, w.lock.strength, 1)
+  putLe(!out, w.method, 2)
 
 // what stands before the bytes of an entry
 fn headOf(w: Written): Bytes =
   var head: List<U8> = []
   putLe(!head, localMark, 4)
-  putLe(!head, 20, 2)
+  let locked = w.lock.strength > 0
+  putLe(!head, if locked then 51 else 20, 2)
   putLe(!head, w.flags, 2)  // names are UTF-8
-  putLe(!head, w.method, 2)
+  putLe(!head, listedMethod(w), 2)
   putLe(!head, w.time, 2)
   putLe(!head, w.date, 2)
   putLe(!head, w.crc, 4)
   putLe(!head, w.packed, 4)
   putLe(!head, w.size, 4)
   putLe(!head, w.name.size, 2)
-  putLe(!head, 0, 2)
-  Bytes(head) + w.name
+  putLe(!head, if locked then 11 else 0, 2)
+  var extra: List<U8> = []
+  lockField(!extra, w)
+  Bytes(head) + w.name + Bytes(extra)
 
 // a writer that adds what it is given to a
 // cell
@@ -921,15 +1111,52 @@ pub fn writer(to: Writer,
               level: Level = defaultLevel,
               method: Method = flate.method)
     : ZipWriter =
-  writerAfter(to, level, method, 0, [])
+  writerAfter(to, level, method, 0, [], d => d,
+    unlockedEntry, 0, Shared(1))
+
+/// A writer of a zip archive whose files are
+/// encrypted with AES-256, in the form of
+/// WinZip (AE-2). 7-Zip and WinZip read it;
+/// the Explorer of Windows does not. Names,
+/// sizes and times are not hidden. A file
+/// that `start` began is held in memory until
+/// it ends.
+///
+/// @param(to) Where the archive goes.
+/// @param(password) The password, as bytes.
+///   An empty one is a `bug`.
+/// @param(level) How hard it packs.
+/// @param(method) How it packs an entry.
+/// @returns The writer.
+/// @needs(Entropy) Gives the salt of each
+///   entry.
+pub fn encryptedWriter(
+    to: Writer, password: Bytes,
+    level: Level = defaultLevel,
+    method: Method = flate.method)
+    : ZipWriter needs Entropy =
+  if password.size == 0 then
+    bug("encryptedWriter: the password is empty")
+  let chance = Entropy
+  fn seal(data: Bytes): Bytes =
+    with Entropy = chance
+    let key = secret(password)
+    winzipSeal(&key, data)
+  writerAfter(to, level, method, 0, [], seal,
+    Lock(2, 3), 0, Shared(1))
 
 // a writer whose archive has `before` bytes
 // and these entries already
 fn writerAfter(to: Writer, level: Level,
                method: Method, before: Int,
-               old: List<Written>)
+               old: List<Written>,
+               seal: keep (Bytes) -> Bytes,
+               lock: Lock, partSize: Int,
+               part: Shared<Int>)
     : ZipWriter =
   var at = before
+  // where each part of a split archive begins
+  var starts = [0]
   var list = old
   var ended = false
   // the file that `start` began, while it is
@@ -937,17 +1164,61 @@ fn writerAfter(to: Writer, level: Level,
   let gathered = Shared(b"")
   var packer = method.pack(into(gathered), level)
   var going = false
+  // the packed bytes of that file, held until
+  // it ends where they are encrypted
+  let held = Shared(b"")
   var now = Written(b"", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+  fn newPart() =
+    starts = starts + [at]
+    part.update(n => n + 1)
+
+  // starts a new part where a header of `size`
+  // bytes does not fit: none is cut in two
+  fn whole(size: Int) =
+    if partSize == 0 then return
+    let used = at - starts[starts.size - 1]
+    if used > 0 and used + size > partSize then
+      newPart()
+
+  // writes, and in a split archive goes on in
+  // the next part where one is full
+  fn emit(data: Bytes) | io: IoError =
+    if partSize == 0 then
+      to.write(data)
+      at += data.size
+      return
+    var done = 0
+    while done < data.size
+      let room =
+        partSize - (at - starts[starts.size - 1])
+      if room == 0 then
+        newPart()
+        continue
+      let left = data.size - done
+      let n = if left < room then left else room
+      to.write(data[done..done + n])
+      at += n
+      done += n
+
+  // the part a place of the whole is in
+  fn diskOf(place: Int): Int =
+    var k = starts.size - 1
+    while starts[k] > place
+      k -= 1
+    k
 
   // writes on what the packer gave
   fn pass() | io: IoError | bad: ArchiveError =
-    let out = gathered.value
+    var out = gathered.value
     if out.size == 0 then return
     gathered.update(b => b"")
+    if lock.strength > 0 then
+      held.update(b => b + out)
+      return
     if now.packed + out.size >= 0xFFFFFFFF then
       exit bad(ArchiveError.TooLarge(0xFFFFFFFE))
-    to.write(out)
-    at += out.size
+    emit(out)
     now = now with (packed: now.packed + out.size)
 
   // ends the file that `start` began. Its
@@ -957,13 +1228,20 @@ fn writerAfter(to: Writer, level: Level,
     packer.finish()
     pass()
     going = false
+    if lock.strength > 0 then
+      let sealed = seal(held.value)
+      held.update(b => b"")
+      if sealed.size >= 0xFFFFFFFF then
+        exit bad(ArchiveError.TooLarge(0xFFFFFFFE))
+      emit(sealed)
+      now = now with (packed: sealed.size, crc: 0)
     var tail: List<U8> = []
     putLe(!tail, sizesMark, 4)
     putLe(!tail, now.crc, 4)
     putLe(!tail, now.packed, 4)
     putLe(!tail, now.size, 4)
-    to.write(Bytes(tail))
-    at += 16
+    whole(tail.size)
+    emit(Bytes(tail))
     list = list + [now]
 
   fn put(e: Item, data: Bytes)
@@ -993,7 +1271,14 @@ fn writerAfter(to: Writer, level: Level,
       if small.size < body.size then
         packed = small
         how = method.id
-    let crc = crc32(body).toInt
+    // a directory holds nothing to hide
+    let mine = if isDir then unlockedEntry else lock
+    var crc = crc32(body).toInt
+    if mine.strength > 0 then
+      packed = seal(packed)
+      crc = 0
+      if packed.size >= 0xFFFFFFFF then
+        exit bad(ArchiveError.TooLarge(0xFFFFFFFE))
     let (date, time) = toDos(e.modified)
     let kindBits =
       if isDir then 0o040000
@@ -1006,13 +1291,18 @@ fn writerAfter(to: Writer, level: Level,
       if e.mode == 0 and not (e.kind is Link(_))
           then 0
       else kindBits | (e.mode & 0o7777)
+    // the header: 30 bytes, the name, and the
+    // field of AES
+    whole(30 + name.size
+      + (if mine.strength > 0 then 11 else 0))
     let w = Written(
-      name, 0x0800, how, date, time, crc,
+      name,
+      if mine.strength > 0 then 0x0801 else 0x0800,
+      how, date, time, crc,
       packed.size, body.size, at,
-      (unix << 16) | (if isDir then 16 else 0))
-    to.write(headOf(w))
-    to.write(packed)
-    at += 30 + name.size + packed.size
+      (unix << 16) | (if isDir then 16 else 0), mine)
+    emit(headOf(w))
+    emit(packed)
     list = list + [w]
 
   .add(name, data) =>
@@ -1026,13 +1316,14 @@ fn writerAfter(to: Writer, level: Level,
     if clean.size > 65535 then
       exit bad(Unsafe(name))
     let (date, time) = toDos(fromUnix(0))
+    whole(30 + clean.size
+      + (if lock.strength > 0 then 11 else 0))
     // bit 3: the sizes come after the bytes
-    now = Written(clean, 0x0808, method.id,
-      date, time, 0, 0, 0, at,
-      (0o100644) << 16)
-    let head = headOf(now)
-    to.write(head)
-    at += head.size
+    now = Written(clean,
+      if lock.strength > 0 then 0x0809 else 0x0808,
+      method.id, date, time, 0, 0, 0, at,
+      (0o100644) << 16, lock)
+    emit(headOf(now))
     packer = method.pack(into(gathered), level)
     going = true
   .write(data) =>
@@ -1053,61 +1344,110 @@ fn writerAfter(to: Writer, level: Level,
         exit io(IoError.Invalid(archive.text(e)))
     ended = true
     let listAt = at
+    // the list, and of a split archive the part
+    // each of its records is in
     var out: List<U8> = []
+    var disks: List<Int> = []
+    var listDisk = 0
+    var listFrom = listAt
     for w in list
-      let far = w.offset >= 0xFFFFFFFF
-      putLe(!out, centralMark, 4)
+      // in a split archive an offset counts
+      // from the start of its part
+      let disk = diskOf(w.offset)
+      let offset = w.offset - starts[disk]
+      var rec: List<U8> = []
+      let far = offset >= 0xFFFFFFFF
+      let locked = w.lock.strength > 0
+      let need =
+        if locked then 51
+        else if far then 45 else 20
+      putLe(!rec, centralMark, 4)
       // made on Unix, or, with no mode to say,
       // on DOS
       let host = if w.attrs >> 16 == 0 then 0 else 3
-      putLe(!out, (host << 8) | (if far then 45 else 20), 2)
-      putLe(!out, if far then 45 else 20, 2)
-      putLe(!out, w.flags, 2)
-      putLe(!out, w.method, 2)
-      putLe(!out, w.time, 2)
-      putLe(!out, w.date, 2)
-      putLe(!out, w.crc, 4)
-      putLe(!out, w.packed, 4)
-      putLe(!out, w.size, 4)
-      putLe(!out, w.name.size, 2)
-      putLe(!out, if far then 12 else 0, 2)
-      putLe(!out, 0, 2)
-      putLe(!out, 0, 2)
-      putLe(!out, 0, 2)
-      putLe(!out, w.attrs, 4)
-      putLe(!out, if far then 0xFFFFFFFF else w.offset, 4)
-      out = out + w.name.toList
+      putLe(!rec, (host << 8) | need, 2)
+      putLe(!rec, need, 2)
+      putLe(!rec, w.flags, 2)
+      putLe(!rec, listedMethod(w), 2)
+      putLe(!rec, w.time, 2)
+      putLe(!rec, w.date, 2)
+      putLe(!rec, w.crc, 4)
+      putLe(!rec, w.packed, 4)
+      putLe(!rec, w.size, 4)
+      putLe(!rec, w.name.size, 2)
+      putLe(!rec, (if far then 12 else 0)
+        + (if locked then 11 else 0), 2)
+      putLe(!rec, 0, 2)
+      putLe(!rec, disk, 2)
+      putLe(!rec, 0, 2)
+      putLe(!rec, w.attrs, 4)
+      putLe(!rec, if far then 0xFFFFFFFF else offset, 4)
+      rec = rec + w.name.toList
       if far then
-        putLe(!out, 1, 2)
-        putLe(!out, 8, 2)
-        putLe(!out, w.offset, 8)
-    let listSize = out.size
+        putLe(!rec, 1, 2)
+        putLe(!rec, 8, 2)
+        putLe(!rec, offset, 8)
+      lockField(!rec, w)
+      if partSize == 0 then
+        out = out + rec
+      else
+        // the last record takes the end records
+        // along: Info-ZIP refuses them alone in
+        // a part
+        let after =
+          if disks.size + 1 == list.size then 98
+          else 0
+        whole(rec.size + after)
+        if disks.size == 0 then
+          listDisk = starts.size - 1
+          listFrom = at - starts[listDisk]
+        disks = disks + [starts.size - 1]
+        emit(Bytes(rec))
+    let listSize =
+      if partSize == 0 then out.size
+      else at - listAt
     let many = list.size >= 0xFFFF
-      or listAt >= 0xFFFFFFFF
+      or listFrom >= 0xFFFFFFFF
       or listSize >= 0xFFFFFFFF
+    // the end records are whole in the last
+    // part: where they do not fit, a new one
+    // starts with them
+    whole(22 + (if many then 76 else 0))
+    let endDisk = starts.size - 1
+    var endFrom = listAt + listSize
+    // the records of the list in the last part
+    var here = list.size
+    if partSize > 0 then
+      endFrom = at - starts[endDisk]
+      here = 0
+      for d in disks
+        if d == endDisk then here += 1
+      if disks.size == 0 then
+        listDisk = endDisk
+        listFrom = endFrom
     if many then
       putLe(!out, end64Mark, 4)
       putLe(!out, 44, 8)
       putLe(!out, (3 << 8) | 45, 2)
       putLe(!out, 45, 2)
-      putLe(!out, 0, 4)
-      putLe(!out, 0, 4)
-      putLe(!out, list.size, 8)
+      putLe(!out, endDisk, 4)
+      putLe(!out, listDisk, 4)
+      putLe(!out, here, 8)
       putLe(!out, list.size, 8)
       putLe(!out, listSize, 8)
-      putLe(!out, listAt, 8)
+      putLe(!out, listFrom, 8)
       putLe(!out, locatorMark, 4)
-      putLe(!out, 0, 4)
-      putLe(!out, listAt + listSize, 8)
-      putLe(!out, 1, 4)
+      putLe(!out, endDisk, 4)
+      putLe(!out, endFrom, 8)
+      putLe(!out, endDisk + 1, 4)
     let n = if many then 0xFFFF else list.size
     putLe(!out, endMark, 4)
-    putLe(!out, 0, 2)
-    putLe(!out, 0, 2)
-    putLe(!out, n, 2)
+    putLe(!out, endDisk, 2)
+    putLe(!out, listDisk, 2)
+    putLe(!out, if many then 0xFFFF else here, 2)
     putLe(!out, n, 2)
     putLe(!out, if many then 0xFFFFFFFF else listSize, 4)
-    putLe(!out, if many then 0xFFFFFFFF else listAt, 4)
+    putLe(!out, if many then 0xFFFFFFFF else listFrom, 4)
     putLe(!out, 0, 2)
     to.write(Bytes(out))
     to.flush()
@@ -1154,12 +1494,13 @@ pub fn appending(data: Bytes, to: Writer,
       le16(list, p + 8), r.method,
       le16(list, p + 14), le16(list, p + 12),
       r.crc, r.packed, r.entry.size, r.offset,
-      if made == 3 then attrs else attrs & 255))
+      if made == 3 then attrs else attrs & 255,
+      r.lock))
     p += 46 + nameSize + le16(list, p + 30)
       + le16(list, p + 32)
   to.write(data.take(listAt))
   writerAfter(to, level, flate.method, listAt,
-    old)
+    old, d => d, unlockedEntry, 0, Shared(1))
 
 /// Packs files into a zip archive in
 /// memory.
@@ -1178,6 +1519,69 @@ pub fn pack(files: List<(Str, Bytes)>,
     z.finish()
   }
   on io(_) => bug("a writer in memory failed")
+
+// ---- split archives
+
+/// A writer of a split zip archive, the form
+/// that 7-Zip and Info-ZIP make: the parts
+/// `name.z01`, `name.z02` and on, and last
+/// `name.zip`, which [open] reads. A part has
+/// at most `partSize` bytes: a header or a
+/// record of the list is not cut in two, so a
+/// part may end a little early. `finish` names
+/// the last one.
+///
+/// @param(target) The last part, `name.zip`.
+///   A name with another ending is a `bug`.
+/// @param(partSize) The bytes of a part, at
+///   least 65,536. Fewer is a `bug`.
+/// @param(level) How hard it packs.
+/// @param(method) How it packs an entry.
+/// @returns The writer.
+/// @exit(io) The first part cannot be made.
+/// @needs(Fs) Writes the parts.
+pub fn splitWriter(
+    target: Path, partSize: Int,
+    level: Level = defaultLevel,
+    method: Method = flate.method)
+    : ZipWriter | io: IoError needs Fs =
+  if partSize < 65536 then
+    bug("splitWriter: a part of {partSize} bytes")
+  if (fs.extension(target) orelse "") != "zip" then
+    bug("splitWriter: {target} does not end in .zip")
+  let part = Shared(1)
+  let to = partWriter(target, part)
+  // the mark of a split archive
+  to.write(Bytes([0x50, 0x4B, 7, 8]))
+  writerAfter(to, level, method, 4, [], d => d,
+    unlockedEntry, partSize, part)
+
+// Writes into the part that `part` numbers,
+// and `flush` gives the last one the name of
+// the archive.
+fn partWriter(target: Path, part: Shared<Int>)
+    : Writer | io: IoError needs Fs =
+  let outer = Fs
+  use first = fs.create(partPath(target, 1))
+  var made = 1
+  var named = false
+
+  .write(data) =>
+    with Fs = outer
+    let number = part.value
+    // a part of an earlier archive is emptied
+    if number != made then
+      use f = fs.create(partPath(target, number))
+      made = number
+    use f = fs.append(partPath(target, number))
+    let w = f.writer()
+    w.write(data)
+    w.flush()
+  .flush() =>
+    with Fs = outer
+    if not named then
+      fs.rename(partPath(target, part.value), target)
+      named = true
 
 // ---- writing through a file system
 
@@ -1237,13 +1641,14 @@ pub fn createFs(target: Path,
     : resource Fs needs Fs =
   use out = create(target, level)
   .open(q) => out.fs().open(q)
-  .create(q) => out.fs().create(q)
-  .createNew(q) => out.fs().createNew(q)
-  .append(q) => out.fs().append(q)
+  .create(q, m) => out.fs().create(q, m)
+  .createNew(q, m) => out.fs().createNew(q, m)
+  .append(q, m) => out.fs().append(q, m)
+  .modify(q) => out.fs().modify(q)
   .exists(q) => out.fs().exists(q)
   .info(q) => out.fs().info(q)
   .list(d) => out.fs().list(d)
-  .makeDir(d) => out.fs().makeDir(d)
+  .makeDir(d, m) => out.fs().makeDir(d, m)
   .remove(q) => out.fs().remove(q)
   .rename(from, to) =>
     out.fs().rename(from, to)
@@ -1265,6 +1670,8 @@ pub fn createFs(target: Path,
     out.fs().makeHardLink(file, at)
   .readLink(q) => out.fs().readLink(q)
   .linkInfo(q) => out.fs().linkInfo(q)
+  .setModified(q, time) =>
+    out.fs().setModified(q, time)
 
 fn writeOut(outer: Fs, inner: Fs, target: Path,
             level: Level) | io: IoError =

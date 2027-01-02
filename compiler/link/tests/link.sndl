@@ -1243,6 +1243,63 @@ test "the constructors are in the order of their priorities" {
   assert [d[0].toInt, d[8].toInt, d[16].toInt] == [1, 2, 3]
 }
 
+// a member with a start table whose first byte is
+// `mark`, and `work` as data in a section `name`,
+// or as a common symbol when `name` is ""
+fn startsWith(mark: Int, name: Str): Bytes =
+  let table = elf.Part(".init_array", elf.shtProgbits,
+    elf.shfAlloc | elf.shfWrite, 8,
+    Bytes([mark.toU8] + List.repeat(0.toU8, 7)), 0, [])
+  if name == "" then
+    return elf.write(elf.object([table], [
+      elf.Symbol("work", 8, 8, elf.stbGlobal, elf.sttObject, 0,
+        0xfffffff2.wrapU32)], elf.emX64))
+  elf.write(elf.object([
+    elf.Part(name, elf.shtProgbits, elf.shfAlloc | elf.shfWrite, 8,
+      Bytes.repeat(0.toU8, 8), 8, []),
+    table,
+  ], [elf.Symbol("work", 0, 8, elf.stbGlobal, elf.sttObject, 0, 1)],
+    elf.emX64))
+
+// a program whose `main` takes the address of
+// `work`
+fn names(callee: Str): Bytes =
+  let code = Bytes([0x48.toU8, 0x8d.toU8, 0x05.toU8, 0.toU8, 0.toU8,
+    0.toU8, 0.toU8, 0xc3.toU8])
+  let text = elf.Part(".text", elf.shtProgbits,
+    elf.shfAlloc | elf.shfExecinstr, 16, code, 0,
+    [elf.Rela(3, 2, elf.rPc32, -4)])
+  elf.write(elf.object([text], [
+    elf.Symbol("main", 0, 8, elf.stbGlobal, elf.sttFunc, 0, 1),
+    elf.Symbol(callee, 0, 0, elf.stbGlobal, elf.sttNotype, 0, 0),
+  ], elf.emX64))
+
+test "a member that the program reaches in any way runs its start table" {
+  // by data in a section of its own name, and by a
+  // common symbol
+  for name in ["mydata", ".data.work", ""]
+    let lib = libOf([("a.o", startsWith(7, name), ["work"])])
+    let job = Job(link.LinuxX64, [], "a", "", 0, true, link.Glibc)
+    let b = link.image(job, [names("work")], link.noFiles, [lib])
+      on bad(e) => bug("{name}: {e.text}")
+    let f = elf.read(b) on bad(e) => bug(e.text)
+    let at = elf.sectionIndex(f, ".init_array") on none => bug("no start table for {name}")
+    assert f.sections[at].data[0].toInt == 7
+}
+
+test "a member that only code left out names runs no start table" {
+  // `dead` is in the program's object and nothing
+  // calls it: the member comes for it alone
+  let lib = libOf([("a.o", startsWith(7, "mydata"), ["work"]),
+    ("b.o", chains([("real", "real")]), ["real"])])
+  let job = Job(link.LinuxX64, [], "a", "", 0, true, link.Glibc)
+  let b = link.image(job, [chains([("main", "real"), ("dead", "work")])],
+    link.noFiles, [lib]) on bad(e) => bug(e.text)
+  let f = elf.read(b) on bad(e) => bug(e.text)
+  let at = elf.sectionIndex(f, ".init_array") on none => 0
+  assert at == 0
+}
+
 test "a library that is not position independent is refused" {
   let o = elf.write(elf.object([
     elf.Part(".text", elf.shtProgbits, elf.shfAlloc | elf.shfExecinstr, 16,
@@ -1435,6 +1492,205 @@ test "the carried list has each DLL that every Windows has" {
 test "the stack probe of a C compiler is the linker's" {
   let b = winWithLib("___chkstk_ms", []) on bad(e) => bug(e.text)
   assert not importsOf(b).contains("chkstk")
+}
+
+// the short record of an import library: `name`
+// is a function of `dll`
+fn importRecord(name: Str, dll: Str): Bytes =
+  var b: List<U8> = []
+  for x in [0, 0, 0xff, 0xff, 0, 0, 0x64, 0x86]
+    b .= push(x.toU8)
+  for _ in 0..10
+    b .= push(0.toU8)
+  // a function, by its name
+  b .= push(4.toU8)
+  b .= push(0.toU8)
+  for t in [name, dll]
+    for c in t.bytes
+      b .= push(c)
+    b .= push(0.toU8)
+  Bytes(b)
+
+test "a static library for Windows says which DLL has a name" {
+  let lib = link.Library("t.lib", link.archive([
+    Member("a.obj", winFn("work", "Ring"), ["work"]),
+    Member("bell.dll", importRecord("Ring", "bell.dll"),
+      ["__imp_Ring", "Ring"])]))
+  let job = Job(link.WindowsX64, [], "a.exe", "go", 0, true, link.Glibc)
+  // neither `needs` nor the list of names is asked
+  let b = link.image(job, [winCalls("work")], link.noFiles, [lib], "")
+    on bad(e) => bug(e.text)
+  let text = importsOf(b)
+  assert text.contains("Ring")
+  assert text.contains("bell.dll")
+}
+
+// a COFF object with data in sections of the
+// names `names`, one byte each, counted from 1,
+// and the name `mark` at the first
+fn winParts(names: List<Str>, mark: Str): Bytes =
+  var parts: List<pe.Part> = []
+  for (i, n) in names.indexed
+    parts .= push(pe.Part(n, pe.scnData | pe.scnRead | 0x100000.wrapU32,
+      Bytes([(i + 1).toU8]), 0, []))
+  pe.write(pe.object(parts, [
+    pe.Symbol(mark, 0, 1, 0, pe.classExternal, b""),
+  ], pe.machineX64))
+
+test "a static library for Windows has variables of a thread" {
+  // the parts of `.tls` and of `.CRT` go by their
+  // names, whatever their order in the member
+  let lib = link.Library("t.lib", link.archive([
+    Member("a.obj", winFn("work", "toupper"), ["work"]),
+    Member("b.obj", winParts([".tls$ZZZ", ".tls$B", ".tls",
+      ".CRT$XLZ", ".CRT$XLA"], "_tls_used"), ["_tls_used"])]))
+  let job = Job(link.WindowsX64, [], "a.exe", "go", 0, true, link.Glibc)
+  let calls = pe.write(pe.object([
+    pe.Part(".text", pe.scnCode | pe.scnExecute | pe.scnRead
+      | 0x500000.wrapU32, Bytes([0xe8.toU8, 0.toU8, 0.toU8, 0.toU8,
+        0.toU8, 0x48.toU8, 0x8d.toU8, 0x05.toU8, 0.toU8, 0.toU8, 0.toU8,
+        0.toU8, 0xc3.toU8]), 0,
+      [pe.Reloc(1, 1, pe.relRel32), pe.Reloc(8, 2, pe.relRel32)])], [
+    pe.Symbol("go", 0, 1, 0x20, pe.classExternal, b""),
+    pe.Symbol("work", 0, 0, 0, pe.classExternal, b""),
+    pe.Symbol("_tls_used", 0, 0, 0, pe.classExternal, b""),
+  ], pe.machineX64))
+  let b = link.image(job, [calls], link.noFiles, [lib], someNames)
+    on bad(e) => bug(e.text)
+  let f = pe.read(b) on bad(e) => bug(e.text)
+  let tls = f.sections.filter(s => s.name == ".tls")[0]
+  assert tls.data[0..3] == Bytes([3.toU8, 2.toU8, 1.toU8])
+  let crt = f.sections.filter(s => s.name == ".CRT")[0]
+  assert crt.data[0..2] == Bytes([5.toU8, 4.toU8])
+  // the table of the program names `_tls_used`
+  assert f.opt.dirs[9].rva == tls.vaddr + 2
+  assert f.opt.dirs[9].size == 40
+}
+
+// a Mach-O object whose `work` gives the address
+// of the entry of a variable of a thread
+fn machoThread(): Bytes =
+  let code = Bytes([
+    // adrp x0; ldr x0, [x0]; ret
+    0.toU8, 0.toU8, 0.toU8, 0x90.toU8,
+    0.toU8, 0.toU8, 0x40.toU8, 0xf9.toU8,
+    0xc0.toU8, 0x03.toU8, 0x5f.toU8, 0xd6.toU8])
+  var entry: List<U8> = []
+  for _ in 0..24
+    entry .= push(0.toU8)
+  let text = macho.Part("__TEXT", "__text", 0x80000400, 2, code, 12, [
+    macho.Reloc(0, 1, true, 2, true, macho.arm64RelocTlvpLoadPage21),
+    macho.Reloc(4, 1, false, 2, true, macho.arm64RelocTlvpLoadPageoff12)])
+  let vars = macho.Part("__DATA", "__thread_vars", 0x13, 3, Bytes(entry),
+    24, [
+      macho.Reloc(0, 3, false, 3, true, macho.arm64RelocUnsigned),
+      macho.Reloc(16, 2, false, 3, true, macho.arm64RelocUnsigned)])
+  let first = macho.Part("__DATA", "__thread_data", 0x11, 3,
+    Bytes([7.toU8, 0.toU8, 0.toU8, 0.toU8, 0.toU8, 0.toU8, 0.toU8,
+      0.toU8]), 8, [])
+  macho.write(macho.object(macho.cpuTypeArm64, [text, vars, first], [
+    macho.Symbol("_work", macho.nSect | macho.nExt, 1, 0, 0),
+    macho.Symbol("_count", macho.nSect, 2, 0, 0),
+    macho.Symbol("_count$tlv$init", macho.nSect, 3, 0, 0),
+    macho.Symbol("__tlv_bootstrap", macho.nUndf | macho.nExt, 0, 0, 0),
+  ]))
+
+test "a static library for macOS has variables of a thread" {
+  let lib = link.Library("libt.a", link.archive([
+    Member("a.o", machoThread(), ["work"])]))
+  let job = Job(link.MacosArm64, [], "a", "", 0, true, link.Glibc)
+  let b = link.image(job, [armFn("main", "work")], link.noFiles, [lib])
+    on bad(e) => bug(e.text)
+  let f = macho.read(b) on bad(e) => bug(e.text)
+  // MH_HAS_TLV_DESCRIPTORS
+  assert f.flags & 0x800000 != 0
+  let secs = macho.sections(f)
+  let vars = secs.filter(s => s.name == "__thread_vars")[0]
+  assert vars.flags == 0x13
+  assert secs.filter(s => s.name == "__thread_data")[0].flags == 0x11
+  // the third word of the entry: the variable is
+  // the first of the thread's bytes
+  assert vars.data[16..24] == Bytes([0.toU8, 0.toU8, 0.toU8, 0.toU8,
+    0.toU8, 0.toU8, 0.toU8, 0.toU8])
+  assert macho.symbols(f).map(s => s.name).has("__tlv_bootstrap")
+}
+
+// as clang writes it: `before` bytes of data that
+// the code names, then the entries, aligned at 2
+// to the power `log`, one variable of four bytes
+// with a first value, and one of sixteen that
+// starts as zero and is aligned at 16
+fn machoThreadOdd(before: Int, log: Int): Bytes =
+  let code = Bytes([
+    // adrp x1; adrp x0; ldr x0, [x0]; ret
+    1.toU8, 0.toU8, 0.toU8, 0x90.toU8,
+    0.toU8, 0.toU8, 0.toU8, 0x90.toU8,
+    0.toU8, 0.toU8, 0x40.toU8, 0xf9.toU8,
+    0xc0.toU8, 0x03.toU8, 0x5f.toU8, 0xd6.toU8])
+  var bytes: List<U8> = []
+  for _ in 0..before
+    bytes .= push(1.toU8)
+  var entries: List<U8> = []
+  for _ in 0..48
+    entries .= push(0.toU8)
+  let text = macho.Part("__TEXT", "__text", 0x80000400, 2, code, 16, [
+    macho.Reloc(0, 6, true, 2, true, macho.arm64RelocPage21),
+    macho.Reloc(4, 1, true, 2, true, macho.arm64RelocTlvpLoadPage21),
+    macho.Reloc(8, 1, false, 2, true, macho.arm64RelocTlvpLoadPageoff12)])
+  let odd = macho.Part("__DATA", "__data", 0, 0, Bytes(bytes),
+    before.wrapU64, [])
+  let vars = macho.Part("__DATA", "__thread_vars", 0x13, log.wrapU32,
+    Bytes(entries),
+    48, [
+      macho.Reloc(0, 5, false, 3, true, macho.arm64RelocUnsigned),
+      macho.Reloc(16, 2, false, 3, true, macho.arm64RelocUnsigned),
+      macho.Reloc(24, 5, false, 3, true, macho.arm64RelocUnsigned),
+      macho.Reloc(40, 4, false, 3, true, macho.arm64RelocUnsigned)])
+  let first = macho.Part("__DATA", "__thread_data", 0x11, 2,
+    Bytes([7.toU8, 0.toU8, 0.toU8, 0.toU8]), 4, [])
+  let wide = macho.Part("__DATA", "__thread_bss", 0x12, 4, Bytes([]), 16,
+    [])
+  macho.write(macho.object(macho.cpuTypeArm64,
+    [text, odd, vars, first, wide], [
+      macho.Symbol("_work", macho.nSect | macho.nExt, 1, 0, 0),
+      macho.Symbol("_first", macho.nSect, 3, 0, 0),
+      macho.Symbol("_first$tlv$init", macho.nSect, 4, 0, 0),
+      macho.Symbol("_wide", macho.nSect, 3, 0, 24),
+      macho.Symbol("_wide$tlv$init", macho.nSect, 5, 0, 0),
+      macho.Symbol("__tlv_bootstrap", macho.nUndf | macho.nExt, 0, 0, 0),
+      macho.Symbol("_odd", macho.nSect, 2, 0, 0),
+    ]))
+
+test "the entries of thread variables for macOS are aligned at 8" {
+  let lib = link.Library("libt.a", link.archive([
+    Member("a.o", machoThreadOdd(3, 0), ["work"])]))
+  let job = Job(link.MacosArm64, [], "a", "", 0, true, link.Glibc)
+  let b = link.image(job, [armFn("main", "work")], link.noFiles, [lib])
+    on bad(e) => bug(e.text)
+  let f = macho.read(b) on bad(e) => bug(e.text)
+  let vars = macho.sections(f).filter(s => s.name == "__thread_vars")[0]
+  assert vars.addr.wrapI64 % 8 == 0
+  assert vars.size.wrapI64 == 48
+}
+
+test "a thread variable for macOS keeps the alignment it asks for" {
+  let lib = link.Library("libt.a", link.archive([
+    Member("a.o", machoThreadOdd(8, 3), ["work"])]))
+  let job = Job(link.MacosArm64, [], "a", "", 0, true, link.Glibc)
+  let b = link.image(job, [armFn("main", "work")], link.noFiles, [lib])
+    on bad(e) => bug(e.text)
+  let f = macho.read(b) on bad(e) => bug(e.text)
+  let secs = macho.sections(f)
+  let vars = secs.filter(s => s.name == "__thread_vars")[0]
+  let data = secs.filter(s => s.name == "__thread_data")[0]
+  let bss = secs.filter(s => s.name == "__thread_bss")[0]
+  // the first of the thread's bytes is where the
+  // widest variable can stand
+  assert data.addr.wrapI64 % 16 == 0
+  // the places of the two, counted from there
+  assert word(vars.data, 16) == 0
+  assert word(vars.data, 40) == bss.addr.wrapI64 - data.addr.wrapI64
+  assert word(vars.data, 40) % 16 == 0
 }
 
 // an ELF object of ARM64 whose `name` calls

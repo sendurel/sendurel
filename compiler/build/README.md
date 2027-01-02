@@ -48,6 +48,7 @@ pub data Options = (
   ext: Str = "",
   keepObjects: Bool = false,
   specialize: Bool = true,
+  threads: Int = 1,
 )
 ```
 
@@ -62,6 +63,7 @@ pub data Options = (
 - `notBuiltRun` makes what the program reaches and is not built a bug where it runs, instead of a reason to stop.
 - `keepObjects` leaves those objects beside the output, to look at them.
 - `specialize` makes a copy of a function marked `@specialize` for each set of types it is called with. Without it each call takes the function itself.
+- `threads` is how many threads parse and check files, and how many modules are made into machine code at once, each on a thread of its own. The program and the files of the cache are the same for every number, and so are the messages. The largest modules are begun first. The lowering and the passes over the whole program run on one thread.
 - `bound` is the size of the cache in bytes past which it is pruned; 0 is none. `sizeOf` reads a size as `"2 GB"`.
 - `times` prints how long each part of the build took.
 - `run` says which laws a runner of tests tries, and how it generates values.
@@ -77,6 +79,18 @@ pub data Options = (
 ## Notices
 
 A build writes `<output>.notices.txt` when the program owes the texts of others: musl's for a static program, the `NOTICE` of each package with a module in it, and the license and the `NOTICE` of each static library of C. With nothing owed it removes an older one. `notices.sndl` has the rule.
+
+## Files beside the program
+
+`filesPlan` reads the key `files`: that of `[app]` in the manifest of the program, and that of `[library]` in the manifest of each library with a module in the program. It gives the files to copy, each with its place under the folder of the program, and stops the build for a file that is not there, for two files with one place, and for a library with files that the app gives no folder. It runs before an object is made.
+
+`putFiles` works after the link. It keeps a record in the cache, under `files/` and the hash of the folder's path: a line for each file it copied, with the place, the source, the date and size of the source, and the programs in the folder that have the file. It first removes the files of this program that the plan no longer has and no other program has, with a folder they leave empty. Then it copies a file that is not there, or whose line names another source, date or size. A file with no line is not the build's: it is written only when its source is newer, and never removed. A file that is its own place is left alone, and a file that an entry of the plan found is never removed, so a copy that became the source stays. A place that is a link, or that has a link on its way, stops the build, and nothing is removed behind a link. A name with a tab or a line break is refused, since the record could not hold it. With no cache there is no record: a file is copied when it is absent or older, and nothing is removed.
+
+`resolve` refuses a link on the way to a source. A search by a pattern or through a folder does not enter the folder of the program, and a pattern does not enter `out` of the package.
+
+The folder of each library's files goes into the program as a text, a line for each library: `lowerRest` of `sndl/machine` takes it, and `filesDir` of `std/os` reads it. A runner of tests, and a program with no manifest of an app, gives each library `files/` and its name.
+
+The index of a build keeps the libraries with files, so a build that links the kept objects copies too.
 
 ## The packages
 
@@ -198,6 +212,7 @@ The key of a module's object is a hash of:
 - whether its test blocks are kept, when it has some,
 - the seed of the numbers,
 - the surface of each module the module names, of core and of the runtime,
+- the surface of each copy of a `@specialize` function that it names,
 - the hash of the module's binary form, after the pass `counts`.
 
 A `comptime` block runs before the keys are made, and its value is in the form of its module. So a change to a function the block calls makes the object again when the value changes, also when the module's own files did not.
@@ -245,7 +260,23 @@ The cache keeps the surface of each module (`compiler/check/README.md`), under a
 3. The unit is checked, then the modules of its dependencies that were read from their files.
 4. When a rule or the lowering asked for a body that was cut, that module is read from its files too, and the unit is checked again.
 
-So a build checks and lowers only what changed. A module of the unit itself has a mark of its own, an empty file under `checked/`, once a check of the unit found no error and no message in that module. While its key holds, the module is read by its surface as well. These are always read from their files: the module with `main`, a module with a warning, one that calls `embed`, and every module of a run of tests. The key of a module holds the surfaces of all modules of its package, so the rules that look at several modules see each change of a declaration. When a derive of the unit has a known call, every module is.
+So a build checks and lowers only what changed. A module of the unit itself has a mark of its own, an empty file under `checked/`, once a check of the unit found no error and no message in that module. While its key holds, the module is read by its surface as well. These are always read from their files: the module with `main`, a module with a warning, one that calls `embed` outside an `include`, and every module of a run of tests. The key of a module holds the surfaces of all modules of its package, so the rules that look at several modules see each change of a declaration. When a derive of the unit has a known call, every module is.
+
+Beside the surfaces are the tables of the checker (`tablesIn`): core's part of a table, worked out, and the trees of each other surface.
+
+```
+<cache>/table/<k0k1>/<key>
+```
+
+An entry lies there as it lay in the memory of the compiler that made it (`imageOf` of `compiler/source`), so reading one costs no more than a copy. The hash of the compiler is in its key, since no other compiler may open it. An entry holds the sum of its words, and one with a wrong sum is not used.
+
+The cache also keeps the text that the block of each `include` gave (`include.sndl`):
+
+```
+<cache>/include/<k0k1>/<key>
+```
+
+The key is a hash of the compiler, the target, the manifest, and the block with the imports it sees. The entry has the lines of an index for the packages the block used and the files it embedded, then the text. The block runs again when a line no longer holds. The index of a program has the same lines.
 
 `checkedUnit` gives a unit that is checked, and `programOnMachine` one that is ready for the interpreter too. With no cache they read every module from its files.
 
@@ -385,6 +416,10 @@ Past the bound, at most once an hour, a build removes the entries used longest a
 `compiler/build/scripts/check-cache.sh` builds a small app and a library after each of a list of edits: a body, a new function, a field, a line in core. Each time the program built with the cache must have the same bytes as the one built with none, and print what it should. It prints how many objects each build made.
 
 `compiler/build/scripts/check-options.sh` checks the keys of `[build]` in a manifest on Linux x64: what each one changes in a program, that a target's section wins, and that a changed key builds again with the same cache.
+
+`compiler/build/scripts/check-threads.sh` checks `threads`: the same program and the same cache for 1, 2, 3 and 9 threads, the same messages of the checker for 1 and 4 threads with a cache and with none, the same output of `sndl test` for 1 and 4, the same message when an object cannot be written, and a build that is interrupted.
+
+`compiler/build/scripts/check-files.sh` checks the key `files` on Linux x64: where an app's and a library's files land, that a program and a library find them, what a second build copies and removes, and what stops a build.
 
 `compiler/build/scripts/check-growth.sh` checks that a check and a build of twice the source take about twice the time, over programs it writes itself. It fails above a ratio of 3.4, where a straight line is near 2 and a square near 4.
 

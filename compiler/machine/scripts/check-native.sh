@@ -27,6 +27,10 @@
 # The `sndl` tool (MACHINE=out/p9/sndl) reads no
 # SNDL_LIBC: a case with `// env: SNDL_LIBC=glibc`
 # is built with `--target linux-x64-glibc`.
+# POISON=1 runs each program, and not the compiler,
+# with SNDL_POISON=1: it keeps the memory it frees
+# and fills it, so a later use shows. Such a
+# program gets 120 seconds.
 # A case with `// x64: only` runs on Linux x64 alone.
 # With TARGET=linux-arm64 the programs are built
 # for that target, and RUNNER runs them, such as
@@ -50,7 +54,12 @@
 # Ends with the totals. Run from the root.
 M=${MACHINE:-out/p6/machine}
 RUNNER=${RUNNER:-}
-LIMIT=${LIMIT:-20}
+# kept memory takes long to fill
+if [ -n "${POISON:-}" ]; then
+  poison=SNDL_POISON=1 LIMIT=${LIMIT:-120}
+else
+  poison='' LIMIT=${LIMIT:-20}
+fi
 export SNDL_RUNNER="$RUNNER"
 X=compiler/machine/tests/native.d
 sys=$(uname -s)
@@ -84,6 +93,14 @@ else
 fi
 total=0; passed=0; failed=0; nobuild=0; leaky=0
 only="$*"
+# a name that is no case would run nothing
+for w in $only; do
+  [ -f "$X/$w.sndl" ] || [ -d "$X/$w" ] ||
+    { [ -n "$win" ] && [ -f "$X/windows.d/$w.sndl" ]; } || {
+      echo "$w: no such case"
+      failed=$((failed + 1))
+    }
+done
 pick() {
   [ -z "$only" ] && return 0
   for w in $only; do [ "$w" = "$1" ] && return 0; done
@@ -99,8 +116,8 @@ for f in $X/*.sndl ${win:+$X/windows.d/*.sndl}; do
       grep -qE '^// (linux|unix): only$' "$f" && continue ;;
   esac
   # what only this back end has, as the turns of 10 ms
-  case "$TARGET" in
-    ""|linux-x64*) ;;
+  case "${TARGET:-$sys-$(uname -m)}" in
+    linux-x64* | Linux-x86_64) ;;
     *) grep -q '^// x64: only$' "$f" && continue ;;
   esac
   if [ -n "$PROGS" ]; then
@@ -150,7 +167,7 @@ for f in $X/*.sndl ${win:+$X/windows.d/*.sndl}; do
   ok=1
   if [ "$runner" -gt 0 ]; then
     # shellcheck disable=SC2086
-    env SNDL_LIVE=1 $envs $M test $topts "$f" > "$tmp/out" \
+    env SNDL_LIVE=1 $poison $envs $M test $topts "$f" > "$tmp/out" \
       2> "$tmp/err0"
     got=$?
   elif [ "$fails" -gt 0 ]; then
@@ -172,7 +189,7 @@ for f in $X/*.sndl ${win:+$X/windows.d/*.sndl}; do
     # shellcheck disable=SC2086
     (ulimit -v $mem
       # shellcheck disable=SC2163
-      export SNDL_LIVE=1 $envs
+      export SNDL_LIVE=1 $poison $envs
       limited $LIMIT $RUNNER "$tmp/prog$exe" $args) \
       < "$input" > "$tmp/out" 2> "$tmp/err0"
     got=$?
@@ -266,7 +283,7 @@ for d in $X/*.pkg; do
     continue
   fi
   if $M build ${TARGET:+--target $TARGET} -o "$tmp/prog$exe" "$d" > /dev/null 2> "$tmp/berr" \
-    && limited $LIMIT $RUNNER "$tmp/prog$exe" > "$tmp/out" 2> "$tmp/err" \
+    && limited $LIMIT env $poison $RUNNER "$tmp/prog$exe" > "$tmp/out" 2> "$tmp/err" \
     && plain "$tmp/out" && plain "$tmp/err" \
     && cmp -s "$tmp/out" "$d/expected.out" && [ ! -s "$tmp/err" ]
   then passed=$((passed + 1))

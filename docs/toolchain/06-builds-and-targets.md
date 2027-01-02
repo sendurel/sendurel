@@ -180,7 +180,9 @@ package.toml [LIB]
 - A static library says which other libraries of the system it calls with `needs`. A program for glibc names them. One for Windows imports each function from the DLL that has it, and one for macOS loads each library.
 - A static library for Windows is built for the universal C runtime alone, as llvm-mingw and GCC of MinGW build. One that Visual C++ built with its usual switches asks for the static part of Microsoft's runtime, which the toolchain does not carry: the link names what is missing.
 - The code that C runs before `main` runs: `.init_array`, `.CRT$XC` and `.ctors` of Windows, `__mod_init_func` of macOS. The probe of the stack that a C compiler calls for a large frame is in the linker. Other helper functions of a compiler, as a division of 128 bits, are not: a library brings them in its own archive.
-- On Windows and macOS a static library has no variable of a thread and no code for the end of the program. The link says so by name.
+- A static library may have variables of a thread on every system. For Windows the archive brings the table that names them, `_tls_used`, as the start files of MinGW do.
+- An archive for Windows may hold the records of an import library. Each says which DLL has a name, so `needs` need not list that DLL.
+- Code of C for the end of the program does not run on Windows, where `.dtors` is left out, and stops the link for macOS.
 
 ```
 src/zlib/zlib.sndl:3:16: no package gives

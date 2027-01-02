@@ -37,6 +37,8 @@ exports = [
 [package]           what the package is
 [dependencies]      what the code uses
 [dev-dependencies]  what tests use
+[include-dependencies]
+                    what `include` uses
 [preludes]          names for import m { * }
 [imports]           imports of every file
 [vars]              build variables
@@ -46,6 +48,8 @@ exports = [
 [app]               how an app runs
 [app.TARGET]        the same, for a target
 [app.service]       a service's registration
+[library]           what a library brings
+[library.TARGET]    the same, for a target
 [publish]           what the archive holds
 ```
 
@@ -338,6 +342,20 @@ The same lines as `[dependencies]`, for the tests only: the `tests/` folder and 
 
 **A package of kind `test`** may stand here and not under `[dependencies]`, so its helpers reach no release program. Only another `test` package lists it under `[dependencies]`. A `test` package has no `[dev-dependencies]` of its own: all it uses is under `[dependencies]`.
 
+## [include-dependencies]
+
+The packages that only the blocks of `include comptime { .. }` use, such as one that makes source from a schema. Compile-time programming has the construct.
+
+```
+[include-dependencies]
+"acme/schema" = { path = "../schema" }
+```
+
+- A line is as one of `[dependencies]`, with no `allow` and no `grant`: a block uses no effect of the host.
+- The imports of such a package stand in files with an `include`, and the block alone sees them.
+- A package under `[dependencies]` is there for the blocks too, and does not stand here as well.
+- `sndl pack` leaves the section out. An archive holds the source the blocks gave, so a program that depends on it does not get these packages. A package from a folder or a repository runs its blocks in your build, and its lines are followed. A file `<name>.included.sndl` there must hold what the block gives.
+
 ## [preludes]
 
 For a module, the names another package gets from `import m { * }`. Modules and imports, in the reference, has the rule.
@@ -542,7 +560,7 @@ signReturns = false
 - The program runs the same. The trace of a bug names functions, files and lines from tables of the program's own, which stay.
 - A debugger, a profiler and `nm` show addresses where they showed names.
 
-**`maxStack`** is how much all segments of the stack may hold together, 1 GiB when absent. Past it is the bug "the stack is full". It is a text: a whole number and a unit, `KB`, `MB` and `GB` in thousands, or `KiB`, `MiB` and `GiB` in 1024s. The least is `"1 MB"`.
+**`maxStack`** is how much all segments of the stack may hold together, 1 GiB when absent. Past it is the bug "the stack is full". It bounds the stacks that run, and those of tasks and generators that wait. A kept continuation that waits is memory of the program, as an object is: when many wait, the oldest are put away, and they do not count. It is a text: a whole number and a unit, `KB`, `MB` and `GB` in thousands, or `KiB`, `MiB` and `GiB` in 1024s. The least is `"1 MB"`.
 
 - The variable `SNDL_STACK_MB`, in megabytes, wins over the manifest when the program runs, since who runs a program knows the machine.
 
@@ -573,10 +591,38 @@ interface = "console"
 | `interface` | text | `console`, `window` or `service` |
 | `entry` | text | Another function to start at |
 | `stopTimeout` | text | For a service: how long a stop may take |
+| `files` | list | Files that the build copies beside the program |
 
 - `interface` is `console` when absent.
 - `entry` is `main` of the root module when absent.
 - `[app.TARGET]` takes the same keys for one target, as `[app.linux]` or `[app.windows]`, and wins over `[app]` there.
+
+**`files`** names what the build copies beside the program. An entry is a path, a pair of `from` and `to`, or a line for the files of a library.
+
+```
+[app]
+files = [
+  "settings.toml",
+  { from = "assets/levels", to = "levels" },
+  { from = "assets/**/*.png", to = "img" },
+  { package = "acme/fonts", to = "fonts" },
+  { package = "acme/maps", skip = true },
+]
+```
+
+| Entry | Says |
+| --- | --- |
+| A path | A file, a folder or a pattern of the package. It keeps its path from the root of the package |
+| `from` and `to` | `from` is a file, a folder or a pattern of the package. `to` is its place under the folder of the program |
+| `package` and `to` | The folder for the files of that library. `"."` is the folder of the program |
+| `package` and `skip = true` | The files of that library are left out |
+
+- A path is written with `/`. `from` stays in the package, and `to` stays under the folder of the program: a path from the root, a drive or a `..` that leaves is an error.
+- For a file or a folder, `to` is its new path, with its name. For a pattern, `to` is a folder, and `"."` is the folder of the program.
+- Two files or folders with one `to` are an error, and so are two entries for one library.
+- `files` under `[app.TARGET]` replaces the list of `[app]` on that target.
+
+[Packages](03-packages.md), "Files beside the program", has the rules.
 
 **`[app.service]`** is what the build tool writes into the registration of a service: a systemd unit, a launchd list or a Windows service entry.
 
@@ -594,6 +640,31 @@ restart     = "on-failure"
 | `restart` | text | When it is started again: `never`, `on-failure` or `always` |
 
 [Packages](03-packages.md), "App interface" and "Services", has the rules.
+
+## [library]
+
+Only for `kind = "library"`.
+
+```
+[library]
+files = [
+  "data/names.txt",
+  { from = "data/glyphs/*.bin", to = "glyphs" },
+]
+
+[library.windows]
+files = ["data/names-windows.txt"]
+```
+
+| Key | Type | Says |
+| --- | --- | --- |
+| `files` | list | Files of the library that a build copies for a program that uses it |
+
+- An entry is a path, or a pair of `from` and `to`, as under `[app]`. A library has no entry for another package.
+- `to` is a place under the folder that the app gives the library's files.
+- `[library.TARGET]` replaces the list for one target.
+
+[Packages](03-packages.md), "Files beside the program", has the rules.
 
 ## [publish]
 
@@ -709,7 +780,7 @@ dependencies = ["acme/csv"]
 - A package from a folder has no `hash`: it is built from its source.
 - `effects` and `grants` are what the lines of your own manifest allow and grant: to the package a line names, and to every package that one uses.
 - The tool writes the file when a package of the build comes from a repository or an archive. A build of folders only has nothing to pin, and gets no lockfile.
-- The packages of `[dev-dependencies]` are in it too.
+- The packages of `[dev-dependencies]` and `[include-dependencies]` are in it too.
 - Commit the file. `check`, `build`, `run`, `test` and `add` update it when the manifest changes, and print each commit and each hash they pin.
 - A name is locked once.
 

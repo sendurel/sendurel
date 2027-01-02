@@ -10,6 +10,7 @@ import std/fs
 import std/fs { Fs, path }
 import std/os
 import std/os { Env, Process }
+import std/sync { parMap }
 import sndl/check
 import sndl/check { Db, Stop }
 import sndl/eval
@@ -56,6 +57,8 @@ import sndl/source
 /// - `packages`: the folder of each package the
 ///   target depends on, by name, as
 ///   `findPackages` gives them.
+/// - `packed`: a package of `packages` whose folder
+///   has the files for its archive, or "".
 /// - `git`: the folder of the sources from git
 ///   repositories, or "".
 /// - `times`: print how long each part of the
@@ -70,6 +73,10 @@ import sndl/source
 ///   (`sndl run --copies`).
 /// - `chains`: list where a chain of walks over a
 ///   collection was cut (`sndl build --chains`).
+/// - `threads`: how many modules are made into
+///   machine code at once, each on a thread of
+///   its own. The program is the same for every
+///   number.
 /// - `keepObjects`: leave the objects beside
 ///   the output.
 /// - `specialize`: a function marked
@@ -92,6 +99,7 @@ pub data Options = (
   times: Bool = false,
   run: check.TestRun = check.TestRun(),
   packages: Map<Str, Str> = [:],
+  packed: Str = "",
   git: Str = "",
   release: Bool = false,
   ext: Str = "",
@@ -99,6 +107,7 @@ pub data Options = (
   copies: Bool = false,
   specialize: Bool = true,
   chains: Bool = false,
+  threads: Int = 1,
 )
 
 /// What a build did: the modules, how many
@@ -135,6 +144,12 @@ pub data Report = (
   notices: Str = "",
   // the shared libraries put beside the program
   beside: List<Str> = [],
+  // the files that `files` of the manifests has
+  // beside the program, and how many of them this
+  // build copied there and removed from there
+  files: Int = 0,
+  filesCopied: Int = 0,
+  filesRemoved: Int = 0,
 )
 
 /// Why a build stopped: the messages of the
@@ -210,7 +225,7 @@ pub fn build(o: Options): Report | bad: Failure
   let ownInputs = unit.inputs
   if not derrs.isEmpty then
     exit bad(Failure(derrs, "the checker gives "
-      + source.counted(derrs.size, "message") + " in dependencies"))
+      + source.counted(derrs.size, "message") + " in imported modules"))
   // the libraries of the functions of C
   let clibs = foreignOf(db, o)
   if not clibs.errors.isEmpty then
@@ -281,8 +296,16 @@ pub fn build(o: Options): Report | bad: Failure
   if tm then
     printError("surfaces {(Clock.now().unixMs - t0)} ms")
   let count = p.mods.size
+  // the files to copy beside the program: a
+  // mistake in them stops the build before it
+  // makes an object
+  let plan = filesPlan(o,
+    librariesWithFiles(packageRoots(p.mods, placesOf(o)), o.target),
+    takenBy(o, clibs.carried))
+    on bad(f) => exit bad(f)
   for seed in seeds
-    let r = buildWith(o, p, surfaces, seed, paths, refused, reasons, rd, clibs)
+    let r = buildWith(o, p, surfaces, seed, paths, refused, reasons, rd, clibs,
+      plan.places)
       on bad(f) =>
         dropObjects(o, count)
         exit bad(f)
@@ -299,15 +322,21 @@ pub fn build(o: Options): Report | bad: Failure
           exit bad(f)
         dropObjects(o, count)
         let beside = putBeside(o, clibs.carried) on bad(f) => exit bad(f)
+        let (copied, removed) = putFiles(o, plan) on bad(f) => exit bad(f)
         let rep = bw.report with (warnings: warnings, refused: refused,
-          beside: beside,
+          beside: beside, files: plan.copies.size, filesCopied: copied,
+          filesRemoved: removed,
           lowered: st.lowered + rst.lowered, read: st.read + rst.read,
           readyThere: isThere(rd), readyFront: rtReady, readyNot: rdNot)
         if mayIndex then
           keepUnit(o, ufile, ownInputs + clibs.inputs + rtInputs, rep, bw,
-            owed, clibs)
+            owed, clibs, plan.libs)
             on bad(t) => exit bad(Failure([], t))
-        let done = withNotices(o, rep, owed) on bad(f) => exit bad(f)
+        // after the index, which keeps the warnings of
+        // the program: those of the files are found
+        // again by each build
+        let withFiles = rep with (warnings: rep.warnings + plan.warnings)
+        let done = withNotices(o, withFiles, owed) on bad(f) => exit bad(f)
         if o.cache != "" then
           let _ = pruneIfDue(o.cache, o.bound)
         return done
@@ -326,7 +355,7 @@ data Built = (report: Report, objs: List<Str>, rest: Bytes)
 fn buildWith(o: Options, p: machine.Prog, surfaces: List<Str>, seed: Int,
              paths: List<Str>, refused: List<(Str, Str)>,
              reasons: List<(Str, Str)>, rd: Option<Ready>,
-             clibs: CLibs)
+             clibs: CLibs, places: Str)
     : Option<Built> | bad: Failure needs Fs, Clock, Console =
   var outs: List<ModuleOut> = []
   var objs: List<Str> = []
@@ -336,6 +365,8 @@ fn buildWith(o: Options, p: machine.Prog, surfaces: List<Str>, seed: Int,
   let dir = if o.cache != "" then o.cache + "/obj" else ""
   let tm = o.times
   var t0 = Clock.now().unixMs
+  var found: List<Option<ModuleOut>> = []
+  var missing: List<Making> = []
   for (i, m) in p.mods.indexed
     let testing = o.testing and hasTests(m)
     let key = objectKey(o, m, surfaces[i], testing, seed)
@@ -345,29 +376,33 @@ fn buildWith(o: Options, p: machine.Prog, surfaces: List<Str>, seed: Int,
     if dir != "" and cached == None then
       cached = takeReady(rd, key, file)
       if cached != None then ready += 1
-    match cached
-      Some(mo) =>
-        outs .= push(mo)
-        kept += 1
-      None =>
-        let (bytes, mo) = makeObject(o, p, i, testing, seed)
-          on bad(t) => exit bad(Failure([], t))
-        writeCached(file, bytes, metaText(mo))
-          on bad(t) => exit bad(Failure([], t))
-        outs .= push(mo)
-        made += 1
+    if cached == None then
+      missing .= push(Making(i, file, testing))
+      made += 1
+    else
+      kept += 1
+    found .= push(cached)
     objs .= push(file + ".o")
+  let news = makeObjects(o, p, missing, seed)
+    on bad(t) => exit bad(Failure([], t))
+  var at = 0
+  for f in found
+    match f
+      Some(mo) => outs .= push(mo)
+      None =>
+        outs .= push(news[at].out)
+        at += 1
   if tm then
     printError("objects {(Clock.now().unixMs - t0)} ms")
     t0 = Clock.now().unixMs
   let rest = if o.testing then
       machine.lowerRest(p, outs, true, seed, paths, refused,
         o.target.os, o.target.arch, o.target.shadow, o.target.maxStack,
-        not o.release, reasons)
+        not o.release, reasons, files: places)
         on bad(t) => exit bad(Failure([], t))
     else machine.lowerRest(p, outs, false, seed, os: o.target.os,
       arch: o.target.arch, shadow: o.target.shadow,
-      maxStack: o.target.maxStack, debug: not o.release)
+      maxStack: o.target.maxStack, debug: not o.release, files: places)
     on bad(t) => exit bad(Failure([], t))
   if machine.clashIn(outs, rest, seed) != "" then return None
   // a test block that reaches something not
@@ -418,6 +453,13 @@ fn putBeside(o: Options, carried: List<Str>): List<Str> | bad: Failure
     out .= push(to)
   out
 
+// The names in the folder of the program that a
+// build writes itself: the program, its notices,
+// and the shared libraries put beside it.
+fn takenBy(o: Options, carried: List<Str>): List<Str> =
+  let name = fs.name(path(o.output))
+  [name, name + ".notices.txt"] + carried.map(c => fs.name(path(c)))
+
 // The key of a module's object.
 fn objectKey(o: Options, m: FModule, surface: Str, testing: Bool,
              seed: Int): Str =
@@ -441,16 +483,84 @@ fn makeObject(o: Options, p: machine.Prog, i: Int, testing: Bool,
     on bad(t) => exit bad("{p.mods[i].path}: {t}")
   (bytes, mc.out)
 
+// An object to make: the module by its number,
+// the file under which it is kept, and whether
+// its test blocks are in it.
+data Making = (at: Int, file: Str, testing: Bool = false)
+
+// What the object of a module needs, and the hash
+// of the object when it was asked for.
+data Made = (out: ModuleOut, sum: Str)
+
+// The most threads a pool has.
+let mostThreads = 255
+
+// Makes and writes objects, as many at once as the
+// options say. The results are in the order of
+// `todo`, and so is the message when more than one
+// fails: nothing tells how many threads there were.
+// One thread works without a pool.
+fn makeObjects(o: Options, p: machine.Prog, todo: List<Making>, seed: Int,
+               sums: Bool = false): List<Made> | bad: Str
+    needs Fs, Clock =
+  let n = smaller(smaller(o.threads, todo.size), mostThreads)
+  var out: List<Made> = []
+  if n < 2 then
+    for w in todo
+      out .= push(makeWritten(o, p, w, seed, sums) on bad(t) => exit bad(t))
+    return out
+  // the largest first: one that is begun last
+  // would leave the other threads with nothing
+  let order = (0..todo.size).toList.sortBy(
+    j => p.mods[todo[j].at].units.size, order: Descending)
+  let made = onThreads(o, p, order.map(j => todo[j]), seed, sums, n)
+  var place = List.repeat(0, todo.size)
+  for (k, j) in order.indexed
+    place = place with [j: k]
+  for k in place
+    match made[k]
+      Ok(mo) => out .= push(mo)
+      Err(t) => exit bad(t)
+  out
+
+// Each free thread takes the next module. Without
+// the limit every module would be begun at once,
+// and one that is begun stays on its thread.
+fn onThreads(o: Options, p: machine.Prog, todo: List<Making>, seed: Int,
+             sums: Bool, n: Int): List<Result<Made, Str>> needs Fs, Clock =
+  with Async = threadPool(n)
+  parMap(todo, limit: n, f: w =>
+    let r = makeWritten(o, p, w, seed, sums) on bad(t) => return Err(t)
+    Ok(r))
+
+// Makes one object and writes it.
+fn makeWritten(o: Options, p: machine.Prog, w: Making, seed: Int,
+               sums: Bool): Made | bad: Str needs Fs, Clock =
+  let (bytes, mo) = makeObject(o, p, w.at, w.testing, seed)
+    on bad(t) => exit bad(t)
+  writeCached(w.file, bytes, metaText(mo)) on bad(t) => exit bad(t)
+  Made(mo, if sums then hashBytes(bytes) else "")
+
 // The surfaces each module's object reads, as
 // one text for each module: the hash of the
 // surface of each module it names, of core and
-// of the runtime's modules.
+// of the runtime's modules. A copy of a marked
+// function is a module by itself, with the name of
+// the function's. Only a module that names the
+// copy reads its surface, so the objects of core
+// are the same in programs with other copies.
 fn surfacesOf(p: machine.Prog): List<Str> =
   var hashes: Map<Str, Str> = [:]
+  var copies: Map<Str, Str> = [:]
   var always: List<Str> = []
   for m in p.mods
     let k = m.pkg + ":" + m.module
     let h = hashText(machine.surfaceText(m))
+    if m.path.contains("#copy.") then
+      for u in m.units
+        if u.parent < 0 and u.sym >= 0 then
+          copies = copies with [form.symKey(m.syms[u.sym]): h]
+      continue
     hashes = hashes with [k: (hashes.get(k) orelse "") + h]
     if (m.pkg == "sndl/runtime" or m.pkg == "std/core")
         and not always.has(k) then
@@ -464,6 +574,13 @@ fn surfacesOf(p: machine.Prog): List<Str> =
     var lines: List<Str> = []
     for k in ks.toList.sort
       lines .= push(k + " " + (hashes.get(k) orelse "-"))
+    if not copies.isEmpty then
+      var named: Set<Str> = Set([])
+      for sy in m.syms
+        let k = form.symKey(sy)
+        if copies.has(k) then named .= add(k)
+      for k in named.toList.sort
+        lines .= push(k + " " + (copies.get(k) orelse "-"))
     out .= push(lines.join("\n"))
   out
 

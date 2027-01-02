@@ -150,6 +150,16 @@ A build in parts has one object for each module:
   list that the slice alone holds, keeps its
   items where they are (`rtListSliceOwn`):
   core's `popLast` takes no copy.
+- A slice of an array is an object of four
+  words. One that is only lent, as in
+  `sum(&a[1..])`, is a slot of the frame with
+  no count (`slices.sndl`). The unit counts
+  the array instead. A slice that something
+  may keep is on the heap: one in a closure,
+  a value or a `var`, or lent to a call that
+  gives back a borrow. A clause of an
+  operation gets a copy on the heap
+  (`rtArrKeep`).
 - Data is reached relative to `rip`. A
   program is PIE, linked with relro and now,
   with a stack that is not executable.
@@ -212,11 +222,16 @@ z: Float)` is three words.
   and no count. A direct call passes the words
   and gives them back.
 - A place of one word holds the record's
-  object: a field, an item, a part of a pair,
-  the value of an exit, a value of a type
-  variable, an argument of a function value or
-  of a given that is not known. It is the
-  object that a record of five fields is.
+  object: an item, a part of a pair, the value
+  of an exit, a value of a type variable, an
+  argument of a function value or of a given
+  that is not known. It is the object that a
+  record of five fields is.
+- A field of an object has the words in the
+  object itself (`fields.sndl`), and so has a
+  field that is a record of two numbers. So the
+  word where a field begins is `fieldAt`, not
+  its number.
 - A `var` that a closure captures has a cell of
   four words, the case 1 of the kind `kCell`.
 - A module value keeps words 0 and 1 before its
@@ -227,10 +242,11 @@ z: Float)` is three words.
   word that holds the object. So the form puts a
   variable's words in a tuple for the call and
   back after it (`linout.sndl`), as for a pair.
-  An item or a field is lent as the object it is
-  held as. A function called
-  through a value makes that object its own at
-  the start, and works on its words.
+  A field with its words in an object goes the
+  same way. An item, or a field that is one word,
+  is lent as the object it is held as. A function
+  called through a value makes that object its own
+  at the start, and works on its words.
 
 ## Registers
 
@@ -300,6 +316,66 @@ The scan:
   through `xmm0`. A move of two `xmm`
   registers is `movapd`. A float used in
   another way is a general word.
+- A vector of 16 bytes is one location of the
+  class `xmm` in the same way (`MFn.vecs`,
+  `LocIds.vec`), moved with `movdqa` and
+  `movdqu`. In the frame its two words stand one
+  after the other at a multiple of 16 bytes. A
+  read of one word of a vector that is in a
+  register goes through `xmm7`. An instruction
+  that writes a part of it keeps it in the
+  frame.
+
+## Vectors
+
+The operations of core on a `Simd` or a `Mask`
+are code over the lanes.
+`vectors.sndl` turns a call of one into an
+operation of the machine, where the form says
+the type of the lanes and their number and the
+vector has 16 bytes:
+
+```
+$s3 = simd "wrapAdd U32" a, b
+```
+
+`vecops.sndl` writes the instructions of SSE2
+for it, which every x86-64 processor has. The
+vectors come into `xmm0` and the registers after
+it, and the result is in `xmm0`, or in `rax`
+when it is no vector.
+
+- The givens and descriptors made only for the
+  call go.
+- A vector of lanes known at the build, such as
+  `splat(7)` or a literal, is read-only data.
+- `load`, `loadLe` and `store` compare the place
+  with the size once, and move 16 bytes. Lanes
+  outside the items call `rtLanesBad`, which
+  raises core's bug and does not return.
+- At a call, and in an object, a vector is two
+  words.
+
+On ARM64 the recipes are the same, and
+`armvec.sndl` writes each of their instructions in
+NEON, which every ARM64 processor has: `paddd` is
+`add v0.4s, v0.4s, v1.4s`. Where SSE2 is short of an
+instruction that NEON has, the recipe of ARM64 takes
+the one of SSE4, such as `pcmpgtq` or `pmulld`. It
+stands for the instruction of NEON only: no code for
+x86-64 has it. `v31` is free for a translation.
+
+These stay code over the lanes: vectors of 32
+and 64 bytes, `floor` to `truncate`,
+`countOnes`, `minLane`, `maxLane`, `pick`,
+`lookup16`, `mulAdd`, `loadBe`, `loadPadded`,
+`loadStep`, `storePart`, a `store` to a list, a
+mask made from bits or a count, `v with [i: x]`,
+a lane by a number that is a value, a shift of
+bytes by one, saturating operations on lanes of
+4 and 8 bytes, and conversions other than `I32`
+to `F32` and back. So do all with
+`--no-passes`.
 
 ## Functions in assembly
 
@@ -314,11 +390,58 @@ register is chosen in it and no pass changes it.
   a program: what the convention asks, the stack,
   the calls and jumps, and the features of the
   processor.
+- `asmways.sndl` follows each way through the jumps.
+  It knows which register or place on the stack has
+  what a kept register held at the start. Where two
+  ways meet, it keeps what both know.
 - A call loads the arguments as for a function of
   C, by the convention after `extern`.
 - `cpu.has(F)` of core is a bit of the word
   `sndl_cpu`, read in place. Where the word is
   empty the runtime asks the processor.
+- A function of an `extern "none"` is a routine of
+  the runtime with no convention. Its symbol is its
+  plain name, so the code written here calls it as
+  it calls a routine of `rt.sndl`. A name in braces
+  that is no table is a symbol, as in
+  `call {sndl_nomethod}`. Of such a text only the
+  instructions and their features are checked.
+- Where compile time has not run, as for the
+  runtime in this library's own tool, the text is
+  read from the unit when it is a literal.
+
+## Blocks of assembly
+
+An `asm(...)` in a function is a call of the symbol
+of blocks (`isAsmBlock` of `sndl/form`): the text,
+what the checker read of the operands, and the
+values that go in. `asmblock.sndl` gives each
+operand a register, writes the registers into the
+text and has the assembler of the target read it.
+
+- The code is the bytes in place, as one
+  instruction of the machine level: a `Call` of a
+  symbol that begins with `$asm:` and holds the
+  bytes (`rawInsn`). To the scan it is a call that
+  reads its registers, so no register holds a
+  value over a block. `emitFor` writes the bytes.
+- Before it each value is loaded into its
+  register, and the address of a table. After it
+  each output goes into a word of the frame, and
+  the value of the call is one word, a pair, or a
+  tuple.
+- `blockFaults`, which `asmFaults` calls, gives
+  what is wrong with the blocks of a program: the
+  registers of the operands, the stack, the
+  registers that the running code needs, the
+  calls and jumps, and the features.
+- An operand that asks for any register gets none
+  that an instruction uses with no word for it,
+  as `rdx` of `mul` (`x64Unnamed`). On ARM64 a
+  place in memory that moves its base, as
+  `[x1], 16`, changes that register.
+- The option `wipe` adds instructions that put 0
+  into what the block changed or got.
 
 ## Windows
 
@@ -607,9 +730,12 @@ and copied as nothing.
 - After them, two passes of the machine leave
   out what the counts showed to be idle:
   `reads.sndl` the counts around a value that is
-  read out of a variable and only looked at, and
+  read out of a variable, a list or an object that
+  lives on, and is only looked at, and
   `unmade.sndl` the givens of core made only to
   call a function that reads nothing of them.
+  For x86-64 `vectors.sndl` runs before these two
+  (see "Vectors").
 - A `for` over a value of a type variable is a
   generator of `each` of its given of `Seq`.
   When the runtime supplies the given, the loop
@@ -618,7 +744,28 @@ and copied as nothing.
 - An index of a list or of `Bytes`, and the
   size of a list, a set, a map or `Bytes`, are
   read in place (`quickCall`). An index out of
-  range calls the function of the runtime.
+  range calls the function of the runtime. A push
+  to a list with one holder and room for one item
+  more is written in place too (`quickPush`).
+- `boxes.sndl` runs before the counts. A pair, or a
+  record of a few numbers, that comes in a box and
+  is handed on as one word is held as its box. So a
+  function that reads items of a list and passes
+  them on makes no box.
+- `items.sndl` is for records of numbers that a list
+  has in line, with no box. It reads, pushes and
+  stores the words of such an item in place, after a
+  look at the header of the list. A record is kept in
+  its box only for a use that needs one.
+- `cases.sndl` makes `==` one compare of two words,
+  where the type derives its `Eq` and has no case
+  with fields, or a case with none is written out.
+  It runs before the counts.
+- `compare.sndl` writes the compare of two pairs of
+  numbers in place.
+- A given made from givens and types that are fixed
+  data is fixed data itself, one object for the
+  whole program (`fixedGiven`).
 - A pair that a unit gives back as one word (a
   lambda's result, a word of a type variable)
   is boxed with the counts the pair has.
@@ -662,6 +809,16 @@ an object that names its code and holds the
 words it captured, so `passes.captureDescs` runs
 before compile time does.
 
+## Tests in several processes
+
+The object of a runner has a table of its free
+blocks: those that reach nothing outside, by the
+symbols that their code names, and the code of
+these (`blocks.sndl`). The runner then leaves some
+of them to other processes of itself, as
+`testsplit.sndl` of the runtime says. A block that
+is not built is not free.
+
 ## What is not built
 
 - There is no `.eh_frame`.
@@ -701,7 +858,8 @@ compiler/machine/scripts/check-memory.sh
   lists the cases that end with live objects
   other than
   their `// live: N`; with `LIVE=strict` they
-  fail.
+  fail. With `POISON=1` each case runs with
+  `SNDL_POISON=1`, and the compiler without.
 - `check-windows.sh` builds every case and the
   tool for Windows and checks each program
   against its object (`verify-pe.py`), its unwind

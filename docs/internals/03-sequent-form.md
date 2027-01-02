@@ -509,6 +509,9 @@ P5($v8: _ [word]):
 - The block of the `defer` is a lambda bound once: `$c4`. `cleanup $c4, v` calls it, and the pad goes on where the call returns. So the pads share one body.
 - `close f, v` closes the resource, unless `v` is `f` itself, the value that leaves.
 - A `use` whose resource is moved later holds it in a slot of its own. The move empties the slot, and each pad closes what the slot still holds.
+- A resource that a call or a literal takes over stays with its `use` until the line that takes it: the move stands right before that line, after the other operands. One with no name has a `use` of its own until then, and only where a later operand can leave. So `f(open(a), rest())` has a `use $h` around `rest()`.
+- A parameter, or a name of a pattern, that holds a resource has a `use` of its own where something can leave before the name moves. A function that moves it first has no such line.
+- A branch of `par` or `race` that gives a resource stores it in a slot of the unit around too, with a `use` that starts at `none`. The pads close what the branches that are over have left there. A branch of such a `race` gives its number, and a switch on the number takes the value out of the slot.
 - A pad of `bug` attaches a bug of its cleanup to the first one: `close f, bug v`.
 - `bug` and `cancel` are written on a call only inside a `use` or a `defer`, and on a `for` over a generator. Elsewhere they are forwarded without being written.
 
@@ -639,6 +642,7 @@ drop scoped $s2, 3
 ```
 
 - An object that keeps a function with such a type takes it by `scoped f, 2`, and the function runs under the providers of the place where the object was made.
+- A clause that needs the effect of a type variable, as one that calls `g: keep {Int needs E}`, runs there as a whole, for no name says at compile time which provider to take. The object keeps a function that only runs the block it is given, taken by `scoped f, 2`, and the body of the clause is that block. What the operation itself needs is taken from the caller before, and is in force in the block.
 - When the block of a `handle` stops at the operation, the handlers that stopped with it answer nothing. The clause takes the block by `scoped f, 1`, which leaves the providers of the stopped part.
 
 **A handler.** `handle` adds a prompt. The handled block and each clause are units of their own, and one line starts the handler.

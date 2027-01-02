@@ -2,6 +2,7 @@
 # The work of check-outcomes.sh. Its corpus, units(),
 # is also that of check_core.py and check_lower.py.
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -24,6 +25,10 @@ MARK = re.compile(r"// error\b")
 # the messages kept are those for one system, as a
 # file may be built for some systems alone
 SYSTEM = "linux-x64-musl"
+# a program that only a build refuses may have other
+# code for the machine of this run: its `// expect:`
+# lines are then checked there too
+ELSEWHERE = (platform.system(), platform.machine()) != ("Linux", "x86_64")
 MESSAGE = re.compile(r"^(.+?):(\d+):\d+: (?:warning: |note: )?(.*?)"
                      r"(?: \[([\w-]+)\])?$")
 
@@ -88,16 +93,23 @@ def units():
     return [(slashed(u), g) for u, g in out]
 
 
-def run(unit):
-    # the exit code and the messages, less the totals
-    # and those of `build` where a program says that
-    # the build finds its mistake, at compile time
-    cmd, tmp = [SNDL, "check", "--target", SYSTEM, unit], None
-    if unit.endswith(".sndl"):
-        with open(unit, encoding="utf-8") as f:
-            if "\n// build: fails\n" in f.read():
-                tmp = tempfile.mkdtemp()
-                cmd = [SNDL, "build", "-o", tmp + "/program", unit]
+def is_built(unit):
+    # a program that says that the build finds its
+    # mistake, at compile time
+    if not unit.endswith(".sndl"):
+        return False
+    with open(unit, encoding="utf-8") as f:
+        return "\n// build: fails\n" in f.read()
+
+
+def run(unit, here=False):
+    # the exit code and the messages, less the totals,
+    # for SYSTEM or for the machine of this run
+    target, tmp = [] if here else ["--target", SYSTEM], None
+    cmd = [SNDL, "check"] + target + [unit]
+    if is_built(unit):
+        tmp = tempfile.mkdtemp()
+        cmd = [SNDL, "build"] + target + ["-o", tmp + "/program", unit]
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=600)
     except subprocess.TimeoutExpired:
@@ -247,6 +259,9 @@ def main(args):
             problems = exact_problems(unit, code, messages)
         elif group == "reject":
             problems = loose_problems(unit, code, messages)
+            if ELSEWHERE and not problems and is_built(unit):
+                problems = ["on this machine: " + p for p in
+                            loose_problems(unit, *run(unit, here=True))]
         if problems:
             t[2] += 1
             print("NOT MET %s" % unit)

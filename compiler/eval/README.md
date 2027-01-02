@@ -247,6 +247,13 @@ value: `a` (t.sndl:5) reads `b`
   `package.toml`, or the file's own folder for a
   file the checker reads alone.
 
+`runInclude` (`ctinclude.sndl`) runs the block of an
+`include`, which the checker gives as a unit of its
+own. It is the `maker` of `check.loadUnit` for a
+caller with no cache. `Compiled` has the value of the
+block in `included`, and in `embeds` the files that
+the blocks of a run read.
+
 ### Known calls of a derive
 
 ```
@@ -356,7 +363,9 @@ a failure.
   on Windows and macOS the facts the system
   gives only by a call, as the memory of the
   machine and the groups of the user.
-- Files: `makeHardLink`, `owner` and `setOwner`.
+- Files: `makeHardLink`, `owner`, `setOwner`, `modify`,
+  `setModified`, `writeAt`, `setSize`, and `lock`,
+  `tryLock` and `unlock` of a file.
 - Memory: the address of an array, and a read or
   a write through a pointer.
 - `std/terminal` on the real screen.

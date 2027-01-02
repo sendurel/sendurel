@@ -23,7 +23,9 @@
 // The state: 0 it waits in place, its stack where
 // it ran; 1 it was resumed; 2 it waits in its
 // snapshot; 3 it was resumed with no snapshot, as
-// a frame was not known.
+// a frame was not known; 4 it was put away, and
+// word 24 has the bytes of its stack ("a continuation
+// put away", below).
 //
 // A snapshot is a copy of the stack of the block,
 // from the operation up to the handle, and of all
@@ -95,7 +97,8 @@ extern "C"
 // ("a block that threads share", below), -72 and
 // -80 the frame and the segment of its handle while
 // a `k.resume(v)` has its own in the words 176 and
-// 184 (rtContKept).
+// 184 (rtContKept), -88 the continuation of its block
+// that was put away, or 0.
 //
 // The base is the record whose stack the block of
 // this one runs on: itself, but after a `resume`
@@ -103,7 +106,7 @@ extern "C"
 // does (rtContJoin). The word 96 of a base says
 // that code runs on its stack.
 
-fn recPrefix(): Int = 80
+fn recPrefix(): Int = 88
 
 fn baseOf(rec: Int): Int = sndl_load(rec - 40)
 
@@ -125,6 +128,7 @@ pub fn rtRecNew(words: Int): Int =
   sndl_store(rec - 64, 0)
   sndl_store(rec - 72, 0)
   sndl_store(rec - 80, 0)
+  sndl_store(rec - 88, 0)
   rec
 
 // One holder of a record more. Once threads run,
@@ -1104,11 +1108,7 @@ pub fn rtContNew(rec: Int): Int =
   // an operation of a cleanup is resumed exactly once,
   // though its clause may do it again
   sndl_store(k + 56, if many == 2 and rtInCleanup(rec) then 1024 else many)
-  let first = sndl_load(inPlace())
-  sndl_store(k + 64, 0)
-  sndl_store(k + 72, first)
-  if first != 0 then sndl_store(first + 64, k)
-  sndl_store(inPlace(), k)
+  enlist(k)
   sndl_store(k + 80, sndl_load(rec + 176))
   sndl_store(k + 88, sndl_load(rec + 184))
   sndl_store(k + 96, sndl_load(rec))
@@ -1132,6 +1132,7 @@ pub fn rtContNew(rec: Int): Int =
     // a block inside it that is new since the mark
     snapMark(sndl_load(k + 24))
     snapGive(sndl_load(k + 24), sndl_load(sndl_load(k + 24) + 8), true)
+  if sndl_load(k + 32) == 0 then waitsMore(k)
   k
 
 // Whether a frame of the block that waits at the new
@@ -1188,6 +1189,193 @@ fn unlist(k: Int) =
   let n = sndl_load(k + 72)
   if b == 0 then sndl_store(inPlace(), n) else sndl_store(b + 72, n)
   if n != 0 then sndl_store(n + 64, b)
+  sndl_store(waiting(), sndl_load(waiting()) - 1)
+
+// On that list, as the newest.
+fn enlist(k: Int) =
+  let first = sndl_load(inPlace())
+  sndl_store(k + 64, 0)
+  sndl_store(k + 72, first)
+  if first != 0 then sndl_store(first + 64, k)
+  sndl_store(inPlace(), k)
+  sndl_store(waiting(), sndl_load(waiting()) + 1)
+
+// ---- a continuation put away
+//
+// One that waits in place holds the addresses of
+// its segment and a page of memory or more, though
+// it may use a few hundred bytes. So when many wait,
+// those that have waited longest are put away: the
+// bytes of the stack, from where the block waits to
+// the end of its segment, which has the record of
+// the segment too, go to the heap, and the pages go
+// back to the system (rtPagesAway). The addresses
+// stay the block's, so it never moves and no
+// pointer into it changes. Such a one has the state
+// 4, and is off the list of those in place; word 24
+// has the bytes, after the end of the segment and
+// its size, and word -88 of its base names it. Each
+// use of a continuation brings it home first
+// (bringHome), and so does a snapshot that is put
+// back over its stack (homeAll).
+//
+// Only a block that is alone on one segment is put
+// away: no generator and no handle with a stack of
+// its own waits inside it, and its stack has not
+// grown. Another one waits in place as before. A
+// block that threads share is in a snapshot already.
+//
+// The bytes of the segments that were put away do
+// not count towards the cap of the stacks (`maxStack`):
+// that is for the stacks that run, and for those
+// that wait in place.
+//
+// SNDL_PARK_MB is the memory that those in place may
+// hold before the older half is put away, 16 MB when
+// it is not set. SNDL_PARK=1 puts each away as soon as
+// it waits, to test this.
+
+// The number of those that wait in place, and the
+// number at which the oldest are put away, 0 before
+// it is known: words 384 and 392 of the runtime.
+fn waiting(): Int = sndl_stack_words() + 312
+
+fn awayAt(): Int = sndl_stack_words() + 320
+
+// The number of an environment variable, or -1.
+fn envNumber(name: Str): Int =
+  let v = rtGetenv(rtLit(name) + 16)
+  if v == 0 then return -1
+  var n = 0
+  var i = 0
+  while sndl_load8(v + i) >= 48 and sndl_load8(v + i) <= 57 and i < 9
+    n = n * 10 + sndl_load8(v + i) - 48
+    i += 1
+  if i == 0 then -1 else n
+
+// The most that wait in place.
+fn awayLimit(): Int =
+  if envNumber("SNDL_PARK") == 1 then return 1
+  var mb = envNumber("SNDL_PARK_MB")
+  if mb < 0 then mb = 16
+  let n = mb * 1048576 / hostPage()
+  if n < 2 then 2 else n
+
+// One more waits in place: `k`.
+fn waitsMore(k: Int) =
+  var t = sndl_load(awayAt())
+  if t == 0 then
+    t = awayLimit()
+    sndl_store(awayAt(), t)
+  if t == 1 then
+    let _ = putAway(k)
+    return
+  if sndl_load(waiting()) < t then return
+  // the older half, from the oldest on
+  var last = k
+  var n = 1
+  while sndl_load(last + 72) != 0
+    last = sndl_load(last + 72)
+    n += 1
+  var i = 0
+  while i < n / 2 and last != 0
+    let before = sndl_load(last + 64)
+    let _ = putAway(last)
+    last = before
+    i += 1
+  // the next time when as many again have come as
+  // half of what may wait
+  sndl_store(awayAt(), sndl_load(waiting()) + awayLimit() / 2)
+
+/// Puts away every continuation of this thread that
+/// waits in place and can be: a new stack found no
+/// room below the cap.
+pub fn rtAwayAll() =
+  var k = sndl_load(inPlace())
+  while k != 0
+    let next = sndl_load(k + 72)
+    let _ = putAway(k)
+    k = next
+
+// Puts `k`, which waits in place, away. False when
+// it stays where it is.
+fn putAway(k: Int): Bool =
+  if sndl_load(k + 32) != 0 or sndl_load(k + 56) & 80 != 0 then return false
+  let rec = sndl_load(k + 16)
+  let b = baseOf(rec)
+  if sndl_load(b - 88) != 0 or sndl_load(b + 96) != 0 then return false
+  if threadsOn() and isFar(rec) then return false
+  // no stack of another record inside the block
+  var r = sndl_load(k + 48)
+  while r != rec
+    if r == 0 then return false
+    let kind = sndl_load(r + 16)
+    // but the one whose stack this is: the block was
+    // resumed as the block of `rec` and kept its own
+    // (rtContJoin)
+    if (kind == 1 or kind == 3) and r != b then return false
+    r = sndl_load(r)
+  let sp = sndl_load(k + 40)
+  let seg = sndl_load(sp)
+  if seg != sndl_load(b + 64) or sndl_load(seg) != 0
+      or sndl_load(seg + 8) != 0 or not onSeg(seg, sp) then
+    return false
+  let size = sndl_load(seg + 16)
+  let end = seg + 80
+  // not one with room below its pages (Windows)
+  if sndl_load(seg + 32) != end - size then return false
+  let buf = sndl_alloc(16 + end - sp)
+  if buf == 0 then return false
+  sndl_store(buf, end)
+  sndl_store(buf + 8, size)
+  let _ = memcpy(buf + 16, sp, end - sp)
+  if not rtPagesAway(end - size, size) then
+    sndl_free(buf)
+    return false
+  unlist(k)
+  sndl_store(k + 24, buf)
+  sndl_store(k + 32, 4)
+  sndl_store(b - 88, k)
+  stacksAdd(sndl_stack_words(), 0 - size)
+  true
+
+// Brings `k` home when it was put away: its pages
+// and its bytes are there again, and it waits in
+// place.
+fn bringHome(k: Int) =
+  if sndl_load(k + 32) != 4 then return
+  // the stacks that ended since go back first: many
+  // that are dropped one after the other come home
+  // one at a time
+  leftClear()
+  let buf = sndl_load(k + 24)
+  let end = sndl_load(buf)
+  let size = sndl_load(buf + 8)
+  let sp = sndl_load(k + 40)
+  if not rtPagesHome(end - size, size, hostPage()) then
+    let _ = rtDie("out of memory")
+  let _ = memcpy(sp, buf + 16, end - sp)
+  partFree(buf)
+  sndl_store(k + 24, 0)
+  sndl_store(k + 32, 0)
+  sndl_store(baseOf(sndl_load(k + 16)) - 88, 0)
+  stacksAdd(sndl_stack_words(), size)
+  enlist(k)
+
+// Brings home each continuation whose stack the
+// snapshot `b` writes when it is put back. It then
+// waits in place, and goes to a snapshot of its own
+// before that (evictAll).
+fn homeAll(b: Int) =
+  let buf = sndl_load(b + 24)
+  let n = sndl_load(b + 8)
+  var i = 0
+  while i < n
+    let at = buf + 8 * i
+    i += entrySize(at)
+    if sndl_load(at) == 5 then
+      let k = sndl_load(sndl_load(at + 8) - 88)
+      if k != 0 then bringHome(k)
 
 // The snapshot of a continuation that waits in
 // place, or 0 when a frame is not known.
@@ -1581,6 +1769,7 @@ fn farCont(k: Int) =
 /// `k` crosses to another thread. `rtCross` calls it
 /// through the table of `k` (`sndl_k_cross`).
 pub fn rtContCross(k: Int) =
+  bringHome(k)
   let rec = sndl_load(k + 16)
   if sndl_load(k + 32) == 3 then unknownBug()
   if sndl_load(k + 32) == 0 then
@@ -1763,6 +1952,7 @@ fn arrive(k: Int) =
 // waits. `again`: it may be resumed again.
 fn contReady(k: Int, again: Bool): Int =
   arrive(k)
+  bringHome(k)
   let flags = sndl_load(k + 56)
   if flags & 1024 != 0 then
     if flags & 2048 != 0 then
@@ -1803,6 +1993,7 @@ fn contReady(k: Int, again: Bool): Int =
       twinMark(k)
       twinOwn(k)
   else
+    homeAll(sndl_load(k + 24))
     evictAll()
     if shared and many then
       twinMark(k)
@@ -1924,6 +2115,32 @@ pub fn rtContJoin(k: Int, fp: Int): Int =
   sndl_dec_c(f)
   to
 
+/// The unit with the frame `fp` ends by a call that
+/// takes its place, and nothing that the call reads
+/// is the unit's own. When it is the block of a
+/// handle that no continuation holds, the handle
+/// gives the block up here: a continuation kept
+/// from now on has no frame of it. So a block may
+/// put its own continuation where it took its
+/// function from, and the two do not hold each
+/// other.
+pub fn rtBlockLast(fp: Int) =
+  let ret = retAt(sndl_load(sndl_stack_words() + 8), fp + 8)
+  let tb = tableOf(sndl_tables(), ret)
+  if tb == 0 then return
+  let s = rtSiteOf(tb, ret)
+  if s < 0 then return
+  let x = recordOf(tb, s)
+  if x == 0 or u32(x) != 4 then return
+  let to = sndl_load(sndl_load(fp))
+  if not isMulti(to) or not isActive(to) then return
+  if sndl_load(to + 88) != 1 then return
+  if baseOf(to) != to or sndl_load(to - 8) != 1 then return
+  if threadsOn() and isFar(to) then return
+  let f = sndl_load(to + 72)
+  sndl_store(to + 72, 0)
+  sndl_dec_c(f)
+
 /// The stack that a record had of its own.
 pub fn rtSegsFree(rec: Int) = rtGenFree(rec)
 
@@ -1940,6 +2157,7 @@ pub fn bCopy(k: Int): Int =
   if sndl_load(k + 56) & 64 != 0 then
     let _ = rtBug(rtLit("not built: a copy of a continuation from another thread that waits in an operation of a provider with state"))
   arrive(k)
+  bringHome(k)
   let st = sndl_load(k + 32)
   if st == 3 then unknownBug()
   if st == 1 then
@@ -1966,6 +2184,7 @@ pub fn bCopy(k: Int): Int =
 /// was not resumed, which is a bug: its block is
 /// ready to run on.
 pub fn rtContLeft(k: Int): Int =
+  bringHome(k)
   let rec = sndl_load(k + 16)
   if sndl_load(k + 32) == 0 and sndl_load(k + 56) & 133 == 0 and unserved(k, rec) then
     sndl_store(k + 56, 0)
@@ -1973,6 +2192,10 @@ pub fn rtContLeft(k: Int): Int =
     sndl_dec_c(k)
     return rec
   keptOr(k)
+  // SNDL_PARK=1: one that the clause gave away waits
+  // from here on
+  if sndl_count(k) > 1 and sndl_load(awayAt()) == 1 then
+    let _ = putAway(k)
   sndl_dec_c(k)
   0
 
@@ -2022,6 +2245,7 @@ pub fn rtContFree(k: Int) =
 /// list, or 0 (rtContBugs).
 fn rtContEnd(k: Int): Int =
   arrive(k)
+  bringHome(k)
   let rec = sndl_load(k + 16)
   let st = sndl_load(k + 32)
   // the cleanups of one that ran have run
@@ -2042,6 +2266,7 @@ fn rtContEnd(k: Int): Int =
       // have run, by the list of those that are left
       stacksTake(k, rec)
       snapLeft(b)
+      homeAll(b)
       evictAll()
       snapBack(b, false)
       snapDec(b, true)

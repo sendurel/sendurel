@@ -66,6 +66,9 @@ kind    = "app"
 
 [build.linux]
 link = "system"
+
+[build.windows]
+link = "system"
 T
 build() { "$M" build --target "$1" -o "$2" "$D/app" > "$D/log" 2>&1; }
 check() {

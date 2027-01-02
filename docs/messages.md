@@ -165,6 +165,28 @@ If the function must own the value, it takes `cs: List<Counter>` and removes the
 
 A borrow may have a name, as `let d = &c`, and the name is lent on in the same way. It is not moved, stored or returned either.
 
+An index lends its item, since the list, the array or the map keeps it. So `let c = cs[0]` is refused when the items are not plain:
+
+```
+fn first(cs: List<Counter>): Int =
+  let c = cs[0]
+  c.next()
+
+fn main() = print(first([counter(0)]))
+```
+
+Name the item in its place:
+
+```
+fn first(cs: List<Counter>): Int =
+  let c = &cs[0]
+  c.next()
+
+fn main() = print(first([counter(0)]))
+```
+
+To have the item itself, take it out with `pop`, or put another in its place: `let c = exchange(!cs[0], counter(9))`.
+
 ### U03
 
 > `c` is moved inside a loop, and the next round would find it moved: move it after the loop, or make it a `var` that gets a new value [U03]
@@ -208,6 +230,8 @@ fn main() =
   let xs = [1, 2].map(n => n + peek(&c))
   print("{xs}")
 ```
+
+U04 also refuses a move in the guard of an arm, as `Some(c) if take(c) > 3 => 1`. When the guard is false, the arms below still match the value.
 
 ### U05
 
@@ -332,7 +356,15 @@ fn main() =
   visit(&d, 2) orelse print("shut")
 ```
 
-U09 also says "is dropped at the end of" when no line closes the resource at all.
+U09 also says "is dropped at the end of" when no line closes the resource at all. It says "nothing closes" where a part of a value is taken, and another part that is a resource stays behind, as in `Two(a, _) => a.close()`.
+
+A resource with no name has nothing that closes it, unless it moves on at once. To call it, or to lend it, give it a name with `use`:
+
+```
+door().enter(1)      // error
+use d = door()
+d.enter(1)           // ok
+```
 
 ### U10
 

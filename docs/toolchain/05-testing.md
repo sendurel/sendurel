@@ -9,6 +9,7 @@ The language has one testing construct, the `test` declaration. Everything else 
 | Assertions | `assert`, a function with a `Code` parameter | Core |
 | Replace a dependency | A provider installed with `with` | Core |
 | Mocks, call order and count | `mock<E>()`, generated per effect | Library |
+| Record and replay | `recorded(real, into: t)` and `replayed(t)` on a `tape<E>()` | Library |
 | Reusable fixtures | A function marked `@fixture` | Annotation |
 | Retry, timeout, steps | `retry`, `timeout`, `step` | Library |
 | Property tests | `arbitrary<T>()`, and a runner that shrinks | Library |
@@ -92,7 +93,7 @@ test "approve saves once, after loading" {
 - Patterns take `any` or a predicate: `.save(where(.total > 0))`.
 - A stub can fail: `db.on(.find(99)).exits(missing)`.
 - The argument of `exits` is read as an exit, as after `exit`, when it is a lower-case name alone or called with one value.
-- `on`, `count`, `calls`, `order` and `provider` are found by a dot call on a `Mock`, with no import. `mock`, `spy`, `any` and `where` are imported from `std/test`.
+- `on`, `count`, `calls`, `order` and `provider` are found by a dot call on a `Mock`, with no import. `mock`, `spy`, `any`, `where`, `tape`, `recorded` and `replayed` are imported from `std/test`.
 - A mock is installed with its provider: `with Db = db.provider`. The `Mock` itself is no `Db`, and stays to be read after the `with`.
 - The value of `returns` has the operation's result type, and the exit of `exits` is one of the operation's exits. Both are checked when the test is compiled.
 - A stub can vary by call. Each `returns` or `exits` adds the next answer. Calls take the answers in order, and the last one repeats.
@@ -116,6 +117,7 @@ db.on(.find(99)).exits(missing)
 
 - A call that no stub matches is recorded in the log, and is then a `bug`: "the mock has no stub for .load(7)". So is a stub with no answer. This holds for an operation with no result too.
 - `spy(RealDb)` records every call. A call that a stub answers gets the stub's answer, and every other call is forwarded to the real provider. So a test can fake one failing call of a real provider.
+- `recorded(real, into: t)` writes each call of a real provider with its answer to a tape, and `replayed(t)` answers the same calls again with no provider. The page of `std/test` has the rules.
 
 Only effects and codata values can be replaced. A direct call to a plain function is fixed at compile time. To substitute one in a test, make it an effect operation or pass it as a parameter.
 
@@ -274,6 +276,14 @@ sndl test --timeout 60
 - `--tag slow` runs the tests marked with the tag, and `--tag -slow` those that are not. It takes the text in `Tag("slow")`. A test that runs fits each `--tag` and the `--name`.
 - A test that is left out is still checked. It has no line in the report and counts in no total. When no test is left at all, the run fails.
 - `--timeout` gives each test a limit in seconds, and none is the default. A test with `@cases` has it for all its cases together. The test that passes the limit fails, with its name, and the run goes on with the tests after it. No code can be stopped from outside, so the runner ends and is started again: what the test held is not closed by its `close`, and a fixture kept for a module or a run is made again.
+
+**Tests beside each other.** When a run lasts longer than a fifth of a second, tests that reach nothing outside run beside each other, in several processes. `build.threads` of the settings says how many ([Tooling](02-tooling.md)).
+
+- A test reaches outside when its code, or any code it may call, can read the clock, the environment, files, the network or standard input, start a process, call a function of C, or use a module value that changes. Such tests run one after another, in the order of the files.
+- A run that keeps a fixture for more than one test has all its tests in one process.
+- What is printed is the same as from one process, in the same order.
+- A test that fails beside others runs once more alone, and that run is the one that is told. So does one that writes on the standard error.
+- With `build.threads` at 1, all tests run in one process.
 
 A test can have a limit of its own, with `@timeLimit` of `std/test`. It names the unit, and the number is written out: a bare `@timeLimit(5)` is refused. It wins over `--timeout`.
 

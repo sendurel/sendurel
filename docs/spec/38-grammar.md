@@ -171,6 +171,7 @@ modifier = "pub" | "opaque" | "open"
 annot  = "@" [name "."] word [args]
 decl   = import | fn | data | codata
        | given | alias | derive
+       | include
        | annotation | test | extern
        | let | var
 ```
@@ -423,9 +424,12 @@ clause  = "." name ["(" list(cparam) ")"]
 cparam  = name ":" type | pattern
 derive  = "derive" Cap "<" Cap ">"
           "=" (BLOCK | statement)
+include = "include" "comptime"
+          "{" BLOCK "}"
 ```
 
 - `given` takes no `pub`.
+- `include` and `comptime` are names elsewhere. Before a block they stand on one line.
 - The form with an `expr` names the default provider of an effect.
 - A `given` with no `=` ends with its line. It writes nothing: each operation has a default, or `@builtin` stands above it.
 - In the `needs` of an alias `_` may stand after `=>`, for a type that is not named.

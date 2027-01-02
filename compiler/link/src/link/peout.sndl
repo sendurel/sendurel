@@ -110,8 +110,8 @@ fn loadKind(w: Int): Int | bad: Str =
 // in memory: symbol `sv` and the addend that
 // the instruction holds. An instruction that
 // the relocation is not for is refused.
-fn relocateArm(buf: !List<U8>, at: Int, kind: Int, sv: Int, p: Int)
-    | bad: Str =
+fn relocateArm(buf: !List<U8>, at: Int, kind: Int, sv: Int, p: Int,
+               start: Int) | bad: Str =
   let w = s32(buf, at) & 0xffffffff
   let imm = (w >> 10) & 4095
   var k = 0
@@ -143,6 +143,41 @@ fn relocateArm(buf: !List<U8>, at: Int, kind: Int, sv: Int, p: Int)
     7 =>
       k = loadKind(w) on bad(t) => exit bad(t)
       add = imm << lowScale(k)
+    8 =>
+      set(!buf, at, sv - start + s32(buf, at), 4)
+      return
+    9 | 10 =>
+      // an add of the low or the high 12 bits of
+      // an offset in the section
+      if w & 0x5f000000 != 0x11000000 then
+        exit bad("the offset in a section is not for an add")
+      let x = sv - start + imm
+      if x < 0 or x >= 0x1000000 then
+        exit bad("an offset in a section that is too large")
+      let part = if kind == 9 then x & 4095 else x >> 12
+      set(!buf, at, (w - (w & field)) | (part << 10), 4)
+      return
+    11 =>
+      let lk = loadKind(w) on bad(t) => exit bad(t)
+      let x = ((sv - start) & 4095) + (imm << lowScale(lk))
+      if x % (1 << lowScale(lk)) != 0 or x >= 0x1000 << lowScale(lk) then
+        exit bad("an offset in a section that a load does not reach")
+      set(!buf, at, (w - (w & field)) | ((x >> lowScale(lk)) << 10), 4)
+      return
+    15 =>
+      // a branch on a condition
+      if w & 0xfe000000 != 0x54000000 and w & 0x7e000000 != 0x34000000 then
+        exit bad("a branch on a condition is not at one")
+      if w & (0x7ffff << 5) != 0 then exit bad("a branch with an addend")
+      k = akCondbr19
+      field = 0
+    16 =>
+      // a branch on one bit
+      if w & 0x7e000000 != 0x36000000 then
+        exit bad("a branch on a bit is not at one")
+      if w & (0x3fff << 5) != 0 then exit bad("a branch with an addend")
+      k = akTstbr14
+      field = 0
     17 =>
       set(!buf, at, sv - (p + 4) + s32(buf, at), 4)
       return
@@ -254,6 +289,46 @@ fn neededHint(missing: List<Str>, needs: List<Str>,
     + "each DLL of Windows that it calls, as needs = [\"kernel32\"] "
     + "under [native.windows]"
 
+// Whether a member of a library is a short
+// record of an import: it names a function
+// and the DLL that has it, and holds no code.
+fn isImportMember(b: Bytes): Bool =
+  b.size >= 20 and num(b, 0, 2) == 0 and num(b, 2, 2) == 0xffff
+
+// The DLL of a short record of an import, and
+// the name that the DLL gives the function by.
+fn importMember(b: Bytes): (Str, Str) | bad: Str =
+  let kind = (num(b, 18, 2) >> 2) & 7
+  let name = cstr(b, 20)
+  let at = 20 + name.byteSize + 1
+  if at >= b.size then exit bad("the record of an import is cut off")
+  let dll = cstr(b, at)
+  if kind == 0 then
+    exit bad("{name} is imported by its number in {dll}, which is "
+      + "not linked")
+  var real = name
+  if kind == 2 or kind == 3 then
+    let c = if real.byteSize > 0 then real.bytes[0].toInt else 0
+    if c == 63 or c == 64 or c == 95 then
+      real = real[1..real.byteSize]
+  if kind == 3 then
+    real = real.split("@")[0]
+  if kind == 4 then
+    let e = at + dll.byteSize + 1
+    if e >= b.size then exit bad("the record of an import is cut off")
+    real = cstr(b, e)
+  (dll, real)
+
+// The key that puts the parts of a section in
+// their order: those named `name$suffix` by
+// their suffix, as the format says, and the
+// others as they came.
+fn partKey(out: Int, name: Str, seq: Int): Str =
+  let d = name.indexOf("$") orelse -1
+  let suffix = if d < 0 or name.startsWith(".ctors") then ""
+    else name[d..name.byteSize]
+  "{out}".padStart(6, '0') + suffix + "!" + "{seq}".padStart(9, '0')
+
 /// The program of a link for Windows, as
 /// bytes, made with no other tool. `objects`
 /// are the job's objects in order; the
@@ -286,6 +361,10 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
   for l in libs
     shelves .= push(shelfOf(l.name, l.data, true) on bad(e) => exit bad(e))
   var taken: Set<(Int, Int)> = Set([])
+  // the DLL of each name that a member of a
+  // library imports, and the name the DLL has
+  // it by
+  var imported: Map<Str, (Str, Str)> = [:]
   // the objects and the names they define
   var objs: List<WObj> = []
   var defs: Map<Str, WDef> = [:]
@@ -366,11 +445,29 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
         taken .= add((li, at))
         let (member, data) = libraryMember(shelves[li], at)
           on bad(e) => exit bad(e)
+        if isImportMember(data) then
+          let (dll, real) = importMember(data) on bad(t) =>
+            exit bad(LinkError("{shelves[li].name}({member}): {t}", []))
+          if not imported.has(n) then
+            imported = imported with [n: (dll, real)]
+          continue
         all .= push(data)
         called .= push("{shelves[li].name}({member})")
   // what nothing reaches is left out
-  var kept = keptCoff(objs, own, defs,
+  var kept = keptCoff(objs, own, members, defs,
     defs.get(job.entry) orelse WDef(-1, 0))
+  // the entry of the table of functions for a
+  // section that is left out goes with it
+  for (oi, o) in objs.indexed
+    if oi < members then continue
+    for (si, s) in o.file.sections.indexed
+      if not s.name.startsWith(".pdata") or s.relocations.isEmpty then
+        continue
+      let rec = bits(s.relocations[0].symbol)
+      if rec >= o.symOf.size or o.symOf[rec] < 0 then continue
+      let y = o.syms[o.symOf[rec]]
+      if y.storage == pe.classExternal then continue
+      if again.has((oi, bits(y.section) - 1)) then again .= add((oi, si))
   for (o, sec) in again
     kept.live[kept.secAt[o] + sec] = false
 
@@ -412,7 +509,14 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
         // and nobody has is one of the C library,
         // or of a DLL that the library needs
         var dll = ""
-        if oi >= members then
+        if imported.has(n) then
+          let (d, real) = imported.get(n) orelse ("", "")
+          if real != n then
+            exit bad(LinkError("{o.name} calls {n}, which {d} has by the "
+              + "name {real}; a function with another name in its DLL "
+              + "is not linked", []))
+          dll = d
+        else if oi >= members then
           if not looked then
             if dllNames == "" then
               exit bad(LinkError("{o.name} calls {n}, and the list that says "
@@ -448,12 +552,14 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
   var outs: List<WOut> = []
   var index: Map<Str, Int> = [:]
   var chunks: List<WChunk> = []
+  // each part with its key, then in the order of
+  // the keys
+  var parts: List<(Str, Int, Int)> = []
+  var partOut: List<Int> = []
   oi = 0
   while oi < objs.size
     let o = objs[oi]
     let n = o.file.sections.size
-    var out = List.repeat(-1, n + 1)
-    var at = List.repeat(0, n + 1)
     var si = 0
     while si < n
       let s = o.file.sections[si]
@@ -465,27 +571,54 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
         let name = if s.name.startsWith(".ctors.") then ".ctors"
           else beforeDollar(s.name)
         if oi >= members then
-          if name == ".CRT" and not s.name.startsWith(".CRT$XC") then
+          if name == ".CRT" and not s.name.startsWith(".CRT$XC")
+              and not s.name.startsWith(".CRT$XL")
+              and not s.name.startsWith(".CRT$XD") then
             exit bad(LinkError("{o.name}: {s.name} holds code for the end "
-              + "of the program or for each thread, which is not linked", []))
-          if name == ".tls" or name == ".dtors" then
-            exit bad(LinkError("{o.name}: {s.name} is not linked: a "
-              + "static library for Windows has no variable of a thread "
-              + "and no code for the end of the program", []))
+              + "of the program, which is not linked", []))
+          // the functions of C for the end of the
+          // program are left out: the system takes
+          // the memory back
+          if name == ".dtors" then
+            si += 1
+            continue
         var k = index.get(name) orelse -1
         if k < 0 then
           k = outs.size
-          outs .= push(WOut(name, fl & wKeep, 0, 0,
-            wRank(name, fl)))
+          // the variables of a thread are data
+          // with bytes, whatever the first part says
+          let keep = if name == ".tls" then 0xc0000040 else fl & wKeep
+          outs .= push(WOut(name, keep, 0, 0, wRank(name, keep)))
           index = index with [name: k]
-        let pos = alignUp(outs[k].size, wAlign(fl))
-        out[si + 1] = k
-        at[si + 1] = pos
-        outs[k] = outs[k] with (size: pos + size)
-        chunks .= push(WChunk(k, oi, si, pos))
+        parts .= push((partKey(k, s.name, parts.size), oi, si))
+        partOut .= push(k)
       si += 1
-    objs[oi] = o with (out: out, at: at)
+    objs[oi] = o with (out: List.repeat(-1, n + 1), at: List.repeat(0, n + 1))
     oi += 1
+  // where the functions before `main` are in
+  // `.CRT`: the parts `.CRT$XC`
+  var xcFrom = -1
+  var xcTo = -1
+  for (key, poi, psi) in parts.sortBy(x => x.0)
+    let s = objs[poi].file.sections[psi]
+    let fl = bits(s.characteristics)
+    let size = if s.data.size > 0 then s.data.size
+      else bits(s.rawSize)
+    let name = if s.name.startsWith(".ctors.") then ".ctors"
+      else beforeDollar(s.name)
+    let k = index.get(name) orelse 0
+    let pos = alignUp(outs[k].size, wAlign(fl))
+    var o = objs[poi]
+    var out = o.out
+    var at = o.at
+    out[psi + 1] = k
+    at[psi + 1] = pos
+    objs[poi] = o with (out: out, at: at)
+    outs[k] = outs[k] with (size: pos + size)
+    chunks .= push(WChunk(k, poi, psi, pos))
+    if s.name.startsWith(".CRT$XC") then
+      if xcFrom < 0 then xcFrom = pos
+      xcTo = pos + size
   // the stubs go at the end of the code
   let textAt = index.get(".text") orelse -1
   if textAt < 0 then
@@ -495,7 +628,7 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
   // and the probe of the stack
   let crtAt = index.get(".CRT") orelse -1
   let ctorsAt = index.get(".ctors") orelse -1
-  let inits = crtAt >= 0 or ctorsAt >= 0
+  let inits = xcFrom >= 0 or ctorsAt >= 0
   let initAt = alignUp(stubsAt + stubSize * stubNames.size, 16)
   let initCode = if arm then 4 * initArm.size else initX64.size
   let probeAt = alignUp(initAt + (if inits then initCode else 0), 16)
@@ -665,8 +798,8 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
           + from.at[sec] + bits(y.value), 8)
         based .= push(u.rva + ownAt + 8 * x)
     if k == textAt and inits then
-      let a = if crtAt >= 0 then outs[crtAt].rva else 0
-      let b = if crtAt >= 0 then a + outs[crtAt].size else 0
+      let a = if xcFrom >= 0 then outs[crtAt].rva + xcFrom else 0
+      let b = if xcFrom >= 0 then outs[crtAt].rva + xcTo else 0
       let c = if ctorsAt >= 0 then outs[ctorsAt].rva else 0
       let d = if ctorsAt >= 0 then c + outs[ctorsAt].size else 0
       putInit(!buf, initAt, u.rva + initAt, arm, a, b, c, d, entry0)
@@ -696,7 +829,9 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
         let at = c.at + off
         let kind = bits(r.kind)
         if arm and kind != 0 and kind != armAddr64.toInt then
-          relocateArm(!buf, at, kind, sv, p) on bad(t) =>
+          let sp = secOf[c.obj][si]
+          let start = if sp > 0 then outs[order[sp - 1]].rva else 0
+          relocateArm(!buf, at, kind, sv, p, start) on bad(t) =>
             exit bad(LinkError("{what}: {t}", []))
         else if arm and kind != 0 or kind == 1 then
           if off + 8 > s.data.size then
@@ -730,7 +865,7 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
 
   // the base relocations: for each page, the
   // offsets of the addresses in it
-  let sortedBased = based.sort()
+  let sortedBased = based.sort
   var rb: List<U8> = []
   var i = 0
   while i < sortedBased.size
@@ -769,6 +904,15 @@ pub fn windowsImage(job: Job, objects: List<Bytes>,
   if pd >= 0 then
     dirs[pe.dirException] = pe.Dir(outs[pd].rva.wrapU32,
       outs[pd].size.wrapU32)
+  // the table of the variables of a thread, which
+  // a library of C defines by this name
+  let tu = defs.get("_tls_used") orelse WDef(-1, 0)
+  if tu.obj >= 0 then
+    let o = objs[tu.obj]
+    let sec = bits(o.syms[tu.sym].section)
+    if sec > 0 and sec < o.out.size and o.out[sec] >= 0 then
+      dirs[9] = pe.Dir((outs[o.out[sec]].rva + o.at[sec]
+        + bits(o.syms[tu.sym].value)).wrapU32, 40)
   if markAt >= 0 then
     dirs[pe.dirDebug] = pe.Dir((outs[roAt].rva + markAt).wrapU32,
       pe.debugSize.wrapU32)

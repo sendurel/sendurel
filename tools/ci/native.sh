@@ -4,7 +4,8 @@
 # (compiler/machine/tests/native.d/) built and run
 # on the system of this machine, as many at a time
 # as there are processors, then the totals. SNDL
-# is the tool (default out/ci/sndl). Exits with 1
+# is the tool (default out/ci/sndl). POISON=1 fills
+# the memory a case frees. Exits with 1
 # when a case fails. Run from the root.
 set -uo pipefail
 SNDL=${SNDL:-out/ci/sndl}
@@ -22,7 +23,8 @@ log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 for f in "${files[@]}"; do
   f=${f##*/}
-  echo "${f%.*}"
+  # check-native.sh names a package with its ending
+  echo "${f%.sndl}"
 done | xargs -P "$jobs" -n 20 \
   compiler/machine/scripts/check-native.sh > "$log" 2>&1
 bad=$?

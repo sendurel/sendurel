@@ -488,6 +488,22 @@ fn logged<E>(inner: E): E
   }
 
 let a = reply(Db.find, draft)
+
+// the clause for each operation of an
+// effect that has no clause of its own
+handle body()
+  .save(d) => resume(0)
+  call(c: Call<Db>) =>
+    log(c.text)
+    resume(c.pass())
+
+// the clause for each call of a rest
+fn traced<T, ..R>(body: {T needs ..R})
+    : T needs ..R, Effect<..R> =
+  handle body()
+    call(c: Call<..R>) =>
+      log(c.text)
+      resume(c.pass())
 ```
 
 ## Resources and state
@@ -580,7 +596,20 @@ fn sort(xs: ![Int]) = ...
 let header = &buf[0..16]   // reads
 let body   = &buf[16..]
 let win    = !buf[16..]    // stores
+
+// a vector: 16, 32 or 64 bytes of lanes
+let v: F32x4 = [1.0, 2.0, 3.0, 4.0]
+let w = v * 2 + F32x4.splat(0.5)
+let m = w.gt(v)          // Mask<F32, 4>
+let most = m.select(w, v)
+let n = U32x4.splat(7) +% [1, 2, 3, 4]
 sort(!nums[..n])           // the call says so
+// a list too: `&xs`, and `!xs` of a `var`
+var xs = [3, 1, 2]
+sort(!xs[1..])             // [3, 1, 2]
+// a type with a slice in it is a borrow
+data Window = (items: &[Int], at: Int)
+let w = Window(&xs, 1)     // holds `xs`
 
 fn pop<T>(xs: !List<T>): T | empty = ...
 
@@ -975,6 +1004,12 @@ let crc = comptime { buildTable() }
 // more than 1 million steps
 @limit(steps: 50_000_000)
 let big = comptime { buildBigTable() }
+
+// source for the module, from a block
+include comptime {
+  proto.module(embed<Str>("data/a.proto"))
+}
+
 let schema: Str =
   embed("data/schema.sql")
 
@@ -1071,6 +1106,19 @@ extern "sysv64"
 let c2 = if cpu.has(Crc32cNi) then
     unsafe step(c, w)
   else plainStep(c, w)
+
+// a block of assembly with operands
+@when(build.target.arch == X64)
+fn stamp(seed: U64): (U64, U32) =
+  unsafe asm(r"""
+    rdtsc
+    xor {s}, rax
+    """,
+    s: inout(reg, seed),
+    output<U32>(edx),
+    k: table(squares),
+    n: number(16),
+    options: [wipe])
 
 // the default, and a version for a target
 fn turn(x: U32): U32 = plain(x)

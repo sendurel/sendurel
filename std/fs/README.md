@@ -79,18 +79,25 @@ out.relativeTo(path("src"))
 ```
 pub effect Fs =
   .open(path: Path): File | io: IoError
-  .create(path: Path): File
-      | io: IoError
-  .createNew(path: Path): File
-      | io: IoError
-  .append(path: Path): File
+  .create(path: Path,
+          mode: Mode = Mode.fromBits(0o644))
+      : File | io: IoError
+  .createNew(path: Path,
+             mode: Mode = Mode.fromBits(0o644))
+      : File | io: IoError
+  .append(path: Path,
+          mode: Mode = Mode.fromBits(0o644))
+      : File | io: IoError
+  .modify(path: Path): File
       | io: IoError
   .exists(path: Path): Bool
   .info(path: Path): FileInfo
       | io: IoError
   .list(dir: Path): List<Path>
       | io: IoError
-  .makeDir(dir: Path) | io: IoError
+  .makeDir(dir: Path,
+           mode: Mode = Mode.fromBits(0o755))
+      | io: IoError
   .remove(path: Path) | io: IoError
   .rename(from: Path, to: Path)
       | io: IoError
@@ -118,12 +125,15 @@ pub effect Fs =
       | io: IoError
   .linkInfo(path: Path): FileInfo
       | io: IoError
+  .setModified(path: Path, time: Instant)
+      | io: IoError
 ```
 
 The operations are called by their bare names once `Fs` is imported: `exists(p)`. The full form is `Fs.exists(p)`.
 
 - `open` opens a file for reading. `create` makes it, or empties it, for writing. `append` opens it for writing at its end, and makes it when it is missing.
 - `createNew` makes a file that is not there yet, and takes `io` with `Exists` when anything is at the path, a link that leads to nothing too. The question and the making are one step, so of two programs only one gets the file: it serves for a lock file, and for never writing over a file.
+- `modify` opens a file that is there, to read and write it at offsets. It is neither emptied nor made: a missing file is `io` with `NotFound`.
 - `create`, `createNew` and `append` take `io` with `NotFound` when the directory is missing.
 - `create`, `append` and `makeDir` take `io` with `Exists` when something of the other kind is at the path: a directory where a file is wanted, or a file where a directory is.
 - On Linux and macOS, with a file above in the path, as in `notes.txt/x`, `makeDir`, `remove` and `rename` take `io` with `Exists`. Each other operation takes it with the system's own `Other`.
@@ -156,7 +166,14 @@ pub resource codata File =
   .writer(): Writer
   .readAt(offset: NonNegInt, max: NonNegInt)
       : Bytes | io: IoError
+  .writeAt(offset: NonNegInt, data: Bytes)
+      | io: IoError
   .size(): Int | io: IoError
+  .setSize(size: NonNegInt) | io: IoError
+  .lock(shared: Bool = false) | io: IoError
+  .tryLock(shared: Bool = false): Bool
+      | io: IoError
+  .unlock()
   .close()
 
 pub data FileInfo =
@@ -175,8 +192,13 @@ pub data FileKind =
 - A write may be kept back. `flush` of the writer and `close` push it out.
 - `close` takes no exit, so a write that fails there is lost. A careful program calls `flush` first.
 - `readAt(offset, max)` reads up to `max` bytes from `offset`, and fewer at the end. It moves nothing, so the reader and another `readAt` are not disturbed. A negative `offset` or `max` is a `bug`.
+- `writeAt(offset, data)` writes all of `data` at `offset`. It moves no reader and no writer, and what a writer holds back is not counted: `flush` first. Past the end of the file it leaves zeros between. A negative `offset` is a `bug`.
+- `writeAt` is for a file that was made, or opened with `modify`. On a file from `open` or from `append` it is a `bug`: a file that appends writes at its end only.
+- A file from `modify` is read and written at offsets only. Its `reader()` and `writer()` are a `bug`.
 - `size()` is the size of the file in bytes.
+- `setSize(size)` cuts the file to `size` bytes, or lengthens it with zeros. It moves no reader and no writer: a writer that stood past the new end leaves zeros before what it writes next. It is for the same files as `writeAt`, and a `bug` on the others. A negative `size` is a `bug`.
 - `size` of a `FileInfo` is in bytes. `info` follows a link and describes what it points to.
+- `setModified(path, time)` sets the time of the last change, which `info` gives as `modified`. It follows a link, and sets the time of a directory too. The disk keeps as much of the nanoseconds as it can. The time of the last read is left as it is, and has no operation.
 
 ```
 fn save(p: Path, data: Bytes)
@@ -185,6 +207,13 @@ fn save(p: Path, data: Bytes)
   let w = f.writer()
   w.write(data)
   w.flush()
+```
+
+```
+fn stamp(p: Path, at: Int, mark: Bytes)
+    | io: IoError =
+  use f = modify(p)
+  f.writeAt(at, mark)
 ```
 
 ## Whole trees
@@ -196,7 +225,7 @@ pub fn move(from: Path, to: Path)
     | io: IoError needs Fs
 ```
 
-- `copyTree` copies a file, a link or a directory with all it holds, with the modes. A link stays a link. A special file is `Invalid`, and so is a `to` inside `from`.
+- `copyTree` copies a file, a link or a directory with all it holds, with the modes. A link stays a link. A special file is `Invalid`, and so is a `to` that is `from` or lies inside it, also when a link, `..` or another spelling leads there. Nothing is written then.
 - `move` is a `rename` on one disk. To another disk it copies and then removes the source.
 
 ## Watching a directory
@@ -218,6 +247,29 @@ for c in watch(path("src"))
 
 `watch` looks at the tree every `every` and gives what differs: the kind, the size and the time of each path. It does not ask the system to tell it, so a change that is undone between two looks is not seen. It does not return.
 
+## Locks
+
+```
+use f = modify(path("counter"))
+f.lock()
+let n = f.readAt(0, 8)
+f.writeAt(0, next(n))
+f.unlock()
+```
+
+A lock of the system is taken on an open file, and holds between open files: of one program or of several.
+
+- `lock()` waits until it has the lock. While it waits the other tasks run, and a cancel ends the wait.
+- `tryLock()` does not wait. It gives `true` when it has the lock.
+- With `shared: true` many files hold the lock at once. Without it one holds it alone, and no sharer beside it.
+- `unlock()` gives the lock back, and so does `close`. The system gives it back too when the program ends, however it ends.
+- A file holds one lock at most. Asking again while it holds one is a `bug`: `unlock` first. Between the two another file may take it.
+- Any file takes a lock, also one from `open`.
+- On Linux and macOS the lock holds among the programs that ask for it: a program that does not ask reads and writes the file all the same. On Windows the system also refuses the reads and writes of other open files while one holds the lock alone, and every write while it is shared, also of the file that holds it; they take `io` with `Other`.
+- `memoryFs` keeps locks between its open files. It does not wait: `lock` of a file whose lock is held takes `io` with `Other`.
+
+The two kinds are apart by their names and by what they are asked of. A lock of the system is asked of a `File`: `f.lock()`. A lock file is made at a `Path`: `lockFile(p)`. The older name of it, `lock(p)`, is obsolete: a call of it is reported with a warning that names `lockFile`.
+
 ## Lock files
 
 ```
@@ -225,12 +277,12 @@ pub resource codata LockFile =
   .path(): Path
   .close() needs Fs
 
-use l = lock(path("work.lock"))
+use l = lockFile(path("work.lock"))
   on taken => return
   on io(e) => exit io(e)
 ```
 
-`lock` makes the file with `createNew`, so only one of two programs gets it, and `close` removes it. The system does not enforce such a lock. A program that is killed leaves the file behind.
+`lockFile(p)` makes the file with `createNew`, so only one of two programs gets it, and `close` removes it. The system knows nothing of such a lock. A program that is killed leaves the file behind, which a lock of the system never does. A lock file works on every disk, also on one shared over a network, where a lock of the system may not.
 
 ## Temporary files
 
@@ -357,12 +409,19 @@ pub fn runnable(m: Mode): Mode
 - The special bits (set user, set group, sticky) are not in a `Mode`. `setMode` keeps them as they are.
 - On Windows `mode` gives the same `Access` to all three classes: `read` is true, `write` is false when the read-only attribute is set, and `run` is true for a directory and false for a file. `setMode` reads only `owner.write` and sets or clears the attribute. It ignores the rest, with no failure. A program that sets a key to owner only is not protected on Windows.
 - `copy` gives the new file the mode of the old one. `rename` keeps the mode.
+- `create`, `createNew`, `append` and `makeDir` take the mode of what they make as a second argument, so a file is never there with another mode, not for a moment. Left out, it is `0o644` for a file and `0o755` for a directory. The system's mask of the program takes bits away from it, as from every file a program makes. Something that is there already keeps its mode.
+- `makeDir` gives the mode to the directory it was asked for. The directories it makes above that one get `0o755`.
+- The file that made a file writes it, whatever the mode says: a file made with `0o400` is written once, by its maker.
+- On Windows only `owner.write` of the mode of a new file counts, as for `setMode`, and a new directory has no mode.
 
 ```
 let m = mode(out)
 setMode(out, m.runnable)
 
 setMode(key, Mode.fromBits(0o600))
+
+// made for its owner only
+use f = createNew(key, Mode.fromBits(0o600))
 ```
 
 ## Owners
@@ -397,11 +456,11 @@ pub fn rooted(dir: Path): Fs needs Fs
 - `memoryFs` reads a path from `/`, with its `.` and `..` folded: `in.txt`, `/in.txt` and `/a/../in.txt` are one file. It has links, and follows at most 40 of them for one path: a ring of links is `io`.
 - `memoryFs` keeps a mode for each file and directory: `0o644` for a new file, `0o755` for a new directory, `0o600` and `0o700` for a temporary file and directory. It checks the owner's flags, as a disk does for a user who is not root. Reading a file without `read`, writing one without `write`, and making or removing an entry in a directory without `write` take `io` with `Denied`.
 - In `memoryFs` every entry belongs to user `0` and group `0` until `setOwner` changes it. `setOwner` takes any text and refuses nobody.
-- In `memoryFs` the working directory is `/`, the temporary one is `/tmp`, and every file is as old as 1970: it keeps no clock.
+- In `memoryFs` the working directory is `/`, the temporary one is `/tmp`, and a file is as old as 1970 until `setModified` gives it another time: it keeps no clock, and a write changes no time.
 - In `memoryFs` the names of temporary files and directories count up from 1, as `/tmp/obj1.o` for the prefix `obj` and the suffix `.o`, so a test sees the same paths each time.
 - `memoryFs` refuses what a disk refuses: a path below a file, a directory moved into itself, a path with a zero byte, and a separator in the name of a temporary entry. It has no limit on the length of a name.
 - A directory in `memoryFs` behaves as on a real disk. `create` takes `io` with `NotFound` when the directory is missing, so a test finds code that forgot `makeDir`. The files given at the start imply their directories.
-- `readOnly(dir)` wraps the `Fs` around it. It passes on what reads under `dir` (`mode` and `owner` too), and answers everything else with `io` and `Denied`, also `setMode`, `setOwner`, `createTemp` and `makeTempDir`.
+- `readOnly(dir)` wraps the `Fs` around it. It passes on what reads under `dir` (`mode` and `owner` too), and answers everything else with `io` and `Denied`, also `setMode`, `setOwner`, `setModified`, `modify`, `createTemp` and `makeTempDir`.
 - `rooted(dir)` wraps the `Fs` around it too, and passes on reading and writing under `dir`, `setMode` and `setOwner` too. Nothing under it can touch a file outside.
 
 **A directory nothing leaves.** A path is under `dir` by where it really leads, not by its text. `rooted` and `readOnly` ask `resolve` for the real path of each path they get, and refuse one that is not `dir` or under it:
@@ -428,6 +487,18 @@ An archive is unpacked under `rooted(dir)`, so a name such as `../x` in it fails
 
 The check and the operation are two steps. A program that can change the directory at the same moment can put a link between them. `rooted` is for names from outside, not for a directory an attacker writes to while it is served.
 
+## Names that are not UTF-8
+
+A `Path` is text, and Linux takes any bytes as a name. `hostFs` gives such a name as text all the same, and finds the file again by it:
+
+- A byte that is part of no UTF-8 is two characters in the text: one of U+FDD8 to U+FDDF for its high half, then one of U+FDE0 to U+FDEF for its low half. Unicode keeps these for the inside of a program, and no text has them. The byte `ff` is `"\u{FDDF}\u{FDEF}"`.
+- On the way to the system each such pair is its byte again. So a path from `list`, `readLink`, `resolve` or `workDir` opens the file it names, and `rename` and `remove` take it.
+- A name that holds one of U+FDD8 to U+FDDF itself comes back with the three bytes of that character written as pairs: the text differs from the one that made it, and names the same file.
+- `name`, `extension`, `join` and the other functions of a path treat a pair as the two characters it is.
+- macOS refuses a name that is not UTF-8, as `io` with `Other`. On Windows a name is UTF-16: one with half a pair of UTF-16 alone is listed with U+FFFD in its place, and that text finds no file.
+- Only `hostFs` knows the pairs. A program started with such a path as its folder or as an argument gets the characters of the pairs, not the byte.
+- `memoryFs` has text only.
+
 ## Errors
 
 The exit `io` carries the `IoError` of `io`.
@@ -439,10 +510,36 @@ The exit `io` carries the `IoError` of `io`.
 | `Exists` | Something is in the way, such as a directory that is not empty |
 | `Other(code, message)` | Any other failure, with the host's number and text |
 
+## A seeking reader
+
+```
+pub resource codata SeekFile =
+  .read(max: PositiveInt): Bytes
+      | end
+      | io: IoError
+  .seek(offset: NonNegInt) | io: IoError
+  .position(): Int
+  .size(): Int | io: IoError
+  .close()
+
+pub fn seeking(f: File): SeekFile
+```
+
+`seeking(f)` takes a file that is open for reading and reads it from a position. The operations are those of `SeekReader` of `std/io`. The file moves into the reader, whose `close` closes it:
+
+```
+use r = fs.seeking(fs.open(path("a.bin")))
+r.seek(r.size() - 4)
+let last = r.read(4)
+```
+
+It is no `SeekReader` itself, which may not hold a resource.
+
 ## Limits
 
 - `readBytes`, `readText` and `copy` hold the whole file in memory. For a large file, use `io.copy` over `open` and `create`. Do not do that with two names of one file: `create` empties it.
-- There is no seeking, no write at an offset and no lock that the system enforces.
+- A `File` has no position of its own for `readAt` and `writeAt`: they name the place each time. `seeking` gives a reader with a position.
+- A lock of the system covers the whole file: there is none for a part of it.
 - `memoryFs` is for tests: `list` and `remove` look at every entry, so a tree of many thousand entries is slow.
 
 ## Prelude

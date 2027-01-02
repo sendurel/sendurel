@@ -5,8 +5,8 @@
 
 import sndl/source { Range }
 import sndl/syntax {
-  Arm, Block, Clause, Expr, ExprKind, HandlerClause, OnClause, Param, Pat,
-  StmtKind,
+  Arg, Arm, Block, Clause, Expr, ExprKind, HandlerClause, Ident, OnClause,
+  Param, Params, Pat, Stmt, StmtKind, Type, TypeArg, TypeKind,
 }
 
 // A `match` of a block's `capture { }`, or of a local
@@ -69,22 +69,41 @@ pub fn matchB(bx: BX, ev: !Env, r: Range, subject: Expr, arms: List<Arm>,
   // lent, or moved in an arm whose pattern takes a
   // part that is not plain
   uKeep(!ev, subject, 1)
+  let read = uUseOf(ev, subject)
+  // the patterns of the arms so far that have no guard
+  var above = Above([])
   uOpen(!ev, 10, r.start)
+  // whether an arm takes a part, and the arms that leave
+  // a resource where it is
+  var took = false
+  var drops: List<Int> = []
   for a in arms
     pats .= push(a.pat)
     let mark = scopeMark(ev)
     uOpen(!ev, 11, a.pat.range.start)
     let u0 = uCount(ev)
     let cp = bindPat(bx, !ev, a.pat, st, true)
-    uPattern(!ev, subject, u0, a.pat.range.start)
-    uEmpty(bx, !ev, subject, cp)
+    uSliceParts(!ev, subject, u0)
+    if not uItemParts(!ev, subject, u0, a.pat.range.start) then
+      uArmPattern(!ev, read, u0, a.pat.range.start)
+    let rest = holdsNone(bx, !ev, above, a.pat, st)
+    uEmpty(bx, !ev, subject, read, cp, rest, u0)
+    if uTook(bx, ev, u0) then took = true
+    else if not rest and leavesPart(bx, ev, cp) then
+      drops .= push(a.pat.range.start)
     var g: Option<CExpr> = None
-    if a.guard is Some(gx) then g = Some(condB(bx, !ev, gx))
+    if a.guard is Some(gx) then
+      uEv(!ev, UEv(88, a: uCount(ev), at: gx.range.start))
+      g = Some(condB(bx, !ev, gx))
+      uOpen(!ev, 89, gx.range.end)
     let b = blockB(bx, !ev, a.body, branchWant(want, joined))
     joined = joinBranch(bx, ev, joined, b.ty)
     leaveScope(!ev, mark)
+    if a.guard is None then addAbove(!above, openPat(ev, a.pat))
     carms .= push(CArm(a.range, cp, g, b))
   uOpen(!ev, 12, r.end)
+  if took then uDropped(bx, !ev, sc, drops)
+  else uOnlyLent(bx, !ev, sc)
   oneView(bx, !ev, r, st, pats)
   coverMatch(bx, !ev, r, st, arms)
   captureCases(bx, !ev, r, sc, lam, arms)
@@ -96,6 +115,20 @@ pub fn matchB(bx: BX, ev: !Env, r: Range, subject: Expr, arms: List<Arm>,
       else if arms.isEmpty then YUnit
       else neverTy(bx)
   node(r, res, KMatch(sc, carms))
+
+/// U09 for `c is p`, whose names are the locals since
+/// `from`, where `c` makes a resource: the value has no
+/// name, so nothing closes it where `p` takes nothing of
+/// it, or does not match.
+pub fn isDropped(bx: BX, ev: !Env, c: CExpr, p: Pat, from: Int) =
+  if not uTook(bx, ev, from) then return uOnlyLent(bx, !ev, c)
+  if not uNoName(bx, ev, c) then return
+  var above = Above([])
+  addAbove(!above, openPat(ev, p))
+  if holdsNone(bx, !ev, above, wild(p.range), c.ty) then return
+  bmsg(!ev, p.range.start, "U09", "another value than this pattern takes may "
+    + "hold a resource, and the value has no name, so nothing closes it "
+    + "then: bind the value with `use` first, or `match` it")
 
 /// `for p in xs`: the element comes from the
 /// given of `Seq` for the type of `xs`, or
@@ -181,14 +214,21 @@ pub fn forB(bx: BX, ev: !Env, r: Range, pat: Pat, iter: Expr,
   // a unique one
   if not gives or kindOfTy(bx.db, zonk(ev, ct), false) == 0 then
     uKeep(!ev, iter, 1)
+    uOnlyLent(bx, !ev, ic)
   let e1 = uEvMark(ev)
   let yref = bx.ifaces.get("Yield") orelse -1
   let yeff: List<Ty> = if yref >= 0 then [YNamed(yref, [], -1,
     emptyRow())] else []
   xSet(!ev, xf, xFrame(ev, xf) with (flag: xflag, effects: yeff, ty: ct))
   let mark = scopeMark(ev)
-  // a loop; each element of a collection is lent
-  uOpen(!ev, 20, r.start)
+  // a loop; each element of a collection is lent. A
+  // generator, and what is not plain, is read at each
+  // round
+  let walks = isUnitTy(ev, ct) or yieldT is Some(_) or holdsItems(bx, ev, ct)
+    or headOfTy(ev, ct) is YSlice(_, _) or headOfTy(ev, ct) is YBorrow(_)
+    or kindOfTy(bx.db, zonk(ev, ct), false) > 0
+  uOpen(!ev, 20, r.start, from: if walks then e0 else -1,
+    to: if walks then e1 else -1)
   uOpen(!ev, 10, r.start)
   uOpen(!ev, 11, r.start)
   uEnd(!ev, 1, r.start)
@@ -253,6 +293,9 @@ fn yieldOf(bx: BX, ev: Env, needs: List<Ty>): Option<Ty> =
   None
 
 fn opsNamed(bx: BX, ev: Env, name: Str): List<Int> =
+  // an operation that the checker itself names
+  let hidden = entryNamed(name, "$f")
+  if hidden >= 0 then return [hidden]
   var out: List<Int> = []
   for id in ev.values.get(name) orelse []
     if bx.db.entries[id].what == WOp then out .= push(id)
@@ -298,10 +341,260 @@ fn allAnswered(bx: BX, clauses: List<List<Int>>, effect: Int): Bool =
     bx.db.entries[k].what == WOp and not bx.db.entries[k].hasBody
       and not clauses.any(ops => ops.has(k)))
 
+// A function or an operation of core by its name.
+pub fn coreNamed(bx: BX, name: Str, what: What): Int =
+  for (id, e) in bx.db.entries.indexed
+    if e.module == 0 and e.what == what and e.name == name then return id
+  -1
+
+// The effect that `call(c: Call<E>)` names, as it
+// is written.
+fn callEffect(cl: Clause): Option<Type> =
+  let ps = if cl.params is Some(p) then p.items else []
+  if ps.size != 1 then return None
+  match ps[0]
+    PlainParam(_, _, false, Some(t), _, None, _) =>
+      match t.kind
+        TNamed(n, [ArgType(e)], _) => if n.text == "Call" then Some(e) else None
+        _ => None
+    _ => None
+
+// `E.op`, as an expression. The effect is named by
+// its entry, so an alias or a prefix in the clause's
+// type does not matter.
+fn opValue(r: Range, effect: Int, op: Str): Expr =
+  Expr(r, EDot(r.start, Expr(r, EName(Ident("$e{effect}", r))),
+    Ident(op, r), None, r.start))
+
+// A type of named types as it would be written, each
+// by its entry.
+fn writtenTy(r: Range, t: Ty): Option<Type> =
+  match t
+    YNamed(ref, args, _, _) =>
+      var out: List<TypeArg> = []
+      for a in args
+        if writtenTy(r, a) is Some(w) then out .= push(ArgType(w))
+        else return None
+      Some(Type(r, TNamed(Ident("$e{ref}", r), out, not out.isEmpty)))
+    _ => None
+
+// Whether a clause `.name(params)` is one for an
+// operation of `effect`, as `clauseOps` picks with
+// the effect in use: by the name, and by the count
+// of the parameters where operations share the name.
+fn clauseIsFor(bx: BX, ev: Env, cl: Clause, effect: Int): Bool =
+  let ops = opsNamed(bx, ev, cl.name.text)
+  let mine = ops.filter(o => bx.db.entries[o].parent == effect)
+  if mine.isEmpty then return false
+  if ops.size < 2 then return true
+  let n = if cl.params is Some(ps) then ps.items.size else 0
+  let fits = ops.filter(o => bx.db.entries[o].params.size == n)
+  fits.isEmpty or mine.any(o => fits.has(o))
+
+/// The effects and the rests of `Call<..R>`, a call
+/// of a set of effects, if a type is one.
+pub fn setOfCall(bx: BX, t: Ty): Option<(List<Ty>, List<Str>)> =
+  match t
+    YNamed(ref, [arg], _, _) =>
+      if isCallType(bx, ref) then effectsOfSet(arg) else None
+    _ => None
+
+// The type of the one parameter of a clause `call`,
+// as it is written.
+fn callParam(cl: Clause): Option<Type> =
+  let ps = if cl.params is Some(p) then p.items else []
+  if ps.size != 1 then return None
+  match ps[0]
+    PlainParam(_, _, false, Some(t), _, None, _) => Some(t)
+    _ => None
+
+// `call(c: Call<..R>) => body`: the clause for each
+// operation of each effect of a set. The block runs
+// under a provider for each, which core makes from the
+// given `Effect<..R>`, and each gives its calls to the
+// hidden operation `called`, whose clause is the body.
+//
+//   handle
+//     with ..R = allProvided { c => called(c) }
+//     block
+//   .called(c) => body
+fn overSet(bx: BX, ev: !Env, subject: Expr, cl: Clause, wt: Type,
+           clauses: List<HandlerClause>): (Expr, Option<HandlerClause>) =
+  let at = cl.name.range.start
+  let r = Range(at, at)
+  let fAll = coreNamed(bx, "allProvided", WFn)
+  let fCalled = coreNamed(bx, "called", WOp)
+  if fAll < 0 or fCalled < 0 then return (subject, None)
+  for c2 in clauses
+    match c2
+      HOp(cl2) =>
+        bmsg(!ev, cl2.name.range.start, "B140", "a clause for one "
+          + "operation beside the clause `call` for a set of effects is "
+          + "not built: the clause `call` takes each call")
+      _ => ()
+  let name = (n: Str) => Expr(r, EName(Ident(n, r)))
+  let other = Expr(r, ECall(name("$f{fCalled}"), [Positional(name("$call"))],
+    true, []))
+  let lam = Expr(r, EBraces(Params(at, [PlainParam(r, Ident("$call", r),
+    false, Some(wt), at, None, at)]), false,
+    Block(r, [Stmt(r, SExpr(other))])))
+  let provider = Expr(r, ECall(name("$f{fAll}"), [], false, [lam]))
+  let sr = subject.range
+  let subj = Expr(sr, EBlock(Block(sr, [
+    Stmt(r, SWith(wt, provider, None, at)), Stmt(sr, SExpr(subject))])))
+  (subj, Some(HOp(Clause(cl.range, cl.doc,
+    Ident("$f{fCalled}", cl.name.range), cl.params, cl.paramsAt, cl.body))))
+
+// `call(c: Call<E>) => body` is the clause for each
+// operation of E that has none of its own. It is
+// written onto forms that exist. The block runs
+// under a provider of E that takes each call as a
+// value: a call of an operation with a clause goes
+// on to it, and the others are given to the hidden
+// operation `called` of core, whose clause is the
+// body.
+//
+//   handle
+//     with E = answering { c =>
+//       if c.isOf(E.own) then c.pass()
+//       else called(c) }
+//     block
+//   .own(x) => ...
+//   .called(c) => body
+fn overEffect(bx: BX, ev: !Env, subject: Expr,
+              clauses: List<HandlerClause>)
+    : (Expr, List<HandlerClause>, List<(Int, List<Ty>)>) =
+  var out: List<HandlerClause> = []
+  var subj = subject
+  var seen = false
+  var taken: List<(Int, List<Ty>)> = []
+  let fAnswering = coreNamed(bx, "answering", WFn)
+  let fPass = coreNamed(bx, "pass", WFn)
+  let fIsOf = coreNamed(bx, "isOf", WFn)
+  let fCalled = coreNamed(bx, "called", WOp)
+  for c in clauses
+    match c
+      HCall(cl) =>
+        let at = cl.name.range.start
+        let r = Range(at, at)
+        if seen then
+          bmsg(!ev, at, "B140", "a `handle` has one clause `call`: the "
+            + "clause for the operations of a second effect is not built")
+          continue
+        seen = true
+        if callParam(cl) is Some(wt) then
+          // the rest of a set is no type alone, so its
+          // type is read whole
+          let isSet = match wt.kind
+            TNamed(n, wargs, _) => n.text == "Call" and (wargs.size != 1
+              or wargs.any(a => a is ArgNeeds(_)) or wargs.any(a => match a
+                ArgType(t) => t.kind is TRest(_)
+                _ => false))
+            _ => false
+          if isSet and setOfCall(bx, resolveTy(bx, !ev, wt)) is Some(_) then
+            let (s2, c2) = overSet(bx, !ev, subj, cl, wt, clauses)
+            subj = s2
+            if c2 is Some(x) then out .= push(x)
+            continue
+        let written = callEffect(cl)
+        if written is None or fAnswering < 0 or fPass < 0 or fIsOf < 0
+            or fCalled < 0 then
+          bmsg(!ev, at, "B140", "the clause `call` takes one parameter "
+            + "with the effect in its type, as in `call(c: Call<Db>)`")
+          continue
+        let et = written.get orelse Type(r, TUnit)
+        let ty = resolveTy(bx, !ev, et)
+        let er = outerRef(bx.db, ty)
+        if er < 0 or bx.db.entries[er].what != WEffect then
+          let byVar = ty is YVar(_, _)
+          if byVar and not isHoleTy(ev, ty) then
+            bmsg(!ev, et.range.start, "B140", "the clause `call` for a "
+              + "type variable is not built: name the effect, as in "
+              + "`call(c: Call<Db>)`")
+          else if not isHoleTy(ev, ty) then
+            bmsg(!ev, et.range.start, "B140", "the clause `call` is for "
+              + "the operations of one effect that is named, and "
+              + "{q(showTy(bx, ev, ty))} names none")
+          continue
+        match expand(bx.db, ty)
+          YNamed(_, targs, _, _) => taken .= push((er, targs))
+          _ => taken .= push((er, []))
+        // the operations with a clause of their own
+        var own: List<Str> = []
+        for c2 in clauses
+          match c2
+            HOp(cl2) =>
+              if clauseIsFor(bx, ev, cl2, er) and not own.has(cl2.name.text) then
+                own .= push(cl2.name.text)
+            _ => ()
+        // a unique value cannot travel in a `Call`
+        for k in bx.db.entries[er].kids
+          let e = bx.db.entries[k]
+          if e.what != WOp or own.has(e.name) then continue
+          let moved = e.params.any(p => uKindTy(bx, p.ty) != 0)
+            or (e.hasResult and uKindTy(bx, e.result) != 0)
+          if moved then
+            bmsg(!ev, at, "B141", "the clause `call` would answer "
+              + "{q(e.name)}, which takes or gives a unique value, and a "
+              + "`Call` holds plain values only: give {q(e.name)} a clause "
+              + "of its own")
+        let name = (n: Str) => Expr(r, EName(Ident(n, r)))
+        let call1 = (f: Int, args: List<Expr>) => Expr(r, ECall(
+          name("$f{f}"), args.map(a => Positional(a)), true, []))
+        let arg = name("$call")
+        var cond: Option<Expr> = None
+        for o in own
+          let one = call1(fIsOf, [arg, opValue(r, er, o)])
+          cond = if cond is Some(before) then
+              Some(Expr(r, EBinary("or", at, before, one)))
+            else Some(one)
+        let block1 = (x: Expr) => Block(r, [Stmt(r, SExpr(x))])
+        let other = call1(fCalled, [arg])
+        let body =
+          if cond is Some(cx) then
+            Expr(r, EIf(cx, block1(call1(fPass, [arg])),
+              Some(Expr(r, EBlock(block1(other)))), at))
+          else other
+        // the effect by its entry, so that an alias in
+        // the clause's type is the effect itself
+        // an alias may hold the effect's arguments
+        let named = match et.kind
+          TNamed(_, eargs, has) =>
+            let direct = Type(et.range, TNamed(Ident("$e{er}", et.range),
+              eargs, has))
+            // the type itself where it can be written out:
+            // an alias gives other arguments than its own
+            writtenTy(et.range, expand(bx.db, ty)).get orelse direct
+          _ => et
+        let ct = Some(Type(r, TNamed(Ident("$e{coreRefB(bx, "Call")}", r),
+          [ArgType(named)], true)))
+        let lam = Expr(r, EBraces(Params(at, [PlainParam(r, Ident("$call", r),
+          false, ct, at, None, at)]), false, block1(body)))
+        let provider = Expr(r, ECall(name("$f{fAnswering}"), [], false, [lam]))
+        let sr = subj.range
+        subj = Expr(sr, EBlock(Block(sr, [
+          Stmt(r, SWith(named, provider, None, at)), Stmt(sr, SExpr(subj))])))
+        // the clause's parameter with the same type
+        var cps = cl.params
+        if cl.params is Some(ps) then
+          match ps.items[0]
+            PlainParam(pr, pn, rest, _, ta, d, da) =>
+              cps = Some(Params(ps.at, [PlainParam(pr, pn, rest, ct, ta, d,
+                da)]))
+            _ => ()
+        out .= push(HOp(Clause(cl.range, cl.doc,
+          Ident("$f{fCalled}", cl.name.range), cps, cl.paramsAt, cl.body)))
+      other => out .= push(other)
+  (subj, out, taken)
+
 /// `handle`: the clauses of operations,
 /// `done` and `on` around a subject.
 pub fn handleB(bx: BX, ev: !Env, r: Range, subject: Expr,
-               clauses: List<HandlerClause>, want: Want): CExpr =
+               clauses: List<HandlerClause>, want: Want,
+               taken: List<(Int, List<Ty>)> = []): CExpr =
+  if clauses.any(c => c is HCall(_)) then
+    let (s2, c2, t2) = overEffect(bx, !ev, subject, clauses)
+    return handleB(bx, !ev, r, s2, c2, want, t2)
   var hasDone = false
   for c in clauses
     match c
@@ -341,7 +634,9 @@ pub fn handleB(bx: BX, ev: !Env, r: Range, subject: Expr,
   var opsOfClause: List<List<Int>> = []
   // the effects that the block uses, each with its
   // type arguments
-  var used: List<(Int, List<Ty>)> = []
+  // the effect of a clause `call` is in use: its
+  // provider hands the calls on to the clauses here
+  var used: List<(Int, List<Ty>)> = taken
   for u in ev.xr.uses.drop(u0).take(u1 - u0)
     for n in u.needs
       match n
@@ -416,7 +711,9 @@ pub fn handleB(bx: BX, ev: !Env, r: Range, subject: Expr,
           not xons.any(o => o.name.text == x.name)))
         let before = ev.xr.keptCount
         let xw = xWaiting(!ev, "handle", xf, -1, cl.name.range.start)
-        let oc = opClause(bx, !ev, cl, opsOfClause[nop], used, res, st)
+        uClause(!ev, on: true)
+        let oc = opClause(bx, !ev, cl, opsOfClause[nop], used, res, st, xw)
+        uClauseEnd(!ev)
         xClose(!ev, xw)
         if ev.xr.keptCount > before and not opsOfClause[nop].isEmpty then
           let pe = bx.db.entries[opsOfClause[nop][0]].parent
@@ -435,6 +732,7 @@ pub fn handleB(bx: BX, ev: !Env, r: Range, subject: Expr,
             if x.ty is Some(v) then vt = v
         cons .= push(onClauseC(bx, !ev, oc, vt, Checked(res)))
       HBroken(_) => ()
+      HCall(_) => ()
   uOpen(!ev, 11, r.end)
   uOpen(!ev, 12, r.end)
   // a clause keeps `resume`: what the parameters
@@ -490,7 +788,7 @@ fn clauseOps(bx: BX, ev: Env, cl: Clause, used: List<(Int, List<Ty>)>)
   if fits.isEmpty then ops else fits
 
 fn opClause(bx: BX, ev: !Env, cl: Clause, ops: List<Int>,
-            used: List<(Int, List<Ty>)>, res: Ty, st: Ty): CClause =
+            used: List<(Int, List<Ty>)>, res: Ty, st: Ty, xw: Int): CClause =
   let mark = scopeMark(ev)
   let shots = ev.oneShot.size
   var b = CBlock(cl.range, [], YHole)
@@ -516,6 +814,7 @@ fn opClause(bx: BX, ev: !Env, cl: Clause, ops: List<Int>,
     let sig = fixVars(sigOf(bx, ops[0]), mine.map(v => v.name),
       own.map(v => v.name))
     ev.tvs = ev.tvs + own
+    xOwns(!ev, xw, own.map(v => v.name), [])
     let inst = instSig(bx, !ev, sig, cl.name.range.start)
     // the types that the block uses the effect at
     for (e, args) in used
@@ -533,7 +832,9 @@ fn opClause(bx: BX, ev: !Env, cl: Clause, ops: List<Int>,
     bindResume(bx, !ev, ops[0], inst, st, cl.name.range.start)
     if not isMultishot(bx.db, ops[0]) then
       if findLocal(ev, "resume") is Some(l) then
-        ev.oneShot .= push((l.uid, bx.db.entries[ops[0]].name))
+        ev.oneShot .= push((l.uid,
+          if cl.name.text.startsWith("$f") then "$call"
+          else bx.db.entries[ops[0]].name))
     ev.resumeArg .= push(inst.result)
     ev.resumeRes .= push(res)
     b = blockB(bx, !ev, cl.body, Checked(res))
@@ -544,7 +845,9 @@ fn opClause(bx: BX, ev: !Env, cl: Clause, ops: List<Int>,
   ev.oneShot = ev.oneShot.take(shots)
   ev.tvs = savedTvs
   leaveScope(!ev, mark)
-  CClause(cl.range, if ops.isEmpty then -1 else ops[0], cl.name.text, cps,
+  let shown = if cl.name.text.startsWith("$f") and not ops.isEmpty
+    then bx.db.entries[ops[0]].name else cl.name.text
+  CClause(cl.range, if ops.isEmpty then -1 else ops[0], shown, cps,
     b, hidden: hidden, own: own.map(v => v.name))
 
 /// The givens the operation of a clause
@@ -692,6 +995,7 @@ pub fn resumeB(bx: BX, ev: !Env, r: Range, cargs: List<CArg>,
     return node(r, YHole, KForm("resume", skipArgs(bx, !ev, cargs), []))
   let arg = ev.resumeArg[ev.resumeArg.size - 1]
   let res = ev.resumeRes[ev.resumeRes.size - 1]
+  if ev.ur.inClause and ev.ur.resumedAt < 0 then ev.ur.resumedAt = r.start
   // an exit of the block is an exit of this call
   if not ev.resumeFrame.isEmpty then
     let k = ev.resumeFrame.size - 1
@@ -829,6 +1133,8 @@ pub fn raceB(bx: BX, ev: !Env, r: Range, body: Block, want: Want): CExpr =
     Checked(w) => w
     Discard(_) => YUnit
     Found => if joined is Some(j) then j else YUnit
+  // the values of the other branches are closed
+  xCloses(!ev, t, r.start)
   node(r, t, KForm("race", [], [CBlock(body.range, stmts, t)]))
 
 /// `either`: a choice of the number of a branch

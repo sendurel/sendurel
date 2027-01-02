@@ -84,6 +84,7 @@ assert db.count(.save(any)) == 1
 
 - This works because a mock is a plain value: it keeps its log in a `Shared` cell.
 - A fake that holds its state in a plain `var` is unique. It moves into the `with`, and the test can then look at it only through the effect.
+- The type of a provider, as `Db`, does not say that it is unique. The compiler sees it where the object is made in the same function, or in the function that is called for it, also one of a library. A use after the `with` is then a compile error. A provider that comes as a parameter is taken for a plain one.
 
 **A provider may own a resource.** Its type is then `resource Db`, and the `with` closes it at the end of the lines it covers. Resources has the rules.
 
@@ -129,6 +130,8 @@ under<Clock, Bool>(fixed(noon)) {
 
 - The provider is in force for the rest of the scope, for every use of the effect that `A` stands for, as with an effect written by name.
 - A block that needs `A`, called where nothing installs `A`, is a compile error.
+- A function that installs no provider writes `needs A`. A call of it then needs the effect that it gives `A`.
+- An object keeps the provider of its place for `A` too: a clause that calls a function that needs `A` runs it under the `with A = a` around the object.
 
 **Bare names that meet.** An operation is found as a function is, by its name and the type of its first argument.
 
@@ -212,7 +215,7 @@ effect Search =
   .fail(): Never
 ```
 
-The `needs` of an operation holds givens only. An effect there is a compile error: a provider that needs another effect gets it where the object is made.
+The `needs` of an operation holds givens only. An effect there is a compile error, and so is a type variable that stands for one: a provider that needs another effect gets it where the object is made. An operation that takes a block of any effects has a rest, `.run<..E>(f: {Int needs ..E}): Int needs ..E`.
 
 **Declaring what a function needs.** Inside a module the compiler infers the effects. A public function states them in a `needs` clause at the end of its signature.
 
@@ -359,6 +362,8 @@ pub fn replyExit<E, T, ..X>(
     e: Captured<Never ..X>): Answer<E>
 pub fn send<E>(c: Call<E>, to: E): Answer<E>
     needs Effect<E>
+pub fn pass<E>(c: Call<E>): Answer<E>
+    needs E, Effect<E>
 pub fn isOf<E, T, ..X>(c: Call<E>,
     op: Op<E, T ..X>): Bool
 pub fn text<E>(c: Call<E>): Str
@@ -369,6 +374,7 @@ pub fn text<E>(c: Call<E>): Str
 - `Op<E, T ..X>` is an operation as a value: `Db.find`, the operation's full name with no arguments, where an `Op` is expected or as the first argument of a call. `T` is its result and `X` its exits.
 - `reply(op, v)` is the answer "give `v`", and `replyExit(op, e)` the answer "take the exit `e`". The value and the exit are checked against the operation when the program is compiled. `reply(Db.find, "x")` is a compile error when `find` gives a `Doc`.
 - `send(c, p)` hands a call to another provider and gives its answer, value or exit.
+- `c.pass()` makes the call again where it stands, and gives its answer. In the function given to `answering` the call goes to what is around the place where the provider was made. In a clause of a `handle` it goes to what is around the `handle`.
 - `c.isOf(op)` tells whether a call is of that operation. `c.text` writes it in the data form, as `.find(42)`.
 
 ```
@@ -390,15 +396,16 @@ match c
 ```
 
 - A call compares with `==`, hashes and shows when its arguments do.
-- In generic code, where `E` is a type variable, a `Call<E>` is passed, stored, compared by `isOf`, written by `text` and forwarded by `send`.
+- In generic code, where `E` is a type variable, a `Call<E>` is passed, stored, compared by `isOf`, written by `text` and forwarded by `send`. Two of them are compared with `==` in a function that writes `needs Eq<Call<E>>`, and the same holds for `Hash` and `Show`.
+- `Call<..R>` is a call of one of the effects of a rest. It is passed, stored, written by `text` and made again by `pass`, with the given `Effect<..R>`. Handlers and generators has the clause that makes one.
 
 **What the function may do.**
 
-- It answers with `reply` or `replyExit`, or forwards with `send`.
+- It answers with `reply` or `replyExit`, or forwards with `send` or `pass`.
 - It has no exits of its own. An exit of the call is taken through `replyExit`. A `bug` in it is a bug at the call.
 - It may need effects. They are needed where the provider is made: `logged` above needs `Log`.
 - It keeps state in a `Shared` cell, as a mock keeps its log.
-- The provider resumes the caller exactly once, when `f` gives its answer. A handler that resumes many times or never writes a clause for each operation in `handle`.
+- The provider resumes the caller exactly once, when `f` gives its answer. A handler that may leave the block without resuming writes the clause `call(c: Call<E>)` in a `handle`, described under Handlers and generators. One that resumes many times writes a clause for each operation.
 
 **An operation with type variables of its own has no `Op`.** `.choose<T>(options: List<T>): T` is instantiated afresh at each call, and no type travels at run time. So no stored answer can be checked against a call. Its calls are still `Call<E>` values: they are recorded, counted and forwarded by `send`.
 

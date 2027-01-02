@@ -81,7 +81,7 @@ pub fn complete(start: Str): List<Str> =
   toList { known.withPrefix(start) }
 
 fn main(args: List<Str>) =
-  let start = args.first() orelse ""
+  let start = args.first orelse ""
   for w in complete(start)
     print(w)
 ```

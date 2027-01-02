@@ -17,6 +17,8 @@
 //   sndl add [group/name] --url <file>
 //   sndl add [group/name] --path <folder>
 //   sndl add ext/<name>
+//   sndl remove <group/name>...
+//   sndl expand [input]
 //   sndl pack [input]
 //   sndl clean [input]
 //   sndl config [key | set | unset | path]
@@ -41,7 +43,7 @@ import std/fs { FileKind, Fs, path }
 import std/io { IoError }
 import std/json { Json }
 import std/os
-import std/os { Env, Process }
+import std/os { Env, Host, Process }
 import std/test.baselines { Setup }
 import std/toml
 import std/toml { Toml }
@@ -81,6 +83,10 @@ fn usageText(): Str =
     "  add ext/<name>     an extended package of the toolchain",
     "                     write a dependency into package.toml",
     "      --file <file>  or into the `//:` lines of a program file",
+    "  remove <group/name>...",
+    "                     take a dependency out of package.toml",
+    "      --file <file>  or out of the `//:` lines of a program file",
+    "  expand [input]     print the source that `include` blocks give",
     "  pack [input]       write the archive of a package",
     "  clean [input]      remove out/",
     "  config             show and change settings",
@@ -98,7 +104,7 @@ fn usageText(): Str =
     "--offline fetches no package.",
     "--locked stops when package.lock would change.",
     "--verbose says what a build made and what it kept.",
-    "--json, for check, build, fmt, pack, config and version: the result "
+    "--json, for check, build, fmt, pack, remove, config and version: the result "
     + "as a line of JSON.",
     "--times prints how long each part of a build took.",
     "--values <n> and --seed <n> are for the values test makes.",
@@ -191,8 +197,8 @@ fn programOf(target: Str): Str needs Fs =
   if check.isProgramFile(target) then return nameOfProgram(target)
   if check.isFileTarget(target) then
     return source.withoutEnding(fs.name(path(target)))
-  let toml = target + "/package.toml"
-  let b = fs.readBytes(path(toml)) on io(e) => return "main"
+  let manifestPath = target + "/package.toml"
+  let b = fs.readBytes(path(manifestPath)) on io(e) => return "main"
   let text = b.decode orelse return "main"
   let m = manifest.parse(text) on bad(e) => return "main"
   let parts = m.package.name.split("/")
@@ -224,7 +230,7 @@ fn releaseOf(f: Flags, byDefault: Bool): Bool | bad: U8
 
 fn options(input: Str, output: Str, testing: Bool, f: Flags,
            st: Settings, release: Bool = false): Options | bad: U8
-    needs Fs, Process, Env, Console, Clock =
+    needs Fs, Process, Env, Console, Clock, Host =
   let h = home()
   let t = targetOpt(f) on bad(c) => exit bad(c)
   let id = compilerId()
@@ -238,7 +244,15 @@ fn options(input: Str, output: Str, testing: Bool, f: Flags,
     release: release, ext: build.extPlace(input, extOf(h)),
     copies: f.copies, chains: f.chains,
     keepObjects: (build.variable("KEEP_OBJECTS") orelse "") != "",
-    specialize: (build.variable("SPECIALIZE") orelse "") != "off")
+    specialize: (build.variable("SPECIALIZE") orelse "") != "off",
+    threads: threadsOf(st))
+
+// How many modules a build makes into machine
+// code at once. `auto` is the processors the tool
+// may use, and no more than 16: the largest module
+// is then what a build waits for.
+fn threadsOf(st: Settings): Int needs Host =
+  if st.threads > 0 then st.threads else smaller(parallelism(), 16)
 
 // The folders of the packages from git
 // repositories and archives that `input` needs, by
@@ -276,6 +290,9 @@ fn report(r: Report, verbose: Bool) =
   if not r.beside.isEmpty then
     printError("build: beside the program, and needed where it runs: "
       + r.beside.join(", "))
+  if r.filesCopied > 0 or r.filesRemoved > 0 then
+    printError("build: {r.files} files beside the program as `files` says: "
+      + "{r.filesCopied} copied, {r.filesRemoved} removed")
   if verbose then
     if r.indexed then
       printError("{r.modules} modules: 0 made, {r.kept} from the cache, "
@@ -334,9 +351,9 @@ fn targetsOf(target: Str): List<Str> | bad: U8 needs Fs, Env, Console =
   if not exists(path(target)) then
     printError("{target} is not there")
     exit bad(1.toU8)
-  let toml = if target == "." then "package.toml"
+  let manifestPath = if target == "." then "package.toml"
     else target + "/package.toml"
-  if check.isFileTarget(target) or exists(path(toml)) then return [target]
+  if check.isFileTarget(target) or exists(path(manifestPath)) then return [target]
   let ms = build.members(target)
     on bad(m) =>
       printError(m)
@@ -344,7 +361,7 @@ fn targetsOf(target: Str): List<Str> | bad: U8 needs Fs, Env, Console =
   if ms.isEmpty then [target] else ms.map(m => localStd(m))
 
 fn checkCommand(f: Flags): U8
-    needs Fs, Process, Env, Console, Clock =
+    needs Fs, Process, Env, Console, Clock, Host =
   let st = loadSettings() on bad(c) => return c
   let ts = targetsOf(targetOf(f)) on bad(c) => return c
   var code = 0.toU8
@@ -357,7 +374,7 @@ fn checkCommand(f: Flags): U8
 // With `tests` the files of the package's
 // `tests/` are checked too.
 fn checkTarget(target: Str, f: Flags, st: Settings, tests: Bool = false): U8
-    needs Fs, Process, Env, Console, Clock =
+    needs Fs, Process, Env, Console, Clock, Host =
   let base = options(target, "", false, f, st) on bad(c) => return c
   // as `sndl test` checks them
   let more = if tests then testsBeside(target) else []
@@ -397,7 +414,7 @@ fn testsBeside(target: Str): List<Str> needs Fs =
 // `out/bin/`, a debug one to `out/debug/`.
 fn buildTarget(target: Str, output: Str, f: Flags, st: Settings,
                release: Bool)
-    : (Str, Report) | bad: U8 needs Fs, Process, Env, Console, Clock =
+    : (Str, Report) | bad: U8 needs Fs, Process, Env, Console, Clock, Host =
   let rel = releaseOf(f, release) on bad(c) => exit bad(c)
   let o = options(target, "", false, f, st, rel) on bad(c) => exit bad(c)
   let out = if output != "" then output
@@ -424,7 +441,7 @@ fn buildJson(target: Str, program: Str, stopped: List<Str>,
   if notices != "" then fields .= push(("notices", jText(notices)))
   printJson(fields)
 
-fn buildCommand(f: Flags): U8 needs Fs, Process, Env, Console, Clock =
+fn buildCommand(f: Flags): U8 needs Fs, Process, Env, Console, Clock, Host =
   let st = loadSettings() on bad(c) => return c
   let output = f.output.get orelse ""
   let ts = targetsOf(targetOf(f)) on bad(c) => return c
@@ -442,13 +459,13 @@ fn buildCommand(f: Flags): U8 needs Fs, Process, Env, Console, Clock =
 // A library makes no program: as a member of a
 // workspace it is checked.
 fn buildMember(target: Str, output: Str, f: Flags, st: Settings,
-               member: Bool): U8 needs Fs, Process, Env, Console, Clock =
+               member: Bool): U8 needs Fs, Process, Env, Console, Clock, Host =
   if member and ["", "library"].has(check.packageKind(target)) then
     return checkTarget(target, f, st)
   buildOne(target, output, f, st)
 
 fn buildOne(target: Str, output: Str, f: Flags, st: Settings): U8
-    needs Fs, Process, Env, Console, Clock =
+    needs Fs, Process, Env, Console, Clock, Host =
   // a package of tests has no program and no
   // library: it is checked
   if check.isTestPackage(target) then
@@ -468,7 +485,7 @@ fn buildOne(target: Str, output: Str, f: Flags, st: Settings): U8
   if notices != "" then printError("build: {notices}")
   0.toU8
 
-fn runCommand(args0: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+fn runCommand(args0: List<Str>): U8 needs Fs, Process, Env, Console, Clock, Host =
   let args = programArgs(args0)
   let at = args.indexOf("--") orelse args.size
   let f = parseFlags("run", args.take(at)) on bad(c) => return c
@@ -510,7 +527,7 @@ fn runnerFor(t: Target): List<Str> needs Env =
 
 // `eval`: a target's `main`, or an expression,
 // on the interpreter, with no build.
-fn evalCommand(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+fn evalCommand(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock, Host =
   let at = args.indexOf("--") orelse args.size
   let f = parseFlags("eval", args.take(at)) on bad(c) => return c
   let rest = if at < args.size then args.drop(at + 1) else []
@@ -530,7 +547,7 @@ fn evalCommand(args: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
 // An expression is run as the `main` of a file
 // of its own, which prints its value.
 fn evalText(text: Str, st: Settings, times: Bool): U8
-    needs Fs, Process, Env, Console, Clock =
+    needs Fs, Process, Env, Console, Clock, Host =
   use dir = fs.tempDir("sndl-eval")
     on io(e) =>
       printError("eval: no temporary folder can be made")
@@ -555,7 +572,7 @@ fn part(times: Bool, name: Str, t0: Int): Int needs Console, Clock =
 // `keep` keeps the program for its next start.
 fn evalTarget(target: Str, args: List<Str>, st: Settings, times: Bool,
               keep: Bool = true): U8
-    needs Fs, Process, Env, Console, Clock =
+    needs Fs, Process, Env, Console, Clock, Host =
   var t0 = Clock.elapsed().inNanos / 1000
   let o = options(target, "", false, Flags(), st) on bad(c) => return c
   t0 = part(times, "options", t0)
@@ -666,69 +683,12 @@ fn keepSeed(file: Str, seed: Int, report: Str, passed: Bool) needs Fs =
   else if passed and seed != 0 then
     fs.remove(path(file)) on io(_) => ()
 
-// Runs the runner of tests and writes its report
-// on as it comes, a whole line at a time: into a
-// file or a pipe too, so that the results of the
-// blocks before one that hangs or is stopped are
-// there. Its errors go where those of the tool go.
-// Gives the code it ended with, the report, and
-// what a runner that ended at a block over its time
-// says for the next one, or "".
-fn shownRun(cmd: List<Str>, env: Map<Str, Str>): (Int, Str, Str)
-    | io: IoError
-    needs Process, Console =
-  use child = start(cmd[0], ..cmd.drop(1), env: env, input: os.Ignored)
-    on io(e) => exit io(e)
-  var from = child.output()
-  var all = ""
-  var next = ""
-  var held = b""
-  var more = true
-  while more
-    var chunk = b""
-    chunk = from.read(65536)
-      on end =>
-        more = false
-        b""
-      on io(e) => exit io(e)
-    held = held + chunk
-    let n = if more then wholeLines(held) else held.size
-    if n == 0 then continue
-    let part = held[0..n].decode orelse held[0..n].decodeLossy
-    held = held[n..]
-    var shown = part
-    let i = part.indexOf(resumeMark) orelse -1
-    if i >= 0 then
-      next = part[i + resumeMark.byteSize..].split("\n")[0]
-      shown = part[0..i]
-    all = all + shown
-    passOn(shown)
-  (child.wait(), all, next)
-
-// How the line starts that a runner writes for the
-// one that goes on after it (testlimit.sndl).
-let resumeMark: Str = "sndl-resume: "
-
-// How many of the bytes are whole lines.
-fn wholeLines(b: Bytes): Int =
-  var i = b.size
-  while i > 0 and b[i - 1] != 10
-    i -= 1
-  i
-
-fn passOn(text: Str) needs Console =
-  Console.write(text)
-  var out = os.writer(os.Out)
-  // a failure to write comes again at the end of
-  // the tool
-  out.flush() on io(_) => ()
-
 // Builds and runs the test blocks of one file
 // or package; gives the exit code and the
 // totals (`noTotals`).
 fn testOne(target: Str, files: List<Str>, f: Flags, st: Settings)
     : (U8, List<Int>)
-    needs Fs, Process, Env, Console, Clock =
+    needs Fs, Process, Env, Console, Clock, Host =
   let name = programOf(target)
   let rel = releaseOf(f, false) on bad(c) => return (c, noTotals)
   let o = options(files[0], "", true, f, st, rel)
@@ -755,23 +715,12 @@ fn testOne(target: Str, files: List<Str>, f: Flags, st: Settings)
   let cmd = runnerFor(t) + [out]
   // the runner keeps the limit itself
   // (compiler/runtime, testlimit.sndl)
-  // a runner that ends at a block over its time
-  // is started again, for the blocks after it
-  var status = 0
-  var text = ""
-  var done = ""
-  loop
-    var env: Map<Str, Str> = [:]
-    if limit > 0 then env = env with ["SNDL_TEST_TIMEOUT": "{limit}"]
-    if done != "" then env = env with ["SNDL_TEST_RESUME": done]
-    let (s, t, next) = shownRun(cmd, env)
-      on io(e) =>
-        printError("test: {out} did not start")
-        return (1.toU8, noTotals)
-    status = s
-    text = text + t
-    if next == "" then break
-    done = next
+  let env: Map<Str, Str> =
+    if limit > 0 then ["SNDL_TEST_TIMEOUT": "{limit}"] else [:]
+  let TestRunEnd(status, text) = runBlocks(cmd, env, o.threads)
+    on io(e) =>
+      printError("test: {out} did not start")
+      return (1.toU8, noTotals)
   let code = (status & 255).toU8
   if not text.split("\n").any(l => l.startsWith("tests: ")) then
     // the runner did not come to its end
@@ -823,7 +772,7 @@ fn totalsOf(text: Str): List<Int> =
     if ns.size == noTotals.size then out = ns
   out
 
-fn testCommand(f: Flags): U8 needs Fs, Process, Env, Console, Clock =
+fn testCommand(f: Flags): U8 needs Fs, Process, Env, Console, Clock, Host =
   let t = targetOpt(f) on bad(c) => return c
   if foreign(t) and runnerFor(t).isEmpty then
     printError("test: a runner for {t.name} does not run here; "
@@ -895,7 +844,7 @@ fn cleanOne(target: Str): U8 needs Fs, Env, Console =
 // ---- new and init ----
 
 fn newCommand(f: Flags): U8
-    needs Fs, Process, Env, Console, Clock =
+    needs Fs, Process, Env, Console, Clock, Host =
   let ps = f.words
   if ps.isEmpty then return usage()
   let st = loadSettings() on bad(c) => return c
@@ -970,7 +919,7 @@ fn writePackage(dir: Str, name: Str, license: Str): U8 needs Fs, Console =
 // is given, else all. The last step of making a
 // release.
 fn readyCommand(f: Flags): U8
-    needs Fs, Process, Env, Console, Clock =
+    needs Fs, Process, Env, Console, Clock, Host =
   let t = targetOpt(f) on bad(c) => return c
   if not exists(path("std/core")) then
     printError("ready-built: run it in the folder of a toolchain, with std/")
@@ -995,8 +944,9 @@ fn readyCommand(f: Flags): U8
     // modules
     if d != "std/core" and exists(path(d + "/package.toml")) then
       inputs .= push(d)
+  let st = loadSettings() on bad(c) => return c
   let o = Options("", "", t, "", id, runtimeOf("."), "", "ready-built",
-    times: f.times)
+    times: f.times, threads: threadsOf(st))
   let n = build.makeReady(o, inputs.sort) on bad(f) => return failed(f)
   printError("ready-built: {n} objects for {t.name}")
   0.toU8
@@ -1013,10 +963,10 @@ let toolVersion: Str = "0.2.0-dev"
 // program, which so stays the same bytes whatever
 // commit holds its source: an archive has it in the
 // file `COMMIT` of the toolchain's folder.
-fn versionCommand(json: Bool): U8 needs Fs, Env, Console =
+fn versionCommand(asJson: Bool): U8 needs Fs, Env, Console =
   let b = fs.readBytes(path(home() + "/COMMIT")) on io(e) => b""
   let c = (b.decode orelse "").trim
-  if json then
+  if asJson then
     printJson([("version", jText(toolVersion)), ("commit", jText(c)),
       ("target", jText(build.host.name))])
     return 0.toU8
@@ -1029,10 +979,10 @@ fn versionCommand(json: Bool): U8 needs Fs, Env, Console =
 // The commands, for one that is mistyped.
 let commands: List<Str> = [
   "new", "init", "check", "build", "run", "eval", "test", "fmt", "clean",
-  "add", "pack", "config", "ready-built", "help", "version",
+  "add", "expand", "pack", "config", "ready-built", "help", "version",
 ]
 
-fn command(args0: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
+fn command(args0: List<Str>): U8 needs Fs, Process, Env, Console, Clock, Host =
   if args0.isEmpty then return usage()
   let args = withRun(args0)
   let rest = args.drop(1)
@@ -1053,8 +1003,8 @@ fn command(args0: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
   let f = parseFlags(args[0], if own then mine else rest)
     on bad(c) => return c
   if not fewEnough(args[0], f) then return 2.toU8
-  let needsStd = ["check", "build", "run", "eval", "test", "pack",
-    "ready-built"]
+  let needsStd = ["check", "build", "run", "eval", "test", "expand",
+    "pack", "ready-built"]
   if needsStd.has(args[0]) and not libraryThere() then return 2.toU8
   match args[0]
     "new" => newCommand(f)
@@ -1067,6 +1017,8 @@ fn command(args0: List<Str>): U8 needs Fs, Process, Env, Console, Clock =
     "fmt" => fmtCommand(f)
     "clean" => cleanCommand(f)
     "add" => addCommand(rest)
+    "remove" => removeCommand(f)
+    "expand" => expandCommand(localWords(f))
     "pack" => packCommand(f)
     "config" => configCommand(rest)
     "ready-built" => readyCommand(f)

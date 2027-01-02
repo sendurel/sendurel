@@ -108,11 +108,32 @@ pub fn dotCallB(bx: BX, ev: !Env, e: Expr, want: Want): CExpr =
         if isUpper(rn.text) then
           let tref = typeNamed(bx, ev, rn.text)
           if tref >= 0 and valueEntry(bx, ev, rn.text) < 0 then
+            // `F64x4.load(xs, at: i)`
+            let t = YNamed(tref, [], -1, emptyRow())
+            if bx.db.entries[tref].what == WAlias
+                and bx.db.entries[tref].tvars.isEmpty then
+              match expand(bx.db, t)
+                YNamed(on, _, _, _) =>
+                  if isSimdRef(bx.db, on) then
+                    return typeDot(bx, !ev, d, on, cargs, targs, want,
+                      Some(t))
+                _ => ()
             return typeDot(bx, !ev, d, tref, cargs, targs, want)
     ETypeApp(rn, rargs, _) =>
       // `Ring<Int>.one()`: the types stand after the name
       if isUpper(rn.text) and typeNamed(bx, ev, rn.text) >= 0
           and valueEntry(bx, ev, rn.text) < 0 then
+        // `Simd<F64, 4>.load(xs, at: i)`: a vector is
+        // made by its type
+        let on = typeNamed(bx, ev, rn.text)
+        if isSimdRef(bx.db, on) then
+          let t = YNamed(on, writtenTargs(bx, !ev, rargs), -1, emptyRow())
+          let why = simdMisfit(bx.db, t)
+          if why != "" then
+            bmsg(!ev, d.recv.range.start, "B160", why)
+            let args = skipArgs(bx, !ev, cargs)
+            return holeNode(d.range)
+          return typeDot(bx, !ev, d, on, cargs, targs, want, Some(t))
         let ts = writtenTargs(bx, !ev, rargs).map(t => showTy(bx, ev, t))
         let right = "{rn.text}.{d.name.text}"
         bmsg(!ev, d.recv.range.start, "B28", if d.isCall
@@ -186,8 +207,11 @@ fn moduleDot(bx: BX, ev: !Env, d0: DotParts, there: Int, cargs0: List<CArg>,
   let c = callSig(bx, !ev, sig, inst, cargs, targs, want, d.range, at)
   c with (ty: fitW(bx, !ev, c.ty, want, d.range.start))
 
+// `made`: the vector whose type stands before the
+// dot, which is what the function gives.
 fn typeDot(bx: BX, ev: !Env, d: DotParts, tref: Int,
-           cargs: List<CArg>, targs: List<Ty>, want: Want): CExpr =
+           cargs: List<CArg>, targs: List<Ty>, want: Want,
+           made: Option<Ty> = None): CExpr =
   let te = bx.db.entries[tref]
   let name = d.name.text
   let at = d.name.range.start
@@ -199,6 +223,7 @@ fn typeDot(bx: BX, ev: !Env, d: DotParts, tref: Int,
       if not d.isCall and sig.params.any(p => not p.hasDefault) then
         return fnAsValue(bx, !ev, d.range, id, want)
       let inst = instSig(bx, !ev, sig, at)
+      if made is Some(t) then let _ = unifyArgB(bx, !ev, inst.result, t)
       let c = callSig(bx, !ev, sig, inst, cargs, targs, want, d.range, at)
       return c with (ty: fitW(bx, !ev, c.ty, want, d.range.start))
   for k in te.kids
@@ -357,6 +382,27 @@ pub fn bareText(name: Str, why: Str): Str =
   "{q(name)} {why}, so its call keeps the parentheses: write "
     + q("." + name + "()")
 
+// W11: the other direction. A dot call with no further
+// argument drops its parentheses when it can only give a
+// value: the function is no `extern`, needs no effect and
+// gives something, and its receiver reaches no state.
+// The end of the body knows the receiver's type, and the
+// check of effects the needs that are worked out.
+fn givesBare(bx: BX, ev: !Env, id: Int, t: Ty, at: Int) =
+  let e = bx.db.entries[id]
+  if e.what != WFn or e.params.isEmpty or not e.hasResult then return
+  if e.result is YUnit or not e.row.needRests.isEmpty
+      or not effectsOf(bx.db, e.row.needs).isEmpty then return
+  let own = e.params[0].ty
+  if own is YInOut(_) or not onlyValue(bx.db, own, [], vars: true) then
+    return
+  ev.xr.calledBare .= push((at, id, t))
+
+/// The text of W11.
+pub fn calledBareText(name: Str): Str =
+  "{q(name)} only gives a value, so its call drops the parentheses: write "
+    + q("." + name)
+
 fn valueDot(bx: BX, ev: !Env, d: DotParts, rc: CExpr, cargs: List<CArg>,
             targs: List<Ty>, want: Want): CExpr =
   let rt = rc.ty
@@ -382,7 +428,9 @@ fn valueDot(bx: BX, ev: !Env, d: DotParts, rc: CExpr, cargs: List<CArg>,
       return callValue(bx, !ev, fc, cargs, want, d.range)
     // a plain field is read, and the value stays
     // owned; a part that is not plain moves it
-    if uKindOf(bx, ev, ft) == 0 then uKeep(!ev, d.recv, 1)
+    if uKindOf(bx, ev, ft) == 0 then
+      uKeep(!ev, d.recv, 1)
+      uOnlyLent(bx, !ev, rc)
     return fc with (ty: fitW(bx, !ev, ft, want, d.range.start))
   // an operation on a `resource E` is one of E, and
   // `close` its own
@@ -407,7 +455,9 @@ fn valueDot(bx: BX, ev: !Env, d: DotParts, rc: CExpr, cargs: List<CArg>,
       uWhat(!ev, d.recv, "into `close`")
     else if bx.db.entries[ob].takesSelf then
       uWhat(!ev, d.recv, "into `{name}`")
-    else uKeep(!ev, d.recv, 1)
+    else
+      uKeep(!ev, d.recv, 1)
+      uOnlyLent(bx, !ev, rc)
     if not bx.db.entries[ob].takesSelf then uCallRecv(!ev, d.recv, d.range)
     let c2 = c with (ty: fitW(bx, !ev, c.ty, want, d.range.start))
     return c2 with (kind: withRecv(c2.kind, rc))
@@ -429,6 +479,8 @@ fn valueDot(bx: BX, ev: !Env, d: DotParts, rc: CExpr, cargs: List<CArg>,
     let args = skipArgs(bx, !ev, cargs)
     return node(d.range, YHole, KField(rc, name))
   if cargs.isEmpty and not d.isCall then actsBare(bx, !ev, id, name, at)
+  if cargs.isEmpty and d.isCall and d.targs.isEmpty then
+    givesBare(bx, !ev, id, rt, at)
   let sig = sigOf(bx, withHandOver(bx, id, all.size))
   let inst = instSig(bx, !ev, sig, at)
   let c = callSig(bx, !ev, sig, inst, all, targs, want, d.range, at)
@@ -475,6 +527,7 @@ pub fn indexB(bx: BX, ev: !Env, r: Range, recv: Expr, index: Expr,
     return node(r, YHole, KIndex(cc, kc))
   if numericOf(ev, kt) > 0 then
     let _ = unifyB(bx, !ev, kt, keyTypeOf(bx, ev, ct))
+  laneIndex(bx, !ev, ct, index)
   let iface = bx.ifaces.get("Index") orelse -1
   if iface < 0 then return node(r, YHole, KIndex(cc, kc))
   let v = newSlot(!ev, r.start, "the value of `[]`")

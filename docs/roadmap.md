@@ -14,7 +14,7 @@ The public release. Many of these build on each other, so they come as one versi
 
 Built already, and on `main`: single-file programs, published packages as archives with their source, native packages that carry a library, every version of Semantic Versioning in a manifest, `@specialize`, a chain of `map` and `filter` as one loop, signatures, key agreement and passwords in `std/crypto`, Zstandard read, and an interpreter that starts sooner and takes fewer steps for a line.
 
-- **Packages:** a published package fetched from a web address, then the registry with `publish` and signatures. `remove` and `update` for dependencies, a toolchain manager.
+- **Packages:** a published package fetched from a web address, then the registry with `publish` and signatures. `update` for dependencies, a toolchain manager.
 - **Repairs:** each gap of [Known gaps](known-gaps.md) that names no version.
 - **Documentation:** `sndl doc`, a check that compares the public signatures of two releases, and a page that explains the confusing messages of the compiler.
 - **Editors:** a language server, debug information for native debuggers, a debugger over the interpreter and then one with values and types, plugins.

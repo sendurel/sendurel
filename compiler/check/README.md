@@ -132,7 +132,8 @@ pub data SurfaceFile =
   (path: Str, text: Str)
 
 pub data KeptSurface =
-  (texts: List<Str>, id: Str)
+  (texts: List<Str>, id: Str,
+   key: Str = "")
 
 pub fn moduleSurface(
     db: Db, m: Int): List<SurfaceFile>
@@ -202,6 +203,12 @@ check.checkLoaded(!db, StopAll)
   of each module that is not the unit's own, by the
   texts of its files, and gives `None` for one to
   read from its files.
+- `tables` keeps what the checker worked out of a
+  surface, as bytes by a key: core's part of the
+  table, and the trees of each other surface. `key`
+  of a `KeptSurface` names the surface there. With
+  none of it, or in a compiler that makes no such
+  bytes, the same is worked out each time.
 - A module read by its surface is marked `surface`
   in the table, `surfaceId` has the hash that `kept`
   gave with it, and `diskText` gives the text of a
@@ -209,6 +216,7 @@ check.checkLoaded(!db, StopAll)
   are not checked, and the lowering leaves the
   module out.
 - `readWhole` reads the files of a module after all.
+  Core's part of the table is then taken back.
 - `readSettled` reads a module of the unit itself by
   its surface, when the caller knows that a check of
   it gives no message. The module is then `settled`
@@ -247,6 +255,9 @@ The first letter of a file says its subject.
 | --- | --- |
 | `check`, `load`, `manifest`, `builtin` | the entry; the files of a unit; what it reads of `package.toml`; what the compiler declares for core |
 | `surface` | the surface of a module |
+| `ready` | core's part of the table, worked out before the files of the unit are read |
+| `ahead` | texts parsed on several threads, and trees that are kept |
+| `include` | the text of an `include` as a file of its module, and the unit that runs the block |
 | `passes` | what a module passes on with `pub import`, and R116 |
 | `facts` | what X17 and X22 ask of the bodies of a module |
 | `db`, `table`, `entries`, `decls` | the table of answers and the declarations in it |
@@ -260,7 +271,7 @@ The first letter of a file says its subject.
 | `notetype` | the record type of an annotation |
 | `cases`, `fixtures`, `examples`, `laws` | what a run of tests adds |
 | `u*` | uniqueness (U): `urec` writes the record, `ucheck` walks it, `ureach`, `ulocal`, `uleave` and `uwrite` say what a local reaches, uses, leaves and changes |
-| `x*`, `passon` | exits and effects (X): `xrec`, `xhook` and `xheld` write the record, `xsets` and `xsolve` work out the sets, `xcheck` checks them, `xfar`, `xpinned`, `xtask` and `xtemps` follow calls |
+| `x*`, `passon` | exits and effects (X): `xrec`, `xhook` and `xheld` write the record, `xsets` and `xsolve` work out the sets, `xcheck` checks them, `xfar`, `xgives`, `xpinned`, `xtask` and `xtemps` follow calls |
 | `xallow`, `xgrant` | what a dependency may reach (X17, X22), and R32 and R34 |
 | `total`, `tround` | `@total` (B40) |
 
@@ -296,7 +307,24 @@ is.
 
 The loader reads the unit's files and follows
 their imports first, in this order: core, then
-each import, depth first.
+each import, depth first. Core's declarations and
+derives are worked out before the unit's files are
+read, when core is read by its surface
+(`ready.sndl`): they ask nothing of the unit.
+
+With `threads` of `loadUnit` above 1, several
+threads parse the files and check the bodies. Each
+round over the bodies reads a table that does not
+change, and its answers are joined in the order of
+the files. So the messages and the checked tree do
+not depend on the number. A large file is cut into
+parts of whole declarations. The rules on the whole
+unit, and the exits, run on one thread.
+
+`Db` may have no more than 79 fields, for the kept
+compiler counts the holders of a later one wrong. A
+new field goes into a record of its own, as those of
+`Reading`.
 
 ## The checked tree
 
@@ -356,6 +384,31 @@ is dropped.
 
 A message that follows a chain of calls gives one
 line for each call after its first line.
+
+## The text of an include
+
+`include comptime { .. }` adds a file of source to
+its module (`include.sndl`). The loader needs the
+text before any name is resolved, and the checker
+has no interpreter. So `loadUnit` takes a `maker`,
+which gets an `Include` and gives an `Included`: the
+text, or its mistakes.
+
+- `includeUnit` makes the unit that runs the block:
+  the imports of its file that name other packages,
+  and the block as the module value `$included`.
+  `sndl/eval` has `runInclude`, and `sndl/build` a
+  maker that keeps the texts.
+- The text is the file `<path>#included`. It is no
+  made file, as `#derived` is: the surface and the
+  keys of the module hold it.
+- A mistake of a block is put into the table with the
+  messages. While there is one, the messages on
+  unknown names are left out.
+- Where a dependency has `<path>.included.sndl`
+  beside the file, as an archive has, that is the text
+  and no block runs. In the unit itself the block
+  runs, and the two must be equal.
 
 ## Code added at compile time
 
@@ -534,7 +587,7 @@ The page is that of the reference.
 | R33 | a wrong `@fixture` or `@uses` | [Testing][test] |
 | R34 | an `extern` with a name that begins with `sndl_`, outside the runtime and `std` | [FFI][ffi] |
 | R35 | `resource` before a type that is no effect | [Resources][res] |
-| R36 | a type that a function of an `extern` does not take or give, a body on one that is no `asm(...)`, or a word or mark that does not go with one | [FFI][ffi] |
+| R36 | a type that a function of an `extern` does not take or give, a body on one that is no `asm(...)`, a word or mark that does not go with one, or an `extern "none"` outside the runtime or with a parameter or a result | [FFI][ffi] |
 | R37 | an `export "C"` function that C cannot call | [FFI][ffi] |
 | R38 | a type marked `@layout(C)` or `@layout(CUnion)` that has no layout in C | [FFI][ffi] |
 | R39 | `CStr` anywhere but as a parameter of a foreign function | [FFI][ffi] |
@@ -556,6 +609,7 @@ The page is that of the reference.
 | R55 | the item of a `Set` or the key of a `Map`, in a declaration, that has no `Ord` | [Givens][giv] |
 | R66 | `@finish` on a type that is no resource, or a data type that holds a value that must be finished and is not marked | [Resources][res] |
 | R116 | a `pub import` with no names or with `*`, or of a name that the module declares or passes on already | [Modules and imports][mod] |
+| R117 | a law with the name of an operation of its interface, with an in-out parameter, or with a default for one | [Givens][giv] |
 
 ### Values in types: V
 
@@ -565,7 +619,7 @@ The page is that of the reference.
 | V02 | an expression in a type that has no value | [Compile time][ct] |
 | V03 | a value that does not fit the type of its parameter | [Compile time][ct] |
 | V04 | a `const` parameter of a type that holds no small values, or where none may stand | [Compile time][ct] |
-| V05 | an array literal with another length than its type | [Primitive types][prim] |
+| V05 | a literal of an array or a vector with another length than its type | [Primitive types][prim] |
 | V06 | a `const` parameter read in a default, which has no value of it | [Compile time][ct] |
 
 ### Bodies: B
@@ -615,9 +669,9 @@ The page is that of the reference.
 | B41 | a `return` in a test | [Testing][test] |
 | B45 | a new array whose items have nothing to start as | [Primitive types][prim] |
 | B46 | a call of a built-in type that builds no value | [Primitive types][prim] |
-| B47 | a function of C, or one that works on an address, with no `unsafe` | [FFI][ffi] |
+| B47 | a function of C, one that works on an address, or a block of assembly, with no `unsafe` | [FFI][ffi] |
 | B48 | a variadic argument that C does not take | [FFI][ffi] |
-| B49 | an item of a `Ptr` that has no size or layout in C | [FFI][ffi] |
+| B49 | an item of a `Ptr` that has no size or layout in C, or the address of an array whose items do not lie as in C | [FFI][ffi] |
 | B50 | a function given to C that is no `export "C"` function | [FFI][ffi] |
 | B51 | an in-out argument, or one for a slice that stores, with no `!`, or a `!` where nothing is passed in-out | [State and borrowing][bor] |
 | B52 | a written number that breaks the condition of its parameter | [Data and codata][data] |
@@ -635,8 +689,17 @@ The page is that of the reference.
 | B65 | a `Kept` of a type that is not written out | [FFI][ffi] |
 | B66 | a union not built from one member, or a member changed alone | [FFI][ffi] |
 | B67 | a `p.field` that does not name a field of data with C's layout | [FFI][ffi] |
+| B90 | a `var` whose value is a borrow or a slice | [State and borrowing][bor] |
 | B61 | a store through a slice that reads, or `!` before one | [State and borrowing][bor] |
 | B110 | a function marked `@cpu` where the program has not asked for the feature, or a marked `main` | [FFI][ffi] |
+| B140 | a clause `call` of a `handle` whose parameter names neither one effect nor a rest, a second one, or a clause of one operation beside the one for a rest | [Handlers and generators][hand] |
+| B141 | a clause `call` of a `handle` that would answer an operation with a unique value | [Handlers and generators][hand] |
+| B142 | a rest whose calls a clause `call` takes, filled with an effect that has an operation with a unique value | [Handlers and generators][hand] |
+| B143 | a call of a set of effects for a type variable that stands for one effect | [Handlers and generators][hand] |
+| B150 | a block of assembly whose operands are not written as `input`, `output`, `inout`, `table` or `number`, or one of a type that no register holds | [FFI][ffi] |
+| B151 | a use in Sendurel of a routine of an `extern "none"` | [FFI][ffi] |
+| B160 | a `Simd` or a `Mask` whose lane is no number type, or whose size is not 16, 32 or 64 bytes | [Primitive types][prim] |
+| B161 | a lane, a cast or a container that does not fit the vector | [Primitive types][prim] |
 
 ### Compile time: D
 
@@ -678,7 +741,7 @@ The page is that of the reference.
 | Rule | What it refuses | Page |
 | --- | --- | --- |
 | U01 | a value used after it moved | [State and borrowing][bor] |
-| U02 | a borrow that is moved, stored or returned | [State and borrowing][bor] |
+| U02 | a borrow that is moved, stored or returned, or an item that is not plain and moves by an index | [State and borrowing][bor] |
 | U03 | a value moved inside a loop, which the next round needs | [State and borrowing][bor] |
 | U04 | a value moved out of a block, a kept function or a clause that may run again | [State and borrowing][bor] |
 | U05 | a borrow captured by a kept function, an object or a task | [State and borrowing][bor] |
@@ -686,7 +749,7 @@ The page is that of the reference.
 | U07 | a resource captured by a kept function or an object | [Resources][res] |
 | U08 | a resource bound with `let` or `var` | [Resources][res] |
 | U09 | a resource that is dropped | [Resources][res] |
-| U10 | one place lent or passed in-out twice in one call, or used by a function of the call | [State and borrowing][bor] |
+| U10 | one place lent or passed in-out twice in one call, or used by a function of the call; a list given to a call beside a slice that stores into it | [State and borrowing][bor] |
 | U11 | a borrow, a unique type or a resource for a type variable that does not take it, at a call | [State and borrowing][bor] |
 | U12 | a `become` that is not the last thing its function does, or that lends a local | [Blocks][blk] |
 | U13 | a `close` that leaves a captured resource open | [Resources][res] |
@@ -697,7 +760,7 @@ The page is that of the reference.
 | U18 | a branch of `par` or `race` that changes a `var` from outside, or shares a value that is not plain | [Concurrency][conc] |
 | U19 | `use` of a value that is no resource | [Resources][res] |
 | U20 | a second use of the value of an `@inplace` variable, which would copy it | [Memory model][mem] |
-| U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used; an item stored into an array while a slice of it with a name is still used | [State and borrowing][bor] |
+| U21 | a place that gets a new value, or is passed in-out, while a borrow of it with a name is still used; an item stored into an array while a slice of it with a name is still used; a list used while a slice that stores into it has a name that is still used, or by a clause around the block | [State and borrowing][bor] |
 | U22 | a function that gives back a borrow of what it owns or made, or a name for a borrow of a value that has none | [State and borrowing][bor] |
 | U32 | a value that must be finished, still owned at a normal end of its block | [Resources][res] |
 | U33 | `close` by name of a type marked `@finish`, outside its module | [Resources][res] |
@@ -717,6 +780,7 @@ The page is that of the reference.
 | W08 | a clause that only passes its operation on and yet stays as a level | [Handlers][hand] |
 | W09 | a `note`, whose text is never shown | [Diagnostics][diag] |
 | W10 | `pub` in a program file | [Modules and imports][mod] |
+| W11 | parentheses on a dot call that only gives a value | [Calling functions][call] |
 | W71 | a `notImplemented()`, with the type that is expected there | [Bugs and assertions][bug] |
 | W72 | a `*` that brings a name of core, which it hides | [Modules and imports][mod] |
 | W73 | a local with the name of the prefix of an import, or a function or a value of the module with that of an import with braces | [Modules and imports][mod] |
@@ -1039,6 +1103,10 @@ other rules read it as any function.
 law spoken(x: T) = says(x)  // X19
 ```
 
+The function has the needs of the interface, and
+`Eq` besides where the law compares with `==`
+(dneeds.sndl). Any other given it lacks is B06.
+
 X20: no `use`, `defer`, `par` or `scope` may be
 pending where a `@multishot` operation is
 performed, in the block or in a function it calls.
@@ -1056,7 +1124,19 @@ the given `Effect<A>`, B05 when it has none. In
 the frames of a call `A` is held as an effect is:
 X02 is for a block that needs `A` where no `with`
 around the call installs it, and X12 for a block
-whose type does not name `A`.
+whose type does not name `A`. A call of a function
+with `needs A` needs the effect it gives `A`, as if
+the signature named that effect.
+A kept lambda may run after the `with`, so its type
+names `A`, X11 when it does not (`keptOver`,
+xsolve.sndl).
+A call of any function value whose type has
+`needs A` is X02 too where no `with`, no signature
+and no type of a lambda around it names `A`
+(`varsLeft`, xsolve.sndl).
+An alias of an effect or of a type variable is
+replaced where a type is read (`openLent`,
+tyops.sndl), so these checks never meet one.
 
 ```
 fn run<A>(body: {Int needs A}): Int =
@@ -1165,7 +1245,18 @@ may lend:
   way, and the end of a loop around a use stands
   for the next round. A change in a local function
   runs where the function is used. Through a slice
-  an item may be stored.
+  an item may be stored. A list that a slice stores
+  into (`&!` in the checked body) is not read either
+  (`storedRead`), nor used by a clause around the
+  block (`storedClause`). Core makes the list of the
+  place unshared once, when the slice is made, so a
+  second holder would see the stores.
+- A view, a data type with a slice in a field, has
+  `view` in its entry (`workOutViews`, tyops.sndl).
+  `openLent` writes `&Column` for its name wherever a
+  value of it goes, so the rules of a borrow hold for
+  it. `slice` and `stores` of a local say that there
+  is a slice in its type.
 - U22: a call whose result is a borrow counts as a
   local with no name (`uGives`, urec.sndl). `made`
   has the arguments that the call is lent, and the

@@ -90,9 +90,13 @@ fn localFns(bx: BX, ev: !Env, b: Block): List<Local> =
       SFn(f) =>
         let own = localVars(ev, f)
         let (ft, needs) = localFnTy(bx, !ev, f, own)
+        let xf = xMake(!ev, 8, f.name.range.start, writtenName(f.name.text))
+        let owns = genericOf(own).map(v => v.name)
+        // what it needs of a function around it is known
+        // from its body
+        xOwns(!ev, xf, owns, needs.filter(n => n is YVar(v, _) and owns.has(v)))
         out .= push(Local(f.name.text, ft, 4, f.name.range.start, i,
-          ev.depth + 1, frame: xMake(!ev, 8, f.name.range.start,
-            writtenName(f.name.text)), needs: needs, names: paramNames(f),
+          ev.depth + 1, frame: xf, needs: needs, names: paramNames(f),
           dflts: defaultsOf(f), rests: restsOf(f), more: moreOf(f),
           tvars: genericOf(own)))
       _ => ()
@@ -353,6 +357,14 @@ pub fn stmtB(bx: BX, ev: !Env, s: Stmt, want: Want): SOut =
         c = exprB(bx, !ev, bareFn(value), Found)
         xItem(bx, !ev, c, c.ty, 5)
       uWhat(!ev, value, "into {q(name.text)}")
+      let vt = headOfTy(ev, c.ty)
+      if hasSlice(bx.db, vt) or vt is YBorrow(_) and uKindOf(bx, ev, vt) > 0 then
+        // another place could go in later, and what is
+        // lent would no longer be known
+        bmsg(!ev, name.range.start, "B90", "{q(name.text)} is a "
+          + "{if hasSlice(bx.db, vt) then "slice" else "borrow"}, and only a `let` "
+          + "names one: write `let` in place of `var`")
+        uKeep(!ev, value, 1, named: true)
       uResourceBound(bx, !ev, c.ty, "`var`", value.range.start)
       bind(!ev, name.text, c.ty, 1, name.range.start)
       sout(s, SKVar(name.text, c.ty, c), YUnit)
@@ -371,6 +383,7 @@ pub fn stmtB(bx: BX, ev: !Env, s: Stmt, want: Want): SOut =
       let u0 = uCount(ev)
       let cp = bindPat(bx, !ev, pat, c.ty, false)
       uUseLines(!ev, u0)
+      xCloses(!ev, c.ty, s.range.start)
       uEv(!ev, UEv(52, at: s.range.start))
       uPend(!ev, ev.depth, "use")
       sout(s, SKUse(cp, c), YUnit)
@@ -401,6 +414,17 @@ pub fn stmtB(bx: BX, ev: !Env, s: Stmt, want: Want): SOut =
       sout(s, SKForm("defer", [c], []), YUnit)
     SWith(effect, provider, body, bodyAt) =>
       let et = resolveTy(bx, !ev, effect)
+      // the checker's own line for the clause
+      // `call(c: Call<..R>)`: the providers of a set
+      if callProvider(provider) and body is None then
+        if setOfCall(bx, et) is Some((es, rs)) then
+          let pc = exprB(bx, !ev, provider, Found)
+          let xf = xOpen(!ev, 5, s.range.start)
+          xSet(!ev, xf, xFrame(ev, xf) with (
+            effects: es.map(e => expand(bx.db, e)),
+            rests: restParams(bx, ev, rs), name: "call"))
+          uPend(!ev, ev.depth, "with")
+          return sout(s, SKWith(et, pc, None), YUnit)
       let er = outerRef(bx.db, et)
       if er >= 0 and bx.db.entries[er].what == WCodata then
         bmsg(!ev, effect.range.start, "B31", "`with` installs effects "
@@ -426,9 +450,12 @@ pub fn stmtB(bx: BX, ev: !Env, s: Stmt, want: Want): SOut =
       let owned = ownedOf(bx, ev, pc.ty)
       if owned is Some(oe) then
         providerFits(bx, !ev, oe, et, provider.range.start)
-        uWhat(!ev, provider, "into the `with`")
+        uWhat(!ev, provider, intoWith())
+        xCloses(!ev, pc.ty, s.range.start)
         uPend(!ev, ev.depth, "use")
-      else providerFits(bx, !ev, pc.ty, et, provider.range.start)
+      else
+        providerFits(bx, !ev, pc.ty, et, provider.range.start)
+        if uIsName(provider) then uWhat(!ev, provider, intoWith())
       if byVar then
         // which effect it is, `Effect<A>` says while the
         // program runs
@@ -439,8 +466,11 @@ pub fn stmtB(bx: BX, ev: !Env, s: Stmt, want: Want): SOut =
       // `with E = p` removes E from the lines it
       // covers; p stands outside
       let xf = xOpen(!ev, 5, s.range.start)
+      // the provider behind a clause `call` gives its
+      // calls to the `handle`: X21 takes it for one
+      let forCall = callProvider(provider)
       xSet(!ev, xf, xFrame(ev, xf) with (effects:
-        [expand(bx.db, et)]))
+        [expand(bx.db, et)], name: if forCall then "call" else ""))
       if body is Some(b) then
         uPend(!ev, ev.depth + 1, "with")
         if owned is Some(_) then xPending(!ev, "with", s.range.start)
@@ -570,6 +600,9 @@ fn letB(bx: BX, ev: !Env, r: Range, pat: Pat, type: Option<Type>,
     ev.xr.letFail = false
     t = c.ty
   // the value moves into the binding
+  if pat.kind is PName(name) and isEffectTy(bx.db, expand(bx.db,
+      headOfTy(ev, t))) then
+    ev.xr.provs .= push((name.range.start, c))
   match pat.kind
     PName(name) => uWhat(!ev, value, "into {q(name.text)}")
     _ => uWhat(!ev, value, "into the pattern")
@@ -589,7 +622,8 @@ fn letB(bx: BX, ev: !Env, r: Range, pat: Pat, type: Option<Type>,
     PName(name) =>
       bind(!ev, name.text, t, 0, name.range.start)
       // `let c = &s.child`: a name for a borrow of a place
-      if value.kind is EUnary("&", _) and uHasRoot(ev, value) then
+      let stores = c.kind is KOp("&!", _)
+      if (stores or value.kind is EUnary("&", _)) and uHasRoot(ev, value) then
         uViews(!ev, value)
         uKeep(!ev, value, 1)
         namesCall(!ev, name.text, value)
@@ -630,7 +664,9 @@ fn letB(bx: BX, ev: !Env, r: Range, pat: Pat, type: Option<Type>,
     _ =>
       let u0 = uCount(ev)
       let cp = bindPat(bx, !ev, pat, t, false)
+      uLetParts(!ev, value, u0)
       if isSplit(bx, c) then uEv(!ev, UEv(76, a: u0, b: uCount(ev)))
+      else uSliceParts(!ev, value, u0)
       if canFail(bx, ev, pat, t) and not hasOrElse(value) then
         bmsg(!ev, pat.range.start, "B08", "this pattern can fail, so the "
           + "`let` needs an `orelse` that leaves the block")
@@ -652,7 +688,7 @@ fn isSplit(bx: BX, c: CExpr): Bool =
   match c.kind
     KCall(_, _, _) =>
       e.module == 0 and e.name == "split" and not e.params.isEmpty
-        and isSlice(e.params[0].ty)
+        and hasSlice(bx.db, e.params[0].ty)
     _ => false
 
 fn stmtCallB(bx: BX, ev: !Env, r: Range, name: Ident, arg: Expr): CExpr =
@@ -852,6 +888,7 @@ fn assignB(bx: BX, ev: !Env, r: Range, op: Str, target: Expr,
       else litBeside(bx, !ev, iface, pt, false, isFloatLit(value), bop,
         r.start))
   let vc = exprB(bx, !ev, value, vw)
+  numberBeside(bx, !ev, vc.ty, pt, false, bop, r.start)
   let (res, gs) = arithGoal(bx, !ev, bop, pt, vc.ty, r.start)
   if not isHoleTy(ev, res) then fitTo(bx, !ev, res, pt, r.start)
   // `x += e` is `x = x + e`, the operator with its
@@ -1215,6 +1252,8 @@ fn memberClause(bx: BX, ev: !Env, c: Clause, ref: Int, args: List<Ty>,
   let xf = xOpen(!ev, 10, c.name.range.start)
   xSet(!ev, xf, xFrame(ev, xf) with (ref: m, name: clauseName(c),
     ty: self))
+  xOwns(!ev, xf, own.map(v => v.name),
+    me.row.needs.map(n => subst(n, from, to)))
   // the value of an `exit` is read against the exit
   // that the operation names
   let savedExits = ev.exits
@@ -1326,13 +1365,40 @@ fn namedArgs(bx: BX, id: Int, args: List<Ty>): List<Ty> =
       return args with [0: YBy(args[0], g.id)]
   args
 
-// The givens that the interface of a given
-// requires (`codata Ring<T> needs Mul<T, T => T>`),
-// each as a clause the compiler writes, named
-// `$super:Mul`, and those that they require in turn. A
-// generic function that has only
-// the `Ring` gets the `Mul` from it, and it is the
-// one the checker chose here. `Ord`, `Hash` and
+/// What a given of an interface brings: the interfaces
+/// that its own needs (`codata Ring<T> needs Mul<T, T =>
+/// T>`), and those that they need in turn, the nearest
+/// first, each once. A type is one of the interface's own
+/// variables, and the name is the interface's. The second
+/// need of one name is `Mul#2`, and so on: `Scale<V, S>`
+/// may need both `Mul<V, S => V>` and `Mul<S, V => V>`,
+/// and two modules may each declare a `Tag`. The name of
+/// the interface itself counts as the first.
+pub fn broughtNeeds(db: Db, ie: Entry): List<(Str, Ty)> =
+  var out: List<(Str, Ty)> = []
+  var counts: Map<Str, Int> = [ie.name: 1]
+  // each with the interfaces it comes through: one that
+  // needs itself stops there
+  var goals: List<(Ty, List<Int>)> = ie.row.needs.map(n => (n, []))
+  var i = 0
+  while i < goals.size
+    let (goal, through) = goals[i]
+    i += 1
+    let (ni, nargs, _) = goalArgs(goal)
+    if ni < 0 or through.has(ni) then continue
+    if out.any(o => sameGoal(db, o.1, goal)) then continue
+    let e = db.entries[ni]
+    let n = (counts.get(e.name) orelse 0) + 1
+    counts = counts with [e.name: n]
+    out .= push((if n == 1 then e.name else "{e.name}#{n}", goal))
+    for x in e.row.needs
+      goals .= push((subst(x, varNames(e), nargs), through + [ni]))
+  out
+
+// The givens that a given brings, each as a clause the
+// compiler writes, named `$super:Mul`. A generic function
+// that has only the `Ring` gets the `Mul` from it, and it
+// is the one the checker chose here. `Ord`, `Hash` and
 // `Monoid` have none: the compiler finds what they
 // bring, also for a given it supplies. R14 has the
 // message for one that is missing.
@@ -1341,28 +1407,13 @@ fn superClauses(bx: BX, ev: !Env, ie: Entry, args: List<Ty>, at: Int)
   if ie.module == 0 and ["Ord", "Hash", "Monoid"].has(ie.name) then return []
   let r = Range(at, at)
   var out: List<CClause> = []
-  // the nearest first; each interface once
-  var goals = ie.row.needs.map(n => subst(n, varNames(ie), args))
-  var seen: List<Int> = []
-  var i = 0
-  while i < goals.size
-    let goal = goals[i]
-    i += 1
-    let ref = match goal
-      YNamed(q, _, _, _) => q
-      _ => -1
-    if ref < 0 or seen.has(ref) then continue
-    seen .= push(ref)
-    let (ni, nargs, _) = goalArgs(goal)
-    if ni >= 0 then
-      let e = bx.db.entries[ni]
-      goals = goals + e.row.needs.map(n => subst(n, varNames(e), nargs))
+  for (name, need) in broughtNeeds(bx.db, ie)
+    let goal = subst(need, varNames(ie), args)
     let g = solveGoal(bx, !ev, goal, at, false, 0)
     if not answeredAll(g) then continue
-    if g.goal is YNamed(req, _, _, _) then
-      let value = CExpr(r, g.goal, KForm("given", [], []), givens: [g])
-      out .= push(CClause(r, -1, "$super:" + bx.db.entries[req].name, [],
-        CBlock(r, [CStmt(r, SKExpr(value))], g.goal)))
+    let value = CExpr(r, g.goal, KForm("given", [], []), givens: [g])
+    out .= push(CClause(r, -1, "$super:" + name, [],
+      CBlock(r, [CStmt(r, SKExpr(value))], g.goal)))
   out
 
 fn isCaptureValue(e: Expr): Bool =
@@ -1394,3 +1445,19 @@ pub fn xOnClauses(bx: BX, ev: !Env, xf: Int, clauses: List<OnClause>,
     if all and not full.has(c.name.text) then full .= push(c.name.text)
   let f = xFrame(ev, xf)
   xSet(!ev, xf, f with (ons: f.ons + ons, exits: f.exits + full))
+
+// Whether a provider is the one that the checker
+// writes for a clause `call` of a `handle`: its
+// function takes `$call`.
+fn callProvider(p: Expr): Bool =
+  match p.kind
+    ECall(_, _, _, blocks) =>
+      if blocks.isEmpty then return false
+      match blocks[0].kind
+        EBraces(ps, _, _) =>
+          if ps.items.isEmpty then return false
+          match ps.items[0]
+            PlainParam(_, n, _, _, _, _, _) => n.text == "$call"
+            _ => false
+        _ => false
+    _ => false

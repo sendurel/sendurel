@@ -1,0 +1,213 @@
+// compiler/form/src/form/lnames.sndl
+// The names that hold a resource with no `use` of
+// their own: a parameter, and a name that a pattern
+// binds.
+//   fn serve(c: Conn) =
+//     let n = limit()
+//     use conn = c
+// The checker makes sure that the value moves on every
+// way out but a bug and a cancel. Where one of these
+// can come before the move, as from `limit` here, the
+// name has a region, as a `use` has one. It closes the
+// value only if it has not moved yet.
+
+import sndl/check { Db, Ty }
+import sndl/core
+import sndl/core { Expr, ExprKind, Param, Pat, Stmt, StmtKind }
+
+/// The body of a unit with these parameters.
+pub fn lwBodyOf(lw: !LW, ps: List<Param>, body: Expr): Atom =
+  let mark = lw.regions.size
+  var own = LwOwn([])
+  for p in ps
+    match p.pat
+      Some(q) => own = own.also(lwOwnOf(lw, q, [body]))
+      None =>
+        if not core.isSlotKind(p.kind) and not core.isHiddenKind(p.kind) then
+          own = own.also(LwOwn([(p.name, p.ty)]))
+  lwHold(!lw, own, [body])
+  let r = lwExpr(!lw, body)
+  lwCloseRegions(!lw, mark, r)
+  r
+
+/// What comes after a pattern that fits.
+pub fn lwAfterPat(lw: !LW, p: Option<Pat>, body: Expr): Atom =
+  let mark = lw.regions.size
+  if p is Some(q) then lwHold(!lw, lwOwnOf(lw, q, [body]), [body])
+  let r = lwExpr(!lw, body)
+  lwCloseRegions(!lw, mark, r)
+  r
+
+/// The names of a `let`, which the statements `rest`
+/// see. Their regions end with the block.
+pub fn lwHoldLet(lw: !LW, p: Pat, rest: List<Stmt>) =
+  if not lwPatNames(p).any(n => lwOwns(lw, n.1)) then return
+  let after = [Expr(p.at, YHole, EBlock(rest))]
+  lwHold(!lw, lwOwnOf(lw, p, after), after)
+
+/// The names that take a region: each holds a value of its
+/// own. `wholes` has the names of `as` that hold several of
+/// them.
+pub data LwOwn = (names: List<(Str, Ty)>,
+                  wholes: List<(Str, List<Str>)> = [])
+
+fn also(a: LwOwn, b: LwOwn): LwOwn =
+  LwOwn(a.names + b.names, a.wholes + b.wholes)
+
+// Of a pattern. In `Some(x) as w`, `x` and `w` are one
+// value. Where `xs` move `w` alone, it stands for all of
+// it, and else `x` does.
+fn lwOwnOf(lw: LW, p: Pat, xs: List<Expr>): LwOwn =
+  let pv = core.patView(p)
+  if pv.tag == "name" then return LwOwn([(pv.name, p.ty)])
+  // the alternatives of one bind the same names
+  if pv.tag == "alt" then return lwOwnOf(lw, pv.kids[0], xs)
+  var own = LwOwn([])
+  for k in pv.kids
+    own = own.also(lwOwnOf(lw, k, xs))
+  if pv.rest is Some(r) then own = own.also(lwOwnOf(lw, r, xs))
+  let moves = (n: Str) => xs.any(x => lwExprMoves(lw.db, x, n))
+  if pv.tag != "as" or not moves(pv.name) then return own
+  let parts = own.names.filter(n => lwOwns(lw, n.1)).map(n => n.0).toList
+  if not parts.any(moves) then return LwOwn([(pv.name, p.ty)])
+  own with (wholes: own.wholes + [(pv.name, parts)])
+
+/// A region for each name of `own` that `xs`, run in
+/// their order, move after something that can leave, or
+/// that they may not reach, for `open`.
+fn lwHold(lw: !LW, own: LwOwn, xs: List<Expr>, open: Bool = false) =
+  let leaves = (n: Str) => open or lwUntilMove(lw.db, xs, n) == Leaves
+  // the parts of one value have a region each, or none has
+  let all = not own.wholes.isEmpty
+    and (own.wholes.any(w => leaves(w.0) or w.1.any(leaves)))
+  for (name, t) in own.names
+    if not lw.open or not lwOwns(lw, t) then continue
+    if not (all and own.wholes.any(w => w.1.has(name))) then
+      if not xs.any(x => lwExprMoves(lw.db, x, name)) then continue
+      if not leaves(name) then continue
+    let a = lwLocal(!lw, name, t, xs[0].at)
+    if lwKept(!lw, a, t, xs[0].at) is AVal(n) then
+      // what the pattern took it out of has it no more
+      lwMoved(!lw, a, -1)
+      lwBind(!lw, name, LwBind(false, n))
+  if not all then return
+  // a move of the whole moves each part
+  for (w, parts) in own.wholes
+    for x in parts
+      if lwLookup(!lw, w) is Some(a) and lwLookup(!lw, x) is Some(b) then
+        lw.parts .= push(LwPart(lw.uid, a.n, b.n))
+
+/// The subject of a `match`. Where one with no name owns
+/// a resource and the test of an arm can leave, it has a
+/// region until an arm takes its parts.
+pub fn lwSubject(lw: !LW, s: Expr, arms: List<core.Arm>): Atom =
+  let a = lwExpr(!lw, s)
+  if not lwOwns(lw, s.ty) or lwPartRoot(s) != "" or not lwGiven0(s)
+      or not arms.any(m => lwTestLeaves(lw.db, m)) then
+    return a
+  lwKept(!lw, a, s.ty, s.at)
+
+fn lwTestLeaves(db: Db, arm: core.Arm): Bool =
+  if not core.patExprs(arm.pat).isEmpty then return true
+  match arm.guard
+    Some(g) => not lwStays(db, g)
+    None => false
+
+/// Whether `lwCondHold` has something to do.
+pub fn lwCondHolds(lw: LW, c: Expr, after: List<Expr>): Bool =
+  match c.kind
+    EIs(_, p) => lwPatNames(p).any(n => lwOwns(lw, n.1)
+      and after.any(x => lwExprMoves(lw.db, x, n.0)))
+    ELogic("and", a, b) =>
+      lwCondHolds(lw, a, [b] + after) or lwCondHolds(lw, b, after)
+    _ => false
+
+/// A condition whose patterns bind resources that
+/// `after` moves. The open block is then the one where
+/// it holds, with a region for each. `more` says that the
+/// condition goes on after `c`.
+pub fn lwCondHold(lw: !LW, c: Expr, after: List<Expr>, yes: Int, no: Int,
+                  more: Bool = false) =
+  match c.kind
+    EIs(s, p) =>
+      lwCond(!lw, c, yes, no)
+      lwStart(!lw, yes)
+      // a value with a name has an owner where `no` goes
+      lwHold(!lw, lwOwnOf(lw, p, after), after,
+        open: more and lwPartRoot(s) == "")
+    ELogic("and", a, b) =>
+      let mark = lw.regions.size
+      let mid = lwLabel(!lw, "L")
+      lwCondHold(!lw, a, [b] + after, mid, no, more: true)
+      lwCondHold(!lw, b, after, yes, lwGiveUp(!lw, mark, no), more: more)
+    _ =>
+      lwCond(!lw, c, yes, no)
+      lwStart(!lw, yes)
+
+// What comes first: a move of the name, something that
+// can leave, or neither.
+data LwFirst =
+  | Neither
+  | Moves
+  | Leaves
+  derives Eq
+
+fn lwUntilMove(db: Db, xs: List<Expr>, name: Str): LwFirst =
+  for x in xs
+    let f = lwFirst(db, x, name)
+    if f != Neither then return f
+  Neither
+
+fn lwFirst(db: Db, e: Expr, name: Str): LwFirst =
+  match e.kind
+    ELocal(l, moved) =>
+      if moved and l.name == name then Moves else Neither
+    ECall(_, _, _, _) =>
+      let f = lwUntilMove(db, core.exprKids(e), name)
+      if f == Neither and not lwStays(db, e) then Leaves else f
+    EObject(_, _) =>
+      if lwExprMoves(db, e, name) then Moves
+      else if lwStays(db, e) then Neither
+      else Leaves
+    ETuple(xs) => lwUntilMove(db, xs, name)
+    EList(xs) => lwUntilMove(db, xs, name)
+    EReturn(x) => if lwFirst(db, x, name) == Moves then Moves else Leaves
+    EBecome(x) => if lwFirst(db, x, name) == Moves then Moves else Leaves
+    EIf(Expr(_, _, EIs(s, _)), _, _) if lwPartRoot(s) == name =>
+      if lwExprMoves(db, e, name) then Moves else Leaves
+    EIf(c, y, n) =>
+      if lwCondMoves(db, c, [y], name) then return Leaves
+      match lwFirst(db, c, name)
+        Neither => lwEither(db, [y, n], name)
+        f => f
+    EMatch(s, arms) =>
+      if arms.any(a => a.guard is Some(_)
+          or not core.patExprs(a.pat).isEmpty) then return Leaves
+      if lwPartRoot(s) == name and lwExprMoves(db, e, name) then return Moves
+      match lwFirst(db, s, name)
+        Neither => lwEither(db, arms.map(a => a.body), name)
+        f => f
+    EBlock(ss) =>
+      for s in ss
+        let f = match s.kind
+          SExpr(x) => lwFirst(db, x, name)
+          SUse(_, x) => lwFirst(db, x, name)
+          SLet(_, x) => lwFirst(db, x, name)
+          SVar(_, _, x) => lwFirst(db, x, name)
+          _ => Leaves
+        if f != Neither then return f
+      Neither
+    EIs(v, p) =>
+      if core.patExprs(p).isEmpty then lwFirst(db, v, name) else Leaves
+    ELogic(_, a, b) => lwUntilMove(db, [a, b], name)
+    ENot(x) => lwFirst(db, x, name)
+    _ =>
+      if lwStays(db, e) and not lwExprMoves(db, e, name) then Neither
+      else Leaves
+
+// The same of ways of which one is taken.
+fn lwEither(db: Db, ways: List<Expr>, name: Str): LwFirst =
+  let fs = ways.map(w => lwFirst(db, w, name))
+  if fs.all(f => f == Neither) then Neither
+  else if fs.all(f => f == Moves) then Moves
+  else Leaves
