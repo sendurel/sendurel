@@ -294,6 +294,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-961 | `exits_of_core_name.sndl` | A function given by its name keeps its exits when core has one of that name |
 | T-981 | `exits_of_lent_rests.sndl` | An exit that fills a rest `..R` leaves through lambdas, local functions, lazy values and defaults |
 | T-1131 | `function_by_name.sndl` | A `let` that names a function with one fixed type |
+| T-3499 | `function_type_argument.sndl` | A function type written with brackets, as `(Int, Int) -> Int`, is a type argument like any other: generic code counts the function it holds |
 | T-1258 | `function_types.sndl` | One pair or two arguments, a kept function where a borrowed one is wanted, the exit after parentheses, a rest as a list |
 | T-1361 | `generic_local_functions.sndl` | A local function with type variables, the givens it needs and what it yields or leaves by |
 | T-351 | `generic_reader.sndl` | A generic function that takes a function with an exit, given a function of another package whose result is a record |
