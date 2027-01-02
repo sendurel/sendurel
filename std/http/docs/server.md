@@ -149,7 +149,9 @@ pub fn route<..E>(m: Method, pattern: Str,
       | refuse: Response
       needs ..E)): Route<..E>
 pub fn router<..E>(
-    routes: List<Route<..E>>)
+    routes: List<Route<..E>>,
+    headAsGet: Bool = true,
+    plainPath: Bool = true)
     : (keep (Request -> Response
       | refuse: Response
       needs ..E))
@@ -167,8 +169,8 @@ pub fn intArg(r: Request, name: Str): Int
 - **The most special route wins,** whatever the order: a text wins over a name, from the left. So `/notes/latest` goes before `/notes/:id`.
 - Two routes with one method that fit the same paths are a `bug` when `router` is called.
 - A path that only routes of other methods fit is answered 405, with `Allow`. A path that none fits is answered 404.
-- `HEAD` goes to the route of `GET` when it has none of its own.
-- The parts are those of the normal path, so `/a/../notes/7` is `/notes/7`. A part may hold a `/` after it is decoded: check it before it becomes part of a file's path.
+- `HEAD` goes to the route of `GET` when it has none of its own. With `headAsGet: false` it does not, and is answered 405.
+- The parts are those of the normal path, so `/a/../notes/7` is `/notes/7`. With `plainPath: false`, a path with a `.` or `..` part, written or as `%2e`, fits no route and is answered 404. A part may hold a `/` after it is decoded: check it before it becomes part of a file's path.
 - `routes.under("/api")` puts a table under a path.
 
 **Handlers that need an effect.** The type of the table names it after `needs`: `Route<needs Db>` for an effect `Db` of the program, and `Route<>` for none.
@@ -255,3 +257,4 @@ pub fn loopback(): Loopback
 - Whether a layer may give a handler an effect that the route then needs not name.
 - The numbers of the limits.
 - Whether `serve` may need `Clock`. It needs it to count the frames of a client of HTTP/2 by the second.
+- The names `headAsGet` and `plainPath` of `router`, and whether a path with dots should rather be matched as it is written.
