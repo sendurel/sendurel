@@ -204,6 +204,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-678 | `exit_past_resume.sndl` | A handled block that leaves after a resume passes the clause, whose cleanups run first |
 | T-070 | `fixed_clock.sndl` | A function that needs Clock, run under a fixed clock |
 | T-1127 | `for_drops_value.sndl` | A `for` over a `@discardable` generator with no written `needs` |
+| T-3458 | `for_lent_item_resized.sndl` | A for whose body resizes a list while its generator has an item in-out |
 | T-067 | `generator.sndl` | A function that yields, walked by for |
 | T-068 | `generator_break.sndl` | Leaving the loop early still runs the cleanup of the generator |
 | T-442 | `generator_bug.sndl` | A bug in a loop over a generator runs the generator's cleanups |
