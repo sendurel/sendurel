@@ -141,6 +141,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-274 | `index_places.sndl` | A place that holds index steps, in an assignment and in an in-out argument |
 | T-907 | `inout_library_item.sndl` | An item of a library type as an in-out argument `f(!m[k])` for a type with givens of `Index` and `IndexStore`: the item is read, passed, and stored back, also when the call ends in a bug |
 | T-3480 | `items_by_every_borrow.sndl` | An item of an array or a list is the same value however it is read Every kind of item that is a few numbers, such as a record, a vector or an option of one, is read and stored through every kind of borrow |
+| T-3505 | `join_waits_for_call.sndl` | A chain of `+` onto a variable, with calls in the chain The value is the one that the variable had at the start of the chain, and a call that ends in a bug or an exit leaves the variable as it was |
 | T-106 | `json_codec.sndl` | A record encoded to JSON and decoded again |
 | T-1247 | `key_path_through.sndl` | A key path through a list and a map, printed and joined |
 | T-3454 | `key_path_tuple.sndl` | A key path and a dot function over the items of a tuple |
