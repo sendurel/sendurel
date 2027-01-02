@@ -31,6 +31,9 @@ mkdir -p $D/numbers $D/work $D/run
 # every path is from the root, so the counts do not
 # depend on where the repository is
 export SNDL_HOME=. SNDL_CONFIG= SNDL_HASH_SEED=1
+# one thread: on several, the count moves by about
+# 1 percent from run to run
+export SNDL_BUILD_THREADS=1
 unset SNDL_OUT SNDL_NOT_BUILT SNDL_LINKER
 
 # the tool twice: the first is this source compiled by
