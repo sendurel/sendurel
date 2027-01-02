@@ -1,8 +1,8 @@
 # Bugs and assertions
 
-A bug is a defect in the program, such as an index out of range or a failed assertion, as opposed to an error that a caller handles. This page covers the `bug` exit, `supervise` and `assert`.
+A bug is a defect in the program, such as an index out of range or a failed assertion, as opposed to an error that a caller handles. This page covers bugs, `supervise` and `assert`.
 
-**Bugs are separate from errors.** Index out of range, failed assertions and similar defects use an implicit `bug` exit that every function has. It cannot be handled with `on`, only at a task boundary:
+**Bugs are separate from errors.** Index out of range, failed assertions and similar defects leave by `bug`, a way out that every function has. It is not an exit: no `on` or `orelse` of a call takes it, only a task boundary does:
 
 ```
 supervise

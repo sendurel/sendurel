@@ -300,7 +300,7 @@ given Trace = noTrace
 - `main` gets every default. A `with` replaces one for its block.
 - An effect with no default must still be installed, or the build fails at `main` or at the test that needs it.
 - `Clock` has a default, the system clock, as `Random` has its system-seeded generator. A test replaces it with `with Clock = fixed(t)`.
-- A function that starts to need a new effect that has a default breaks no caller. API evolution relies on this.
+- A function that starts to need a new effect that has a default breaks no private caller and no `main`. A public caller adds the effect to its own `needs`. [API evolution](32-api-evolution.md) relies on this.
 
 A test replaces the default of `Random`, which is seeded by the system:
 

@@ -123,7 +123,7 @@ let b: List<keep Int -> Str needs Log> =
 - The types get long, so give a handler type a name with `alias`, as `Handler` above.
 - A field that holds a function is called with a dot: `route.handler(req)` reads the field `handler` and calls what it holds. No function may have the name of a field of its first parameter's type, so this has one reading.
 
-A kept function is an object with one observation. `keep A -> B` is short for a codata type with a single clause, which is why the rules for objects apply to it unchanged.
+A kept function is an object with one observation. `keep A -> B` is short for a codata type with a single clause, which is why the rules for objects apply to it. It has two limits of its own: a kept function captures no resource and no pinned value. [Resources](21-resources.md) and [State and borrowing](22-state-and-borrowing.md) have them.
 
 **Lazy values.** `lazy` turns a suspended block into a value that is computed on first use and remembered.
 

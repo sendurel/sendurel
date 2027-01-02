@@ -180,7 +180,7 @@ let next = settings
   with ["theme": "dark"]
 ```
 
-**Compound assignment.** `+=` and its relatives take a `var` on the left, or a field path of one. `order.total += 5` means `order = order with (total: order.total + 5)`. The root is a `var` of the current function and values are never aliased, so nothing else can observe the change.
+**Compound assignment.** `+=` and its relatives take a place on the left: a `var` or an in-out parameter, followed by any fields and indexes. `order.total += 5` means `order = order with (total: order.total + 5)`. The root is a `var` of the current function and values are never aliased, so nothing else can observe the change.
 
 **Update through a dot call.** `x .= f(a)` means `x = x.f(a)`. It is the dot-call form of `+=`.
 
@@ -195,7 +195,7 @@ order.lines .= push(line)
 // rebuilds order, as `with` does
 ```
 
-- The left side is a `var`, or a field path of one.
+- The left side is a place, as for `+=`.
 - A function that takes nothing more is written without parentheses: `name .= trim` means `name = name.trim`.
 - The function is an ordinary one that returns a new value. Nothing about it is special.
 - The change is marked where it happens, and the reuse rule makes it happen in place when the value is not shared.
