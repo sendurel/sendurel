@@ -588,11 +588,12 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-817 | `choose_after_cleanup.sndl` | A `choose` in a `for` over a generator whose cleanups are all over, or not begun, at its `yield` |
 | T-092 | `choose_require.sndl` | Choose and require find a pair of numbers |
 | T-940 | `collected.sndl` | A block that collects inside a search: each branch has its own list |
-| T-1276 | `either.sndl` | `either` with more than two blocks, `either` as a name, and an object that a branch owns |
+| T-1276 | `either.sndl` | `either` with more than two blocks, `either` as a name, and an object that a branch makes |
 | T-795 | `fail_in_a_for.sndl` | A `for` over a generator whose body ends with `fail()` ends the generator once |
 | T-093 | `first_all.sndl` | Search.first against search.all on one problem |
 | T-645 | `in_tasks.sndl` | Searches in tasks that take turns in the middle of their branches, a search whose branches run tasks, and one ended by a task's exit |
 | T-644 | `joined.sndl` | A search whose block holds a provider given texts, a resource, a generator and a weak reference, and a clause that leaves by an exit |
+| T-3482 | `not_used_after.sndl` | A value that is not plain may be held where a `@multishot` operation runs when nothing uses it afterwards |
 | T-818 | `pulled.sndl` | A generator given to `pull` and a search: made in a branch, outside the search, and in a branch that `fail` ends |
 | T-1277 | `search_providers.sndl` | A provider whose clause chooses: its state is of the branch inside the block, and shared outside |
 | T-269 | `search_state.sndl` | A `var` per branch and a `Shared` cell across branches in a search |
@@ -1335,6 +1336,7 @@ Each breaks one rule, which its text names.
 | T-355 | `module_doc_in_src/` | A `//!` in a file directly in `src/`, the module with no name |
 | T-354 | `module_doc_other_file/` | The file named after the module, with the module's doc comment |
 | T-3005 | `multishot_lent_value.sndl` | A value with no name that holds a kept continuation, lent to a function that performs a `@multishot` operation |
+| T-3483 | `multishot_not_plain.sndl` | Nothing that is not plain is held where a `@multishot` operation runs, when it is used afterwards or must be closed |
 | T-3003 | `multishot_once_function.sndl` | A function that runs once, held where a `@multishot` operation runs |
 | T-3008 | `multishot_once_function_guard.sndl` | A function that runs once, called in an arm below a guard that performs a `@multishot` operation: a guard that fails goes on to that arm |
 | T-3007 | `multishot_once_function_loop.sndl` | A function that runs once, called in a loop before a `@multishot` operation of the same loop: the next round calls it after the operation |

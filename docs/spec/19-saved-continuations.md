@@ -88,18 +88,6 @@ fn next<T>(
 
 - A copy is allowed only for the continuation of an operation that is marked `@multishot`. No cleanup is pending in a block under such an operation, since `use` and `defer` are refused there.
 - Inside the clause, where the operation is known, a copy of the `resume` of an operation that is not `@multishot` is a compile error. A kept continuation does not say its operation, so a copy of one elsewhere is checked when it runs, and is a `bug`.
-- A name that holds a continuation of effects with no `@multishot` operation, as a `Pull` does, is not held where a `@multishot` operation is performed. The rest of the block may run more than once, and the continuation only once. It is a compile error.
-- The same holds for a value with no name: a list that a `for` walks, and a value that a call lends with `&`.
-- A function whose type is marked `unique` runs once, and may hold such a continuation. Held where a `@multishot` operation is performed and used on a way after it, it is a compile error too. One that was called before and is not used again is fine, and so is one used only in another arm of the `if` or `match`. In a loop the next round counts, and so do the arms below a guard that performs the operation.
-
-```
-fn run(g: unique keep () -> Int)
-    : Int needs Ask =
-  let n = ask()            // error
-  n + g()
-```
-
-- An `Array`, on its own or in data, is not held there either, nor is a value whose type is a variable marked `unique`. Both runs would change the one array. This also counts for one with no name yet, as in `two(Array<Int>(2), ask())`: take the answer on a line before. Use a `List`, which each run has for itself. A name counts to the end of its block, also when nothing uses it again. An array made after the operation is fine. It is a compile error.
 - `@multishot` stands on an operation of an effect, and nowhere else. On a function, a type or an operation of an interface it is a compile error.
 - A copy takes the whole captured part.
 - A copy has its own local variables: a `var` of the captured part is copied with it, so each copy runs on its own values. What a `Shared` cell holds is shared by the copies, and so is what only a stored function holds.
@@ -122,6 +110,25 @@ fn count(seen: Shared<Int>): Int
 Let `k` be `tally` stopped at its first `ask`, and `c` its copy. Answering 1 and 2 to `k`, and 10 and 20 to `c`, gives 3 and 30, in any order: each has its own `total`. `count` with one cell for both gives 3 and 30 too, since a line reads `n` before it asks. With `let a = ask()` on a line before `seen.update(n => n + a)`, the two share the sum, and the last to end gives 33.
 
 - `k.copy()` borrows `k` and gives an owned continuation. So an object that holds a `Resume` can hand out a fresh copy at each observation and keep its own. `copy` is the one operation that takes a unique value by borrow and gives an owned one.
+
+**Nothing that is not plain is held across a `@multishot` operation,** when it is used afterwards or must be closed. The rest of the block may run more than once, and there is one value: a second run would use it again. It is a compile error at the operation.
+
+```
+fn two(): Int needs Ask =
+  let c = counter(0)
+  let n = ask()   // error
+  n + c.next()
+```
+
+A call of a local function, or of a lambda with a name, counts as a use of all that its body names: `g()` is refused there when `g` performs the operation and uses `c`, before or after it.
+
+- It is one rule for a unique object, an array, a generator given to `pull`, another continuation, a function whose type is marked `unique`, and a value whose type is a variable marked `unique`. A list or data with one in it is not plain either.
+- A value that nothing uses afterwards is fine: `c.next()` may stand before the `ask()`. In a loop the next round counts as afterwards, and so do the arms below a guard that performs the operation. Another arm of the `if` or `match` does not count.
+- A borrow with a name counts for the value that it is made from. A call that is lent the value, as `peek(&c)` or `c.next()`, holds it until the call ends.
+- A resource must be closed, so it is held until then, used or not. A pending `use` or `defer` is the same error.
+- A value with no name counts while the expression or the `for` holds it, as in `two(Array<Int>(2), ask())`. Take the answer on a line before.
+
+Make the value after the operation, or keep what it knows in plain values: each run has a `List` and a `var` for itself.
 
 **A jump between two continuations runs in constant space.** A clause takes the continuation of one side, and ends with `become` of a call that resumes the other.
 

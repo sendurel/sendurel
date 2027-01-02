@@ -18,7 +18,7 @@ fn copy(src: Path, dst: Path)
 A `File` of `std/fs` gives a `reader()` and a `writer()`, and those read and write.
 
 - Cleanup code cannot take a named exit. It must run to completion.
-- A `use` inside a multi-shot handler, such as a search block, is a compile error. So is a `defer`. The compiler knows from the effect: an operation that may be resumed more than once is marked `@multishot` in its declaration, and a block that may call it holds no cleanup.
+- A `use` inside a multi-shot handler, such as a search block, is a compile error. So is a `defer`. The compiler knows from the effect: an operation that may be resumed more than once is marked `@multishot` in its declaration, and a block that may call it holds no cleanup. [Saved continuations](19-saved-continuations.md) has the rule for every value that is not plain.
 - The body of a `for` runs while the generator waits, and a clause of a `handle` while its block waits. So neither may call such an operation when a `use` or `defer` of what waits is pending. `for x in gen()` with a `choose` in its body is refused when `gen` yields after a `use`.
 
 **Cleanup in practice.** A type declared `resource` has a `.close()` observation with no parameters and no exits, and its values must be bound with `use`. Anything that can fail meaningfully is a separate operation, called before the scope ends. The `File` below is a small one of its own, for the example.
