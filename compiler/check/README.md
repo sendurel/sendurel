@@ -733,7 +733,7 @@ The page is that of the reference.
 | X17 | a host effect of a dependency that its line in the manifest does not allow | [Manifest][man] |
 | X18 | a provider that keeps state and waits | [Effects][eff] |
 | X19 | a law that needs an effect or takes an exit | [Givens][giv] |
-| X20 | a cleanup or a held array where a block may run more than once | [Resources][res] |
+| X20 | a cleanup, or a value that is not plain and is used afterwards, held where a block may run more than once | [Saved continuations][saved] |
 | X21 | an operation in a task whose handler is outside that task | [Concurrency][conc] |
 | X22 | a dependency that uses `unsafe`, foreign code or `@builtin` with no `grant` | [Manifest][man] |
 | X23 | a condition of a refinement or an alias that has an exit or needs an effect | [Data and codata][data] |
@@ -1127,7 +1127,12 @@ The function has the needs of the interface, and
 X20: no `use`, `defer`, `par` or `scope` may be
 pending where a `@multishot` operation is
 performed, in the block or in a function it calls.
-A second `resume` would run the cleanup twice.
+A second `resume` would run the cleanup twice. Nor is
+a local held there that is not plain and is used
+afterwards, or that is a resource: `waitStep`
+(ucheck.sndl) finds it in the walk of the body, and
+`heldTemps` (xtemps.sndl) a value with no name. What
+counts as used afterwards is in `heldAfter`.
 
 W08, a warning: a clause of a handler that only
 passes its operation on, and stays as a level

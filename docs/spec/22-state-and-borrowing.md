@@ -424,7 +424,7 @@ scale(!xs[1..], 0.5)  // [2.0, 2.0, 3.0]
 - `![T]` is the slice and `!List<T>` the variable. The size of the list does not change through a slice.
 - While a slice that stores into a list has a name that is still used, the list is not used at all, by its name or by a function that reads it: `let old = xs` would give a value that changes with the next store. This is a compile error. Read the items through the slice, or use the list after the last use of the slice. A clause of a `handle` does not use the list either, when a slice in the block stores into it.
 - A call that is given such a slice is not given the list a second time, nor a value that holds the list. Two parts whose bounds keep them apart do go into one call, as `add(!xs[..k], &xs[k..])`. An item or a size may be read for another argument: `scale(!xs, xs[0])`.
-- No `@multishot` operation runs while such a slice is held: both runs would change one list.
+- No `@multishot` operation runs while such a slice is held and used afterwards: both runs would change one list.
 
 **A list pattern fits a slice,** and the rest is a slice of the same kind. Nothing is copied.
 

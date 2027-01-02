@@ -1145,6 +1145,33 @@ fn counting(): Lines =
 
 Between the wait and the change other calls may run. Read the value inside `update`, and not before the wait.
 
+### X20
+
+> `c` is not plain and is used after this, and `ask` of `Ask` is marked `@multishot`: the rest of the block may run more than once, and both runs would use the one value. Use it only before this, or make it after [X20]
+
+A handler may resume a `@multishot` operation more than once, as `choose` of std/search does. What the block holds there and uses afterwards has to be plain.
+
+```
+effect Ask =
+  @multishot .ask(): Int
+
+fn two(): Int needs Ask =
+  let c = counter(0)
+  let n = ask()
+  n + c.next()
+```
+
+Make the object after the operation:
+
+```
+fn two(): Int needs Ask =
+  let n = ask()
+  let c = counter(0)
+  n + c.next()
+```
+
+An array has the same message, and so has a generator given to `pull`. A resource has it too when nothing uses it afterwards, since it must still be closed. X20 also refuses a `use` and a `defer` that are pending there.
+
 ### X21
 
 > the handler of `Yield` is outside this task: an operation in a branch of `par` does not reach it [X21]
