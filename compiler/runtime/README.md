@@ -32,14 +32,17 @@ All are in `src/runtime/`.
 | `cont.sndl` | handler records and continuations |
 | `copies.sndl` | the list that `run --copies` writes |
 | `core.sndl` | entry, stacks, generators, handlers |
+| `counts_arm64.sndl` | the routines of counts and blocks on ARM64, with no convention |
+| `counts_x64.sndl` | those routines on x64 |
 | `cpu.sndl` | the check of the processor, SHA, CRC |
 | `cpu_arm64.sndl` | that check on ARM64 |
 | `cpu_x64.sndl` | that check on x64 |
-| `find_x64.sndl` | the search for a method of an object on x64, a routine with no convention |
 | `derived.sndl` | derived `Eq`, `Ord`, `Hash`, `Show` |
 | `digits.sndl` | hex, base32, base64, Adler-32, by words |
 | `entries.sndl` | the sorted list of a folder's entries |
 | `facts.sndl` | facts of the machine for std/os |
+| `find_arm64.sndl` | the search for a method of an object on ARM64, a routine with no convention |
+| `find_x64.sndl` | the same on x64 |
 | `foreign.sndl` | what calls from C and to C need |
 | `format.sndl` | format specifiers |
 | `gen.sndl` | collectors of generators, float "near" |
@@ -68,6 +71,8 @@ All are in `src/runtime/`.
 | `num.sndl` | `fixed` and `parseFloat` |
 | `pow.sndl` | `x ** y` of floats |
 | `procs_linux.sndl` | processors and machine facts on Linux |
+| `routines_arm64.sndl` | small routines of exits, frames and continuations on ARM64, with no convention |
+| `routines_x64.sndl` | the same on x64 |
 | `sched.sndl` | the scheduler and the threads' pool |
 | `scope.sndl` | handlers of a block given to an operation |
 | `search.sndl` | the search for a byte and for a text |
@@ -142,9 +147,8 @@ place of `SNDL_`, and that name wins.
 
 ## The words of the machine
 
-The functions that are not Sendurel are written by
-the machine level and named `sndl_...`: the
-entry, `sndl_find` (a member in a table),
+The functions that are not Sendurel are named
+`sndl_...`. The machine level writes the entry,
 `sndl_bug`, `sndl_try`, the landings of a bug
 (`sndl_land_pad`, `sndl_land_catch`), the
 switches of stacks of
