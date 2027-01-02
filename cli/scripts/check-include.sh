@@ -130,7 +130,7 @@ sed -i 's/: Float)/: Int)/' ../gen/src/gen/gen.sndl
 mkdir tests
 cat > tests/shapes.sndl <<'X'
 // tests/shapes.sndl
-import lib
+import acme/lib
 
 include comptime { "fn two(): Int = 2\n" }
 
