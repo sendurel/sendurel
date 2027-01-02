@@ -199,6 +199,11 @@ run after checking, on the form.
   So is a constant of a refinement, `Port(80)`,
   marked `@check` too, whose message says that
   the value does not fit.
+  So is the check of a template's fixed parts,
+  marked `@template:<name>` too with the name of
+  the template function: its message says that
+  the function refuses the template, with the
+  text of the exit or the bug.
   Each runs once, on a machine with no system:
   a call of the console, the clock, a file of
   the host or the system's random numbers is a
