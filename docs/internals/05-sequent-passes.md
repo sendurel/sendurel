@@ -4,11 +4,12 @@ A pass takes a module of the sequent form and gives a module that means the same
 
 The passes are in the library `sndl.passes`, under `compiler/passes/`. [The sequent form](03-sequent-form.md) has the form, and [its text](04-sequent-text.md) the spelling of the examples here.
 
-## The ten passes
+## The eleven passes
 
 | Pass | What it does |
 | --- | --- |
 | `chains` | A chain of `map`, `filter` and the like becomes one loop |
+| `arms` | A row of questions about one value becomes one `switch` |
 | `loops` | A `for` over a range of whole numbers becomes a plain loop, or is written out round by round |
 | `append` | Adding to a list becomes one line |
 | `consts` | A list, a map or a record of constants becomes data |
@@ -23,6 +24,7 @@ They run in this order:
 
 ```
 chains
+arms
 loops
 append
 consts
@@ -109,6 +111,29 @@ One step alone becomes a loop too. `take`, `drop`, `zip`, `first`, `has`, `size`
 A function of the program is put in its group by its lines, and those of the functions it calls. A function value from elsewhere is loud.
 
 Where a step does not fit, the chain is cut before it. The steps so far make a list, and the next loop walks that one. `sndl build --chains` lists each cut with its reason.
+
+## `arms`: a row of cases as one `switch`
+
+A derived `Eq`, `Ord` or `Show` goes over the cases of its type and asks for one after the other. So does a function with an `if k is ...` for each case. The pass joins such questions when they stand in a row and ask the same value:
+
+```
+  switch a
+  | Add => L1
+  | _ => j1
+j1(drop):
+  switch a
+  | Num(n: I64) => L2(n)
+  | _ => L3
+```
+
+```
+  switch a
+  | Add => L1
+  | Num(n: I64) => L2(n)
+  | _ => L3
+```
+
+The second `switch` must be alone in its block, and nothing else may go to that block. A case that an earlier arm has keeps the earlier arm. The machine level makes one jump of a long `switch`.
 
 ## `loops`: a range as a loop
 
@@ -283,6 +308,7 @@ fn keep(xs: List<Int>)
 The function gets `xs` with one count and gives it away twice, so it needs one more. The second use takes the count the function had.
 
 - A value is released after its last use on each path, not at the end of the function.
+- What a parameter of a label gets needs no count when each jump to it passes a part of something lent. So a variable that walks down a lent tree, as in `while t is Node(l, _, _)`, counts nothing.
 - A parameter that a function only reads is lent: neither side counts. The machine finds these over the whole program.
 - A rule beside the pass checks its work: a value released twice, a leak, a use after the last count. The tests run it.
 

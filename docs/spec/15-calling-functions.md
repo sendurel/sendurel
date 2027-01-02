@@ -131,6 +131,7 @@ ch.close()       // changes the channel
 - Reading shared state counts as changing nothing, so `cell.value` drops them, though two reads may give different values. A call that changes shared state, such as `ch.close()` on a channel, keeps them.
 - A dot call whose function takes its first parameter in-out changes the receiver, so it keeps its parentheses. See in-out arguments under State and borrowing.
 - A call that changes its receiver or needs an effect, written without parentheses, is a compile error. There is one correct spelling for every call.
+- The other way round, parentheses on a call that only gives a value, as `xs.reverse()`, are a warning. The compiler gives it where nothing shows that the call may do more: the function needs no effect, its first parameter holds no function, no object and no shared state, and neither its module nor one that it imports has a module value with state or a function of C. `become` takes a call, so a call after it keeps its parentheses.
 - A function called without a dot always takes parentheses: `now()`, `fresh()`.
 
 **Statement functions.** A function declared without parentheses around its single parameter is called the same way, and only as a whole statement. It may have named exits, and they are handled with `on` or `orelse` like those of any call.

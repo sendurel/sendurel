@@ -510,10 +510,35 @@ The exit `io` carries the `IoError` of `io`.
 | `Exists` | Something is in the way, such as a directory that is not empty |
 | `Other(code, message)` | Any other failure, with the host's number and text |
 
+## A seeking reader
+
+```
+pub resource codata SeekFile =
+  .read(max: PositiveInt): Bytes
+      | end
+      | io: IoError
+  .seek(offset: NonNegInt) | io: IoError
+  .position(): Int
+  .size(): Int | io: IoError
+  .close()
+
+pub fn seeking(f: File): SeekFile
+```
+
+`seeking(f)` takes a file that is open for reading and reads it from a position. The operations are those of `SeekReader` of `std/io`. The file moves into the reader, whose `close` closes it:
+
+```
+use r = fs.seeking(fs.open(path("a.bin")))
+r.seek(r.size() - 4)
+let last = r.read(4)
+```
+
+It is no `SeekReader` itself, which may not hold a resource.
+
 ## Limits
 
 - `readBytes`, `readText` and `copy` hold the whole file in memory. For a large file, use `io.copy` over `open` and `create`. Do not do that with two names of one file: `create` empties it.
-- There is no seeking: `readAt` and `writeAt` name the place each time.
+- A `File` has no position of its own for `readAt` and `writeAt`: they name the place each time. `seeking` gives a reader with a position.
 - A lock of the system covers the whole file: there is none for a part of it.
 - `memoryFs` is for tests: `list` and `remove` look at every entry, so a tree of many thousand entries is slow.
 

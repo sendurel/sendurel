@@ -84,6 +84,7 @@ assert db.count(.save(any)) == 1
 
 - This works because a mock is a plain value: it keeps its log in a `Shared` cell.
 - A fake that holds its state in a plain `var` is unique. It moves into the `with`, and the test can then look at it only through the effect.
+- The type of a provider, as `Db`, does not say that it is unique. The compiler sees it where the object is made in the same function, or in the function that is called for it, also one of a library. A use after the `with` is then a compile error. A provider that comes as a parameter is taken for a plain one.
 
 **A provider may own a resource.** Its type is then `resource Db`, and the `with` closes it at the end of the lines it covers. Resources has the rules.
 
@@ -130,6 +131,7 @@ under<Clock, Bool>(fixed(noon)) {
 - The provider is in force for the rest of the scope, for every use of the effect that `A` stands for, as with an effect written by name.
 - A block that needs `A`, called where nothing installs `A`, is a compile error.
 - A function that installs no provider writes `needs A`. A call of it then needs the effect that it gives `A`.
+- An object keeps the provider of its place for `A` too: a clause that calls a function that needs `A` runs it under the `with A = a` around the object.
 
 **Bare names that meet.** An operation is found as a function is, by its name and the type of its first argument.
 
@@ -394,7 +396,8 @@ match c
 ```
 
 - A call compares with `==`, hashes and shows when its arguments do.
-- In generic code, where `E` is a type variable, a `Call<E>` is passed, stored, compared by `isOf`, written by `text` and forwarded by `send`.
+- In generic code, where `E` is a type variable, a `Call<E>` is passed, stored, compared by `isOf`, written by `text` and forwarded by `send`. Two of them are compared with `==` in a function that writes `needs Eq<Call<E>>`, and the same holds for `Hash` and `Show`.
+- `Call<..R>` is a call of one of the effects of a rest. It is passed, stored, written by `text` and made again by `pass`, with the given `Effect<..R>`. Handlers and generators has the clause that makes one.
 
 **What the function may do.**
 

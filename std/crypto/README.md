@@ -25,7 +25,7 @@ Functions are called with the prefix, as `crypto.sha256(data)`. Types, effects a
 | Module | Has |
 | --- | --- |
 | `crypto` | Hashes, checksums, `Entropy` and `Secret`: this page |
-| [crypto.cipher](docs/cipher.md) | `seal` and `open`: AES-GCM and ChaCha20-Poly1305 |
+| [crypto.cipher](docs/cipher.md) | `seal` and `open`: AES-GCM and ChaCha20-Poly1305, and the encryption of zip archives |
 | [crypto.kdf](docs/kdf.md) | Keys from other secrets: HKDF, Argon2id and PBKDF2 |
 | [crypto.password](docs/password.md) | A password kept for a login |
 | [crypto.exchange](docs/exchange.md) | Two sides agree on a secret: X25519 |

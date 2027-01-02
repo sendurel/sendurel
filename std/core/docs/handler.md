@@ -11,7 +11,7 @@ One handler over a whole effect: a provider made from one function over the call
 @builtin pub opaque data Effect<E>
 ```
 
-- `Call<E>` is a call of an operation of `E` as data: `.find(42)` where one is expected. It compares, hashes and shows when its arguments do, and a `match` takes it apart by its operations.
+- `Call<E>` is a call of an operation of `E` as data: `.find(42)` where one is expected. It compares, hashes and shows when its arguments do, and a `match` takes it apart by its operations. A function generic in `E` writes the need for it, as `needs Eq<Call<E>>`.
 - `Op<E, T ..X>` is an operation as a value: `Db.find`. `T` is its result and `X` its exits. An operation with type variables of its own has none.
 - `Answer<E>` is the answer to one call: an operation, and a value or an exit of it.
 - `Effect<E>` is the given the compiler writes for each effect. A function generic in an effect needs it.
@@ -79,4 +79,5 @@ pub effect Called<E> =
 ```
 
 - `call(c: Call<E>) =>` in a `handle` is the clause for each operation of `E` that has no clause of its own. Handlers and generators has the rules.
+- `call(c: Call<..R>) =>` is the clause for each call of each effect of a rest. `Call<..R>`, `Answer<..R>` and the given `Effect<..R>` are over the set of effects that the rest stands for. `text` and `pass` take such a call, and the other functions take a call of one effect.
 - `Called` is the effect behind that clause. The compiler writes its uses, and a program does not name it.

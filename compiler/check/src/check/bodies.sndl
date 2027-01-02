@@ -9,6 +9,8 @@
 // 3. every body, which gives the messages and the
 //    checked tree.
 
+import std/sync { parMap }
+import sndl/source
 import sndl/source { Range }
 import sndl/syntax {
   Arg, Block, DataBody, DataDecl, Decl, Expr, ExprKind, Field, FnDecl,
@@ -181,10 +183,10 @@ fn runBodies(db: !Db, own: List<Int>): (BodiesOut, List<Diag>) =
   let index = entryIndex(db)
   bx = bx with (defGoals: defaultGoals(bx, index))
   var vals: Map<Int, Ty> = [:]
+  let untyped = (0..db.files.size).toList.filter(fi =>
+    hasUntypedValue(db, fi))
   for round in 0..2
-    for fi in 0..db.files.size
-      if not hasUntypedValue(db, fi) then continue
-      let out = fileBodies(bx, fi, index, 1)
+    for out in roundOf(bx, untyped, index, 1)
       for (id, t) in out.values
         vals = vals with [id: t]
     bx = bx with (valueTys: vals)
@@ -192,12 +194,11 @@ fn runBodies(db: !Db, own: List<Int>): (BodiesOut, List<Diag>) =
   var worked: Map<Int, List<Ty>> = [:]
   var pass = 0
   var changed = true
+  let working = own.filter(fi => hasCanWork(db, fi))
   while changed and pass < 8
     changed = false
     pass += 1
-    for fi in own
-      if not hasCanWork(db, fi) then continue
-      let out = fileBodies(bx, fi, index, 2)
+    for out in roundOf(bx, working, index, 2)
       for (id, ns) in out.worked
         let old = worked.get(id) orelse []
         if ns.size > old.size then
@@ -212,8 +213,7 @@ fn runBodies(db: !Db, own: List<Int>): (BodiesOut, List<Diag>) =
   var ychanged = true
   while ychanged
     ychanged = false
-    for fi in own
-      let out = fileBodies(bx, fi, index, 4)
+    for out in roundOf(bx, own, index, 4)
       for (id, xs) in out.exits
         let old = xo.get(id) orelse []
         if xs.size > old.size then
@@ -233,8 +233,8 @@ fn runBodies(db: !Db, own: List<Int>): (BodiesOut, List<Diag>) =
   var umsgs: List<Diag> = []
   var msgs: List<Diag> = []
   var open: List<Diag> = []
-  for fi in own
-    let out = fileBodies(bx, fi, index, 3)
+  for (k, out) in roundOf(bx, own, index, 3).indexed
+    let fi = own[k]
     for (id, refs) in out.deps
       deps = deps with [id: refs]
     msgs = msgs + out.msgs
@@ -346,14 +346,90 @@ fn valueCycles(db: Db, deps: Map<Int, List<Int>>): List<Diag> =
         if reaches(deps, v, id) then done = done.add(v)
   out
 
-fn fileBodies(bx: BX, fi: Int, index: Map<Str, Int>, mode: Int)
-    : FileOut =
+// A part of a round: some declarations of a file,
+// from `from` and before `to`.
+data RoundPart = (file: Int, from: Int, to: Int, size: Int)
+
+// Bytes of source, below which the threads cost
+// more than they give.
+let fewBytes: Int = 40000
+
+// One round over some files: what each gives, in
+// the order of `files`. No body reads what another
+// of the same round gives, so several threads may
+// take them, and the result is the same. A large
+// file is taken in parts.
+fn roundOf(bx: BX, files: List<Int>, index: Map<Str, Int>, mode: Int)
+    : List<FileOut> =
+  let n = bx.db.reading.threads
+  var size = 0
+  for fi in files
+    size += bx.db.files[fi].src.text.byteSize
+  if n < 2 or size < fewBytes then
+    return files.map(fi => bodiesIn(bx, index, mode,
+      RoundPart(fi, 0, bx.db.files[fi].tree.decls.size, 0)))
+  let parts = roundParts(bx.db, files, larger(size / (8 * n), 8000))
+  let made = onThreads(source.lasting(bx), source.lasting(index), mode,
+    parts, n)
+  var out: List<FileOut> = []
+  for (k, p) in parts.indexed
+    if p.from == 0 then out .= push(made[k])
+    else
+      let last = out.size - 1
+      out[last] = joined(out[last], made[k])
+  out
+
+// Each free thread takes the next part. Without the
+// limit every part would be begun at once, and one
+// that is begun stays on its thread.
+fn onThreads(bx: BX, index: Map<Str, Int>, mode: Int, parts: List<RoundPart>,
+             n: Int): List<FileOut> =
+  with Async = threadPool(n)
+  parMap(parts, limit: n, f: p => bodiesIn(bx, index, mode, p))
+
+// The bytes of a declaration that has bodies.
+fn sizeOf(d: Decl): Int =
+  match d
+    DFn(f) => source.width(f.range)
+    DGiven(g) => source.width(g.range)
+    DTest(t) => source.width(t.range)
+    DCodata(c) => source.width(c.range)
+    DData(x) => source.width(x.range)
+    DLet(_, st) => source.width(st.range)
+    _ => 0
+
+// The files in parts of about `most` bytes.
+fn roundParts(db: Db, files: List<Int>, most: Int): List<RoundPart> =
+  var out: List<RoundPart> = []
+  for fi in files
+    let ds = db.files[fi].tree.decls
+    var from = 0
+    var size = 0
+    for (i, d) in ds.indexed
+      size += sizeOf(d)
+      if size >= most then
+        out .= push(RoundPart(fi, from, i + 1, size))
+        from = i + 1
+        size = 0
+    if from == 0 or from < ds.size then
+      out .= push(RoundPart(fi, from, ds.size, size))
+  out
+
+fn joined(a: FileOut, b: FileOut): FileOut =
+  FileOut(a.msgs + b.msgs, a.values + b.values, a.worked + b.worked,
+    a.deps + b.deps, a.bodies + b.bodies, a.checked + b.checked,
+    yields: a.yields + b.yields, exits: a.exits + b.exits,
+    xbodies: a.xbodies + b.xbodies, umsgs: a.umsgs + b.umsgs,
+    open: a.open + b.open)
+
+fn bodiesIn(bx: BX, index: Map<Str, Int>, mode: Int, p: RoundPart): FileOut =
   var db = bx.db
-  let values = fileValues(!db, fi)
-  let cases = fileCases(!db, fi)
+  let values = fileValues(!db, p.file)
+  let cases = fileCases(!db, p.file)
   var out = FileOut([], [], [], [], [], 0)
-  for d in bx.db.files[fi].tree.decls
-    declBody(bx, fi, index, values, cases, d, mode, !out)
+  let ds = bx.db.files[p.file].tree.decls
+  for i in p.from..p.to
+    declBody(bx, p.file, index, values, cases, ds[i], mode, !out)
   out
 
 // The environment of a body as it is written, whose
@@ -723,6 +799,22 @@ fn finish(bx: BX, ev0: Env, id: Int, mode: Int, out: !FileOut, at: Int,
   let uo = uniqueOut(bx, !xe, uname)
   out.umsgs = out.umsgs + uo.msgs
   let nb = out.bodies.size - 1
+  let px = out.xbodies.size - 1
+  // what a name of a provider stands for, used after its
+  // `with`
+  for (lat, moved) in uo.provs
+    let d = ofState(moved)
+    for (pat, v) in xe.xr.provs
+      if pat != lat then continue
+      let g = exprGives(v, uo.stateful)
+      if g.own then out.umsgs .= push(d)
+      else if not g.refs.isEmpty then
+        out.xbodies = out.xbodies with [px: out.xbodies[px] with (givers:
+          out.xbodies[px].givers + [(g.refs, d)])]
+      break
+  if id >= 0 and isEffectTy(bx.db, expand(bx.db, bx.db.entries[id].result)) then
+    let g = blockGives(out.bodies[nb].block, uo.stateful)
+    out.xbodies = out.xbodies with [px: out.xbodies[px] with (gives: g)]
   out.bodies = out.bodies with [nb: out.bodies[nb] with (moves: uo.moves)]
   // the uses that hold a pinned value, for U17
   let lx = out.xbodies.size - 1

@@ -79,6 +79,7 @@ pub let defaults: Options =
 - `codec` is core's `CodecOptions`: a rule for every field name, how names are matched, what an unknown field does, and how `None` is written. Core's codec page has them.
 - `indent` of 0 writes one line. A larger one writes a member on a line.
 - `reading` is `Strict` by default. `Lenient` takes comments and a comma before a closing bracket. `Exact` is strict, and keeps the digits of every number with a fraction or an exponent: it is `Wide(text)`, so that a decimal loses nothing. `parseDecimal` of core reads it, and `encode` writes it back as it was.
+- A field of type `Decimal` is written as a text, `"19.90"`. It is read from a text or a whole number. From a number with a fraction it is read only with `reading: Exact`.
 - `sortKeys` writes the members of every object in the order of their names. A `Json` is in that order already.
 - `ascii` writes every character past ASCII as an escape. `json.asciiOnly(text)` does the same to any JSON text.
 - `decode` and `encode` install the provider of `Coding` from the options, so a provider in scope does not reach them. `json` always says that a whole number reads as a `Float`.

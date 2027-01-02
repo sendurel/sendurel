@@ -208,7 +208,38 @@ handle body()
 ```
 
 - An operation that takes or gives a unique value cannot travel in a `Call`. When the clause would answer one, it is a compile error, and the operation gets a clause of its own.
-- A `handle` has one clause `call`, and its effect is written by name.
+- A `handle` has one clause `call`. Its effect is written by name, or is a rest, as below.
+
+**The clause for a rest of effects.** `call(c: Call<..R>) =>` is the clause for each operation of each effect that the rest `..R` stands for. The function does not know these effects. It can show a call and pass it on.
+
+```
+fn traced<T, ..R>(body: {T needs ..R})
+    : T needs ..R, Effect<..R>, Log =
+  handle body()
+    call(c: Call<..R>) =>
+      info(c.text)
+      resume(c.pass())
+```
+
+- The function writes `needs Effect<..R>`. It is a given, which the compiler makes at each call of the function, from the effects that the block given there needs.
+- `c.text` gives the call in its data form. `c.pass()` makes the call again around the `handle` and gives an `Answer<..R>`, so the function needs `..R`.
+- `resume` takes an `Answer<..R>`, which only `c.pass()` gives. `reply` and `replyExit` answer for one effect that is named.
+- An answer is for a call of its own effect under the given `Effect<..R>` that it was made with. Given to a call of another effect, or to a call under another given, it is a `bug`. For another operation of the same effect it is a `bug` too, as for one effect.
+- A call of a rest is not taken apart: `match` with the data form of a call, `c.isOf(op)` and `c.send(p)` are for a `Call` of one effect.
+- An effect with a default provider is in the rest when the block uses it.
+- A named effect may stand beside the rest: `call(c: Call<..R, Clock>)` also takes the calls of `Clock`.
+- A clause for one operation beside the clause for a rest is a compile error.
+- A function over a call of a rest writes the rest too, and the given where it reads the call.
+
+```
+fn shown<..R>(c: Call<..R>): Str
+    needs Effect<..R> =
+  "<{c.text}>"
+```
+
+- A type variable stands for one effect. A call of a rest given for the `E` of `f<E>(c: Call<E>)` is a compile error.
+- An effect with an operation that takes or gives a unique value cannot fill the rest. It is a compile error at the call that fills it.
+- The call and the continuation can be kept, as `(Call<..R>, Resume<Answer<..R>, T needs ..R>)`. A kept continuation runs without the `handle` it left, as every one does. A new `handle` around `k.resume(c.pass())` takes the calls that follow.
 
 **`resume` is a borrowed function** inside its clause. A lambda that borrows may call it, any number of times.
 

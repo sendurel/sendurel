@@ -49,6 +49,7 @@ Each pass takes a module and gives a module.
 
 ```
 chains
+arms
 loops
 append
 consts
@@ -63,6 +64,10 @@ No pass runs again until nothing changes.
 `counts` with `place`; the machine's flag
 `--no-passes` asks for that.
 
+- `arms`: a `switch` whose last arm goes on to
+  ask the same value again takes the arms of
+  that one. So the derived givens, which ask for
+  one case after the other, make one `switch`.
 - `chains`: calls of core's walks, as
   `xs.map(f).filter(p).sum`, become one `for`
   with the lambdas in its body. `stepOf` knows
@@ -233,7 +238,8 @@ rule of the counts read the result.
   that the unit only reads has no count of its
   own: a field, a part that a `switch` binds,
   an item of a list or a set in a `for`
-  (`borrows.sndl`).
+  (`borrows.sndl`). A parameter of a block has
+  none when each jump to it passes such a part.
 - A value dies after the line of its last use.
   A use that keeps it takes its count; the
   last such use takes the value's own.
