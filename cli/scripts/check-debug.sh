@@ -24,9 +24,13 @@
 #    gdb the same, run by qemu.
 # 6. The program built for Windows on x64 shows
 #    gdb the same, run by Wine.
+# 7. The program built for macOS has the same
+#    sections in a segment that is not loaded;
+#    lldb finds a line in it. It is not run.
 # A tool that is not installed is said, and its
 # points are left out. SNDL=path names the tool
 # (default out/p9/sndl). Run from the root.
+root=$(pwd)
 S=$(realpath "${SNDL:-out/p9/sndl}")
 export SNDL_HOME=${SNDL_HOME:-$(pwd)} SNDL_CONFIG=
 tmp=$(mktemp -d)
@@ -314,6 +318,24 @@ if command -v wine > /dev/null && command -v winedbg > /dev/null &&
     "$kept_gdb" "$got"
   kill $q 2> /dev/null
 else echo "skip Windows: no wine with winedbg and gdb"
+fi
+
+# 7: the same program for macOS, read and not run
+if command -v llvm-dwarfdump > /dev/null && command -v lldb > /dev/null; then
+  "$S" build --target macos-arm64 -o out/lines-mac > /dev/null 2>&1
+  expect "macOS: llvm-dwarfdump --verify" "No errors." \
+    "$(llvm-dwarfdump --verify out/lines-mac 2>&1 | tail -1)"
+  expect "macOS: the verifier of the linker" ok \
+    "$(python3 "$root/compiler/link/scripts/verify-macho.py" out/lines-mac |
+      sed 's/^[^:]*: \([a-z]*\).*/\1/')"
+  expect "macOS, lldb: a line is found" \
+    "lines.shapes.area at shapes.sndl:12" \
+    "$(lldb -b -o 'breakpoint set -f shapes.sndl -l 12' out/lines-mac 2>&1 |
+      sed -n 's/.*`\(lines.shapes.area\) + [0-9]* at \(shapes.sndl:12\).*/\1 at \2/p')"
+  "$S" build --target macos-arm64 --strip -o out/stripped-mac > /dev/null 2>&1
+  expect "macOS: build --strip has no debug segment" 0 \
+    "$(grep -c -a '__DWARF' out/stripped-mac)"
+else echo "skip macOS: no llvm-dwarfdump with lldb"
 fi
 
 [ $bad = 0 ] && echo "check-debug: all passed"

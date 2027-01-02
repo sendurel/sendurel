@@ -241,12 +241,12 @@ A program for Linux or Windows has the sections of DWARF 4 that a debugger and a
 - **The rules of a frame** come from what the unwind information of Windows is made from. On x64 that is the stretches of a function: after each `push`, each change of `rsp` and the move to `rbp`, and again at each way out. On ARM64 it is what undoes the frame at each instruction, and the rules say where a return address is signed. They are in `.debug_frame`, which is not loaded, and not in `.eh_frame`.
 - **The first frame on the stack of a generator, a task or a waiting block** is `sndl_gen_entry`. Its rule reads the stack that waits out of the record of the block, so the walk goes on there. Its frame has the mark of one that a signal made, since a debugger takes the caller of no other frame from a stack that is not further out.
 - **In a Windows program** the sections stand after `.reloc`, each at the next page of the addresses, with no gap, and are marked as not loaded. A name of more than eight letters is in the table of strings. An address is counted from the base the program asks for. The unwind information of `.pdata` stays beside them.
+- **In a program for macOS** the sections are in a segment `__DWARF` between the data and `__LINKEDIT`, named `__debug_info` and so on. The segment has bytes in the file, no size in memory and no rights, and its sections are marked as a debugger's, so the system loads none of it. The signature covers it as any other byte of the file. It is not tested on a Mac.
 - **The same input gives the same bytes.** The sections hold no time and no path of the machine.
 
 ## Not built
 
 - Unwind tables that the program itself reads. A bug walks records on the stack for its trace.
-- Lines and frames for a debugger, but for Linux and Windows.
 - An operation of more than 18 arguments. The build stops and says so.
 - An operation with type variables of its own, taken as data by a handler over a whole effect.
 - A copy of a continuation while a function of the runtime that calls program code waits inside the block. It is a bug that says so.
