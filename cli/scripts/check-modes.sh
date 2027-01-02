@@ -16,7 +16,7 @@
 #    left out there with its argument, and a value
 #    is still given back. Each use is a warning,
 #    which `warn.debugPrint = false` turns off. A
-#    dependency that uses it needs no `allow`.
+#    dependency that uses it needs its `allow`.
 # SNDL=path names the tool (default
 # out/p9/sndl). Run from the root.
 S=$(realpath "${SNDL:-out/p9/sndl}")
@@ -100,7 +100,7 @@ pub fn twice(n: Int): Int =
 P
 {
   printf '[package]\nname = "local/d"\nversion = "0.1.0"\nkind = "app"\n'
-  printf '[dependencies]\n"local/lib" = { path = "../lib" }\n'
+  printf '[dependencies]\n"local/lib" = { path = "../lib", allow = ["Console"] }\n'
 } > "$tmp/d/package.toml"
 cat > "$tmp/d/src/d/main.sndl" <<'P'
 // src/d/main.sndl
@@ -113,8 +113,13 @@ fn main() =
   print(lib.twice(n))
 P
 cd "$tmp/d" || exit 1
+cp package.toml ../d.toml
+sed -i 's/, allow = .*]//' package.toml
+expect "debugPrint: in a dependency it needs an allow" 1 \
+  "$("$S" build 2>&1 | grep -c 'X17')"
+cp ../d.toml package.toml
 "$S" build > "$tmp/d.out" 2>&1
-expect "debugPrint: a dependency needs no allow" 0 "$?"
+expect "debugPrint: with the allow it is built" 0 "$?"
 expect "debugPrint: each use is a warning" 2 \
   "$(grep -c 'main.sndl.*\[W05\]' "$tmp/d.out")"
 expect "debugPrint: a release build prints no line of it" 6 \

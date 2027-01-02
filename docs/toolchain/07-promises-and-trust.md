@@ -14,7 +14,7 @@ If the checker accepts a program, then:
 - **Cleanup.** A resource opened with `use`, and a `defer`, run on every way out: a normal end, an exit, a bug and a cancel.
 - **No data race.** A value is shared between tasks only by the rules of tasks and borrowing, also when `threadPool` runs them on several threads. A `var`, a unique value or a borrowed function that two tasks would share is a compile error. There are no lifetime annotations to write.
 - **Unique values.** A unique value is used once. Using it twice, or after it moved, is a compile error.
-- **Dependencies.** A dependency may use an effect only if the manifest names it in `allow`. Logging through `Log` is the one effect that needs no line.
+- **Dependencies.** A dependency may use an effect only if the manifest names it in `allow`. The toolchain lists the effects that need no line, and today that is `Log` alone. A `debugPrint` in a dependency counts as `Console`.
 - **Compile-time code.** `comptime` code has no effects, so it cannot read the environment or the network during a build.
 
 What a bug is: an index out of range, a division by zero, an integer overflow, a failed `assert`, a call of `bug`. It ends the task and runs its cleanups.
