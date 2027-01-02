@@ -1,0 +1,381 @@
+// std/http/src/http/hpack/hpack.sndl
+// The header coding of HTTP/2 (RFC 7541): a list of
+// fields to the bytes of a block, and back. Both
+// ends keep a table of the fields sent before, so
+// a coder is a value that each block changes.
+
+/// One field of a header list. A name that starts
+/// with a colon is one of the control fields of
+/// HTTP/2.
+pub data HeaderField =
+  (name: Bytes, value: Bytes,
+   // true for a field that no end may put into
+   // its table, as a password
+   secret: Bool = false)
+  derives Eq
+
+/// Why a block could not be read. After it, the
+/// table is no longer that of the other end, so
+/// the connection ends.
+pub data CodingError =
+  | Broken(message: Str)
+  derives Eq
+
+// the table of the fields sent before. The newest
+// is the last item; `first` is where the oldest
+// that still counts lies.
+data Table =
+  (items: List<(Bytes, Bytes)>, first: Int,
+   used: Int, most: Int)
+
+// what an entry counts beside its name and value
+let overhead = 32
+
+let staticCount: Int = comptime { staticEntries.size }
+
+fn emptyTable(most: Int): Table =
+  Table([], 0, 0, most)
+
+// how many entries count
+fn count(t: Table): Int = t.items.size - t.first
+
+// the entry with an index of the dynamic part,
+// from 1 for the newest
+fn entry(t: Table, k: Int): (Bytes, Bytes) =
+  t.items[t.items.size - k]
+
+// drops the oldest until `room` more fit
+fn evict(t: Table, room: Int): Table =
+  var first = t.first
+  var used = t.used
+  while used + room > t.most and first < t.items.size
+    let (n, v) = t.items[first]
+    used -= n.size + v.size + overhead
+    first += 1
+  if first == t.items.size then
+    return Table([], 0, 0, t.most)
+  // the dropped half is let go now and then
+  if first > 64 and first * 2 > t.items.size then
+    return Table(t.items.drop(first), 0, used, t.most)
+  Table(t.items, first, used, t.most)
+
+// puts a field in. One larger than the whole table
+// empties it, which is no error.
+fn add(t: Table, name: Bytes, value: Bytes): Table =
+  let size = name.size + value.size + overhead
+  let kept = evict(t, size)
+  if size > kept.most then return kept
+  Table(kept.items.push((name, value)), kept.first,
+    kept.used + size, kept.most)
+
+fn resize(t: Table, most: Int): Table =
+  evict(Table(t.items, t.first, t.used, most), 0)
+
+fn listed(t: Table): List<(Bytes, Bytes)> =
+  var out: List<(Bytes, Bytes)> = []
+  for k in 1..=t.count
+    out .= push(t.entry(k))
+  out
+
+// ---- reading
+
+/// The reading end of a connection's header coding.
+pub opaque data Decoder =
+  (table: Table,
+   // the largest table this end allows
+   limit: Int,
+   // the next block must start with a change of
+   // the table's size to at most this, or -1
+   owed: Int,
+   // the most a header list may hold, counted as
+   // the table counts
+   listMost: Int)
+
+/// What a block gave.
+pub data Decoded =
+  (fields: List<HeaderField>,
+   // the decoder for the next block
+   next: Decoder,
+   // the list was larger than the decoder allows;
+   // `fields` holds its start only
+   over: Bool)
+
+/// A decoder at the start of a connection.
+///
+/// @param(limit) The largest size of the table
+///   this end allows: what it says in its settings.
+/// @param(listMost) The most a header list may
+///   hold: the sizes of its names and values, and
+///   32 for each field.
+/// @returns The decoder.
+pub fn decoder(limit: NonNegInt = 4096,
+               listMost: NonNegInt = 65536): Decoder =
+  Decoder(emptyTable(limit), limit, -1, listMost)
+
+/// The fields of the table, the newest first.
+pub fn entries(d: Decoder): List<(Bytes, Bytes)> =
+  d.table.listed
+
+/// The size of the table, as the standard counts.
+pub fn size(d: Decoder): Int = d.table.used
+
+/// A decoder after this end lowered or raised the
+/// size it allows, and the other end confirmed the
+/// setting. After a lower size, the next block
+/// must start with a change to it.
+///
+/// @param(d) The decoder.
+/// @param(limit) The new largest size.
+/// @returns The decoder.
+pub fn allowing(d: Decoder, limit: NonNegInt): Decoder =
+  let owed = if limit < d.table.most then limit
+    else d.owed
+  Decoder(d.table, limit, owed, d.listMost)
+
+/// Reads the whole block of one header list.
+///
+/// @param(d) The decoder.
+/// @param(block) The block, with every
+///   continuation.
+/// @returns The fields and the next decoder.
+/// @exit(bad) The block is not what the standard
+///   allows.
+pub fn decode(d: Decoder, block: Bytes): Decoded
+    | bad: CodingError =
+  var table = d.table
+  var owed = d.owed
+  var fields: List<HeaderField> = []
+  var listSize = 0
+  var over = false
+  var at = 0
+  var started = false
+  while at < block.size
+    let first = block[at].toInt
+    if first & 0xE0 == 0x20 then
+      // a change of the table's size
+      if started then
+        exit bad(Broken(
+          "a table size after a field"))
+      let (most, next) = integer(block, at, 5)
+      if most > d.limit then
+        exit bad(Broken(
+          "a table larger than allowed"))
+      table = table.resize(most)
+      if owed >= 0 and most <= owed then owed = -1
+      at = next
+      continue
+    if owed >= 0 then
+      exit bad(Broken("the table was not made smaller"))
+    started = true
+    var name = b""
+    var value = b""
+    var secret = false
+    if first & 0x80 != 0 then
+      let (index, next) = integer(block, at, 7)
+      let (n, v) = indexed(table, index)
+      name = n
+      value = v
+      at = next
+    else
+      let keep = first & 0x40 != 0
+      let (index, next) = integer(block, at,
+        if keep then 6 else 4)
+      secret = not keep and first & 0x10 != 0
+      at = next
+      if index == 0 then
+        let (n, after) = text(block, at)
+        name = n
+        at = after
+      else
+        let (n, _) = indexed(table, index)
+        name = n
+      let (v, after) = text(block, at)
+      value = v
+      at = after
+      if keep then table = table.add(name, value)
+    listSize += name.size + value.size + overhead
+    if listSize > d.listMost then over = true
+    else fields .= push(HeaderField(name, value, secret))
+  if owed >= 0 then
+    exit bad(Broken("the table was not made smaller"))
+  Decoded(fields,
+    Decoder(table, d.limit, owed, d.listMost), over)
+
+// the field with an index: the static table first,
+// then the newest of the dynamic one
+fn indexed(t: Table, index: Int): (Bytes, Bytes)
+    | bad: CodingError =
+  if index == 0 then
+    exit bad(Broken("the index 0"))
+  if index <= staticCount then
+    return staticEntries[index - 1]
+  if index - staticCount > t.count then
+    exit bad(Broken("an index past the table"))
+  t.entry(index - staticCount)
+
+// the most a number of a block may be
+let largest = 0x7FFF_FFFF
+
+// a number whose first part is the low `prefix`
+// bits of the byte at `at`; gives it and where
+// the next thing starts
+fn integer(b: Bytes, at: Int, prefix: Int): (Int, Int)
+    | bad: CodingError =
+  let full = (1 << prefix) - 1
+  var n = b[at].toInt & full
+  if n < full then return (n, at + 1)
+  var k = at + 1
+  var shift = 0
+  loop
+    if k >= b.size then
+      exit bad(Broken("a number that is cut off"))
+    // five more bytes hold any number allowed
+    if shift > 28 then
+      exit bad(Broken("a number too large"))
+    let x = b[k].toInt
+    n += (x & 0x7F) << shift
+    k += 1
+    shift += 7
+    if x & 0x80 == 0 then break
+  if n > largest then
+    exit bad(Broken("a number too large"))
+  (n, k)
+
+// a text: its length, then its bytes, plain or in
+// the Huffman code
+fn text(b: Bytes, at: Int): (Bytes, Int)
+    | bad: CodingError =
+  if at >= b.size then
+    exit bad(Broken("a field that is cut off"))
+  let coded = b[at].toInt & 0x80 != 0
+  let (n, from) = integer(b, at, 7)
+  if n > b.size - from then
+    exit bad(Broken("a text that is cut off"))
+  let raw = b[from..(from + n)]
+  if not coded then return (raw, from + n)
+  (huffmanDecode(raw), from + n)
+
+// ---- writing
+
+/// When an encoder writes a text in the Huffman
+/// code.
+pub data Huffman =
+  | Never
+  // where the code is shorter than the text
+  | Shorter
+  | Always
+  derives Eq
+
+/// The writing end of a connection's header coding.
+pub opaque data Encoder =
+  (table: Table,
+   // the smallest size since the last block, when
+   // the size changed, or -1
+   least: Int)
+
+/// An encoder at the start of a connection.
+///
+/// @param(most) The size of the table: what the
+///   other end allows, and no more than this end
+///   wants to keep.
+/// @returns The encoder.
+pub fn encoder(most: NonNegInt = 4096): Encoder =
+  Encoder(emptyTable(most), -1)
+
+/// The fields of the table, the newest first.
+pub fn entries(e: Encoder): List<(Bytes, Bytes)> =
+  e.table.listed
+
+/// The size of the table, as the standard counts.
+pub fn size(e: Encoder): Int = e.table.used
+
+/// An encoder with another size of the table. The
+/// next block says so at its start.
+///
+/// @param(e) The encoder.
+/// @param(most) The new size.
+/// @returns The encoder.
+pub fn sized(e: Encoder, most: NonNegInt): Encoder =
+  if most == e.table.most then return e
+  let least = if e.least < 0 then most
+    else smaller(e.least, most)
+  Encoder(e.table.resize(most), least)
+
+/// Writes the block of one header list. A field
+/// goes into the table when it fits there, but a
+/// secret one, which is written so that no end
+/// keeps it.
+///
+/// @param(e) The encoder.
+/// @param(fields) The list.
+/// @param(huffman) When a text is written in the
+///   Huffman code.
+/// @returns The next encoder and the block.
+pub fn encode(e: Encoder, fields: List<HeaderField>,
+              huffman: Huffman = Shorter)
+    : (Encoder, Bytes) =
+  var table = e.table
+  var out = b""
+  if e.least >= 0 then
+    if e.least < table.most then
+      out = number(out, 0x20, 5, e.least)
+    out = number(out, 0x20, 5, table.most)
+  for f in fields
+    let (whole, named) = find(table, f)
+    if whole > 0 then
+      out = number(out, 0x80, 7, whole)
+    else
+      // one that the table cannot hold is not put in
+      let fits = f.name.size + f.value.size + overhead
+        <= table.most
+      out = if f.secret
+        then number(out, 0x10, 4, named)
+        else if fits then number(out, 0x40, 6, named)
+        else number(out, 0, 4, named)
+      if named == 0 then
+        out = written(out, f.name, huffman)
+      out = written(out, f.value, huffman)
+      if fits and not f.secret then
+        table = table.add(f.name, f.value)
+  (Encoder(table, -1), out)
+
+// the index of the whole field, or 0, and the
+// index of one with its name, or 0
+fn find(t: Table, f: HeaderField): (Int, Int) =
+  var named = 0
+  if not f.secret then
+    for k in 0..staticCount
+      let (n, v) = staticEntries[k]
+      if n == f.name then
+        if v == f.value then return (k + 1, k + 1)
+        if named == 0 then named = k + 1
+  else
+    for k in 0..staticCount
+      let (n, _) = staticEntries[k]
+      if n == f.name then return (0, k + 1)
+  for k in 1..=t.count
+    let (n, v) = t.entry(k)
+    if n == f.name then
+      if v == f.value and not f.secret then
+        return (staticCount + k, staticCount + k)
+      if named == 0 then named = staticCount + k
+  (0, named)
+
+// a number after the bits `mark` of its first byte
+fn number(out: Bytes, mark: Int, prefix: Int,
+          n: Int): Bytes =
+  let full = (1 << prefix) - 1
+  if n < full then return out.push((mark | n).wrapU8)
+  var b = out.push((mark | full).wrapU8)
+  var left = n - full
+  while left >= 128
+    b .= push((left % 128 + 128).wrapU8)
+    left = left / 128
+  b.push(left.wrapU8)
+
+fn written(out: Bytes, t: Bytes, huffman: Huffman): Bytes =
+  if huffman != Never then
+    let n = huffmanSize(t)
+    if n < t.size or huffman == Always then
+      return number(out, 0x80, 7, n) + huffmanEncode(t, n)
+  number(out, 0, 7, t.size) + t
