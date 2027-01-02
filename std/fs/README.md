@@ -127,6 +127,7 @@ pub effect Fs =
       | io: IoError
   .setModified(path: Path, time: Instant)
       | io: IoError
+  .syncDir(dir: Path) | io: IoError
 ```
 
 The operations are called by their bare names once `Fs` is imported: `exists(p)`. The full form is `Fs.exists(p)`.
@@ -170,6 +171,7 @@ pub resource codata File =
       | io: IoError
   .size(): Int | io: IoError
   .setSize(size: NonNegInt) | io: IoError
+  .sync() | io: IoError
   .lock(shared: Bool = false) | io: IoError
   .tryLock(shared: Bool = false): Bool
       | io: IoError
@@ -197,6 +199,7 @@ pub data FileKind =
 - A file from `modify` is read and written at offsets only. Its `reader()` and `writer()` are a `bug`.
 - `size()` is the size of the file in bytes.
 - `setSize(size)` cuts the file to `size` bytes, or lengthens it with zeros. It moves no reader and no writer: a writer that stood past the new end leaves zeros before what it writes next. It is for the same files as `writeAt`, and a `bug` on the others. A negative `size` is a `bug`.
+- `sync()` and `Fs.syncDir(dir)` have what was written stay through a power cut: see "Through a power cut".
 - `size` of a `FileInfo` is in bytes. `info` follows a link and describes what it points to.
 - `setModified(path, time)` sets the time of the last change, which `info` gives as `modified`. It follows a link, and sets the time of a directory too. The disk keeps as much of the nanoseconds as it can. The time of the last read is left as it is, and has no operation.
 
@@ -215,6 +218,51 @@ fn stamp(p: Path, at: Int, mark: Bytes)
   use f = modify(p)
   f.writeAt(at, mark)
 ```
+
+## Through a power cut
+
+`flush` gives bytes to the system, which writes them to the disk when it sees fit. Two calls have it write them now.
+
+```
+use f = fs.create(path("log.new"))
+f.writer().write(data)
+f.sync()
+fs.rename(path("log.new"), path("log"))
+fs.syncDir(path("."))
+```
+
+- `f.sync()` returns when the system says that the file's bytes and size are on the disk. A buffered writer over the file is flushed first.
+- `syncDir(dir)` does the same for the names in a directory: what was made, renamed or removed in it. A new file needs both. A rename from one directory to another needs both directories.
+- The calls are `fsync`, `F_FULLFSYNC` on macOS (`fsync` where the file system has no such call) and `FlushFileBuffers` on Windows.
+- `sync` is for a file that is written. On one from `open` it is a `bug`.
+- A disk that says it has written what it has not can lose it all the same.
+
+A test tries a power cut on a disk in memory, of the module `std/fs.testing`:
+
+```
+import std/fs.testing { testDisk }
+
+let disk = testDisk([:])
+with Fs = disk.fs()
+save()
+disk.powerCut()
+assert load() == wanted
+```
+
+The module has these:
+
+```
+pub fn testDisk(files: Map<Path, Bytes>)
+    : Disk
+pub codata Disk =
+  .fs(): Fs
+  .powerCut()
+```
+
+- `fs` is the file system on the disk, as `memoryFs` has it. The files given at the start are synced.
+- After `powerCut` a file has what its last `sync` wrote, or nothing. A name that was made, renamed or removed since the last `syncDir` of its directory is as it was before. Modes, owners and times stay with a name that stays.
+- A file that was open before the cut no longer reaches the disk, and no lock is held.
+- This is the least a disk may keep. A real one often keeps more, and a program that is right here does not count on that.
 
 ## Whole trees
 
@@ -460,7 +508,7 @@ pub fn rooted(dir: Path): Fs needs Fs
 - In `memoryFs` the names of temporary files and directories count up from 1, as `/tmp/obj1.o` for the prefix `obj` and the suffix `.o`, so a test sees the same paths each time.
 - `memoryFs` refuses what a disk refuses: a path below a file, a directory moved into itself, a path with a zero byte, and a separator in the name of a temporary entry. It has no limit on the length of a name.
 - A directory in `memoryFs` behaves as on a real disk. `create` takes `io` with `NotFound` when the directory is missing, so a test finds code that forgot `makeDir`. The files given at the start imply their directories.
-- `readOnly(dir)` wraps the `Fs` around it. It passes on what reads under `dir` (`mode` and `owner` too), and answers everything else with `io` and `Denied`, also `setMode`, `setOwner`, `setModified`, `modify`, `createTemp` and `makeTempDir`.
+- `readOnly(dir)` wraps the `Fs` around it. It passes on what reads under `dir` (`mode` and `owner` too), and answers everything else with `io` and `Denied`, also `setMode`, `setOwner`, `setModified`, `syncDir`, `modify`, `createTemp` and `makeTempDir`.
 - `rooted(dir)` wraps the `Fs` around it too, and passes on reading and writing under `dir`, `setMode` and `setOwner` too. Nothing under it can touch a file outside.
 
 **A directory nothing leaves.** A path is under `dir` by where it really leads, not by its text. `rooted` and `readOnly` ask `resolve` for the real path of each path they get, and refuse one that is not `dir` or under it:

@@ -1,0 +1,395 @@
+// std/fs/src/fs/testing/testing.sndl
+// a disk in memory that can lose power, for
+// tests. It is over `memoryFs`, and has its own
+// record of what is on the disk.
+
+import std/io { IoError, Writer }
+import fs
+import fs { File, Fs, Path, path }
+
+/// A disk in memory that can lose power, for
+/// a test of what a program keeps.
+///
+/// `fs` is the file system on it, as `memoryFs`
+/// has it. `powerCut` takes away what was not
+/// synced, and the test goes on with what a
+/// disk would hold at the worst:
+///
+/// - A file has what its last `sync` wrote,
+///   or nothing.
+/// - A name that was made, renamed or removed
+///   since the last `syncDir` of its directory
+///   is as it was before.
+///
+/// Modes, owners and times stay with a name
+/// that stays. A file that was open before the
+/// cut no longer reaches the disk, and no lock
+/// is held. A real disk often keeps more: a
+/// program that is right here does not count
+/// on it.
+pub codata Disk =
+  .fs(): Fs
+  .powerCut()
+
+// the names on the disk: each file by its number
+data Names =
+  (files: Map<Str, Int>, dirs: Set<Str>,
+   links: Map<Str, Str>)
+
+// a directory that was renamed and whose new name
+// is not synced: on the disk it is still at `from`
+data Move = (from: Str, to: Str)
+
+data State =
+  (inner: Shared<Fs>,
+   // the number of the file at each path now
+   ids: Shared<Map<Str, Int>>,
+   last: Shared<Int>,
+   // what each file had at its last sync
+   synced: Shared<Map<Int, Bytes>>,
+   names: Shared<Names>,
+   moves: Shared<List<Move>>)
+
+/// A `Disk` with files on it, which are synced.
+///
+/// @param(files) The files it starts with.
+/// @returns The disk.
+pub fn testDisk(files: Map<Path, Bytes>): Disk =
+  var noIds: Map<Str, Int> = [:]
+  var noData: Map<Int, Bytes> = [:]
+  var noLinks: Map<Str, Str> = [:]
+  var noMoves: List<Move> = []
+  let st = State(Shared(fs.memoryFs(files)),
+    Shared(noIds), Shared(0), Shared(noData),
+    Shared(Names(noIds, Set(["/tmp"]), noLinks)),
+    Shared(noMoves))
+  started(st, files) on io(e) =>
+    bug("testDisk: {io.describe(e)}")
+  .fs() => diskFs(st)
+  .powerCut() =>
+    cut(st) on io(e) =>
+      bug("powerCut: {io.describe(e)}")
+
+fn started(st: State, files: Map<Path, Bytes>)
+    | io: IoError =
+  let d = st.inner.value
+  var on = st.names.value
+  for (p, data) in files
+    let t = "{d.resolve(p)}"
+    let id = numbered(st, t)
+    st.synced.update(m => m with [id: data])
+    var dirs = on.dirs
+    var up = above(t)
+    while up != "/"
+      dirs .= add(up)
+      up = above(up)
+    on = Names(on.files with [t: id], dirs,
+      on.links)
+  st.names.update(_ => on)
+
+// ---- paths, as their texts
+
+fn above(t: Str): Str =
+  let at = t.lastIndexOf("/") orelse return "/"
+  if at == 0 then "/" else t[0..at]
+
+fn below(dir: Str, name: Str): Str =
+  if dir == "/" then "/{name}" else "{dir}/{name}"
+
+fn inside(t: Str, dir: Str): Bool =
+  t == dir or t.startsWith(dir + "/")
+
+fn placedAt(t: Str, from: Str, to: Str): Str =
+  to + t[from.byteSize..t.byteSize]
+
+// the entry a path names, with the links above it
+// followed, and a link at its end not
+fn entry(d: Fs, p: Path): Str | io: IoError =
+  let up = fs.parent(p) orelse return "/"
+  below("{d.resolve(up)}", fs.name(p))
+
+// ---- the numbers of files
+
+// the number of the file at a path, a new one
+// when it has none
+fn numbered(st: State, t: Str): Int =
+  var id = 0
+  st.last.update(n =>
+    id = n + 1
+    id)
+  st.ids.update(m =>
+    if m.has(t) then m else m with [t: id])
+  st.ids.value.get(t) orelse id
+
+// a file of the disk: the one of memory, which
+// tells the disk what it holds when synced
+fn tracked(st: State, f: File, id: Int): File =
+  .reader() => f.reader()
+  .writer() => f.writer()
+  .readAt(offset, max) => f.readAt(offset, max)
+  .writeAt(offset, data) => f.writeAt(offset, data)
+  .size() => f.size()
+  .setSize(size) => f.setSize(size)
+  .sync() =>
+    f.sync()
+    let data = f.readAt(0, f.size())
+    st.synced.update(m => m with [id: data])
+  .lock(shared) => f.lock(shared)
+  .tryLock(shared) => f.tryLock(shared)
+  .unlock() => f.unlock()
+  .close() => f.close()
+
+fn opened(st: State, d: Fs, p: Path, f: File)
+    : File | io: IoError =
+  tracked(st, f, numbered(st, "{d.resolve(p)}"))
+
+fn temp(st: State, d: Fs, made: (Path, File))
+    : (Path, File) | io: IoError =
+  match made
+    (p, f) => (p, opened(st, d, p, f))
+
+// ---- the file system
+
+fn diskFs(st: State): Fs =
+  .open(p) =>
+    let d = st.inner.value
+    opened(st, d, p, d.open(p))
+  .create(p, m) =>
+    let d = st.inner.value
+    opened(st, d, p, d.create(p, m))
+  .createNew(p, m) =>
+    let d = st.inner.value
+    opened(st, d, p, d.createNew(p, m))
+  .append(p, m) =>
+    let d = st.inner.value
+    opened(st, d, p, d.append(p, m))
+  .modify(p) =>
+    let d = st.inner.value
+    opened(st, d, p, d.modify(p))
+  .exists(p) => st.inner.value.exists(p)
+  .info(p) => st.inner.value.info(p)
+  .list(dir) => st.inner.value.list(dir)
+  .makeDir(dir, m) => st.inner.value.makeDir(dir, m)
+  .remove(p) =>
+    let d = st.inner.value
+    d.remove(p)
+    let t = entry(d, p)
+    st.ids.update(m => m.remove(t))
+  .rename(from, to) =>
+    let d = st.inner.value
+    d.rename(from, to)
+    renamed(st, d, entry(d, from), entry(d, to), to)
+  .workDir() => st.inner.value.workDir()
+  .tempRoot() => st.inner.value.tempRoot()
+  .createTemp(prefix, suffix) =>
+    let d = st.inner.value
+    temp(st, d, d.createTemp(prefix, suffix))
+  .makeTempDir(prefix) =>
+    st.inner.value.makeTempDir(prefix)
+  .resolve(p) => st.inner.value.resolve(p)
+  .mode(p) => st.inner.value.mode(p)
+  .setMode(p, m) => st.inner.value.setMode(p, m)
+  .owner(p) => st.inner.value.owner(p)
+  .setOwner(p, user, group) =>
+    st.inner.value.setOwner(p, user, group)
+  .makeLink(target, at) =>
+    st.inner.value.makeLink(target, at)
+  .makeHardLink(file, at) =>
+    let d = st.inner.value
+    d.makeHardLink(file, at)
+    let id = numbered(st, "{d.resolve(file)}")
+    let t = entry(d, at)
+    st.ids.update(m => m with [t: id])
+  .readLink(p) => st.inner.value.readLink(p)
+  .linkInfo(p) => st.inner.value.linkInfo(p)
+  .setModified(p, time) =>
+    st.inner.value.setModified(p, time)
+  .syncDir(p) =>
+    let d = st.inner.value
+    d.syncDir(p)
+    saveDir(st, d, "{d.resolve(p)}")
+
+// the numbers of files follow a rename
+fn renamed(st: State, d: Fs, a: Str, b: Str,
+           to: Path)
+    | io: IoError =
+  if a == b then return
+  if d.linkInfo(to).kind is fs.FileKind.Directory then
+    var ids: Map<Str, Int> = [:]
+    for (t, id) in st.ids.value
+      let now =
+        if inside(t, a) then placedAt(t, a, b) else t
+      ids = ids with [now: id]
+    st.ids.update(_ => ids)
+    st.moves.update(all => all + [Move(a, b)])
+    return
+  let from = st.ids.value.get(a) orelse 0
+  let there = st.ids.value.get(b) orelse 0
+  // two names of one file stay
+  if from != 0 and from == there then return
+  st.ids.update(m =>
+    if from == 0 then m.remove(b)
+    else m.remove(a) with [b: from])
+
+// ---- what is on the disk
+
+// where a directory is on the disk, when it or one
+// above it was renamed and not synced
+fn onDisk(moves: List<Move>, dir: Str): Str =
+  var t = dir
+  var i = moves.size
+  while i > 0
+    i -= 1
+    let m = moves[i]
+    if inside(t, m.to) then
+      t = placedAt(t, m.to, m.from)
+  t
+
+// the names without what is inside `dir`
+fn without(names: Names, dir: Str): Names =
+  var files: Map<Str, Int> = [:]
+  for (t, id) in names.files
+    if not inside(t, dir) then
+      files = files with [t: id]
+  var dirs: Set<Str> = Set.empty
+  for t in names.dirs
+    if not inside(t, dir) then dirs .= add(t)
+  var links: Map<Str, Str> = [:]
+  for (t, target) in names.links
+    if not inside(t, dir) then
+      links = links with [t: target]
+  Names(files, dirs, links)
+
+// what is below `from` on the disk goes to `to`
+fn carried(names: Names, from: Str, to: Str): Names =
+  fn there(t: Str): Str =
+    if t != from and inside(t, from) then
+      placedAt(t, from, to)
+    else t
+  var files: Map<Str, Int> = [:]
+  for (t, id) in names.files
+    files = files with [there(t): id]
+  var dirs: Set<Str> = Set.empty
+  for t in names.dirs
+    dirs .= add(there(t))
+  var links: Map<Str, Str> = [:]
+  for (t, target) in names.links
+    links = links with [there(t): target]
+  Names(files, dirs, links)
+
+// the entries of a directory, made what they are
+// now
+fn saveDir(st: State, d: Fs, dir: Str)
+    | io: IoError =
+  let moves = st.moves.value
+  let at = onDisk(moves, dir)
+  var names = st.names.value
+  // the directories renamed into this one take
+  // along what is synced in them
+  var left: List<Move> = []
+  for m in moves
+    if above(m.to) == dir then
+      names = carried(names,
+        onDisk(left, m.from), below(at, fs.name(path(m.to))))
+    else left = left + [m]
+  var files: Map<Str, Int> = [:]
+  for (t, id) in names.files
+    if above(t) != at then files = files with [t: id]
+  var links: Map<Str, Str> = [:]
+  for (t, target) in names.links
+    if above(t) != at then
+      links = links with [t: target]
+  var dirs: Set<Str> = Set.empty
+  for t in names.dirs
+    if above(t) != at then dirs .= add(t)
+  for p in d.list(path(dir))
+    let name = fs.name(p)
+    let t = below(at, name)
+    match d.linkInfo(p).kind
+      fs.FileKind.Directory => dirs .= add(t)
+      fs.FileKind.Link =>
+        let target = "{d.readLink(p)}"
+        links = links with [t: target]
+      _ =>
+        let id = numbered(st, below(dir, name))
+        files = files with [t: id]
+  var now = Names(files, dirs, links)
+  // a directory that is gone takes what was in it,
+  // unless it moved and the new place is not synced
+  for t in names.dirs
+    if above(t) == at and not now.dirs.has(t)
+        and not left.any(
+          m => onDisk(left, m.from) == t) then
+      now = without(now, t)
+  st.names.update(_ => now)
+  st.moves.update(_ => left)
+
+// what a power cut leaves: the names on the disk,
+// and for each file what was last synced
+fn cut(st: State) | io: IoError =
+  let names = st.names.value
+  // an entry is there when all above it are
+  fn reached(t: Str): Bool =
+    let up = above(t)
+    up == "/" or (names.dirs.has(up) and reached(up))
+  let old = st.inner.value
+  var none0: Map<Path, Bytes> = [:]
+  let new = fs.memoryFs(none0)
+  let dirs = names.dirs.toList.filter(
+    t => reached(t)).sort
+  for t in dirs
+    new.makeDir(path(t))
+  var ids: Map<Str, Int> = [:]
+  var data: Map<Int, Bytes> = [:]
+  var files: Map<Str, Int> = [:]
+  // Two names of one file stay two names of one.
+  // Each file gets a new number, so that a file
+  // that was open before does not reach it.
+  var first: Map<Int, (Str, Int)> = [:]
+  for (t, id) in names.files
+    if not reached(t) then continue
+    var no = 0
+    if first.has(id) then
+      let (other, given) = first[id]
+      new.makeHardLink(path(other), path(t))
+      no = given
+    else
+      st.last.update(n =>
+        no = n + 1
+        no)
+      let held = st.synced.value.get(id) orelse b""
+      use f = new.create(path(t))
+      f.writer().write(held)
+      f.writer().flush()
+      data = data with [no: held]
+      first = first with [id: (t, no)]
+    ids = ids with [t: no]
+    files = files with [t: no]
+  var links: Map<Str, Str> = [:]
+  for (t, target) in names.links
+    if reached(t) then
+      new.makeLink(path(target), path(t))
+      links = links with [t: target]
+  // modes, owners and times last, the deepest
+  // first: a directory may not be written
+  for t in ids.keys.toList.sort + dirs.reverse.toList
+    keep(old, new, path(t))
+  var kept: Set<Str> = Set(["/tmp"])
+  for t in dirs
+    kept .= add(t)
+  st.inner.update(_ => new)
+  st.ids.update(_ => ids)
+  st.synced.update(_ => data)
+  st.names.update(_ => Names(files, kept, links))
+  st.moves.update(all => all.filter(_ => false))
+
+// gives an entry the mode, the owner and the time
+// it had, when it was there
+fn keep(old: Fs, new: Fs, p: Path) | io: IoError =
+  if not old.exists(p) then return
+  let time = old.info(p).modified
+  let mode = old.mode(p)
+  let owner = old.owner(p)
+  new.setModified(p, time)
+  new.setOwner(p, owner.user, owner.group)
+  new.setMode(p, mode)
