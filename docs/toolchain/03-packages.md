@@ -135,7 +135,7 @@ test "checkout" { ... }
 - A unit test sits beside the code it tests, or in a `name.test.sndl` file in the same directory. Both are part of the module and see its private code.
 - By convention, a few short tests stay inline and a longer suite moves to the `.test.sndl` file.
 - `.test.sndl` files are compiled only in test builds. Helpers and fixtures placed there never reach a release binary.
-- A file under `tests/` is a module of its own that imports the package as any consumer would. It sees only what is exported. It imports a library by its full name, as `import acme/geo`.
+- A file under `tests/` is a module of its own. It may import any module of the package, and not only the exported ones. It imports a library by its full name, as `import acme/geo`.
 - A command on a folder with a copy of a package of `std/` checks, builds and tests that copy. The other packages of `std/` still come from the toolchain.
 - `bench/` works the same way for benchmarks.
 
