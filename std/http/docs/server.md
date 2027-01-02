@@ -44,8 +44,9 @@ pub fn serve<..E>(l: &Listener,
 - Each connection has a task of its own, and its requests are answered one after another.
 - **A `bug` in a handler** is answered 500 and logged, and the server goes on.
 - `serve` ends when it is canceled or the listener fails. The open connections are canceled then.
+- **What can be no request is answered 400 at once:** a line that ends with a line feed alone, and a control byte before the empty line, as the start of TLS has. The server does not wait for the rest.
 
-**What the server writes itself.** `Content-Length`, and `Connection: close` on the last answer of a connection. A `Content-Length`, `Transfer-Encoding` or `Connection` of the handler's answer is left out, but `Connection: close` there ends the connection. The answer to `HEAD` has the length and no body. A status outside 200 to 599 becomes 500.
+**What the server writes itself.** `Date`, unless the handler wrote one, `Content-Length`, and `Connection: close` on the last answer of a connection. An answer that the server gives for a request it refuses has no `Date`. A `Content-Length`, `Transfer-Encoding` or `Connection` of the handler's answer is left out, but `Connection: close` there ends the connection. The answer to `HEAD` has the length and no body. A status outside 200 to 599 becomes 500.
 
 ## Limits
 
@@ -159,6 +160,18 @@ pub fn intArg(r: Request, name: Str): Int
 - `HEAD` goes to the route of `GET` when it has none of its own.
 - The parts are those of the normal path, so `/a/../notes/7` is `/notes/7`. A part may hold a `/` after it is decoded: check it before it becomes part of a file's path.
 - `routes.under("/api")` puts a table under a path.
+
+**Handlers that need an effect.** The type of the table names it after `needs`: `Route<needs Db>` for an effect `Db` of the program, and `Route<>` for none.
+
+```
+// src/notes.sndl
+fn stored(r: Request): Response
+    needs Db =
+  ok(Db.note(r.arg("id")))
+
+fn notes(): List<Route<needs Db>> = [
+  get("/notes/:id", stored)]
+```
 
 ## Layers
 
