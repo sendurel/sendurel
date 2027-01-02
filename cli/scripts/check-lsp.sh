@@ -6,6 +6,8 @@
 # hover, go to a definition, completion in unfinished
 # lines, the hints, formatting. What the server
 # answers is compared with cli/data/lsp/session.txt.
+# A second session, spelled.jsonl, is of an editor
+# that spells its addresses in its own way.
 # Then one session each on a file of std/json and of
 # compiler/check, whose times are printed and not
 # compared. SNDL is the tool. Run from the root.
@@ -49,6 +51,19 @@ else
   bad=1
   echo "FAIL  the package has the files it had"
   (cd $D/shop && find . -type f)
+fi
+# an editor that spells its addresses in its own way
+python3 cli/scripts/lsp-session.py "$SNDL" $HERE/spelled.jsonl $D/shop \
+  > $D/spelled.txt 2>&1
+if [ "$1" = "--accept" ]; then
+  cp $D/spelled.txt $HERE/spelled.txt
+  echo "kept  $HERE/spelled.txt"
+elif cmp -s $D/spelled.txt $HERE/spelled.txt; then
+  echo "pass  addresses in the spelling of the editor"
+else
+  bad=1
+  echo "FAIL  addresses in the spelling of the editor"
+  diff $HERE/spelled.txt $D/spelled.txt | head -40
 fi
 # a word after `lsp` is refused
 "$SNDL" lsp here > $D/word.txt 2>&1 < /dev/null
