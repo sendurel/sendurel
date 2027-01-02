@@ -408,13 +408,14 @@ fn fnValue(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
     mgroup0: w.mgroup))
   lamEnd(cx, !w, i)
 
-// X20: the locals that hold a continuation that
-// waits, or an array, while the use `e.a` runs. A
-// second `resume` of the block would need a copy
-// of it. The first one alone is told.
-// One that a lambda borrows stays outside.
+// X20: the locals that are held while the use `e.a`
+// runs, and are not plain: both runs of the block would
+// use the one value. One that is not used afterwards is
+// left out, but for a resource, which is still to be
+// closed. The first one alone is told. One that a lambda
+// borrows stays outside.
 fn waitStep(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
-  if w.dead or cx.resume < 0 then return
+  if w.dead or not cx.bx.shots then return
   var lam = -1
   for (i, f) in w.frames.indexed
     if f.k == 30 and f.lam != 4 then lam = i
@@ -428,30 +429,95 @@ fn waitStep(cx: UCtx, w: !UWalk, i: Int, e: UEv) =
     let l = cx.locals[h.by]
     w.waits .= push(XPin(e.a, h.by, l.name, "list", l.at))
     return
-  for l in 0..w.st.size
+  for (l, x) in cx.locals.indexed
     if not ownedState(w.st[l]) then continue
-    // one that is lent belongs to the caller
-    if cx.kinds[l] == 0 or cx.locals[l].borrowed or cx.locals[l].how == 3
+    // one that is lent belongs to the caller. The end of
+    // a `use` is a cleanup, which has a message of its own
+    if cx.kinds[l] == 0 or x.borrowed or x.how == 3 or closesIt(cx, l)
         or w.gone.has(l) then continue
     // the clause's own: the branch goes on by it
-    if cx.locals[l].name == "resume" then continue
+    if x.name == "resume" then continue
     if lam >= 0 and w.depth[l] <= lam and (w.frames[lam].lam != 1
         or not usedFrom(cx, w.frames[lam].ev, l)) then continue
-    if holdsKept(cx.bx.db, cx.resume, cx.locals[l].ty, []) then
-      w.waits .= push(XPin(e.a, l, cx.locals[l].name, "", cx.locals[l].at))
-      return
-    if holdsArray(cx.bx.db, cx.locals[l].ty, []) then
-      let root = if cx.locals[l].ty is YVar(_, _) then "maybe" else "array"
-      w.waits .= push(XPin(e.a, l, cx.locals[l].name, root, cx.locals[l].at))
-      return
-    // a function that runs once: a second run of the
-    // block would call it again, with what it holds.
-    // One that the rest of the block does not use is
-    // only dropped, once
-    if onceFn(cx.locals[l].ty) and not callOf(cx, e.at, cx.locals[l].name)
-        and usedLater(cx, w, i, l) then
-      w.waits .= push(XPin(e.a, l, cx.locals[l].name, "fn", cx.locals[l].at))
-      return
+    // one that the rest of the block does not use is only
+    // dropped, and a resource has to be closed
+    let why = heldAfter(cx, w, i, e, l)
+    if cx.kinds[l] == 1 and why == 0 then continue
+    // a function that runs once, called here
+    if onceFn(x.ty) and callOf(cx, e.at, x.name) then continue
+    w.waits .= push(XPin(e.a, l, x.name,
+      heldRoot(cx.bx.db, cx.resume, x.ty, cx.kinds[l]), x.at,
+      lent: why == 2))
+    return
+
+// Whether local `u` may be used after the use `e`, event
+// `i`: by its name, by another that reaches it, by the
+// call that `e` runs in, or at the next round of a `for`
+// that walks it. 0 for no, 1 for yes, and 2 when the call
+// is lent it, or runs a function that uses it.
+fn heldAfter(cx: UCtx, w: UWalk, i: Int, e: UEv, u: Int): Int =
+  if usedLater(cx, w, i, u) then return 1
+  for (b, x) in cx.locals.indexed
+    if b != u and x.borrowed and cx.state.binds[b] >= 0
+        and cx.state.binds[b] < i and usedLater(cx, w, i, b)
+        and rootsOf(cx.state, b).any(r => r.root == u) then return 1
+  // the call that is the use, whose event stands before
+  // it, and the calls around it
+  var own = i - 1
+  while own >= 0 and not (cx.evs[own].k == 77 and runsIn(cx.evs[own], e))
+    own -= 1
+  for j in own.larger(0)..cx.evs.size
+    let c = cx.evs[j]
+    if j != own and j <= i or c.k != 77 or not runsIn(c, e) then continue
+    if c.lent.any(x => x.root == u) then return 2
+    // the function that is called uses it, a local one or
+    // a lambda with a name: its body may do so after the
+    // operation, and it runs after its arguments
+    if calleeUses(cx, c, u) then return 2
+    // a function that the call is given, which uses it, or
+    // one with no name that is called: the call starts
+    // where its text does
+    if c.lent.any(x => x.kind != 0 and (e.at < x.from or e.at >= x.to
+        or x.kind == 3 and e.at == c.a)
+        and usedBetween(cx, x.from, x.to, u)) then
+      return 2
+  for (fi, f) in w.frames.indexed
+    if f.k != 20 or f.start < 0 or w.depth[u] > fi then continue
+    let o = cx.evs[f.start]
+    if o.c < 0 then continue
+    for m in o.c..o.d
+      if mayUse(cx, cx.evs[m], u) then return 1
+  0
+
+// Whether the function that the call `c` names uses local
+// `u`, by its name or by a borrow of it.
+fn calleeUses(cx: UCtx, c: UEv, u: Int): Bool =
+  if c.c < 0 then return false
+  let uses = (v: Int) => if c.d == 4 then fnUses(cx.state, c.c, v)
+    else valueUses(cx.state, c.c, v)
+  if uses(u) then return true
+  cx.locals.indexed.any(((b, x)) => b != u and x.borrowed and uses(b)
+    and rootsOf(cx.state, b).any(r => r.root == u))
+
+// Whether the use `e` stands in the call `c`.
+fn runsIn(c: UEv, e: UEv): Bool = e.at >= c.a and e.at < c.b
+
+// Whether the text from `from` up to `to`, a function,
+// uses local `u`.
+fn usedBetween(cx: UCtx, from: Int, to: Int, u: Int): Bool =
+  cx.evs.any(y => y.at >= from and y.at < to and mayUse(cx, y, u))
+
+// Whether event `e` uses local `u`: by its name, by a
+// borrow of it, or by the name of a function that does.
+fn mayUse(cx: UCtx, e: UEv, u: Int): Bool =
+  let uses = (v: Int) => match e.k
+    2 => e.a == v or valueUses(cx.state, e.a, v)
+    73 => fnUses(cx.state, e.c, v)
+    74 => fnUses(cx.state, e.c, v)
+    _ => false
+  if e.k != 2 and e.k != 73 and e.k != 74 then return false
+  uses(u) or cx.locals.indexed.any(((b, x)) => b != u and x.borrowed
+    and uses(b) and rootsOf(cx.state, b).any(r => r.root == u))
 
 // Whether local `u` may be used after event `i`. The
 // events that follow count, but for the other arms
@@ -470,6 +536,9 @@ fn usedLater(cx: UCtx, w: UWalk, i: Int, u: Int): Bool =
   while j < cx.evs.size and not left
     let e = cx.evs[j]
     if usesLocal(cx, e, u) then return true
+    // from here on it has another value
+    if e.k == 3 and e.a == u and alts == 0 and lams == 0 and not guard then
+      break
     if e.k == 30 then lams += 1
     else if e.k == 31 and lams > 0 then lams -= 1
     else if e.k == 10 then alts += 1
@@ -1106,7 +1175,7 @@ fn callStep(cx: UCtx, w: !UWalk, e: UEv) =
         + "one call")
       return
     for (j, y) in e.lent.indexed
-      if j == i or (y.kind == 0 and j > i) then continue
+      if j == i or y.kind == 3 or (y.kind == 0 and j > i) then continue
       // one name lent twice has its message already
       if x.root >= 0 and x.root == y.root and cx.kinds[x.root] > 0
           and not pathsPart(x.path, y.path) then
