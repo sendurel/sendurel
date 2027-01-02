@@ -5,7 +5,7 @@ A provider can be written as a handler, which sees the caller's continuation. Ge
 **Generators** are an effect whose provider resumes the caller later.
 
 ```
-effect Yield<unique T> =
+effect Yield<pinned T> =
   .yield(x: T)
 
 fn walk<T>(t: Tree<T>) =
