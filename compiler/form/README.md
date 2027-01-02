@@ -71,6 +71,14 @@ print(form.moduleText(r.module))
   program and puts its value in its place, as
   the operation `const` with the text of the
   value.
+- The check of a template literal is such a
+  unit too. `compiler/core` writes it before the
+  call of a function marked `@checked`, as a
+  `comptime` block around the primitive
+  `templateCheck` with the call of the check and
+  the name of the template function. The unit
+  is marked `@template:<name>` and gives
+  nothing.
 
 ```
 var db = check.checkUnit(path, StopAll)

@@ -199,6 +199,7 @@ A build has one of two modes, `debug` or `release`.
 - **A program means the same in both, and is as safe.** Every check of the language is in both: an index, a whole number that overflows, a division, a cast, a full stack. So are `assert`, the order of evaluation, the results of floats, when memory is freed, and the marks of the program. A test that passes in one mode passes in the other.
 - **The modes differ in what serves the developer:** how long a build takes against how fast the program is, and the data for a debugger.
 - **Code sees the mode as `build.debug`,** and in no other way. Nothing in core or the standard library changes a result by it.
+- **`debugPrint` is the one exception.** A release build prints nothing for it, and leaves out a `debugPrint` that stands on a line of its own, with its argument. Such a line may only look at things, so the rest of the program does the same in both modes; a bug in its argument ends a debug build only. Two changes in such an argument are not seen, and a release build leaves them out: one to a `Shared` cell, and one by a local function that changes a variable it captured. Bugs and assertions has the rule.
 
 | Command | Mode | Writes to |
 | --- | --- | --- |
@@ -226,6 +227,35 @@ fn checkTree(t: Tree) = ()
 - The modes are fixed. A manifest sets up none and adds none, and the keys of `[build]` hold in both.
 - Both modes run the same passes and make the same code. A program that does not read `build.debug` has the same bytes in both.
 - A module that does not read `build.debug` is built once for both.
+
+## A debugger
+
+A program for Linux or Windows holds what gdb, lldb and a profiler such as `perf` read: the line of each instruction, the name of each function, and how to find the caller of each frame. The format is DWARF, version 4.
+
+```
+gdb out/bin/app
+(gdb) break invoice.sndl:12
+(gdb) run
+(gdb) backtrace
+#0  billing.invoice.total ()
+    at src/billing/invoice.sndl:12
+#1  billing.main ()
+    at src/billing/main.sndl:7
+```
+
+- **A function is named by its module and its own name,** as `billing.invoice.total`. A function inside another has both names, `total.line`, and a block of code inside a function its number, `total$3`. The code that starts a program has the name of `main` of its module, whose body it often holds; beside a `main` that stayed a function of its own it has a number, as `main$6`. A test is `test "name"`.
+- **A path is the one a bug's trace shows:** from the package's folder, as `src/billing/invoice.sndl`, or from the toolchain's, as `std/core/src/core/list.sndl`. No path of the machine that built the program is in it, so the same source gives the same bytes anywhere. Start the debugger in the package's folder, or tell it where the sources are.
+- **The callers are found across the segments of the stack.** From a generator, a task or a waiting block, the frames go on with the code that waits for it. gdb shows the place where the stack changes as `<signal handler called>`.
+- **The runtime's functions have names and frames and no lines,** so a step goes over them.
+- **A function that was put into its caller has no frame of its own.** Its lines show under the caller, and those of another file as the line of the call.
+- **A profiler finds the callers by the frame pointers,** `rbp` or `x29`: `perf record -g`. The rules of the frames are in `.debug_frame`, which gdb and lldb read. A tool that reads only `.eh_frame`, as `perf record --call-graph dwarf` does, sees one frame.
+- **Values and types are not described.** A debugger shows no variable.
+- `sndl build --strip` leaves all of it out, with the table of names, as `symbols = false` in the manifest does. A bug's trace is the same without it.
+- A program that lld links has none of it.
+
+- **On Windows** gdb and lldb read it from the program's file. Visual Studio and WinDbg read a `.pdb`, which is not written. lldb on Windows takes the callers from the unwind information of Windows, which cannot say that a generator's or a task's caller is on another stack: there its list ends at `sndl_gen_entry`. gdb goes on.
+
+- **On macOS** it is in a segment `__DWARF` of the program's file, which is not loaded. lldb reads it there, with no `.dSYM` beside the program. It is not tested on a Mac yet.
 
 ## Executables and the system interface
 

@@ -280,6 +280,16 @@ The key is a hash of the compiler, the target, the manifest, and the block with 
 
 `checkedUnit` gives a unit that is checked, and `programOnMachine` one that is ready for the interpreter too. With no cache they read every module from its files.
 
+## The declarations alone
+
+`declaredUnit` loads a package or a file as a build does, with its dependencies read by their surfaces, and checks it as far as the declarations. No body is checked. `sndl doc` reads the table it gives: a public function writes its exits and its needs, so a signature is whole without its body.
+
+```
+pub fn declaredUnit(o: Options): Db
+    needs Fs, Process, Env, Clock,
+      Console
+```
+
 ## The dependencies
 
 An error of the checker in a dependency stops a build, as one in the unit's own files does, and its message names the package. A package of `std/` is a dependency, and so is core. Warnings of a dependency are not shown. The cache keeps a file for each module of a dependency that has no error:

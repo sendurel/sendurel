@@ -39,7 +39,7 @@ pub fn parse(text: Str,
     options: Options = defaults): Schema
     | bad: SchemaError
 
-pub data SchemaError =
+pub open data SchemaError =
   (message: Str, source: Str, path: Str)
 ```
 
@@ -84,7 +84,7 @@ pub data Limit = | Depth | Steps
 ## Options
 
 ```
-pub data Options =
+pub open data Options =
   (formats: Bool,
    fullPatterns: Bool,
    maxDepth: Int,
