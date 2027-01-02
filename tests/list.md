@@ -98,6 +98,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | Id | File | What it shows |
 | --- | --- | --- |
 | T-470 | `alternatives_bind.sndl` | Alternatives of one pattern that bind the same names |
+| T-3459 | `alternatives_types.sndl` | Alternatives of a match that bind one name at different types |
 | T-261 | `as_pattern.sndl` | A pattern that binds a whole value and its parts with `as` |
 | T-811 | `bare_return_clause.sndl` | A clause on the line after `on a => return`, with no value |
 | T-049 | `break_continue.sndl` | Break and continue in nested loops |
@@ -1009,7 +1010,7 @@ Each breaks one rule, which its text names.
 | T-1118 | `alias_of_itself.sndl` | An alias that names itself |
 | T-1146 | `alternatives_extra_name.sndl` | An alternative that binds a name the first one does not |
 | T-475 | `alternatives_names.sndl` | An alternative that does not bind a name of the first one |
-| T-476 | `alternatives_types.sndl` | Alternatives that bind one name with two types |
+| T-476 | `alternatives_types.sndl` | Alternatives that bind one name with two types, and a body that is right for one of them only |
 | T-1147 | `annotation_argument_call.sndl` | An argument of an annotation that calls a function |
 | T-1148 | `annotation_insertion.sndl` | A text with an insertion in an annotation |
 | T-1149 | `annotation_missing_argument.sndl` | An annotation gets all its arguments |
