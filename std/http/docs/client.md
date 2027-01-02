@@ -85,10 +85,9 @@ pub fn client(
     through: Option<Place> = None,
     secure: Secure = noSecure(),
     limits: Limits = defaultLimits,
-    priorKnowledge: Bool = false,
-    second: H2Limits = H2Limits())
+    second: Second = noSecond())
     : resource Http
-    needs Async, Connect, Clock, Env
+    needs Connect, Clock, Env
 ```
 
 It is one provider, made in `main`. Its `with` closes the connections that wait.
@@ -115,10 +114,22 @@ It is one provider, made in `main`. Its `with` closes the connections that wait.
 
 ```
 // src/main.sndl
-with Http = http.client(priorKnowledge: true)
+with Http = http.client(
+  second: http.priorKnowledge())
 ```
 
-With `priorKnowledge`, the client speaks HTTP/2 to every address with `http`, without asking first. It is for servers that are known to speak it, as one behind a proxy of the same system, and for tests. A server that speaks only HTTP/1.1 answers such a client with an error. The program does not change: `get`, `send`, `open` and `begin` are the same.
+```
+pub fn noSecond(): Second
+
+pub fn priorKnowledge(
+    limits: H2Limits = H2Limits())
+    : Second
+    needs Async, Clock, Connect
+```
+
+A client takes the way it speaks HTTP/2 as a value, `second`. `noSecond()` speaks none, and a program that hands in no other carries no code of HTTP/2. The client closes the value with its own connections.
+
+With `priorKnowledge()`, the client speaks HTTP/2 to every address with `http`, without asking first. It is for servers that are known to speak it, as one behind a proxy of the same system, and for tests. A server that speaks only HTTP/1.1 answers such a client with an error. The program does not change: `get`, `send`, `open` and `begin` are the same.
 
 - **One connection for a host.** All requests to one scheme, host and port are streams of one connection, at the same time. `perHost` and `inAll` do not count it.
 - **No task reads the connection.** A request that waits for its answer reads, also for the others. So a client that asks nothing reads nothing.
@@ -129,7 +140,7 @@ With `priorKnowledge`, the client speaks HTTP/2 to every address with `http`, wi
 - **What it writes.** The first line goes as `:method`, `:scheme`, `:authority` and `:path`, and the names of the headers in small letters. `authorization`, `proxy-authorization`, `cookie` and `set-cookie` never enter the table of the header coding.
 - **What it refuses**, with `net(Protocol(..))` and a reset of the stream: an answer without `:status`, with another pseudo-header, with a header of a connection, with a name in capitals, or with a body that is not as long as its `content-length`.
 - An answer with a status below 200 is passed over, as in HTTP/1.1.
-- **`second`** has the limits of a connection, as in [HTTP/2](http2.md).
+- **`limits`** of `priorKnowledge` are those of a connection, as in [HTTP/2](http2.md).
 - A request through a proxy, and one to an address with `https`, use HTTP/1.1.
 
 ## The proxy
@@ -209,6 +220,6 @@ pub fn gitHub(base: Uri, token: Headers)
 - Whether `client` shows `Env` in what it needs, or reads the variables in another way.
 - The numbers: 60 seconds, 5 minutes, 32 connections, 32 MB, 10 redirects, and those of `patient`.
 - Whether `perHost` should also limit the connections that are in use.
-- The name `priorKnowledge`, and whether it is one setting for all hosts or a list of hosts.
-- Whether `client` shows `Async` in what it needs.
+- The names `Second`, `noSecond` and `priorKnowledge`, and whether prior knowledge is for all hosts or a list of hosts.
+- Whether the value that makes `https` also brings HTTP/2, so that a client with TLS speaks it by default.
 - Whether a client has more than one connection of HTTP/2 to a host whose limit of streams is reached.
