@@ -140,7 +140,9 @@ data Link =
    // who waits and does not read, with a number
    // each
    waiting: Shared<List<(Int, Channel<()>)>>,
-   count: Shared<Int>)
+   count: Shared<Int>,
+   // since when the reading saw no stream open
+   quiet: Shared<Option<Duration>>)
 
 fn link(c: PlainConn, role: Role, limits: H2Limits,
         driven: Bool): Link needs Clock =
@@ -148,7 +150,7 @@ fn link(c: PlainConn, role: Role, limits: H2Limits,
     Shared(encoder(4096)),
     channel<Int>(larger(limits.streams, 1)),
     Clock.elapsed(), driven, Shared(None), Shared(false),
-    Shared([]), Shared(0))
+    Shared([]), Shared(0), Shared(None))
 
 /// Speaks HTTP/2 over a connection while a block
 /// runs. The block gets the connection to open
@@ -398,15 +400,24 @@ fn idleRead(k: Link, most: Duration): Bytes
     | end
     | net: NetError
     | bad: H2Error
-    needs Async =
+    needs Async, Clock =
   loop
-    return timeout(most) { k.c.read(16384) }
-      on late =>
-        let c = k.core.value
-        if c.ownOpen + c.theirOpen == 0 then
-          exit bad(ConnectionError(NoError,
-            "no stream for {most.inMs} ms"))
-        continue
+    let c = k.core.value
+    let now = Clock.elapsed()
+    // frames that open no stream, as a PING,
+    // do not start the time again
+    var left = most
+    if c.ownOpen + c.theirOpen > 0 then
+      let _ = k.quiet.exchange(None)
+    else
+      let from = k.quiet.value.get orelse now
+      let _ = k.quiet.exchange(Some(from))
+      left = most - (now - from)
+      if left <= 0.ms then
+        exit bad(ConnectionError(NoError,
+          "no stream for {most.inMs} ms"))
+    return timeout(left) { k.c.read(16384) }
+      on late => continue
 
 fn firstReading(k: Link): Reading needs Clock =
   let now = Clock.elapsed()
@@ -652,6 +663,9 @@ fn frame(k: Link, r: !Reading, f: Frame)
         let (n, x) = windowIn(c, k.role, s, by)
         v = x
         n)
+      // a peer that opens a window a few bytes
+      // at a time makes work and brings nothing
+      if by < 1024 then control(k, !r)
       verdict(k, !r, s, v)
       if s == 0 then nudgeAll(k) else nudgeStream(k, s)
     Continuation(_, _, _) =>
@@ -745,7 +759,9 @@ fn connectionOf(k: Link): H2 needs Async, Clock =
     while k.c.state() == Ready and k.core.value.ended is None
       if not takeTurn(k) then return
       defer { leaveWait(k, 0, true) }
-      step(k)
+      // a frame of which only a part came is
+      // left to the next who waits
+      timeout(50.ms) { step(k) } on late => return
   .end() => goodbye(k)
   .accept() =>
     let id = k.incoming.receive() orelse exit end

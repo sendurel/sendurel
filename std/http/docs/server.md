@@ -82,7 +82,8 @@ A client that starts with HTTP/2 on a connection without TLS is answered in HTTP
 - The request is as in HTTP/1.1: the method, the whole address from `:scheme`, `:authority` and `:path`, and the headers. `Host` is there, with the value of `:authority`. Several `cookie` fields are one `Cookie`.
 - The names of the answer's headers are written in small letters. The headers of one connection of HTTP/1.1 are left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`.
 - **A handler is canceled when the client resets its stream,** or the connection ends. So a client that opens streams and resets them at once gets no work done for answers that nobody reads. A stream counts against `second.streams` until its handler has ended.
-- The limits of `message` hold as they do for HTTP/1.1, with the same statuses. `bodyTime` is the time for a body. A connection without a stream for `headTime` is closed.
+- The limits of `message` hold as they do for HTTP/1.1, with the same statuses. `bodyTime` is the time for a body. A connection without a stream for `headTime` is closed, also when the client sends other frames meanwhile, as a `PING`.
+- **One connection may hold many bodies.** `serve` keeps the whole body of each request, so a connection holds up to `second.streams` times `message.body`: 800 MB with the numbers of the start, where a connection of HTTP/1.1 holds 8 MB. A server for clients that are not trusted sets one of the two lower.
 - `second` has the limits of the connection. They are on [HTTP/2](http2.md).
 
 A request that is not in the form of RFC 9113, section 8, resets its stream with `PROTOCOL_ERROR`, and the handler never sees it:
@@ -98,7 +99,7 @@ A request that is not in the form of RFC 9113, section 8, resets its stream with
 
 `CONNECT` is answered 501. A scheme other than `http` and `https` is answered 400, and so is a request without `:authority` and `host`.
 
-HTTP/2 over TLS, and the client, are not built.
+HTTP/2 over TLS is not built.
 
 ## The address of a request
 
