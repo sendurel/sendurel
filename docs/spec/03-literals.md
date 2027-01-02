@@ -246,26 +246,102 @@ A literal prefixed with a function name passes its fixed parts and its inserted 
 ```
 let q = sql"""
   select * from users
-  where id = {id}
+  where id = {id} and name = {name}
   """
-// q.text   = "select ... where id = $1"
-// q.params = [id]
+// q.text   = "... id = ? and name = ?"
+// q.values = [Integer(id), Text(name)]
 
 let page = html"<h1>{title}</h1>"
 let ask  = prompt"Summarize: {doc}"
 ```
 
+- The function decides how values are inserted: as query parameters, as escaped HTML, or as delimited sections of a prompt. Injection is ruled out by construction.
+- An unprefixed literal such as `"total: {n}"` is the plain case and uses `Show`.
+- A template takes no specifier: `sql"{n:04}"` is a compile error.
+
+**The values have a type.** A template function takes a `TemplateOf<V>` of core as its first parameter, and `V` is the type of its values.
+
 ```
-fn sql(t: Template): Query =
-  Query(
-    text:   t.parts.joinNumbered("$"),
-    params: t.values)
+// src/db/query.sndl
+pub data Value =
+  | Integer(Int)
+  | Text(Str)
+
+pub data Query =
+  (text: Str, values: List<Value>)
+
+pub fn sql(t: TemplateOf<Value>): Query =
+  Query(t.parts.join("?"), t.values)
 ```
 
-- The function decides how values are inserted: as query parameters, as escaped HTML, or as delimited sections of a prompt. Injection is ruled out by construction.
-- `t.parts` holds the fixed parts, one more than the values. `t.values` holds a `Shown` for each insertion: the text that the `Show` of the value writes.
-- An unprefixed literal such as `"total: {n}"` is the plain case and uses `Show`.
-- A template function can run at compile time to check the fixed parts, for example the SQL syntax.
+- `t.parts` holds the fixed parts, one more than the values. `t.values` holds one `V` for each insertion, in order.
+- `Template` is `TemplateOf<Shown>`: each value is the text that its `Show` writes. A function that only escapes or quotes takes it, and every type with `Show` is a value of it.
+
+**A conversion makes a value.** A given of the interface `TemplateValue<T, V>` of core says how a `T` becomes a `V`. The compiler looks for it at each insertion, as for any given.
+
+```
+// src/db/query.sndl
+given TemplateValue<Int, Value> =
+  .templateValue(x) => Integer(x)
+
+given TemplateValue<Str, Value> =
+  .templateValue(x) => Text(x)
+```
+
+```
+let id = 7
+sql"select {id}, {"ann"}"  // Integer, Text
+sql"select {Text("x")}"    // a Value, as is
+sql"select {2.5}"          // compile error
+```
+
+- A value whose type is `V` already is passed as it is.
+- A value of a type with no given is a compile error at its brace. The message names the type and the type that the function takes.
+- A number written out takes the type `V` when `V` can be written as that number. Otherwise it is an `Int` or a `Float`, as in a `let`.
+- The given stands with the interface or with one of its two types. So a library gives the conversions of its own value type, and a program adds one for a type of its own.
+- A given may need another: `given<T> TemplateValue<Option<T>, Value> needs TemplateValue<T, Value>` takes an `Option` of each type that is a value.
+
+**A generic template function** takes its values as they are. Its `V` is the type of the first value, and each other value has that type.
+
+```
+fn row<V>(t: TemplateOf<V>): List<V> =
+  t.values
+
+row"{1} and {2}"     // List<Int>
+row"{1} and {"x"}"   // compile error
+```
+
+**A check of the fixed parts.** `@checked(f)` on a template function names a function of the same module. The compiler runs it once for each literal, when the program is built, with the fixed parts of that literal.
+
+```
+// src/db/query.sndl
+@checked(sqlParts)
+pub fn sql(t: TemplateOf<Value>): Query =
+  Query(t.parts.join("?"), t.values)
+
+fn sqlParts(parts: List<Str>)
+    | wrong: Str =
+  for p in parts
+    if p.contains("?") then
+      exit wrong("write the value "
+        + "in braces, not `?`")
+```
+
+```
+sql"select * from t where id = ?"
+// compile error, at the literal:
+// `sql` refuses this template:
+// write the value in braces, not `?`
+```
+
+- The check takes a `List<Str>` and gives nothing. It may have exits, and it needs no effect. Anything else is a compile error at the mark.
+- An exit or a `bug` of the check is a compile error at the literal. The message names the template function and holds the text of the check: the value of an exit that is a `Str`, else the exit and its value, or the text of the bug.
+- The check sees the fixed parts only. It does not see the values or their types.
+- The check is compile-time code: it cannot call the system, and it has the limit of steps of a `comptime` block for each literal. Compile time has both rules.
+- The check may be private, and it may call any function of its package. It is not a part of the built program unless the program calls it too.
+- The check of a dependency runs in the build of the program that writes the literal.
+- `sndl check` does not run compile-time code, so it does not run the check. `sndl build`, `sndl run` and `sndl test` do.
+- A template function called with a `TemplateOf` that the program made itself is not checked: the check is of literals.
 
 ## Bytes
 
