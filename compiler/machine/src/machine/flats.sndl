@@ -1,0 +1,591 @@
+// compiler/machine/src/machine/flats.sndl
+// Longer records of numbers with no object. An array
+// holds the words of such a record (`longWords`) in
+// line, but a value of it is an object: an item that is
+// read is copied into a new one, and the words of one
+// that is stored go back out of it. Where a record is
+// only looked at, changed and stored, its numbers do
+// without the object:
+//
+//   $s1 = index(xs, i)          $s1 = indexLent(xs, i)
+//   let b = $s1                 $s2 = $s1.a
+//   $s2 = b.a              =>
+//   $s3 = add $s2, 1            $s3 = add $s2, 1
+//   $s4 = update b.a, $s3
+//   release b
+//   storeIn(xs, i, $s4)         flatPut "a" xs, i, $s3
+//
+// `indexLent` gives the place 8 before the words of the
+// item, as if that were the object. The fields that
+// anything reads later are read right after it, so
+// nothing can change or free the array in between, and
+// the place is never kept, counted or passed on.
+// `flatPut` stores the fields that it names. All of them,
+// or only those that change, when the record was read
+// from the same item and no line since then could have
+// written to it.
+//
+// The same goes for a record that is made from its
+// fields, for one that is taken apart by a `match`, for
+// the element of a `for` over an array, and for a
+// variable, which then has a slot for each of its fields
+// that is read. A record that any other line uses, such as
+// a call, is an object as before.
+//
+// It runs on the lines with their counts, after all
+// passes that place or move them.
+
+import sndl/form
+import sndl/form {
+  Arm, Atom, BindHow, CapKind, FBlock, FClass, FLine, FModule, FType, FUnit, FVar,
+  Place, SymKind, Val,
+}
+import sndl/passes
+
+/// The program with no objects for such records.
+pub fn flatItems(p: Prog): Prog =
+  var mods: List<FModule> = []
+  for (mi, m) in p.mods.indexed
+    // most modules name no such type
+    var long: Map<Int, PDecl> = [:]
+    for (n, e) in m.syms.indexed
+      if e.kind != SData then continue
+      let d = declNo(p, e)
+      if d >= 0 and longWords(p, p.decls[d]) > 0 then
+        long = long with [n: p.decls[d]]
+    if long.isEmpty then
+      mods .= push(m)
+      continue
+    var us: List<FUnit> = []
+    for u in m.units
+      us .= push(unitFlats(p, mi, long, u))
+    mods .= push(m with (units: us))
+  p with (mods: mods)
+
+/// Whether the body of a `for` reads the words of its
+/// element where they are in the array.
+pub fn startsFlat(u: FUnit, body: Int): Bool =
+  let b = form.blockOf(u, body).get orelse return false
+  match u.blocks[b].lines
+    [LBind(_, _, VOp("flat", _, _), _, _), ..] => true
+    _ => false
+
+// How a record came to be.
+data Came =
+  // an item of an array
+  | FromItem(xs: Atom, i: Atom)
+  // the element of a `for`, and the value that has the
+  // place of its words
+  | FromLoop(at: Int)
+  | FromCase(args: List<Atom>)
+  | FromOther(r: Int, name: Str, a: Atom)
+  // another name of a record
+  | Same(r: Int)
+  // what a variable has
+  | FromSlot(n: Int)
+
+// A record of the unit with its type, and the line that
+// makes it: the block and the place there.
+data Flat = (pd: PDecl, came: Came, b: Int, i: Int)
+
+data FlatCx = (p: Prog, mi: Int, u: FUnit, hosts: Map<Int, Str>,
+               long: Map<Int, PDecl>)
+
+// What the lines become: the records with no object, the
+// fields read for each from an object, an array or a
+// variable, by name, with the value they go to, and the
+// values that are bound there now and not where they
+// were. `vars` are the variables of such records, and
+// `parts` the slots of their fields in the order in which
+// the need for them was found.
+data FlatSt = (
+  recs: Map<Int, Flat>,
+  vars: Set<Int>,
+  reads: Map<Int, List<(Str, Int)>>,
+  moved: Set<Int>,
+  vals: List<FVar>,
+  slots: List<FVar>,
+  parts: List<(Int, Str, Int)>,
+)
+
+// The type of a value that is such a record.
+fn flatType(cx: FlatCx, v: Int): Option<PDecl> =
+  if v < 0 then None else flatVar(cx, cx.u.vals[v])
+
+fn flatVar(cx: FlatCx, v: FVar): Option<PDecl> =
+  if v.cls != CPtr then return None
+  let t = match v.ty
+    TBorrow(t) => t
+    t => t
+  match t
+    TNamed(s, _, _) => if cx.long.has(s) then Some(cx.long[s]) else None
+    _ => None
+
+// Whether an atom is an array of such records.
+fn flatArray(cx: FlatCx, a: Atom): Bool = arrayLong(cx.p, cx.mi, cx.u, a) > 0
+
+/// The words of an item of the array that an atom is,
+/// when it is a longer record of numbers, or 0.
+pub fn arrayLong(p: Prog, mi: Int, u: FUnit, a: Atom): Int =
+  match a
+    AVal(n) => longItem(p, mi, u.vals[n].ty)
+    ASym(sy) =>
+      match target(p, mi, sy)
+        TgGlobal(g) => longItem(p, p.unitMod[g], unitAt(p, g).result)
+        _ => 0
+    _ => 0
+
+// The array, the index and the item of a store.
+fn flatStore(cx: FlatCx, l: FLine): Option<(Atom, Atom, Int)> =
+  match l
+    LBind(_, _, VDot(g, name, args), xs, _) =>
+      if name != "store" and name != "storeIn" or args.size != 3
+          or not form.exitsEmpty(xs) then
+        return None
+      let m = hostMethod(hostKey(cx.p, cx.mi, cx.hosts, g), "store")
+      if m != "rtArrStore" or not flatArray(cx, args[0].a) then return None
+      match args[2].a
+        AVal(v) => Some((args[0].a, args[1].a, v))
+        _ => None
+    _ => None
+
+// How the value of a line is a record, if it may be one
+// with no object.
+fn cameFrom(cx: FlatCx, x: Val): Option<Came> =
+  match x
+    VDot(g, "index", args) =>
+      let m = hostMethod(hostKey(cx.p, cx.mi, cx.hosts, g), "index")
+      if m != "rtArrIndex" or args.size != 2
+          or not flatArray(cx, args[0].a) then
+        return None
+      Some(FromItem(args[0].a, args[1].a))
+    VMake(_, args) => Some(FromCase(args))
+    VUpdate(AVal(r), name, a) => Some(FromOther(r, name, a))
+    VAtom(AVal(r)) => Some(Same(r))
+    VLoad(n) => Some(FromSlot(n))
+    VTake(Place(n, [])) => Some(FromSlot(n))
+    _ => None
+
+fn unitFlats(p: Prog, mi: Int, long: Map<Int, PDecl>, u: FUnit): FUnit =
+  let cx = FlatCx(p, mi, u, hostGivens(p, mi, u), long)
+  var recs: Map<Int, Flat> = [:]
+  for (b, blk) in u.blocks.indexed
+    for (i, l) in blk.lines.indexed
+      match l
+        LBind(_, v, x, xs, _) =>
+          if flatType(cx, v) is Some(pd) and form.exitsEmpty(xs) then
+            if cameFrom(cx, x) is Some(c) then
+              recs = recs with [v: Flat(pd, c, b, i)]
+        LFor(_, src, _, _, _, _) =>
+          if form.isForBody(u, b + 1) and flatArray(cx, src) then
+            match u.blocks[b + 1].params
+              [q, ..] =>
+                if flatType(cx, q.val) is Some(pd) then
+                  recs = recs with [q.val: Flat(pd, FromLoop(-1), b + 1, -1)]
+              _ => ()
+        _ => ()
+  if recs.isEmpty then return u
+  let (left, vars) = onlyParts(cx, recs)
+  if left.isEmpty then return u
+  recs = left
+  var st = FlatSt(recs, vars, Map.empty, Set.empty, u.vals, u.slots, [])
+  for (v, r) in recs
+    if r.came is FromLoop(_) then
+      st.recs = st.recs with [v: r with (came: FromLoop(st.vals.size))]
+      st.vals .= push(u.vals[v])
+  // the fields that lines read, and then the stores
+  for blk in u.blocks
+    for l in blk.lines
+      match l
+        LBind(_, x, VField(AVal(r), name), _, _) =>
+          if x >= 0 and st.recs.has(r) then
+            let _ = flatField(cx, !st, r, name, x)
+        LSwitch(_, AVal(r), arms, _) =>
+          if st.recs.has(r) then
+            for (name, x) in caseParts(st.recs[r].pd, arms)
+              let _ = flatField(cx, !st, r, name, x)
+        LBind(_, _, VTake(Place(n, [PField(name)])), _, _) =>
+          if vars.has(n) then
+            let _ = partSlot(cx, !st, n, name)
+        _ => ()
+  var puts: Map<(Int, Int), List<(Str, Atom)>> = [:]
+  // the items that only such a store would read again
+  var idle: Set<Int> = Set.empty
+  for (b, blk) in u.blocks.indexed
+    for (i, l) in blk.lines.indexed
+      let (xs, ix, v) = flatStore(cx, l).get orelse continue
+      let f = st.recs.get(v) orelse continue
+      if sameItem(cx, st, b, i, xs, ix, v) is Some(w) then
+        puts = puts with [(b, i): w.0]
+        if w.1 >= 0 then idle .= add(w.1)
+        continue
+      var all: List<(Str, Atom)> = []
+      for g in f.pd.d.cases[0].fields
+        all .= push((g.name, flatField(cx, !st, v, g.name, -1)))
+      puts = puts with [(b, i): all]
+  // what goes into the variables
+  var done = 0
+  while done < st.parts.size
+    let (n, name, _) = st.parts[done]
+    done += 1
+    for blk in u.blocks
+      for l in blk.lines
+        if slotFill(l) is Some(w) then
+          if w.0 == n then
+            let _ = flatField(cx, !st, w.1, name, -1)
+  var blocks: List<FBlock> = []
+  for (b, blk) in u.blocks.indexed
+    var out: List<FLine> = []
+    if form.isForBody(u, b) and not blk.params.isEmpty
+        and st.recs.has(blk.params[0].val) then
+      if st.recs[blk.params[0].val].came is FromLoop(at) then
+        let pos = form.lineAt(blk.lines[0])
+        out .= push(LBind(BTemp, at,
+          VOp("flat", "", [AVal(blk.params[0].val)]), form.noExits(), pos))
+        out = out + readsFrom(st, blk.params[0].val, at, pos)
+    for (i, l) in blk.lines.indexed
+      let put = if puts.has((b, i)) then Some(puts[(b, i)]) else None
+      out = out + flatLine(cx, !st, l, put, idle)
+    blocks .= push(blk with (lines: out))
+  u with (blocks: blocks, vals: st.vals, slots: st.slots)
+
+// The slot and the value of a line that fills a whole
+// variable.
+fn slotFill(l: FLine): Option<(Int, Int)> =
+  match l
+    LSlot(n, AVal(v), _) => Some((n, v))
+    LStore(n, AVal(v), _) => Some((n, v))
+    LPut(Place(n, []), AVal(v), _) => Some((n, v))
+    _ => None
+
+// The slot of field `name` of variable `n`.
+fn partSlot(cx: FlatCx, st: !FlatSt, n: Int, name: Str): Int =
+  for (m, f, s) in st.parts
+    if m == n and f == name then return s
+  let s = st.slots.size
+  let pd = flatVar(cx, cx.u.slots[n]).get orelse return -1
+  st.slots .= push(FVar("{cx.u.slots[n].name}.{name}", TUnknown,
+    fieldCls(pd, name)))
+  st.parts .= push((n, name, s))
+  s
+
+fn fieldCls(pd: PDecl, name: Str): FClass =
+  for g in pd.d.cases[0].fields
+    if g.name == name then return g.cls
+  CWord
+
+// The variables that may be held by their fields: no
+// other function has them, and no call gets a place in
+// them.
+fn flatVars(cx: FlatCx): Set<Int> =
+  var out: Set<Int> = Set.empty
+  for (n, x) in cx.u.slots.indexed
+    if flatVar(cx, x) is Some(_) then out .= add(n)
+  for q in cx.u.params
+    if q.isSlot then out .= remove(q.n)
+  for c in cx.u.captures
+    if c.kind == CapSlot then out .= remove(c.inner)
+  if out.isEmpty then return out
+  let m = cx.p.mods[cx.mi]
+  for k in m.units
+    if k.parent != cx.u.n then continue
+    for c in k.captures
+      if c.kind == CapSlot then out .= remove(c.outer)
+  for blk in cx.u.blocks
+    for l in blk.lines
+      let whole = match l
+        LBind(_, v, VLoad(_), _, _) => v >= 0
+        LBind(_, v, VTake(Place(_, [])), _, _) => v >= 0
+        LBind(_, _, VTake(Place(_, [PField(_)])), _, _) => true
+        LPut(Place(_, [PField(_)]), _, _) => true
+        _ => slotFill(l) is Some(_)
+      if whole then continue
+      let (reads, fills) = passes.slotUses(m, l)
+      for n in reads + fills
+        out .= remove(n)
+  out
+
+// The records that are used only by their fields, or for
+// another of them, and the variables that have only such
+// records.
+fn onlyParts(cx: FlatCx, from: Map<Int, Flat>): (Map<Int, Flat>, Set<Int>) =
+  let m = cx.p.mods[cx.mi]
+  var recs = from
+  var vars = flatVars(cx)
+  // for a record, those that need an object when it does:
+  // what it is made of, and its other names, as the count
+  // of an object goes to the new name. Variable `n` is
+  // here as the number -1 - n
+  var bound: Map<Int, List<Int>> = [:]
+  var work: List<Int> = []
+  for (v, f) in from
+    match f.came
+      FromOther(r, _, _) =>
+        bound = bound with [v: (bound.get(v) orelse []).push(r)]
+      Same(r) =>
+        if not from.has(r) then work .= push(v)
+        bound = bound with [v: (bound.get(v) orelse []).push(r)]
+        bound = bound with [r: (bound.get(r) orelse []).push(v)]
+      FromSlot(n) =>
+        if not vars.has(n) then work .= push(v)
+        bound = bound with [v: (bound.get(v) orelse []).push(-1 - n)]
+        bound = bound with [-1 - n: (bound.get(-1 - n) orelse []).push(v)]
+      _ => ()
+  let never = neverArms(cx, from)
+  for blk in cx.u.blocks
+    for l in blk.lines
+      var part = match l
+        LBind(_, _, VField(AVal(r), _), _, _) => r
+        LBind(_, v, VUpdate(AVal(r), _, _), _, _) =>
+          if from.has(v) then r else -1
+        LBind(_, v, VAtom(AVal(r)), _, _) => if from.has(v) then r else -1
+        LHold(AVal(r), _) => r
+        LRelease(AVal(r), _) => r
+        LSwitch(_, AVal(r), arms, _) =>
+          if arms[0].pat is PCase(_, _) then r else -1
+        LFail(_, Some(AVal(r)), _) => if never.has(blk.label) then r else -1
+        _ => if flatStore(cx, l) is Some(w) then w.2 else -1
+      if slotFill(l) is Some((n, v)) then
+        if vars.has(n) then
+          part = v
+          bound = bound with [v: (bound.get(v) orelse []).push(-1 - n)]
+          bound = bound with [-1 - n: (bound.get(-1 - n) orelse []).push(v)]
+          if not from.has(v) then work .= push(-1 - n)
+      for x in passes.lineUses(m, l)
+        if x == part then part = -1
+        else if from.has(x) then work .= push(x)
+  while work.size > 0
+    let v = work.popLast() orelse break
+    if not recs.has(v) and not vars.has(-1 - v) then continue
+    recs .= remove(v)
+    vars .= remove(-1 - v)
+    work = work + (bound.get(v) orelse [])
+  (recs, vars)
+
+// The labels that only a second arm of a `match` on such
+// a record names. It has one case, so none goes there.
+fn neverArms(cx: FlatCx, recs: Map<Int, Flat>): Set<Int> =
+  var arms: Set<Int> = Set.empty
+  var named: Map<Int, Int> = [:]
+  for blk in cx.u.blocks
+    for l in blk.lines
+      match l
+        LJoin(_, _) => ()
+        _ =>
+          for k in form.lineLabels(l)
+            named = named with [k: (named.get(k) orelse 0) + 1]
+      match l
+        LSwitch(_, AVal(r), as, _) =>
+          if recs.has(r) then
+            for a in as[1..]
+              arms .= add(a.to.label)
+        _ => ()
+  var out: Set<Int> = Set.empty
+  for k in arms
+    if (named.get(k) orelse 0) == 1 then out .= add(k)
+  out
+
+// The fields that the first arm of a `match` binds.
+fn caseParts(pd: PDecl, arms: List<Arm>): List<(Str, Int)> =
+  var out: List<(Str, Int)> = []
+  match arms[0].pat
+    PCase(_, parts) =>
+      for (k, x) in parts.indexed
+        if x >= 0 then out .= push((pd.d.cases[0].fields[k].name, x))
+    _ => ()
+  out
+
+// The atom that field `name` of record `v` is. One that
+// has to be read is read into `x`, when no line did
+// before, or into a new value for -1.
+fn flatField(cx: FlatCx, st: !FlatSt, v: Int, name: Str, x: Int): Atom =
+  let f = st.recs[v]
+  match f.came
+    Same(r) => return flatField(cx, !st, r, name, x)
+    FromOther(r, n, a) =>
+      if n == name then return a
+      if st.recs.has(r) then return flatField(cx, !st, r, name, x)
+    FromCase(args) =>
+      for (k, g) in f.pd.d.cases[0].fields.indexed
+        if g.name == name then return args[k]
+    FromSlot(n) =>
+      let _ = partSlot(cx, !st, n, name)
+    _ => ()
+  let have = st.reads.get(v) orelse []
+  for (n, y) in have
+    if n == name then return AVal(y)
+  var to = x
+  if x >= 0 then st.moved .= add(x)
+  else
+    to = st.vals.size
+    st.vals .= push(FVar("", TUnknown, fieldCls(f.pd, name)))
+  st.reads = st.reads with [v: have.push((name, to))]
+  AVal(to)
+
+// The lines that read what is needed of record `v` from
+// the object or the place that value `from` is.
+fn readsFrom(st: FlatSt, v: Int, from: Int, at: form.Pos): List<FLine> =
+  (st.reads.get(v) orelse []).map(r =>
+    LBind(BTemp, r.1, VField(AVal(from), r.0), form.noExits(), at))
+
+// The fields that the store at line `i` of block `b`
+// changes, when its record was read from that same item
+// and no line since then could have written to it: with
+// them the value of the item, when nothing but the store
+// has to look at it, or -1.
+fn sameItem(cx: FlatCx, st: FlatSt, b: Int, i: Int, xs: Atom, ix: Atom,
+            v: Int): Option<(List<(Str, Atom)>, Int)> =
+  var puts: List<(Str, Atom)> = []
+  var at = v
+  loop
+    let f = st.recs.get(at) orelse return None
+    match f.came
+      Same(r) => at = r
+      FromOther(r, name, a) =>
+        // the last change of a field is the one
+        if not puts.any(w => w.0 == name) then puts .= push((name, a))
+        at = r
+      FromItem(ys, iy) =>
+        if f.b != b then return None
+        let ls = cx.u.blocks[b].lines
+        // the lines before the store that write nothing
+        var first = i
+        while first > 0 and writesNothing(cx, ls[first - 1])
+          first -= 1
+        if f.i < first or flatKey(cx, b, first, xs) != flatKey(cx, b, first, ys)
+            or flatKey(cx, b, first, ix) != flatKey(cx, b, first, iy) then
+          return None
+        // a bug of a line between them comes after that
+        // of the index
+        var k = f.i + 1
+        while k < i and neverFails(ls[k])
+          k += 1
+        let alone = k == i and not st.reads.has(at)
+        return Some((puts, if alone then at else -1))
+      _ => return None
+
+// Whether a line leaves every array as it is, and every
+// variable.
+fn writesNothing(cx: FlatCx, l: FLine): Bool =
+  if neverFails(l) then return true
+  match l
+    LBind(_, _, x, xs, _) =>
+      if not form.exitsEmpty(xs) then return false
+      match x
+        VArith(_, _, _) => true
+        VConv(_, _, _) => true
+        VCall(ASym(sy), _) => target(cx.p, cx.mi, sy) is TgHostGiven(_)
+        _ => cameFrom(cx, x) is Some(FromItem(_, _))
+    _ => false
+
+fn neverFails(l: FLine): Bool =
+  match l
+    LHold(_, _) => true
+    LRelease(_, _) => true
+    LBind(_, _, x, _, _) =>
+      match x
+        VAtom(_) => true
+        VCmp(_, _, _, _) => true
+        VLoad(_) => true
+        VField(_, _) => true
+        VMake(_, _) => true
+        VUpdate(_, _, _) => true
+        VOp(w, _, _) => w == "type" or w == "given"
+        _ => false
+    _ => false
+
+// A text that is equal for two atoms only when they are
+// the same value at the end of the lines of block `b`
+// from line `first` on, which change no variable.
+fn flatKey(cx: FlatCx, b: Int, first: Int, a: Atom): Str =
+  match a
+    AVal(n) =>
+      for l in cx.u.blocks[b].lines[first..]
+        match l
+          LBind(_, v, x, _, _) if v == n =>
+            return match x
+              VLoad(s) => "s{s}"
+              VAtom(y) => flatKey(cx, b, first, y)
+              VField(r, name) => "{flatKey(cx, b, first, r)}.{name}"
+              _ => "v{n}"
+          _ => ()
+      "v{n}"
+    ASym(n) => "m{n}"
+    ALit(l) => "{l.kind} {l.text}"
+    _ => "?"
+
+// What a line becomes. `put` has the fields that it
+// stores, when it is a store of such a record.
+fn flatLine(cx: FlatCx, st: !FlatSt, l: FLine, put: Option<List<(Str, Atom)>>,
+            idle: Set<Int>): List<FLine> =
+  let none = form.noExits()
+  if slotFill(l) is Some(w) then
+    if not st.vars.has(w.0) then return [l]
+    return fillParts(cx, !st, w.0, w.1, l is LSlot(_, _, _), form.lineAt(l))
+  match l
+    LPut(Place(n, [PField(name)]), a, at) =>
+      if not st.vars.has(n) then return [l]
+      for (m, f, s) in st.parts
+        if m == n and f == name then return [LStore(s, a, at)]
+      []
+    LHold(AVal(r), _) => if st.recs.has(r) then [] else [l]
+    LRelease(AVal(r), _) => if st.recs.has(r) then [] else [l]
+    LFail(msg, Some(AVal(r)), at) =>
+      if st.recs.has(r) then [LFail(msg, None, at)] else [l]
+    LSwitch(_, AVal(r), arms, at) =>
+      let f = st.recs.get(r) orelse return [l]
+      var out: List<FLine> = []
+      for (name, x) in caseParts(f.pd, arms)
+        if st.moved.has(x) then continue
+        let a = flatField(cx, !st, r, name, -1)
+        out .= push(LBind(BLet, x, VAtom(a), none, at))
+      out.push(LJump(arms[0].to.label, arms[0].to.vals, at))
+    LBind(how, v, x, xs, at) =>
+      if put is Some(ps) then
+        let (arr, ix, _) = flatStore(cx, l).get orelse return [l]
+        var out = [LBind(BDrop, -1, VOp("flatPut",
+          ps.map(w => w.0).join(","), [arr, ix] + ps.map(w => w.1)), xs, at)]
+        // `store` takes the array and gives it back
+        if x is VDot(_, "store", _) then
+          out .= push(if v >= 0 then LBind(how, v, VAtom(arr), xs, at)
+            else LRelease(arr, at))
+        return out
+      if st.recs.has(v) then
+        return match st.recs[v].came
+          FromItem(_, _) =>
+            if idle.has(v) and not st.reads.has(v) then []
+            else
+              match x
+                VDot(g, _, args) =>
+                  [LBind(how, v, VDot(g, "indexLent", args), xs, at)]
+                    + readsFrom(st, v, v, at)
+                _ => [l]
+          FromOther(r, _, _) => readsFrom(st, v, r, at)
+          FromSlot(n) =>
+            var out: List<FLine> = []
+            for (name, y) in st.reads.get(v) orelse []
+              out .= push(LBind(BTemp, y, VLoad(partSlot(cx, !st, n, name)), xs,
+                at))
+            out
+          _ => []
+      match x
+        VTake(Place(n, [PField(name)])) =>
+          if not st.vars.has(n) then return [l]
+          [LBind(how, v, VLoad(partSlot(cx, !st, n, name)), xs, at)]
+        VField(AVal(r), name) =>
+          if not st.recs.has(r) then return [l]
+          if v < 0 or st.moved.has(v) then return []
+          [LBind(how, v, VAtom(flatField(cx, !st, r, name, -1)), xs, at)]
+        _ => [l]
+    _ => [l]
+
+// The lines that put the fields of record `v` into the
+// slots of variable `n`, which are made here when `new`.
+fn fillParts(cx: FlatCx, st: !FlatSt, n: Int, v: Int, new: Bool, at: form.Pos)
+    : List<FLine> =
+  var out: List<FLine> = []
+  for (m, name, s) in st.parts
+    if m != n then continue
+    let a = flatField(cx, !st, v, name, -1)
+    out .= push(if new then LSlot(s, a, at) else LStore(s, a, at))
+  out

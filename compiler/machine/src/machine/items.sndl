@@ -44,10 +44,36 @@ pub fn plainItem(p: Prog, mi: Int, t: FType): Int =
       else plainWords(p, mi, its[0], typeClsOf(p, mi, its[0]))
     _ => 0
 
+/// The words of an item of an array of type `t`, when it
+/// is a longer record of numbers (`longWords`), or 0. An
+/// item of a list is such a record in its box. So is one
+/// of an array that code with no type for the items made
+/// of a list, and the header says which.
+pub fn longItem(p: Prog, mi: Int, t: FType): Int =
+  match itemDecl(p, mi, t)
+    Some(pd) => longWords(p, pd)
+    None => 0
+
+// The declaration of the items of an array of type `t`.
+fn itemDecl(p: Prog, mi: Int, t: FType): Option<PDecl> =
+  match t
+    TBorrow(x) => itemDecl(p, mi, x)
+    TInOut(x) => itemDecl(p, mi, x)
+    TNamed(sy, [it, ..], _) =>
+      let syms = p.mods[mi].syms
+      if sy < 0 or sy >= syms.size or syms[sy].name != "Array"
+          or syms[sy].pkg != "std/core" then
+        return None
+      declOfType(p, mi, it)
+    _ => None
+
 /// The same for a type of the program by its key, as a
-/// descriptor names it: one with no types of its own.
+/// descriptor names it: one with no types of its own. An
+/// array of a longer record is in line too.
 pub fn declWords(p: Prog, key: Str): Int =
   let n = p.declIx.get(key) orelse return 0
+  let long = longWords(p, p.decls[n])
+  if long > 0 then return long
   let d = p.decls[n].d
   let h = heldAs(d, d.cls)
   match d.cls
@@ -101,7 +127,8 @@ pub fn itemFresh(p: Prog, mi: Int, t: FType, c: FClass): Bool =
       match t
         // a part of a generic record is a word here, and
         // may be a number in the list
-        TNamed(_, _, _) => mayBeInLine(itemsCls(p, mi, t))
+        TNamed(_, _, _) =>
+          mayBeInLine(itemsCls(p, mi, t)) or longItem(p, mi, t) > 0
         _ => false
     _ => false
 
@@ -113,8 +140,14 @@ pub fn testInLine(s: S, out: !List<MItem>, r: Int) =
 // From a list in line in r11 and an index in rax to the
 // place 8 before the item, in r11.
 fn placeInLine(s: S, out: !List<MItem>, k: Int) =
-  if k == 3 then ins(s, !out, Imul, [reg(0), reg(0), imm(24)])
-  else ins(s, !out, Shl, [reg(0), imm(if k == 2 then 4 else 5)])
+  let by = match k
+    2 => 4
+    4 => 5
+    8 => 6
+    16 => 7
+    _ => 0
+  if by == 0 then ins(s, !out, Imul, [reg(0), reg(0), imm(8 * k)])
+  else ins(s, !out, Shl, [reg(0), imm(by)])
   ins(s, !out, Add, [reg(11), reg(0)])
   ins(s, !out, Add, [reg(11), imm(16)])
 
@@ -228,6 +261,89 @@ pub fn storePlain(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
   label(!out, done)
   true
 
+/// An item of an array or a slice that is a longer record
+/// of `k` numbers, read or stored by the function `name`:
+/// in place when the items are in line. A read gives a
+/// box of its own, but `rtArrIndexLent` the place 8
+/// before the words, for code that only reads its fields
+/// (reads.sndl). A store takes the words out of the box
+/// and drops it. Anything else calls the function.
+pub fn quickLong(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+                 name: Str, args: List<Atom>, k: Int) =
+  let ws = args.map(x => WSrc(prep(ux, !s, !out, !data, x), 0))
+  let bad = newLabel(!s)
+  let done = newLabel(!s)
+  loadSrc(ux, !s, !out, !data, ws[1].x, 0, 0)
+  loadSrc(ux, !s, !out, !data, ws[0].x, 0, 11)
+  arrayInLine(!s, !out, k, isLent(ux, args[0]), bad)
+  if name == "rtArrIndexLent" then ins(s, !out, Mov, [reg(0), reg(11)])
+  else if args.size == 2 then boxHere(s, !out, k)
+  else
+    loadSrc(ux, !s, !out, !data, ws[2].x, 0, 6)
+    ins(s, !out, Lea, [reg(7), mem(11, 8)])
+    ins(s, !out, Mov, [reg(2), imm(k)])
+    callSym(s, !out, rtName("rtUnboxTo"))
+    if name == "rtArrStore" then loadSrc(ux, !s, !out, !data, ws[0].x, 0, 0)
+  ins(s, !out, Jmp, [lbl(done)])
+  label(!out, bad)
+  passAndCall(ux, !s, !out, !data, ws, 0, sym(rtName(name)), false)
+  label(!out, done)
+
+/// Stores fields of an item of an array or a slice, a
+/// longer record of numbers: `args` are the array, the
+/// index and the value of each field (flats.sndl).
+pub fn flatPut(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+               names: List<Str>, args: List<Atom>) =
+  let ty = match args[0]
+    AVal(n) => form.typeAt(ux.u.vals[n].ty, ux.mi, Map.empty)
+    ASym(sy) =>
+      match target(ux.p, ux.mi, sy)
+        TgGlobal(g) =>
+          form.typeAt(unitAt(ux.p, g).result, ux.p.unitMod[g], Map.empty)
+        _ => return
+    _ => return
+  let pd = itemDecl(ux.p, ty.mi, ty.ty).get orelse return
+  let k = longWords(ux.p, pd)
+  let cs = pd.d.cases[0]
+  let xs = args.map(x => prep(ux, !s, !out, !data, x))
+  // the word of the item that each word goes to
+  var from: List<WSrc> = []
+  var to: List<Int> = []
+  for (j, name) in names.indexed
+    for (i, f) in cs.fields.indexed
+      if f.name != name then continue
+      let at = fieldAt(ux.p, pd, cs, i)
+      for w in 0..fieldWords(ux.p, pd, f)
+        from .= push(WSrc(xs[j + 2], w))
+        to .= push(at + w)
+  let bad = newLabel(!s)
+  let done = newLabel(!s)
+  loadSrc(ux, !s, !out, !data, xs[1], 0, 0)
+  loadSrc(ux, !s, !out, !data, xs[0], 0, 11)
+  arrayInLine(!s, !out, k, isLent(ux, args[0]), bad)
+  for (j, w) in from.indexed
+    loadSrc(ux, !s, !out, !data, w.x, w.w, 1)
+    ins(s, !out, Mov, [mem(11, 8 + 8 * to[j]), reg(1)])
+  ins(s, !out, Jmp, [lbl(done)])
+  label(!out, bad)
+  // a box, or no such item: the values wait in the frame
+  // for the place
+  let ta = newTemp(!s)
+  loadSrc(ux, !s, !out, !data, xs[0], 0, 0)
+  ins(s, !out, Mov, [tmp(ta), reg(0)])
+  let t0 = newTemps(!s, from.size)
+  for (j, w) in from.indexed
+    loadSrc(ux, !s, !out, !data, w.x, w.w, 1)
+    ins(s, !out, Mov, [tmp(t0 + j), reg(1)])
+  loadSrc(ux, !s, !out, !data, xs[1], 0, 6)
+  ins(s, !out, Lea, [reg(7), tmp(ta)])
+  ins(s, !out, Mov, [reg(2), imm(k)])
+  callSym(s, !out, rtName("rtArrPlaceIn"))
+  for j in 0..from.size
+    ins(s, !out, Mov, [reg(1), tmp(t0 + j)])
+    ins(s, !out, Mov, [mem(0, 8 * to[j]), reg(1)])
+  label(!out, done)
+
 /// Binds an item of a list or an array that is a record
 /// of numbers, held as its words, with no box between, or
 /// in a box of its own that is made here. False when the
@@ -339,7 +455,8 @@ pub fn allPlain(ux: Ux, args: List<Atom>): Int =
 /// list or an array that may be in line: with the place
 /// of that, the index, and whether it is an array. The
 /// code of a type variable stores such an item by the
-/// runtime, as does a record that is kept in its box.
+/// runtime, as does a record that is kept in its box, and
+/// a longer record of numbers in an array.
 pub fn boxedItem(ux: Ux, pl: Place): Option<(Place, Atom, Bool)> =
   var n = pl.path.size
   if n == 0 then return None
@@ -359,7 +476,10 @@ pub fn boxedItem(ux: Ux, pl: Place): Option<(Place, Atom, Bool)> =
       let it = form.typeAt(its[0], at.mi, at.vars)
       placeCls(ux.p, it)
     _ => return None
-  if c == CWord or asBox and mayBeInLine(c) then Some((list, i, arr)) else None
+  if c == CWord or asBox and mayBeInLine(c)
+      or longItem(ux.p, at.mi, at.ty) > 0 then
+    Some((list, i, arr))
+  else None
 
 /// Whether a call lends an item of an array as one word
 /// that may be a box made for the call: the frame has to

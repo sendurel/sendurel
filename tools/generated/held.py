@@ -55,6 +55,10 @@ LEAVES = [
     Kind('P2', 'P2(i, i + 1)', 'same(%s.a, %s.b - 1)', lambda i: i),
     Kind('P3', 'P3(i, i.toFloat, true)', 'same(%s.a, whole(%s.b))',
          lambda i: i),
+    Kind('P5', 'P5(i, i.toFloat, true, i.toF32, i + 1)',
+         'same(%s.a, %s.e - 1)', lambda i: i),
+    Kind('P9', 'P9(P2(i, 1), P3(i, 0.5, false), i.wrapU8, i, i, i)',
+         'same(%s.p.a, same(%s.q.a, %s.f))', lambda i: i),
     splat('F32x4', 'i.toF32', 4),
     splat('F32x8', 'i.toF32', 8),
     splat('F64x8', 'i.toFloat', 8),
@@ -65,6 +69,8 @@ HEAD = '''data Color = | Red | Blue
   derives Eq
 data P2 = (a: Int, b: Int)
 data P3 = (a: Int, b: Float, c: Bool)
+data P5 = (a: Int, b: Float, c: Bool, d: F32, e: Int)
+data P9 = (p: P2, q: P3, c: U8, d: Int, e: Int, f: Int)
 data Gen<T> = (x: T)
 data Far<T> = (g: Gen<T>)
 data Both<T> = (a: T, b: T)

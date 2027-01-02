@@ -59,6 +59,13 @@ A list of records of 2, 3 or 4 plain numbers, as `List<(Int, Float)>`, may have 
 
 An array of such records is in line too, with the same cases in its header. Code that knows the type, and code of a type variable whose descriptor says it, makes it so. An array of a tuple or of a generic record that only code of a type variable made has boxes, so code that reads or stores an item looks at the header here as well.
 
+An array has longer records in line as well: a record of one case with 5 to 16 numbers, the numbers of small records in it counted, and with no type parameter. The case of its header is the number of words and 6 more, from 11 to 22. A list holds such a record as an object, so each way from an array to a list makes one. So does a use of the item that needs an object, such as an argument of a call. Where the record is only looked at, changed and stored, the numbers go straight between the array and the registers, as with
+
+```sndl
+xs[i].count += 1
+xs[i] = xs[j] with (hit: true)
+```
+
 An array stays as it was made, because its slices read the same words. An item that is lent as one word, as `!a[i]` to a generic function, goes into a box for the call, and its words go back when the call ends, also by a bug or an exit.
 
 An `F32` in a word is its 32 bits, with zeros above them. Its arithmetic is that of single precision, with no step through a double.

@@ -432,6 +432,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-899 | `array_float_items.sndl` | The items of an array of `Float`, read and stored An item is read and stored the same in the array itself, through a borrow and through a slice, and an index out of range is a bug |
 | T-562 | `array_functions.sndl` | The functions of core on arrays and slices |
 | T-819 | `array_known_index.sndl` | An index written as a number, into an array whose type holds its size The item is read and stored the same, with or without a look at the size |
+| T-3526 | `array_long_records.sndl` | An array of records of five to sixteen numbers: items and fields are read, stored, lent and copied, also by generic code |
 | T-559 | `array_new.sndl` | A new array starts as zero, or as a fill `Array<T>(n)`, `Array<T>(n, fill: x)`, and a new array whose size is in its type |
 | T-3446 | `array_of_objects.sndl` | An array of texts, of records and of arrays: each item that is read or stored in a loop keeps its value |
 | T-561 | `array_places.sndl` | Writing the items of an array in place Through an in-out parameter, through a slice, and into an array inside an array |

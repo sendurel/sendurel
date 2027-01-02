@@ -804,6 +804,10 @@ and copied as nothing.
   stores the words of such an item in place, after a
   look at the header of the list. A record is kept in
   its box only for a use that needs one.
+- `flats.sndl` takes the objects away from longer
+  records of numbers, which an array has in line: for
+  an item that is read, changed and stored, the
+  element of a `for`, and a variable of such a record.
 - `cases.sndl` makes `==` one compare of two words,
   where the type derives its `Eq` and has no case
   with fields, or a case with none is written out.

@@ -122,7 +122,7 @@ native side is ARM64 under qemu.
 
 ## Kinds of values in lists, arrays and maps
 
-`held.py` tries 12 types, alone and in 11 forms: in
+`held.py` tries 14 types, alone and in 11 forms: in
 a tuple, a record of one field, a generic record, an
 `Option`, a case. Each of these kinds of values goes
 through 38 operations of lists, arrays and maps, such
@@ -259,6 +259,20 @@ fault in one of them hides the others. `--seed`,
 with what the model says. It leaves out programs that
 get too long, so it runs fewer than `--count`.
 
+## Arrays of longer records
+
+`longrecs.py` writes functions that read, change and
+store records of eight numbers, and fields of them, in
+arrays, slices, lists, variables and values. Some lines
+need an object for the record, and an index may be out
+of range.
+
+```sh
+python3 tools/generated/longrecs.py --count 400
+```
+
+It has the options of `objects.py`, but for `--shapes`.
+
 ## Local functions
 
 `localfns.py` writes functions inside functions, loops,
@@ -344,6 +358,8 @@ table leaves out nothing.
 - `vectors.py` tries operations on vectors.
 - `held.py` stores kinds of values in lists, arrays
   and maps.
+- `longrecs.py` runs code over arrays of records that
+  they have in line.
 - `threads.py` runs tasks on several threads.
 - `waits.py` holds many values over a wait.
 - `giveback.py` runs functions that give a value
