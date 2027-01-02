@@ -58,7 +58,7 @@ match tree
     join(l, popMin(right))
 ```
 
-**How `as` binds.** `as` takes the whole pattern on its left, up to a bar, and a name on its right. A part is named with parentheses.
+**How `as` binds.** `as` takes the whole pattern on its left, with all its alternatives, and a name on its right. In `Circle(n) | Square(n) as s` the name `s` stands for the value in both cases. A part is named with parentheses.
 
 ```
 match xs
