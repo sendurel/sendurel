@@ -1,0 +1,263 @@
+// std/http/src/http/files.sndl
+// Handlers that answer with the files of a
+// folder, or with files that are part of the
+// program: the type by the ending, `ETag`,
+// `Last-Modified`, and one range.
+
+import std/crypto { sha256 }
+import std/encoding.text { hex }
+import std/fs { FileKind, Fs, Path, join, readBytes, rooted }
+
+// a file to answer with
+data Found = (name: Str, content: Bytes, tag: Str,
+              modified: Option<Str>)
+
+/// A handler that answers with the files of a
+/// folder.
+///
+/// The path of a request names the file, from
+/// `dir`. Nothing outside `dir` is read: the
+/// files are read through `fs.rooted(dir)`, so
+/// no `..` and no link leads out. A part that
+/// starts with a dot, or that holds a `/`, a
+/// `\` or a zero byte after decoding, is 404. A
+/// folder gives its `index`, and there is no
+/// listing. Only `GET` and `HEAD` are answered.
+///
+/// An answer has `Content-Type` by the ending,
+/// an `ETag` from the size and the time of the
+/// file, and `Last-Modified`. `If-None-Match`
+/// and `If-Modified-Since` give 304. One range
+/// of `Range` gives 206.
+///
+/// @param(dir) The folder.
+/// @param(index) The file that a folder gives.
+/// @param(maxAge) How long a cache may keep an
+///   answer, for `Cache-Control`.
+/// @returns The handler.
+pub fn files(dir: Path, index: Str = "index.html",
+             maxAge: Option<Duration> = None)
+    : (keep (Request -> Response
+      | refuse: Response
+      needs Fs)) =
+  req =>
+    let parts = wanted(req)
+    let found = onDisk(dir, parts, index)
+      orelse exit refuse(response(404))
+    fileAnswer(req, found, maxAge)
+
+/// A handler that answers with files that are
+/// part of the program, as `embedDir` gives
+/// them.
+///
+/// It answers as `files` does. The `ETag` is
+/// from a hash of the content, and there is no
+/// `Last-Modified`.
+///
+/// @param(content) The files by their paths.
+/// @param(index) The file that a folder gives.
+/// @param(maxAge) How long a cache may keep an
+///   answer, for `Cache-Control`.
+/// @returns The handler.
+pub fn embedded(content: Map<Str, Bytes>,
+                index: Str = "index.html",
+                maxAge: Option<Duration> = None)
+    : (keep (Request -> Response
+      | refuse: Response)) =
+  let tags = tagsOf(content)
+  req =>
+    let parts = wanted(req)
+    let found = inProgram(content, tags, parts, index)
+      orelse exit refuse(response(404))
+    fileAnswer(req, found, maxAge)
+
+// a tag for each file, from its content
+fn tagsOf(content: Map<Str, Bytes>): Map<Str, Str> =
+  var tags: Map<Str, Str> = [:]
+  for (name, bytes) in content.entries
+    tags = tags with [name: "\"{hex(sha256(bytes))[..16]}\""]
+  tags
+
+// The parts of the path that a request names,
+// when each may be the name of a file.
+fn wanted(req: Request): List<Str> | refuse: Response =
+  if req.method != Get and req.method != Head then
+    exit refuse(Response(405,
+      Headers([("Allow", "GET, HEAD")]), b""))
+  let parts = req.path
+    on bad(_) => exit refuse(response(404))
+  for (i, p) in parts.indexed
+    // the empty last part names the folder
+    if p == "" and i == parts.size - 1 then continue
+    if p == "" or p.startsWith(".") or p.contains("/")
+        or p.contains("\\") or p.contains("\0") then
+      exit refuse(response(404))
+  parts
+
+fn onDisk(dir: Path, parts: List<Str>, index: Str): Found
+    | none
+    needs Fs =
+  with Fs = rooted(dir)
+  var at = dir
+  for p in parts
+    if p != "" then at = at.join(p)
+  var about = Fs.info(at) orelse exit none
+  if about.kind is Directory then
+    at = at.join(index)
+    about = Fs.info(at) orelse exit none
+  if not (about.kind is Regular) then exit none
+  let content = readBytes(at) orelse exit none
+  let ms = about.modified.unixMs
+  Found(at.name, content,
+    "\"{hex(about.size)}-{hex(ms)}\"",
+    Some(httpDate(about.modified)))
+
+fn inProgram(content: Map<Str, Bytes>,
+             tags: Map<Str, Str>, parts: List<Str>,
+             index: Str): Found | none =
+  let named = parts.filter(p => p != "")
+  let key = named.join("/")
+  let folder = if key == "" then index
+    else "{key}/{index}"
+  let asked = parts.isEmpty
+    or parts[parts.size - 1] == ""
+  let name = if not asked and content.has(key)
+    then key else folder
+  Found(name, content.get(name), tags.get(name), None)
+
+// The answer with a file: 304 when the client
+// has it, 206 for a range, else the whole.
+fn fileAnswer(req: Request, f: Found,
+              maxAge: Option<Duration>): Response =
+  var items = [("ETag", f.tag), ("Accept-Ranges", "bytes"),
+    ("X-Content-Type-Options", "nosniff")]
+  if f.modified is Some(m) then
+    items .= push(("Last-Modified", m))
+  if maxAge is Some(age) then
+    items .= push(("Cache-Control",
+      "max-age={larger(age.inMs / 1000, 0)}"))
+  if clientHas(req, f) then
+    return Response(304, Headers(items), b"")
+  items .= push(("Content-Type", contentType(f.name)))
+  let size = f.content.size
+  let range = rangeOf(req, f, size)
+  match range
+    Whole => Response(200, Headers(items), f.content)
+    Outside =>
+      items .= push(("Content-Range", "bytes */{size}"))
+      Response(416, Headers(items), b"")
+    Part(from, to) =>
+      items .= push(("Content-Range",
+        "bytes {from}-{to - 1}/{size}"))
+      Response(206, Headers(items), f.content[from..to])
+
+// whether the client has this content already
+fn clientHas(req: Request, f: Found): Bool =
+  let tags = req.headers.all("If-None-Match")
+  if not tags.isEmpty then
+    for line in tags
+      for t in line.split(",")
+        let tag = t.trim
+        if tag == "*" or sameTag(tag, f.tag) then
+          return true
+    return false
+  // the time is compared as a text: a client
+  // sends back what it was given
+  let since = req.headers.get("If-Modified-Since")
+    orelse return false
+  f.modified is Some(m) and m == since
+
+// two tags name the same content, weak or not
+fn sameTag(a: Str, b: Str): Bool =
+  let x = if a.startsWith("W/") then a[2..] else a
+  let y = if b.startsWith("W/") then b[2..] else b
+  x == y
+
+data Range =
+  | Whole
+  | Outside
+  | Part(from: Int, to: Int)
+
+// What `Range` of a request asks for. Other
+// units, several ranges and what cannot be read
+// give the whole file, as RFC 9110 allows.
+fn rangeOf(req: Request, f: Found, size: Int): Range =
+  if req.method != Get then return Whole
+  let text = req.headers.get("Range") orelse return Whole
+  if toOption { req.headers.get("If-Range") } is Some(c) then
+    // only the very same content is cut
+    if c != f.tag
+        and not (f.modified is Some(m) and m == c) then
+      return Whole
+  if not text.startsWith("bytes=") then return Whole
+  let spec = text[6..].trim
+  if spec.contains(",") then return Whole
+  let (a, b) = spec.splitOnce("-") on none => return Whole
+  if a.trim == "" then
+    // the last bytes
+    let n = digits(b.trim) orelse return Whole
+    if n == 0 then return Outside
+    return Part(larger(size - n, 0), size)
+  let from = digits(a.trim) orelse return Whole
+  if from >= size then return Outside
+  if b.trim == "" then return Part(from, size)
+  let to = digits(b.trim) orelse return Whole
+  if to < from then return Whole
+  Part(from, smaller(to + 1, size))
+
+// a number of at most 15 digits
+fn digits(text: Str): Int | none =
+  if text == "" or text.byteSize > 15
+      or not allOf(text.bytes, isDigitByte) then
+    exit none
+  parseInt(text) orelse exit none
+
+/// The value of `Content-Type` for the name of
+/// a file, by its ending. Texts are UTF-8. An
+/// ending that is not known is
+/// `application/octet-stream`.
+///
+/// @param(name) The name or the path.
+/// @returns The type.
+pub fn contentType(name: Str): Str =
+  let parts = name.lower.split(".")
+  if parts.size < 2 then return "application/octet-stream"
+  let ending = parts[parts.size - 1]
+  for (e, type) in types
+    if e == ending then return type
+  "application/octet-stream"
+
+let types = [
+  ("html", "text/html; charset=utf-8"),
+  ("htm", "text/html; charset=utf-8"),
+  ("css", "text/css; charset=utf-8"),
+  ("js", "text/javascript; charset=utf-8"),
+  ("mjs", "text/javascript; charset=utf-8"),
+  ("json", "application/json"),
+  ("map", "application/json"),
+  ("txt", "text/plain; charset=utf-8"),
+  ("md", "text/markdown; charset=utf-8"),
+  ("csv", "text/csv; charset=utf-8"),
+  ("xml", "application/xml"),
+  ("svg", "image/svg+xml"),
+  ("png", "image/png"),
+  ("jpg", "image/jpeg"),
+  ("jpeg", "image/jpeg"),
+  ("gif", "image/gif"),
+  ("webp", "image/webp"),
+  ("avif", "image/avif"),
+  ("ico", "image/x-icon"),
+  ("woff", "font/woff"),
+  ("woff2", "font/woff2"),
+  ("ttf", "font/ttf"),
+  ("otf", "font/otf"),
+  ("wasm", "application/wasm"),
+  ("pdf", "application/pdf"),
+  ("zip", "application/zip"),
+  ("gz", "application/gzip"),
+  ("mp3", "audio/mpeg"),
+  ("ogg", "audio/ogg"),
+  ("wav", "audio/wav"),
+  ("mp4", "video/mp4"),
+  ("webm", "video/webm"),
+  ("webmanifest", "application/manifest+json")]
