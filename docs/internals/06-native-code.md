@@ -216,8 +216,8 @@ Each round of a `loop`, a `while` and a `for` over a range or a generator compar
 The runtime is Sendurel source, lowered with the program. A call of the runtime is a call of one of its functions.
 
 - It stands on the C library, and calls it through `extern "C"` declarations.
-- The routines that must be machine code are written by the machine level and named `sndl_...`: the entry, `sndl_find`, `sndl_bug`, `sndl_try`, the switches of stacks, and `sndl_perform`.
-- The other routines in machine code are functions in assembly of the runtime itself: the hashes, the checksums, AES-GCM and the loops of `std/math` over floats. Their texts are in the `_x64` and `_arm64` files of `compiler/runtime`.
+- The routines that must be machine code are named `sndl_...`. The machine level writes those that hold marks for the walk of a bug or switch stacks: the entry, `sndl_bug`, `sndl_try`, the switches of stacks, and `sndl_perform`.
+- The other routines in machine code are functions in assembly of the runtime itself: the routines of counts and of blocks, `sndl_find`, small routines of exits and continuations, the hashes, the checksums, AES-GCM and the loops of `std/math` over floats. Their texts are in the `_x64` and `_arm64` files of `compiler/runtime`.
 - No runtime function calls program code.
 
 ## The marks of the program
