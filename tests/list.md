@@ -736,6 +736,7 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 | T-2104 | `passed_on_names/` | A module passes on public names of an inner module |
 | T-3453 | `prelude_all/` | The prelude "all" brings every public name of a module |
 | T-1512 | `same_named_interfaces/` | Interfaces of one name from two modules are two interfaces |
+| T-3489 | `same_named_types/` | Types and effects of one name in two modules stay apart |
 | T-1909 | `version_files/` | A default, with its versions in files under @file:when |
 | T-1279 | `which_name/` | Which of several functions of one name a call takes, over a package and a library |
 
