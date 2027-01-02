@@ -104,6 +104,16 @@ fn notes(): List<Route<>> = [
 
 A route is plain data, and a table is a list. `http.serve(l, http.router(notes()))` serves it.
 
+The brackets of `Route` hold what the handlers need. `Route<>` is for handlers that need nothing. A handler that needs an effect gives a `Route<needs Db>`:
+
+```
+fn front(req: Request): Response needs Db =
+  ok("{visits()} visits")
+
+fn pages(): List<Route<needs Db>> = [
+  get("/", front)]
+```
+
 ```
 pub fn route<..E>(m: Method, pattern: Str,
     handler: keep (Request -> Response
