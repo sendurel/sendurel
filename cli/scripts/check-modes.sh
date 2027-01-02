@@ -16,7 +16,8 @@
 #    left out there with its argument, and a value
 #    is still given back. Each use is a warning,
 #    which `warn.debugPrint = false` turns off. A
-#    dependency that uses it needs no `allow`.
+#    dependency that uses it needs `allow` for
+#    `Console`.
 # SNDL=path names the tool (default
 # out/p9/sndl). Run from the root.
 S=$(realpath "${SNDL:-out/p9/sndl}")
@@ -113,8 +114,12 @@ fn main() =
   print(lib.twice(n))
 P
 cd "$tmp/d" || exit 1
+expect "debugPrint: in a dependency it counts as Console" 1 \
+  "$("$S" build 2>&1 | grep -c 'allow = \["Console"\] \[X17\]')"
+sed -i 's|path = "../lib" }|path = "../lib", allow = ["Console"] }|' \
+  package.toml
 "$S" build > "$tmp/d.out" 2>&1
-expect "debugPrint: a dependency needs no allow" 0 "$?"
+expect "debugPrint: the dependency builds with the allow" 0 "$?"
 expect "debugPrint: each use is a warning" 2 \
   "$(grep -c 'main.sndl.*\[W05\]' "$tmp/d.out")"
 expect "debugPrint: a release build prints no line of it" 6 \
