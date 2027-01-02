@@ -23,6 +23,7 @@ let crc = comptime { buildTable() }
 - Compile-time code leaves no effect over: it cannot need `Fs`, `Clock`, `Random` or any other provider. A handler or a `var` inside it is fine. So a dependency cannot reach the network or read files outside its own package during a build.
 - Compile-time code cannot call the system. The interpreter that runs it has no system calls and no foreign calls, and a block that reaches one is a compile error that names the call. So a provider of the host installed inside a block, as `with Fs = hostFs` or `with Random = systemSeeded()`, is refused when the block uses it, and `memoryFs` and `seeded(42)` are fine.
 - An exit or a `bug` that leaves a `comptime` block or a `derive` is a compile error, and the message shows the exit and its value, or the bug and its trace.
+- So an exit inside a `comptime` block is not an exit of the function around it: `comptime { regex(r"\d+") }` stands in a function that declares no exit.
 - Trailing blocks and handlers cover what embedded DSLs usually need, which is why syntax macros are left out.
 
 ## How a `derive` runs

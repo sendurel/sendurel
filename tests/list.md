@@ -1118,6 +1118,7 @@ Each breaks one rule, which its text names.
 | T-2703 | `comptime_exit.sndl` | An exit that leaves a `comptime` block |
 | T-2704 | `comptime_limit.sndl` | A `comptime` block that never ends |
 | T-2705 | `comptime_parts.sndl` | A value of more parts than `@limit(parts:)` allows |
+| T-3436 | `comptime_pattern.sndl` | A pattern with a mistake, read at compile time: as a module value, and inside a function that has no exit |
 | T-2706 | `comptime_random.sndl` | A `comptime` block that draws a random number |
 | T-2710 | `comptime_refinement.sndl` | Constants of a refinement, computed or not, that do not fit, and one with no value |
 | T-2712 | `comptime_shape_two.sndl` | A `comptime` block that reads the shape of two types, or of a type that is not there |
