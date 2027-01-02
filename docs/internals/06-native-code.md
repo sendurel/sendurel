@@ -213,6 +213,16 @@ Under `threadPool` a started task stays on its thread, so a thread that started 
 - A loop that spends nearly all its time in such marked code is seldom seen outside it, so it gives way late or never.
 - Linux on x64 has the turns. The other targets have the check for an interrupt only.
 
+## Messages between two threads
+
+A task that gets a message from another thread is made ready on its own thread.
+
+- Only a thread that sleeps is woken. One that is awake looks at its ready tasks before it sleeps.
+- The call of the system that wakes a thread comes after the lock of the schedulers is given back, so no other thread waits for it.
+- A thread that was woken by another looks for its next task for about 30 microseconds before it sleeps again. When none came, it sleeps at once the next time. So two tasks of two threads that ask and answer in turn don't sleep at each message, and a thread with nothing to do uses no processor.
+
+One lock guards the schedulers and the channels of all threads. Tasks that only pass messages are fastest on one thread.
+
 ## The runtime
 
 The runtime is Sendurel source, lowered with the program. A call of the runtime is a call of one of its functions.
