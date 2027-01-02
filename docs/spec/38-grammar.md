@@ -247,8 +247,8 @@ exit    = "|" name [":" type]
 needs   = "needs" need {"," need}
 need    = type | ".." Cap
 tparams = "<" list(tparam) ">"
-tparam  = ["unique" | "pinned"] Cap
-          [".." Cap]
+tparam  = ["unique" | "resource" | "pinned"]
+          Cap [".." Cap]
         | "const" Cap ":" type
         | ".." Cap
 ```
