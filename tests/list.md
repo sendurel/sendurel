@@ -60,8 +60,8 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1129 | `names_as_text.sndl` | The name of a function, and the place of a call in a test |
 | T-624 | `pack_calls.sndl` | A pack of types over functions of any number of parameters, with exits and effects |
 | T-1244 | `package_position.sndl` | What `package` tells about a function and a test |
-| T-3449 | `quoted_code.sndl` | Quoted code: a parameter of the type `Code<F>` takes a lambda with its source, and the function still runs |
-| T-3461 | `quoted_package.sndl` | `package.quoted(passedTo: f)` lists the quoted code that a package gives to a function, at compile time, so that one test reads every piece |
+| T-3500 | `quoted_code.sndl` | Quoted code: a parameter of the type `Code<F>` takes a lambda with its source, and the function still runs |
+| T-3511 | `quoted_package.sndl` | `package.quoted(passedTo: f)` lists the quoted code that a package gives to a function, at compile time, so that one test reads every piece |
 | T-122 | `quoted_rules.sndl` | A rule that rewrites a quoted expression |
 | T-480 | `refinement_constants.sndl` | Computed constants of a refinement, checked when compiling |
 | T-460 | `shape_block.sndl` | `shape<T>` in a comptime block, on its own and in a table |
@@ -627,7 +627,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-695 | `fixtures.sndl` | A fixture is made for each test that uses it, after the fixtures it uses itself, and once for a test |
 | T-697 | `fixtures_kept.sndl` | A fixture kept for a module or for the run is made once, by the first test that uses it, and sees only the fixtures that it uses itself |
 | T-773 | `fixtures_owned.sndl` | A fixture whose provider owns a resource closes it: `per: Test` at the end of each test, also of one that fails, skips or leaves; a kept one after the last test. What is kept closes after this file's tests, so tests/lang/data/testing/kept_owned looks at that |
-| T-3456 | `matrix.sndl` | `@matrix` runs a test for every combination of its lists, `@unless` leaves some out, and a fixture takes `exclusive: true` |
+| T-3506 | `matrix.sndl` | `@matrix` runs a test for every combination of its lists, `@unless` leaves some out, and a fixture takes `exclusive: true` |
 
 ### `types`
 
@@ -1237,7 +1237,7 @@ Each breaks one rule, which its text names.
 | T-1181 | `function_name_capital.sndl` | A function whose name starts with a capital |
 | T-350 | `function_named_like_op.sndl` | A function for a borrowed list named like an operation of `Seq` |
 | T-727 | `function_no_parentheses.sndl` | A function with no parentheses |
-| T-3454 | `function_type_argument.sndl` | A function type with no `keep` fills a type variable of `Code` only |
+| T-3504 | `function_type_argument.sndl` | A function type with no `keep` fills a type variable of `Code` only |
 | T-1182 | `functions_later_parameter.sndl` | Two functions of one name differ in the second parameter only |
 | T-1183 | `generic_calls_one_type.sndl` | Generic code calls a function declared for one type |
 | T-1326 | `given_clause_twice.sndl` | Two clauses for one operation in a given |
@@ -1339,10 +1339,10 @@ Each breaks one rule, which its text names.
 | T-228 | `match_missing_case.sndl` | A `match` that misses a case |
 | T-3481 | `match_only_reads.sndl` | `match x` takes what its pattern names, also where `x` is a name of a `use`: an arm that only reads matches `&x` |
 | T-1626 | `match_takes_half.sndl` | An arm that takes one resource of a pattern takes them all, also where the value has a name of a `use` |
-| T-3459 | `matrix_no_list.sndl` | A parameter that `@matrix` gives no list |
-| T-3458 | `matrix_no_parameter.sndl` | A list of `@matrix` that names no parameter |
-| T-3457 | `matrix_unless_alone.sndl` | `@unless` on a test with no `@matrix` |
-| T-3460 | `matrix_wrong_type.sndl` | A list of `@matrix` of another type than its parameter |
+| T-3509 | `matrix_no_list.sndl` | A parameter that `@matrix` gives no list |
+| T-3508 | `matrix_no_parameter.sndl` | A list of `@matrix` that names no parameter |
+| T-3507 | `matrix_unless_alone.sndl` | `@unless` on a test with no `@matrix` |
+| T-3510 | `matrix_wrong_type.sndl` | A list of `@matrix` of another type than its parameter |
 | T-637 | `member_need_missing.sndl` | A clause cannot show a value of the member's own type variable without a need |
 | T-235 | `minus_power.sndl` | A unary minus directly on the base of `**` |
 | T-246 | `missing_provider.sndl` | A `main` that calls code whose effect has no provider |
@@ -1450,11 +1450,11 @@ Each breaks one rule, which its text names.
 | T-1204 | `ptr_plus.sndl` | There are no operators on a `Ptr` |
 | T-1205 | `pub_given.sndl` | A given is always public |
 | T-815 | `pull_in_search.sndl` | A generator given to `pull` and held across a `choose` |
-| T-3451 | `quoted_code_field.sndl` | Quoted code is not the type of a field |
-| T-3452 | `quoted_code_result.sndl` | Quoted code is not the type of a result |
-| T-3455 | `quoted_code_stored.sndl` | Quoted code is not stored |
-| T-3450 | `quoted_code_value.sndl` | Quoted code is written where it is given |
-| T-3462 | `quoted_package_run_time.sndl` | `package.quoted` outside a `comptime` block |
+| T-3502 | `quoted_code_field.sndl` | Quoted code is not the type of a field |
+| T-3503 | `quoted_code_result.sndl` | Quoted code is not the type of a result |
+| T-3505 | `quoted_code_stored.sndl` | Quoted code is not stored |
+| T-3501 | `quoted_code_value.sndl` | Quoted code is written where it is given |
+| T-3512 | `quoted_package_run_time.sndl` | `package.quoted` outside a `comptime` block |
 | T-793 | `race_changes_var.sndl` | A branch of `race` changes a `var` from outside |
 | T-830 | `race_two_branches_object.sndl` | Two branches of `race` use one object that keeps state |
 | T-1206 | `range_assigned.sndl` | A range is no index to store at |
