@@ -71,7 +71,7 @@ let letter = comptime {
 ## Options
 
 ```
-pub data Options =
+pub open data Options =
   (escaping: Escaping,
    includes: Map<Str, Str>,
    filters: Map<Str, Filter>)
@@ -217,7 +217,7 @@ A template is part of the program. One from a stranger can run no code and read 
 ## Mistakes
 
 ```
-pub data TemplateError =
+pub open data TemplateError =
   (message: Str, file: Str,
    line: Int, column: Int)
 ```
