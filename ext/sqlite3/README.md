@@ -188,6 +188,82 @@ let name = s.text(0) on db(e) =>
 
 A database may keep its texts in UTF-16. They come as UTF-8 all the same, from `text`, `value` and `bytes`.
 
+## A statement with its values in braces
+
+```
+pub data Sql =
+  (text: Str, values: List<Value>)
+
+pub fn sql(t: TemplateOf<Value>): Sql
+
+pub fn runSql(db: &Database, q: Sql): Int
+    | db: SqliteError needs Async
+pub fn querySql(db: &Database, q: Sql)
+    : List<List<Value>>
+    | db: SqliteError needs Async
+pub fn prepareSql(db: &Database, q: Sql)
+    : Statement
+    | db: SqliteError needs Async
+```
+
+`sql"..."` is a statement whose values stand in braces. Each value is bound, and the text gets a `?` in its place.
+
+```
+let least = 10
+let name = "ann"
+let rows = db.querySql(sql"""
+  select id from users
+  where age > {least} and name = {name}
+  """)
+// the text: ... age > ? and name = ?
+// the values: Integer(10), Text("ann")
+```
+
+- `runSql`, `querySql` and `prepareSql` do what `run`, `query` and `prepare` do. `prepareSql` gives the statement with its values bound.
+- `q.text` and `q.values` are there for a program that keeps a statement or writes it to a log.
+
+**A value is bound by its type.**
+
+| The value | Is bound as |
+| --- | --- |
+| An `Int` | `Integer` |
+| A `Float` | `Real` |
+| A `Str` | `Text` |
+| `Bytes` | `Blob` |
+| A `Bool` | `Integer`, 1 or 0 |
+| An `Option` of one of these | The value, and `Null` for `None` |
+| A `Value` | Itself |
+
+- A value of another type is a compile error at its brace. An `I32`, a `Decimal` or a date is converted in the braces, as `{n.toInt}`, or bound by hand as a `Value`.
+- A program makes a type of its own a value with a given of `TemplateValue<T, Value>`. [Templates](../../docs/spec/03-literals.md#templates) has the rule.
+
+**The compiler checks the fixed text** of each `sql"..."` when the program is built. The check does not read SQL. It refuses what makes a value go astray:
+
+| Refused | As in |
+| --- | --- |
+| A value inside quotes | `name = '{x}'` |
+| A value inside a comment | `-- {x}` |
+| A name or a digit right after a value | `{x}0` |
+| A `?` | `id = ?` |
+| A parameter with a name | `id = :id`, `@id`, `$id` |
+| More than one statement | `select 1; select 2` |
+| No statement | An empty text, or a comment only |
+| Quotes or a `/*` comment that do not end | `name = 'ann` |
+
+```
+sql"select * from t where name = '{n}'"
+// compile error, at the literal:
+// `sql` refuses this template: a value
+// stands inside quotes, where SQLite
+// reads it as text and binds nothing:
+// write the value alone, as `name = {x}`
+```
+
+- A mistake in the SQL itself, as a wrong word or an unknown table, is still the exit `db` when the statement is made ready.
+- A `;` inside the text counts as the end of a statement. So `create trigger`, which holds statements, is written with `run` or `script`.
+- A text quoted as `'...'`, a name quoted as `"..."`, `` `...` `` or `[...]`, and a comment are passed over, so a `?` inside them is fine.
+- A name of a table or a column is not a value. A statement whose text the program builds goes through `run`, `query` and `prepare`, with the values beside it.
+
 ## A transaction
 
 ```
@@ -268,9 +344,15 @@ Every failure is the exit `db` with a `SqliteError`.
 
 - A query builder, queries with types, a pool of connections, and an interface for databases in general.
 - Savepoints, functions of SQL written in Sendurel, blobs read in pieces, backups.
-- A template `sql"..."`: a template gives each value as its text, so a number could only be bound as a text.
 
 ## Checks
+
+`scripts/check-refused.sh` builds a program with three `sql"..."` that the check must refuse, and looks for the three messages. It needs no library of SQLite.
+
+```
+SNDL=out/ci/sndl \
+  sh ext/sqlite3/scripts/check-refused.sh
+```
 
 `scripts/compare.py` tries the package against the module `sqlite3` of Python on the same files. It is not a part of the suite.
 
