@@ -6,7 +6,7 @@
 // first, 40 whether it is closed, 48 and 56 the
 // first and last node of the receivers that wait,
 // 64 and 72 of the senders, 80 whether an item is
-// an object.
+// an object, 88 its lock.
 //
 // `send` takes its item: the node of a sender that
 // waits holds it, until a receiver takes it or the
@@ -14,10 +14,18 @@
 // so its node never outlives it.
 //
 // A channel that threads share has a count below
-// zero. Its words and its queues change under the
-// lock of the schedulers (sched.sndl), which every
-// operation takes; an item sent on it is marked
-// as shared first.
+// zero. Its words and its queues change under its
+// lock, which every operation takes (chanIn); an item
+// sent on it is marked as shared first. A `select`
+// holds the locks of all its channels at once, and
+// takes them in the order of their addresses.
+//
+// A node may be dead: its task goes on for another
+// reason and has not taken it back yet (sched.sndl,
+// endsWait). So a queue with nodes may have no task that
+// waits; `popLive` finds out. A task that goes on is
+// made ready after the locks are given back
+// (chanOut).
 
 fn cRoom(): Int = 16
 fn cCount(): Int = 24
@@ -26,6 +34,7 @@ fn cClosed(): Int = 40
 fn cReceivers(): Int = 48
 fn cSenders(): Int = 64
 fn cFlag(): Int = 80
+fn cLock(): Int = 88
 
 /// The case of a channel, by which rtCross knows
 /// it.
@@ -47,14 +56,77 @@ pub fn bSyncMakeChannel(room: Int, d: Int): Int =
   if room < 0 then
     let _ = rtBug(rtLit("channel: a negative capacity"))
   // word 0 of the mask: the ring
-  let c = rtAlloc(10, header(kObj(), chanCase()) + 65536)
+  let c = rtAlloc(11, header(kObj(), chanCase()) + 65536)
   var i = 1
-  while i <= 10
+  while i <= 11
     sndl_store(c + 8 * i, 0)
     i += 1
   sndl_store(c + cRoom(), room)
   sndl_store(c + cFlag(), if d == 0 then 0 else flagOf(d))
   c
+
+// ---- the locks
+
+fn isShared(c: Int): Bool = sndl_atomic_load32(c + 4) >= 2147483648
+
+fn lockOne(c: Int, s: Int) =
+  var turn = 0
+  while sndl_atomic_cas(c + cLock(), 0, s) != 0
+    rtSpin(turn)
+    turn += 1
+    // only read while it is taken, so that the thread
+    // that has it keeps the line
+    while sndl_atomic_load(c + cLock()) != 0
+      rtSpin(turn)
+      turn += 1
+
+/// The start of an operation of one channel.
+fn chanIn(c: Int) =
+  if not isShared(c) then return
+  let s = rtSched()
+  lockOne(c, s)
+  sndl_store(s + sHeld(), c)
+
+/// Its end: the lock is free, and the tasks that go on
+/// are ready.
+fn chanOut() = chansLeave(rtSched())
+
+fn chansLeave(s: Int) =
+  let c = sndl_load(s + sHeld())
+  if c != 0 then
+    sndl_store(s + sHeld(), 0)
+    let n = sndl_load(s + sHeldArms())
+    sndl_store(s + sHeldArms(), 0)
+    if n == 0 then sndl_atomic_store(c + cLock(), 0)
+    else
+      var i = 0
+      while i < n
+        let x = armChanAt(c, i)
+        // two arms may name one channel
+        if x != 0 and sndl_atomic_load(x + cLock()) == s then
+          sndl_atomic_store(x + cLock(), 0)
+        i += 1
+  var t = sndl_load(s + sAfter())
+  sndl_store(s + sAfter(), 0)
+  while t != 0
+    let next = sndl_load(t + tLink())
+    putReady(t)
+    t = next
+
+/// The locks of channels that the thread holds are
+/// given back, for a bug.
+pub fn rtChansLeave() =
+  let s = sndl_load(sndl_sched())
+  if s != 0 then chansLeave(s)
+
+// The task of a node goes on once the locks are free.
+fn goesAfter(x: Int) =
+  let t = sndl_load(x + 8)
+  let s = rtSched()
+  sndl_store(t + tLink(), 0)
+  if sndl_load(s + sAfter()) == 0 then sndl_store(s + sAfter(), t)
+  else sndl_store(sndl_load(s + sAfterLast()) + tLink(), t)
+  sndl_store(s + sAfterLast(), t)
 
 // ---- the queues of nodes
 
@@ -62,19 +134,46 @@ fn chanLink(c: Int, q: Int, x: Int) =
   let last = sndl_load(c + q + 8)
   sndl_store(x + 24, 0)
   sndl_store(x + 32, last)
+  sndl_store(x + 56, 1)
   if last == 0 then sndl_store(c + q, x) else sndl_store(last + 24, x)
   sndl_store(c + q + 8, x)
 
-/// Takes a node out of its channel's queue, and
-/// drops the item no one took.
-pub fn chanUnlink(x: Int) =
-  let c = sndl_load(x + 16)
-  dropItem(c, sndl_load(x + 40))
-  let q = if sndl_load(x) == nodeSend() then cSenders() else cReceivers()
+// Takes a node out of its queue. When its task does
+// not wait for this thread, the node may go from the
+// last line on.
+fn chanCut(c: Int, q: Int, x: Int) =
   let nx = sndl_load(x + 24)
   let pv = sndl_load(x + 32)
   if pv == 0 then sndl_store(c + q, nx) else sndl_store(pv + 24, nx)
   if nx == 0 then sndl_store(c + q + 8, pv) else sndl_store(nx + 32, pv)
+  if isShared(c) then sndl_atomic_store(x + 56, 0) else sndl_store(x + 56, 0)
+
+/// Takes the node of a task that goes on here out of
+/// its channel's queue, if it is there still, and drops
+/// the item no one took.
+pub fn chanUnlink(x: Int) =
+  let c = sndl_load(x + 16)
+  if sndl_atomic_load(x + 56) != 0 then
+    let q = if sndl_load(x) == nodeSend() then cSenders() else cReceivers()
+    chanIn(c)
+    if sndl_load(x + 56) != 0 then chanCut(c, q, x)
+    chanOut()
+  let item = sndl_load(x + 40)
+  sndl_store(x + 40, 0)
+  dropItem(c, item)
+
+// The first node of a queue whose task waits still,
+// taken out: the wait of its task ends with `how` and
+// `give`. 0 when there is none.
+fn popLive(c: Int, q: Int, how: Int, give: Int): Int =
+  loop
+    let x = sndl_load(c + q)
+    if x == 0 then return 0
+    let goes = endsWaitOf(x, how, give)
+    chanCut(c, q, x)
+    if goes then
+      goesAfter(x)
+      return x
 
 // ---- the ring
 
@@ -136,36 +235,30 @@ fn crossItem(c: Int, x: Int) =
 fn dropItem(c: Int, x: Int) =
   if sndl_load(c + cFlag()) == 1 then sndl_dec_c(x)
 
-// The item of a sender that waits, and it goes on.
-fn takeFrom(n: Int): Int =
+// Sends an item if that needs no wait: to the first
+// receiver that waits, else into the ring. Whether it
+// did.
+fn sendNow(c: Int, x: Int): Bool =
+  if popLive(c, cReceivers(), howValue(), x) != 0 then return true
+  if sndl_load(c + cCount()) >= sndl_load(c + cRoom()) then return false
+  ringPush(c, x)
+  true
+
+// Takes the first item, if there is one, for
+// `itemGot`. A sender that waits puts its item in the
+// place it leaves.
+fn receiveNow(c: Int): Bool =
+  let some = sndl_load(c + cCount()) > 0
+  if some then gotIs(ringTake(c))
+  let n = popLive(c, cSenders(), howValue(), 0)
+  if n == 0 then return some
   let x = sndl_load(n + 40)
   sndl_store(n + 40, 0)
-  rtWakeNode(n, howValue(), 0)
-  x
+  if some then ringPush(c, x) else gotIs(x)
+  true
 
-/// Whether `receive` need not wait.
-pub fn canReceive(c: Int): Bool =
-  sndl_load(c + cCount()) > 0 or sndl_load(c + cSenders()) != 0
-
-/// Whether `send` need not wait.
-pub fn canSend(c: Int): Bool =
-  sndl_load(c + cReceivers()) != 0 or sndl_load(c + cCount()) < sndl_load(c + cRoom())
-
-// Sends an item where canSend holds: to the first
-// receiver that waits, else into the ring.
-fn sendNow(c: Int, x: Int) =
-  let n = sndl_load(c + cReceivers())
-  if n != 0 then rtWakeNode(n, howValue(), x) else ringPush(c, x)
-
-// Takes the first item where canReceive holds. A
-// sender that waits puts its item in the place it
-// leaves.
-fn receiveNow(c: Int): Int =
-  let n = sndl_load(c + cSenders())
-  if sndl_load(c + cCount()) == 0 then return takeFrom(n)
-  let x = ringTake(c)
-  if n != 0 then ringPush(c, takeFrom(n))
-  x
+fn gotIs(x: Int) = sndl_store(rtSched() + sGot(), x)
+fn itemGot(): Int = sndl_load(rtSched() + sGot())
 
 /// `send`. It takes its item.
 pub fn bSyncSend(c: Int, x: Int)
@@ -173,20 +266,19 @@ pub fn bSyncSend(c: Int, x: Int)
   if rtMustLeave() then dropItem(c, x)
   rtPoint()
   crossItem(c, x)
-  schedIn()
+  chanIn(c)
   if sndl_load(c + cClosed()) != 0 then
-    schedOut()
+    chanOut()
     dropItem(c, x)
     rtPointDone(0)
     exit closed
-  if canSend(c) then
-    sendNow(c, x)
-    schedOut()
+  if sendNow(c, x) then
+    chanOut()
     rtPointDone(0)
     return
   chanLink(c, cSenders(), rtWaitOn(nodeSend(), c, x))
+  chanOut()
   let how = rtWait(rtLit("send"), 0)
-  schedOut()
   if how == howClosed() then exit closed
 
 /// `receive`: the next item, whose count passes
@@ -195,19 +287,19 @@ pub fn bSyncSend(c: Int, x: Int)
 pub fn bSyncReceive(c: Int): Int
     | closed =
   rtPoint()
-  schedIn()
-  if canReceive(c) then
-    let x = receiveNow(c)
-    schedOut()
+  chanIn(c)
+  if receiveNow(c) then
+    chanOut()
+    let x = itemGot()
     rtPointDone(if sndl_load(c + cFlag()) == 1 then x else 0)
     return x
   if sndl_load(c + cClosed()) != 0 then
-    schedOut()
+    chanOut()
     rtPointDone(0)
     exit closed
   chanLink(c, cReceivers(), rtWaitOn(nodeReceive(), c, 0))
+  chanOut()
   let how = rtWait(rtLit("receive"), sndl_load(c + cFlag()))
-  schedOut()
   if how == howClosed() then exit closed
   rtGiven()
 
@@ -217,48 +309,49 @@ pub fn bSyncTrySend(c: Int, x: Int)
     | full
     | closed =
   crossItem(c, x)
-  schedIn()
+  // before the item is another task's
+  let flag = sndl_load(c + cFlag())
+  if flag == 1 then sndl_inc_c(x)
+  chanIn(c)
   let shut = sndl_load(c + cClosed()) != 0
-  if shut or not canSend(c) then
-    schedOut()
-    if shut then exit closed
-    exit full
-  if sndl_load(c + cFlag()) == 1 then sndl_inc_c(x)
-  sendNow(c, x)
-  schedOut()
+  let sent = not shut and sendNow(c, x)
+  chanOut()
+  if sent then return
+  if flag == 1 then sndl_dec_c(x)
+  if shut then exit closed
+  exit full
 
 /// `tryReceive`: no point, and no wait.
 pub fn bSyncTryReceive(c: Int): Int
     | empty
     | closed =
-  schedIn()
-  if canReceive(c) then
-    let x = receiveNow(c)
-    schedOut()
-    return x
+  chanIn(c)
+  if receiveNow(c) then
+    chanOut()
+    return itemGot()
   let shut = sndl_load(c + cClosed()) != 0
-  schedOut()
+  chanOut()
   if shut then exit closed
   exit empty
 
 /// `size`: the items the channel holds.
 pub fn bSyncSize(c: Int): Int =
-  schedIn()
+  chanIn(c)
   let n = sndl_load(c + cCount())
-  schedOut()
+  chanOut()
   n
 
 /// `close`: the receivers and senders that wait
 /// leave by `closed`.
 pub fn bSyncClose(c: Int) =
-  schedIn()
+  chanIn(c)
   if sndl_load(c + cClosed()) == 0 then
     sndl_store(c + cClosed(), 1)
-    while sndl_load(c + cReceivers()) != 0
-      rtWakeNode(sndl_load(c + cReceivers()), howClosed(), 0)
-    while sndl_load(c + cSenders()) != 0
-      rtWakeNode(sndl_load(c + cSenders()), howClosed(), 0)
-  schedOut()
+    while popLive(c, cReceivers(), howClosed(), 0) != 0
+      ()
+    while popLive(c, cSenders(), howClosed(), 0) != 0
+      ()
+  chanOut()
 
 // ---- select
 //
@@ -279,14 +372,51 @@ fn armChan(a: Int): Int =
   let x = sndl_load(a + 16)
   if sndl_load(a + 8) == armLatch() then sndl_load(x + 8) else x
 
-// Whether the operation of an arm can go through
-// now. On a closed channel it can.
-fn armReady(a: Int): Bool =
+// The channel of arm `i` of those at `p`, or 0.
+fn armChanAt(p: Int, i: Int): Int =
+  let a = sndl_load(p + 8 * i)
+  if a == 0 or sndl_load(a + 8) == armSleep() then 0 else armChan(a)
+
+// Takes the locks of the channels of the `n` arms at
+// `p`, each once, the least address first.
+fn chansIn(p: Int, n: Int) =
+  let s = rtSched()
+  sndl_store(s + sHeldArms(), n)
+  sndl_store(s + sHeld(), p)
+  var last = 0
+  loop
+    var c = 0
+    var i = 0
+    while i < n
+      let x = armChanAt(p, i)
+      if x > last and (c == 0 or x < c) and isShared(x) then c = x
+      i += 1
+    if c == 0 then return
+    lockOne(c, s)
+    last = c
+
+// What came of an arm: nothing yet, its operation, or
+// its channel was closed.
+fn armNot(): Int = 0
+fn armDone(): Int = 1
+fn armShut(): Int = 2
+
+// The operation of an arm, if it can go through now.
+// On a closed channel it can.
+fn armNow(a: Int): Int =
   let k = sndl_load(a + 8)
-  if k == armSleep() then return nanosOf(sndl_load(a + 16)) <= 0
+  if k == armSleep() then
+    return if nanosOf(sndl_load(a + 16)) <= 0 then armDone() else armNot()
   let c = armChan(a)
-  if sndl_load(c + cClosed()) != 0 then return true
-  if k == armSend() then canSend(c) else canReceive(c)
+  let shut = sndl_load(c + cClosed()) != 0
+  if k != armSend() then
+    return if receiveNow(c) then armDone()
+      else if shut then armShut() else armNot()
+  if shut then return armShut()
+  let x = armItem(c, a)
+  if sendNow(c, x) then return armDone()
+  dropItem(c, x)
+  armNot()
 
 // The item an arm sends, with a count of its own:
 // the arm keeps its own.
@@ -332,20 +462,25 @@ pub fn rtTaskSelect(p: Int, n: Int): Int =
     if a != 0 and sndl_load(a + 8) == armSend() then
       crossItem(armChan(a), sndl_load(a + 24))
     i += 1
-  schedIn()
+  chansIn(p, n)
   i = 0
   while i < n
     let a = sndl_load(p + 8 * i)
     if a != 0 then
       some = true
-      if armReady(a) then
+      let came = armNow(a)
+      if came != armNot() then
+        chanOut()
         sndl_free(p)
-        let r = selectNow(i, a)
-        schedOut()
+        let got = came == armDone() and sndl_load(a + 8) != armSend()
+          and sndl_load(a + 8) != armSleep()
+        let r = armGives(i, came == armShut(), if got then itemGot() else 0,
+          if got then itemFlag(armChan(a)) else 0)
+        rtPointStays()
         return r
     i += 1
   if not some then
-    schedOut()
+    chanOut()
     sndl_free(p)
     let _ = rtBug(rtLit("select: the guard of every arm is false, so there is nothing to wait for"))
   rtArmNodes(n)
@@ -354,27 +489,10 @@ pub fn rtTaskSelect(p: Int, n: Int): Int =
     let a = sndl_load(p + 8 * i)
     if a != 0 then armWaits(i, a)
     i += 1
+  chanOut()
   sndl_free(p)
   let k = rtWaitArms(rtLit("select"))
-  schedOut()
   armGives(k, rtGivenClosed(), rtGiven(), rtGivenFlag())
-
-// The arm `a` at place `i` can go through: it does.
-fn selectNow(i: Int, a: Int): Int =
-  let k = sndl_load(a + 8)
-  var shut = false
-  var x = 0
-  var flag = 0
-  if k != armSleep() then
-    let c = armChan(a)
-    if k != armSend() and canReceive(c) then
-      x = receiveNow(c)
-      flag = itemFlag(c)
-    else if sndl_load(c + cClosed()) != 0 then shut = true
-    else sendNow(c, armItem(c, a))
-  let r = armGives(i, shut, x, flag)
-  rtPointStays()
-  r
 
 pub fn bSyncGiveWay() = rtGiveWay()
 
