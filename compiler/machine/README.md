@@ -441,6 +441,12 @@ register is chosen in it and no pass changes it.
   ways to a place hold different things, the text
   is not read: a function then has no unwind
   data, and a routine of the runtime is refused.
+  The same holds for what Windows has no code for,
+  as a return address more than 504 bytes above
+  `sp` or a frame that is no multiple of 16.
+  The registers x19 to x28 that a text stores are
+  not in the data: code of C that is unwound
+  through it does not get them back.
 - The routines with no mark for the walk of a bug
   and no switch of stacks are such texts: those of
   counts and of blocks (`counts_x64.sndl` and
