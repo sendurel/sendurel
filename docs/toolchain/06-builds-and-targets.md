@@ -254,7 +254,7 @@ gdb out/bin/app
 
 - **On Windows** gdb and lldb read it from the program's file. Visual Studio and WinDbg read a `.pdb`, which is not written.
 
-A program for macOS has none of it yet.
+- **On macOS** it is in a segment `__DWARF` of the program's file, which is not loaded. lldb reads it there, with no `.dSYM` beside the program. It is not tested on a Mac yet.
 
 ## Executables and the system interface
 

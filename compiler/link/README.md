@@ -94,6 +94,7 @@ With `SNDL_LINK_MAP` naming a file, a Linux link writes its map there: the addre
 
 - The objects are read as for Linux, and each name that none defines is looked up, with the `_` of C before it, among the names of `libSystem.B.dylib`.
 - The sections that the entry reaches go into three segments: `__TEXT` for code and data that never changes, `__DATA_CONST` for the pointers to names and for data that is read only once its addresses are set, and `__DATA` for the rest. Each starts at a page of 16 KB.
+- Before `__LINKEDIT` stands `__DWARF`, when the job's `debug` is true and an object has a `.sndl_debug`: the sections of DWARF as for Linux, named `__debug_info` and so on. It has bytes in the file, no size in memory and no rights, and each section is marked as a debugger's (`S_ATTR_DEBUG`), so nothing of it is loaded. The fixups count it among the segments, with nothing to set. It is not tested on a Mac.
 - `__LINKEDIT` holds the chained fixups, the names the program gives others (`__mh_execute_header` and the entry), the starts of the functions, the symbols and the signature, in the order dyld wants them.
 - Refused, each with a message: thread-local storage, a section of start or end routines (`.init_array`), `.eh_frame`, and an address in data that is not at a multiple of 4.
 
