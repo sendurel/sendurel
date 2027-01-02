@@ -14,6 +14,13 @@
 // changes ends the worker of its target, also in the
 // middle of its check, and the next one starts when
 // the texts have rested.
+//
+// The last worker of a target whose check found no
+// error in the open files stays when the texts
+// change. While the newer check finds an error, a
+// hover and a definition are asked of that worker
+// first, at the place where the text it checked has
+// what the editor points at.
 
 import std/fs { Fs, path }
 import std/io { Writer }
@@ -32,21 +39,36 @@ import sndl/source
 data Doc = (uri: Str, version: Int, text: Str, root: Str)
 
 // The worker of a target: its number, the channel
-// of what it is sent, and whether its check is done.
-data Work = (id: Int, to: Channel<Json>, ready: Bool = false)
+// of what it is sent, the open texts that it checks,
+// whether its check is done, and whether that found
+// no error in an open file of the target.
+data Work = (
+  id: Int,
+  to: Channel<Json>,
+  texts: Map<Str, Str>,
+  ready: Bool = false,
+  clean: Bool = false,
+)
 
 // A question of the editor that waits for a check.
 data Ask = (id: Json, method: Str, params: Json)
 
+// A question that a worker has: the question, its
+// target, and whether it went to the worker of the
+// last check with no error, at a place of its text.
+data Sent = (ask: Ask, root: Str, old: Bool)
+
 // What the server holds between two messages.
 // - `docs`: the open files, by path;
 // - `works`: the workers, by target;
+// - `good`: the worker of the last check of a target
+//   that found no error in its open files;
 // - `dirty`: the targets whose texts changed since
 //   a worker was started for them;
 // - `waiting`: the questions that wait for the check
 //   of a target;
 // - `sent`: the questions a worker has, by the
-//   number they were sent with: the editor's own;
+//   number they were sent with;
 // - `told`: the addresses that got messages, by
 //   target;
 // - `wide`: the editor counts units of UTF-16;
@@ -57,9 +79,10 @@ data Ask = (id: Json, method: Str, params: Json)
 data Server = (
   docs: Map<Str, Doc> = [:],
   works: Map<Str, Work> = [:],
+  good: Map<Str, Work> = [:],
   dirty: Set<Str> = Set([]),
   waiting: Map<Str, List<Ask>> = [:],
-  sent: Map<Int, Json> = [:],
+  sent: Map<Int, Sent> = [:],
   told: Map<Str, List<Str>> = [:],
   wide: Bool = true,
   asked: Bool = false,
@@ -70,6 +93,10 @@ data Server = (
 // How long the texts must rest before they are
 // checked, in milliseconds.
 let restMs: Int = 150
+
+// The questions that the last check with no error
+// answers while the newer one has an error.
+let asksOfOld = ["textDocument/hover", "textDocument/definition"]
 
 // The questions that a worker answers.
 let asksOfPlaces = [
@@ -123,6 +150,8 @@ fn lspCommand(f: Flags): U8
               startWork(!sv, s, back, root)
     for w in sv.works.values
       w.to.close()
+    for w in sv.good.values
+      w.to.close()
     // the task that reads the input waits for a byte,
     // so the program is ended, not left
     quit(if sv.asked then 0 else 1)
@@ -143,12 +172,14 @@ fn startWork(sv: !Server, s: &Scope, back: Channel<(Int, Json)>, root: Str)
   let id = sv.next
   sv.next += 1
   let to = channel<Json>(64)
-  sv.works = sv.works with [root: Work(id, to)]
   var texts: Map<Str, Json> = [:]
+  var plain: Map<Str, Str> = [:]
   var mine: List<Json> = []
   for (p, d) in sv.docs
     texts = texts with [p: Text(d.text)]
+    plain = plain with [p: d.text]
     if d.root == root then mine .= push(Text(p))
+  sv.works = sv.works with [root: Work(id, to, plain)]
   to.send(lsp.obj([
     ("root", Text(root)),
     ("texts", Fields(texts)),
@@ -157,10 +188,26 @@ fn startWork(sv: !Server, s: &Scope, back: Channel<(Int, Json)>, root: Str)
   ])) orelse ()
   s.spawn { worker(id, to, back) }
 
+// Ends the worker of a target, unless it is the one
+// that is kept for its check with no error.
 fn endWork(sv: !Server, root: Str) =
   let w = sv.works.get(root) orelse return
-  w.to.close()
+  if (sv.good.get(root).id orelse 0) != w.id then w.to.close()
   sv.works = sv.works.remove(root)
+
+fn endGood(sv: !Server, root: Str) =
+  let g = sv.good.get(root) orelse return
+  if (sv.works.get(root).id orelse 0) != g.id then g.to.close()
+  sv.good = sv.good.remove(root)
+
+// The questions that the workers of a target have
+// are answered as overtaken: their places were
+// counted in a text that changed.
+fn dropSent(sv: !Server, out: &Writer, root: Str) =
+  for (n, t) in sv.sent
+    if t.root != root then continue
+    send(out, lsp.failure(t.ask.id, -32801, "the text changed"))
+    sv.sent = sv.sent.remove(n)
 
 // A worker beside the server: what comes on `to` is
 // written to it, and what it writes goes to `back`
@@ -198,19 +245,32 @@ fn fromWorker(sv: !Server, out: &Writer, id: Int, m: Json) =
   var root = ""
   for (r, w) in sv.works
     if w.id == id then root = r
-  // an answer of a worker that was ended since is
-  // for nobody
-  if root == "" then return
+  if root == "" then
+    // the worker of an older check
+    for (r, g) in sv.good
+      if g.id == id then root = r
+    // an answer of a worker that was ended since is
+    // for nobody
+    if root == "" then return
+    if m == Null then endGood(!sv, root) else answered(!sv, out, root, m)
+    return
   let w = sv.works.get(root) orelse return
   if m == Null or lsp.flagAt(m, "failed") then
     // it ended by itself: its questions fail
+    if (sv.good.get(root).id orelse 0) == w.id then endGood(!sv, root)
     endWork(!sv, root)
+    dropSent(!sv, out, root)
     for a in sv.waiting.get(root) orelse []
       send(out, lsp.failure(a.id, -32603, "the check of {root} failed"))
     sv.waiting = sv.waiting.remove(root)
     return
   if not w.ready then
-    sv.works = sv.works with [root: w with (ready: true)]
+    let now = w with (ready: true,
+      clean: not hasError(sv, root, lsp.at(m, "messages")))
+    sv.works = sv.works with [root: now]
+    if now.clean then
+      endGood(!sv, root)
+      sv.good = sv.good with [root: now]
     tell(!sv, out, root, lsp.at(m, "messages"))
     for j in lsp.itemsAt(m, "strays")
       match j
@@ -225,27 +285,110 @@ fn fromWorker(sv: !Server, out: &Writer, id: Int, m: Json) =
       // a question on a file that is checked alone
       // from now on waits for that check
       let r = rootOfAsk(sv, a)
-      if r == root then pass(!sv, w, a) else wait(!sv, r, a)
+      if r == root then pass(!sv, now, a) else wait(!sv, r, a)
     return
+  answered(!sv, out, root, m)
+
+// Whether a check found an error in a file of a
+// target that is open.
+fn hasError(sv: Server, root: Str, messages: Json): Bool =
+  for d in sv.docs.values
+    if d.root != root then continue
+    for i in lsp.itemsAt(messages, d.uri)
+      if lsp.wholeAt(i, "severity") == 1 then return true
+  false
+
+// The answer of a worker to a question. What the
+// worker of an older check found is told with the
+// places of the text as it is now. When it found
+// nothing, or a place that the text has no more, the
+// worker of the newest check is asked.
+fn answered(sv: !Server, out: &Writer, root: Str, m: Json) =
   let n = lsp.wholeAt(m, "id", -1)
-  let editor = sv.sent.get(n) orelse return
+  let t = sv.sent.get(n) orelse return
   sv.sent = sv.sent.remove(n)
   let e = lsp.at(m, "error")
-  if e == Null then send(out, lsp.answer(editor, lsp.at(m, "result")))
-  else send(out, lsp.failure(editor, lsp.wholeAt(e, "code"),
-    lsp.textAt(e, "message")))
+  if not t.old then
+    if e == Null then send(out, lsp.answer(t.ask.id, lsp.at(m, "result")))
+    else send(out, lsp.failure(t.ask.id, lsp.wholeAt(e, "code"),
+      lsp.textAt(e, "message")))
+    return
+  if e == Null and toOption { sv.good.get(root) } is Some(g) then
+    if toOption { broughtBack(sv, g, t.ask, lsp.at(m, "result")) } is Some(r) then
+      send(out, lsp.answer(t.ask.id, r))
+      return
+  match toOption { sv.works.get(root) }
+    Some(w) => hand(!sv, w, t.ask, t.ask.params, root, false)
+    None => send(out, lsp.answer(t.ask.id, Null))
 
-// Hands a question to a worker whose check is done.
+// Hands a question to the worker of a target whose
+// check is done. While that check has an error, a
+// hover and a definition go first to the worker of
+// the last check with none, when its text has the
+// place.
 fn pass(sv: !Server, w: Work, a: Ask) =
+  let root = rootOfAsk(sv, a)
+  if not w.clean and asksOfOld.has(a.method) then
+    if toOption { sv.good.get(root) } is Some(g) then
+      if g.id != w.id then
+        if toOption { takenBack(sv, g, a.params) } is Some(p) then
+          hand(!sv, g, a, p, root, true)
+          return
+  hand(!sv, w, a, a.params, root, false)
+
+fn hand(sv: !Server, w: Work, a: Ask, params: Json, root: Str, old: Bool) =
   let n = sv.next
   sv.next += 1
-  sv.sent = sv.sent with [n: a.id]
+  sv.sent = sv.sent with [n: Sent(a, root, old)]
   w.to.send(lsp.obj([
     ("id", Whole(n)),
     ("method", Text(a.method)),
-    ("params", a.params),
+    ("params", params),
     ("hints", sv.hints),
   ])) orelse ()
+
+// The place of a question in the text that an older
+// worker checked. None when that worker did not have
+// the file as an open text, or when the place is in
+// the part that changed since.
+fn takenBack(sv: Server, g: Work, params: Json): Json | none =
+  let doc = lsp.at(params, "textDocument")
+  let file = lsp.pathOfUri(lsp.textAt(doc, "uri"))
+  let now = sv.docs.get(file).text
+  let was = g.texts.get(file)
+  let pos = lsp.carriedPlace(file, now, was, lsp.at(params, "position"),
+    sv.wide)
+  lsp.obj([("textDocument", doc), ("position", pos)])
+
+// The answer of an older worker with its places in
+// the texts as they are now. None when it found
+// nothing, or when a place of it changed since.
+fn broughtBack(sv: Server, g: Work, ask: Ask, result: Json): Json | none =
+  if result == Null then exit none
+  let r = lsp.at(result, "range")
+  if r == Null then return result
+  // a definition names its file, and a hover is
+  // about the file that was asked for
+  let uri = lsp.textAt(result, "uri")
+  let file = lsp.pathOfUri(if uri != "" then uri
+    else lsp.textAt(lsp.at(ask.params, "textDocument"), "uri"))
+  let was = g.texts.get(file) orelse return result
+  let now = sv.docs.get(file).text orelse return result
+  let range = toOption {
+    lsp.obj([
+      ("start", lsp.carriedPlace(file, was, now, lsp.at(r, "start"),
+        sv.wide)),
+      ("end", lsp.carriedPlace(file, was, now, lsp.at(r, "end"), sv.wide)),
+    ])
+  }
+  match range
+    Some(x) =>
+      if uri != "" then lsp.obj([("uri", Text(uri)), ("range", x)])
+      else lsp.obj([("contents", lsp.at(result, "contents")), ("range", x)])
+    None =>
+      // a hover is still right without its range
+      if uri != "" then exit none
+      lsp.obj([("contents", lsp.at(result, "contents"))])
 
 fn wait(sv: !Server, root: Str, a: Ask) =
   sv.waiting = sv.waiting with [root: (sv.waiting.get(root) orelse []).push(a)]
@@ -318,13 +461,13 @@ fn takeMessage(sv: !Server, out: &Writer, m: Json): Bool
       send(out, lsp.answer(id, Null))
     "textDocument/didOpen" =>
       let d = lsp.at(p, "textDocument")
-      opened(!sv, lsp.textAt(d, "uri"), lsp.wholeAt(d, "version"),
+      opened(!sv, out, lsp.textAt(d, "uri"), lsp.wholeAt(d, "version"),
         lsp.textAt(d, "text"))
-    "textDocument/didChange" => changed(!sv, p)
+    "textDocument/didChange" => changed(!sv, out, p)
     "textDocument/didClose" =>
       closed(!sv, out, lsp.textAt(lsp.at(p, "textDocument"), "uri"))
-    "textDocument/didSave" => allDirty(!sv)
-    "workspace/didChangeWatchedFiles" => allDirty(!sv)
+    "textDocument/didSave" => allDirty(!sv, out)
+    "workspace/didChangeWatchedFiles" => allDirty(!sv, out)
     "workspace/didChangeConfiguration" =>
       let all = lsp.at(p, "settings")
       takeSettings(!sv, if lsp.at(all, "sndl") is Null then all
@@ -393,23 +536,24 @@ fn takeSettings(sv: !Server, j: Json) =
 
 // A text that changed: its target is checked anew,
 // and the worker that has the old text is ended.
-fn stale(sv: !Server, root: Str) =
+fn stale(sv: !Server, out: &Writer, root: Str) =
   sv.dirty .= add(root)
   endWork(!sv, root)
+  dropSent(!sv, out, root)
 
-fn opened(sv: !Server, uri: Str, version: Int, text: Str) needs Fs =
+fn opened(sv: !Server, out: &Writer, uri: Str, version: Int, text: Str) needs Fs =
   let p = lsp.pathOfUri(uri)
   // an editor may start the server for files of other
   // kinds too: they are not checked
   if p == "" or not p.endsWith(".sndl") then return
   let root = rootOf(p)
   sv.docs = sv.docs with [p: Doc(uri, version, text, root)]
-  stale(!sv, root)
+  stale(!sv, out, root)
 
 // The changes of an editor, in their order: each
 // gives a range and the text that takes its place,
 // or the whole text.
-fn changed(sv: !Server, p: Json) =
+fn changed(sv: !Server, out: &Writer, p: Json) =
   let d = lsp.at(p, "textDocument")
   let path = lsp.pathOfUri(lsp.textAt(d, "uri"))
   let doc = sv.docs.get(path) orelse return
@@ -430,7 +574,7 @@ fn changed(sv: !Server, p: Json) =
   sv.docs = sv.docs with [path: doc with (
     version: lsp.wholeAt(d, "version", doc.version), text: text)]
   // every target reads the open texts, so each is old
-  allDirty(!sv)
+  allDirty(!sv, out)
 
 // A file that the editor closed is read from the
 // disk again.
@@ -439,10 +583,12 @@ fn closed(sv: !Server, out: &Writer, uri: Str) =
   let doc = sv.docs.get(p) orelse return
   sv.docs = sv.docs.remove(p)
   if sv.docs.values.any(d => d.root == doc.root) then
-    allDirty(!sv)
+    allDirty(!sv, out)
     return
   // the last open file of its target: its messages go
   endWork(!sv, doc.root)
+  endGood(!sv, doc.root)
+  dropSent(!sv, out, doc.root)
   for t in sv.told.get(doc.root) orelse []
     send(out, lsp.notice("textDocument/publishDiagnostics",
       lsp.obj([("uri", Text(t)), ("diagnostics", Items([]))])))
@@ -451,11 +597,11 @@ fn closed(sv: !Server, out: &Writer, uri: Str) =
   for a in sv.waiting.get(doc.root) orelse []
     send(out, lsp.answer(a.id, Null))
   sv.waiting = sv.waiting.remove(doc.root)
-  allDirty(!sv)
+  allDirty(!sv, out)
 
-fn allDirty(sv: !Server) =
+fn allDirty(sv: !Server, out: &Writer) =
   for d in sv.docs.values
-    stale(!sv, d.root)
+    stale(!sv, out, d.root)
 
 // The target a file is checked with: the folder of
 // its package, the nearest above it with a
