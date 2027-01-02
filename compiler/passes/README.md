@@ -123,6 +123,10 @@ No pass runs again until nothing changes.
   keeps `xs`, which then grows in place.
   `xs.take(n)` and `xs.drop(n)` become a line
   `slice`, so they cut in place too.
+  The joins that begin with a read of a
+  variable go down to the line that uses
+  them, so `out = out + a + f(x)` grows `out`
+  in place after the call.
 - `consts`: a list, a tuple, a map, a set or
   a case of data whose parts are constants
   becomes one line `const`, which the machine

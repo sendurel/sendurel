@@ -258,6 +258,7 @@ After:
 - `xs + [x]` becomes a `push` too, and the list of one item is not made.
 - `+` of two values of `Bytes` becomes `lcat` too.
 - The machine changes the list in place when it has one holder and room.
+- A join waits for the values it joins. In `out = out + a + f(x)` the call stands after the first join, and `out` has to keep its value while `f` runs. So the joins go down to the line that uses them, behind the call, and `out` grows in place. The read of `out` stays where it is, because the body of a `for` around it may give `out` another value while `f` runs.
 
 ## `consts`: constants as data
 
