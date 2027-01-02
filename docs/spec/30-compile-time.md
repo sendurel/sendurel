@@ -627,6 +627,8 @@ pub fn site<F>(c: Code<F>): Site
 | `Held` | any other name of the function around: a `var`, an in-out parameter, a function, a borrow, a unique value | its variable only |
 | `Global` | a name of a module | its full name |
 
+A call of a local function that is a `Held` has the arguments it gives and then a `Default` for each parameter it leaves out. The tree does not know the parameters of such a function, so the places do not say which parameter an argument is for.
+
 **A cost only where it is asked.** A lambda given to a parameter of type `F` is compiled as before. Only an argument for a `Code<F>` carries its source and its tree.
 
 **The body of a helper.** A function marked `@quoted` of `std/code` gives its body to the quoted code that calls it.
