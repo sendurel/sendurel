@@ -1,4 +1,4 @@
-# ext/markdown/scripts/entities.py <folder>
+# std/markdown/scripts/entities.py <folder>
 # Writes src/markdown/entitytable.sndl from the
 # entities.json that fetch.sh downloads. A line of the
 # table has a name, a tab and the numbers of its
@@ -10,7 +10,7 @@ import os
 import sys
 
 HEAD = '''\
-// ext/markdown/src/markdown/entitytable.sndl
+// std/markdown/src/markdown/entitytable.sndl
 // SPDX-License-Identifier: BSD-3-Clause
 // SPDX-FileCopyrightText: WHATWG (Apple, Google, Mozilla, Microsoft)
 //
@@ -24,7 +24,7 @@ names = json.load(open(os.path.join(sys.argv[1], "entities.json")))
 rows = sorted(
     (name[1:-1], " ".join(map(str, e["codepoints"])))
     for name, e in names.items() if name.endswith(";"))
-where = "ext/markdown/src/markdown/entitytable.sndl"
+where = "std/markdown/src/markdown/entitytable.sndl"
 with open(where, "w", newline="\n") as f:
     f.write(HEAD)
     f.write('let entityTable: Str = """\n')

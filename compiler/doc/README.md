@@ -54,7 +54,7 @@ pub fn brokenNames(m: Model,
 - `sharedFiles` gives `style.css` and `search.js`, which every package shares.
 - `brokenNames` gives the names in brackets of a Markdown text that start with a module of the package and name nothing of it.
 
-A text is Markdown, read with `ext/markdown`. Before it is written, its tree loses what could run: a block or a tag of HTML becomes text, a link other than `http`, `https`, `mailto` or a path is left out, and a picture becomes a link. A link to a Markdown file leads to its page only when the file has one: `README.md` and the files under `docs/`. Everything else is escaped where it is written.
+A text is Markdown, read with `std/markdown`. Before it is written, its tree loses what could run: a block or a tag of HTML becomes text, a link other than `http`, `https`, `mailto` or a path is left out, and a picture becomes a link. A link to a Markdown file leads to its page only when the file has one: `README.md` and the files under `docs/`. Everything else is escaped where it is written.
 
 A page has no time and no path of the machine, and a list is sorted or kept in the order of the source, so the same model gives the same bytes.
 

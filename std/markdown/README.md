@@ -3,12 +3,12 @@
 Markdown as a tree, as HTML, and as Markdown again.
 
 ```
-import ext/markdown { parse, toHtml }
+import std/markdown { parse, toHtml }
 ```
 
 ```
 // src/app/main.sndl
-import ext/markdown { parse, toHtml }
+import std/markdown { parse, toHtml }
 
 fn main() =
   let page = parse("# Hi\n\nA *b* <i>")
@@ -21,13 +21,6 @@ fn main() =
 - It takes the front matter off a page, in YAML or TOML: see [Front matter](#front-matter).
 - The HTML is safe to show when the text comes from a stranger. A text you trust can keep its own HTML: see [HTML](#html).
 - The package does no I/O, and needs no `allow` line.
-
-A program lists it in its manifest:
-
-```
-[dependencies]
-"ext/markdown" = "0.1"
-```
 
 ## Reading
 
@@ -113,7 +106,7 @@ tags: [walks, hills]
 
 ```
 import std/yaml
-import ext/markdown {
+import std/markdown {
   FrontMatter, parse,
 }
 
