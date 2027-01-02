@@ -153,7 +153,9 @@ reported for a batch, by its first unit.
 `giveback.py` writes small functions and methods
 that take or make a value, put it in shared
 collections and give it back. They are short, so
-a wrong register shows as a wrong result. One
+a wrong register shows as a wrong result. One in
+three reads an item out of a collection instead, in
+a clause of a given, an operation or a function. One
 program holds 25 of them, and 400 take about a
 minute.
 
