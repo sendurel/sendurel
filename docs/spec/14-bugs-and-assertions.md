@@ -92,6 +92,7 @@ fn step(s: State): State =
 - **A release build prints nothing.** Where the value is used, as in the second line above, the argument still runs and the value is given back.
 - **On a line of its own it is left out of a release build, with its argument.** `debugPrint(s.count)` above does not run there. A line of its own is one whose value nothing takes: a line that is not the last of its block, or the last line of a block that gives no value.
 - **A line of its own may only look.** Its argument changes no variable from before the line, needs no effect, takes no resource over, and no exit leaves it. Otherwise it is a compile error, in both modes, so the two builds do the same.
+- **Two changes are not seen.** An argument that changes a `Shared` cell, as `debugPrint(s.update(x => x + 1))`, and one that calls a local function or a lambda from before the line which changes a variable it captured, are accepted. A release build leaves the change out with the line. The warning at each use is the reminder: such a call takes its value, as `let v = debugPrint(...)`.
 - **Every use is a warning,** so none stays in finished code. The setting `warn.debugPrint = false` of the tool turns the warning off.
 
 ```
@@ -101,7 +102,7 @@ debugPrint(parse(text))    // error: an exit
 let x = debugPrint(queue.pop())   // fine
 ```
 
-A bug in the argument of a line of its own, as an index past the end, ends a debug build and not a release build. This and what is printed are the only things in which the two modes differ; Builds and targets has the modes.
+A bug in the argument of a line of its own, as an index past the end, ends a debug build and not a release build. This, what is printed, and the two changes that are not seen are the only things in which the two modes differ; Builds and targets has the modes.
 
 **`assert` states what must hold.** It is a core function, usable anywhere and not only in tests. A failed assertion is a `bug`, and it reports the expression and its values. Assertions stay on in release builds. The values are written in the literal form of `Show`, so a failed `assert name == "Bob"` reports `name = "Ann"`: text in quotes.
 
