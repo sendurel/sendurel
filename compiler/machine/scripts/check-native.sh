@@ -116,8 +116,8 @@ for f in $X/*.sndl ${win:+$X/windows.d/*.sndl}; do
       grep -qE '^// (linux|unix): only$' "$f" && continue ;;
   esac
   # what only this back end has, as the turns of 10 ms
-  case "$TARGET" in
-    ""|linux-x64*) ;;
+  case "${TARGET:-$sys-$(uname -m)}" in
+    linux-x64* | Linux-x86_64) ;;
     *) grep -q '^// x64: only$' "$f" && continue ;;
   esac
   if [ -n "$PROGS" ]; then

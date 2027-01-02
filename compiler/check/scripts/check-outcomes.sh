@@ -26,7 +26,9 @@
 #   unseen; a mark in a comment of its own is about
 #   the next line of code. A
 #   program with `// build: fails` is built, since its
-#   mistake is found at compile time.
+#   mistake is found at compile time. It is built for
+#   Linux x64, whose messages are kept, and on any
+#   other machine for that one as well.
 #
 # --accept writes the messages as the kept ones. An
 # `// expect:` line that is not met still fails.
