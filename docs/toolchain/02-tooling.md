@@ -237,6 +237,7 @@ out/
 ```
 
 - `out/bin/` holds the programs built for release, and `out/debug/` those built for debug. Beside a program is only `<name>.notices.txt`, the license texts it owes.
+- A build writes a program as `<name>.new` and then gives it its name, so a program of the last build that still runs does not stop the build. It goes on as it was. On Windows the running one is moved to `<name>.old` first, and a later build removes it.
 - `out/test/` holds the runners `sndl test` builds, and `out/received/` the results that differ from `baselines/`.
 - Lowering happens in memory. Nothing intermediate is written.
 - An option `--emit core,sequent` is planned. It writes the dump of core and the text of the sequent form, one file for each source file, under `out/emit/`.
