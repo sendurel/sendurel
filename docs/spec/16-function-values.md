@@ -172,7 +172,7 @@ keep {T needs ..E}   // effects only
 ```
 fn park<..R>(body:
     unique keep () -> Int ..R needs Ask)
-    : Resume<Int, Int ..Ask ..R> =
+    : Resume<Int, Int ..R needs Ask> =
   handle body()
     .ask() => resume
     done(_) => bug("no ask")
