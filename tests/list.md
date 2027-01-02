@@ -262,6 +262,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | --- | --- | --- |
 | T-043 | `assert_bug.sndl` | A failed assert in ordinary code is a bug that names its expression |
 | T-358 | `assert_text.sndl` | The bug of a failed assert names the condition alone, whatever shares its line |
+| T-3457 | `become_in_for_lent.sndl` | Become in a for whose body uses what its generator has in-out |
 | T-257 | `become_states.sndl` | A state machine over three functions with `become`, run for a million steps |
 | T-1342 | `block_after_default.sndl` | A block in braces is the last argument, also after a default |
 | T-042 | `bug_supervise.sndl` | A bug stops a task and supervise reports it |
