@@ -1446,6 +1446,7 @@ Each breaks one rule, which its text names.
 | T-815 | `pull_in_search.sndl` | A generator given to `pull` and held across a `choose` |
 | T-3451 | `quoted_code_field.sndl` | Quoted code is not the type of a field |
 | T-3452 | `quoted_code_result.sndl` | Quoted code is not the type of a result |
+| T-3455 | `quoted_code_stored.sndl` | Quoted code is not stored |
 | T-3450 | `quoted_code_value.sndl` | Quoted code is written where it is given |
 | T-793 | `race_changes_var.sndl` | A branch of `race` changes a `var` from outside |
 | T-830 | `race_two_branches_object.sndl` | Two branches of `race` use one object that keeps state |
