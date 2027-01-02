@@ -197,6 +197,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-445 | `clause_ways_out.sndl` | An exit or a bug of a clause leaves by the handle, once the cleanups of the block have run |
 | T-444 | `cleanup_served.sndl` | Operations in the cleanups of a block its clause left: served, not served, and the bug caught inside the block |
 | T-3460 | `debug_print.sndl` | DebugPrint gives its value back, needs no effect, and on a line of its own runs in a debug build only, with its argument |
+| T-3488 | `default_provider_clauses.sndl` | A default provider written as clauses |
 | T-650 | `dropped_cleanup.sndl` | The cleanups of a dropped continuation perform operations: the handlers around the code that drops it take them |
 | T-270 | `effect_operations.sndl` | An effect declared in the file, its operations called bare and in the full form |
 | T-2111 | `effect_with_rest.sndl` | An effect with a rest variable is installed |
