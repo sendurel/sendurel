@@ -239,6 +239,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-730 | `passed_on.sndl` | A clause, or a `for`, that only passes an operation on gives what no level would give |
 | T-783 | `pinned_kept.sndl` | Pinned values that no kept continuation can take with it |
 | T-062 | `provider_scope.sndl` | A provider installed for a scope, and an inner one that hides it |
+| T-3033 | `provider_shared.sndl` | A provider with state is a plain value that is shared: it is installed twice, held by two names, and reached by two tasks |
 | T-523 | `provider_value.sndl` | A call on a provider kept in a value needs no effect, also with a call in its arguments, and the name of an effect read as a value needs it |
 | T-1335 | `pull_in_objects.sndl` | Objects that hold a pull, made and dropped inside each other |
 | T-820 | `pulled_left.sndl` | A block that holds a generator given to `pull` and does not go on |
@@ -1431,7 +1432,7 @@ Each breaks one rule, which its text names.
 | T-1358 | `program_gives_text.sndl` | A program whose last line is a text |
 | T-1359 | `program_manifest_late.sndl` | A line of the manifest below the first line of code |
 | T-1422 | `program_name_in_function.sndl` | A function beside the body of a program that reads a name of the body |
-| T-3440 | `provider_after_with.sndl` | A provider that keeps state is used by its name after the `with` that took it |
+| T-3034 | `provider_gives_captured.sndl` | A clause of a provider gives away the unique value the object captured, so two holders of the provider would own it |
 | T-825 | `provider_keeps_inout.sndl` | A function returns a provider that changes its in-out parameter |
 | T-618 | `provider_state_block.sndl` | A provider that keeps state runs a function whose effects are open |
 | T-361 | `provider_state_waits.sndl` | A provider that keeps state waits in a clause |
