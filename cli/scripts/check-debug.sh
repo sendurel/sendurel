@@ -22,6 +22,8 @@
 #    caller's line.
 # 5. The program built for Linux on ARM64 shows
 #    gdb the same, run by qemu.
+# 6. The program built for Windows on x64 shows
+#    gdb the same, run by Wine.
 # A tool that is not installed is said, and its
 # points are left out. SNDL=path names the tool
 # (default out/p9/sndl). Run from the root.
@@ -197,7 +199,8 @@ P
 # gdb_frames: the frames in what gdb printed
 gdb_frames() {
   grep '^#' | grep -v ' in main ()' |
-    sed -e 's/0x[0-9a-f]* \(\[PAC\] \)\?in //' -e 's/ ()//' -e 's/  */ /g' \
+    sed -e 's/0x[0-9a-f]* \(\[PAC\] \)\?in //' -e 's/ from .*//' \
+      -e 's/ ()//' -e 's/  */ /g' \
       -e 's/ at std\/.*//' -e 's/\$[0-9]*/$N/'
 }
 if command -v gdb > /dev/null; then
@@ -277,6 +280,40 @@ if command -v qemu-aarch64 > /dev/null &&
       out/lines-arm 2>&1 | gdb_frames)"
   kill $q 2> /dev/null
 else echo "skip ARM64: no qemu-aarch64 with gdb-multiarch"
+fi
+
+# 6: the same program for Windows on x64, run by
+# Wine, whose debugger serves gdb
+if command -v wine > /dev/null && command -v winedbg > /dev/null &&
+  command -v gdb > /dev/null; then
+  "$S" build --target windows-x64 -o out/lines.exe > /dev/null 2>&1
+  if command -v llvm-dwarfdump > /dev/null; then
+    expect "Windows: llvm-dwarfdump --verify" "No errors." \
+      "$(llvm-dwarfdump --verify out/lines.exe 2>&1 | tail -1)"
+  fi
+  "$S" build --target windows-x64 --strip -o out/stripped.exe > /dev/null 2>&1
+  expect "Windows: build --strip has no debug section" 0 \
+    "$(grep -c -a '\.debug_info' out/stripped.exe)"
+  port=$((20000 + ($$ + 7) % 20000))
+  # Wine stops in some containers with the whole
+  # environment
+  env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 timeout 300 \
+    winedbg --gdb --no-start --port $port out/lines.exe > /dev/null 2>&1 &
+  q=$!
+  { echo "target remote localhost:$port"
+    sed 's/^run$/continue/' "$tmp/gdb.txt"; } > "$tmp/gdb-win.txt"
+  # gdb asks until Wine's debugger listens
+  got=""
+  n=0
+  while [ -z "$got" ] && [ $n -lt 45 ]; do
+    sleep 2; n=$((n + 1))
+    got=$(timeout 200 gdb -q -batch -x "$tmp/gdb-win.txt" out/lines.exe 2>&1 |
+      gdb_frames)
+  done
+  same "Windows, gdb: the breakpoints, the callers and three steps" \
+    "$kept_gdb" "$got"
+  kill $q 2> /dev/null
+else echo "skip Windows: no wine with winedbg and gdb"
 fi
 
 [ $bad = 0 ] && echo "check-debug: all passed"
