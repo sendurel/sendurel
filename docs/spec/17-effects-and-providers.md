@@ -296,6 +296,7 @@ given Trace = noTrace
 ```
 
 - An effect has at most one default. It is declared in the effect's module.
+- The default is a value, as above, or the clauses of the operations themselves: `given Ask =`, and `.ask(k) => k + 1` below it.
 - A default that differs by target is declared in the target files of that module, one in each. Builds and targets shows the form.
 - `main` gets every default. A `with` replaces one for its block.
 - An effect with no default must still be installed, or the build fails at `main` or at the test that needs it.
