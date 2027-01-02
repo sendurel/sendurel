@@ -253,7 +253,7 @@ loop
 
 `race` is for work whose losers may be thrown away, as two requests for one page. A `race` of two receives can lose an item: both branches may take one, and only one wins. Use `select` there.
 
-`for` walks a channel through `Each<C => T ..R>`, a small interface of core for what can be walked once. It has `each` and no `size`. A given writes the exits and needs of its `each` in `R`, as `Index` does, so a channel's given needs `Async`, and so does the `for` that walks it. `Seq` extends it.
+`for` walks a channel through `Each<C => T ..R>`, a small interface of core for what can be walked once. It has `each` and no `size`. A given writes the exits and needs of its `each` in `R`, as `Index` does, so a channel's given needs `Async`, and so does the `for` that walks it. `Seq` extends it. The body owns each item, so a channel of resources is walked the same way, and an item that the loop leaves behind stays in the channel.
 
 **A task with a pinned value stays on its thread.** The root task, which runs `main`, stays on the main thread of the process, so a GUI that needs that thread works from `main`. Any other task is fixed to its thread from the moment it makes a pinned value until it ends. The scheduler moves no fixed task. State and borrowing has pinned values.
 

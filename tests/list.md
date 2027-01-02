@@ -496,6 +496,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1702 | `each_gives.sndl` | `Each` gives its items away, and takes the value that is walked |
 | T-1610 | `finish.sndl` | A value of a type marked `@finish` is finished by a function that takes it over, and closed on an exit, a bug and a cancel |
 | T-1623 | `finished_branch.sndl` | The resource of a branch that is over is closed when another branch of the `par` leaves, and when it loses a `race` |
+| T-3449 | `for_gives.sndl` | A `for` over `xs.taken`, a generator or a channel of resources owns each item, and what is left is closed when the loop is left early |
 | T-1609 | `generic_close.sndl` | A generic function closes what a value of its type variable holds, whatever the type is |
 | T-079 | `in_out.sndl` | Pop through an in-out argument and through a dot call |
 | T-080 | `in_out_exit.sndl` | An in-out argument is written back when the function leaves by an exit |
@@ -1196,6 +1197,8 @@ Each breaks one rule, which its text names.
 | T-990 | `fn_items_untyped.sndl` | A list with no type written, of functions that need an effect |
 | T-973 | `fn_of_if_untyped.sndl` | A `let` with no type written, whose value is an `if` of two functions, one with an exit |
 | T-989 | `fn_types_in_list.sndl` | A list of functions that need an effect, given where a list of functions with none is expected |
+| T-3451 | `for_gives_close_needs.sndl` | A `for` that is given its items may close those that are left, so its function needs what their `close` needs |
+| T-3450 | `for_gives_dropped.sndl` | The body of a `for` that is given its items drops one |
 | T-1179 | `for_pattern_fails.sndl` | The pattern of a `for` that can fail |
 | T-1139 | `foreign_exit.sndl` | A foreign function that writes an exit |
 | T-1180 | `format_digits_kind.sndl` | A format specifier with digits and the kind `x` |

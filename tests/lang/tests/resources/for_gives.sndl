@@ -1,0 +1,205 @@
+// T-3449: A `for` over `xs.taken`, a generator or a channel of resources owns
+//   each item, and what is left is closed when the loop is left early
+// reference: 21-resources.md, Resource types
+
+import std/sync { channel }
+import std/test { expectBug }
+import std/time { sleep }
+
+resource codata Conn =
+  .name(): Str
+  .close()
+
+fn conn(t: Shared<List<Str>>, n: Str): Conn =
+  .name() => n
+  .close() => note(t, "close {n}")
+
+fn note(t: Shared<List<Str>>, s: Str) = t.update(xs => xs + [s])
+
+fn conns(t: Shared<List<Str>>): List<Conn> =
+  [conn(t, "a"), conn(t, "b"), conn(t, "c")]
+
+test "each, the first one first" {
+  let t = Shared<List<Str>>([])
+  for c in conns(t).taken
+    c.close()
+  assert t.value == ["close a", "close b", "close c"]
+}
+
+test "break closes the rest" {
+  let t = Shared<List<Str>>([])
+  for c in conns(t).taken
+    c.close()
+    break
+  note(t, "after")
+  assert t.value == ["close a", "close c", "close b", "after"]
+}
+
+test "break before the item is closed" {
+  let t = Shared<List<Str>>([])
+  for c in conns(t).taken
+    use own = c
+    if own.name() == "b" then break
+  note(t, "after")
+  assert t.value == ["close a", "close b", "close c", "after"]
+}
+
+fn upTo(t: Shared<List<Str>>, stop: Str) | found =
+  for c in conns(t).taken
+    let here = c.name() == stop
+    c.close()
+    if here then exit found
+
+test "an exit closes the rest" {
+  let t = Shared<List<Str>>([])
+  upTo(t, "a") orelse note(t, "found")
+  assert t.value == ["close a", "close c", "close b", "found"]
+}
+
+fn firstName(t: Shared<List<Str>>): Str =
+  for c in conns(t).taken
+    use own = c
+    return own.name()
+  "none"
+
+test "a return closes the rest" {
+  let t = Shared<List<Str>>([])
+  assert firstName(t) == "a"
+  assert t.value == ["close a", "close c", "close b"]
+}
+
+test "a bug closes the rest" {
+  let t = Shared<List<Str>>([])
+  let _ = expectBug {
+    for c in conns(t).taken
+      c.close()
+      bug("stop")
+  }
+  assert t.value == ["close a", "close c", "close b"]
+}
+
+test "continue" {
+  let t = Shared<List<Str>>([])
+  for c in conns(t).taken
+    use own = c
+    if own.name() == "b" then continue
+    note(t, own.name())
+  assert t.value == ["a", "close a", "close b", "c", "close c"]
+}
+
+test "each to a task of its own" {
+  with Async = deterministic()
+  let t = Shared<List<Str>>([])
+  scope s
+    for c in conns(t).taken
+      s.spawn(c) { d =>
+        use own = d
+        note(t, own.name())
+      }
+  assert t.value == ["a", "close a", "b", "close b", "c", "close c"]
+}
+
+// a generator of resources, with one of its own
+fn accept(t: Shared<List<Str>>) needs Yield<Conn> =
+  use log = conn(t, "listener")
+  yield(conn(t, "1"))
+  yield(conn(t, "2"))
+  yield(conn(t, "3"))
+
+test "a generator, walked whole" {
+  let t = Shared<List<Str>>([])
+  for c in accept(t)
+    c.close()
+  assert t.value == ["close 1", "close 2", "close 3", "close listener"]
+}
+
+test "a generator, left by break" {
+  let t = Shared<List<Str>>([])
+  for c in accept(t)
+    use own = c
+    if own.name() == "2" then break
+  note(t, "after")
+  assert t.value == ["close 1", "close 2", "close listener", "after"]
+}
+
+test "a handler that owns what is yielded" {
+  let t = Shared<List<Str>>([])
+  handle accept(t)
+    .yield(c) =>
+      c.close()
+      resume()
+  assert t.value == ["close 1", "close 2", "close 3", "close listener"]
+}
+
+test "a handler that stops" {
+  let t = Shared<List<Str>>([])
+  handle accept(t)
+    .yield(c) =>
+      c.close()
+  note(t, "after")
+  assert t.value == ["close 1", "close listener", "after"]
+}
+
+// a canceled task
+fn slow(t: Shared<List<Str>>) needs Async =
+  for c in conns(t).taken
+    use own = c
+    note(t, own.name())
+    sleep(10.sec)
+
+fn short() needs Async = sleep(15.sec)
+
+test "a canceled task closes the rest" {
+  with Async = deterministic()
+  let t = Shared<List<Str>>([])
+  race
+    slow(t)
+    short()
+  note(t, "after")
+  assert t.value == ["a", "close a", "b", "close b", "close c", "after"]
+}
+
+// a channel of resources
+test "a channel of resources" {
+  with Async = deterministic()
+  let t = Shared<List<Str>>([])
+  scope s
+    let ch = s.channel<Conn>(2)
+    s.spawn {
+      for c in conns(t).taken
+        ch.send(c) orelse bug("closed")
+      ch.close()
+    }
+    for c in ch
+      use own = c
+      note(t, own.name())
+  assert t.value == ["a", "close a", "b", "close b", "c", "close c"]
+}
+
+test "a channel of resources, left by break" {
+  with Async = deterministic()
+  let t = Shared<List<Str>>([])
+  scope s
+    let ch = s.channel<Conn>(3)
+    for c in conns(t).taken
+      ch.send(c)
+    ch.close()
+    for c in ch
+      use own = c
+      note(t, own.name())
+      break
+    note(t, "left")
+  note(t, "after")
+  assert t.value == ["a", "close a", "left", "close c", "close b", "after"]
+}
+
+test "a long list of plain values" {
+  var sum = 0
+  for x in (0..2000).toList.taken
+    sum += x
+  assert sum == 1999000
+  let none: List<Int> = []
+  for x in none.taken
+    sum += x
+  assert sum == 1999000
+}

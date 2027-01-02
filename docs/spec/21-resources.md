@@ -199,6 +199,14 @@ conns.consume { c =>
 }
 ```
 
+`conns.taken` is the list as a value that a `for` takes over, so the body of the loop owns each item. A `break`, a `return`, an exit, a bug and a cancel close the items that are left. A generator that yields resources and a channel of them are walked the same way.
+
+```
+for c in conns.taken
+  if full() then break
+  s.spawn(c) { own => serve(own) }
+```
+
 A resource that a pattern takes out of a value is owned by its name: the block of the arm closes it, returns it or passes it on. In an arm for `None`, for another case with no fields or for `[]`, the value that was matched has nothing left to close. The same holds for a name or `_` where the arms above take every value with a resource, as `_` below `Some(x)`.
 
 ```
