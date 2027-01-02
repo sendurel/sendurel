@@ -207,15 +207,17 @@ match conn
   None => ()
 ```
 
-Where the value has a name of a `use`, an arm may also take nothing and only read. The `use` then still closes the whole value. An arm that takes one part takes them all: it is an error to leave another resource.
+So `match x` takes what the pattern names, and `match &x` only reads. The same holds for `x is P` and `&x is P`. It is one rule for every value, also for a name of a `use`. To read a resource that the `use` closes later, match a borrow of it:
 
 ```
 use conn = find(a)
-match conn
+match &conn
   Some(c) => print(c.id())
   None => ()
 // conn is closed here
 ```
+
+Without the `&`, an arm takes the resource out of the `use`, and it is an error to drop it. An arm that takes one part takes them all: it is an error to leave another resource.
 
 A part that has no name in the pattern counts too, as `_` or a field behind `..`, and so does the field beside one that moves. Nothing would close it. Only the pattern of a `use` line closes what its `_` stands for.
 

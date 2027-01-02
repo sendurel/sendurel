@@ -516,7 +516,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-3487 | `index_names_borrow.sndl` | `let d = cs[1]` names a borrow of the item, for every collection |
 | T-3427 | `item_in_its_place.sndl` | An item that is not plain is named, exchanged or taken out |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
-| T-1625 | `match_of_use.sndl` | A pattern on a name of a `use`: the part that an arm takes is closed once, and where the arm only reads, the `use` closes the whole |
+| T-1625 | `match_of_use.sndl` | A pattern on a name of a `use`: the part that an arm takes is closed once, and a pattern on `&x` only reads |
 | T-1624 | `moved_in_block.sndl` | A resource of a `use` that moves inside a branch of `par` or `race`, or inside the block of `supervise` or `scope`, is closed once |
 | T-1622 | `moved_operand.sndl` | A resource that is moved into a call, a tuple, a list, a map, a field or a change is closed when a later part leaves by an exit, a bug or a cancel |
 | T-077 | `object_var.sndl` | A counter object that captures a var |
@@ -1325,6 +1325,7 @@ Each breaks one rule, which its text names.
 | T-874 | `mark_as_not.sndl` | The mark `!` where no argument is passed in-out |
 | T-3417 | `mask_cast_size.sndl` | A mask cast to wider lanes |
 | T-228 | `match_missing_case.sndl` | A `match` that misses a case |
+| T-3481 | `match_only_reads.sndl` | `match x` takes what its pattern names, also where `x` is a name of a `use`: an arm that only reads matches `&x` |
 | T-1626 | `match_takes_half.sndl` | An arm that takes one resource of a pattern takes them all, also where the value has a name of a `use` |
 | T-637 | `member_need_missing.sndl` | A clause cannot show a value of the member's own type variable without a need |
 | T-235 | `minus_power.sndl` | A unary minus directly on the base of `**` |

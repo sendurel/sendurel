@@ -257,9 +257,12 @@ class Fn:
 
     def match(self, x, t, env, d, pend, used, loop=False,
               arms=None):
-        """A `match` on `x`. `used`: it has a name of a `use`."""
-        out = ['match %s' % x]
+        """A `match` on `x`. `used`: it has a name of a `use`.
+        A pattern on `&x` only reads, and one on `x` takes."""
         arms = arms or self.arms(t)
+        if used and self.may(.3):
+            return self.reads(x, t, env, d, pend, loop, arms)
+        out = ['match %s' % x]
         left = list(env)
         cut = self.rnd.randrange(len(arms)) if used and self.may(.25) else 99
         full = []
@@ -293,16 +296,39 @@ class Fn:
                     both = q
             if both:
                 lines = self.either(b, both, t, mine, d, pend, loop)
-            elif used and b and self.may(.35):
-                lines = ['t += ' + self.read(n, nt) for n, nt in b
-                         if self.may(.7)] or ['t += 1']
-                if not pend and self.may(.4):
-                    lines += self.risk(False)
             else:
                 lines = self.body(b, mine, d, pend, loop)
             left = [v for v in left if v in mine]
             out += ['  %s =>' % p] + ['    ' + n for n in lines]
         env[:] = left
+        return out
+
+    def reads(self, x, t, env, d, pend, loop, arms):
+        """A `match` on `&x`, whose arms only read."""
+        out = ['match &%s' % x]
+        left = list(env)
+        for p, b in arms:
+            if b and self.may(.25):
+                p += ' if %s' % self.read(*b[0]) + ' > 0'
+                out += ['  %s => t += 1' % p]
+                p = p.split(' if ')[0]
+            b = list(b)
+            if b and ' | ' not in p and self.may(.3):
+                b.append((self.new('w'), t))
+                p += ' as ' + b[-1][0]
+            lines = ['t += ' + self.read(n, nt) for n, nt in b
+                     if self.may(.7)] or ['t += 1']
+            if not pend and self.may(.4):
+                lines += self.risk(False)
+            mine = list(env)
+            if d > 0 and not pend and self.may(.3):
+                lines += self.block(mine, d - 1, 1, loop)
+            left = [v for v in left if v in mine]
+            out += ['  %s =>' % p] + ['    ' + n for n in lines]
+        env[:] = left
+        # `x` still has its value
+        if re.fullmatch(r'u\d+', x):
+            env.append((x, t))
         return out
 
     def either(self, b, w, t, env, d, pend, loop):
@@ -440,15 +466,16 @@ class Fn:
         if not arms:
             return ['t += take%s(%s)' % (t, x)]
         p, b = self.one(*arms)
-        out = 'if %s is %s' % (x, p)
+        reads = self.may(.35)
+        out = 'if %s%s is %s' % ('&' if reads else '', x, p)
         mine = list(env)
         n, nt = b[0]
         if self.may(.3):
             out += ' and %s > 0' % self.read(n, nt)
-        if len(b) == 1 and self.may(.2):
+        if not reads and len(b) == 1 and self.may(.2):
             out += ' and take%s(%s) > 0' % (nt, n)
             lines = ['t += 1']
-        elif self.may(.3):
+        elif reads:
             lines = ['t += ' + self.read(n, nt)] + self.risk(False)
         else:
             lines = self.body(b, mine, d, False, loop)
@@ -456,6 +483,8 @@ class Fn:
         if self.may(.4):
             out += ['else'] + self.branch(env, d, 1, loop)
         self.gone(env, mine)
+        if reads:
+            env.append((x, t))
         return out
 
     def tasks(self, env):
