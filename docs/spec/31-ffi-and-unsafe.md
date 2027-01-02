@@ -34,7 +34,7 @@ let b = unsafe p.offset(2).load()
 let c = unsafe crc32(0, a.ptr, 16)
 ```
 
-- These need it: a call of a foreign function, a call through a `Ptr`, `bindLate`, `Kept.at`, `Kept.release`, `a.ptr`, the functions `load`, `store`, `offset`, `cast`, `field` and `Ptr.at`, `Bytes.fromPtr`, `Str.fromCStr`, and `Library.open` of `std/os`. Without it the call is an error.
+- These need it: a call of a foreign function, a call through a `Ptr`, `bindLate`, `Kept.at`, `Kept.release`, `a.ptr`, the functions `load`, `store`, `offset`, `cast`, `field` and `Ptr.at`, `Bytes.fromPtr`, `Str.fromCStr`, `Simd.loadPtr`, and `Library.open` of `std/os`. Without it the call is an error.
 - One `unsafe` covers its whole operand: the call, its receiver and its arguments.
 - It is not a reserved word: it is the prefix only where an operand follows it on its line, and elsewhere it is a name.
 - `unsafe` needs a grant in the build manifest, and so does a function of an `extern`, in C or in assembly. The grants are the trace of foreign code through the tree of dependencies. [Packages](../toolchain/03-packages.md) has them.

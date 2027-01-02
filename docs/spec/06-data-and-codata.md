@@ -136,7 +136,7 @@ let p: Point = Size(1, 2)  // error
 
 An expression that never gives a value, as `return`, `exit` or `bug(...)`, has the type `Never`. It fits wherever a value is expected.
 
-**There is no variance** and no subclassing. Two types with type arguments are the same only when their arguments are the same. The only subtyping is on exits and effects: a function with fewer exits or fewer needs can be used where more are allowed. That holds where the function type is itself the expected type: a parameter, a field or a result. Inside a type argument the two function types must be the same.
+**There is no variance** and no subclassing. Two types with type arguments are the same only when their arguments are the same. The only subtyping is on exits and effects: a function with fewer exits or fewer needs can be used where more are allowed. That holds where the function type is itself the expected type: a parameter, a field or a result. Inside a type argument the two function types must be the same. Besides that, a value fits where less is asked of its holder: a plain provider where a `resource` one is expected, a `![T]` or a list where a `&[T]` is, and a kept function where a borrowed one is. The page of each has the rule.
 
 ```
 fn run(f: keep Int -> Int | bad) = ...
