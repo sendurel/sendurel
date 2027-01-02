@@ -193,7 +193,7 @@ sched: longest ready wait 1830.925 ms, task 1
 The first line is one line in the output.
 
 - **threads** ran tasks: the main thread, those of `threadPool` and those of `background`.
-- **tasks** were made, **taken over** by an idle thread of the pool before their first turn, and **background** blocks got a thread.
+- **tasks** were made, **taken over** by another thread of the pool before their first turn, and **background** blocks got a thread.
 - **The longest turn** is the longest time a task ran between two suspension points. **The longest ready wait** is the longest time a task could run and did not.
 - A long turn beside a long wait says that one task held up another. `background` around the work of the long turn is the way out. With the turns of 10 ms below, a long turn is one with no round of a loop that could give way.
 - Task 0 is the main task. On one thread the numbers start again at 1 when no task is left.
@@ -203,6 +203,8 @@ The first line is one line in the output.
 ## The turns of 10 ms
 
 Each round of a `loop`, a `while` and a `for` over a range or a generator compares one word of the process with 0. An interrupt sets the word, and so does a timer of the runtime, when a task has run for 10 ms while another task, a timer or a descriptor of its thread waits. The round then calls the scheduler, which gives way.
+
+Under `threadPool` a started task stays on its thread, so a thread that started a new task at each end of a turn would soon have them all, and a free thread would find none to take over. When a turn of a task is over for the first time while new tasks wait on the thread, the thread leaves them to others for 50 ms, and for 50 ms more for each ready task whose last turn was cut too. It runs its started tasks meanwhile. With none of these it starts a new one at once. When the time is over it starts one, and hands one to each busy thread that has no more started tasks, so long tasks gather on no thread.
 
 - The timer is a thread of its own. It starts at the first need, looks every 5 ms, and sleeps while no thread has a second thing to do. So a turn lasts 10 to 15 ms, and a program that runs one task has no such thread.
 - A cancel that waits lands at such a round too, and what the loop held is given back, also what was in registers.
