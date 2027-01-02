@@ -158,6 +158,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-2002 | `small_records_in_line.sndl` | A list of small records of numbers is the same value, whether it holds their words in line or their boxes |
 | T-2001 | `small_records_in_lists.sndl` | A pair or a small record read from a list, a field or a parameter, and handed on, keeps its value: no other place changes with it |
 | T-2006 | `small_records_in_records.sndl` | A small record of numbers in a field is the same value, whether its words lie in the larger record or in a box |
+| T-3464 | `template_typed.sndl` | A template whose function names the type of its values, a generic one, a number written out, and the plain template beside them |
 | T-474 | `template_values.sndl` | The values of a template, a tag with an exit, and a triple-quoted one |
 | T-104 | `templates.sndl` | A string template passed to a function that sees its parts |
 | T-301 | `update_rules.sndl` | One rule for the parts of a with, places and the update forms |
@@ -1513,7 +1514,12 @@ Each breaks one rule, which its text names.
 | T-828 | `stored_lambda_var.sndl` | A lambda that changes a `var` is stored in a list, and a task takes the list |
 | T-1214 | `sum_of_refinement.sndl` | The sum of a refinement is not that type |
 | T-1403 | `tag_unknown.sndl` | A name in the argument of an annotation is a name of the module |
+| T-3467 | `template_check_limit.sndl` | The check of a template that never ends |
+| T-3469 | `template_check_mark.sndl` | `@checked` on a function that takes no template, with the name of no function, and with functions that are no check: one with an effect, one with a result, one with two parameters |
+| T-3466 | `template_check_refuses.sndl` | A template whose fixed parts the check of its function refuses, by an exit and by a bug |
+| T-3468 | `template_check_system.sndl` | The check of a template that reads a file |
 | T-479 | `template_specifier.sndl` | A format specifier in a template |
+| T-3465 | `template_value_no_given.sndl` | A value that the type of a template's values has no given for |
 | T-691 | `test_kept_no_handler.sndl` | A kept continuation is resumed in a test with no handler of its effect around |
 | T-638 | `test_no_provider.sndl` | A test calls a function whose effect has no provider in the test, also inside `expectBug` |
 | T-1215 | `text_indexed.sndl` | No character of a text is read by index |
