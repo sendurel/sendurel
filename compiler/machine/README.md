@@ -403,8 +403,10 @@ register is chosen in it and no pass changes it.
   the runtime with no convention. Its symbol is its
   plain name, so the code written here calls it as
   it calls a routine of `rt.sndl`. A name in braces
-  that is no table is a symbol, as in
-  `call {sndl_nomethod}`. Of such a text only the
+  that is no table is a symbol: a function of the
+  runtime when it starts with `rt`, as in
+  `call {rtNoMethod}`, and else the name itself.
+  Of such a text only the
   instructions and their features are checked.
 - Where compile time has not run, as for the
   runtime in this library's own tool, the text is
