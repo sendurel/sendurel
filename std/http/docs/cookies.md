@@ -48,7 +48,9 @@ pub data Cookie = (
 pub fn withCookie(r: Response, c: Cookie)
     : Response | bad: ParseError
 pub fn withoutCookie(r: Response, name: Str,
-    path: Str = "/"): Response
+    path: Str = "/",
+    domain: Option<Str> = None,
+    secure: Bool = true): Response
     | bad: ParseError
 ```
 
@@ -58,7 +60,7 @@ pub fn withoutCookie(r: Response, name: Str,
 - **A program for plain `http`,** as on a developer's machine, writes `secure: false`. A browser keeps a `Secure` cookie from `http://localhost`, but not from another plain address.
 - `AnySite` is written `SameSite=None`. It needs `secure`, as browsers drop it otherwise.
 - With neither `maxAge` nor `expires`, the browser drops the cookie when it closes. `maxAge` counts in whole seconds.
-- Each `withCookie` adds one `Set-Cookie`. `withoutCookie` sets an empty value with `Max-Age=0`; the `path` must be the one the cookie was set with.
+- Each `withCookie` adds one `Set-Cookie`. `withoutCookie` sets an empty value with `Max-Age=0`; the `path` and the `domain` must be the ones the cookie was set with. A cookie that was set with `secure: false` over plain http is taken away with `secure: false` too: a browser refuses a `Secure` cookie that comes over plain http.
 
 **Nothing is escaped in silence.** `withCookie` exits `bad` for:
 

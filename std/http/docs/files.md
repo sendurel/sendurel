@@ -41,6 +41,7 @@ pub fn contentType(name: Str): Str
 
 - **The path of a request names the file.** `/css/site.css` is the file `css/site.css` of the folder, or the key `css/site.css` of the map that `embedDir` gives.
 - **A folder gives its `index`.** `/` and `/docs/` give `index.html` there. A folder has no listing.
+- A folder asked without the slash at its end, `/docs`, is answered 301 to `docs/`, so the links of its page lead to the right place. A file asked with a slash, `/a.txt/`, is 404.
 - Only `GET` and `HEAD` are answered. Another method is 405 with `Allow`.
 - What is not found is 404, through the exit `refuse`.
 - `maxAge` writes `Cache-Control: max-age=`, in seconds.
@@ -51,7 +52,9 @@ pub fn contentType(name: Str): Str
 
 - `files` reads through `fs.rooted(dir)`. A `..` and a link that lead out of `dir` are refused there, whatever the path says. A link that stays inside is followed.
 - `.` and `..` parts of a path are dropped before that, also as `%2e`.
-- A part that starts with a dot is 404, so `.env` and `.git` are not served.
+- A part that starts with a dot is 404, so `.env` and `.git` are not served. `files` also looks at the real name of the file, with links followed: a link to a file or a folder under `.git` is 404, and so is a short name of Windows such as `ENV~1` for `.env`.
+- On Windows, `files` answers 404 to a part with a colon. `a.txt:Zone.Identifier` and `a.txt::$DATA` name streams of a file there. On other systems a colon is a letter of a name.
+- A part that ends with a dot or a space is 404. Windows drops both at the end of a name, so `a.txt.` would name `a.txt`.
 - A part that holds a `/`, a `\` or a zero byte after decoding is 404, and so is an empty part in the middle.
 
 ## What an answer has
@@ -73,6 +76,5 @@ pub fn contentType(name: Str): Str
 ## Not decided
 
 - The names `files`, `embedded` and `otherwise`.
-- Whether a folder without a slash at its end redirects. Today `/docs` is 404 for a folder of `files`, and gives the index for `embedded`.
 - A file is read whole for each request. Sending it in pieces waits for a route with a handler of pieces.
 - Files packed beforehand (`site.css.gz`), a listing of a folder, and more types.
