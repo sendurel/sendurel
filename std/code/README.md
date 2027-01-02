@@ -299,6 +299,34 @@ fn doubled(e: Expr): Expr =
       e.parts.map(doubled))
 ```
 
+## The body of a marked function
+
+```
+pub annotation quoted on fn
+
+pub fn bodyOf(call: Expr): Expr | none
+```
+
+A function marked `@quoted` gives its body to the quoted code that calls it. `bodyOf` takes the `Call`, or the `Global` that names the function, and gives the function as a `Lambda`.
+
+```
+@quoted
+fn isAdult(u: User): Bool =
+  u.age >= 18
+
+// in the library, for
+// u => isAdult(u) and u.active
+Call(_, args) =>
+  let f = bodyOf(e) orelse
+    refuse(e, "not marked `@quoted`")
+  ...
+```
+
+- The `Lambda` has the parameters of the function as its patterns, and the body as its part. Its source is the function from `fn` on.
+- A marked function that the body calls has its body too: ask `bodyOf` of the `Call` in the body.
+- The exit is `none` for a function with no mark, for a node that is no `Call` or `Global`, and for a node that a library made with `node`.
+- The names of a body are its parameters and what it binds. A name of a module is a `Global`.
+
 ## Refusing
 
 ```
