@@ -310,7 +310,8 @@ pub resource codata H2Stream =
   .next(): StreamEvent
       | end | lost: Lost
   .head(fields: List<HeaderField>,
-        end: Bool = false) | lost: Lost
+        end: Bool = false,
+        body: Bytes = b"") | lost: Lost
   .write(data: Bytes, end: Bool = false)
       | lost: Lost
   .reset(code: ErrorCode)
@@ -329,6 +330,7 @@ pub data Lost = (
 
 - `next` gives what came, in its order: a header list or a piece of the body. It exits `end` after the last frame of the other end. `over` says that the list was cut at `listSize`.
 - `head` sends a header list, and `write` a piece of the body. `end` marks the last frame of this end.
+- A `body` given to `head` goes out after the list, in the same write as far as the windows have room. `end` then ends the stream after the body. So a short answer is one write.
 - `write` waits while the other end's windows are full. After `stallTime` without room it resets the stream with `CANCEL`.
 - A stream that is closed before both ends have sent their last frame is reset.
 - `Lost` says why a stream or the connection is over. `whole` is true when the connection is over. `untouched` is true when the other end did nothing with the stream, so its request may be sent again.

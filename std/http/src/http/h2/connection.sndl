@@ -28,8 +28,12 @@ pub resource codata H2Stream =
       | end
       | lost: Lost
   /// Sends a header list: the answer's of a
-  /// server, or the last one of either end.
-  .head(fields: List<HeaderField>, end: Bool = false)
+  /// server, or the last one of either end. A
+  /// `body` goes out after it, in the same write
+  /// as far as the windows have room, and `end`
+  /// then ends the stream after the body.
+  .head(fields: List<HeaderField>, end: Bool = false,
+        body: Bytes = b"")
       | lost: Lost
   /// Sends a piece of the body. It waits while
   /// the other end gives no window.
@@ -51,7 +55,8 @@ pub codata PlainStream =
   .next(): StreamEvent
       | end
       | lost: Lost
-  .head(fields: List<HeaderField>, end: Bool = false)
+  .head(fields: List<HeaderField>, end: Bool = false,
+        body: Bytes = b"")
       | lost: Lost
   .write(data: Bytes, end: Bool = false)
       | lost: Lost
@@ -378,13 +383,13 @@ fn fill(k: Link, r: !Reading, n: Int)
         if left <= 0.ms then
           exit bad(ConnectionError(SettingsTimeout,
             "no answer to the settings"))
-        timeout(left) { k.c.read(65536) }
+        timeout(left) { k.c.read(16384) }
           on late =>
             exit bad(ConnectionError(SettingsTimeout,
               "no answer to the settings"))
       else if k.limits.idleTime is Some(d) then
         idleRead(k, d)
-      else k.c.read(65536)
+      else k.c.read(16384)
     r = r with (buffer: rest + piece, at: 0)
 
 // a read of a connection that may not stay
@@ -395,7 +400,7 @@ fn idleRead(k: Link, most: Duration): Bytes
     | bad: H2Error
     needs Async =
   loop
-    return timeout(most) { k.c.read(65536) }
+    return timeout(most) { k.c.read(16384) }
       on late =>
         let c = k.core.value
         if c.ownOpen + c.theirOpen == 0 then
@@ -825,11 +830,47 @@ fn streamOf(k: Link, s: Int): H2Stream
   let p = plainOf(k, s)
   .id() => s
   .next() => p.next()
-  .head(fields, end) => p.head(fields, end)
+  .head(fields, end, body) => p.head(fields, end, body)
   .write(data, end) => p.write(data, end)
   .reset(code) => p.reset(code)
   .plain() => p
   .close() => p.close()
+
+// Sends a piece of the body of a stream, in as
+// many frames as the windows ask for.
+fn writeData(k: Link, s: Int, data: Bytes, end: Bool)
+    | lost: Lost
+    needs Async, Clock =
+  var at = 0
+  loop
+    var state: Reserved = Room(0)
+    k.core.update(c =>
+      let (n, x) = reserve(c, s, data.size - at)
+      state = x
+      n)
+    match state
+      NoStream(why) => exit lost(why)
+      NoRoom(space) =>
+        timeout(k.limits.stallTime) {
+          waitFor(k, space)
+        }
+          on late =>
+            let why = Lost(Cancel,
+              "the other end gave no window", false,
+              false)
+            k.core.update(c =>
+              faulted(c, s, Cancel, why.message))
+            put(k, frameBytes(ResetStream(s, Cancel)))
+              orelse ()
+            nudgeStream(k, s)
+            exit lost(why)
+      Room(n) =>
+        let last = end and at + n == data.size
+        put(k, frameBytes(Data(s, data[at..(at + n)],
+          last)))
+        at += n
+        if last then k.core.update(c => outEnded(c, s))
+        if at == data.size then return
 
 fn plainOf(k: Link, s: Int): PlainStream
     needs Async, Clock =
@@ -848,56 +889,39 @@ fn plainOf(k: Link, s: Int): PlainStream
         AtEnd => exit end
         Gone(why) => exit lost(why)
         Wait(news) => waitFor(k, news)
-  .head(fields, end) =>
+  .head(fields, end, body) =>
     var state: Reserved = Room(0)
+    var sent = 0
     let r = shield {
       capture {
         timeout(k.limits.stallTime) {
           hold(k.out) {
             k.core.update(c =>
-              let (n, x) = reserve(c, s, 0)
+              let (n, x) = reserve(c, s, body.size)
               state = x
               n)
-            if state is Room(_) then
-              k.c.write(headBytes(k, s, fields, end))
+            match state
+              NoStream(_) => ()
+              NoRoom(_) =>
+                k.c.write(headBytes(k, s, fields, false))
+              Room(n) =>
+                sent = n
+                if n == 0 then
+                  k.c.write(headBytes(k, s, fields, end))
+                else
+                  k.c.write(headBytes(k, s, fields, false)
+                    + frameBytes(Data(s, body[..n],
+                      end and n == body.size)))
           }
         }
       }
     }
     if state is NoStream(why) then exit lost(why)
     broken(k, r is Late, if r is Net(e) then Some(e) else None)
-    if end then k.core.update(c => outEnded(c, s))
-  .write(data, end) =>
-    var at = 0
-    loop
-      var state: Reserved = Room(0)
-      k.core.update(c =>
-        let (n, x) = reserve(c, s, data.size - at)
-        state = x
-        n)
-      match state
-        NoStream(why) => exit lost(why)
-        NoRoom(space) =>
-          timeout(k.limits.stallTime) {
-            waitFor(k, space)
-          }
-            on late =>
-              let why = Lost(Cancel,
-                "the other end gave no window", false,
-                false)
-              k.core.update(c =>
-                faulted(c, s, Cancel, why.message))
-              put(k, frameBytes(ResetStream(s, Cancel)))
-                orelse ()
-              nudgeStream(k, s)
-              exit lost(why)
-        Room(n) =>
-          let last = end and at + n == data.size
-          put(k, frameBytes(Data(s, data[at..(at + n)],
-            last)))
-          at += n
-          if last then k.core.update(c => outEnded(c, s))
-          if at == data.size then return
+    if sent < body.size then
+      writeData(k, s, body[sent..], end)
+    else if end then k.core.update(c => outEnded(c, s))
+  .write(data, end) => writeData(k, s, data, end)
   .reset(code) =>
     var had = false
     k.core.update(c =>
