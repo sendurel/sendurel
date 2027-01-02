@@ -27,7 +27,28 @@ match shape
 | `p as x` | What the pattern `p` matches, with the whole value bound to `x` as well |
 | `Html(src)` on a `Body` | A constructor of a view type, through a View given. See Patterns over opaque types, under Opaque types and views |
 
-A case can list alternatives with a bar between them, and each alternative binds the same names, with the same types. A name binds once in a pattern, so `(x, x)` is a compile error. The order of the names does not matter. A guard follows the pattern with `if`. A guard ends at `=>`: no lambda is read inside it, and one that is wanted there goes in parentheses.
+A case can list alternatives with a bar between them, and each alternative binds the same names. A name binds once in a pattern, so `(x, x)` is a compile error. The order of the names does not matter. A guard follows the pattern with `if`. A guard ends at `=>`: no lambda is read inside it, and one that is wanted there goes in parentheses.
+
+**A name may have another type in each alternative.** The arm is then checked once for each alternative, and compiled once for each, as if each had the guard and the body for itself.
+
+```
+data Column =
+  | Ints(ints: List<Int>)
+  | Floats(floats: List<Float>)
+  | Texts(texts: List<Str>)
+
+fn len(c: Column): Int =
+  match c
+    Ints(xs) | Floats(xs) | Texts(xs) =>
+      xs.size
+```
+
+- The guard and the body must be right for every alternative. A message that holds for one of them names it: "in the arm as checked for the alternative `Texts(xs)`".
+- The arm gives one type, whichever alternative matched, as the arms of a `match` do.
+- An alternative inside a pattern counts too: `Cell(Ints(xs) | Texts(xs), n)` is checked for each way through it. A pattern with more than 64 ways is a compile error when a name has two types in it.
+- The code of the arm is made once for each alternative, so a long body under many alternatives belongs in a generic function that the arm calls.
+- Alternatives whose names agree in type are one arm, checked and compiled once.
+- Only an arm of a `match` takes them. In `is`, `let` and a parameter the types agree.
 
 `as` binds a whole value and its parts in one pattern, so the value does not have to be built again. The pattern comes first and the name second, as in an import: `total as sum`.
 

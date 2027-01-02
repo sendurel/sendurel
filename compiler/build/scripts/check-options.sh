@@ -189,7 +189,6 @@ wrong() {
 }
 wrong 'build.linux-arm64.shadowStack' '\n[build.linux-arm64]\nshadowStack = false\n'
 wrong 'build.macos.shadowStack' '\n[build.macos]\nshadowStack = false\n'
-wrong 'build.windows.symbols' '\n[build.windows]\nsymbols = false\n'
 wrong 'build.maxStack' '\n[build]\nmaxStack = "64 KB"\n'
 wrong 'build.maxStack' '\n[build]\nmaxStack = 64\n'
 

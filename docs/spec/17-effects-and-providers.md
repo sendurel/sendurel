@@ -387,7 +387,7 @@ let no = replyExit(Db.find,
 
 **`Effect<E>` is a given the compiler writes for each effect.** A function generic in an effect needs it, as one generic in a type needs `Show<T>`. Nothing about the effect is looked up while the program runs. `mock<Int>()` is a compile error: `Int` is no effect.
 
-**A call matches by its data form.** A `match` on a `Call<E>` has a case for each operation, written in the data form. It covers every operation, or ends in `_`.
+**A call matches by its data form.** A `match` on a `Call<E>` has a case for each operation, written in the data form. It covers every operation, or ends in `_`. For an effect of another package it always ends in `_`, since that effect may get an operation.
 
 ```
 match c
@@ -411,7 +411,7 @@ match c
 
 **A block argument is kept in the call.** `send` hands the real block on. The text of a stored call writes it as `{...}`.
 
-**`debugPrint` needs nothing.** It is a function of core for hunting a fault. It writes a value in its literal form to the error stream, with the file and the line of the call, and gives nothing. It needs no `Console`, so it works deep in a chain of calls and in a public function, with no change to a type. Every use is a warning, so none stays in finished code.
+**`debugPrint` needs nothing.** It is a function of core for hunting a fault. It writes a value in its literal form to the error stream, with the file and the line of the call, and gives the value back. It needs no `Console`, so it works deep in a chain of calls and in a public function, with no change to a type. Every use is a warning, so none stays in finished code. Bugs and assertions has its rules, and what a release build does with it.
 
 ```
 debugPrint(state)

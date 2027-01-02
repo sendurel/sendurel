@@ -270,6 +270,7 @@ The first letter of a file says its subject.
 | `d*` | code added at compile time (D): `dgen` adds it, `dshape`, `dexpand` and `dblock` work it out, `dask` asks the interpreter, `dneeds` finds its needs |
 | `notetype` | the record type of an annotation |
 | `cases`, `fixtures`, `examples`, `laws` | what a run of tests adds |
+| `tcheck` | the `@checked` mark of a template function: what it names, and which function a literal's check is |
 | `u*` | uniqueness (U): `urec` writes the record, `ucheck` walks it, `ureach`, `ulocal`, `uleave` and `uwrite` say what a local reaches, uses, leaves and changes |
 | `x*`, `passon` | exits and effects (X): `xrec`, `xhook` and `xheld` write the record, `xsets` and `xsolve` work out the sets, `xcheck` checks them, `xfar`, `xgives`, `xpinned`, `xtask` and `xtemps` follow calls |
 | `xallow`, `xgrant` | what a dependency may reach (X17, X22), and R32 and R34 |
@@ -640,7 +641,7 @@ The page is that of the reference.
 | B12 | a field that the type, or one of its cases, does not have | [Data and codata][data] |
 | B13 | a clause for an operation that is not there | [Objects][obj] |
 | B14 | an object that lacks a clause, also one that `..` cannot forward because it takes the object over | [Objects][obj] |
-| B15 | a literal that does not fit its type | [Literals][lit] |
+| B15 | a literal that does not fit its type; an insertion of a template whose type is no value of the template; a `@checked` mark that does not name a check | [Literals][lit] |
 | B16 | a last line with a value, in a function that writes no result type | [Functions and exits][fn] |
 | B17 | a named argument that names no parameter or names one twice, or a positional one after it that is not allowed | [Calling functions][call] |
 | B18 | a parameter of a lambda whose type is not known | [Function values][fv] |
@@ -700,6 +701,7 @@ The page is that of the reference.
 | B151 | a use in Sendurel of a routine of an `extern "none"` | [FFI][ffi] |
 | B160 | a `Simd` or a `Mask` whose lane is no number type, or whose size is not 16, 32 or 64 bytes | [Primitive types][prim] |
 | B161 | a lane, a cast or a container that does not fit the vector | [Primitive types][prim] |
+| B162 | a `debugPrint` on a line of its own whose argument changes a variable, needs an effect, takes a resource over or can leave through an exit | [Bugs and assertions][bug] |
 
 ### Compile time: D
 
@@ -774,7 +776,7 @@ The page is that of the reference.
 | W02 | an exit a private function writes and never takes | [Functions and exits][fn] |
 | W03 | an effect a private function writes and never uses | [Effects][eff] |
 | W04 | a use of what is marked `@obsolete` | [API evolution][api] |
-| W05 | a `debugPrint` left in the code | [Effects][eff] |
+| W05 | a `debugPrint` left in the code | [Bugs and assertions][bug] |
 | W06 | one `orelse` for exits of different names from several calls | [Functions and exits][fn] |
 | W07 | an operator or a `for` that uses the default given, on a local whose type names another | [Givens][giv] |
 | W08 | a clause that only passes its operation on and yet stays as a level | [Handlers][hand] |
@@ -866,6 +868,16 @@ unit depends on.
 /// @param(amount) The net.    // R30
 fn withTax(net: Int): Int = ...
 ```
+
+`docLinkTargets` gives what each link of the
+unit's own doc comments leads to, by the place of
+its comment: a declaration with the field, case
+or operation named after it, a module, or
+something that has no place of its own, such as a
+parameter. `typeByName` finds a type by a name
+written in a file, bare or behind a prefix, and
+reports nothing. The library `compiler/doc` asks
+both.
 
 In a run of tests each `@example` is a test block
 (`examples.sndl`). The blocks go in files of added
