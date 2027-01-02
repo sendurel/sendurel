@@ -633,6 +633,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-695 | `fixtures.sndl` | A fixture is made for each test that uses it, after the fixtures it uses itself, and once for a test |
 | T-697 | `fixtures_kept.sndl` | A fixture kept for a module or for the run is made once, by the first test that uses it, and sees only the fixtures that it uses itself |
 | T-773 | `fixtures_owned.sndl` | A fixture whose provider owns a resource closes it: `per: Test` at the end of each test, also of one that fails, skips or leaves; a kept one after the last test. What is kept closes after this file's tests, so tests/lang/data/testing/kept_owned looks at that |
+| T-3456 | `matrix.sndl` | `@matrix` runs a test for every combination of its lists, `@unless` leaves some out, and a fixture takes `exclusive: true` |
 
 ### `types`
 
@@ -1345,6 +1346,10 @@ Each breaks one rule, which its text names.
 | T-228 | `match_missing_case.sndl` | A `match` that misses a case |
 | T-3481 | `match_only_reads.sndl` | `match x` takes what its pattern names, also where `x` is a name of a `use`: an arm that only reads matches `&x` |
 | T-1626 | `match_takes_half.sndl` | An arm that takes one resource of a pattern takes them all, also where the value has a name of a `use` |
+| T-3459 | `matrix_no_list.sndl` | A parameter that `@matrix` gives no list |
+| T-3458 | `matrix_no_parameter.sndl` | A list of `@matrix` that names no parameter |
+| T-3457 | `matrix_unless_alone.sndl` | `@unless` on a test with no `@matrix` |
+| T-3460 | `matrix_wrong_type.sndl` | A list of `@matrix` of another type than its parameter |
 | T-637 | `member_need_missing.sndl` | A clause cannot show a value of the member's own type variable without a need |
 | T-235 | `minus_power.sndl` | A unary minus directly on the base of `**` |
 | T-246 | `missing_provider.sndl` | A `main` that calls code whose effect has no provider |

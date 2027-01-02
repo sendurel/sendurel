@@ -343,11 +343,35 @@ test "pulls an image" {
 
 ## Fixtures
 
+`@matrix` runs a test for every combination of lists.
+
+```
+pub annotation matrix(..axes: Axis)
+pub annotation unless(
+    condition: Code<Bool>)
+```
+
+- `@matrix` gives a list for each parameter of the test, by its name.
+- `@unless` leaves out the combinations for which its condition holds. The condition names the parameters.
+- Each combination is a case, reported as a test of its own.
+- `matrixAxis` and `matrixRow` are what the lists and the condition become.
+
+```
+@matrix(size: [0, 1, 4096],
+        tls: [true, false])
+@unless(size == 0 and tls)
+test "upload round-trips"
+    (size: Int, tls: Bool) {
+  assert upload(size, tls) == size
+}
+```
+
 A fixture is a function that gives a provider. The annotation gives it a lifetime.
 
 ```
 pub annotation fixture(
-    per: Lifetime = Test)
+    per: Lifetime = Test,
+    exclusive: Bool = false)
 pub annotation uses(fixture: Fixture)
 
 pub data Lifetime =
@@ -355,6 +379,7 @@ pub data Lifetime =
 ```
 
 - `per` says how long what the fixture gives is kept: for one test, for the tests of one module, or for all the tests of a package. One that is kept is made by the first test that uses it, and sees only the fixtures it uses itself. What one test changes in it, the next one sees.
+- `exclusive: true` says that the tests that use the fixture run one at a time. The tests of a program run one after another, so it changes nothing yet.
 - `@uses` installs what the fixture gives before the body of the test runs. With `per: Test` each test has its own, also each case of `@cases`.
 - Fixtures build on each other with `@uses`. The test sees those too, and each is made once for it.
 - A test need not import the effect of a fixture to use it.

@@ -160,10 +160,38 @@ test "is refused" (path: Str) {
 - A case that fails does not stop the others. A mark such as `@failing` holds for each case.
 - A list with no row fails the test.
 
+### Every combination
+
+`@matrix` gives a list for each parameter, by its name. The test runs once for every combination of their values.
+
+```
+@matrix(size: [0, 1, 4096],
+        tls: [true, false])
+@unless(size == 0 and tls)
+test "upload round-trips"
+    (size: Int, tls: Bool) {
+  assert upload(size, tls) == size
+}
+```
+
+`@unless` leaves out the combinations for which its condition holds. The condition is an expression over the parameters of the test. Here five cases run, not six.
+
+```
+pass   upload round-trips (0, false)
+pass   upload round-trips (1, true)
+```
+
+- Each combination is a case, as a row of `@cases` is: it is reported as a test of its own, named with its values.
+- The combinations come in the order of the parameters, and the last parameter changes fastest.
+- A list is any expression that gives a `List` of the parameter's type. It is worked out when the test runs.
+- Every parameter has a list, and every list names a parameter. A test takes its values from `@cases` or from `@matrix`, not from both.
+- `@unless` stands only with `@matrix`. When it leaves out every combination, the test fails, as with no row.
+
 **The test annotations are typed data,** like any other annotation.
 
 - `@uses(tempDb)` takes a function by name. A module-level function is a constant.
 - `@cases` takes rows of one type, and the runner checks that type against the test's parameters.
+- `@matrix` takes lists, and each is checked against the parameter it names.
 - `@tags(slow)` names a value the package declares, as `let slow = Tag("slow")`. `Tag` is a record of `std/test`, `pub data Tag = (name: Str)`. A tag with a typing mistake is an unknown name.
 
 ## Fixtures
@@ -260,6 +288,15 @@ fn prices(): Prices =
 - One that owns a resource is closed by the runner: `per: Module` after the last test of its module, and `per: Run` after the last test of the package. One that no test made is not closed. The tests in between only borrow it.
 - When its `close` fails, no test is at fault. The runner prints a line of its own, "closing the fixture `prices`", and the run fails.
 - When the run is stopped with Ctrl+C, what is kept is closed on the way out.
+
+`exclusive: true` says that the tests of a fixture run one at a time.
+
+```
+@fixture(per: Run, exclusive: true)
+fn port(): Port = ...
+```
+
+The tests of a program run one after another, so it changes nothing yet. It is written for the fixture that could not stand two tests at once.
 
 ## Which tests run
 
