@@ -351,7 +351,7 @@ pub annotation unless(
     condition: Code<Bool>)
 ```
 
-- `@matrix` gives a list for each parameter of the test, by its name.
+- `@matrix` gives a list for each parameter of the test, by its name. A list is checked against the type of its parameter, and it does not see the parameters.
 - `@unless` leaves out the combinations for which its condition holds. The condition names the parameters.
 - Each combination is a case, reported as a test of its own.
 - `matrixAxis` and `matrixRow` are what the lists and the condition become.

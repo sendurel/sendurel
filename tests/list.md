@@ -1339,8 +1339,11 @@ Each breaks one rule, which its text names.
 | T-228 | `match_missing_case.sndl` | A `match` that misses a case |
 | T-3481 | `match_only_reads.sndl` | `match x` takes what its pattern names, also where `x` is a name of a `use`: an arm that only reads matches `&x` |
 | T-1626 | `match_takes_half.sndl` | An arm that takes one resource of a pattern takes them all, also where the value has a name of a `use` |
+| T-3514 | `matrix_name_twice.sndl` | A parameter that `@matrix` names twice |
 | T-3509 | `matrix_no_list.sndl` | A parameter that `@matrix` gives no list |
 | T-3508 | `matrix_no_parameter.sndl` | A list of `@matrix` that names no parameter |
+| T-3515 | `matrix_sees_parameter.sndl` | A list of `@matrix` that names another parameter |
+| T-3513 | `matrix_twice.sndl` | A second `@matrix` on a test |
 | T-3507 | `matrix_unless_alone.sndl` | `@unless` on a test with no `@matrix` |
 | T-3510 | `matrix_wrong_type.sndl` | A list of `@matrix` of another type than its parameter |
 | T-637 | `member_need_missing.sndl` | A clause cannot show a value of the member's own type variable without a need |

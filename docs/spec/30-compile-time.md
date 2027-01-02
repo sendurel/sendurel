@@ -642,7 +642,7 @@ users.filter(u =>
 
 - In the tree the call is a `Call` with the full name of the function, as any call is.
 - `bodyOf(call)` of `std/code` gives the function as a `Lambda`: its parameters and its body. So a library translates the body in place of the call.
-- For a function with no mark `bodyOf` leaves with `none`, and the library refuses the call or runs it.
+- For a function with no mark `bodyOf` leaves with `none`, and the library refuses the call or runs it. Of two functions of one name, it gives the one that the call means.
 - The body comes with the bodies of the marked functions it calls itself.
 - The cost: the tree and the source of a marked function stand in the program once for each quoted piece that calls it.
 
