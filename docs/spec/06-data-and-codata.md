@@ -214,6 +214,7 @@ xs.take(-1)           // error
 - A value that does not fit is a `bug`, since the caller made a mistake. It names the parameter, the value and the condition.
 - A number written at the call that does not fit is a compile error.
 - The predicate has the rules of a refinement's. An alias may have type parameters: `alias Filled<T> = List<T> where not it.isEmpty`.
+- An alias that names itself is a compile error, since it stands for no type. A type that holds itself is a `data` type.
 - It stands only as the whole type of a parameter that a function or an operation of a module declares. Elsewhere nothing would check it, so a field, a result, a `let`, a list's item, a rest parameter, a lambda, a local function, a function of C and another alias take none.
 - The type it names is a plain one: no borrow, function type, unique type or resource.
 

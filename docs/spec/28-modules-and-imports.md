@@ -367,7 +367,7 @@ let ann = User(2, "Ann", Some(ceo))
 - A module holds no `var`. A `var` at the top of a module is a compile error, but in a program file, where it is a line of the body. State that outlives a call is behind an effect, or in a value that is passed along.
 - Module-level values that name each other in a cycle are a compile error. A cycle through the body of a function counts: a value that calls a function which reads the value is refused.
 - `embed`, `embedHash` and `embedDir` are allowed in a module-level value.
-- A module-level value may use the built-in operators, as in `let limit = 60 * 1024`. An operator that a library type defines is a call, and is refused like any call.
+- A module-level value may use the built-in operators, as in `let limit = 60 * 1024`. An operator that a given defines for a type is allowed too, as in `let both = V(1) + V(2)`. It is the one call that such a value makes.
 - A decorated function is not a module-level value, because a module-level value still calls no function. `let tracedDouble = traced(double)` is a compile error at the top of a module. It is written `let tracedDouble = comptime { traced(double) }`: a `comptime` block may give a function whose captures are constants. Compile time has the rule.
 - A `pub` value writes its type, as a `pub fn` writes its result. Another module never reads a body to learn a type.
 - Anything that has to be computed is written in a `comptime` block, as `pub let table = comptime { build() }`, or as a function.
