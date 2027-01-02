@@ -333,7 +333,7 @@ pub let add3 = comptime { traced(add) }
 
 Types from a schema and bindings from a C header come from a tool that writes a `.sndl` file.
 
-Compile-time code adds no functions and no types.
+A `comptime` block and a `derive` add no functions and no types. Only an `include` does, at the top of a file.
 
 ## Values that depend on the build
 
