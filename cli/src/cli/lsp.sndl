@@ -1,0 +1,468 @@
+// cli/src/cli/lsp.sndl
+// `sndl lsp`: the language server. It reads the
+// messages of an editor on the standard input and
+// answers on the standard output. The texts of the
+// files that are open in the editor stand in place
+// of the files on the disk, and the check is the one
+// of `sndl check`, so the editor and a build say the
+// same.
+//
+// The server itself holds the texts and checks
+// nothing. Each check runs in a worker, a process of
+// its own (lspwork.sndl), which then answers the
+// questions about places from its table. A text that
+// changes ends the worker of its target, also in the
+// middle of its check, and the next one starts when
+// the texts have rested.
+
+import std/fs { Fs, path }
+import std/io { Writer }
+import std/json { Json }
+import std/os
+import std/os { Env, Host, Process }
+import std/sync { Channel, channel }
+import std/time { sleep }
+import sndl/build
+import sndl/lsp
+import sndl/source
+
+// A file that is open in the editor: its address
+// there, the number the editor gave its text, the
+// text, and the target it is checked with.
+data Doc = (uri: Str, version: Int, text: Str, root: Str)
+
+// The worker of a target: its number, the channel
+// of what it is sent, and whether its check is done.
+data Work = (id: Int, to: Channel<Json>, ready: Bool = false)
+
+// A question of the editor that waits for a check.
+data Ask = (id: Json, method: Str, params: Json)
+
+// What the server holds between two messages.
+// - `docs`: the open files, by path;
+// - `works`: the workers, by target;
+// - `dirty`: the targets whose texts changed since
+//   a worker was started for them;
+// - `waiting`: the questions that wait for the check
+//   of a target;
+// - `sent`: the questions a worker has, by the
+//   number they were sent with: the editor's own;
+// - `told`: the addresses that got messages, by
+//   target;
+// - `wide`: the editor counts units of UTF-16;
+// - `asked`: the editor asked to shut down;
+// - `hints`: the editor's settings for the hints;
+// - `next`: the next number for a worker or for a
+//   question.
+data Server = (
+  docs: Map<Str, Doc> = [:],
+  works: Map<Str, Work> = [:],
+  dirty: Set<Str> = Set([]),
+  waiting: Map<Str, List<Ask>> = [:],
+  sent: Map<Int, Json> = [:],
+  told: Map<Str, List<Str>> = [:],
+  wide: Bool = true,
+  asked: Bool = false,
+  hints: Json = Null,
+  next: Int = 1,
+)
+
+// How long the texts must rest before they are
+// checked, in milliseconds.
+let restMs: Int = 150
+
+// The questions that a worker answers.
+let asksOfPlaces = [
+  "textDocument/hover", "textDocument/definition",
+  "textDocument/completion", "textDocument/inlayHint",
+  "textDocument/formatting",
+]
+
+fn lspCommand(f: Flags): U8
+    needs Fs, Process, Env, Console, Clock, Host =
+  if f.words == ["worker"] then return lspWorker(f)
+  with Async = greenThreads()
+  var out = os.writer(os.Out)
+  let inbox = lsp.incoming(os.reader(os.In))
+  var sv = Server()
+  var done = false
+  scope s
+    let ch = channel<Json>(256)
+    let back = channel<(Int, Json)>(256)
+    s.spawn(inbox) { i =>
+      loop
+        let m = i.next()
+          on end => break
+          on bad(_) => continue
+        ch.send(m) orelse break
+      ch.close()
+    }
+    while not done
+      // a target with a question waiting is checked at
+      // once, the others when the texts have rested
+      for root in sv.dirty.toList.sort
+        if not (sv.waiting.get(root) orelse []).isEmpty then
+          startWork(!sv, s, back, root)
+      if sv.dirty.isEmpty then
+        select
+          m = ch.receive() orelse break
+            => done = not takeMessage(!sv, &out, m)
+          w = back.receive() orelse break
+            => fromWorker(!sv, &out, w.0, w.1)
+      else
+        select
+          m = ch.receive() orelse break
+            => done = not takeMessage(!sv, &out, m)
+          w = back.receive() orelse break
+            => fromWorker(!sv, &out, w.0, w.1)
+          sleep(restMs.ms) =>
+            for root in sv.dirty.toList.sort
+              startWork(!sv, s, back, root)
+    for w in sv.works.values
+      w.to.close()
+    // the task that reads the input waits for a byte,
+    // so the program is ended, not left
+    quit(if sv.asked then 0 else 1)
+  if sv.asked then 0.toU8 else 1.toU8
+
+fn send(out: &Writer, doc: Json) =
+  out.write(lsp.framed(doc)) on io(_) => return
+  out.flush() on io(_) => ()
+
+// ---- the workers ----
+
+// Starts the worker of a target with the texts as
+// they are now. The one it had is ended.
+fn startWork(sv: !Server, s: &Scope, back: Channel<(Int, Json)>, root: Str)
+    needs Process, Env, Async =
+  endWork(!sv, root)
+  sv.dirty .= remove(root)
+  let id = sv.next
+  sv.next += 1
+  let to = channel<Json>(64)
+  sv.works = sv.works with [root: Work(id, to)]
+  var texts: Map<Str, Json> = [:]
+  var mine: List<Json> = []
+  for (p, d) in sv.docs
+    texts = texts with [p: Text(d.text)]
+    if d.root == root then mine .= push(Text(p))
+  to.send(lsp.obj([
+    ("root", Text(root)),
+    ("texts", Fields(texts)),
+    ("mine", Items(mine)),
+    ("wide", Flag(sv.wide)),
+  ])) orelse ()
+  s.spawn { worker(id, to, back) }
+
+fn endWork(sv: !Server, root: Str) =
+  let w = sv.works.get(root) orelse return
+  w.to.close()
+  sv.works = sv.works.remove(root)
+
+// A worker beside the server: what comes on `to` is
+// written to it, and what it writes goes to `back`
+// with its number. `Null` says that it ended. When
+// `to` is closed the worker is ended at once.
+fn worker(id: Int, to: Channel<Json>, back: Channel<(Int, Json)>)
+    needs Process, Env, Async =
+  let me = programFile()
+    on io(_) =>
+      back.send((id, Null)) orelse ()
+      return
+  use child = start("{me}", "lsp", "worker")
+    on io(_) =>
+      back.send((id, Null)) orelse ()
+      return
+  scope t
+    t.spawn(lsp.incoming(child.output())) { i =>
+      loop
+        let m = i.next()
+          on end => break
+          on bad(_) => continue
+        back.send((id, m)) orelse break
+      back.send((id, Null)) orelse ()
+    }
+    var w = child.input()
+    loop
+      let m = to.receive() orelse break
+      w.write(lsp.framed(m)) on io(_) => break
+      w.flush() on io(_) => break
+    child.kill()
+
+// What a worker wrote: the result of its check, the
+// answer to a question, or `Null` when it ended.
+fn fromWorker(sv: !Server, out: &Writer, id: Int, m: Json) =
+  var root = ""
+  for (r, w) in sv.works
+    if w.id == id then root = r
+  // an answer of a worker that was ended since is
+  // for nobody
+  if root == "" then return
+  let w = sv.works.get(root) orelse return
+  if m == Null or lsp.flagAt(m, "failed") then
+    // it ended by itself: its questions fail
+    endWork(!sv, root)
+    for a in sv.waiting.get(root) orelse []
+      send(out, lsp.failure(a.id, -32603, "the check of {root} failed"))
+    sv.waiting = sv.waiting.remove(root)
+    return
+  if not w.ready then
+    sv.works = sv.works with [root: w with (ready: true)]
+    tell(!sv, out, root, lsp.at(m, "messages"))
+    for j in lsp.itemsAt(m, "strays")
+      match j
+        Text(p) =>
+          if toOption { sv.docs.get(p) } is Some(d) then
+            sv.docs = sv.docs with [p: d with (root: p)]
+            sv.dirty .= add(p)
+        _ => ()
+    let asks = sv.waiting.get(root) orelse []
+    sv.waiting = sv.waiting.remove(root)
+    for a in asks
+      // a question on a file that is checked alone
+      // from now on waits for that check
+      let r = rootOfAsk(sv, a)
+      if r == root then pass(!sv, w, a) else wait(!sv, r, a)
+    return
+  let n = lsp.wholeAt(m, "id", -1)
+  let editor = sv.sent.get(n) orelse return
+  sv.sent = sv.sent.remove(n)
+  let e = lsp.at(m, "error")
+  if e == Null then send(out, lsp.answer(editor, lsp.at(m, "result")))
+  else send(out, lsp.failure(editor, lsp.wholeAt(e, "code"),
+    lsp.textAt(e, "message")))
+
+// Hands a question to a worker whose check is done.
+fn pass(sv: !Server, w: Work, a: Ask) =
+  let n = sv.next
+  sv.next += 1
+  sv.sent = sv.sent with [n: a.id]
+  w.to.send(lsp.obj([
+    ("id", Whole(n)),
+    ("method", Text(a.method)),
+    ("params", a.params),
+    ("hints", sv.hints),
+  ])) orelse ()
+
+fn wait(sv: !Server, root: Str, a: Ask) =
+  sv.waiting = sv.waiting with [root: (sv.waiting.get(root) orelse []).push(a)]
+  // a target with no worker and no new text is one
+  // whose check failed: it is tried again
+  if not sv.works.has(root) then sv.dirty .= add(root)
+
+fn rootOfAsk(sv: Server, a: Ask): Str =
+  let file = lsp.pathOfUri(lsp.textAt(lsp.at(a.params, "textDocument"),
+    "uri"))
+  sv.docs.get(file).root orelse ""
+
+// Tells the editor the messages of the check of a
+// target, for each file. A file that had some and has
+// none now is told so, and so is an open file with
+// none, with the number of its text: the editor then
+// knows that this text was checked.
+fn tell(sv: !Server, out: &Writer, root: Str, messages: Json) =
+  let by: Map<Str, Json> = match messages
+    Fields(m) => m
+    _ => [:]
+  var told: List<Str> = []
+  for uri in by.keys.sort
+    told .= push(uri)
+    publish(sv, out, uri, by.get(uri) orelse Items([]))
+  var clean: List<Str> = []
+  for d in sv.docs.values
+    if d.root == root and not by.has(d.uri) then clean .= push(d.uri)
+  for uri in sv.told.get(root) orelse []
+    if not by.has(uri) and not clean.has(uri) then clean .= push(uri)
+  for uri in clean.sort
+    publish(sv, out, uri, Items([]))
+  sv.told = sv.told with [root: told]
+
+fn publish(sv: Server, out: &Writer, uri: Str, items: Json) =
+  var fields = [("uri", Text(uri)), ("diagnostics", items)]
+  let version = sv.docs.get(lsp.pathOfUri(uri)).version orelse -1
+  if version >= 0 then fields .= push(("version", Whole(version)))
+  send(out, lsp.notice("textDocument/publishDiagnostics", lsp.obj(fields)))
+
+// ---- the messages of the editor ----
+
+// Takes one message. False for `exit`.
+fn takeMessage(sv: !Server, out: &Writer, m: Json): Bool
+    needs Fs, Async =
+  let method = lsp.textAt(m, "method")
+  let id = lsp.at(m, "id")
+  let p = lsp.at(m, "params")
+  if method == "exit" then return false
+  // an answer of the editor to a request of ours:
+  // there is none
+  if method == "" then return true
+  if asksOfPlaces.has(method) then
+    if id == Null then return true
+    let a = Ask(id, method, p)
+    let root = rootOfAsk(sv, a)
+    if root == "" then
+      send(out, lsp.answer(id, Null))
+      return true
+    match toOption { sv.works.get(root) }
+      Some(w) =>
+        if w.ready and not sv.dirty.has(root) then pass(!sv, w, a)
+        else wait(!sv, root, a)
+      None => wait(!sv, root, a)
+    return true
+  match method
+    "initialize" => send(out, lsp.answer(id, initialize(!sv, p)))
+    "shutdown" =>
+      sv.asked = true
+      send(out, lsp.answer(id, Null))
+    "textDocument/didOpen" =>
+      let d = lsp.at(p, "textDocument")
+      opened(!sv, lsp.textAt(d, "uri"), lsp.wholeAt(d, "version"),
+        lsp.textAt(d, "text"))
+    "textDocument/didChange" => changed(!sv, p)
+    "textDocument/didClose" =>
+      closed(!sv, out, lsp.textAt(lsp.at(p, "textDocument"), "uri"))
+    "textDocument/didSave" => allDirty(!sv)
+    "workspace/didChangeWatchedFiles" => allDirty(!sv)
+    "workspace/didChangeConfiguration" =>
+      let all = lsp.at(p, "settings")
+      takeSettings(!sv, if lsp.at(all, "sndl") is Null then all
+        else lsp.at(all, "sndl"))
+    "$/cancelRequest" => cancel(!sv, out, lsp.at(p, "id"))
+    _ =>
+      if id != Null then
+        send(out, lsp.failure(id, -32601,
+          "sndl lsp does not answer {method}"))
+  true
+
+// A question that the editor takes back, when it
+// still waits for a check: it is answered as
+// canceled. One that a worker has is answered by it.
+fn cancel(sv: !Server, out: &Writer, id: Json) =
+  for (root, asks) in sv.waiting
+    if not asks.any(a => a.id == id) then continue
+    sv.waiting = sv.waiting with [root: asks.filter(a => a.id != id)]
+    send(out, lsp.failure(id, -32800, "canceled"))
+    return
+
+// What the server says it can do. The places are
+// counted in bytes when the editor offers that, else
+// in units of UTF-16, as the protocol has it.
+fn initialize(sv: !Server, p: Json): Json =
+  let offered = lsp.itemsAt(lsp.at(lsp.at(p, "capabilities"), "general"),
+    "positionEncodings")
+  sv.wide = not offered.has(Text("utf-8"))
+  takeSettings(!sv, lsp.at(p, "initializationOptions"))
+  lsp.obj([
+    ("capabilities", lsp.obj([
+      ("positionEncoding", Text(if sv.wide then "utf-16" else "utf-8")),
+      ("textDocumentSync", lsp.obj([
+        ("openClose", Flag(true)),
+        ("change", Whole(2)),
+        ("save", Flag(true)),
+      ])),
+      ("hoverProvider", Flag(true)),
+      ("definitionProvider", Flag(true)),
+      ("completionProvider", lsp.obj([
+        ("triggerCharacters", Items([Text(".")])),
+      ])),
+      ("documentFormattingProvider", Flag(true)),
+      ("inlayHintProvider", Flag(true)),
+    ])),
+    ("serverInfo", lsp.obj([
+      ("name", Text("sndl lsp")),
+      ("version", Text(toolVersion)),
+    ])),
+  ])
+
+// The settings of the editor: `hints.types`,
+// `hints.exits` and `hints.effects`. A worker reads
+// them with each question, and one that is not given
+// stays as it was.
+fn takeSettings(sv: !Server, j: Json) =
+  let h = lsp.at(j, "hints")
+  var fields: List<(Str, Json)> = []
+  for name in ["types", "exits", "effects"]
+    let v = if lsp.at(h, name) is Null then lsp.at(sv.hints, name)
+      else lsp.at(h, name)
+    if not (v is Null) then fields .= push((name, v))
+  sv.hints = lsp.obj(fields)
+
+// ---- the open files ----
+
+// A text that changed: its target is checked anew,
+// and the worker that has the old text is ended.
+fn stale(sv: !Server, root: Str) =
+  sv.dirty .= add(root)
+  endWork(!sv, root)
+
+fn opened(sv: !Server, uri: Str, version: Int, text: Str) needs Fs =
+  let p = lsp.pathOfUri(uri)
+  if p == "" then return
+  let root = rootOf(p)
+  sv.docs = sv.docs with [p: Doc(uri, version, text, root)]
+  stale(!sv, root)
+
+// The changes of an editor, in their order: each
+// gives a range and the text that takes its place,
+// or the whole text.
+fn changed(sv: !Server, p: Json) =
+  let d = lsp.at(p, "textDocument")
+  let path = lsp.pathOfUri(lsp.textAt(d, "uri"))
+  let doc = sv.docs.get(path) orelse return
+  var text = doc.text
+  for c in lsp.itemsAt(p, "contentChanges")
+    let r = lsp.at(c, "range")
+    if r == Null then
+      text = lsp.textAt(c, "text")
+      continue
+    let src = source.source(path, text)
+    let a = lsp.at(r, "start")
+    let b = lsp.at(r, "end")
+    let from = lsp.offsetAt(src, lsp.wholeAt(a, "line"),
+      lsp.wholeAt(a, "character"), sv.wide)
+    let to = lsp.offsetAt(src, lsp.wholeAt(b, "line"),
+      lsp.wholeAt(b, "character"), sv.wide)
+    text = lsp.spliced(text, from, to, lsp.textAt(c, "text"))
+  sv.docs = sv.docs with [path: doc with (
+    version: lsp.wholeAt(d, "version", doc.version), text: text)]
+  // every target reads the open texts, so each is old
+  allDirty(!sv)
+
+// A file that the editor closed is read from the
+// disk again.
+fn closed(sv: !Server, out: &Writer, uri: Str) =
+  let p = lsp.pathOfUri(uri)
+  let doc = sv.docs.get(p) orelse return
+  sv.docs = sv.docs.remove(p)
+  if sv.docs.values.any(d => d.root == doc.root) then
+    allDirty(!sv)
+    return
+  // the last open file of its target: its messages go
+  endWork(!sv, doc.root)
+  for t in sv.told.get(doc.root) orelse []
+    send(out, lsp.notice("textDocument/publishDiagnostics",
+      lsp.obj([("uri", Text(t)), ("diagnostics", Items([]))])))
+  sv.told = sv.told.remove(doc.root)
+  sv.dirty .= remove(doc.root)
+  for a in sv.waiting.get(doc.root) orelse []
+    send(out, lsp.answer(a.id, Null))
+  sv.waiting = sv.waiting.remove(doc.root)
+  allDirty(!sv)
+
+fn allDirty(sv: !Server) =
+  for d in sv.docs.values
+    stale(!sv, d.root)
+
+// The target a file is checked with: the folder of
+// its package, the nearest above it with a
+// `package.toml`, or the file itself when there is
+// none.
+fn rootOf(file: Str): Str needs Fs =
+  var d = build.parentOf(file)
+  var steps = 0
+  while d != "" and steps < 64
+    if exists(path(d + "/package.toml")) then return d
+    let up = build.parentOf(d)
+    if up == d then break
+    d = up
+    steps += 1
+  file

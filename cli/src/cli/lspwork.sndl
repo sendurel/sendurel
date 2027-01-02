@@ -1,0 +1,239 @@
+// cli/src/cli/lspwork.sndl
+// `sndl lsp worker`: one check for the language
+// server, in a process of its own. The server hands
+// it a target and the texts that are open in the
+// editor. It checks the target once, says what the
+// check found, and then answers the questions about
+// places from that one table until its input ends.
+// The server starts a new worker for every text, so
+// the memory of a check goes with its process, and a
+// check that a newer text made old is stopped by
+// ending its worker.
+//
+// Each message is a JSON value in the frame of the
+// protocol. The first one in:
+//   {"root": R, "texts": {path: text},
+//    "mine": [path], "wide": B}
+// where `mine` has the open files of the target;
+// the first one out:
+//   {"messages": {uri: [...]}, "strays": [path]}
+// where `strays` are those of `mine` that the target
+// does not read, or {"failed": true}; then a question
+//   {"id": N, "method": M, "params": P, "hints": H}
+// is answered by {"id": N, "result": V} or
+// {"id": N, "error": {"code": C, "message": T}}.
+
+import std/fs { Fs }
+import std/json { Json }
+import std/os
+import std/os { Env, Host, Process }
+import sndl/build
+import sndl/check
+import sndl/lsp
+import sndl/source
+import settings { Settings }
+
+// What the server needs of the tool.
+data Tool = (flags: Flags, st: Settings, cwd: Str)
+
+// What a message is answered with.
+data Reply =
+  | Answer(value: Json)
+  | Refused(code: Int, text: Str)
+  | Quiet
+
+// What a worker holds: the table of its check, the
+// texts it was given, and how the editor counts.
+data Checked = (db: check.Db, texts: Map<Str, Str>, wide: Bool)
+
+fn lspWorker(f: Flags): U8
+    needs Fs, Process, Env, Console, Clock, Host =
+  let st = loadSettings() on bad(c) => return c
+  let tool = Tool(f with (offline: true), st,
+    build.slashed("{workDir()}"))
+  with Async = greenThreads()
+  var out = os.writer(os.Out)
+  var inbox = lsp.incoming(os.reader(os.In))
+  let first = inbox.next()
+    on end => return 0.toU8
+    on bad(_) => return 1.toU8
+  let root = lsp.textAt(first, "root")
+  var texts: Map<Str, Str> = [:]
+  match lsp.at(first, "texts")
+    Fields(m) =>
+      for (p, t) in m
+        match t
+          Text(s) => texts = texts with [p: s]
+          _ => ()
+    _ => ()
+  let wide = lsp.flagAt(first, "wide", true)
+  let (db, lines) = checkedWith(texts, root, tool)
+    on none =>
+      send(&out, lsp.obj([("failed", Flag(true))]))
+      return 1.toU8
+  var by: Map<Str, Json> = [:]
+  for (uri, items) in lsp.messagesOf(db, lines, tool.cwd, wide)
+    by = by with [uri: Items(items)]
+  // an open file that its package does not read, as
+  // a tool beside it, is checked as a file of its own
+  var strays: List<Json> = []
+  for j in lsp.itemsAt(first, "mine")
+    match j
+      Text(p) =>
+        if p != root and fileIn(db, p, tool.cwd) < 0 then strays .= push(j)
+      _ => ()
+  for l in lsp.looseMessages(db)
+    printError("lsp: {l}")
+  send(&out, lsp.obj([("messages", Fields(by)), ("strays", Items(strays))]))
+  var c = Checked(db, texts, wide)
+  loop
+    let m = inbox.next()
+      on end => break
+      on bad(_) => continue
+    let method = lsp.textAt(m, "method")
+    // a bug while a question is answered is the
+    // answer that it failed, and the worker goes on
+    let r = supervise
+      on bug(b) =>
+        printError("lsp: a bug while answering {method}: {b.message}")
+        Refused(-32603, "a bug in sndl lsp: {b.message}")
+      answerIn(!c, method, lsp.at(m, "params"), lsp.at(m, "hints"), tool)
+    let id = lsp.at(m, "id")
+    match r
+      Answer(v) => send(&out, lsp.obj([("id", id), ("result", v)]))
+      Refused(code, text) => send(&out, refusal(id, code, text))
+      Quiet => send(&out, refusal(id, -32601,
+        "sndl lsp does not answer {method}"))
+  0.toU8
+
+fn refusal(id: Json, code: Int, text: Str): Json =
+  lsp.obj([("id", id),
+    ("error", lsp.obj([("code", Whole(code)), ("message", Text(text))]))])
+
+fn answerIn(c: !Checked, method: Str, p: Json, hints: Json, tool: Tool)
+    : Reply needs Fs, Env, Console =
+  match method
+    "textDocument/hover" => hover(!c, p, tool)
+    "textDocument/definition" => definition(!c, p, tool)
+    "textDocument/completion" => completion(!c, p, tool)
+    "textDocument/inlayHint" => inlayHints(c, p, hints, tool)
+    "textDocument/formatting" => formatting(c, p)
+    _ => Quiet
+
+// Checks a target as `sndl check` does, with the open
+// texts over the files.
+fn checkedWith(texts: Map<Str, Str>, root: Str, tool: Tool)
+    : (check.Db, List<Str>) | none
+    needs Fs, Process, Env, Console, Clock, Host =
+  with Fs = lsp.overlaid(texts, tool.st.cacheDir)
+  let base = options(root, "", false, tool.flags, tool.st)
+    on bad(_) => exit none
+  // every module with its bodies: hover and the
+  // hints read them
+  build.checkedUnit(base with (more: testsBeside(root), whole: true))
+
+// The file of a table with a path, or -1.
+fn fileIn(db: check.Db, p: Str, cwd: Str): Int =
+  // a file of the unit first: a package of the
+  // toolchain is in the table a second time, as the
+  // dependency that others read
+  var other = -1
+  for (fi, f) in db.files.indexed
+    if f.path.endsWith(".sndl") and lsp.diskPath(db, cwd, f.path) == p then
+      if db.mods[f.module].own then return fi
+      if other < 0 then other = fi
+  other
+
+// ---- the questions about a place ----
+
+fn fileOf(c: Checked, p: Json, tool: Tool): Int =
+  fileIn(c.db, lsp.pathOfUri(lsp.textAt(lsp.at(p, "textDocument"), "uri")),
+    tool.cwd)
+
+fn offsetIn(c: Checked, fi: Int, pos: Json): Int =
+  lsp.offsetAt(c.db.files[fi].src, lsp.wholeAt(pos, "line"),
+    lsp.wholeAt(pos, "character"), c.wide)
+
+fn hover(c: !Checked, p: Json, tool: Tool): Reply =
+  let fi = fileOf(c, p, tool)
+  if fi < 0 then return Answer(Null)
+  let at = offsetIn(c, fi, lsp.at(p, "position"))
+  let (text, r) = lsp.hoverAt(!c.db, fi, at) orelse return Answer(Null)
+  Answer(lsp.obj([
+    ("contents", lsp.obj([("kind", Text("markdown")), ("value", Text(text))])),
+    ("range", lsp.rangeJson(c.db.files[fi].src, r, c.wide)),
+  ]))
+
+fn definition(c: !Checked, p: Json, tool: Tool): Reply =
+  let fi = fileOf(c, p, tool)
+  if fi < 0 then return Answer(Null)
+  let at = offsetIn(c, fi, lsp.at(p, "position"))
+  let place = lsp.definitionAt(!c.db, fi, at) orelse return Answer(Null)
+  Answer(lsp.obj([
+    ("uri", Text(lsp.uriOfPath(lsp.diskPath(c.db, tool.cwd, place.path)))),
+    ("range", lsp.rangeJson(place.src, place.range, c.wide)),
+  ]))
+
+// The names that fit at a place, in the order the
+// editor should show them.
+fn completion(c: !Checked, p: Json, tool: Tool): Reply =
+  let fi = fileOf(c, p, tool)
+  if fi < 0 then return Answer(Null)
+  let at = offsetIn(c, fi, lsp.at(p, "position"))
+  var items: List<Json> = []
+  for i in lsp.completionsAt(!c.db, fi, at)
+    var fields = [
+      ("label", Text(i.label)),
+      ("kind", Whole(i.kind)),
+      ("sortText", Text("{i.rank}{i.label}")),
+    ]
+    if i.detail != "" then fields .= push(("detail", Text(i.detail)))
+    if i.insert != "" then fields .= push(("insertText", Text(i.insert)))
+    items .= push(lsp.obj(fields))
+  Answer(lsp.obj([("isIncomplete", Flag(false)), ("items", Items(items))]))
+
+// The hints of a part of a file. `hints` has the
+// editor's settings: `types`, `exits` and `effects`,
+// each `true` when it is not given.
+fn inlayHints(c: Checked, p: Json, hints: Json, tool: Tool): Reply =
+  let fi = fileOf(c, p, tool)
+  if fi < 0 then return Answer(Null)
+  let src = c.db.files[fi].src
+  let r = lsp.at(p, "range")
+  let from = offsetIn(c, fi, lsp.at(r, "start"))
+  let to = if lsp.at(r, "end") is Null then src.text.byteSize
+    else offsetIn(c, fi, lsp.at(r, "end"))
+  let kinds = lsp.HintKinds(
+    types: lsp.flagAt(hints, "types", true),
+    exits: lsp.flagAt(hints, "exits", true),
+    effects: lsp.flagAt(hints, "effects", true))
+  var items: List<Json> = []
+  for h in lsp.hintsIn(c.db, fi, from, to, kinds)
+    var fields = [
+      ("position", lsp.positionJson(src, h.at, c.wide)),
+      ("label", Text(h.label.trim)),
+      ("paddingLeft", Flag(not h.isType)),
+    ]
+    if h.isType then fields .= push(("kind", Whole(1)))
+    if h.whole != h.label then fields .= push(("tooltip", Text(h.whole.trim)))
+    items .= push(lsp.obj(fields))
+  Answer(Items(items))
+
+// The whole file in the one layout, as `sndl fmt`
+// gives it. A file with a mistake stays as it is.
+fn formatting(c: Checked, p: Json): Reply
+    needs Fs, Env, Console =
+  let file = lsp.pathOfUri(lsp.textAt(lsp.at(p, "textDocument"), "uri"))
+  let text = c.texts.get(file) orelse return Answer(Null)
+  let h = home()
+  with Fs = lsp.overlaid(c.texts, "")
+  var known: Known = [:]
+  let laid = laidOutText(file, text, h, !known)
+    on bad(_) => return Refused(-32803, "the file has a mistake, and "
+      + "sndl fmt lays out only a file that it can read")
+  if laid == text then return Answer(Items([]))
+  let src = source.source(file, text)
+  Answer(Items([lsp.obj([
+    ("range", lsp.rangeJson(src, source.Range(0, text.byteSize), c.wide)),
+    ("newText", Text(laid)),
+  ])]))
