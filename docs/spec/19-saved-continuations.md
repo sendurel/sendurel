@@ -32,7 +32,7 @@ pub fn copy<unique A, T, ..R>(
 
 - `A` is what the operation answers. It may be a unique value, such as another continuation.
 - `T` is what the handled block gives at its end.
-- `..R` is what the rest of the block can still do: its exits and its needs. A written type spells them after the dots, needs first, then each exit with its bar: `Resume<Int, Int ..Ask | odd: Int>`.
+- `..R` is what the rest of the block can still do: its exits and its needs. A written type spells them as the end of a signature does, each exit with its bar and then the needs: `Resume<Int, Int | odd: Int needs Ask>`. Two dots stand before a rest variable only, and a variable comes first: `Resume<Int, Int ..R needs Ask>`. `sndl fmt` rewrites the older `Int ..Ask`.
 - It is used exactly once. `k.resume(v)` uses it up. Dropping it aborts the block, and the cleanups of its `use` and `defer` run, as when a clause never resumes.
 - A clause keeps `resume` where it moves it: it stores it, returns it, or passes it to a parameter of type `Resume`. Passing it where a function is expected lends it, and the clause still owns it. It is the rule of every unique value.
 - The handled block holds no borrow of something outside the `handle`, since the block can outlive it. Where a clause keeps `resume`, the block may not use a borrow, a `var`, or an owned value of outside that it lends. So a function that keeps the rest of a block takes it as a `unique keep` parameter, and what the block uses moves into it.
@@ -64,7 +64,8 @@ A clause that ends without giving `resume` away has not kept it. Its block is le
 ```
 data Step<T> =
   | More(value: T,
-         rest: Resume<(), () ..Yield<T>>)
+         rest: Resume<(),
+                      () needs Yield<T>>)
   | End
 
 fn begin<T>(
@@ -75,7 +76,7 @@ fn begin<T>(
     done      => End
 
 fn next<T>(
-    k: Resume<(), () ..Yield<T>>)
+    k: Resume<(), () needs Yield<T>>)
     : Step<T> =
   handle k.resume(())
     .yield(x) => More(x, resume)

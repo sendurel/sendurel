@@ -158,6 +158,7 @@ fn send(to: List<Str>,
 - There is one empty line at most, and none at the start of a block. A file ends with one line feed.
 - Imports are sorted: `std/` first, then other groups, then the package's own modules. An empty line between imports keeps them apart. The names in braces are sorted too.
 - An import nothing in the file uses is removed. A type stays when one of its cases or operations is used, and an import stays when its module is not found. When a file uses the prefix of an import and none of its names, the names stay too, since the prefix would go with them.
+- An effect after two dots in the argument of a type is the older spelling, and is moved behind `needs`: `Resume<Int, Int ..Ask>` becomes `Resume<Int, Int needs Ask>`. It is the one change of a word.
 - In a doc comment, the lines that go on with a tag stand two further in than the tag. The lines of one tag move together.
 - The words of a comment and the value of a text are never changed.
 - A file with a syntax mistake is left as it is, with its messages.
