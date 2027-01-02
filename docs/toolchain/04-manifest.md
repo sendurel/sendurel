@@ -213,6 +213,7 @@ The key is the package's name. The value is a version, or a table with these key
 - **`allow`** caps the effects the package may use. If it starts needing another in an update, the build fails.
 - A dependency with no `allow` may use no effect. A package that needs one fails the build until the line names it. The lockfile records what the lines allow each package.
 - An effect counts when the toolchain supplies a provider for it, as `Fs`, `Clock`, `Random`, `Entropy` or `Console`. A package uses one when a function of it needs it, or when its code reaches such a provider, as `fs.hostFs`, itself or through a function it calls. An effect whose provider only a caller can write, as `Yield` or an effect the package declares, needs no line.
+- **`Log` needs no `allow`.** A dependency that needs `Log` of `std/log` builds with no line for it, and `sndl pack` does not list `Log` among the effects of a package. It stays a need in the signatures, and the program chooses where the entries go. Another effect of the same package, as `Fs`, still needs its line.
 - What a dependency's own dependencies use counts as its own: its line names everything that comes with it.
 
 ```
