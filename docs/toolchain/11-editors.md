@@ -42,6 +42,7 @@ A file is checked with its package: the nearest folder above it that has a `pack
 - The texts that are open in the editor stand in place of their files. Every other file is read from the disk.
 - The server waits until the text has rested for 150 milliseconds, then checks.
 - A newer text ends a check that still runs.
+- A mistake in `package.toml` stops the check. Each open file of the package then has one message at its start, with what `sndl check` says.
 - The server reads the files of the package and the cache, and writes only the cache. It never fetches a dependency: run `sndl check` once in a new package.
 
 An edit in a package of a few thousand lines is checked in less than half a second. In a module of tens of thousands of lines it takes seconds.

@@ -56,7 +56,11 @@ data Ask = (id: Json, method: Str, params: Json)
 // A question that a worker has: the question, its
 // target, and whether it went to the worker of the
 // last check with no error, at a place of its text.
-data Sent = (ask: Ask, root: Str, old: Bool)
+data Sent = (ask: Ask, root: Str, old: Bool, work: Int)
+
+// A question that waits until its worker has
+// answered others: the worker, and what `hand` takes.
+data Held = (work: Int, ask: Ask, params: Json, root: Str, old: Bool)
 
 // What the server holds between two messages.
 // - `docs`: the open files, by path;
@@ -69,6 +73,8 @@ data Sent = (ask: Ask, root: Str, old: Bool)
 //   of a target;
 // - `sent`: the questions a worker has, by the
 //   number they were sent with;
+// - `held`: the questions for a worker that has
+//   `mostSent` already, in their order;
 // - `told`: the addresses that got messages, by
 //   target;
 // - `wide`: the editor counts units of UTF-16;
@@ -83,6 +89,7 @@ data Server = (
   dirty: Set<Str> = Set([]),
   waiting: Map<Str, List<Ask>> = [:],
   sent: Map<Int, Sent> = [:],
+  held: List<Held> = [],
   told: Map<Str, List<Str>> = [:],
   wide: Bool = true,
   asked: Bool = false,
@@ -97,6 +104,12 @@ let restMs: Int = 150
 // The questions that the last check with no error
 // answers while the newer one has an error.
 let asksOfOld = ["textDocument/hover", "textDocument/definition"]
+
+// How many questions a worker has at a time. The
+// channel to it and its pipes hold more, so that
+// the server never waits for a worker that waits
+// for the server.
+let mostSent: Int = 32
 
 // The questions that a worker answers.
 let asksOfPlaces = [
@@ -136,13 +149,13 @@ fn lspCommand(f: Flags): U8
       if sv.dirty.isEmpty then
         select
           m = ch.receive() orelse break
-            => done = not takeMessage(!sv, &out, m)
+            => done = not taken(!sv, &out, m)
           w = back.receive() orelse break
             => fromWorker(!sv, &out, w.0, w.1)
       else
         select
           m = ch.receive() orelse break
-            => done = not takeMessage(!sv, &out, m)
+            => done = not taken(!sv, &out, m)
           w = back.receive() orelse break
             => fromWorker(!sv, &out, w.0, w.1)
           sleep(restMs.ms) =>
@@ -156,6 +169,24 @@ fn lspCommand(f: Flags): U8
     // so the program is ended, not left
     quit(if sv.asked then 0 else 1)
   if sv.asked then 0.toU8 else 1.toU8
+
+// Takes a message of the editor. A bug on the way
+// is the answer that the request failed, and the
+// server goes on with what it held before.
+fn taken(sv: !Server, out: &Writer, m: Json): Bool
+    needs Fs, Async, Console =
+  var next = sv
+  let went = supervise
+    on bug(b) =>
+      printError("lsp: a bug while taking "
+        + "{lsp.textAt(m, "method")}: {b.message}")
+      if lsp.at(m, "id") != Null then
+        send(out, lsp.failure(lsp.at(m, "id"), -32603,
+          "a bug in sndl lsp: {b.message}"))
+      return true
+    takeMessage(!next, out, m)
+  sv = next
+  went
 
 fn send(out: &Writer, doc: Json) =
   out.write(lsp.framed(doc)) on io(_) => return
@@ -208,6 +239,10 @@ fn dropSent(sv: !Server, out: &Writer, root: Str) =
     if t.root != root then continue
     send(out, lsp.failure(t.ask.id, -32801, "the text changed"))
     sv.sent = sv.sent.remove(n)
+  for h in sv.held
+    if h.root == root then
+      send(out, lsp.failure(h.ask.id, -32801, "the text changed"))
+  sv.held = sv.held.filter(h => h.root != root)
 
 // A worker beside the server: what comes on `to` is
 // written to it, and what it writes goes to `back`
@@ -252,7 +287,27 @@ fn fromWorker(sv: !Server, out: &Writer, id: Int, m: Json) =
     // an answer of a worker that was ended since is
     // for nobody
     if root == "" then return
-    if m == Null then endGood(!sv, root) else answered(!sv, out, root, m)
+    if m != Null then
+      answered(!sv, out, root, m)
+      return
+    // it ended: what it was asked goes to the worker
+    // of the newest check
+    let g = sv.good.get(root) orelse return
+    endGood(!sv, root)
+    var again: List<Ask> = []
+    for (n, t) in sv.sent
+      if t.work != g.id then continue
+      again .= push(t.ask)
+      sv.sent = sv.sent.remove(n)
+    for h in sv.held
+      if h.work == g.id then again .= push(h.ask)
+    sv.held = sv.held.filter(h => h.work != g.id)
+    for a in again
+      match toOption { sv.works.get(root) }
+        Some(w) =>
+          if w.ready then hand(!sv, w, a, a.params, root, false)
+          else wait(!sv, root, a)
+        None => send(out, lsp.answer(a.id, Null))
     return
   let w = sv.works.get(root) orelse return
   if m == Null or lsp.flagAt(m, "failed") then
@@ -260,18 +315,23 @@ fn fromWorker(sv: !Server, out: &Writer, id: Int, m: Json) =
     if (sv.good.get(root).id orelse 0) == w.id then endGood(!sv, root)
     endWork(!sv, root)
     dropSent(!sv, out, root)
+    // a check that could not start: the open files of
+    // the target say why, in place of older messages
+    let why = lsp.textAt(m, "text")
+    if why != "" then tell(!sv, out, root, notStarted(sv, root, why))
     for a in sv.waiting.get(root) orelse []
       send(out, lsp.failure(a.id, -32603, "the check of {root} failed"))
     sv.waiting = sv.waiting.remove(root)
     return
   if not w.ready then
+    let messages = asTheEditor(sv, lsp.at(m, "messages"))
     let now = w with (ready: true,
-      clean: not hasError(sv, root, lsp.at(m, "messages")))
+      clean: not hasError(sv, root, messages))
     sv.works = sv.works with [root: now]
     if now.clean then
       endGood(!sv, root)
       sv.good = sv.good with [root: now]
-    tell(!sv, out, root, lsp.at(m, "messages"))
+    tell(!sv, out, root, messages)
     for j in lsp.itemsAt(m, "strays")
       match j
         Text(p) =>
@@ -288,6 +348,39 @@ fn fromWorker(sv: !Server, out: &Writer, id: Int, m: Json) =
       if r == root then pass(!sv, now, a) else wait(!sv, r, a)
     return
   answered(!sv, out, root, m)
+
+// An address as the editor wrote it, for a file that
+// is open: an editor may spell the address of a file
+// in another way than the server, as `c%3A` for `c:`,
+// and takes the two for two files.
+fn asEditor(sv: Server, uri: Str): Str =
+  sv.docs.get(lsp.pathOfUri(uri)).uri orelse uri
+
+// The messages of a worker, by the addresses of the
+// editor.
+fn asTheEditor(sv: Server, messages: Json): Json =
+  var out: Map<Str, Json> = [:]
+  match messages
+    Fields(m) =>
+      for (uri, items) in m
+        out = out with [asEditor(sv, uri): items]
+    _ => ()
+  Fields(out)
+
+// One message at the start of each open file of a
+// target, for a check that could not start.
+fn notStarted(sv: Server, root: Str, why: Str): Json =
+  let zero = lsp.obj([("line", Whole(0)), ("character", Whole(0))])
+  let item = lsp.obj([
+    ("range", lsp.obj([("start", zero), ("end", zero)])),
+    ("severity", Whole(1)),
+    ("source", Text("sndl")),
+    ("message", Text(why)),
+  ])
+  var out: Map<Str, Json> = [:]
+  for d in sv.docs.values
+    if d.root == root then out = out with [d.uri: Items([item])]
+  Fields(out)
 
 // Whether a check found an error in a file of a
 // target that is open.
@@ -307,15 +400,17 @@ fn answered(sv: !Server, out: &Writer, root: Str, m: Json) =
   let n = lsp.wholeAt(m, "id", -1)
   let t = sv.sent.get(n) orelse return
   sv.sent = sv.sent.remove(n)
+  release(!sv, t.work)
   let e = lsp.at(m, "error")
   if not t.old then
-    if e == Null then send(out, lsp.answer(t.ask.id, lsp.at(m, "result")))
+    if e == Null then
+      send(out, lsp.answer(t.ask.id, named(sv, lsp.at(m, "result"))))
     else send(out, lsp.failure(t.ask.id, lsp.wholeAt(e, "code"),
       lsp.textAt(e, "message")))
     return
   if e == Null and toOption { sv.good.get(root) } is Some(g) then
     if toOption { broughtBack(sv, g, t.ask, lsp.at(m, "result")) } is Some(r) then
-      send(out, lsp.answer(t.ask.id, r))
+      send(out, lsp.answer(t.ask.id, named(sv, r)))
       return
   match toOption { sv.works.get(root) }
     Some(w) => hand(!sv, w, t.ask, t.ask.params, root, false)
@@ -336,10 +431,38 @@ fn pass(sv: !Server, w: Work, a: Ask) =
           return
   hand(!sv, w, a, a.params, root, false)
 
+// A definition with the address of its file as the
+// editor wrote it.
+fn named(sv: Server, result: Json): Json =
+  let uri = lsp.textAt(result, "uri")
+  if uri == "" or asEditor(sv, uri) == uri then return result
+  lsp.obj([("uri", Text(asEditor(sv, uri))),
+    ("range", lsp.at(result, "range"))])
+
+// The next question that was held for a worker goes
+// to it.
+fn release(sv: !Server, work: Int) =
+  for (i, h) in sv.held.indexed
+    if h.work != work then continue
+    sv.held = sv.held.take(i) + sv.held.drop(i + 1)
+    if toOption { sv.works.get(h.root) } is Some(w) then
+      if w.id == work then
+        hand(!sv, w, h.ask, h.params, h.root, h.old)
+        return
+    if toOption { sv.good.get(h.root) } is Some(g) then
+      if g.id == work then hand(!sv, g, h.ask, h.params, h.root, h.old)
+    return
+
 fn hand(sv: !Server, w: Work, a: Ask, params: Json, root: Str, old: Bool) =
+  var has = 0
+  for t in sv.sent.values
+    if t.work == w.id then has += 1
+  if has >= mostSent then
+    sv.held .= push(Held(w.id, a, params, root, old))
+    return
   let n = sv.next
   sv.next += 1
-  sv.sent = sv.sent with [n: Sent(a, root, old)]
+  sv.sent = sv.sent with [n: Sent(a, root, old, w.id)]
   w.to.send(lsp.obj([
     ("id", Whole(n)),
     ("method", Text(a.method)),
@@ -488,6 +611,9 @@ fn cancel(sv: !Server, out: &Writer, id: Json) =
     sv.waiting = sv.waiting with [root: asks.filter(a => a.id != id)]
     send(out, lsp.failure(id, -32800, "canceled"))
     return
+  if sv.held.any(h => h.ask.id == id) then
+    sv.held = sv.held.filter(h => h.ask.id != id)
+    send(out, lsp.failure(id, -32800, "canceled"))
 
 // What the server says it can do. The places are
 // counted in bytes when the editor offers that, else
