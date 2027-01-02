@@ -214,6 +214,16 @@ input(model, .address.city)
 ```
 
 - A path can pass through collections: `.lines[0].qty`, `.settings["theme"]`.
+- An item of a tuple is named by its position: `.0` is the first item, and `.at.1` the second item of the field `at`.
+
+```
+let pairs = [(1, "a"), (2, "b")]
+let first: KeyPath<(Int, Str), Int> = .0
+
+pairs.map(.1)       // ["a", "b"]
+first.set((1, "a"), 9)  // (9, "a")
+```
+
 - Two paths join with `+`, as two lists do: `address + .city`. The types must chain: a `KeyPath<A, B>` and a `KeyPath<B, C>` give a `KeyPath<A, C>`. A path that is known when the code is written needs no join: `.address.city`.
 - A path is data. It can be compared and printed, so a validation error can name the field it concerns.
 - Paths give a control both read and write access to one field, which is what two-way binding needs.
