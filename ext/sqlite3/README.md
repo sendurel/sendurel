@@ -262,6 +262,8 @@ let q = sql"""
 - A piece is checked as every `sql"..."` is, so it is text of the program too. A `Str` in braces is always a value, and never a piece.
 - A piece that is always the same is a module constant in a `comptime` block. Source that a program generates writes its pieces as `sql"..."` as well.
 - A piece may hold pieces.
+- A piece goes in as text, with no brackets around it. A condition that holds an `or` gets its own: `sql"(a = 1 or b = 2)"`.
+- A text may not end inside a `--` comment, since as a piece it would hide the rest of the line it goes into.
 - An empty piece, `sql""`, is refused, since the check takes it for a statement with nothing in it.
 
 **A value is bound by its type.**
@@ -292,6 +294,7 @@ let q = sql"""
 | More than one statement | `select 1; select 2` |
 | No statement | An empty text, or a comment only |
 | Quotes or a `/*` comment that do not end | `name = 'ann` |
+| A `--` comment with no end of its line | `id > 0 -- all` |
 
 ```
 sql"select * from t where name = '{n}'"
