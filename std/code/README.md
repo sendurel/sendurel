@@ -249,6 +249,20 @@ pub open data Type =
 - A node that a library made has `Unchecked`.
 - A `Type` has `Eq`, and shows as it is written: `List<Int>`.
 
+```
+pub fn typeOf<T>(): Type
+```
+
+`typeOf<T>()` is the data form of a written type, made where the call stands.
+
+```
+e.type == typeOf<Int>()
+typeOf<List<Int>>()
+// Named("List", [Named("Int", [])])
+```
+
+In a generic function a type variable is `Variable("T")`: the function is compiled once, for every type.
+
 ## Walking and rewriting
 
 ```
