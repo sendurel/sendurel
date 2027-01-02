@@ -94,7 +94,8 @@ Lend(of: Expr)
 ```
 
 - `Call` is a call of a function by its name, and `Apply` a call of a value that is a function. `Observe` is an observation of a codata value.
-- An argument that the call leaves to its default is `Default(param)`, with the name of the parameter. The tree does not hold the expression of the default. A call of a local function has it too: `Apply(Local(f#1), .., Default(b))`.
+- An argument that the call leaves to its default is `Default(param)`, with the name of the parameter. The tree does not hold the expression of the default. A call of a local function has it too, with its arguments in the order of the parameters: `Apply(Local(f#1), .., Default(b))`.
+- For a local function of the function around, a `Held`, the tree does not know the parameters. The arguments that the call gives come first, and a `Default` for each one left out after them, so their places do not say which parameter each is for.
 - An operation of an effect is named with its effect: `Call("Log.say", ..)`.
 - `Update` is `u with (age: 3)`. A `Change` is `SetField(name, value)` or `SetKey(key, value)`.
 
