@@ -555,7 +555,7 @@ signReturns = false
 
 **`shadowStack`** is `true` when absent. It is for Linux and Windows on x64, where the processor can keep the return addresses a second time. With `false` a program for Linux does not ask the kernel for one, and a program for Windows is not marked as one that works with them. A program needs that when a library of C it links leaves frames in its own way, since a shadow stack stops such a program: one that switches stacks by itself, or calls `longjmp` of a C library that does not know shadow stacks. A return address that was overwritten is then not caught. [Native code](../internals/06-native-code.md), "The marks of the program", has the rest.
 
-**`symbols`** is `true` when absent. With `false` the file of a program for Linux or macOS has no table of the names of its functions and data, and no lines and frames for a debugger, which makes it smaller. `sndl build --strip` does the same for one build. A program for Windows never has that table.
+**`symbols`** is `true` when absent. With `false` the file of a program for Linux or macOS has no table of the names of its functions and data, and no lines and frames for a debugger, which makes it smaller. A program for Windows never has that table, and with `false` it has no lines and frames for a debugger. `sndl build --strip` does the same for one build.
 
 - The program runs the same. The trace of a bug names functions, files and lines from tables of the program's own, which stay.
 - A debugger, a profiler and `nm` show addresses where they showed names.
@@ -564,7 +564,7 @@ signReturns = false
 
 - The variable `SNDL_STACK_MB`, in megabytes, wins over the manifest when the program runs, since who runs a program knows the machine.
 
-**Where a key stands.** A key under a target where it would do nothing is an error, since such a line misleads: `signReturns` under a name that is only x64 or macOS, `shadowStack` under one that is only ARM64 or macOS, and `symbols` under Windows. `[build]` may hold any of them; it says something only for the targets that have the thing.
+**Where a key stands.** A key under a target where it would do nothing is an error, since such a line misleads: `signReturns` under a name that is only x64 or macOS, and `shadowStack` under one that is only ARM64 or macOS. `[build]` may hold any of them; it says something only for the targets that have the thing.
 
 **Whose manifest counts.**
 

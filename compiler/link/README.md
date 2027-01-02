@@ -76,7 +76,7 @@ A program for Windows leaves out what nothing reaches from the entry, in the ELF
 
 A section `.pdata` of an ELF object, the entries that say how to unwind a function, is kept with the function and does not keep it. The linker sorts the entries by address. A relocation `R_X86_64_32` in it is an address from the base of the program.
 
-A Windows program has `.text`, then the read-only sections and `.idata`, then `.data` and `.bss`, then `.reloc`.
+A Windows program has `.text`, then the read-only sections and `.idata`, then `.data` and `.bss`, then `.reloc`. After it come the sections of DWARF that the linker writes from the `.sndl_debug` of the objects, as for Linux, unless the job's `debug` is false. Each starts at the next page of the addresses, so there is no gap, and is not loaded; its long name is in the table of strings. An object of ELF written as COFF keeps its `.sndl_debug` as a section that is no part of the program.
 
 - An ELF object becomes COFF section by section. `.rodata` and `.data.rel.ro` go to `.rdata`, `.data` to `.data`, `.bss` to `.bss`. `R_X86_64_64` becomes `ADDR64`; `PC32` and `PLT32` become `REL32`, the addend written into the field; `GOTPCREL` becomes `REL32` to the slot `__imp_name`.
 

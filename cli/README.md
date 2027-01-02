@@ -143,7 +143,7 @@ cd sendurel-0.1.0
 
 `cli/scripts/check-modes.sh` checks the debug and the release build: where each writes, what `build.debug` says, and the signs of a debug program.
 
-`cli/scripts/check-debug.sh` checks the lines, names and frames of a program for a debugger: the sections, that two builds give the same bytes, `--strip`, and what gdb and lldb show at four breakpoints, also gdb for a program of ARM64 that qemu runs. It leaves out the points of a tool that is not installed.
+`cli/scripts/check-debug.sh` checks the lines, names and frames of a program for a debugger: the sections, that two builds give the same bytes, `--strip`, and what gdb and lldb show at four breakpoints, also gdb for a program of ARM64 that qemu runs and for one of Windows that Wine runs. It leaves out the points of a tool that is not installed.
 
 `cli/scripts/check-foreign.sh` checks functions of C in a program, through a package of kind `native`, and the messages when a library is not found. `cli/scripts/check-foreign-sample.sh` checks the sample binding under `tests/foreign/`; it fetches the source of zlib. `cli/scripts/check-native-run.sh` builds and runs programs with a library that a package carries, on Windows and macOS.
 
