@@ -144,6 +144,7 @@ The compiler reads these marks. Each is an annotation of core.
 | `@multishot` | An operation | It may be resumed more than once |
 | `@pinned` | A type | Its values stay in the task that made them |
 | `@limit(steps: n)` | A `let` | The limits of a `comptime` block |
+| `@checked(f)` | A template function | `f` checks the fixed parts of each literal: [text](text.md#template) |
 
 The marks for foreign code, such as `@lastError`, are in [foreign](foreign.md). The tags of a doc comment, from `@param` to `@example`, are annotations of core too: [Comments](../../../docs/spec/02-comments.md) has them.
 

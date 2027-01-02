@@ -48,7 +48,7 @@ data Price = | InCents(Int)
 let ps = prices.map(InCents)
 ```
 
-An expression that starts with a dot is a function of one argument. `.age >= 18` means `u => u.age >= 18`. A bare path such as `.name` is also a key path.
+An expression that starts with a dot is a function of one argument. `.age >= 18` means `u => u.age >= 18`. A bare path such as `.name` is also a key path. A position names an item of a tuple: `pairs.map(.1)`.
 
 **Blocks in braces.** Braces after a call pass a suspended block as the last argument. When it is the only argument, the parentheses are omitted. It goes past a parameter with a default, where a function after that one is still to be given: `times { 5 }` for `fn times(n: Int = 2, body: {Int})`.
 
@@ -66,6 +66,19 @@ transaction { tx =>
 - The function that receives the block decides whether and how often it runs: never, once, or many times.
 - A block is second-class, like any function argument. `return` and `exit` inside it leave the enclosing function, so a function such as `retry` behaves like a built-in construct. An exit that the type of the block names goes to the function that received the block.
 - `return` with no value gives `()`, so it is a compile error where the function it leaves gives another type.
+- A block handed to a function of a library is no different. `return` inside the block of `time.measure` leaves the function around the call, and `measure` gives nothing back. Only a block that is kept refuses it, as said below.
+
+```
+fn firstEven(xs: List<Int>): Int
+  needs Clock =
+  let (n, took) = time.measure {
+    for x in xs
+      if x % 2 == 0 then return x
+    -1
+  }
+  n
+```
+
 - A block or a lambda may read and change a `var` of the function around it, because it cannot be stored. State and borrowing has the rule, and the one for a function that is kept.
 - The receiving function declares the parameter with a block type: `body: {T}`, or `body: {Tx -> T}` for a block with a parameter.
 
@@ -123,7 +136,7 @@ let b: List<keep Int -> Str needs Log> =
 - The types get long, so give a handler type a name with `alias`, as `Handler` above.
 - A field that holds a function is called with a dot: `route.handler(req)` reads the field `handler` and calls what it holds. No function may have the name of a field of its first parameter's type, so this has one reading.
 
-A kept function is an object with one observation. `keep A -> B` is short for a codata type with a single clause, which is why the rules for objects apply to it unchanged.
+A kept function is an object with one observation. `keep A -> B` is short for a codata type with a single clause, which is why the rules for objects apply to it. It has two limits of its own: a kept function captures no resource and no pinned value. [Resources](21-resources.md) and [State and borrowing](22-state-and-borrowing.md) have them.
 
 **Lazy values.** `lazy` turns a suspended block into a value that is computed on first use and remembered.
 

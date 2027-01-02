@@ -348,7 +348,7 @@ fn smallest<T>(s: Set<T>): T | none
 smallest(tags)   // a Str
 ```
 
-- A type variable stands for one type with one set of givens. Every need on `T` comes from the same name, or all from the defaults. A function that wants both takes two type variables.
+- A type variable stands for one type with one set of givens. Each need on `T` comes from the name where the name gives that interface, and from the default otherwise. Two names, or a name and none, are two types: a function that wants both takes two type variables.
 
 **Every interface may take a name,** the operators and the interfaces behind syntax too.
 

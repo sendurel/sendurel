@@ -139,7 +139,7 @@ fn counter(start: Int): Counter =
     n
 ```
 
-**What a move is.** Binding a unique value to another name, passing it without `&`, storing it or returning it moves it. Using the old name afterwards is a compile error.
+**What a move is.** Binding a unique value to another name, passing it to a parameter that takes it over, storing it or returning it moves it. Using the old name afterwards is a compile error.
 
 ```
 let c = counter(0)
@@ -167,7 +167,33 @@ c.next()
 - A `Route` with a plain `Handler` type is plain for every value, and `routes.find(...)` may copy one out. A handler that counts its calls keeps the count in a `Shared` cell.
 - A `Route` whose handler type is marked unique is unique, and so is the table that holds it.
 
-**A type variable stands for a plain type, unless its declaration marks it.** `fn pair<T>(x: T): (T, T)` may copy a `T`, since no unique type can fill it. A marked variable may be filled with a unique type, and the body then only moves and lends its values. The core collections mark theirs, so a list of counters exists, and so do `Option` and `Result`: `Option<Counter>` is unique, and `Option<Int>` stays plain. A variable marked `unique` is never a resource. One marked `pinned` may be, as the next paragraph shows.
+**A type variable stands for a plain type, unless its declaration marks it.** `fn pair<T>(x: T): (T, T)` may copy a `T`, since no unique type can fill it. A marked variable may be filled with a unique type, and the body then only moves and lends its values. The core collections mark theirs, so a list of counters exists, and so do `Option` and `Result`: `Option<Counter>` is unique, and `Option<Int>` stays plain. A variable marked `unique` is never a resource. Two more marks take one, and each takes what the one above it takes:
+
+| Mark | What may fill `T` | What the body does with a `T` |
+| --- | --- | --- |
+| none | A plain type | Copies it |
+| `unique T` | A unique type too | Moves and lends it |
+| `resource T` | A resource too | Passes it on, also to another task |
+| `pinned T` | A pinned type too, so any | Passes it on, in its own task |
+
+- The body of a function with `<resource T>` or `<pinned T>` treats a `T` as a resource. It binds none with `let` or `var`, and moves each one it owns: into the result, a call that takes it, or a value it builds.
+- Since the `T` may be a value that must be finished, a `use` of one does not end it at a normal end: it is passed on there too.
+- `spawn`, `channel` and `send` say `resource T`, so a function with the same mark may call them with its `T`.
+- The core collections, `Option` and `Result` say `pinned T`. So `List<Window>` and `Option<File>` exist, and each is a resource when its item is one, as Resources says of a type that holds one.
+
+```
+fn swap<pinned T>(p: (T, T)): (T, T) =
+  match p
+    (a, b) => (b, a)
+
+fn serve<resource T>(x: T,
+    f: keep T -> ()) needs Async =
+  scope s
+    s.spawn(x) { y => f(y) }
+
+fn forget<resource T>(x: T) = ()
+// error: x may be a resource, dropped
+```
 
 **A value tied to its thread is pinned.** Some handles of a system work only on the thread that made them, as a window of a GUI toolkit. Their type is marked `@pinned`, an annotation of core. A pinned type is unique, and a value that holds a pinned one is pinned too.
 
@@ -179,18 +205,7 @@ pub resource opaque data Window =
 
 - A pinned value does not leave its task. It is not captured by `spawn`, not moved or lent into a branch of `par` or `race`, not sent on a channel, and not stored in a `Shared`. Each is a compile error that names the pinned type.
 - A kept function captures no pinned value, also not one marked `unique`: its type does not say that it stays in its task. An object holds one when its type is marked `@pinned`.
-- A type variable marked `pinned` may be filled with a pinned type, as well as a unique or a plain one, and its body keeps the value in its task. The core collections, `Option` and `Result` mark theirs so: `fn first<pinned T>(xs: &List<T>)`. A variable marked `unique` refuses a pinned type.
-- A type variable marked `pinned` also takes a resource, pinned or not. So `List<Window>` and `Option<File>` exist, and each is a resource, as Resources says of a type that holds one.
-- The body of a function with `<pinned T>` treats a `T` as a resource. It binds none with `let` or `var`, and moves each one it owns: into the result, a call that takes it, or a value it builds. A variable marked `unique` or not marked refuses a resource. Since the `T` may be a value that must be finished, a `use` of one does not end it at a normal end: it is passed on there too.
-
-```
-fn swap<pinned T>(p: (T, T)): (T, T) =
-  match p
-    (a, b) => (b, a)
-
-fn forget<pinned T>(x: T) = ()
-// error: x may be a resource, dropped
-```
+- A type variable takes a pinned type when it is marked `pinned`, and its body keeps the value in its task.
 - Concurrency says which thread such a task runs on.
 
 **Library values that are meant to be shared are plain.** A `Channel`, the `deterministic` scheduler, a `Mock` and the in-memory providers of the library are plain handles to a shared cell inside. They can be copied and given to several tasks.
@@ -237,9 +252,10 @@ each(!s.order, x => print(total(s)))
 
 **What lends without `&`.**
 
-- A dot call passes its receiver as the first parameter takes it. An operation of a codata type and a `&` parameter lend it, `c.next()`; a `!` parameter takes it in-out; any other parameter takes it over, so `c.consume()` moves `c`. A dot call that lends on a field path lends the root: `self.inner.next()` lends `self`.
+- An argument is lent when its parameter is a borrow, with `&` or without: for `fn peek(c: &Counter)`, `peek(c)` and `peek(&c)` are the same call. Any other parameter takes the argument over. An in-out parameter needs its `!` at the call.
+- A dot call passes its receiver as the first parameter takes it. An operation of a codata type and a `&` parameter lend it, `c.next()`; a `!` parameter takes it in-out; any other parameter takes it over, so `c.consume()` moves `c`. A dot call that lends on a field path lends that place: `self.inner.next()` lends `self.inner`.
 - An operator lends its operands: `a == b` leaves `a` and `b` as they are. A `+` of two collections whose items are not plain takes its operands, since the one it gives holds their items: `xs + [w]` moves `xs`.
-- `match c` and `c is P` lend `c`, unless a pattern binds a part that is not plain. Then the parts are taken out, and `c` is moved. `match &c` and `&c is P` take nothing out: each part is a name for a borrow, and `c` gets no new value while the name is still used. `let (d, n) = &c` does the same, and `c` may be a place such as `xs[0]`.
+- `match c` and `c is P` lend `c`, unless a pattern binds a part that is not plain. Then the parts are taken out, and `c` is moved. `match &c` and `&c is P` take nothing out: each part is a name for a borrow, and `c` gets no new value while the name is still used. This is the same for a variable, a parameter and a name of a `use`. Where `c` is a borrow already, only `match &c` binds such a part. `let (d, n) = &c` does the same, and `c` may be a place such as `xs[0]`.
 - `for c in cs` lends `cs`, and the body gets each element as a borrow. So do `map`, `flatMap`, `any`, `all`, `count` and `fold`: `cs.map(c => c.next())` leaves `cs` owned. A type whose items are taken out one by one has a given of `Each` in place of `Seq`. There the `for` takes the value over, and the body owns each item.
 - An index lends its collection and its key: `xs[i]` leaves `xs` owned. The item stays where it is, so one that is not plain is lent too.
 
@@ -249,7 +265,7 @@ each(!s.order, x => print(total(s)))
 - Moving a part that is not plain moves the whole binding, and the other parts are dropped.
 - Core's `swap(!a, !b)` and `exchange(!a, new)` change a part and leave the whole where it is. `exchange` gives the value the place had.
 - A pattern that binds the parts takes them all at once: `let Route(path, h) = r`.
-- An element leaves a collection by an operation that removes it, as `pop` does. An index does not take it out: `let c = cs[0]` is an error, and so is a part, `cs[1..]`, that is not lent. `let c = &cs[0]` names the element, and `exchange(!cs[0], new)` gives it and puts another in its place. The result of a call is nobody else's, so `counters()[0]` may be moved.
+- An element leaves a collection by an operation that removes it, as `pop` does. An index does not take it out: `take(cs[0])` is an error where `take` takes the value over, and so is a part, `cs[1..]`, that is not lent. `let c = cs[0]` names the element, and `exchange(!cs[0], new)` gives it and puts another in its place. The result of a call is nobody else's, so `counters()[0]` may be moved.
 - A collection lends one element to a block with `read`, the name `Shared` uses. The block gets the element as a borrow, as the block of `Shared.read` gets the contents, and the element stays where it is. A missing index or key is the exit `none`.
 
 ```
@@ -280,7 +296,7 @@ fn grab(c: &Counter): Counter =
       // is not the value
 ```
 
-**A borrow may have a name.** `let c = &place` gives the place a second name. The place is a variable, or a field or an item of one.
+**A borrow may have a name.** `let c = &place` gives the place a second name. The place is a variable, or a field or an item of one. An index lends its item, so `let c = cs[0]` names a borrow with no `&`, for a list, an array, a map and a type with its own `Index`. A plain item is copied.
 
 ```
 let c = &s.child
@@ -424,7 +440,7 @@ scale(!xs[1..], 0.5)  // [2.0, 2.0, 3.0]
 - `![T]` is the slice and `!List<T>` the variable. The size of the list does not change through a slice.
 - While a slice that stores into a list has a name that is still used, the list is not used at all, by its name or by a function that reads it: `let old = xs` would give a value that changes with the next store. This is a compile error. Read the items through the slice, or use the list after the last use of the slice. A clause of a `handle` does not use the list either, when a slice in the block stores into it.
 - A call that is given such a slice is not given the list a second time, nor a value that holds the list. Two parts whose bounds keep them apart do go into one call, as `add(!xs[..k], &xs[k..])`. An item or a size may be read for another argument: `scale(!xs, xs[0])`.
-- No `@multishot` operation runs while such a slice is held: both runs would change one list.
+- No `@multishot` operation runs while such a slice is held and used afterwards: both runs would change one list.
 
 **A list pattern fits a slice,** and the rest is a slice of the same kind. Nothing is copied.
 
@@ -519,12 +535,11 @@ let x = pop(!todo)
 - Only a function has in-out parameters. An observation of a codata type and an operation of an effect or an interface may not declare one, and a clause may not mark a parameter with `!`. They give the new value back as the result.
 - The indexes of the place are evaluated once, before the call. One that is out of range is a `bug` there.
 - An index into a type of a library goes through its givens: the item is read by `Index` before the call and stored by `IndexStore` after it, also when the call ends in an exit or a `bug`. So `bump(!m[i, j])` works for a matrix. A part of such an item, as in `bump(!g[i].x)`, is read and stored the same way. A type with no given of `IndexStore` is refused there.
-- The root of the place is what is lent. Another argument of the call may read it, and do nothing else with it.
 - Inside the function the parameter behaves like a `var`.
 - The mark is part of a function type. A `(!Int) -> ()` takes `x => x += 2`, or a function that is declared with `x: !Int`, and an `(Int) -> ()` takes neither of them.
 - A write is visible at once. Writes made before a named exit, a bug or a cancellation are kept, also after a `restart`.
 - Under a `resume` that runs many times, the variable keeps every write, as any `var` outside the captured part does.
-- A `var` that holds plain data or a unique value can be passed this way: it moves in and comes back. A resource cannot. As a rule of thumb, `!` replaces a value and `&` lends an object.
+- A `var` that holds plain data or a unique value can be passed this way: it moves in and comes back. A resource cannot. `!` replaces a value, and `&` lends one. What is lent may change: an object through its operations, and an array through a store into an item. Only a slice says which, and `&[T]` is the one borrow that only reads.
 - When the variable is the only holder, the value is updated in place, with no copy. A function of the program that takes the value of an in-out parameter and gives a new one, as in `x .= f(a)` with `x: !T`, is the exception: it can end in a bug, so it works on a copy of what it changes. Only a small function needs no copy, when all it does is push a value it is given or store one item of a list: the index is looked at first. In a loop, declare it as `fn f(x: !T, a: A)` and call `f(!x, a)`, which changes the value in place.
 - The operands of an expression are evaluated left to right, and a lend ends with its call. So `s.find(a) == s.find(b)` is fine: the first call is over before the second lends `s` again.
 - In an assignment the right side runs first, and its lends end. Then the left side is written into the variable as the call left it. So in `p.thead = lex(!p)` both changes hold: what `lex` wrote to `p`, and the new `thead`.
@@ -537,6 +552,14 @@ let x = pop(!todo)
 - Two different fields of one record are two places. A call may change one and be lent the other, as in `up(!s.order, &s.act[0..])`, also where a name stands for the slice: `let act = &s.act[0..]` and then `up(!s.order, act)`. A lambda of the call may use the other fields too. Two items of one list, and two slices of one array, do not count so.
 - The function that is called may not use the place by its own name, as a local function could: it would have two names for one variable. It may use the other fields. A number, a `Bool` or a `Char` may be used there.
 - A clause of a `handle` around the call may read the variable while it runs. It sees it as the last finished change left it.
+- The body of a `for` may use a variable of which its generator has a part in-out, and so may a clause of a `handle` around such a call. When the part is an item of a list or an entry of a map, the list keeps its number of items and the map its keys while the generator waits. A body that adds or removes one is a `bug` when the generator goes on, or when the loop is left. Change the list after the loop, or lend the generator the whole list.
+
+```
+for x in walk(!xs[1])
+  xs[0] = x        // fine
+  xs .= push(x)    // bug
+```
+
 - A change that does not finish leaves the variable as it was. In `a .= push(100 / i)`, a bug in the division leaves `a` with the items it had. So does a clause that does not resume.
 
 ```
@@ -559,5 +582,5 @@ let y = pop(!todo)     // the same call
 ```
 
 - Such a call always keeps its parentheses, even with no other argument, because it changes something.
-- The receiver must be a `var`, or a field path of one.
+- The receiver must be a place that can be changed: a `var` or an in-out parameter, followed by any fields and indexes.
 - With other arguments the call looks like any dot call, as it does on a stateful object such as `counter.next()`. The plain form with `!` stays available where the change should stand out.
