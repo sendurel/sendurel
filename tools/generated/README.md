@@ -84,6 +84,21 @@ python3 tools/generated/ranges.py --count 400
 It leaves out a step of 2^63 or more, which a
 range refuses.
 
+## Quoted code
+
+`quoted.py` gives random lambdas over two numbers
+to functions that take a `Code<F>`. Each prints
+the source, the tree as `std/code` shows it, and
+what the compiled function gives. A lambda names a
+`let` and a `var` of the function around it. The
+functions read the code in three orders, and one
+passes it on while it holds the function. Both
+sides are compared with a model in the script.
+
+```
+python3 tools/generated/quoted.py --count 400
+```
+
 ## Vectors
 
 `vectors.py` tries the operations of vectors and
@@ -324,6 +339,8 @@ table leaves out nothing.
 - `run.py` builds many programs as one, runs
   them and compares.
 - `ranges.py` tries ranges of integers.
+- `quoted.py` compares the tree and the value of
+  quoted code.
 - `vectors.py` tries operations on vectors.
 - `held.py` stores kinds of values in lists, arrays
   and maps.
