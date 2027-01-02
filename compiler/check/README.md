@@ -555,7 +555,7 @@ The page is that of the reference.
 | --- | --- | --- |
 | R01 | a name declared twice in a module, or a case, a field, a parameter or a type variable twice in one declaration | [Data and codata][data] |
 | R02 | a type that is not known or not public here, or one with the wrong type arguments | [Modules][mod] |
-| R03 | two imports that give one prefix, or a declaration with the name of a prefix | [Modules][mod] |
+| R03 | two imports that give one prefix | [Modules][mod] |
 | R04 | a data type no value of which can be built | [Data and codata][data] |
 | R05 | a field that every case has, with two types | [Data and codata][data] |
 | R06 | a backing type that is no integer type, or numbers of cases that do not fit it or repeat | [Data and codata][data] |
@@ -785,7 +785,7 @@ The page is that of the reference.
 | W11 | parentheses on a dot call that only gives a value | [Calling functions][call] |
 | W71 | a `notImplemented()`, with the type that is expected there | [Bugs and assertions][bug] |
 | W72 | a `*` that brings a name of core, which it hides | [Modules and imports][mod] |
-| W73 | a local with the name of the prefix of an import, or a function or a value of the module with that of an import with braces | [Modules and imports][mod] |
+| W73 | a name that hides one further away: a local, a function, a value or a type with the name of the prefix of an import; a name of the module over one that an import brings; a name in braces over one that `*` brings | [Modules and imports][mod] |
 
 ## More about declarations
 
