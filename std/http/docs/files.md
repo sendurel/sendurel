@@ -52,7 +52,8 @@ pub fn contentType(name: Str): Str
 
 - `files` reads through `fs.rooted(dir)`. A `..` and a link that lead out of `dir` are refused there, whatever the path says. A link that stays inside is followed.
 - `.` and `..` parts of a path are dropped before that, also as `%2e`.
-- A part that starts with a dot is 404, so `.env` and `.git` are not served. `files` also looks at the real name of the file, with links followed: a link to a file under `.git` is 404.
+- A part that starts with a dot is 404, so `.env` and `.git` are not served. `files` also looks at the real name of the file, with links followed: a link to a file or a folder under `.git` is 404, and so is a short name of Windows such as `ENV~1` for `.env`.
+- On Windows, `files` answers 404 to a part with a colon. `a.txt:Zone.Identifier` and `a.txt::$DATA` name streams of a file there. On other systems a colon is a letter of a name.
 - A part that ends with a dot or a space is 404. Windows drops both at the end of a name, so `a.txt.` would name `a.txt`.
 - A part that holds a `/`, a `\` or a zero byte after decoding is 404, and so is an empty part in the middle.
 
@@ -75,6 +76,5 @@ pub fn contentType(name: Str): Str
 ## Not decided
 
 - The names `files`, `embedded` and `otherwise`.
-- The short names that a Windows drive may make, such as `ENV~1` for `.env`. The check of the real name is meant to refuse them. It was not tried on such a drive.
 - A file is read whole for each request. Sending it in pieces waits for a route with a handler of pieces.
 - Files packed beforehand (`site.css.gz`), a listing of a folder, and more types.
