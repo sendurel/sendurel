@@ -61,7 +61,7 @@ open = true
 ## Options
 
 ```
-pub data Options =
+pub open data Options =
   (codec: CodecOptions,
    multiline: Bool = false)
 

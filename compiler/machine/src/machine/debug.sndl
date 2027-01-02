@@ -1,0 +1,537 @@
+// compiler/machine/src/machine/debug.sndl
+// What a debugger needs of a function, as the
+// object carries it: its name, its file, the
+// line of each instruction, and how to find its
+// caller from any place in its code. The object
+// has them in the section `.sndl_debug`, and the
+// linker makes the DWARF of the program from the
+// functions that stay (sndl.link, dwarf.sndl).
+//
+// The section: the byte 1, the number of files
+// and each path, the number of functions and
+// each function. A number is in the form that
+// takes seven bits a byte, and a text is its
+// size and its bytes. A function is its symbol,
+// the name a debugger shows, the number of its
+// file counted from 1 or 0, the size of its
+// code, the size of its rows and the rows, the
+// size of its frame program and the program. A
+// row is the distance in bytes from the row
+// before, the line and the column. The frame
+// program is the instructions of DWARF for the
+// frame (`DW_CFA_...`), from the state of a
+// function at its first byte.
+
+import sndl/arm64
+import sndl/form { Pos }
+import sndl/pe { ArmOp, UnwindOp }
+import sndl/x64 { Code, Item, Op }
+
+/// Adds a number, seven bits a byte, low ones
+/// first.
+pub fn dbgNum(out: !List<U8>, x: Int) =
+  var v = x
+  while v >= 0x80
+    out .= push(((v & 0x7f) | 0x80).toU8)
+    v = v >> 7
+  out .= push(v.toU8)
+
+/// Adds a text: its size, then its bytes.
+pub fn dbgText(out: !List<U8>, t: Str) =
+  let b = t.bytes
+  dbgNum(!out, b.size)
+  for x in b
+    out .= push(x)
+
+/// The module of a file, as source names it:
+/// the folders after `src/`, with dots.
+pub fn moduleOfFile(file: Str): Str =
+  let parts = file.split("/")
+  var from = -1
+  for (i, p) in parts.indexed
+    if p == "src" then from = i
+  if from < 0 or from + 2 > parts.size then return ""
+  var out = ""
+  var i = from + 1
+  while i < parts.size - 1
+    out = if out == "" then parts[i] else out + "." + parts[i]
+    i += 1
+  out
+
+// The number after the last `$` or `#` of a
+// symbol, or "".
+fn unitNumber(sym: Str): Str =
+  let b = sym.bytes
+  var i = b.size
+  while i > 0 and b[i - 1].toInt >= 48 and b[i - 1].toInt <= 57
+    i -= 1
+  if i == b.size or i == 0 then return ""
+  let c = b[i - 1].toInt
+  if c != 36 and c != 35 then return ""
+  sym[i..]
+
+/// The name of a function for a debugger: its
+/// module and its name, as `billing.tax.rate`
+/// or `core.List.map`. A unit inside a function
+/// has the function's name and its own number,
+/// as `billing.total$2`, and a function with a
+/// name inside another both names. A test
+/// keeps its name, and a routine with no file
+/// its symbol.
+pub fn debugName(f: MFn, sym: Str): Str =
+  if f.file == "" then return sym
+  let m = moduleOfFile(f.file)
+  var own = if f.label != "" then f.label else lastPart(f.name)
+  if own.startsWith("test \"") then return own
+  // "a lambda in f" and "g in f", also one inside
+  // the other
+  let parts = own.split(" in ")
+  let n = unitNumber(sym)
+  if parts.size > 1 then
+    own = parts[parts.size - 1]
+    if parts[0] != "a lambda" and parts.size == 2 then
+      own = own + "." + parts[0]
+    else if n != "" then own = own + "$" + n
+  // a unit with no entry of its own has the name
+  // of its function in a trace; the one that
+  // starts the program is `main`, whose body it
+  // may hold
+  else if sym.startsWith("$") and n != "" and own != "main" then
+    own = own + "$" + n
+  if m == "" then own else m + "." + own
+
+// What an item is for the rows: no code, an
+// instruction, or a return.
+let rowNone: Int = 0
+let rowInsn: Int = 1
+let rowRet: Int = 2
+
+// The rows of a function: for each instruction
+// whose line or column is not that of the one
+// before, the distance, the line and the column.
+// An instruction with no position has the line
+// of the one before it, and those before the
+// first position the first one. The row after
+// them is always written: it is where the
+// function's own code starts.
+fn rowsOf(kinds: List<Int>, pos: List<Pos>, insnAt: List<Int>): List<U8> =
+  var out: List<U8> = []
+  var first = Pos(0, 0)
+  for p in pos
+    if p.line > 0 then
+      first = p
+      break
+  if first.line <= 0 then return out
+  var last = 0
+  var line = first.line
+  var col = first.col
+  dbgNum(!out, 0)
+  dbgNum(!out, line)
+  dbgNum(!out, if col < 0 then 0 else col)
+  // The return of a block has the position of the
+  // block's first line. A debugger would go back
+  // to that line before it leaves, so the return
+  // keeps the line before it.
+  var quiet = List.repeat(false, kinds.size)
+  for (r, kind) in kinds.indexed
+    if kind == rowRet and r < pos.size then
+      var k = r
+      while (k >= 0 and pos[k].line == first.line and
+          pos[k].col == pos[r].col and kinds[k] != rowNone)
+        quiet[k] = true
+        k -= 1
+  var body = false
+  for (k, kind) in kinds.indexed
+    if kind == rowNone then continue
+    if k >= pos.size or k >= insnAt.size then break
+    let p = pos[k]
+    if p.line <= 0 then continue
+    if quiet[k] and body then continue
+    let at = insnAt[k]
+    let c = if p.col < 0 then 0 else p.col
+    if not body then
+      body = true
+      if at == 0 then continue
+    else if p.line == line and c == col then continue
+    dbgNum(!out, at - last)
+    dbgNum(!out, p.line)
+    dbgNum(!out, c)
+    last = at
+    line = p.line
+    col = c
+  out
+
+// The rows of a function of x64.
+fn debugRows(items: List<Item>, pos: List<Pos>, code: Code): List<U8> =
+  rowsOf(items.map(it => match it
+    IInsn(x) => if x.op == Ret then rowRet else rowInsn
+    IBytes(_) => rowInsn
+    _ => rowNone), pos, code.insnAt)
+
+// The rows of a function of ARM64.
+fn armLineRows(items: List<arm64.Item>, pos: List<Pos>, code: arm64.Code): List<U8> =
+  rowsOf(items.map(it => match it
+    arm64.IInsn(x) => if x.op == arm64.Ret then rowRet else rowInsn
+    arm64.IBytes(_) => rowInsn
+    _ => rowNone), pos, code.insnAt)
+
+// Where the caller's frame is, at one place of
+// the code: the register that the address is
+// counted from (7 `rsp`, 6 `rbp`), the distance,
+// and how far below that address the caller's
+// `rbp` is kept, or 0 when `rbp` is the caller's
+// still.
+data FrameAt = (reg: Int, off: Int, rbp: Int) derives Eq
+
+// A function at its first byte: only the return
+// address is on the stack.
+let frameStart: FrameAt = FrameAt(7, 8, 0)
+
+// The frame after the operations of a prologue.
+fn frameOf(ops: List<UnwindOp>): FrameAt =
+  var sum = 8
+  var rbp = 0
+  var onRbp = -1
+  for o in ops
+    match o
+      PushReg(r) =>
+        sum += 8
+        if r == 5 then rbp = sum
+      Alloc(n) => sum += n
+      SetFrame => if onRbp < 0 then onRbp = sum
+      _ => ()
+  if onRbp >= 0 then FrameAt(6, onRbp, rbp) else FrameAt(7, sum, rbp)
+
+// The frame at offset `at`, by the stretches
+// that Windows unwinds with.
+fn frameBy(ss: List<Stretch>, at: Int): FrameAt =
+  for s in ss
+    if at < s.start or at >= s.end then continue
+    var ops: List<UnwindOp> = []
+    for c in s.unwind.codes
+      if s.start + c.after <= at then ops .= push(c.op)
+    return frameOf(ops)
+  frameStart
+
+fn leaves(op: Op): Bool =
+  op == Ret or op == Jmp or op == JmpInd or op == Ud2
+
+// Adds what changes the frame from `a` to `b`.
+fn frameChange(out: !List<U8>, a: FrameAt, b: FrameAt) =
+  if a.reg != b.reg and a.off != b.off then
+    // DW_CFA_def_cfa
+    out .= push(0x0c.toU8)
+    dbgNum(!out, b.reg)
+    dbgNum(!out, b.off)
+  else if a.reg != b.reg then
+    // DW_CFA_def_cfa_register
+    out .= push(0x0d.toU8)
+    dbgNum(!out, b.reg)
+  else if a.off != b.off then
+    // DW_CFA_def_cfa_offset
+    out .= push(0x0e.toU8)
+    dbgNum(!out, b.off)
+  if a.rbp != b.rbp then
+    if b.rbp == 0 then
+      // DW_CFA_same_value of rbp
+      out .= push(0x08.toU8)
+      dbgNum(!out, 6)
+    else
+      // DW_CFA_offset of rbp, in words of 8 below
+      out .= push((0x80 | 6).toU8)
+      dbgNum(!out, b.rbp / 8)
+
+// Adds the step of `d` bytes of code.
+fn frameStep(out: !List<U8>, d: Int) =
+  if d <= 0 then return
+  if d < 64 then out .= push((0x40 | d).toU8)
+  else if d < 256 then
+    out .= push(0x02.toU8)
+    out .= push(d.toU8)
+  else if d < 65536 then
+    out .= push(0x03.toU8)
+    out .= push((d & 255).toU8)
+    out .= push((d >> 8).toU8)
+  else
+    out .= push(0x04.toU8)
+    var i = 0
+    while i < 4
+      out .= push(((d >> (8 * i)) & 255).toU8)
+      i += 1
+
+// The frame program of a function of x64. The
+// stretches say where its frame is in its body.
+// Windows knows the end of a function by its
+// form, and DWARF has to be told: after `rbp` is
+// popped the frame is the caller's, up to the
+// `ret` or the jump that leaves; and where the
+// frame is on `rsp`, each word popped or given
+// back before a `ret` is one less.
+fn frameProgram(items: List<Item>, code: Code, ss: List<Stretch>): List<U8> =
+  var out: List<U8> = []
+  var cur = frameStart
+  var last = 0
+  // the frame of an end that is being left, or
+  // none
+  var over = frameStart
+  var leaving = false
+  for (k, it) in items.indexed
+    if k >= code.insnAt.size then break
+    let at = code.insnAt[k]
+    match it
+      ILabel(_) =>
+        leaving = false
+        continue
+      IAlign(_) => continue
+      _ => ()
+    let now = if leaving then over else frameBy(ss, at)
+    if now != cur then
+      frameStep(!out, at - last)
+      frameChange(!out, cur, now)
+      last = at
+      cur = now
+    match it
+      IInsn(x) =>
+        if leaves(x.op) then leaving = false
+        else if x.op == Pop and isReg(x.args[0], 5) and now.reg == 6 then
+          over = frameStart
+          leaving = true
+        else if now.reg == 7 and now.off > 8
+            and (leaving or epilogueAt(items, k)) then
+          if x.op == Pop then
+            over = FrameAt(7, now.off - 8,
+              if isReg(x.args[0], 5) then 0 else now.rbp)
+            leaving = true
+          else if x.op == Add and isReg(x.args[0], 4) then
+            over = now with (off: now.off - immOf(x.args[1]))
+            leaving = true
+      _ => ()
+  out
+
+// The frame program of `sndl_gen_entry`, the
+// first code on the stack of a generator, of a
+// block that may wait and of a task. Its caller
+// is the code that switched to this stack and
+// waits on its own: the record of the generator
+// is where a frame keeps its caller's `rbp`, and
+// word 32 of the record is the `rsp` of the one
+// that waits, with its segment, its `rbp` and
+// its return address on top (`sndl_gen_next` of
+// rt.sndl). So a backtrace goes on there. After
+// the block has ended there is no caller to find.
+fn genEntryFrame(items: List<Item>, code: Code): List<U8> =
+  var on = -1
+  var off = -1
+  for (k, it) in items.indexed
+    match it
+      IInsn(x) =>
+        let next = if k + 1 < code.insnAt.size then code.insnAt[k + 1]
+          else code.bytes.size
+        if on < 0 and x.op == Mov and isReg(x.args[0], 5)
+            and isReg(x.args[1], 4) then on = next
+        else if on >= 0 and off < 0 and x.op == Pop and isReg(x.args[0], 5) then
+          off = next
+      _ => ()
+  var out: List<U8> = []
+  if on < 0 or off < 0 then return out
+  frameStep(!out, on)
+  // DW_CFA_def_cfa_expression: the word at rbp,
+  // its word 32, and 24 more
+  for x in [0x0f, 8, 0x76, 0, 0x06, 0x23, 32, 0x06, 0x23, 24]
+    out .= push(x.toU8)
+  // rbp is two words below
+  out .= push((0x80 | 6).toU8)
+  out .= push(2.toU8)
+  frameStep(!out, off - on)
+  // DW_CFA_undefined of the return address
+  out .= push(0x07.toU8)
+  out .= push(16.toU8)
+  out
+
+/// What the object carries of a function for a
+/// debugger: its rows and its frame program.
+pub data FnDebug = (rows: List<U8>, frame: List<U8>)
+
+/// No rows and no program: a function that is
+/// only named.
+pub let noDebug: FnDebug = FnDebug([], [])
+
+/// The rows and the frame program of a function
+/// of x64, from its items, the position of each
+/// and its code.
+pub fn debugOf(name: Str, items: List<Item>, pos: List<Pos>, code: Code,
+               ss: List<Stretch>): FnDebug =
+  FnDebug(debugRows(items, pos, code),
+    if name == "sndl_gen_entry" then genEntryFrame(items, code)
+    else frameProgram(items, code, ss))
+
+// Where the caller's frame is on ARM64: the
+// register that the address is counted from
+// (31 `sp`, 29 `x29`), the distance, how far
+// below that address `x29` and `x30` are kept,
+// or 0 for one that is the caller's still, and
+// whether the return address is signed.
+data ArmFrameAt = (reg: Int, off: Int, fp: Int, lr: Int, signed: Bool)
+  derives Eq
+
+// A function of ARM64 at its first byte: the
+// return address is in `x30`.
+let armFrameStart: ArmFrameAt = ArmFrameAt(31, 0, 0, 0, false)
+
+// The frame that a list of codes undoes, in the
+// order they are undone. After `SetFp` the
+// stack pointer is set from `x29`, so what
+// stands before it does not count.
+fn armFrameOf(codes: List<ArmOp>): ArmFrameAt =
+  var reg = 31
+  var adj = 0
+  var fp = -1
+  var lr = -1
+  var signed = false
+  for c in codes
+    match c
+      SetFp =>
+        reg = 29
+        adj = 0
+        fp = -1
+        lr = -1
+      AllocStack(n) => adj += n
+      SaveFpLrPre(n) =>
+        fp = adj
+        lr = adj + 8
+        adj += n
+      SaveFpLr(at) =>
+        fp = adj + at
+        lr = adj + at + 8
+      SaveX(r, at) =>
+        if r == 29 then fp = adj + at
+        else if r == 30 then lr = adj + at
+      SignLr => signed = true
+      NoOp => ()
+  ArmFrameAt(reg, adj, if fp < 0 then 0 else adj - fp,
+    if lr < 0 then 0 else adj - lr, signed)
+
+// Adds the rule of register `r`: kept `below`
+// the frame's address, or the caller's still.
+fn armKept(out: !List<U8>, r: Int, below: Int) =
+  if below == 0 then
+    // DW_CFA_restore
+    out .= push((0xc0 | r).toU8)
+  else
+    // DW_CFA_offset, in words of 8 below
+    out .= push((0x80 | r).toU8)
+    dbgNum(!out, below / 8)
+
+// The frame program of a function of ARM64,
+// from what undoes its frame at each item. A
+// step is counted in instructions.
+fn armFrameProgram(held: List<ArmHeld>, code: arm64.Code): List<U8> =
+  var out: List<U8> = []
+  var cur = armFrameStart
+  var last = 0
+  for h in held
+    let at = if h.at < code.insnAt.size then code.insnAt[h.at]
+      else code.bytes.size
+    let now = armFrameOf(h.codes)
+    if now == cur or at >= code.bytes.size then continue
+    frameStep(!out, (at - last) / 4)
+    if now.reg != cur.reg or now.off != cur.off then
+      // DW_CFA_def_cfa
+      out .= push(0x0c.toU8)
+      dbgNum(!out, now.reg)
+      dbgNum(!out, now.off)
+    if now.fp != cur.fp then armKept(!out, 29, now.fp)
+    if now.lr != cur.lr then armKept(!out, 30, now.lr)
+    // DW_CFA_AARCH64_negate_ra_state
+    if now.signed != cur.signed then out .= push(0x2d.toU8)
+    last = at
+    cur = now
+  out
+
+// The frame program of `sndl_gen_entry` on
+// ARM64, as `genEntryFrame` has it for x64: while
+// its frame is on `x29`, the record is the word
+// there, word 32 of the record is the stack
+// pointer of the one that waits, and the frame
+// of that one starts 24 above, with its `x29`
+// and its return address below.
+fn armGenEntryFrame(held: List<ArmHeld>, code: arm64.Code): List<U8> =
+  var on = -1
+  var off = -1
+  var signed = false
+  for h in held
+    let at = if h.at < code.insnAt.size then code.insnAt[h.at]
+      else code.bytes.size
+    let framed = h.codes.has(SetFp)
+    if on < 0 and framed then
+      on = at
+      signed = h.codes.has(SignLr)
+    else if on >= 0 and off < 0 and not framed then off = at
+  var out: List<U8> = []
+  if on < 0 or off < 0 then return out
+  frameStep(!out, on / 4)
+  if signed then out .= push(0x2d.toU8)
+  // DW_CFA_def_cfa_expression: the word at x29,
+  // its word 32, and 24 more
+  for x in [0x0f, 8, 0x8d, 0, 0x06, 0x23, 32, 0x06, 0x23, 24]
+    out .= push(x.toU8)
+  armKept(!out, 29, 16)
+  armKept(!out, 30, 8)
+  frameStep(!out, (off - on) / 4)
+  // DW_CFA_undefined of the return address
+  out .= push(0x07.toU8)
+  out .= push(30.toU8)
+  out
+
+/// The rows and the frame program of a function
+/// of ARM64, from its items, the position of
+/// each, its code and what undoes its frame.
+pub fn armDebugOf(name: Str, items: List<arm64.Item>, pos: List<Pos>,
+                  code: arm64.Code, held: List<ArmHeld>): FnDebug =
+  FnDebug(armLineRows(items, pos, code),
+    if name == "sndl_gen_entry" then armGenEntryFrame(held, code)
+    else armFrameProgram(held, code))
+
+/// Adds a function to the functions of the
+/// section `.sndl_debug`: its symbol, its name,
+/// its file, the size of its code and what
+/// `debugOf` gave. `files` are the paths of the
+/// section, and `fileIx` finds one again.
+pub fn debugAdd(fns: !List<U8>, files: !List<Str>, fileIx: !Map<Str, Int>,
+                sym: Str, name: Str, file: Str, size: Int, x: FnDebug) =
+  dbgText(!fns, sym)
+  dbgText(!fns, name)
+  var fi = 0
+  if file != "" then
+    fi = fileIx.get(file) orelse 0
+    if fi == 0 then
+      files .= push(file)
+      fi = files.size
+      fileIx = fileIx with [file: fi]
+  dbgNum(!fns, fi)
+  dbgNum(!fns, size)
+  dbgNum(!fns, x.rows.size)
+  for b in x.rows
+    fns .= push(b)
+  dbgNum(!fns, x.frame.size)
+  for b in x.frame
+    fns .= push(b)
+
+/// The bytes of the section, of `count`
+/// functions.
+pub fn debugBytes(files: List<Str>, fns: List<U8>, count: Int): Bytes =
+  var out: List<U8> = [1.toU8]
+  dbgNum(!out, files.size)
+  for f in files
+    dbgText(!out, f)
+  dbgNum(!out, count)
+  for b in fns
+    out .= push(b)
+  Bytes(out)
+
+/// The name of the section.
+pub let debugSection: Str = ".sndl_debug"
+
+/// The flags of that section: another linker
+/// leaves it out of the program (`SHF_EXCLUDE`).
+pub fn debugFlags(): U64 = 0x80000000.wrapU64

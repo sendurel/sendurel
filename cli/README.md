@@ -31,18 +31,22 @@ sndl add <group/name> --allow <effect,...>
 sndl add ... --file <file>
 sndl remove <group/name>... [--file <file>]
 sndl expand [input] [--target <name>]
+sndl doc [--open | --json | --check] [input]
+sndl doc <group/name>
 sndl pack [folder]
 sndl clean [input]
 sndl config [key]
 sndl config set <key> <value>
 sndl config unset <key>
 sndl config path
+sndl lsp
 sndl version
 sndl help
 ```
 
 - An input is a package's folder or a file. The default is the working folder. A folder with a `workspace.toml` and no package stands for its members in `check`, `build`, `test` and `clean`; `run` and `eval` take one package.
 - An input that is not there is an error with exit code 1. One word more than a command takes, an option it does not have and an option with no value are errors with exit code 2, and nothing is done.
+- `lsp` is the language server, which an editor starts: [Editors](../docs/toolchain/11-editors.md) says what it does. It reads the protocol on the standard input and ends with 0 after `shutdown` and `exit`, and with 1 when the input ends without them.
 - `config` shows each setting with its value and where the value comes from, changes the settings file, or prints its path. The keys and the file are on the Tooling page, under "The settings file".
 - `new` makes a folder with an app: its manifest, `src/<name>/main.sndl`, a test under `tests/`, a README and a `.gitignore`. `init` does the same in the working folder; with no name the name is the folder's. A name with no group takes the group `new.group` sets; `init` takes `local` when none is set, and `new` then refuses it. A license set in `new.license` goes into the manifest.
 - `check` prints the checker's messages and builds nothing. For a package it reads `src/`. `sndl test`, or `check` with a file, checks a file of `tests/`.
@@ -58,6 +62,7 @@ sndl help
 - `fmt` puts source files in the one layout and prints the names of those it changed. With `--check` it changes nothing, and exits with 1 when a file would change. An input is a folder, with every file under it, or a file.
 - `add` writes a dependency into `package.toml` of the working folder. It finds the package first, and writes nothing when that fails. `--allow` and `--grant` name what the package may do, `--version` the versions the line takes, and `--dev` writes it under `[dev-dependencies]`. The options are on the Tooling page, under "Adding a dependency".
 - `expand` prints the source that the blocks of `include` give, as `<path>#included`. It checks nothing and writes no file.
+- `doc` writes the pages of a package under `out/doc/<group>/<name>/`, with `--json` prints the model of its declarations, and with `--check` checks the links and runs the examples. A word that is no folder names a dependency. It checks the declarations and no body (`build.declaredUnit`); the library `compiler/doc` makes the model and the pages, and `src/cli/doc.sndl` has the command. [Documentation](../docs/toolchain/10-documentation.md) has the rules.
 - `remove` takes the line of a dependency out of `package.toml` of the working folder, and brings the lockfile in step. It takes several names, and changes nothing when one has no line. A file that still imports the package is named. The rules are on the Tooling page, under "Removing a dependency", and `src/cli/remove.sndl` has the code.
 - `pack` writes the archive of a package to `out/pack/<group>.<name>-<version>.sndlib` and prints its hash. The Packages page has what it holds, under "Published form".
 - `clean` removes `out/`. Of a folder that `SNDL_OUT` names it removes only what the tool makes, `bin`, `debug`, `pack`, `test` and `received`, and the folder itself when nothing else is in it.
@@ -108,6 +113,7 @@ cd sendurel-0.1.0
 ## Source
 
 `src/cli/` holds the commands. `src/cli/testparts.sndl` runs the blocks of a runner in several processes: its head says how. `SNDL_TEST_PAUSE` is the time in milliseconds after which a run counts as long, 200 when it is not set, for checks. `src/settings/` reads and changes the settings, and `src/approve/` keeps the approved results of tests. `tests/settings.sndl` and `tests/approve.sndl` check them.
+ `src/cli/lsp.sndl` is the language server: it holds the texts of the editor and checks nothing itself. Each check is a process of its own, `sndl lsp worker` (`src/cli/lspwork.sndl`), which answers from its table until a newer text ends it. What an answer says comes from [`sndl/lsp`](../compiler/lsp/README.md).
 
 ## Checks
 
@@ -141,7 +147,11 @@ cd sendurel-0.1.0
 
 `cli/scripts/check-examples.sh` checks the examples of doc comments that `sndl test` runs.
 
+`cli/scripts/check-doc.sh` checks `sndl doc` on the package under `compiler/doc/data/shop`: the model and the pages against the kept texts of `compiler/doc/data/kept`, the same bytes from two runs, the links, `--check` with a broken link and a failing example, the pages of a dependency and of a package of the standard library, that a run removes only the pages of an earlier one, a folder that is no package, a module named `index`, and the script of the search, when node is there. `--accept` writes the kept texts anew.
+
 `cli/scripts/check-modes.sh` checks the debug and the release build: where each writes, what `build.debug` says, and the signs of a debug program.
+
+`cli/scripts/check-debug.sh` checks the lines, names and frames of a program for a debugger: the sections, that two builds give the same bytes, `--strip`, and what gdb and lldb show at four breakpoints, also gdb for a program of ARM64 that qemu runs and for one of Windows that Wine runs, and for a program of macOS what lldb reads from the file. It leaves out the points of a tool that is not installed.
 
 `cli/scripts/check-foreign.sh` checks functions of C in a program, through a package of kind `native`, and the messages when a library is not found. `cli/scripts/check-foreign-sample.sh` checks the sample binding under `tests/foreign/`; it fetches the source of zlib. `cli/scripts/check-native-run.sh` builds and runs programs with a library that a package carries, on Windows and macOS.
 
@@ -150,3 +160,5 @@ cd sendurel-0.1.0
 `cli/scripts/check-arm64.sh` runs test blocks for Linux on ARM64 under `qemu-aarch64`, through `SNDL_RUNNER`: three packages of `std/` when none is named, against the kept outcomes. It is one of the checks before a merge, since only a runner shows some faults of the ARM64 back end.
 
 `cli/scripts/check-fmt.sh` checks `sndl fmt` on a small package: what it prints, its exit codes, the imports it leaves out and the files it passes over.
+
+`cli/scripts/check-lsp.sh` plays a recorded session of an editor to `sndl lsp` and compares the answers with `cli/data/lsp/session.txt`: open, a mistake and its repair, a message with two places, hover, go to a definition, both also while a line above has a mistake, completion in unfinished lines, the hints and formatting. It plays a session on a file of `std/json` and one of `compiler/check` too, and prints their times. `--accept` keeps new answers.
