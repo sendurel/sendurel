@@ -35,7 +35,7 @@ pub fn serve<..E>(l: &Listener,
     limits: ServerLimits
       = defaultServerLimits)
     | net: NetError
-    needs Async, Log, ..E
+    needs Async, Clock, Log, ..E
 ```
 
 - **`listen(port)` is for this machine only,** at `127.0.0.1`. A server for others names the address: `http.listen(80, at: net.anyV4)`. Port 0 gives a free one, which `l.at()` tells.
@@ -54,7 +54,8 @@ pub data ServerLimits = (
   message: Limits,
   headTime: Duration,
   bodyTime: Duration,
-  most: Int)
+  most: Int,
+  second: H2Limits = H2Limits())
 pub let defaultServerLimits: ServerLimits
 ```
 
@@ -72,6 +73,31 @@ pub let defaultServerLimits: ServerLimits
 - The time for the headers counts from the end of the answer before, so it is also how long a kept connection may wait.
 - A request that is refused is answered with its status, and the connection is closed. The handler never sees it.
 - With `Expect: 100-continue`, a body that is too large is refused before it is sent.
+
+## HTTP/2
+
+A client that starts with HTTP/2 on a connection without TLS is answered in HTTP/2. The server knows it by the first bytes, which RFC 9113 gives such a client. Every other client is answered in HTTP/1.1. A handler does not change.
+
+- Each stream is a request, with a task of its own. So the requests of one connection are answered at the same time, at most `second.streams` of them.
+- The request is as in HTTP/1.1: the method, the whole address from `:scheme`, `:authority` and `:path`, and the headers. `Host` is there, with the value of `:authority`. Several `cookie` fields are one `Cookie`.
+- The names of the answer's headers are written in small letters. The headers of one connection of HTTP/1.1 are left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`.
+- The limits of `message` hold as they do for HTTP/1.1, with the same statuses. `bodyTime` is the time for a body. A connection without a stream for `headTime` is closed.
+- `second` has the limits of the connection. They are on [HTTP/2](http2.md).
+
+A request that is not in the form of RFC 9113, section 8, resets its stream with `PROTOCOL_ERROR`, and the handler never sees it:
+
+- a name with a capital letter, or with a byte that a name may not have;
+- a value with a space at an end, a line break or a zero byte;
+- a pseudo-header that is unknown, comes twice, or comes after a header;
+- no `:method`, `:scheme` or `:path`, or an empty `:path`;
+- `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` or `upgrade`, and a `te` other than `trailers`;
+- a `host` that differs from `:authority`;
+- a body with more or fewer bytes than `content-length` says;
+- a pseudo-header in the header list after the body.
+
+`CONNECT` is answered 501. A scheme other than `http` and `https` is answered 400, and so is a request without `:authority` and `host`.
+
+HTTP/2 over TLS, and the client, are not built.
 
 ## The address of a request
 
@@ -213,3 +239,5 @@ pub fn loopback(): Loopback
 - The form of a name in a pattern. `:id` is used, since braces in a text put a value in.
 - Whether a layer may give a handler an effect that the route then needs not name.
 - The numbers of the limits.
+- Whether `serve` may need `Clock`. It needs it to count the frames of a client of HTTP/2 by the second.
+- Whether a handler is canceled when its stream is reset. It runs to its end, and its answer is dropped.

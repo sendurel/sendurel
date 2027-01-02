@@ -1,6 +1,6 @@
 # http
 
-HTTP/1.1: a client and a server, routes and layers, and the headers, requests and answers they carry.
+HTTP/1.1, and HTTP/2 in the server: a client and a server, routes and layers, and the headers, requests and answers they carry.
 
 ```
 // src/app/main.sndl
@@ -26,7 +26,7 @@ fn main() =
 | [The server](docs/server.md) | `HttpServer`, `listen`, `serve` and its limits, routes, layers, `loopback` |
 | [Messages as bytes](docs/wire.md) | `Request`, `Response`, `Method`, and how HTTP/1.1 is read and written |
 | [Headers](docs/headers.md) | `Headers`: names and values that are safe to send |
-| [HTTP/2](docs/http2.md) | the coding of headers of HTTP/2, `std/http.hpack`, and its frames and a connection with streams, `std/http.h2`; the client and the server do not speak HTTP/2 yet |
+| [HTTP/2](docs/http2.md) | the coding of headers of HTTP/2, `std/http.hpack`, and its frames and a connection with streams, `std/http.h2`; the server speaks it to a client that starts with HTTP/2, the client not yet |
 
 ## Two rights
 
@@ -51,7 +51,7 @@ pub effect HttpServer =
 ## What is not there yet
 
 - **`https`.** The client takes the way to make a connection safe as a value, `secure`. Until `std/tls` provides it, an address with `https` is `net(Unsupported)`.
-- **HTTP/2,** WebSocket and server-sent events.
+- **HTTP/2 in the client and over TLS,** WebSocket and server-sent events.
 - **The proxy that Windows and macOS are set to.** The client reads the variables of the environment.
 - **A route with a handler of pieces,** and gzip for an answer that is read in pieces.
 - **Cookies,** and the layers for compression, CORS and the files of a folder.

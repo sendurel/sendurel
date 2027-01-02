@@ -1,0 +1,445 @@
+// std/http/src/http/h2server.sndl
+// The server of HTTP/2 over a connection whose
+// client starts with it: a request from the
+// header list of a stream, by RFC 9113, section
+// 8, and the answer on the stream.
+
+import std/http.h2 { ErrorCode, H2, H2Stream, Lost, PlainStream, Role,
+  StreamEvent, clientPreface, h2 }
+import std/http.hpack { HeaderField }
+import std/io { IoError, Reader, Writer }
+import std/log { Log }
+import std/net { NetError, PlainConn }
+import std/net.uri { Uri, uri }
+
+// what a client of HTTP/2 sends first, as
+// HTTP/1.1 reads it: a first line and an empty
+// one, and six bytes after them
+let prefaceHead: Bytes = b"PRI * HTTP/2.0\r\n\r\n"
+let prefaceRest: Bytes = b"SM\r\n\r\n"
+
+// The connection with the bytes that the inbox
+// has taken, and the preface in front of them
+// again.
+fn prefaced(c: PlainConn, src: Inbox): PlainConn =
+  let first = Shared(clientPreface)
+  .peer() => c.peer()
+  .local() => c.local()
+  .read(max) =>
+    let f = first.value
+    if f.size > 0 then
+      let n = smaller(max, f.size)
+      let _ = first.exchange(f[n..])
+      return f[..n]
+    src.upTo(max)
+  .write(data) => c.write(data)
+  .state() => c.state()
+  .shutdown() => c.shutdown()
+  .peerUser() => c.peerUser()
+  .close() => c.close()
+
+// ---- a request
+
+// the request of a header list, before its body
+data Asked2 = (method: Method, target: Uri,
+               headers: Headers,
+               // what `content-length` says
+               length: Option<Int>,
+               expects: Bool)
+
+// headers that speak of one connection of
+// HTTP/1.1, which a message of HTTP/2 may not
+// have
+let connectionHeaders = ["connection", "proxy-connection",
+  "keep-alive", "transfer-encoding", "upgrade"]
+
+// The request of a header list, by RFC 9113,
+// sections 8.2 and 8.3. `bad` is a request that
+// is not in the form: its stream is reset.
+// `refuse` is one in the form that this server
+// does not answer, with the status.
+fn requestOf(fields: List<HeaderField>, most: Limits): Asked2
+    | bad: Str
+    | refuse: Int =
+  // the pseudo-headers stand for the first line
+  if fields.size > most.headers + 4 then exit refuse(431)
+  var theMethod: Option<Str> = None
+  var scheme: Option<Str> = None
+  var authority: Option<Str> = None
+  var path: Option<Str> = None
+  var regular = false
+  var h = Headers.empty()
+  var cookies: List<Str> = []
+  for f in fields
+    let name = f.name.decode
+      orelse exit bad("a name that is no text")
+    let value = f.value.decode
+      orelse exit bad("a value that is no text")
+    if name.startsWith(":") then
+      if regular then
+        exit bad("a pseudo-header after a header")
+      match name
+        ":method" =>
+          if theMethod is Some(_) then exit bad("two of {name}")
+          theMethod = Some(value)
+        ":scheme" =>
+          if scheme is Some(_) then exit bad("two of {name}")
+          scheme = Some(value)
+        ":authority" =>
+          if authority is Some(_) then exit bad("two of {name}")
+          authority = Some(value)
+        ":path" =>
+          if path is Some(_) then exit bad("two of {name}")
+          path = Some(value)
+        _ => exit bad("the pseudo-header {name}")
+      continue
+    regular = true
+    checkField(f.name, f.value)
+    if connectionHeaders.any(x => x == name) then
+      exit bad("the header {name}")
+    if name == "te" and value != "trailers" then
+      exit bad("a te other than trailers")
+    if name == "cookie" then
+      cookies .= push(value)
+      continue
+    h = h.add(name, value)
+      on bad(_) => exit bad("a header that is not in the form")
+  if not cookies.isEmpty then
+    h = h.add("cookie", cookies.join("; "))
+      on bad(_) => exit bad("a cookie that is not in the form")
+  let m = theMethod.get orelse exit bad("no :method")
+  if m.isEmpty or not allOf(m.bytes, isToken) then
+    exit bad("a :method that is no method")
+  if m == "CONNECT" then
+    if scheme is Some(_) or path is Some(_)
+        or authority is None then
+      exit bad("a CONNECT that is not in the form")
+    exit refuse(501)
+  let s = scheme.get orelse exit bad("no :scheme")
+  let p = path.get orelse exit bad("no :path")
+  if p.byteSize > most.target then exit refuse(414)
+  if p.isEmpty then exit bad("an empty :path")
+  if p.contains("#") then exit bad("a fragment in :path")
+  if p == "*" then
+    if m != "OPTIONS" then exit bad("`*` is for OPTIONS")
+  else if not p.startsWith("/") then
+    exit bad("a :path that is no path")
+  let hosts = h.all("host")
+  if hosts.size > 1 then exit bad("two of host")
+  let a = match authority
+    Some(x) =>
+      if not hosts.isEmpty and hosts[0].lower != x.lower then
+        exit bad("a host that differs from :authority")
+      x
+    None =>
+      if hosts.isEmpty then exit refuse(400)
+      hosts[0]
+  if a.isEmpty or not allOf(a.bytes, isHostByte) then
+    exit bad("an :authority that is no host")
+  let lower = s.lower
+  if lower != "http" and lower != "https" then exit refuse(400)
+  let rest = if p == "*" then "" else p
+  let target = uri("{lower}://{a}{rest}")
+    on bad(_) => exit refuse(400)
+  if hosts.isEmpty then
+    h = h.add("host", a) on bad(_) => exit refuse(400)
+  let length = lengthOf(h)
+  let expects = h.all("expect")
+  if not expects.isEmpty then
+    if expects.size != 1
+        or expects[0].lower != "100-continue" then
+      exit refuse(417)
+  Asked2(method(m), target, h, length, not expects.isEmpty)
+
+// A name has no capital letter and only what a
+// name of HTTP may have, and a value has no
+// space at its ends: RFC 9113, section 8.2.1.
+// What else a value may not have, `add` refuses.
+fn checkField(name: Bytes, value: Bytes) | bad: Str =
+  if name.isEmpty then exit bad("a header without a name")
+  for k in 0..name.size
+    let c = name[k]
+    if not isToken(c) or c >= b'A' and c <= b'Z' then
+      exit bad("a name that is not in the form")
+  if value.size > 0 then
+    if isBlank(value[0]) or isBlank(value[value.size - 1]) then
+      exit bad("a value with a space at an end")
+
+// what `content-length` says: one number, also
+// when it comes twice
+fn lengthOf(h: Headers): Option<Int> | bad: Str =
+  let all = h.all("content-length")
+  if all.isEmpty then return None
+  let text = all[0]
+  for other in all
+    if other != text then
+      exit bad("two lengths")
+  if text.isEmpty or text.byteSize > 18
+      or not allOf(text.bytes, isDigitByte) then
+    exit bad("a length that is no number")
+  Some(parseInt(text) orelse exit bad("a length that is no number"))
+
+fn isDigitByte(c: U8): Bool = c >= b'0' and c <= b'9'
+
+// a header list after the body may have no
+// pseudo-header, and its names are checked as
+// the others are
+fn checkTrailers(fields: List<HeaderField>) | bad: Str =
+  for f in fields
+    if f.name.size > 0 and f.name[0] == b':' then
+      exit bad("a pseudo-header after the body")
+    checkField(f.name, f.value)
+
+// ---- an answer
+
+// a value that stays out of the table of the
+// header coding
+fn isSecret(name: Str): Bool =
+  name == "authorization" or name == "cookie"
+    or name == "proxy-authorization"
+    or name == "set-cookie"
+
+// The header list of an answer. The length is
+// the server's own, and what speaks of one
+// connection of HTTP/1.1 is left out.
+fn answerFields(status: Int, headers: Headers,
+                size: Option<Int>): List<HeaderField> =
+  var out = [HeaderField(b":status", "{status}".bytes)]
+  for (k, v) in withoutAll(headers, serverHeaders).items
+    let name = k.lower
+    if name == "proxy-connection" then continue
+    out .= push(HeaderField(name.bytes, v.bytes,
+      isSecret(name)))
+  if size is Some(n) then
+    out .= push(HeaderField(b"content-length", "{n}".bytes))
+  out
+
+fn clamped(status: Int): Int =
+  if status < 200 or status > 599 then 500 else status
+
+// Sends a whole answer on a stream.
+fn answerOn(st: PlainStream, a: Response, toHead: Bool) =
+  let status = clamped(a.status)
+  let bare = status == 204 or status == 304
+  let size = if bare then None else Some(a.body.size)
+  let body = if bare or toHead then b"" else a.body
+  st.head(answerFields(status, a.headers, size),
+    end: body.size == 0) orelse return
+  if body.size > 0 then
+    st.write(body, end: true) orelse ()
+
+// ---- a connection
+
+// The streams of one connection, each in a task
+// of its own, until the client leaves or has no
+// stream open for `headTime`.
+fn talkSecond<..E>(c: PlainConn, src: Inbox,
+                   each: keep (&H2Stream -> () needs Async, ..E),
+                   limits: ServerLimits)
+    needs Async, Clock, ..E =
+  let rest = timeout(limits.headTime) {
+    src.exactly(prefaceRest.size)
+  } orelse return
+  if rest != prefaceRest then return
+  let streams = (conn: H2) =>
+    scope s
+      loop
+        s.spawn(conn.accept() orelse break) { y =>
+          use st = y
+          each(&st)
+        }
+  let second = limits.second with (
+    idleTime: Some(limits.headTime),
+    listSize: smaller(limits.second.listSize,
+      limits.message.head))
+  h2(prefaced(c, src), Server, streams, second) orelse ()
+
+// ---- a request with a whole body
+
+fn serveStream<..E>(st: &H2Stream,
+                    handler: keep (Request -> Response
+                      | refuse: Response
+                      needs ..E),
+                    limits: ServerLimits)
+    needs Async, Log, ..E =
+  let p = st.plain()
+  let q = askedOn(p, limits.message) orelse return
+  let m = limits.message
+  if q.length is Some(n) and n > m.body then
+    return answerOn(p, response(413), false)
+  if q.expects then
+    p.head([HeaderField(b":status", b"100")]) orelse return
+  let body = timeout(limits.bodyTime) {
+    wholeBody(p, q.length, m.body)
+  }
+    on late => return answerOn(p, response(408), false)
+    on large => return answerOn(p, response(413), false)
+    on bad(_) => return p.reset(ProtocolError)
+    on lost(_) => return
+  let req = Request(q.method, q.target, q.headers, body)
+  let a = answer(handler, req)
+  answerOn(p, a, q.method == Head)
+
+// The request of a stream from its first header
+// list. `none` says that the stream is done: it
+// was reset, or answered with a status.
+fn askedOn(p: PlainStream, m: Limits): Asked2 | none =
+  let first = p.next() orelse exit none
+  let Fields(fields, over) = first orelse exit none
+  if over then
+    answerOn(p, response(431), false)
+    exit none
+  requestOf(fields, m)
+    on bad(_) =>
+      p.reset(ProtocolError)
+      exit none
+    on refuse(status) =>
+      answerOn(p, response(status), false)
+      exit none
+
+// The body of a request, whole. It has as many
+// bytes as `content-length` says, when the
+// request has one.
+fn wholeBody(p: PlainStream, length: Option<Int>,
+             most: Int): Bytes
+    | large
+    | bad: Str
+    | lost: Lost =
+  var out = b""
+  var size = 0
+  loop
+    let e = p.next()
+      on end => break
+      on lost(why) => exit lost(why)
+    match e
+      Piece(d) =>
+        size += d.size
+        if length is Some(n) and size > n then
+          exit bad("more bytes than the length")
+        if size > most then exit large
+        out = out + d
+      Fields(fs, _) => checkTrailers(fs)
+  if length is Some(n) and size != n then
+    exit bad("fewer bytes than the length")
+  out
+
+// ---- a request and an answer in pieces
+
+fn servePiecesOn<..E>(st: &H2Stream,
+                      handler: keep ((Request, Reader, Reply) -> ()
+                        | refuse: Response
+                        needs ..E),
+                      limits: ServerLimits)
+    needs Async, Log, ..E =
+  let p = st.plain()
+  let q = askedOn(p, limits.message) orelse return
+  // 0 no answer yet, 1 on its way, 2 whole,
+  // 3 cut
+  let state: Shared<Int> = Shared(0)
+  let req = Request(q.method, q.target, q.headers, b"")
+  let refused = answerPieces(handler, req,
+    streamReader(p, q, state, limits.bodyTime),
+    replyOnStream(p, q.method == Head, state))
+  match state.value
+    0 => answerOn(p, refused.get orelse response(500),
+      q.method == Head)
+    2 => ()
+    // the client sees that the body was cut
+    _ => p.reset(InternalError)
+
+// The body of a request for a handler. The
+// first read says `100 Continue` to a client
+// that waits for it.
+fn streamReader(p: PlainStream, q: Asked2,
+                state: Shared<Int>, wait: Duration)
+    : Reader needs Async =
+  let told: Shared<Bool> = Shared(not q.expects)
+  let kept = Shared(b"")
+  let size = Shared(0)
+  let ended = Shared(false)
+  .read(max) =>
+    if not told.exchange(true) then
+      if state.value != 0 then exit io(IoError.Invalid(
+        "the answer began before the body was asked for"))
+      p.head([HeaderField(b":status", b"100")])
+        on lost(_) => exit io(IoError.Closed)
+    loop
+      let have = kept.exchange(b"")
+      if have.size > 0 then
+        let n = smaller(max, have.size)
+        let _ = kept.exchange(have[n..])
+        return have[..n]
+      if ended.value then exit end
+      let e = timeout(wait) { p.next() }
+        on late => exit io(IoError.Other(0,
+          "the body came too slowly"))
+        on lost(_) => exit io(IoError.Closed)
+        on end =>
+          let _ = ended.exchange(true)
+          if q.length is Some(n) and size.value != n then
+            p.reset(ProtocolError)
+            exit io(IoError.Invalid(
+              "fewer bytes than the length"))
+          exit end
+      match e
+        Piece(d) =>
+          size.update(k => k + d.size)
+          if q.length is Some(n) and size.value > n then
+            p.reset(ProtocolError)
+            exit io(IoError.Invalid(
+              "more bytes than the length"))
+          let _ = kept.exchange(d)
+        Fields(fs, _) =>
+          checkTrailers(fs) on bad(why) =>
+            p.reset(ProtocolError)
+            exit io(IoError.Invalid(why))
+
+fn replyOnStream(p: PlainStream, toHead: Bool,
+                 state: Shared<Int>): Reply =
+  .start(status, headers, size) =>
+    if state.value != 0 then
+      bug("a request is answered twice")
+    if size is Some(n) and n < 0 then
+      bug("a body of {n} bytes")
+    let code = clamped(status)
+    let bare = code == 204 or code == 304
+    let quiet = bare or toHead
+    let _ = state.exchange(1)
+    p.head(answerFields(code, headers,
+      if bare then None else size), end: quiet)
+      on lost(_) =>
+        let _ = state.exchange(3)
+        exit net(Closed)
+    outgoingOn(p, state, quiet, size)
+
+fn outgoingOn(p: PlainStream, state: Shared<Int>,
+              quiet: Bool, size: Option<Int>): Outgoing =
+  let count: Shared<Int> = Shared(0)
+  .writer() => streamWriter(p, state, quiet, size, count)
+  .finish() =>
+    if size is Some(n) and count.value != n
+        and not (quiet and count.value == 0) then
+      exit net(Protocol(
+        "the body has {count.value} of {n} bytes"))
+    if not quiet then
+      p.write(b"", end: true) on lost(_) =>
+        let _ = state.exchange(3)
+        exit net(Closed)
+    let _ = state.exchange(2)
+  .close() =>
+    if state.value == 1 then
+      let _ = state.exchange(3)
+
+fn streamWriter(p: PlainStream, state: Shared<Int>,
+                quiet: Bool, size: Option<Int>,
+                count: Shared<Int>): Writer =
+  .write(data) =>
+    if state.value != 1 then exit io(IoError.Closed)
+    if data.size == 0 then return
+    if size is Some(n)
+        and count.value + data.size > n then
+      bug("a body of {n} bytes gets more")
+    count.update(k => k + data.size)
+    if quiet then return
+    p.write(data) on lost(_) => exit io(IoError.Closed)
+  .flush() => ()
