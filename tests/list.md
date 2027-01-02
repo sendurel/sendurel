@@ -1264,6 +1264,7 @@ Each breaks one rule, which its text names.
 | T-506 | `inline_with_lambda.sndl` | An `@inline` function whose body has a lambda |
 | T-914 | `inout_item_no_store.sndl` | An item of a library type with no given of `IndexStore` is lent in-out |
 | T-1189 | `inplace_captured.sndl` | A kept function captures an `@inplace` variable, which is used after |
+| T-3471 | `inplace_on_fn.sndl` | `@inplace` on a function, which it says nothing about |
 | T-909 | `inplace_second.sndl` | A value of a variable marked `@inplace` is kept a second time |
 | T-1190 | `insertion_empty.sndl` | An empty insertion |
 | T-722 | `insertion_only_string.sndl` | An insertion that holds only a string |
