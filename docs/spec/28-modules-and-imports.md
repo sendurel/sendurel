@@ -52,7 +52,7 @@ import billing.tax { * }
 ```
 
 - The module always comes first. An editor can then complete the names that follow.
-- An import brings in the module. Its prefix is the path as written, without the group: `random`, `billing.tax`. An import with braces gives the prefix too, unless the module has a function or a value of that name, which gets a warning.
+- An import brings in the module. Its prefix is the path as written, without the group: `random`, `billing.tax`. An import with braces gives the prefix too. A function, a value or a type of the module with that name wins over the prefix of any import, and gets a warning.
 - An import brings in one module. `import billing` gives the directory `billing` and not its child `billing.tax`, which needs a line of its own.
 - `as` after the path gives the module another prefix.
 - A type and its cases are reached through the prefix too, in a value and in a pattern. The type may be left out before a case.
@@ -80,10 +80,22 @@ import std/time.calendar {
 
 - An import is required before a module can be used, even with its full prefix. Module names such as `text`, `time` and `log` are also natural names for variables, and the import line says which of them are modules in this file. It also means that adding a dependency cannot change the meaning of a file nobody touched.
 - A parameter or a local binding may hide the prefix of an imported module, in its own scope. After `import std/time`, `let time = now()` is allowed, and `time.` then means the local value until the end of its block. The name gets a warning. Rename it, or give the import another prefix with `as`.
-- A top-level declaration with the name of a prefix is a compile error, such as `fn math()` beside `import std/math`. Rename one, or import with `as`.
+- A top-level declaration may have the name of a prefix too, such as `fn math()` beside `import std/math`. The declaration wins in every file of the module, `math.` is then no prefix there, and the declaration gets a warning. Rename one, or import with `as`.
 - The core library is imported into every file without being written.
 - The formatter sorts imports and removes one when it is certain that the file does not use it. The Tooling page has the order.
-- A name defined in the module wins over an imported one, and a named import wins over a wildcard. The module is every file of the directory, so a name defined in one file wins in all of them. Imports stay per file. This holds for core names too: a module may define a case or a type called `Add` or `Set`, and inside that module the name means the local one.
+- **The nearest name wins.** The order is: a local, a name defined in the module, a name in the braces of an import, a name that `*` brings, a name of core. The module is every file of the directory, so a name defined in one file wins in all of them. Imports stay per file.
+- **A name that hides another gets a warning.** The warning names both. It stands at the name in the braces when a name of the module hides it, and at the nearer name otherwise. Rename one, or import with `as`.
+- Two names hide each other only where a use could not tell them apart. Two types of one name do, and so do two values. Functions of one name whose first parameters have different types stand together, and a call picks by its first argument.
+- A name that is written in the file hides one of core with no warning: a declaration, or a name in braces. A module may define a case or a type called `Add` or `Set`, and inside that module the name means the local one. Only what `*` brings gets the warning, below.
+- A local hides a function or a value of its name with no warning. Only a local that hides a prefix gets one.
+- Two names at one level are a compile error: two imports that bring one name, or two that give one prefix.
+
+```
+import std/text { escape }
+
+// warning at `escape` above: this one wins
+fn escape(s: Str): Str = "<{s}>"
+```
 - Importing a data type by name brings its cases with it. After `import std/log { Level }`, `Info` and `Warn` need no import.
 - Braces name a module's own declarations: types, aliases, effects, functions and values. A case comes with its data type and an operation with its effect, and neither is imported alone. `import std/search { choose }` is a compile error, and `{ Search }` brings `choose`.
 - A name in braces that the module does not declare is a compile error, and so is one that is private to the module.
@@ -277,7 +289,7 @@ toList { walk(t) }   // the block's own
 - From a module of the same package, `*` is everything the module exports.
 - From a module of another package, `*` is that module's prelude: the names its package lists for use without a prefix.
 - A file may import a module of its own package by the package's whole name, as `import acme/shop.rules { * }` in a file of `acme/shop`. It is the same module as `import shop.rules`, so `*` is everything it exports.
-- A name that `*` brings may be one of core's, as a value called `capture`. The imported one wins, and the import line gets a warning that names it. Import the names one by one then, and rename with `as`. A module's own declaration that hides one of core gets no warning.
+- A name that `*` brings may be one of core's, as a value called `capture`. The imported one wins, and the import line gets a warning that names it. Import the names one by one then, and rename with `as`.
 
 The list is in the manifest of the package, one entry for each module that has a prelude.
 
