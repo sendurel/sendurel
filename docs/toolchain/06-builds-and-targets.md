@@ -229,7 +229,7 @@ fn checkTree(t: Tree) = ()
 
 ## A debugger
 
-A program for Linux holds what gdb, lldb and a profiler such as `perf` read: the line of each instruction, the name of each function, and how to find the caller of each frame. The format is DWARF, version 4.
+A program for Linux or Windows holds what gdb, lldb and a profiler such as `perf` read: the line of each instruction, the name of each function, and how to find the caller of each frame. The format is DWARF, version 4.
 
 ```
 gdb out/bin/app
@@ -252,7 +252,9 @@ gdb out/bin/app
 - `sndl build --strip` leaves all of it out, with the table of names, as `symbols = false` in the manifest does. A bug's trace is the same without it.
 - A program that lld links has none of it.
 
-Programs for Windows and macOS have none of it yet.
+- **On Windows** gdb and lldb read it from the program's file. Visual Studio and WinDbg read a `.pdb`, which is not written.
+
+A program for macOS has none of it yet.
 
 ## Executables and the system interface
 
