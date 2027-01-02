@@ -372,6 +372,16 @@ encoding          = []
 - The key is the module's path. The value lists bare names it declares.
 - A module with no entry has no prelude, and `*` on it from another package is a compile error. An empty list is a prelude with no names.
 - Adding a name to a prelude is a breaking change.
+- The text `"all"` in place of the list is every public name of the module. Any other text is an error.
+
+```
+# a package of bindings
+[preludes]
+numpy = "all"
+```
+
+- With `"all"`, each new public name of the module is a breaking change: it may hide a name in a file that imports `*`.
+- A name that `*` brings and that hides one of core is a warning in the file that imports it, as for any prelude.
 
 ## [imports]
 
