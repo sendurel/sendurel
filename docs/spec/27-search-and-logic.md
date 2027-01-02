@@ -27,7 +27,7 @@ fn all<T>(body: {T}): List<T> =
 
 Because `resume` is called more than once, the block is multi-shot and may not hold a `use` resource or a `defer`. The operation `choose` is marked `@multishot` in the declaration of its effect, and that mark is what the compiler reads. The same holds for a generator that the block loops over: its cleanup is pending while the body of the `for` runs.
 
-A generator given to `pull` is not held across a `choose` either, since each branch would need one of its own. Make it after the choice, or outside the search, where all branches take values from the one:
+Nor is a value that is not plain held across a `choose`, such as a unique object or a generator given to `pull`, when it is used afterwards. Each branch would need one of its own. Make it after the choice, or outside the search, where all branches take values from the one:
 
 ```
 var ids = pull { numbers() }
@@ -132,6 +132,6 @@ fn coin(): Str needs Search =
 
 **Other orders.** `search.breadthFirst` and `search.cheapestFirst` keep each open branch as a value, with `k.copy()` for each candidate. [Saved continuations](19-saved-continuations.md) has the rules of such a value, and [the package](../../std/search/README.md) has the functions.
 
-**A unique object of a branch.** An object that the block owns, such as a builder, belongs to its branch like a `var` does: each `resume` has its own copy. A resource can't be copied, and the checker refuses a pending `use` where the choice is made.
+**A unique object of a branch.** An object such as a builder is made after the last choice, and each branch then has its own. One that is made before a choice is not used after it. Until the last choice, keep what was found in a `var` or a list, as `path` above.
 
 **Logic variables** need no part of the language. `tests/programs/tests/workloads/logic.sndl` writes them in a program: a term, an effect that makes and joins them, and relations as functions over `either`. A library for it is a proposal.

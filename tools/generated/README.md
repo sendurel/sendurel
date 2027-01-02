@@ -105,6 +105,26 @@ starts from vectors of 16 bytes only. With
 `--target linux-arm64-musl --wrap qemu-aarch64` the
 native side is ARM64 under qemu.
 
+## Kinds of values in lists, arrays and maps
+
+`held.py` tries 12 types, alone and in 11 forms: in
+a tuple, a record of one field, a generic record, an
+`Option`, a case. Each of these kinds of values goes
+through 38 operations of lists, arrays and maps, such
+as a store, `with`, `swapAt` and a sort. Each
+operation stands in code for the type and in generic
+code.
+
+```
+python3 tools/generated/held.py
+python3 tools/generated/held.py --kinds F32x8
+python3 tools/generated/held.py --twice --every 9
+```
+
+`--twice` puts one form in another, which makes about
+1,500 kinds, and `--every 9` takes one in nine.
+`--only swapAt,sortBy` keeps to some operations.
+
 ## Tasks on several threads
 
 `threads.py` puts `threadPool(4)` in the place of
@@ -305,6 +325,8 @@ table leaves out nothing.
   them and compares.
 - `ranges.py` tries ranges of integers.
 - `vectors.py` tries operations on vectors.
+- `held.py` stores kinds of values in lists, arrays
+  and maps.
 - `threads.py` runs tasks on several threads.
 - `waits.py` holds many values over a wait.
 - `giveback.py` runs functions that give a value

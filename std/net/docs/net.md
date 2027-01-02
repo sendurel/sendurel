@@ -306,7 +306,7 @@ test "the server answers" {
 ## Errors
 
 ```
-pub data NetError =
+pub open data NetError =
   | Refused | Unreachable | TimedOut
   | Reset | Closed | InUse | Denied
   | Unsupported | Cut | UnknownHost

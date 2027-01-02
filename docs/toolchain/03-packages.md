@@ -135,7 +135,7 @@ test "checkout" { ... }
 - A unit test sits beside the code it tests, or in a `name.test.sndl` file in the same directory. Both are part of the module and see its private code.
 - By convention, a few short tests stay inline and a longer suite moves to the `.test.sndl` file.
 - `.test.sndl` files are compiled only in test builds. Helpers and fixtures placed there never reach a release binary.
-- A file under `tests/` is a module of its own that imports the package as any consumer would. It sees only what is exported. It imports a library by its full name, as `import acme/geo`.
+- A file under `tests/` is a module of its own. It may import any module of the package, and not only the exported ones. It imports a library by its full name, as `import acme/geo`.
 - A command on a folder with a copy of a package of `std/` checks, builds and tests that copy. The other packages of `std/` still come from the toolchain.
 - `bench/` works the same way for benchmarks.
 
@@ -166,7 +166,7 @@ exports = ["billing", "billing.tax"]
 - A package is named by its group and its name. The groups in these examples are made up.
 - `version` is a version of [Semantic Versioning](https://semver.org), declared by the author and checked by the compiler. If the exported surface changed incompatibly and only the patch number was raised, the build fails.
 - A dependency in the same repository is named by its folder, as `"acme/money" = { path = "../money" }`. The tool builds it from its source.
-- `allow` caps the effects a dependency may use. If `yaml` starts needing `Net` in an update, the build fails. With no `allow`, a dependency may use no effect: a package that does I/O needs the line.
+- `allow` caps the effects a dependency may use. If `yaml` starts needing `Net` in an update, the build fails. With no `allow`, a dependency may use no effect: a package that does I/O needs the line. The toolchain lists the effects that need no line. Today that is `Log`: a dependency logs with no line. A `debugPrint` in a dependency counts as `Console`.
 - `grant` permits a dependency to link native code or use `unsafe`.
 - A dependency may come from a git repository, at a tag or a commit: `{ git = "https://example.org/csv", tag = "v1.2.0" }`.
 - Or from the file of an archive: `{ url = "../dist/acme.csv-1.2.0.sndlib" }`.

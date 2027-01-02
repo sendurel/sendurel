@@ -76,6 +76,7 @@ pub fn typesOf(text: Str)
 - `gaps.sndl` gives the blanks between two tokens of a line, by the kind of the lowest node that holds both.
 - `lines.sndl` works out the columns from the top down, lines up what was lined up, and writes the lines.
 - `imports.sndl` sorts and drops imports, before the layout.
+- `spell.sndl` moves an effect that stands after two dots in the argument of a type behind `needs`, before the layout too. A name after two dots is a rest variable when the file declares it in the brackets of a declaration.
 - `same.sndl` compares the two trees.
 
 ## Checks
