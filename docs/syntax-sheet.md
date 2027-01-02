@@ -740,7 +740,9 @@ given IndexStore<Grid, Int => Int> =
 // and on a type variable
 fn ticker(): unique keep () -> Int
 fn push<unique T>(xs: !List<T>, x: T)
-// a `pinned T` may be a resource as well
+// a `resource T` may be a resource too, and
+// a `pinned T` of any type
+fn hand<resource T>(c: Channel<T>, x: T)
 fn keepAll<pinned T>(xs: !List<T>, x: T)
 
 grid[3] = 7
