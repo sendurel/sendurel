@@ -247,15 +247,15 @@ exit    = "|" name [":" type]
 needs   = "needs" need {"," need}
 need    = type | ".." Cap
 tparams = "<" list(tparam) ">"
-tparam  = ["unique" | "pinned"] Cap
-          [".." Cap]
+tparam  = ["unique" | "resource" | "pinned"]
+          Cap [".." Cap]
         | "const" Cap ":" type
         | ".." Cap
 ```
 
 - The second form of `fn` is a statement function. It is called with no parentheses: `require a != b`.
 - At most one parameter has the `..`, and it has no default.
-- An exit is not named `done`.
+- An exit is not named `done`, `bug` or `cancel`.
 - A function with no `=` has no body. It stands in an `extern` or below `@builtin`.
 
 ```
@@ -476,7 +476,7 @@ xparams = "(" list(param) ")"
 ```
 
 - A place stands once.
-- A function of an `extern` has no `=`, and takes `xparams` for its parameters. The `...` is for a function of C with a variable number of arguments, and stands only there and in a function type.
+- A function of an `extern` has no `=`, unless its body is one `asm(...)`, and takes `xparams` for its parameters. The `...` is for a function of C with a variable number of arguments, and stands only there and in a function type.
 - `export` stands before one function, which has a body.
 - The name of a test is a string on one line, with no insertion.
 - `let` and `var` are the statements below. Below `@builtin` a `let` has a type and no `=`.
@@ -666,7 +666,7 @@ keypath = "." member {"." member}
 
 - Type arguments after a name are followed at once by `(`, `.` or a block.
 - What follows `become` is a call.
-- `.age >= 18` is a function of one argument. Inside it, an operand that starts with a dot is that argument again: `.a and .b`. A path alone, `.address.city`, is also a key path.
+- `.age >= 18` is a function of one argument. Inside it, an operand that starts with a dot is that argument again: `.a and .b`. A path alone, `.address.city`, is also a key path. A member that is a number names an item of a tuple: `.0`, `.at.1`.
 - `.find(42)` is also a call as data, for an operation `find`.
 - No lambda is read in the guard of a `match` or in the operation of a `select`, except inside brackets.
 - `...` stands for code that is left out.
