@@ -143,6 +143,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1247 | `key_path_through.sndl` | A key path through a list and a map, printed and joined |
 | T-105 | `key_paths.sndl` | A key path read, written and composed |
 | T-960 | `larger_of_pairs.sndl` | `larger` and `smaller` of a value of two words give both its words |
+| T-3471 | `list_grows_at_front.sndl` | A list that grows at its front, at both ends, or after items were taken off it Each step is compared with the list written out. A version that is kept does not change, and a long loop at the front ends soon |
 | T-3443 | `long_record.sndl` | A record made from more than a thousand values |
 | T-250 | `map_lookup.sndl` | `m[k]` against `m.get(k)`, and the bug on a key that is not there |
 | T-945 | `map_place_pair_key.sndl` | An item of a map whose key is held as two words is changed in place |
