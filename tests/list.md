@@ -371,6 +371,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1265 | `named_given_brings_eq.sndl` | An `Ord` by a name brings the `Eq` of that name |
 | T-2102 | `named_import_prefix.sndl` | An import with braces brings the prefix of its module too |
 | T-1266 | `names_beside_locals.sndl` | A field beside a generic function, and a local beside a name |
+| T-3473 | `nearest_name_wins.sndl` | The nearest name wins over a prefix and over an imported name |
 | T-905 | `one_name_two_modules.sndl` | Two modules of one package each have a type of the same name |
 | T-963 | `own_generic_wins.sndl` | A generic function of the program wins over a library's of its name |
 | T-473 | `pattern_calls.sndl` | Functions in a record pattern: arguments, exits, and what is covered |
@@ -1313,7 +1314,7 @@ Each breaks one rule, which its text names.
 | T-245 | `literal_too_big.sndl` | A literal that does not fit its type |
 | T-1511 | `literals_need_the_operator.sndl` | A product of literals as a `T` needs `Mul<T, T => T>` |
 | T-968 | `local_function_names.sndl` | A named argument of a local function names a parameter of it, once |
-| T-234 | `local_hides_import.sndl` | A top-level declaration with the name of an imported prefix |
+| T-234 | `local_hides_import.sndl` | A prefix that a top-level declaration of its name hides |
 | T-1402 | `long_lambda_first.sndl` | A lambda over several lines is the last argument |
 | T-331 | `main_returns_int.sndl` | `main` returns an `Int` |
 | T-1706 | `map_gives_borrow.sndl` | `map` gives back the borrow of a unique object |
