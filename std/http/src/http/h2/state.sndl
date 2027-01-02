@@ -1,0 +1,486 @@
+// std/http/src/http/h2/state.sndl
+// What a connection of HTTP/2 knows, and each change
+// of it as a pure function: the streams with their
+// states and windows (RFC 9113, section 5). The
+// tasks of connection.sndl apply these to one
+// shared cell.
+
+import std/http.hpack { HeaderField }
+import std/sync { Channel, Latch, channel }
+
+/// Which end of a connection this is.
+pub data Role =
+  | Client
+  | Server
+  derives Eq
+
+/// Something that came on a stream: a header
+/// list, or a piece of the body.
+pub data StreamEvent =
+  // `over` says that the list was larger than
+  // this end allows, and `fields` is its start
+  | Fields(fields: List<HeaderField>, over: Bool)
+  | Piece(data: Bytes)
+  derives Eq
+
+/// Why a stream cannot go on.
+pub data Lost =
+  (code: ErrorCode, message: Str,
+   // the whole connection is over
+   whole: Bool,
+   // the other end did nothing with the stream,
+   // so what it asked can be asked again
+   untouched: Bool)
+  derives Eq
+
+/// What a connection allows the other end, and
+/// how long it waits.
+pub data H2Limits =
+  (  // streams the other end may have open, with
+     // those it has reset and this end still holds
+    streams: Int = 100,
+    // the window of a stream and of the
+    // connection: the bytes kept for a reader
+    // that is slow
+    window: Int = 262144,
+    connectionWindow: Int = 1048576,
+    // the largest payload of a frame
+    frameSize: Int = 16384,
+    // the table of the header coding
+    tableSize: Int = 4096,
+    // a header list, counted as the coding counts
+    listSize: Int = 65536,
+    // the bytes of one header block
+    blockSize: Int = 65536,
+    // frames that cost this end work and the
+    // other nothing: how many at once, and how
+    // many more each second
+    controls: Int = 500,
+    controlsPerSecond: Int = 50,
+    // streams the other end resets, likewise
+    resets: Int = 200,
+    resetsPerSecond: Int = 20,
+    // the answer to this end's settings
+    settingsTime: Duration = 10.sec,
+    // a write that waits for a window
+    stallTime: Duration = 30.sec)
+
+// one stream
+data Entry =
+  (own: Bool,
+   // what this end may still send, and the
+   // other end
+   room: Int, taken: Int,
+   // bytes a reader took, not yet given back
+   credit: Int,
+   events: List<StreamEvent>,
+   // the bytes of the events
+   held: Int,
+   // the last frame came, and went out
+   inEnded: Bool, outEnded: Bool,
+   lost: Option<Lost>,
+   // the other end reset it: it may send no
+   // more on it
+   gone: Bool,
+   // a token wakes who waits for an event, and
+   // who waits for a window
+   news: Channel<()>, space: Channel<()>)
+
+// the connection
+data Core =
+  (streams: Map<Int, Entry>,
+   // the windows of the connection, and bytes
+   // not yet given back
+   room: Int, taken: Int, back: Int,
+   theirs: Settings,
+   // the next stream of this end, the highest
+   // of the other
+   nextOwn: Int, lastTheirs: Int,
+   ownOpen: Int, theirOpen: Int,
+   // the other end said that it leaves: the
+   // last stream it looks at
+   farewell: Option<Int>,
+   // this end said so
+   left: Bool,
+   ended: Option<Lost>,
+   // settings sent and not yet answered
+   acks: Int,
+   // streams that this end reset: late frames
+   // on them are passed over
+   reset: List<Int>,
+   // and streams that both ends ended, or that
+   // the other end reset
+   finished: List<Int>,
+   pings: List<(Bytes, Latch)>, pingCount: Int)
+
+fn firstCore(role: Role): Core =
+  Core([:], firstWindow, firstWindow, 0, Settings(),
+    if role == Client then 1 else 2, 0, 0, 0, None,
+    false, None, 0, [], [], [], 0)
+
+// what the reader does after a frame
+data Verdict =
+  | Fine
+  // a frame that brought nothing
+  | Empty
+  | Ignore
+  | NewStream
+  | Refused
+  | OfStream(code: ErrorCode, message: Str)
+  | OfConnection(code: ErrorCode, message: Str)
+
+fn isOwn(role: Role, s: Int): Bool =
+  (s % 2 == 1) == (role == Client)
+
+// a stream that no frame has opened yet
+fn isIdle(c: Core, role: Role, s: Int): Bool =
+  if isOwn(role, s) then s >= c.nextOwn
+  else s > c.lastTheirs
+
+fn holds(xs: List<Int>, x: Int): Bool =
+  for y in xs
+    if y == x then return true
+  false
+
+fn newEntry(own: Bool, room: Int, taken: Int): Entry =
+  Entry(own, room, taken, 0, [], 0, false, false,
+    None, false, channel<()>(1), channel<()>(1))
+
+// the window a new stream gives the other end:
+// until it has this end's settings, it may count
+// with the standard's
+fn firstTaken(c: Core, limits: H2Limits): Int =
+  if c.acks > 0 then larger(limits.window, firstWindow)
+  else limits.window
+
+// ---- frames that came
+
+// DATA: `pad` bytes of the payload are no data
+fn dataIn(c: Core, role: Role, s: Int, data: Bytes,
+          end: Bool, pad: Int): (Core, Verdict) =
+  let len = data.size + pad
+  if len > c.taken then
+    return (c, OfConnection(FlowControlError,
+      "more data than the connection's window"))
+  let n = c with (taken: c.taken - len)
+  let back = n with (back: n.back + len)
+  if not c.streams.has(s) then
+    if isIdle(c, role, s) then
+      return (c, OfConnection(ProtocolError,
+        "DATA on a stream that was not opened"))
+    if holds(c.reset, s) then return (back, Ignore)
+    return (back, OfStream(StreamClosed,
+      "DATA on a closed stream"))
+  let e = c.streams.get(s) orelse bug("no stream")
+  if e.gone then
+    return (back, OfConnection(StreamClosed,
+      "DATA on a stream that the sender reset"))
+  if e.lost is Some(_) then return (back, Ignore)
+  if e.inEnded then
+    return (back, OfStream(StreamClosed,
+      "DATA after the end of the stream"))
+  if len > e.taken then
+    return (back, OfStream(FlowControlError,
+      "more data than the stream's window"))
+  let events = if data.size > 0
+    then e.events.push(Piece(data)) else e.events
+  let e2 = e with (taken: e.taken - len,
+    credit: e.credit + pad, events: events,
+    held: e.held + data.size, inEnded: end)
+  (n with (back: n.back + pad,
+    streams: n.streams with [s: e2]),
+    if data.size == 0 and not end then Empty else Fine)
+
+// a whole header list
+fn fieldsIn(c: Core, role: Role, limits: H2Limits,
+            s: Int, fields: List<HeaderField>,
+            over: Bool, end: Bool): (Core, Verdict) =
+  if c.streams.has(s) then
+    let e = c.streams.get(s) orelse bug("no stream")
+    if e.gone then
+      return (c, OfConnection(StreamClosed,
+        "HEADERS on a stream that the sender reset"))
+    if e.lost is Some(_) then return (c, Ignore)
+    if e.inEnded then
+      return (c, OfStream(StreamClosed,
+        "HEADERS after the end of the stream"))
+    // a request has one header list before its
+    // body and may have one after it, which ends
+    // it; an answer may have more before
+    if role == Server and not end then
+      return (c, OfStream(ProtocolError,
+        "a second header list that does not end the stream"))
+    let e2 = e with (
+      events: e.events.push(Fields(fields, over)),
+      inEnded: end)
+    return (c with (streams: c.streams with [s: e2]),
+      Fine)
+  if isOwn(role, s) or role == Client then
+    if isIdle(c, role, s) then
+      return (c, OfConnection(ProtocolError,
+        "HEADERS on a stream that was not opened"))
+    return (c, closedStream(c, s))
+  // a server, and a stream of the client
+  if s <= c.lastTheirs then
+    return (c, closedStream(c, s))
+  let n = c with (lastTheirs: s)
+  if c.left then return (n, Ignore)
+  if c.theirOpen >= limits.streams then
+    return (n with (reset: remember(n.reset, s)),
+      Refused)
+  let e = newEntry(false, c.theirs.window,
+    firstTaken(c, limits)) with (
+    events: [Fields(fields, over)], inEnded: end)
+  (n with (theirOpen: n.theirOpen + 1,
+    streams: n.streams with [s: e]), NewStream)
+
+// HEADERS on a stream that is closed: late after
+// a reset, wrong after its end, and a number
+// that was passed over is no stream at all
+fn closedStream(c: Core, s: Int): Verdict =
+  if holds(c.reset, s) then Ignore
+  else if holds(c.finished, s) then
+    OfConnection(StreamClosed, "HEADERS on a closed stream")
+  else OfConnection(ProtocolError,
+    "HEADERS on a stream with a lower number")
+
+fn remember(xs: List<Int>, s: Int): List<Int> =
+  let all = xs.push(s)
+  if all.size > 256 then all.drop(all.size - 256)
+  else all
+
+// RST_STREAM
+fn resetIn(c: Core, role: Role, s: Int,
+           code: ErrorCode): (Core, Verdict) =
+  if not c.streams.has(s) then
+    if isIdle(c, role, s) then
+      return (c, OfConnection(ProtocolError,
+        "RST_STREAM on a stream that was not opened"))
+    return (c, Ignore)
+  let e = c.streams.get(s) orelse bug("no stream")
+  if e.lost is Some(_) then return (c, Ignore)
+  let e2 = e with (gone: true, lost: Some(Lost(code,
+    "the other end reset the stream", false,
+    code == RefusedStream)))
+  (c with (streams: c.streams with [s: e2]), Fine)
+
+// WINDOW_UPDATE
+fn windowIn(c: Core, role: Role, s: Int, by: Int)
+    : (Core, Verdict) =
+  if s == 0 then
+    if c.room + by > largestWindow then
+      return (c, OfConnection(FlowControlError,
+        "the connection's window over its limit"))
+    return (c with (room: c.room + by), Fine)
+  if not c.streams.has(s) then
+    if isIdle(c, role, s) then
+      return (c, OfConnection(ProtocolError,
+        "WINDOW_UPDATE on a stream that was not opened"))
+    return (c, Ignore)
+  let e = c.streams.get(s) orelse bug("no stream")
+  if e.lost is Some(_) then return (c, Ignore)
+  if e.room + by > largestWindow then
+    return (c, OfStream(FlowControlError,
+      "the stream's window over its limit"))
+  (c with (streams:
+    c.streams with [s: e with (room: e.room + by)]),
+    Fine)
+
+// SETTINGS that are no answer
+fn settingsIn(c: Core, role: Role,
+              values: List<(Int, Int)>)
+    : (Core, Verdict) =
+  let next = c.theirs.changed(values)
+    on bad(e) =>
+      return (c, match e
+        ConnectionError(code, m) => OfConnection(code, m)
+        StreamError(_, code, m) => OfConnection(code, m))
+  if role == Client then
+    for (id, v) in values
+      if id == settingEnablePush and v != 0 then
+        return (c, OfConnection(ProtocolError,
+          "a server that turns push on"))
+  let by = next.window - c.theirs.window
+  var streams = c.streams
+  if by != 0 then
+    for (s, e) in c.streams.entries
+      if e.room + by > largestWindow then
+        return (c, OfConnection(FlowControlError,
+          "a stream's window over its limit"))
+      streams = streams with [s: e with (room: e.room + by)]
+  (c with (theirs: next, streams: streams), Fine)
+
+// GOAWAY: streams of this end above `last` were
+// not looked at
+fn farewellIn(c: Core, role: Role, last: Int,
+              code: ErrorCode): (Core, Verdict) =
+  if c.farewell is Some(before) and last > before then
+    return (c, OfConnection(ProtocolError,
+      "a GOAWAY that takes more than the one before"))
+  var streams = c.streams
+  for (s, e) in c.streams.entries
+    if e.own and s > last and e.lost is None then
+      streams = streams with [s: e with (
+        lost: Some(Lost(code,
+          "the other end left before the stream",
+          false, true)))]
+  (c with (farewell: Some(last), streams: streams), Fine)
+
+// the connection is over: every stream that is
+// not done is lost
+fn endedAll(c: Core, why: Lost): Core =
+  if c.ended is Some(_) then return c
+  var streams = c.streams
+  for (s, e) in c.streams.entries
+    if e.lost is None
+        and not (e.inEnded and e.outEnded) then
+      // one that ended its part hears the end of
+      // what came first
+      streams = streams with [s: e with (lost: Some(why))]
+  c with (ended: Some(why), streams: streams)
+
+// a stream is at fault, and this end resets it
+fn faulted(c: Core, s: Int, code: ErrorCode,
+           message: Str): Core =
+  let n = c with (reset: remember(c.reset, s))
+  let e = c.streams.get(s) orelse return n
+  if e.lost is Some(_) then return n
+  n with (streams: n.streams with [s: e with (
+    lost: Some(Lost(code, message, false, false)))])
+
+// ---- what the tasks of the streams do
+
+// window updates that are due: half a window was
+// taken
+fn due(c: Core, limits: H2Limits, s: Int)
+    : (Core, List<Frame>) =
+  var n = c
+  var out: List<Frame> = []
+  if n.back > 0
+      and n.back >= limits.connectionWindow / 2 then
+    out .= push(WindowUpdate(0, n.back))
+    n = n with (taken: n.taken + n.back, back: 0)
+  let e = n.streams.get(s) orelse return (n, out)
+  if e.credit > 0 and e.credit >= limits.window / 2
+      and not e.inEnded and e.lost is None then
+    out .= push(WindowUpdate(s, e.credit))
+    n = n with (streams: n.streams with [s: e with (
+      taken: e.taken + e.credit, credit: 0)])
+  (n, out)
+
+data Taken =
+  | Got(event: StreamEvent)
+  | AtEnd
+  | Gone(why: Lost)
+  | Wait(news: Channel<()>)
+
+// the next event of a stream; pieces that lie
+// one after the other come as one
+fn take(c: Core, s: Int): (Core, Taken) =
+  let e = c.streams.get(s) orelse
+    return (c, Gone(Lost(StreamClosed,
+      "the stream is closed", false, false)))
+  if e.events.isEmpty then
+    if e.lost is Some(why) then return (c, Gone(why))
+    if e.inEnded then return (c, AtEnd)
+    return (c, Wait(e.news))
+  if e.events[0] is Fields(_, _) then
+    let e2 = e with (events: e.events.drop(1))
+    return (c with (streams: c.streams with [s: e2]),
+      Got(e.events[0]))
+  var n = 0
+  var size = 0
+  while n < e.events.size
+    let Piece(d) = e.events[n] orelse break
+    size += d.size
+    n += 1
+  var all = Array<U8>(size)
+  var at = 0
+  for k in 0..n
+    if e.events[k] is Piece(d) then
+      for j in 0..d.size
+        all[at + j] = d[j]
+      at += d.size
+  let e2 = e with (events: e.events.drop(n),
+    held: e.held - size, credit: e.credit + size)
+  (c with (back: c.back + size,
+    streams: c.streams with [s: e2]),
+    Got(Piece(all.toBytes)))
+
+data Opened =
+  | Stream(id: Int)
+  | Full
+  | NotOpened(why: Lost)
+
+// a new stream of this end
+fn opened(c: Core, limits: H2Limits): (Core, Opened) =
+  if c.ended is Some(why) then
+    return (c, NotOpened(why with (untouched: true)))
+  if c.farewell is Some(_) or c.left then
+    return (c, NotOpened(Lost(NoError,
+      "the connection is being left", true, true)))
+  if c.nextOwn > largestStream then
+    return (c, NotOpened(Lost(NoError,
+      "the connection has no stream left", true,
+      true)))
+  if c.theirs.streams >= 0
+      and c.ownOpen >= c.theirs.streams then
+    return (c, Full)
+  let s = c.nextOwn
+  let e = newEntry(true, c.theirs.window,
+    firstTaken(c, limits))
+  (c with (nextOwn: s + 2, ownOpen: c.ownOpen + 1,
+    streams: c.streams with [s: e]), Stream(s))
+
+data Reserved =
+  | Room(bytes: Int)
+  | NoRoom(space: Channel<()>)
+  | NoStream(why: Lost)
+
+// takes window for up to `want` bytes of one
+// DATA frame
+fn reserve(c: Core, s: Int, want: Int): (Core, Reserved) =
+  let e = c.streams.get(s) orelse
+    return (c, NoStream(Lost(StreamClosed,
+      "the stream is closed", false, false)))
+  if e.lost is Some(why) then return (c, NoStream(why))
+  if c.ended is Some(why) then return (c, NoStream(why))
+  if e.outEnded then
+    return (c, NoStream(Lost(StreamClosed,
+      "written after the end of the stream", false,
+      false)))
+  let n = smaller(smaller(want, e.room),
+    smaller(c.room, c.theirs.frameSize))
+  if want == 0 then return (c, Room(0))
+  if n <= 0 then return (c, NoRoom(e.space))
+  (c with (room: c.room - n, streams:
+    c.streams with [s: e with (room: e.room - n)]),
+    Room(n))
+
+// this end sent its last frame
+fn outEnded(c: Core, s: Int): Core =
+  let e = c.streams.get(s) orelse return c
+  c with (streams:
+    c.streams with [s: e with (outEnded: true)])
+
+// the stream is let go: a frame to send when it
+// was not done
+fn released(c: Core, role: Role, s: Int)
+    : (Core, Option<Frame>) =
+  let e = c.streams.get(s) orelse return (c, None)
+  let done = (e.inEnded and e.outEnded) or e.gone
+  let quiet = done or e.lost is Some(_)
+    or c.ended is Some(_)
+  // a server that has answered needs no more of
+  // the request
+  let code = if role == Server and e.outEnded
+    then NoError else Cancel
+  let n = c with (streams: c.streams.remove(s),
+    back: c.back + e.held,
+    ownOpen: c.ownOpen - (if e.own then 1 else 0),
+    theirOpen: c.theirOpen - (if e.own then 0 else 1),
+    reset: if done then c.reset
+      else remember(c.reset, s),
+    finished: if done then remember(c.finished, s)
+      else c.finished)
+  (n, if quiet then None else Some(ResetStream(s, code)))
