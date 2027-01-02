@@ -477,6 +477,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-028 | `tuples.sndl` | Tuples built, destructured and compared |
 | T-1269 | `unsafe_operand.sndl` | `unsafe` is a name elsewhere, and one mark covers its operand |
 | T-3402 | `vector_floats.sndl` | Lanes of floats: arithmetic, NaN, rounding and conversions |
+| T-3502 | `vector_in_place.sndl` | A vector or a mask of an array used where it is read, with no name for it |
 | T-3403 | `vector_masks.sndl` | Masks: asked, joined, changed and stored |
 | T-3404 | `vector_memory.sndl` | Vectors read from and stored into containers, and the places that are a bug |
 | T-3424 | `vector_registers.sndl` | Vectors of 16 bytes where they live long: over calls, in loops, caught by functions, many at once, and read at the ends of a container |
