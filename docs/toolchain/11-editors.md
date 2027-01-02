@@ -10,6 +10,7 @@ This page says what the server does, its settings, and how to set it up in an ed
 - **Hover.** A declaration shows its signature and its doc comment. A local shows its type.
 - **Go to a definition.** It goes to a declaration of the package or of a dependency, and to the place that binds a local.
 - **Completion.** The names in scope, the members after a dot, the names of a module after its prefix, and the fields in a constructor. It answers in a line that is not finished.
+- **While a file has a mistake,** hover and go to a definition answer from the last check that found no error, for every place outside the part of the text that changed since. In that part they answer from the newest check.
 - **Formatting.** The whole file, in the layout of `sndl fmt`. A file with a mistake stays as it is.
 - **Inlay hints.** The type of a `let` or a `var` that writes none, and the exits and effects that the checker worked out for a private function.
 
@@ -140,5 +141,5 @@ Zed and VS Code start a language server only from an extension. Sendurel has non
 
 - Renaming, finding the uses of a name, and the outline of a file.
 - Highlighting by the server. An editor highlights with a syntax of its own.
-- The last good answer for a file while it has a mistake. Hover and the hints then say what the checker still knows.
+- The hints of a file while it has a mistake say what the checker still knows.
 - Completion offers the generic functions of an interface only when the type has a given of it.
