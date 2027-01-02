@@ -1,6 +1,6 @@
 # Blocks and control flow
 
-Every construct is an expression. Built-in constructs take an indented block. A block in braces is a value: suspended code handed to a function.
+Most constructs are expressions, and a loop is a statement. Built-in constructs take an indented block. A block in braces is a value: suspended code handed to a function.
 
 **Blocks and bindings**
 
@@ -185,7 +185,7 @@ for i in (0..n).reverse     // n-1 down to 0
 ```
 
 - `indexed` pairs each item with its position, counted from zero.
-- `by` takes a positive step. Zero or a negative step is a `bug`, and a compile error when the step is a constant.
+- `by` takes a positive step. Zero or a negative step is a `bug`, and a compile error when the step is a constant, as for a [parameter with a condition](06-data-and-codata.md).
 - `reverse` gives the same values in the opposite order. There is no `by(-1)`.
 - The two combine, and the order matters. Each one works on the values the one before it produced.
 - A range whose end is below its start is empty. It never counts down on its own, which avoids a loop that silently runs the wrong way.
@@ -262,7 +262,7 @@ fn serve(job: Job): Int =
 ```
 
 - An in-out parameter of the current function may be lent on: `become f(!x)`. A `var` of the current function may not, because it ends with the call that `become` replaces.
-- A `for` around it is left first. A generator the loop reads ends, with its `defer` blocks, before the call.
+- A `for` around it is left first. A generator the loop reads ends, with its `defer` blocks, before the call. The arguments are read where `become` stands, so before those blocks run. An in-out parameter that is lent on shows the callee what they wrote.
 - A borrow follows the same rule. `become f(&c)` is a compile error when `c` is a local or a `var` of the current function, because `c` ends with the frame. A borrow the function was given may be passed on. A local is every name the body binds: by a pattern, a `var` or a `use`, anywhere in the body, also inside a lambda. A local that shadows a parameter is a local.
 - A plain call in tail position stays an ordinary call. The compiler may turn it into a jump, and promises nothing.
 - In a trace, the frame that used `become` is replaced by the one it called.

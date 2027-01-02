@@ -29,6 +29,7 @@ machine run app.sndl [args]
 machine test std/csv
 machine mach [--fn name] app.sndl
 machine form [--fn name] app.sndl
+machine text [--fn name] app.sndl
 machine build --target windows-x64 \
   -o out/app.exe app.sndl
 machine test --target windows-x64 \
@@ -70,6 +71,14 @@ machine test --target windows-x64 \
   and start it, which works where `.exe` files
   start, as in WSL. `test --no-run` only builds
   the runner.
+- `text` prints each routine written by hand as
+  the text of its code for the target's
+  processor, which is how the text of a routine
+  is first made. Under each it says whether the
+  text reads back to the same bytes and, for
+  ARM64, whether the reader of a text finds in it
+  what the translation notes for the unwind
+  tables.
 
 `SNDL_RUNNER` names a program that runs the
 one built, in `run` and `test`:
@@ -403,12 +412,50 @@ register is chosen in it and no pass changes it.
   the runtime with no convention. Its symbol is its
   plain name, so the code written here calls it as
   it calls a routine of `rt.sndl`. A name in braces
-  that is no table is a symbol, as in
-  `call {sndl_nomethod}`. Of such a text only the
+  that is no table is a symbol: a function of the
+  runtime when it starts with `rt`, as in
+  `call {rtNoMethod}`, and else the name itself.
+  Of such a text only the
   instructions and their features are checked.
 - Where compile time has not run, as for the
   runtime in this library's own tool, the text is
   read from the unit when it is a literal.
+- The text of such a routine names the numbers of
+  the compiler: `[r15 + {threadCount+8}]` is the
+  second of the words of counts in the thread's
+  block (`numbered` of `asmfn.sndl` has the names).
+- For Windows on x86-64 a call of C in a text goes
+  to its thunk, as in a routine of `rt.sndl`, and
+  on ARM64 to the name the DLL has.
+- A text of x86-64 has its unwind data read from
+  its instructions, as a routine of `rt.sndl` has
+  (`routineStretches` of `winunwind.sndl`).
+- A text of ARM64 has too (`armheld.sndl`): from
+  `pacibsp`, the pairs pushed and read back, `sp`
+  moved by a number and `x29` set from `sp`, it
+  finds at each instruction where the return
+  address and `x29` are. It gives what the
+  translation of a routine notes for the same
+  code. A label has what the jumps to it have.
+  Where `sp` is set from another register, or two
+  ways to a place hold different things, the text
+  is not read: a function then has no unwind
+  data, and a routine of the runtime is refused.
+  The same holds for what Windows has no code for,
+  as a return address more than 504 bytes above
+  `sp` or a frame that is no multiple of 16.
+  The registers x19 to x28 that a text stores are
+  not in the data: code of C that is unwound
+  through it does not get them back.
+- The routines with no mark for the walk of a bug
+  and no switch of stacks are such texts: those of
+  counts and of blocks (`counts_x64.sndl` and
+  `counts_arm64.sndl` of the runtime), `sndl_find`,
+  and small routines of exits, frames and
+  continuations (`routines_x64.sndl`,
+  `routines_arm64.sndl`). The text for ARM64 is
+  the translation of the routine as
+  `machine text` prints it.
 
 ## Blocks of assembly
 
@@ -818,6 +865,46 @@ these (`blocks.sndl`). The runner then leaves some
 of them to other processes of itself, as
 `testsplit.sndl` of the runtime says. A block that
 is not built is not free.
+
+## Lines and frames for a debugger
+
+- An object has a section `.sndl_debug`
+  (`debug.sndl`). It is not
+  loaded and has no relocations. The linker
+  makes the sections of DWARF from it, with the
+  final addresses.
+- It lists the files. For each function it has
+  the symbol, the name a debugger shows, the
+  file, the size, the rows of its lines and
+  the rules of its frame.
+- The name is the module, from the folders of
+  the file after `src/`, and the name of a
+  bug's trace: `billing.invoice.total`. A unit
+  inside a function has its number, `total$3`.
+- A row is the distance from the row before,
+  the line and the column. The positions are
+  those of the sites. An instruction with none
+  has the line before it, and so has the return
+  of a function. The row of the first
+  instruction after the prologue is always
+  there.
+- The rules of the frame are instructions of
+  DWARF's call frame, from the stretches of
+  `winunwind.sndl`: where the caller's frame
+  is after each `push`, each change of `rsp`
+  and the move to `rbp`, and again after each
+  way out in the middle of the code.
+- `sndl_gen_entry` has a rule that reads the
+  stack that waits out of the block's record,
+  so a debugger goes on from a generator's
+  stack to the code that waits for it.
+- A function of the runtime has no rows, so a
+  step goes over it.
+- For ARM64 the rules come from what undoes
+  the frame at each item (`ArmHeld`): where
+  the caller's frame is from `sp` or `x29`,
+  where `x29` and `x30` are kept, and where
+  the return address is signed.
 
 ## What is not built
 

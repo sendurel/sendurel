@@ -149,7 +149,7 @@ data Person =
 The record has five fields. The first case of each is the default, and core's value `plainOptions` holds the defaults.
 
 ```
-pub data CodecOptions =
+pub open data CodecOptions =
   (names: Naming,
    matching: Matching,
    unknown: Unknown,

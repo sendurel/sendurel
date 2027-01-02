@@ -38,7 +38,7 @@ annotation derive extern export
     start a declaration
 pub opaque open durable unique
 resource
-    before a declaration
+    before a declaration or a type parameter
 law
     a law in an interface
 lib late blocking
@@ -111,7 +111,7 @@ let user = find(id)
   orelse return notFound()
 ```
 
-**A line at the same column starts something new:** a statement, an arm of a `match`, or a clause of an object or a handler. The exceptions are `else`, `orelse` and `on`. A line that starts with one of them at the column of a statement belongs to that statement: an `else` closes an `if`, an `orelse` handles the exits of the call above it, and an `on` takes the local exits of a `for`, a loop or another statement with a body.
+**A line at the same column starts something new:** a statement, an arm of a `match`, or a clause of an object or a handler. The exceptions are `else`, `orelse`, `on`, and the `or` of an `either`. A line that starts with one of them at the column of a statement belongs to that statement: an `else` closes an `if`, an `orelse` handles the exits of the call above it, and an `on` takes the local exits of a `for`, a loop or another statement with a body.
 
 ```
 fn rect(w: Int, h: Int): Shape =

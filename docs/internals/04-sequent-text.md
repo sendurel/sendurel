@@ -467,6 +467,8 @@ A `comptime` block is a unit of kind `global` of its own, marked `@comptime`, wi
   jump done($c)
 ```
 
+The check of a template literal is such a unit as well, marked `@template:<name>` with the name of the template function. It holds the call of the check with the fixed parts, and gives nothing.
+
 ## Select
 
 A `select` is one line that waits, then a branch on the number of the arm:

@@ -165,7 +165,18 @@ If the function must own the value, it takes `cs: List<Counter>` and removes the
 
 A borrow may have a name, as `let d = &c`, and the name is lent on in the same way. It is not moved, stored or returned either.
 
-An index lends its item, since the list, the array or the map keeps it. So `let c = cs[0]` is refused when the items are not plain:
+An index lends its item, since the list, the array or the map keeps it. So an item that is not plain does not go into a call that takes it over:
+
+```
+fn use(c: Counter): Int = c.next()
+
+fn first(cs: List<Counter>): Int =
+  use(cs[0])
+
+fn main() = print(first([counter(0)]))
+```
+
+Lend it, or name it in its place. The name is one for a borrow:
 
 ```
 fn first(cs: List<Counter>): Int =
@@ -175,17 +186,16 @@ fn first(cs: List<Counter>): Int =
 fn main() = print(first([counter(0)]))
 ```
 
-Name the item in its place:
-
-```
-fn first(cs: List<Counter>): Int =
-  let c = &cs[0]
-  c.next()
-
-fn main() = print(first([counter(0)]))
-```
-
 To have the item itself, take it out with `pop`, or put another in its place: `let c = exchange(!cs[0], counter(9))`.
+
+A pattern on a borrow takes no part out of it either. `match &o` gives the parts as borrows:
+
+```
+fn id(o: &Option<Conn>): Int =
+  match &o
+    Some(c) => c.id()
+    None => 0
+```
 
 ### U03
 
@@ -366,6 +376,19 @@ use d = door()
 d.enter(1)           // ok
 ```
 
+A pattern on a value takes its resources out, also when the value has a name of a `use`. An arm that only reads gives:
+
+> the pattern takes the resource `c` out of `conn`, and it is dropped at the end of its block: match `&conn` to only read it, or close it, return it or pass it on [U09]
+
+```
+use conn = find(a)
+match conn
+  Some(c) => print(c.id())   // error
+  None => ()
+```
+
+Write `match &conn`. The `use` then closes the value at the end of its block.
+
 ### U10
 
 > this function uses `xs`, which is passed in-out to `grow` in the same call: it may not use it meanwhile [U10]
@@ -491,7 +514,7 @@ effect Give =
   .give(x: Int)
 
 data Step =
-  | More(x: Int, k: Resume<(), () ..Give>)
+  | More(x: Int, k: Resume<(), () needs Give>)
   | End
 ```
 
@@ -1121,6 +1144,33 @@ fn counting(): Lines =
 ```
 
 Between the wait and the change other calls may run. Read the value inside `update`, and not before the wait.
+
+### X20
+
+> `c` is not plain and is used after this, and `ask` of `Ask` is marked `@multishot`: the rest of the block may run more than once, and both runs would use the one value. Use it only before this, or make it after [X20]
+
+A handler may resume a `@multishot` operation more than once, as `choose` of std/search does. What the block holds there and uses afterwards has to be plain.
+
+```
+effect Ask =
+  @multishot .ask(): Int
+
+fn two(): Int needs Ask =
+  let c = counter(0)
+  let n = ask()
+  n + c.next()
+```
+
+Make the object after the operation:
+
+```
+fn two(): Int needs Ask =
+  let n = ask()
+  let c = counter(0)
+  n + c.next()
+```
+
+An array has the same message, and so has a generator given to `pull`. A resource has it too when nothing uses it afterwards, since it must still be closed. X20 also refuses a `use` and a `defer` that are pending there.
 
 ### X21
 

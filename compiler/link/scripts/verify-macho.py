@@ -5,7 +5,8 @@
 # run it, as far as their sources say it:
 #   - the segments: pages of 16 KB, in order,
 #     none over another, __LINKEDIT last and up
-#     to the end of the file;
+#     to the end of the file; before it there
+#     may be __DWARF, which is not loaded;
 #   - the tables of __LINKEDIT in dyld's order;
 #   - the chained fixups: every chain walked,
 #     each address inside the program, each
@@ -153,6 +154,14 @@ class Program:
                  s["name"] + ": size in memory")
             need(s["vm"] >= end_vm and s["off"] >= end_off,
                  s["name"] + " lies over the one before")
+            if s["name"] == "__DWARF":
+                # for a debugger alone: in the file, with
+                # no memory and no rights, before __LINKEDIT
+                need(s["vmsize"] == 0 and s["prot"] == 0,
+                     "__DWARF is loaded")
+                need(s is segs[-2], "__DWARF is not before __LINKEDIT")
+                end_off = s["off"] + s["fsize"]
+                continue
             need(s["fsize"] <= s["vmsize"], s["name"] + ": more file than memory")
             need(s["vmsize"] > 0, s["name"] + " is empty")
             need(not (s["prot"] & 2 and s["prot"] & 4),
@@ -165,6 +174,14 @@ class Program:
             need(dc["flags"] & 0x10, "__DATA_CONST is not made read only")
         for t in self.sects:
             g = self.seg(t["seg"])
+            if g["name"] == "__DWARF":
+                # no memory: only its place in the file
+                need(t["flags"] == 0x02000000,
+                     t["name"] + " is not marked for a debugger")
+                need(g["off"] <= t["off"] and
+                     t["off"] + t["size"] <= g["off"] + g["fsize"],
+                     t["name"] + " leaves its segment's bytes")
+                continue
             need(g["vm"] <= t["addr"] and
                  t["addr"] + t["size"] <= g["vm"] + g["vmsize"],
                  t["name"] + " leaves its segment")
@@ -417,9 +434,11 @@ def like(a, b):
     def same(what, x, y):
         if x != y:
             out.append("%s: %s, the other %s" % (what, x, y))
+    # lld writes no lines for a debugger
     same("segments", [(s["name"], s["prot"], s["maxprot"], s["flags"])
-                      for s in a.segs],
-         [(s["name"], s["prot"], s["maxprot"], s["flags"]) for s in b.segs])
+                      for s in a.segs if s["name"] != "__DWARF"],
+         [(s["name"], s["prot"], s["maxprot"], s["flags"])
+          for s in b.segs if s["name"] != "__DWARF"])
     same("commands", sorted(set(a.cmds)), sorted(set(b.cmds)))
     same("libraries", a.libs, b.libs)
     same("flags", hex(a.flags), hex(b.flags))
