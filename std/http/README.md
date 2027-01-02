@@ -55,7 +55,7 @@ pub effect HttpServer =
 - **The proxy that Windows and macOS are set to.** The client reads the variables of the environment.
 - **A route with a handler of pieces,** and gzip for an answer that is read in pieces.
 - **Cookies,** and the layers for compression, CORS and the files of a folder.
-- A server does not send `Date`, and does not cancel a handler when its client leaves.
+- A server does not cancel a handler when its client of HTTP/1.1 leaves.
 
 ## Text from outside
 
