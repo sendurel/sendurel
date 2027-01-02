@@ -182,6 +182,8 @@ math.ieeeNe(nan, nan)   // true
 math.ieeeLess(1.0, nan) // false
 ```
 
+The same six take two `F32`, and two of any type that is a `Real`.
+
 They are for code that must answer as a machine does: an interpreter, a compiler that folds constants.
 
 Each of the six is there in generic code too, with `Real<T>`: `ieeeLess(a, b)` on two `T` is false when either is a NaN.
