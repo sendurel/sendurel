@@ -550,9 +550,6 @@ fn save(db: &Db, u: User) | db: DbError =
   tx.insert(u)
   tx.commit()   // on each normal way
 
-// each item of a list is handed over
-txs.consume(tx => tx.commit())
-
 // a `for` that owns each item
 for tx in txs.taken
   tx.commit()
