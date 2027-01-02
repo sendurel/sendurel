@@ -179,7 +179,7 @@ effect Invoices =
   .total(id: Int): Int
 
 @fixture
-fn tempDb(): Db =
+fn tempDb(): unique Db =
   var rows: Map<Int, Int> = [:]
   .find(id) => rows.get(id) orelse 0
   .save(id, total) =>

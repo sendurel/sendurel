@@ -81,12 +81,12 @@ for x in cs
     b = sum(cs)  // error: `x` is in `cs`
 ```
 
-**The kind is read from the type.** A codata type and a `keep` type are plain unless they are marked unique. An effect is never marked: a provider is installed and not passed around as a value, so `Random` carries no mark. An object of a plain type may capture no `var` and nothing unique: that is a compile error that names the mark. So a signature says everything about a value's kind, and a value never changes kind with what it captured.
+**The kind is read from the type.** A codata type and a `keep` type are plain unless they are marked unique. An effect is never marked where it is declared: most providers keep no state, so `Random` in a `needs` carries no mark. A provider that keeps state is marked where its type is written, as `unique Random`. An object of a plain type may capture no `var` and nothing unique: that is a compile error that names the mark. So a signature says everything about a value's kind, and a value never changes kind with what it captured.
 
-**A provider may keep state.** An object of an effect type is the one exception: it may capture a `var` or a unique value, and it is then unique. It moves into the `with`, and its state is reached only through the effect. Its clauses may not suspend: a clause of such an object may not need `Async`. So a clause runs whole, also when tasks reach the provider from several threads, where its calls take turns behind a lock as a `Shared` does.
+**A provider may keep state.** An object of an effect type may capture a `var` or a unique value, and its type is then written `unique Lines`. With the plain type `Lines` it is a compile error, as for any object. It moves into the `with`, and its state is reached only through the effect. Its clauses may not suspend: a clause of such an object may not need `Async`. So a clause runs whole, also when tasks reach the provider from several threads, where its calls take turns behind a lock as a `Shared` does.
 
 ```
-fn counting(): Lines =
+fn counting(): unique Lines =
   var n = 0
   .add(line) => n += 1
   .count() => n
@@ -101,7 +101,7 @@ effect Tx =
   .atomic<T, ..R>(f: {T ..R}): T ..R
   .tried<T, ..X>(f: {T | ..X}): T | ..X
 
-fn counting(): Tx =
+fn counting(): unique Tx =
   var n = 0
   .atomic(f) =>   // error: f may wait
     n += 1

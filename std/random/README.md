@@ -27,8 +27,8 @@ pub effect Random =
   .next(): U64
   .state(): RngState | none
 
-pub fn seeded(seed: U64): Random
-pub fn systemSeeded(): Random
+pub fn seeded(seed: U64): unique Random
+pub fn systemSeeded(): unique Random
 pub fn systemRandom(): Random
 ```
 
@@ -137,7 +137,7 @@ pub data RngState =
 
 pub fn step(g: RngState): (U64, RngState)
 pub fn RngState.seed(n: U64): RngState
-pub fn fromState(g: RngState): Random
+pub fn fromState(g: RngState): unique Random
 ```
 
 - `RngState.seed(n)` is the state `seeded(n)` starts from.

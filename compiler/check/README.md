@@ -586,7 +586,7 @@ The page is that of the reference.
 | R32 | an import of a package that the manifest does not list | [Manifest][man] |
 | R33 | a wrong `@fixture` or `@uses` | [Testing][test] |
 | R34 | an `extern` with a name that begins with `sndl_`, outside the runtime and `std` | [FFI][ffi] |
-| R35 | `resource` before a type that is no effect | [Resources][res] |
+| R35 | `resource` or `unique` before a type that is no effect | [Resources][res] |
 | R36 | a type that a function of an `extern` does not take or give, a body on one that is no `asm(...)`, a word or mark that does not go with one, or an `extern "none"` outside the runtime or with a parameter or a result | [FFI][ffi] |
 | R37 | an `export "C"` function that C cannot call | [FFI][ffi] |
 | R38 | a type marked `@layout(C)` or `@layout(CUnion)` that has no layout in C | [FFI][ffi] |
@@ -745,7 +745,7 @@ The page is that of the reference.
 | U03 | a value moved inside a loop, which the next round needs | [State and borrowing][bor] |
 | U04 | a value moved out of a block, a kept function or a clause that may run again | [State and borrowing][bor] |
 | U05 | a borrow captured by a kept function, an object or a task | [State and borrowing][bor] |
-| U06 | a kept function or an object that captures a `var` or a unique value, with a type that is not `unique` | [State and borrowing][bor] |
+| U06 | a kept function or an object that captures a `var` or a unique value, with a type that is not `unique`; for a provider the type is `unique E` | [State and borrowing][bor] |
 | U07 | a resource captured by a kept function or an object | [Resources][res] |
 | U08 | a resource bound with `let` or `var` | [Resources][res] |
 | U09 | a resource that is dropped | [Resources][res] |
@@ -1085,7 +1085,7 @@ The function given to `read` or `update` of a
 function passes it on (`lockedCheck`).
 
 ```
-fn counting(): Lines =
+fn counting(): unique Lines =
   var n = 0
   .add(line) =>
     giveWay()   // X18
