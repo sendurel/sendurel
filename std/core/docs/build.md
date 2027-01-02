@@ -161,6 +161,7 @@ pub fn site<F>(c: Code<F>): Site
 - A parameter of type `Code<F>` takes a lambda, a block, a dot function or a function by its name, and gets it with its source.
 - `c.call` is the function, `c.text` the source as written, and `c.site` the place, with an `id` of its own.
 - `std/code` reads the tree of the code.
+- `Quoted` is what `package.quoted(passedTo: f)` lists in a `comptime` block: the source, the place and the tree of each piece of quoted code that a package gives to `f`. It is `pub data Quoted = (text: Str, site: Site, tree: Str)`. `quotedPassedTo` is what the compiler writes for that call.
 
 ```
 fn timed(work: Code<{Int}>): Int =
