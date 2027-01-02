@@ -165,7 +165,19 @@ expect "build: the old one ran on meanwhile" 0 \
   "$(kill -0 $running 2>/dev/null; echo $?)"
 expect "build: the new one is in its place" two "$(out/bin/r 2>&1)"
 expect "build: nothing is left beside it" 0 \
-  "$(find out/bin -name '*.new' -o -name '*.old' | wc -l | tr -d ' ')"
+  "$(find out/bin -name '*.sndl-*' | wc -l | tr -d ' ')"
+# files of the user's beside the program stay, and
+# a link given as the output stays a link
+echo mine > out/bin/r.old
+echo mine > out/bin/r.new
+mkdir -p "$tmp/real"
+ln -s "$tmp/real/r" "$tmp/r/lnk"
+"$S" build -o lnk > /dev/null 2>&1
+"$S" build > /dev/null 2>&1
+expect "build: a file named .old and one named .new stay" minemine \
+  "$(cat out/bin/r.old out/bin/r.new 2>&1 | tr -d '\n')"
+expect "build: a link as the output stays a link" two \
+  "$(test -L lnk && "$tmp/real/r" 2>&1)"
 kill $running 2>/dev/null
 
 [ $bad = 0 ] && echo "check-modes: all passed"
