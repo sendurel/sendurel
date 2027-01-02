@@ -512,6 +512,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1426 | `in_out_same_item.sndl` | Two in-out arguments that are one item of a collection: a bug at the call when the item is not plain, or one is a part of the other |
 | T-1704 | `index_item_lent.sndl` | An `Index` that lends a unique item |
 | T-1364 | `index_lends.sndl` | `Index` lends its collection, so a unique type takes `s[i]` |
+| T-3487 | `index_names_borrow.sndl` | `let d = cs[1]` names a borrow of the item, for every collection |
 | T-3427 | `item_in_its_place.sndl` | An item that is not plain is named, exchanged or taken out |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
 | T-1625 | `match_of_use.sndl` | A pattern on a name of a `use`: the part that an arm takes is closed once, and where the arm only reads, the `use` closes the whole |
