@@ -55,7 +55,8 @@ let cfg = load(path)
 
 ```
 let user = cache(id) orelse db(id)
-let port = parse(env("PORT")) orelse 8080
+let text = env("PORT") orelse "8080"
+let port = parse(text) orelse 8080
 ```
 
 **A side step** that must not derail the pipeline handles its own exits.
