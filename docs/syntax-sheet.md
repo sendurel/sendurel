@@ -538,13 +538,6 @@ fn openDb(url: Str): resource Db =
 
 with Db = openDb(url)
 
-// a provider that keeps state: its `with`
-// takes it over
-fn counting(): unique Lines =
-  var n = 0
-  .add(line) => n += 1
-  .count() => n
-
 // a value that must be finished: `use`
 // closes it on an exit, a bug and a cancel
 @finish

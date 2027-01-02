@@ -904,7 +904,7 @@ def unit_text(u, tag):
                 body_ls += [''] + fn_lines(f, 0, f.body)
         for o in u.objs.values():
             if o.name in names:
-                body_ls += [''] + obj_lines(o, u.effects)
+                body_ls += [''] + obj_lines(o)
         body_ls += ['', 'fn unit@() =']
         if u.tasks:
             body_ls.append('  with Async = ' + ASYNC)
@@ -1047,12 +1047,10 @@ def iface_text(head, ops, multi, exits):
     return '\n'.join(ls)
 
 
-def obj_lines(o, effects=()):
+def obj_lines(o):
     ps = ', '.join('%s: %s' % (p, ty(t)) for p, t, _ in o.params)
-    # a provider that keeps state says so in its type
-    word = 'resource ' if o.own is not None else (
-        'unique ' if o.state and o.iface in effects else '')
-    ls = ['fn %s(%s): %s%s =' % (o.name, ps, word, o.iface)]
+    ls = ['fn %s(%s): %s%s =' % (
+        o.name, ps, '' if o.own is None else 'resource ', o.iface)]
     ls += ['  use %s = res("%s", %d)' % g for g in o.own or []]
     if o.state:
         ls += expr_at('var %s: %s = ' % (o.state[0], ty(o.state[1])),

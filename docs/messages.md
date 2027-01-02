@@ -293,17 +293,6 @@ For an object the word goes to the declaration of its type, `unique codata Ticks
 
 If the type is not yours, as the parameter of a library, keep the state in a `Shared`. A function that captures a `Shared` is plain.
 
-For a provider the message names the type to write:
-
-> the provider captures the `var` `n`, so it keeps state, and its type is written `unique Lines`, not `Lines` [U06]
-
-```
-fn counting(): Lines =
-  var n = 0
-  .add(line) => n += 1
-  .count() => n
-```
-
 ### U08
 
 > a resource value bound with `let` is not owned by any of the places a resource may go: bind it with `use`, return it, or pass it to a parameter that takes it over [U08]
@@ -502,7 +491,7 @@ effect Give =
   .give(x: Int)
 
 data Step =
-  | More(x: Int, k: Resume<(), () ..Give>)
+  | More(x: Int, k: Resume<(), () needs Give>)
   | End
 ```
 
@@ -1112,7 +1101,7 @@ fn gen() =
 A provider that keeps a `var` runs each clause whole, with no other call in between. A clause that waits would let one in.
 
 ```
-fn counting(): unique Lines =
+fn counting(): Lines =
   var n = 0
   .add(line) =>
     giveWay()

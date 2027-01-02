@@ -286,7 +286,7 @@ fntype  = prim "->" result
           {".." Cap} {exit} [needs]
 result  = ["unique"] "keep" result
         | prim | fntype
-prim    = ["resource" | "unique"] named
+prim    = ["resource"] named
         | "(" list([name ":"] type) ")"
         | "(" {type ","} "..." ")"
         | "{" [type] {exit} [needs] "}"
@@ -325,9 +325,8 @@ alias Handler =
 
 alias Tags = Set<Str by noCase>
 alias Open = resource Db
-alias Own = unique Lines
 alias Kept = Lazy<Int | bad: Str needs Fs>
-alias Gen = Resume<(), () ..Yield<Int>>
+alias Gen = Resume<(), () needs Yield<Int>>
 alias Grid = Mat<A + 1, 2 * B>
 alias Speed = Qty<Unit(m: 1, s: -1)>
 alias Block = {Int | none needs Log}

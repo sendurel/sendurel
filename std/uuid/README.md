@@ -118,12 +118,11 @@ pub effect Uuids =
 pub fn v4(): Uuid needs Uuids
 pub fn v7(): Uuid needs Uuids
 
-pub fn system(): unique Uuids
+pub fn system(): Uuids
     needs Clock, Entropy
-pub fn seeded(seed: U64): unique Uuids
+pub fn seeded(seed: U64): Uuids
     needs Clock
-pub fn counting(from: NonNegInt = 1)
-    : unique Uuids
+pub fn counting(from: NonNegInt = 1): Uuids
 ```
 
 - A function that makes a UUID says `needs Uuids`. `uuid.v4()` and `uuid.v7()` call the provider.
