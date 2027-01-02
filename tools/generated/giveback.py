@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """Tries small functions and methods that give a value back.
 
-Each makes or takes a value, puts it in one to three shared collections
+Two in three make or take a value and share it, and one in three reads
+an item out of a collection (`Read`).
+
+Each of the first kind makes or takes a value, puts it in one to three shared collections
 and gives it back. Such a function is short enough for the passes that
 choose registers and tidy moves to hold all of it at once, so a wrong
-register shows as a wrong result. A program holds `--batch` of them. It
+register shows as a wrong result. Each of the second kind is a clause
+of a given, an operation or a function, and is called where its code is
+known and through a generic function.
+
+A program holds `--batch` of them. It
 runs on the interpreter and as native code, once with freed memory
 overwritten and once with live objects counted.
 """
@@ -25,6 +32,15 @@ data N = (n: Int, s: Str)
   derives Show
 data V = (x: Float, y: Float, z: Float)
   derives Show
+data W = (a: Int, x: Float, b: Int, c: Int)
+  derives Show
+data G<T> = (t: T, n: Int)
+  derives Show
+pub codata Pick<A, B> =
+  .pick(c: A, k: Int): B
+  .twice(c: A, k: Int): (B, B) = (pick(c, k), pick(c, k))
+fn via<A, B>(c: A, k: Int): B needs Pick<A, B> = pick(c, k)
+fn at<A, B>(c: A, k: Int): B needs Index<A, Int => B> = c[k]
 fn same(p: Str): Str = p
 fn putMap(m: Shared<Map<Str, Int>>, p: Str) =
   m.update(x => x with [p: 1])
@@ -135,10 +151,102 @@ class Case:
         return 'let %s: %s = %s' % (name, TYPES[ty], x)
 
 
+# The items that a collection holds: how one is made from a text and a
+# number, and what reads a field of it.
+ITEMS = {
+    'P': ('P($i, $i + 2)', ['.a', '.b']),
+    'N': ('N($i, $s)', ['.n', '.s']),
+    'V': ('V($i.toFloat, 1.0, 2.0)', ['.x', '.z']),
+    'W': ('W($i, 1.5, 2, $i * 2)', ['.a', '.x', '.c']),
+    'G<Str>': ('G($s, $i)', ['.t', '.n']),
+    'G<Int>': ('G($i, 3)', ['.t', '.n']),
+    '(Str, Int)': ('($s, $i)', ['.0', '.1']),
+    '(Int, Int)': ('($i, 4)', ['.0', '.1']),
+    'Str': ('$s', ['.byteSize']),
+    'Option<N>': ('Some(N($i, $s))', ['.isSome']),
+}
+
+# The collections: the type that holds items of T, one with the items
+# $x and $y, and the ways to read the item k, which is 0 or 1.
+SOURCES = [
+    ('List<T>', '[$x, $y]', ['g.rows[k]', 'g.rows[k..][0]']),
+    ('List<List<T>>', '[[$x], [$y, $x]]', ['g.rows[k][0]']),
+    ('Map<Int, T>', '[0: $x, 1: $y]', ['g.rows[k]']),
+    ('List<(Int, T)>', '[(1, $x), (2, $y)]', ['g.rows[k].1']),
+    ('T', '$x', ['g.rows']),
+]
+
+
+class Read:
+    """One function that gives back an item that it reads."""
+
+    def __init__(self, seed):
+        r = random.Random(seed)
+        ty = r.choice(list(ITEMS))
+        make, fields = ITEMS[ty]
+        holds, new, reads = r.choice(SOURCES[:1] * 3 + SOURCES)
+        read = r.choice(reads)
+        x = make.replace('$s', '"x{i}"').replace('$i', 'i')
+        y = make.replace('$s', '"y{i}z"').replace('$i', '(i + 5)')
+        way = r.choice(['plain', 'plain', 'let', 'if', 'return', 'log'])
+        body = {
+            'plain': [read],
+            'let': ['let x = %s' % read, 'x'],
+            'if': ['if g.n > k then %s else g.last' % read],
+            'return': ['let x = %s' % read, 'if g.n == 1 then return g.last',
+                       'x'],
+            'log': ['let x = %s' % read, 'g.log.update(n => n + 1)', 'x'],
+        }[way]
+        self.decl = ['data D# = (rows: %s, last: %s, n: Int, log: Shared<Int>)'
+                     % (re.sub(r'\bT\b', ty, holds), ty)]
+        head = r.choice(['index', 'index', 'lent', 'pick', 'pick', 'fn', 'obj'])
+        # a borrow is of a place
+        if head == 'lent' and (way != 'plain' or '..' in read):
+            head = 'index'
+        if head in ('index', 'lent'):
+            if head == 'lent':
+                body = ['&' + body[0]]
+            self.decl += ['given Index<D#, Int => %s%s> =' % (
+                '&' if head == 'lent' else '', ty), '  .index(g, k) =>']
+            calls = ['d[k]'] + (['at(d, k)'] if head == 'index' else [])
+        elif head == 'pick':
+            self.decl += ['given Pick<D#, %s> =' % ty, '  .pick(g, k) =>']
+            calls = ['pick(d, k)', 'via(d, k)', 'twice(d, k)']
+        elif head == 'fn':
+            self.decl += ['fn read#(g: D#, k: Int): %s =' % ty]
+            calls = ['read#(d, k)']
+        else:
+            self.decl += ['codata O# =', '  .get(k: Int): %s' % ty,
+                          'fn make#(g: D#): O# =', '  .get(k) =>']
+            calls = ['make#(d).get(k)']
+        self.decl += ['    ' + b for b in body]
+        self.setup = []
+        self.use = ['let d = D#(%s, %s, i, Shared(0))' % (
+            new.replace('$x', x).replace('$y', y), x), 'for k in 0..2']
+        for c in calls:
+            if c.startswith('twice'):
+                self.use += ['  let w: (%s, %s) = %s' % (ty, ty, c),
+                             '  print("{w} {w.0}")']
+                continue
+            n = len(self.use)
+            self.use += ['  let v%d: %s%s = %s' % (
+                n, '&' if head == 'lent' else '', ty, c)]
+            self.use += ['  print("{v%d%s} {v%d}")' % (n, r.choice(fields), n)]
+            # the type of `pick` stands at a name
+            if head != 'pick' and r.random() < .5:
+                self.use += ['  print("{%s%s}")' % (c, r.choice(fields))]
+        self.use += ['print("{d.log.value}")']
+
+
+def case(seed):
+    """The function of a seed."""
+    return Read(seed) if seed % 3 == 0 else Case(seed)
+
+
 def program(seeds):
     out = [HEAD.rstrip()]
     for s in seeds:
-        c = Case(s)
+        c = case(s)
         lines = c.decl + ['fn run#() =',
                           '  var none0: Map<Str, Int> = [:]'] \
             + ['  let c%s: %s = %s' % (k, v[0], v[1]) for k, v in CELLS.items()] \
