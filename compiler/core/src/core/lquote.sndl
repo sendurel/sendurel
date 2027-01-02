@@ -81,7 +81,7 @@ pub fn quotedL(lx: !LX, c: CExpr, parts: List<CExpr>): Expr =
           [Arg(RParam(0), x)] + hiddenArgs(!lx, vid, o.givens, [o.ty], at),
           [], false)))
       _ => ()
-  let tree = (["0"] + qexpr(lx, !w, parts[0])).join("\n")
+  let tree = (["0"] + qwhole(lx, !w, parts[0])).join("\n")
   let text = (["{w.types.size}"] + w.types).join("\n") + tree[1..]
   let args = [
     Arg(RParam(0), run),
@@ -268,6 +268,50 @@ fn qlocal(lx: LX, w: !QW, c: CExpr, name0: Str, kind: Str = ""): List<Str> =
 
 // ---- expressions
 
+// The whole quoted code. A function by its name is a
+// lambda that calls it.
+fn qwhole(lx: LX, w: !QW, c: CExpr): List<Str> =
+  let named = match c.kind
+    KEntry(_) => c.ref >= 0 and lx.db.entries[c.ref].what == WFn
+    _ => false
+  if not named then return qexpr(lx, !w, c)
+  let at = Range(c.range.end, c.range.end)
+  var ps: List<List<Str>> = []
+  var args: List<List<Str>> = []
+  for (k, p) in paramsOf(lx, c.ref).indexed
+    let t = qty(lx, !w, p.ty)
+    let id = qid(!w, -600000000 - k)
+    ps .= push(qn(w, "pBind", at, t, [id], [p.name], []))
+    args .= push(qn(w, "Local", at, t, [id], [p.name], []))
+  let call = qn(w, "Call", c.range, -1, [], [fullName(lx, c.ref)], args)
+  qn(w, "Lambda", c.range, qty(lx, !w, c.ty), [], [],
+    [qn(w, "params", at, -1, [], [], ps), call])
+
+// The branches of `par` and of `race`: a branch is a
+// step of the block, and one of `par` may name its
+// value.
+fn qbranches(lx: LX, w: !QW, c: CExpr, kind: Str, b: CBlock): List<Str> =
+  var parts: List<List<Str>> = []
+  for s in b.stmts
+    match s.kind
+      SKExpr(v) =>
+        parts .= push(qn(w, "branch", s.range, -1, [], [],
+          [qexpr(lx, !w, v)]))
+      SKLet(pat, value) =>
+        let v = qexpr(lx, !w, value)
+        parts .= push(qn(w, "branch", s.range, -1, [], [],
+          [qpat(lx, !w, pat), v]))
+      SKAssign(_, target, value) =>
+        // `name = e`: the branch names its value
+        let name = match target.kind
+          KLocal(n) => n
+          _ => return qother(lx, !w, c, "par")
+        let v = qexpr(lx, !w, value)
+        parts .= push(qn(w, "branch", s.range, -1, [], [],
+          [qvar(lx, !w, "pBind", name, target.range, target.ty), v]))
+      _ => return qother(lx, !w, c, if kind == "Par" then "par" else "race")
+  qn(w, kind, c.range, qty(lx, !w, c.ty), [], [], parts)
+
 fn opName(op: Str): Str =
   match op
     "+" => "add"
@@ -448,8 +492,39 @@ fn qexpr(lx: LX, w: !QW, c: CExpr): List<Str> =
       if word == "capture" and parts.size == 1 then
         return qn(w, "Call", r, qty(lx, !w, c.ty), [], ["capture"],
           qlist(lx, !w, parts))
+      if word == "resume" and parts.size <= 1 then
+        return qn(w, "Resume", r, qty(lx, !w, c.ty), [], [],
+          qlist(lx, !w, parts))
+      if word == "race" and parts.isEmpty and blocks.size == 1 then
+        return qbranches(lx, !w, c, "Race", blocks[0])
+      if word == "par" and parts.isEmpty and blocks.size == 1 then
+        return qbranches(lx, !w, c, "Par", blocks[0])
       qother(lx, !w, c, word)
-    KHandle(_, _, _, _) => qother(lx, !w, c, "handle")
+    KHandle(subject, ops, done, ons) =>
+      var parts = [qexpr(lx, !w, subject)]
+      for cl in ops
+        let saved = w.names
+        let ps = qparams(lx, !w, cl.range, cl.params)
+        let b = qblock(lx, !w, cl.body)
+        w.names = saved
+        let effect = if cl.op < 0 or cl.op >= lx.db.entries.size then ""
+          else if lx.db.entries[cl.op].parent < 0 then ""
+          else fullName(lx, lx.db.entries[cl.op].parent)
+        parts .= push(qn(w, "opArm", cl.range, -1, [], [effect, cl.name],
+          [ps, b]))
+      if done is Some(d) then
+        let p = match d.pat
+          Some(dp) => qpat(lx, !w, dp)
+          None => qn(w, "pAny", Range(d.range.start, d.range.start), -1, [],
+            [], [])
+        parts .= push(qn(w, "arm", d.range, -1, [], [],
+          [p, qblock(lx, !w, d.body)]))
+      for cl in ons
+        var ps: List<List<Str>> = []
+        if cl.pat is Some(p) then ps .= push(qpat(lx, !w, p))
+        ps .= push(qblock(lx, !w, cl.body))
+        parts .= push(qn(w, "exitArm", cl.range, -1, [], [cl.name], ps))
+      qn(w, "Handle", r, qty(lx, !w, c.ty), [], [], parts)
     KSelect(_) => qother(lx, !w, c, "select")
     KHole => qn(w, "Hole", r, qty(lx, !w, c.ty), [], [], [])
 
@@ -488,16 +563,34 @@ fn qop(lx: LX, w: !QW, c: CExpr, op: Str, operands: List<CExpr>)
     None => ()
   if op.contains(" ") then
     // `a < b < c`: the comparisons, joined with `and`.
-    // An operand in the middle stands in two of them.
+    // An operand in the middle stands in two of them, so
+    // one that is not a name or a literal is bound first.
     let ops = op.split(" ")
+    var lets: List<List<Str>> = []
+    var lines: List<List<Str>> = []
+    for (i, x) in operands.indexed
+      let simple = match x.kind
+        KLocal(_) => true
+        KLit(_) => true
+        _ => false
+      if simple or i == 0 or i + 1 == operands.size then
+        lines .= push(qexpr(lx, !w, x))
+      else
+        let xt = qty(lx, !w, x.ty)
+        let id = qid(!w, -500000000 - x.range.start)
+        let at = Range(x.range.start, x.range.start)
+        lets .= push(qn(w, "Let", x.range, qty(lx, !w, YUnit), [], [],
+          [qn(w, "pBind", at, xt, [id], ["middle"], []), qexpr(lx, !w, x)]))
+        lines .= push(qn(w, "Local", x.range, xt, [id], ["middle"], []))
     var acc: List<Str> = []
     for (i, o) in ops.indexed
       if i + 1 >= operands.size then break
       let cmp = qn(w, "Call", Range(operands[i].range.start,
         operands[i + 1].range.end), ty, [], [opName(o)],
-        [qexpr(lx, !w, operands[i]), qexpr(lx, !w, operands[i + 1])])
+        [lines[i], lines[i + 1]])
       acc = if i == 0 then cmp else qn(w, "And", r, ty, [], [], [acc, cmp])
-    return acc
+    if lets.isEmpty then return acc
+    return qn(w, "Block", r, ty, [], [], lets + [acc])
   if operands.size == 1 then
     return qn(w, "Call", r, ty, [], [if op == "-" then "neg" else "bitNot"],
       qlist(lx, !w, operands))
@@ -616,8 +709,11 @@ fn qparams(lx: LX, w: !QW, r: Range, params: List<CParam>): List<Str> =
 // own takes the steps after it as its body.
 fn qblock(lx: LX, w: !QW, b: CBlock): List<Str> =
   let steps = qsteps(lx, !w, b.stmts, 0, b)
-  if steps.size == 1 and b.stmts.size == 1 then
-    if b.stmts[0].kind is SKExpr(_) then return steps[0]
+  if steps.size == 1 and not b.stmts.isEmpty then
+    match b.stmts[0].kind
+      SKExpr(_) => return steps[0]
+      SKWith(_, _, _) => return steps[0]
+      _ => ()
   qn(w, "Block", b.range, qty(lx, !w, b.ty), [], [], steps)
 
 fn qsteps(lx: LX, w: !QW, stmts: List<CStmt>, from: Int, b: CBlock)
@@ -674,7 +770,9 @@ fn qsteps(lx: LX, w: !QW, stmts: List<CStmt>, from: Int, b: CBlock)
         var ps = qlist(lx, !w, parts)
         for fb in blocks
           ps .= push(qblock(lx, !w, fb))
-        out .= push(qn(w, "Other", r, unit, [], [word], ps))
+        if word == "defer" and ps.size == 1 then
+          out .= push(qn(w, "Defer", r, unit, [], [], ps))
+        else out .= push(qn(w, "Other", r, unit, [], [word], ps))
       SKClause(cl) =>
         out .= push(qn(w, "Clause", r, unit, [], [cl.name],
           [qblock(lx, !w, cl.body)]))
