@@ -41,6 +41,7 @@ S=/tmp/sqlite \
 -DSQLITE_DQS=0
 -DSQLITE_USE_URI=1
 -DSQLITE_ENABLE_RTREE
+-DSQLITE_ENABLE_FTS5
 -DSQLITE_OMIT_LOAD_EXTENSION
 -DSQLITE_OMIT_DEPRECATED
 -DSQLITE_OMIT_SHARED_CACHE
@@ -51,4 +52,6 @@ S=/tmp/sqlite \
 - `THREADSAFE=1`: a connection may be used from any thread, one at a time.
 - `DQS=0`: a text in double quotes is a name, never a string. A misspelled column is an error then.
 - `OMIT_LOAD_EXTENSION`: SQL cannot load code from a file.
-- JSON is in, as in every SQLite. The full-text search FTS5 and the functions of mathematics are left out: they call the mathematics library of C, which a program for glibc would have to name.
+- JSON is in, as in every SQLite.
+- `ENABLE_FTS5`: the full-text search FTS5 is in. It adds about 230 KB to a program. Its ranking calls `log` of the mathematics library of C.
+- The functions of mathematics in SQL, as `sqrt`, are left out.
