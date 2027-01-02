@@ -50,6 +50,19 @@ else
   echo "FAIL  the package has the files it had"
   (cd $D/shop && find . -type f)
 fi
+# a word after `lsp` is refused
+"$SNDL" lsp here > $D/word.txt 2>&1 < /dev/null
+if [ $? = 2 ] && grep -q 'it takes no input' $D/word.txt; then
+  echo "pass  a word after lsp is refused"
+else
+  bad=1
+  echo "FAIL  a word after lsp is refused"
+  cat $D/word.txt
+fi
+# the input ends with no `exit`: the server ends with 1
+"$SNDL" lsp > /dev/null 2>&1 < /dev/null
+if [ $? = 1 ]; then echo "pass  an input that ends early ends the server"
+else bad=1; echo "FAIL  an input that ends early ends the server"; fi
 for s in in-std:std/json in-check:compiler/check; do
   python3 cli/scripts/lsp-session.py "$SNDL" $HERE/${s%%:*}.jsonl ${s#*:} \
     --times > $D/times.txt 2>&1
