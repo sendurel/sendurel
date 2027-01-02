@@ -188,6 +188,15 @@ fn main() = print(first([counter(0)]))
 
 To have the item itself, take it out with `pop`, or put another in its place: `let c = exchange(!cs[0], counter(9))`.
 
+A pattern on a borrow takes no part out of it either. `match &o` gives the parts as borrows:
+
+```
+fn id(o: &Option<Conn>): Int =
+  match &o
+    Some(c) => c.id()
+    None => 0
+```
+
 ### U03
 
 > `c` is moved inside a loop, and the next round would find it moved: move it after the loop, or make it a `var` that gets a new value [U03]
@@ -366,6 +375,19 @@ door().enter(1)      // error
 use d = door()
 d.enter(1)           // ok
 ```
+
+A pattern on a value takes its resources out, also when the value has a name of a `use`. An arm that only reads gives:
+
+> the pattern takes the resource `c` out of `conn`, and it is dropped at the end of its block: match `&conn` to only read it, or close it, return it or pass it on [U09]
+
+```
+use conn = find(a)
+match conn
+  Some(c) => print(c.id())   // error
+  None => ()
+```
+
+Write `match &conn`. The `use` then closes the value at the end of its block.
 
 ### U10
 
