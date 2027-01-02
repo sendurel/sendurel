@@ -17,6 +17,8 @@
 #    is still given back. Each use is a warning,
 #    which `warn.debugPrint = false` turns off. A
 #    dependency that uses it needs its `allow`.
+# 6. `build` writes a program anew while the one of
+#    the last build still runs.
 # SNDL=path names the tool (default
 # out/p9/sndl). Run from the root.
 S=$(realpath "${SNDL:-out/p9/sndl}")
@@ -138,6 +140,52 @@ expect "debugPrint: so does its variable" 0 \
   "$(SNDL_WARN_DEBUGPRINT=false "$S" check 2>&1 | grep -c W05)"
 expect "debugPrint: the warning is there again" 1 \
   "$("$S" check 2>&1 | grep -c W05)"
+
+# 6
+mkdir -p "$tmp/r/src/r"
+printf '[package]\nname = "local/r"\nversion = "0.1.0"\nkind = "app"\n' \
+  > "$tmp/r/package.toml"
+cat > "$tmp/r/src/r/main.sndl" <<'P'
+// src/r/main.sndl
+import std/time { sleep }
+
+fn main() =
+  sleep(60000.ms)
+  print("one")
+P
+cd "$tmp/r" || exit 1
+"$S" build > /dev/null 2>&1
+out/bin/r > /dev/null 2>&1 &
+running=$!
+sleep 1
+sed -i 's/sleep(60000.ms)/sleep(1.ms)/; s/"one"/"two"/' src/r/main.sndl
+"$S" build > "$tmp/r.out" 2>&1
+expect "build: a program that still runs is built anew" 0 "$?"
+expect "build: the old one ran on meanwhile" 0 \
+  "$(kill -0 $running 2>/dev/null; echo $?)"
+expect "build: the new one is in its place" two "$(out/bin/r 2>&1)"
+expect "build: nothing is left beside it" 0 \
+  "$(find out/bin -name '*.sndl-*' | wc -l | tr -d ' ')"
+# files of the user's beside the program stay, and
+# a link given as the output stays a link
+echo mine > out/bin/r.old
+echo mine > out/bin/r.new
+mkdir -p "$tmp/real"
+ln -s "$tmp/real/r" "$tmp/r/lnk"
+"$S" build -o lnk > /dev/null 2>&1
+"$S" build > /dev/null 2>&1
+expect "build: a file named .old and one named .new stay" minemine \
+  "$(cat out/bin/r.old out/bin/r.new 2>&1 | tr -d '\n')"
+expect "build: a link as the output stays a link" two \
+  "$(test -L lnk && "$tmp/real/r" 2>&1)"
+# a place that is no plain file is written into
+mkfifo "$tmp/r/pipe"
+cat "$tmp/r/pipe" > "$tmp/r/piped" &
+"$S" build -o pipe > /dev/null 2>&1
+wait $!
+expect "build: a pipe as the output stays a pipe" 0 \
+  "$(test -p pipe && cmp -s piped out/bin/r; echo $?)"
+kill $running 2>/dev/null
 
 [ $bad = 0 ] && echo "check-modes: all passed"
 exit $bad
