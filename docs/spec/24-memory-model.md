@@ -80,7 +80,7 @@ The exact form is provisional. Tree-shaped collections take no capacity.
 
 **Search needs no special care.** Resuming a search branch twice makes the values it holds shared. The next update in each branch copies, so every branch gets its own version.
 
-**Checking it at compile time.** `@inplace` on a `var` asks the compiler to prove that every update of that variable happens in place. Anything that would keep a second reference alive is then a compile error. The rule is the one of a unique value, inside this function only: binding the value to another name, storing it, or capturing it in a kept function is the error, when the variable is used again before it gets a new value. The type does not change, and the value is plain to everyone else. An argument of a call counts as a read, also when the function keeps it, as `push` does with an item. So does a field, as in `let c = page.counts`.
+**Checking it at compile time.** `@inplace` on a `var` asks the compiler to prove that every update of that variable happens in place. It stands on a `var` only. Anything that would keep a second reference alive is then a compile error. The rule is the one of a unique value, inside this function only: binding the value to another name, storing it, or capturing it in a kept function is the error, when the variable is used again before it gets a new value. The type does not change, and the value is plain to everyone else. An argument of a call counts as a read, also when the function keeps it, as `push` does with an item. So does a field, as in `let c = page.counts`.
 
 ```
 @inplace var dist: Map<Node, Int> = Map.empty
