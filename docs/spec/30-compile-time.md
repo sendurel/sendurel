@@ -628,12 +628,29 @@ pub fn site<F>(c: Code<F>): Site
 
 **A cost only where it is asked.** A lambda given to a parameter of type `F` is compiled as before. Only an argument for a `Code<F>` carries its source and its tree.
 
+**The body of a helper.** A function marked `@quoted` of `std/code` gives its body to the quoted code that calls it.
+
+```
+@quoted
+fn isAdult(u: User): Bool =
+  u.age >= 18
+
+users.filter(u =>
+  isAdult(u) and u.active)
+```
+
+- In the tree the call is a `Call` with the full name of the function, as any call is.
+- `bodyOf(call)` of `std/code` gives the function as a `Lambda`: its parameters and its body. So a library translates the body in place of the call.
+- For a function with no mark `bodyOf` leaves with `none`, and the library refuses the call or runs it.
+- The body comes with the bodies of the marked functions it calls itself.
+- The cost: the tree and the source of a marked function stand in the program once for each quoted piece that calls it.
+
 `assert` and `nameOf` of core take quoted code too, and the compiler supplies both:
 
 - `assert` shows the value of each part of its condition when it fails.
 - `nameOf(x)` gives the name of what is written there, as text.
 
-Not in this version: quoted code made by compile-time code, quoted code as a `let`, and the code of a function by an annotation. [The roadmap](../roadmap.md) says when.
+Not in this version: quoted code made by compile-time code, and quoted code as a `let`. [The roadmap](../roadmap.md) says when.
 
 ## Call-site information
 
