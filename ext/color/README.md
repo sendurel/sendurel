@@ -103,7 +103,7 @@ pub fn css(c: Color,
     digits: NonNegInt = 5): Str
 pub fn hex(c: Color): Str
 
-pub data ColorError =
+pub open data ColorError =
   (message: Str, at: Int)
 ```
 

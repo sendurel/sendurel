@@ -136,7 +136,7 @@ let p: Point = Size(1, 2)  // error
 
 An expression that never gives a value, as `return`, `exit` or `bug(...)`, has the type `Never`. It fits wherever a value is expected.
 
-**There is no variance** and no subclassing. Two types with type arguments are the same only when their arguments are the same. The only subtyping is on exits and effects: a function with fewer exits or fewer needs can be used where more are allowed. That holds where the function type is itself the expected type: a parameter, a field or a result. Inside a type argument the two function types must be the same.
+**There is no variance** and no subclassing. Two types with type arguments are the same only when their arguments are the same. The only subtyping is on exits and effects: a function with fewer exits or fewer needs can be used where more are allowed. That holds where the function type is itself the expected type: a parameter, a field or a result. Inside a type argument the two function types must be the same. Besides that, a value fits where less is asked of its holder: a plain provider where a `resource` one is expected, a `![T]` or a list where a `&[T]` is, and a kept function where a borrowed one is. The page of each has the rule.
 
 ```
 fn run(f: keep Int -> Int | bad) = ...
@@ -214,6 +214,7 @@ xs.take(-1)           // error
 - A value that does not fit is a `bug`, since the caller made a mistake. It names the parameter, the value and the condition.
 - A number written at the call that does not fit is a compile error.
 - The predicate has the rules of a refinement's. An alias may have type parameters: `alias Filled<T> = List<T> where not it.isEmpty`.
+- An alias that names itself is a compile error, since it stands for no type. A type that holds itself is a `data` type.
 - It stands only as the whole type of a parameter that a function or an operation of a module declares. Elsewhere nothing would check it, so a field, a result, a `let`, a list's item, a rest parameter, a lambda, a local function, a function of C and another alias take none.
 - The type it names is a plain one: no borrow, function type, unique type or resource.
 

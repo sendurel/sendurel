@@ -334,7 +334,7 @@ out.finish()
 A file may come from anyone. Reading it takes `bad` and never a `bug`.
 
 ```
-pub data XlsxError =
+pub open data XlsxError =
   | Package(ArchiveError)
   | Corrupt(message: Str, part: Str)
   | TooLarge(what: Str, limit: Int)

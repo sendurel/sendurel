@@ -39,7 +39,7 @@ fn compare(s: !State, a: Int, b: Int) =
 
 - The first form takes more than twice as long.
 - `&s.win[0..]` copies nothing. It is a view of the array.
-- The slice may be written through, and the change is in `s.win`.
+- This slice reads. One that stores is made with `!`, as `!s.win[0..]`, and the change is then in `s.win`.
 - Other fields of `s` can be read and changed while the name is in use.
 
 **Do the same with numbers.** A field that changes in each round goes into a `var`, and back into the record after the loop:

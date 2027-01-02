@@ -428,7 +428,7 @@ fn under<A, T>(a: A, body: {T needs A}): T
 let t  = now()         // an operation
 let t2 = Clock.now()   // the full form
 
-effect Yield<unique T> =
+effect Yield<pinned T> =
   .yield(x: T)
 
 // an operation that may be resumed
@@ -550,8 +550,9 @@ fn save(db: &Db, u: User) | db: DbError =
   tx.insert(u)
   tx.commit()   // on each normal way
 
-// each item of a list is handed over
-txs.consume(tx => tx.commit())
+// a `for` that owns each item
+for tx in txs.taken
+  tx.commit()
 
 fn sum(xs: List<Int>): Int =
   var total = 0
@@ -740,7 +741,9 @@ given IndexStore<Grid, Int => Int> =
 // and on a type variable
 fn ticker(): unique keep () -> Int
 fn push<unique T>(xs: !List<T>, x: T)
-// a `pinned T` may be a resource as well
+// a `resource T` may be a resource too, and
+// a `pinned T` of any type
+fn hand<resource T>(c: Channel<T>, x: T)
 fn keepAll<pinned T>(xs: !List<T>, x: T)
 
 grid[3] = 7
@@ -799,6 +802,7 @@ let q = sql"""
 
 let city: KeyPath<User, Str> =
   .address.city
+let seconds = pairs.map(.1)
 let config = lazy { parse(read(path)) }
 ```
 

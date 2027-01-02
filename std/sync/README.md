@@ -30,24 +30,24 @@ scope s
 ```
 pub fn channel<unique T>(
     capacity: NonNegInt = 0): Channel<T>
-pub fn channel<pinned T>(s: &Scope,
+pub fn channel<resource T>(s: &Scope,
     capacity: NonNegInt = 0): Channel<T>
 
-pub fn send<pinned T>(c: Channel<T>, x: T)
+pub fn send<resource T>(c: Channel<T>, x: T)
     | closed
     needs Async
-pub fn receive<pinned T>(c: Channel<T>): T
+pub fn receive<resource T>(c: Channel<T>): T
     | closed
     needs Async
 pub fn trySend<T>(c: Channel<T>, x: T)
     | full
     | closed
-pub fn tryReceive<pinned T>(
+pub fn tryReceive<resource T>(
     c: Channel<T>): T
     | empty
     | closed
-pub fn close<pinned T>(c: Channel<T>)
-pub fn size<pinned T>(
+pub fn close<resource T>(c: Channel<T>)
+pub fn size<resource T>(
     c: Channel<T>): Int
 pub fn drain<unique T>(c: Channel<T>)
     needs Async, Yield<T>

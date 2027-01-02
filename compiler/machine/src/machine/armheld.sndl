@@ -1,0 +1,235 @@
+// compiler/machine/src/machine/armheld.sndl
+// What a text of ARM64 assembly holds at each of
+// its items (`ArmHeld`), read from its
+// instructions: where the return address and x29
+// are, and how far sp is below the caller's. The
+// unwind tables of Windows are made from it
+// (armunwind.sndl), as from what the translation
+// of a routine notes (arm64.sndl), and it says
+// the same as that does for the same code.
+//
+// It reads the instructions that a frame is made
+// of:
+//
+//   pacibsp                     autibsp
+//   stp x29, x30, [sp, #-16]!   ldp x29, x30, [sp], #16
+//   stp xzr, x1, [sp, #-16]!    ldr x1, [sp, #8]
+//   sub sp, sp, #32             add sp, sp, #32
+//   mov x29, sp                 mov sp, x29
+//   sub sp, x29, #48
+//
+// A label has what the jumps to it have, and
+// after a return or a jump away a label that no
+// jump before it names has nothing. Two ways to
+// one place that hold different things are bad,
+// and so is sp set from another register: the
+// text then has to say what is held there.
+
+import sndl/arm64
+import sndl/pe
+import sndl/pe { ArmOp }
+
+// The state at a place: whether x30 is signed,
+// the bytes sp is below the caller's, where x30
+// and x29 are kept, as bytes below the caller's
+// sp, or -1, the bytes below at which x29 was
+// set from sp, or -1, and whether the frame is
+// found by x29: from `mov x29, sp` until sp is
+// set from it again.
+data TextFrame = (signed: Bool, below: Int, lr: Int, fp: Int, frame: Int,
+                  byFp: Bool)
+  derives Eq, Show
+
+let atEntry: TextFrame = TextFrame(false, 0, -1, -1, -1, false)
+
+// The codes that undo a frame, as `heldAt` of
+// arm64.sndl gives them for the same one.
+fn frameCodes(f: TextFrame): List<ArmOp> =
+  let sign: List<ArmOp> = if f.signed then [SignLr] else []
+  if f.byFp then
+    if f.lr < 0 then return [SetFp, AllocStack(f.frame)] + sign
+    if f.frame == 16 and f.fp == 16 and f.lr == 8 then
+      return [SetFp, SaveFpLrPre(16)] + sign
+    let fp: List<ArmOp> = if f.fp >= 0 and f.fp <= f.frame
+      then [SaveX(29, f.frame - f.fp)] else []
+    return [SetFp] + fp + [SaveX(30, f.frame - f.lr), AllocStack(f.frame)]
+      + sign
+  if f.below == 0 then return sign
+  if f.lr < 0 then return [AllocStack(f.below)] + sign
+  let more: List<ArmOp> = if f.below > 16 then [AllocStack(f.below - 16)]
+    else []
+  if f.lr == 8 and f.fp == 16 then return more + [SaveFpLrPre(16)] + sign
+  if f.lr == 8 and f.fp < 0 then
+    return more + [SaveX(30, 8), AllocStack(16)] + sign
+  let fp: List<ArmOp> = if f.fp >= 0 then [SaveX(29, f.below - f.fp)] else []
+  fp + [SaveX(30, f.below - f.lr), AllocStack(f.below)] + sign
+
+fn isSp(a: arm64.Operand): Bool =
+  match a
+    arm64.OX(r) => r.n == 32
+    _ => false
+
+fn xOf(a: arm64.Operand): Int =
+  match a
+    arm64.OX(r) => r.n
+    _ => -1
+
+fn immOf(a: arm64.Operand): Int | none =
+  match a
+    arm64.OImm(v) => v
+    _ => exit none
+
+// A register kept at `at` bytes below the
+// caller's sp.
+fn kept(f: TextFrame, reg: Int, at: Int): TextFrame =
+  if reg == 30 then f with (lr: at)
+  else if reg == 29 then f with (fp: at)
+  else f
+
+// A register read back from the stack.
+fn back(f: TextFrame, reg: Int): TextFrame =
+  if reg == 30 then f with (lr: -1)
+  else if reg == 29 then f with (fp: -1, frame: -1, byFp: false)
+  else f
+
+// The frame after an instruction.
+fn after(f: TextFrame, i: arm64.Insn): TextFrame | bad: Str =
+  let a = i.args
+  match i.op
+    Pacibsp => f with (signed: true)
+    Autibsp => f with (signed: false)
+    Stp =>
+      match a[2]
+        arm64.OPre(b, off) =>
+          if b.n != 32 then return f
+          let g = f with (below: f.below - off)
+          kept(kept(g, xOf(a[0]), g.below), xOf(a[1]), g.below - 8)
+        arm64.OMem(b, off) =>
+          if b.n != 32 then return f
+          kept(kept(f, xOf(a[0]), f.below - off), xOf(a[1]),
+            f.below - off - 8)
+        _ => f
+    Str =>
+      match a[1]
+        arm64.OPre(b, off) =>
+          if b.n != 32 then return f
+          let g = f with (below: f.below - off)
+          kept(g, xOf(a[0]), g.below)
+        arm64.OMem(b, off) =>
+          if b.n != 32 then return f
+          kept(f, xOf(a[0]), f.below - off)
+        _ => f
+    Ldp =>
+      match a[2]
+        arm64.OPost(b, off) =>
+          if b.n != 32 then return f
+          back(back(f, xOf(a[0])), xOf(a[1])) with (below: f.below - off)
+        arm64.OMem(b, _) =>
+          if b.n != 32 then return f
+          back(back(f, xOf(a[0])), xOf(a[1]))
+        _ => f
+    Ldr =>
+      match a[1]
+        arm64.OPost(b, off) =>
+          if b.n != 32 then return f
+          back(f, xOf(a[0])) with (below: f.below - off)
+        arm64.OMem(b, _) =>
+          if b.n != 32 then return f
+          back(f, xOf(a[0]))
+        _ => f
+    Sub =>
+      if not isSp(a[0]) then return f
+      let n = immOf(a[2]) on none =>
+        exit bad("sp moves by what is no number")
+      if isSp(a[1]) then return f with (below: f.below + n)
+      if xOf(a[1]) == 29 and f.frame >= 0 then
+        return f with (below: f.frame + n, byFp: true)
+      exit bad("sp is set from another register")
+    Add =>
+      if not isSp(a[0]) then return f
+      let n = immOf(a[2]) on none =>
+        exit bad("sp moves by what is no number")
+      if isSp(a[1]) then return f with (below: f.below - n)
+      exit bad("sp is set from another register")
+    Mov =>
+      if xOf(a[0]) == 29 and isSp(a[1]) then
+        return f with (frame: f.below, byFp: true)
+      if isSp(a[0]) then
+        if xOf(a[1]) == 29 and f.frame >= 0 then
+          return f with (below: f.frame, byFp: false)
+        exit bad("sp is set from another register")
+      if xOf(a[0]) == 29 and f.frame >= 0 then
+        return f with (frame: -1, byFp: false)
+      f
+    _ => f
+
+// The label an instruction may jump to, or -1,
+// and whether the next one is reached from it.
+fn jumpOf(i: arm64.Insn): (Int, Bool) =
+  var to = -1
+  for a in i.args
+    match a
+      arm64.OLabel(n) => to = n
+      _ => ()
+  let on = match i.op
+    B => false
+    Br => false
+    Ret => false
+    Brk => false
+    _ => true
+  (to, on)
+
+// Whether an item is `ldp x29, x30, [sp], #n`.
+fn endsFrame(it: arm64.Item): Bool =
+  match it
+    arm64.IInsn(i) =>
+      if i.op != arm64.Ldp then return false
+      match i.args[2]
+        arm64.OPost(b, _) => b.n == 32 and xOf(i.args[0]) == 29
+        _ => false
+    _ => false
+
+/// What a text holds at each of its items, where
+/// that changes, from item 0 on.
+pub fn armTextHeld(items: List<arm64.Item>): List<ArmHeld> | bad: Str =
+  var at: Map<Int, TextFrame> = [:]
+  var f = atEntry
+  var live = true
+  var out: List<ArmHeld> = []
+  var last: List<ArmOp> = []
+  for (k, it) in items.indexed
+    // the pair that a frame on x29 ends with finds
+    // it by sp, which is where x29 points
+    if live and f.byFp and f.below == f.frame and endsFrame(it) then
+      f = f with (byFp: false)
+    let codes = frameCodes(f)
+    if codes != last then
+      out .= push(ArmHeld(k, codes))
+      last = codes
+    match it
+      arm64.ILabel(n) =>
+        if at.has(n) then
+          let g = at.get(n) orelse f
+          if live and g != f then
+            exit bad("two ways to label {n} hold different things")
+          f = g
+        else
+          if not live then f = atEntry
+          at = at with [n: f]
+        live = true
+      arm64.IInsn(i) =>
+        if not live then continue
+        let (to, on) = jumpOf(i)
+        if to >= 0 then
+          if (at.get(to) orelse f) != f then
+            exit bad("two ways to label {to} hold different things")
+          at = at with [to: f]
+        f = after(f, i) on bad(m) => exit bad(m)
+        live = on
+      _ => ()
+  out
+
+/// Whether Windows can write what was read, at each
+/// place (`armOpsFit` of sndl/pe).
+pub fn armHeldFits(held: List<ArmHeld>): Bool =
+  held.all(h => pe.armOpsFit(h.codes))

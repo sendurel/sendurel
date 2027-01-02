@@ -62,7 +62,7 @@ ports:
 ## Options
 
 ```
-pub data Options =
+pub open data Options =
   (codec: CodecOptions,
    tags: Tags,
    merge: Bool,

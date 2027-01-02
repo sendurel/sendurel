@@ -22,9 +22,9 @@ The compiler, formatter, test runner and package manager share one front end, an
 
 **A program of one file.** `run`, `build`, `check`, `eval`, `test` and `fmt` take a file, and `sndl count.sndl` is `sndl run count.sndl`. [Program files](08-program-files.md) has its manifest and its commands.
 
-These commands are there: `new`, `init`, `check`, `build`, `run`, `clean`, `eval`, `test`, `fmt`, `add`, `pack`, `config`, `version` and `help`. The others are planned, and [the roadmap](../roadmap.md) says in short what each version brings.
+These commands are there: `new`, `init`, `check`, `build`, `run`, `clean`, `eval`, `test`, `fmt`, `doc`, `add`, `pack`, `config`, `lsp`, `version` and `help`. The others are planned, and [the roadmap](../roadmap.md) says in short what each version brings.
 
-**The language server** is planned. It is the same program, started as `sndl lsp`. The editor and the compiler therefore share one front end and cannot disagree. An editor extension is a thin launcher for it and is distributed separately.
+**The language server** is the same program, started as `sndl lsp`. The editor and the compiler therefore share one front end and cannot disagree. [Editors](11-editors.md) says what it does and how an editor is set up for it. An editor extension is a thin launcher for it and is distributed separately. None is there yet.
 
 **Tests by name or by tag**, and a report of what the tests cover, are planned. `sndl test` runs every test block of what it is given.
 
@@ -62,7 +62,7 @@ The first `sndl eval` on a machine keeps the core library ready in the cache: it
 
 **The debugger** is planned. `sndl debug` runs the program in the interpreter of the sequent form and speaks the Debug Adapter Protocol to the editor. This is the first debugger: the interpreter knows every type, handler and task. Debug data for native code comes after it: DWARF on Linux, and on Windows CodeView records in the objects, from which the linker writes a `.pdb` file beside the program.
 
-**The model of a declaration.** `sndl doc --json` writes one model of every declaration: its name, signature, effects, exits and doc comment. The document site, the editor and `sndl doc` itself read it. It comes in version 0.2, and its format may change with any release until version 1.0. The fields are not designed.
+**Documentation.** `sndl doc` writes the pages of a package under `out/doc`, from its doc comments and its declarations. `--json` writes the model of every public declaration instead: its name, signature, effects, exits and doc comment. `--check` runs the examples and checks the links. [Documentation](10-documentation.md) has the pages, the model and the checks.
 
 **Document pages in the registry** are planned. The registry builds the pages of a package from its archive alone: the hand-written pages of `docs/`, and the declarations with their doc comments from the binary form. It runs no code and no compiler.
 
@@ -158,6 +158,7 @@ fn send(to: List<Str>,
 - There is one empty line at most, and none at the start of a block. A file ends with one line feed.
 - Imports are sorted: `std/` first, then other groups, then the package's own modules. An empty line between imports keeps them apart. The names in braces are sorted too.
 - An import nothing in the file uses is removed. A type stays when one of its cases or operations is used, and an import stays when its module is not found. When a file uses the prefix of an import and none of its names, the names stay too, since the prefix would go with them.
+- An effect after two dots in the argument of a type is the older spelling, and is moved behind `needs`: `Resume<Int, Int ..Ask>` becomes `Resume<Int, Int needs Ask>`. It is the one change of a word.
 - In a doc comment, the lines that go on with a tag stand two further in than the tag. The lines of one tag move together.
 - The words of a comment and the value of a text are never changed.
 - A file with a syntax mistake is left as it is, with its messages.
@@ -188,6 +189,7 @@ group = "acme"
 | `cache.dir` | a path | by system | The folder of the shared cache |
 | `cache.max-size` | a size, or `0` | `"2 GB"` | The size the cache is pruned to. `0` is no limit |
 | `build.threads` | `auto`, or a number from 1 | `auto` | How many threads the tool works on: they read and check files, and make machine code. `sndl test` runs as many processes at once. `auto` is the processors the tool may use, at most 16. The program, the messages and the output are the same for every number |
+| `warn.debugPrint` | `true`, `false` | `true` | Whether each use of `debugPrint` gives its warning |
 | `term.color` | `auto`, `always`, `never` | `auto` | Color in messages. `auto` is color on a terminal. The tool reads the setting, and its messages have no color yet |
 | `new.group` | a group | none | The group `sndl new` and `sndl init` give a bare name. With none, `init` takes `local` and `new` wants a group |
 | `new.license` | a license | none | The `license` key `sndl new` writes |

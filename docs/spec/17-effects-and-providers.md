@@ -73,7 +73,7 @@ fn inTx(body: {}) =
 // does not name Db
 ```
 
-**A provider is passed like any argument.** A plain value is shared. A unique value moves, so its variable cannot be used after the `with` line.
+**A provider is passed like any argument.** It is a plain value, and is shared. One that owns a resource moves, so its variable cannot be used after the `with` line.
 
 ```
 let db = mock<Db>()
@@ -83,8 +83,8 @@ assert db.count(.save(any)) == 1
 ```
 
 - This works because a mock is a plain value: it keeps its log in a `Shared` cell.
-- A fake that holds its state in a plain `var` is unique. It moves into the `with`, and the test can then look at it only through the effect.
-- The type of a provider, as `Db`, does not say that it is unique. The compiler sees it where the object is made in the same function, or in the function that is called for it, also one of a library. A use after the `with` is then a compile error. A provider that comes as a parameter is taken for a plain one.
+- A fake that holds its state in a plain `var` is a plain value too. Every place that holds it reaches the same state, and its calls take turns. It can be installed more than once, and called by its name after a `with`.
+- A provider that owns a resource is not shared: `resource Db` moves into its `with`, which closes it.
 
 **A provider may own a resource.** Its type is then `resource Db`, and the `with` closes it at the end of the lines it covers. Resources has the rules.
 
@@ -239,7 +239,7 @@ fn tag<T>(x: T): Str
 ```
 - A need that is written and never used is allowed on a public function and a warning on a private one, as an exit is.
 - An effect with a type argument is one effect in a scope: the nearest handler takes a `yield` of any type, and a type that does not fit is a compile error there. A function that would need both `Yield<Int>` and `Yield<Str>` is refused.
-- The effects of a function passed as an argument are not listed. They pass through, as described under generic code below.
+- The effects of a function passed as an argument are not listed one by one. A public function writes them as a rest, `..R`, and in a private function they pass through. [Function values](16-function-values.md) has the rest, and generic code is described below.
 - A change to the clause is a change to the public signature.
 
 **Generic code needs no effect annotations.** Function parameters are second-class: they can be called but not stored. Whatever `f` needs or exits through therefore belongs to the caller.
@@ -296,11 +296,12 @@ given Trace = noTrace
 ```
 
 - An effect has at most one default. It is declared in the effect's module.
+- The default is a value, as above, or the clauses of the operations themselves: `given Ask =`, and `.ask(k) => k + 1` below it.
 - A default that differs by target is declared in the target files of that module, one in each. Builds and targets shows the form.
 - `main` gets every default. A `with` replaces one for its block.
 - An effect with no default must still be installed, or the build fails at `main` or at the test that needs it.
 - `Clock` has a default, the system clock, as `Random` has its system-seeded generator. A test replaces it with `with Clock = fixed(t)`.
-- A function that starts to need a new effect that has a default breaks no caller. API evolution relies on this.
+- A function that starts to need a new effect that has a default breaks no private caller and no `main`. A public caller adds the effect to its own `needs`. [API evolution](32-api-evolution.md) relies on this.
 
 A test replaces the default of `Random`, which is seeded by the system:
 
@@ -387,7 +388,7 @@ let no = replyExit(Db.find,
 
 **`Effect<E>` is a given the compiler writes for each effect.** A function generic in an effect needs it, as one generic in a type needs `Show<T>`. Nothing about the effect is looked up while the program runs. `mock<Int>()` is a compile error: `Int` is no effect.
 
-**A call matches by its data form.** A `match` on a `Call<E>` has a case for each operation, written in the data form. It covers every operation, or ends in `_`.
+**A call matches by its data form.** A `match` on a `Call<E>` has a case for each operation, written in the data form. It covers every operation, or ends in `_`. For an effect of another package it always ends in `_`, since that effect may get an operation.
 
 ```
 match c
@@ -411,7 +412,7 @@ match c
 
 **A block argument is kept in the call.** `send` hands the real block on. The text of a stored call writes it as `{...}`.
 
-**`debugPrint` needs nothing.** It is a function of core for hunting a fault. It writes a value in its literal form to the error stream, with the file and the line of the call, and gives nothing. It needs no `Console`, so it works deep in a chain of calls and in a public function, with no change to a type. Every use is a warning, so none stays in finished code.
+**`debugPrint` needs nothing.** It is a function of core for hunting a fault. It writes a value in its literal form to the error stream, with the file and the line of the call, and gives the value back. It needs no `Console`, so it works deep in a chain of calls and in a public function, with no change to a type. Every use is a warning, so none stays in finished code. In a dependency a call of it counts as a use of `Console`, for the `allow` of its line in the manifest. Bugs and assertions has its rules, and what a release build does with it.
 
 ```
 debugPrint(state)
