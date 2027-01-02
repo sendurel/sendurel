@@ -848,6 +848,33 @@ grep -c 'print\|after' $D/log > $D/n
 expect "a failed assert ends where its condition does" 0 "$(cat $D/n)"
 grep -q 'assert failed: s.startsWith(""" one ( """)' $D/log
 expect "and has the lines of its text" 0 $?
+# a target with a slash at its end is the same
+# target: its tests find the files they embed
+mkdir -p $D/slash/src/slash $D/slash/tests $D/slash/data
+cat > $D/slash/package.toml <<'X'
+[package]
+name    = "ext/slash"
+version = "0.1.0"
+kind    = "library"
+exports = ["slash"]
+X
+cat > $D/slash/src/slash/slash.sndl <<'X'
+pub fn twice(n: Int): Int = n + n
+X
+echo "four" > $D/slash/data/word.txt
+cat > $D/slash/tests/slash.sndl <<'X'
+import ext/slash
+
+let word: Str = embed("data/word.txt")
+
+test "the file of the package" {
+  assert word.trim == "four" and slash.twice(2) == 4
+}
+X
+cd $D || exit 1
+run test slash/
+expect "a target with a slash at its end" 0 $code
+grep -q "1 passed" $D/log; expect "and its test passes" 0 $?
 cd /
 rm -rf $D
 exit $bad
