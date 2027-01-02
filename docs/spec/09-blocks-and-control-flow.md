@@ -1,6 +1,6 @@
 # Blocks and control flow
 
-Every construct is an expression. Built-in constructs take an indented block. A block in braces is a value: suspended code handed to a function.
+Most constructs are expressions, and a loop is a statement. Built-in constructs take an indented block. A block in braces is a value: suspended code handed to a function.
 
 **Blocks and bindings**
 
