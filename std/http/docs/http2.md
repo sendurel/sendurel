@@ -309,7 +309,13 @@ pub data Lost = (
 - A stream that is closed before both ends have sent their last frame is reset.
 - `Lost` says why a stream or the connection is over. `whole` is true when the connection is over. `untouched` is true when the other end did nothing with the stream, so its request may be sent again.
 
-`plain()` gives the same operations as a plain value, `PlainStream`, for a reader and a writer that live inside the `use` of the stream. Nothing closes it.
+`plain()` gives the same operations as a plain value, `PlainStream`, for a reader and a writer that live inside the `use` of the stream. Nothing closes it. It has one more operation, `gone()`, which waits until the stream is lost. A server puts it in a `race` with the work for the answer:
+
+```
+let a = race
+  Some(answer(req))
+  lostOf(p)
+```
 
 One task uses a stream. A stream checks no header names: the pseudo-headers and the rules of a request and an answer belong to the client and the server above it.
 
