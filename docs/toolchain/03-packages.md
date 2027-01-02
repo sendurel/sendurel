@@ -516,4 +516,104 @@ build: out/bin/billing.notices.txt
 - The name is the program's whole name, so `app.exe` has `app.exe.notices.txt`.
 - `sndl package` puts the file in the app's archive.
 
+## What a program says of itself
+
+**The list inside a program.** `sndl build` puts a list of its packages into every program. `sndl audit <program>` prints it.
+
+```
+format = 1
+tool = "0.2.0"
+target = "linux-x64-musl"
+effects = ["Console", "Net"]
+grants = ["native"]
+
+[[package]]
+name = "acme/http"
+version = "2.1.0"
+hash = "blake3:97ec0992[...]"
+effects = ["Net"]
+
+[[package]]
+name = "ext/libz"
+version = "1.3.1"
+grants = ["native"]
+link = "static"
+```
+
+The text is TOML.
+
+| Key | Says |
+| --- | --- |
+| `format` | The number of this form, 1 |
+| `tool` | The version of the toolchain, which is that of `std` and the runtime |
+| `target` | The target of the build |
+| `effects` | The effects of the host that the program may use |
+| `grants` | The grants that the program has |
+
+Each `[[package]]` is a package with code in the program, or a native package whose library the program links. The program's own package is among them.
+
+| Key | Says |
+| --- | --- |
+| `name`, `version` | The package |
+| `hash` | What the lockfile pins, for a package from an archive or a repository |
+| `effects` | The effects that the lines of the manifests allow it |
+| `grants` | The grants that the lines give it |
+| `link` | For a native package: `static`, `shared` or `system` |
+
+- **`effects` at the top** are those that `main` needs, those whose provider of the host the program's own code makes, and those that a line allows a package. It is a bound: the program uses no effect of the host outside it.
+- The program's code makes a provider when it names one, as `fs.hostFs` or `net.outgoing`, or a function of a package that reaches one. A word of the code that is such a name counts, so the list may hold an effect that the program never uses.
+- **`effects` of a package** are what its line allows, not what its code uses. In a workspace the lines of every member count.
+- The packages of `std` and the runtime are not listed one by one. `tool` gives their version.
+- A key with an empty list is left out of a package.
+- The same source gives the same bytes: the list holds no time and no path of the machine.
+- No key of a manifest leaves the list out. A runner of tests, which is not given away, has none.
+- The list is in a section of its own that the system loads with the program, so `strip` leaves it:
+
+```
+.sndl.packages           Linux
+.sndlpkg                 Windows
+__TEXT,__sndl_packages   macOS
+```
+
+**The bill of materials.** `sndl audit --spdx` writes the packages of a project as an SPDX 2.3 document in JSON, which scanners of licenses and of known vulnerabilities read.
+
+```
+$ sndl audit --spdx -o billing.spdx.json
+audit: billing.spdx.json
+```
+
+- It has each package of the program: its name, version and license, where the lockfile says it comes from, and the hash of its archive.
+- An address is written without its user name, its password and what follows a `?`, since the document is given away. An address of this machine, as a path or `file://`, is `NOASSERTION`. The packages of `std` and the runtime are in it one by one, and so is musl for a self-contained Linux program.
+- A native package is tied to each package that uses it by `STATIC_LINK` or `DYNAMIC_LINK`, and every other one by `DEPENDS_ON`.
+- It comes from the lockfile and the manifests. A license that is no SPDX expression is written `NOASSERTION`, with the manifest's words as a comment. A name of the project's own, as `LicenseRef-Acme`, is listed with the packages that name it.
+- `spdx = true` under `[build]` makes a release build write it beside each program, as `<program>.spdx.json`.
+- The time in it is that of the build. The variable `SOURCE_DATE_EPOCH`, in seconds since 1970, sets it, and then the same packages give the same file.
+
+**Allowed licenses.** `[licenses]` in the manifest of a program lists the licenses that a package of the program may have. `sndl build` and `sndl check` stop at a package with another license, or with none.
+
+```
+[licenses]
+allow = ["MIT", "BSD-3-Clause",
+  "Apache-2.0"]
+"acme/yaml" = "checked"
+```
+
+```
+package.toml: the package `acme/png` has
+the license `GPL-3.0-only`, and `allow` of
+[licenses] has not "GPL-3.0-only"; add it
+to `allow`, or write the line
+`"acme/png" = "checked"` under [licenses]
+once you looked at it
+```
+
+- A license is an SPDX expression. `A OR B` passes when one side is allowed, and `A AND B` when both are. `AND` binds closer than `OR`, and parentheses group.
+- `A WITH X` passes when the list has `A WITH X` or `A` alone, since an exception only permits more. `A+` passes when the list has `A+` or `A`.
+- A license that is no SPDX expression stops the build, as one outside the list does.
+- A line `"group/name" = "checked"` lets one package through, whatever its manifest says. `sndl audit` marks it.
+- The packages of the toolchain count as any other: `std`, the runtime and the extended packages. Those of one license give one message.
+- The program's own package is not asked.
+- Without `[licenses]` nothing is checked.
+- **The check trusts the manifests.** It reads what `license` says in each one, and no file of a package. [The promises](07-promises-and-trust.md) say so too.
+
 **Native libraries with a stable binary interface are not supported** as a general form. They would freeze data layout, force generics into pre-built copies or runtime dictionaries, turn providers into indirect calls, and remove inlining across packages. Their code could not be checked for effects. The case that needs a native binary uses a narrow interface instead: `c-library`.

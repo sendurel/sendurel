@@ -37,15 +37,18 @@ def text(path):
 
 
 # an archive has no workspace.toml, so a package that
-# takes the version from there gets it written out
+# takes the version or the license from there gets it
+# written out
 def own_version(toml):
-    line = re.compile(r'^(version *= *)"workspace"$', re.M)
-    old = text(toml)
-    if line.search(old):
-        shared = re.search(r'^version *= *"(.+)"$', text("workspace.toml"), re.M)
-        if not shared:
-            sys.exit("stage: workspace.toml has no version for " + toml)
-        write(toml, line.sub(r'\g<1>"%s"' % shared[1], old))
+    for key in ("version", "license"):
+        line = re.compile(r'^(%s *= *)"workspace"$' % key, re.M)
+        old = text(toml)
+        if line.search(old):
+            shared = re.search(r'^%s *= *"(.+)"$' % key,
+                               text("workspace.toml"), re.M)
+            if not shared:
+                sys.exit("stage: workspace.toml has no %s for %s" % (key, toml))
+            write(toml, line.sub(r'\g<1>"%s"' % shared[1], old))
 
 
 packages = sorted(p for p in os.listdir("std")

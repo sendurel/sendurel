@@ -1,0 +1,293 @@
+// compiler/build/src/build/listed.sndl
+// The list of packages inside a program: each
+// package with a module in it, and each native
+// package whose library it links, with its version,
+// the hash that the lockfile pins, and what the
+// lines of the program's manifest allow and grant
+// it. The packages of the standard library and the
+// runtime are not listed one by one: `tool` gives
+// their version. The text is `ProgramList` of
+// sndl.manifest, and the linker puts it into a
+// section of the program.
+//
+// Nothing of the machine or of the day is in it: no
+// path and no time. So the same source gives the
+// same bytes.
+
+import std/fs
+import std/fs { Fs, path }
+import sndl/check
+import sndl/check { Db }
+import sndl/link
+import sndl/manifest
+import sndl/manifest { Licenses, Listed, Locked, Manifest, ProgramList }
+
+/// A package of a program, with its folder: one
+/// with a module in it, or a native package, which
+/// has a way to link.
+/// - `license`: what its manifest says, "" for
+///   nothing;
+/// - `own`: the package of the program itself.
+pub data InProgram = (
+  name: Str,
+  root: Str,
+  link: Option<Str> = None,
+  license: Str = "",
+  own: Bool = false,
+)
+
+/// Whether a package is listed by itself: one
+/// of the standard library and the runtime are not.
+pub fn isListed(name: Str): Bool =
+  name != "" and not name.startsWith("std/") and name != "sndl/runtime"
+
+// The license that the manifest in a folder says,
+// or "". A member of a workspace may take that of
+// the workspace.
+fn licenseAt(root: Str): Str needs Fs =
+  let b = fs.readBytes(path(root + "/package.toml")) on io(e) => return ""
+  let text = b.decode orelse return ""
+  let m = manifest.parse(text) on bad(e) => return ""
+  let l = m.package.about.license.get orelse return ""
+  if l != "workspace" then return l.trim
+  let here = slashed("{workDir()}").absoluteOf(root)
+  let space = workspaceOf(here) on bad(t) => return ""
+  match space
+    Some((_, w, _)) => (w.license.get orelse "").trim
+    None => ""
+
+// The packages that the package of the program
+// reaches through `[dependencies]`: those of the
+// lockfile by what it says they use.
+fn reached(o: Options, own: Manifest): Set<Str> =
+  var seen: Set<Str> = Set([])
+  var todo = own.dependencies.keys + own.includeDependencies.keys
+  while not todo.isEmpty
+    let n = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    if seen.has(n) then continue
+    seen .= add(n)
+    match lockedOf(o, n)
+      Some(l) => todo = todo + l.uses
+      None => ()
+  seen
+
+// Every package of the checked program, those of the
+// standard library too, sorted by name. What only
+// the files of `o.more` use, the tests beside a
+// package, is not in the program.
+fn packagesOf(o: Options, db: Db, clibs: CLibs): List<InProgram>
+    needs Fs =
+  var out: List<InProgram> = []
+  var seen: Set<Str> = Set([])
+  let own = manifestOf(o.input)
+  let narrow: Option<Set<Str>> = match own
+    Some(m) => if o.more.isEmpty then None else Some(reached(o, m))
+    None => None
+  for md in db.mods
+    if not md.found or md.files.isEmpty then continue
+    let mine = md.pkg == ""
+    let name = if not mine then md.pkg else match own
+      Some(m) => m.package.name
+      None => continue
+    if seen.has(name) then continue
+    if not mine and not name.startsWith("std/") then
+      match narrow
+        Some(r) =>
+          if not r.has(name) and lockedOf(o, name) is Some(_) then continue
+        None => ()
+    // a module may hold a text that is no file
+    let files = md.files.map(fi => onDisk(o.std, db.files[fi].path))
+      .filter(f => exists(path(f)))
+    if files.isEmpty then continue
+    let root = packageRoot(files[0]) orelse continue
+    seen .= add(name)
+    out .= push(InProgram(name, root, None, licenseAt(root), mine))
+  // the runtime is in every program
+  if o.runtime != "" and not seen.has("sndl/runtime") then
+    let root = packageRoot(o.runtime + "/src") orelse ""
+    if root != "" then
+      seen .= add("sndl/runtime")
+      out .= push(InProgram("sndl/runtime", root, None, licenseAt(root)))
+  for (name, way) in clibs.ways
+    if seen.has(name) then continue
+    seen .= add(name)
+    let dir = o.packages.get(name) orelse
+      (if name.startsWith("ext/") then carried(o, name) else "")
+    out .= push(InProgram(name, dir, Some(way),
+      if dir == "" then "" else licenseAt(dir)))
+  out.sortBy(p => p.name)
+
+// What the lockfile says of a package, or None.
+fn lockedOf(o: Options, name: Str): Option<Locked> =
+  for l in o.locked
+    if l.name == name then return Some(l)
+  None
+
+fn listOf(o: Options, db: Db, ps: List<InProgram>): ProgramList
+    needs Fs =
+  var effects = check.programEffects(db)
+  var grants = check.programGrants(db)
+  var packages: List<Listed> = []
+  for p in ps
+    if not isListed(p.name) then continue
+    let l = lockedOf(o, p.name)
+    let allowed = match l
+      Some(x) => x.effects
+      None => []
+    let granted = match l
+      Some(x) => x.grants
+      None => []
+    let hash = match l
+      Some(x) => x.hash
+      None => None
+    packages .= push(Listed(p.name,
+      if p.root == "" then "" else versionAt(p.root), hash,
+      granted.sort, allowed.sort, p.link))
+    effects = joined(effects, allowed)
+    grants = joined(grants, granted)
+  ProgramList(o.tool, o.target.name, effects.sort, grants.sort, packages)
+
+/// The list of a checked program.
+pub fn programList(o: Options, db: Db, clibs: CLibs): ProgramList
+    needs Fs =
+  listOf(o, db, packagesOf(o, db, clibs))
+
+/// The same as the text that the program holds.
+pub fn programListText(o: Options, db: Db, clibs: CLibs): Str
+    needs Fs =
+  manifest.writeList(programList(o, db, clibs))
+
+// What the options say of the list, for the key of
+// an index: the text of the list is made from the
+// lines of every manifest of the workspace, and an
+// index holds only the files that the program read.
+fn listKey(o: Options): Str =
+  o.tool + o.locked.map(l => "\n{l.name} {l.version} "
+    + (l.hash.get orelse "") + " " + l.effects.join(",") + " "
+    + l.grants.join(",")).join("")
+
+// ---- the allowed licenses ----
+
+/// What `sndl audit` says of a project: the list
+/// that a build would put into the program, the
+/// license of each package of it, and the packages
+/// that a line of `[licenses]` lets through.
+pub data Audit = (
+  list: ProgramList,
+  licenses: Map<Str, Str>,
+  checked: List<Str>,
+  packages: List<InProgram>,
+  // the messages about C libraries, which stop a
+  // build
+  faults: List<Str> = [],
+)
+
+/// The audit of a checked program.
+pub fn auditOf(o: Options, db: Db): Audit needs Fs =
+  auditWith(o, db, foreignOf(db, o))
+
+fn auditWith(o: Options, db: Db, clibs: CLibs): Audit needs Fs =
+  let ps = packagesOf(o, db, clibs)
+  var licenses: Map<Str, Str> = [:]
+  for p in ps
+    if isListed(p.name) then licenses = licenses with [p.name: p.license]
+  let checked = match sectionOf(o)
+    Some(l) => l.checked.filter(n => ps.any(p => p.name == n))
+    None => []
+  Audit(listOf(o, db, ps), licenses, checked, ps, clibs.errors)
+
+/// The text of an audit: the list as a program
+/// holds it, and with each package its `license`,
+/// and `checked = true` where a line of `[licenses]`
+/// lets it through.
+pub fn auditText(a: Audit): Str =
+  var out = manifest.listHead(a.list)
+  for l in a.list.packages.sortBy(p => p.name)
+    var more: List<Str> = []
+    let license = a.licenses.get(l.name) orelse ""
+    if license != "" then more .= push(manifest.listLine("license", license))
+    if a.checked.has(l.name) then more .= push("checked = true")
+    out = out + manifest.listedLines(l, more)
+  out.map(x => x + "\n").join("")
+
+// `[licenses]` of the manifest of the program.
+fn sectionOf(o: Options): Option<Licenses> needs Fs =
+  let m = manifestOf(o.input).get orelse return None
+  m.licenses
+
+/// The messages for the packages of a checked
+/// program whose license `[licenses]` of its manifest
+/// does not allow; none when the manifest has no
+/// such section. The package of the program itself
+/// is not asked. The packages of the standard
+/// library with one license give one message.
+pub fn licenseStops(o: Options, db: Db, clibs: CLibs): List<Str>
+    needs Fs =
+  let l = sectionOf(o).get orelse return []
+  let toml = check.manifestFileOf(o.input)
+  var out: List<Str> = []
+  // the standard library, by license
+  var std: Map<Str, List<Str>> = [:]
+  for p in packagesOf(o, db, clibs)
+    if p.own or l.checked.has(p.name) then continue
+    if p.name.startsWith("std/") or p.name == "sndl/runtime" then
+      std = std with [p.license: (std.get(p.license) orelse []).push(p.name)]
+      continue
+    match stopOf(l, "the package `{p.name}`", p.license)
+      Some(t) => out .= push("{toml}: {t}, or write the line "
+        + "`\"{p.name}\" = \"checked\"` under [licenses] once you looked at it")
+      None => ()
+  for license in std.keys.sort
+    let names = std.get(license) orelse []
+    let who = "the toolchain (`{names[0]}`"
+      + (if names.size > 1 then " and {names.size - 1} more" else "") + ")"
+    match stopOf(l, who, license)
+      Some(t) => out .= push("{toml}: {t}")
+      None => ()
+  out
+
+/// The same for a program that was only checked:
+/// its C libraries are looked for here.
+pub fn licenseMessages(o: Options, db: Db): List<Str> needs Fs =
+  if sectionOf(o) == None then return []
+  licenseStops(o, db, foreignOf(db, o))
+
+// Why a license stops a build, with what to write,
+// or None when it passes.
+fn stopOf(l: Licenses, who: Str, license: Str): Option<Str> =
+  if license == "" then
+    return Some("{who} has no `license` in its manifest, and [licenses] "
+      + "allows only what it lists; ask its author for one")
+  match manifest.licenseVerdict(license, l.allow)
+    Allowed => None
+    Unreadable => Some("{who} has the license `{oneLine(license)}`, which "
+      + "is no SPDX expression, so [licenses] cannot tell whether it is "
+      + "allowed; ask its author to repair it")
+    Outside(missing) =>
+      let names = missing.map(m => "\"{m}\"").join(", ")
+      let either = licenseWordsHave(license, "or")
+      Some("{who} has the license `{oneLine(license)}`, and `allow` of "
+        + "[licenses] has not {names}; add "
+        + (if either then "what one side of its `OR` needs"
+          else if missing.size > 1 then "them" else "it")
+        + " to `allow`")
+
+fn licenseWordsHave(license: Str, word: Str): Bool =
+  oneLine(license).lower.replace("(", " ").replace(")", " ").split(" ")
+    .has(word)
+
+fn oneLine(t: Str): Str =
+  t.replace("\r", " ").split("\n").map(l => l.trim).filter(l => l != "")
+    .join(" ")
+
+/// The list that a built program holds, as its text.
+///
+/// @exit(none) The program has none: an older tool
+///   made it, or another linker.
+/// @exit(bad) The bytes are no program of Linux,
+///   Windows or macOS.
+pub fn packagesIn(program: Bytes): Str | none | bad: Str =
+  link.packagesIn(program)
+    on none => exit none
+    on bad(why) => exit bad(why)

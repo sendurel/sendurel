@@ -53,6 +53,8 @@ sndl help
 - `build` writes the program to `out/bin/<name>`, where the name is the last part of the package's name, or the file's name.
 - `build` builds for release, and `run` and `test` for debug. `--release` and `--debug` name the mode on each; both together are refused. A debug program is in `out/debug/<name>`, from `run` and from `build --debug`. [Builds and targets](../docs/toolchain/06-builds-and-targets.md), "Debug and release", has what a mode is.
 - `build` also writes `<program>.notices.txt` beside the program: the texts that the code of others in it asks for. They are musl's for a program with static musl, and the `NOTICE` of each package with a module in the program, by name and version. The file goes with each copy of the program that is given away. It is removed when a program no longer owes a notice, and the runner of `sndl test` has none. [Packages](../docs/toolchain/03-packages.md) has the rule.
+- `build` writes `<program>.spdx.json`, the bill of materials, beside a release program when the manifest says `spdx = true` under `[build]`.
+- `audit` prints the list of packages inside a built program, or, for a package or a program file, the list that a build would make, with the licenses. `audit --spdx` writes the bill of materials. [Packages](../docs/toolchain/03-packages.md), "What a program says of itself", has the rules.
 - `run` builds and runs the program with the arguments after `--`, on the tool's own streams, so its output shows as it runs. With `--copies` the program lists at its end the lines that copied most; [Tooling](../docs/toolchain/02-tooling.md) has the rule.
 - A program can be one file with no `fn main`. `sndl count.sndl a` is `sndl run count.sndl a`: the words after such a file are the program's, and `run` keeps the program in the cache. `add --file` writes into the `//:` lines at its top, and `new --from` makes a package of it. [Program files](../docs/toolchain/08-program-files.md) has the rules, and `src/cli/programs.sndl` the code.
 - `eval` runs without building, on the interpreter of the Sequent form: the `main` of an input, or with `-e` an expression, whose value it prints. The expression sees what every file sees with no import. It takes no `--target` and ends with `main`'s exit code, or 101 for a bug. It builds nothing; the cache keeps only the core library ready for the next run, and `--times` prints how long each part of the start took.
@@ -142,6 +144,8 @@ cd sendurel-0.1.0
 `cli/scripts/check-ready.sh` checks the ready-built files: that they are used on every target and after the toolchain has moved, that nothing stale or damaged is, and that the program always has the same bytes.
 
 `cli/scripts/check-notices.sh` checks the notices beside a program: on each kind of target, from the cache, and after a package gains, changes or loses its `NOTICE`.
+
+`cli/scripts/check-audit.sh` checks what a program says of itself: the list of packages in programs for Linux, Windows and macOS, after `strip` and from the cache, the builds that `[licenses]` refuses, and the bill of materials, which pyspdxtools validates when it is installed.
 
 `cli/scripts/check-eval.sh` checks `sndl eval` on small programs.
 

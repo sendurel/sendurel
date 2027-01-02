@@ -302,6 +302,12 @@ Every program has relro, binds its names at start (`-z now`), and has no executa
 - The symbols of the objects are in the program's table, for a debugger and for the text of a crash.
 - For lld, an ELF object is written as one of Mach-O before the link (`machoobj.sndl`). An object of Mach-O has at most 255 sections, so when there are more, those of one kind are joined. lld signs the program.
 
+## The list of packages
+
+`Job.packages` is a text that the program holds in a section of its own: `.sndl.packages` in an ELF file, `.sndlpkg` in a PE file and `__TEXT,__sndl_packages` in a Mach-O file. The section is read-only and loaded with the program, so a tool that strips a program leaves it. An empty text makes no section. A link with lld writes none.
+
+`packagesIn(bytes)` reads the text back from a program of any of the three, with `none` for a program that has no such section (`packages.sndl`).
+
 ## Checks
 
 `compiler/link/scripts/check-own.sh`, from the root, checks the own linker. It links the machine tool with glibc and with musl and has each build a program again. It links each native case of `compiler/machine` both ways and runs it beside the one gcc linked. It reads the marks of the four Linux modes with `readelf`, and wants a write to relro to fault. It compares each program with lld's: the kind of file, the segments and their flags, the libraries, the imported names and versions. `verify-relocations.py` works each relocation out again from the objects and the map. For Windows it links each case and the tool, from objects written as COFF, `verify-pe.py` checks each relocation and import of the program against the objects, and the marks, the stack and the imports must be those of lld's program. With `--run`, in WSL on Windows, it runs the Windows programs too.

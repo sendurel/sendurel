@@ -13,7 +13,7 @@ The compiler, formatter, test runner and package manager share one front end, an
 | Source | `fmt`, `fix`, `doc` | Format; apply automated migrations; build documentation |
 | Inspect | `api`, `explain`, `imports`, `expand` | Print or compare the exported surface; show why a function needs an effect or has an exit; show a file's effective imports; show generated code |
 | Dependencies | `add`, `remove`, `update`, `tree`, `why`, `vendor` | Change and resolve dependencies; show the graph; show the path to one package; copy dependencies into the repository |
-| Trust | `audit`, `approve` | List grants and effects across the tree with known advisories; approve a new grant into the lockfile |
+| Trust | `audit`, `approve` | Print the packages of a program with their effects, grants and licenses, or its bill of materials; approve a new grant into the lockfile |
 | Publishing | `pack`, `publish` | Write the archive of a package; publish a release |
 | Registry | `search`, `yank` | Find packages; hide a bad release |
 | Toolchain | `toolchain`, `targets`, `config` | Install and pin a toolchain version; add targets; select a distribution; show and change the tool's settings |
@@ -22,7 +22,7 @@ The compiler, formatter, test runner and package manager share one front end, an
 
 **A program of one file.** `run`, `build`, `check`, `eval`, `test` and `fmt` take a file, and `sndl count.sndl` is `sndl run count.sndl`. [Program files](08-program-files.md) has its manifest and its commands.
 
-These commands are there: `new`, `init`, `check`, `build`, `run`, `clean`, `eval`, `test`, `fmt`, `doc`, `add`, `pack`, `config`, `lsp`, `version` and `help`. The others are planned, and [the roadmap](../roadmap.md) says in short what each version brings.
+These commands are there: `new`, `init`, `check`, `build`, `run`, `clean`, `eval`, `test`, `fmt`, `doc`, `add`, `pack`, `audit`, `config`, `lsp`, `version` and `help`. The others are planned, and [the roadmap](../roadmap.md) says in short what each version brings.
 
 **The language server** is the same program, started as `sndl lsp`. The editor and the compiler therefore share one front end and cannot disagree. [Editors](11-editors.md) says what it does and how an editor is set up for it. An editor extension is a thin launcher for it and is distributed separately. None is there yet.
 
@@ -237,7 +237,7 @@ out/
   received/
 ```
 
-- `out/bin/` holds the programs built for release, and `out/debug/` those built for debug. Beside a program is only `<name>.notices.txt`, the license texts it owes.
+- `out/bin/` holds the programs built for release, and `out/debug/` those built for debug. Beside a program are only `<name>.notices.txt`, the license texts it owes, and `<name>.spdx.json`, its bill of materials, when the manifest asks for it.
 - A build writes a program into a file beside its place, `<name>.sndl-<number>.new` with the number of the process, and then gives it its name. So a program of the last build that still runs does not stop the build. It goes on as it was. On Windows the running one is moved to `<name>.sndl-old` first, and a later build removes it. When the output is a symbolic link, the program is written where the link leads, and the link stays. An output that is there and is no plain file, such as `/dev/null`, is written into as it is.
 - `out/test/` holds the runners `sndl test` builds, and `out/received/` the results that differ from `baselines/`.
 - Lowering happens in memory. Nothing intermediate is written.
@@ -340,6 +340,35 @@ pack: uses the effect Fs
 - The same files give the same bytes, on every system.
 - It does not run the tests.
 - [Packages](03-packages.md), "Published form", has what the archive holds and what is refused.
+
+**What a program says of itself**
+
+```
+$ sndl audit out/bin/billing
+format = 1
+tool = "0.2.0"
+target = "linux-x64-musl"
+effects = ["Console", "Net"]
+grants = []
+
+[[package]]
+name = "acme/billing"
+version = "0.3.0"
+
+[[package]]
+name = "acme/http"
+version = "2.1.0"
+hash = "blake3:97ec0992[...]"
+effects = ["Net"]
+```
+
+`sndl audit <program>` prints the list of packages that a built program holds. It reads a program for Linux, Windows or macOS, on any of them, and runs nothing. A control character in the list of a program is printed as `\u{1b}`, so a program of someone else writes nothing over the terminal.
+
+- `sndl audit`, with a package's folder or a program file, prints the same list for the program that a build would make. Each package has its `license` there, and `checked = true` when a line of `[licenses]` lets it through.
+- `--target` names the target, as for `build`.
+- `sndl audit --spdx` writes the bill of materials of the project to standard output, or to the file after `-o`.
+- It looks up no known vulnerability. A scanner that reads SPDX does that.
+- [Packages](03-packages.md), "What a program says of itself", has the list, the bill of materials and the allowed licenses.
 
 **What `publish` checks.** The command is planned.
 

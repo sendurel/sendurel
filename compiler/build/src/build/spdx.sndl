@@ -1,0 +1,307 @@
+// compiler/build/src/build/spdx.sndl
+// The bill of materials of a program, as an SPDX
+// 2.3 document in JSON: the packages of the program
+// with their versions, hashes and licenses, and the
+// native libraries with the way they are linked. It
+// comes from the lockfile and the manifests.
+//
+// The text is the same for the same packages and the
+// same second: the keys are in one order, and the
+// name of the document ends with a hash of what the
+// document says.
+
+import std/crypto
+import std/encoding.text { hex }
+import std/fs
+import std/fs { Fs, path }
+import std/os { Env }
+import sndl/link
+import sndl/manifest
+import sndl/manifest { Locked }
+
+// One package of the document.
+data Part = (
+  id: Str,
+  name: Str,
+  version: Str,
+  license: Str,
+  from: Str,
+  hash: Str,
+  purpose: Str,
+  // how the program has it: "" for a package of
+  // Sendurel, or `static`, `shared`, `system`
+  way: Str,
+)
+
+/// The document for an audited program.
+/// - `created`: the second it is made at, in
+///   seconds since 1970.
+pub fn spdxText(o: Options, a: Audit, created: Int): Str
+    needs Fs, Env =
+  let home = parentOf(o.std)
+  var parts: List<Part> = []
+  var ownAt = -1
+  for p in a.packages
+    let l = lockedOf(o, p.name)
+    let hash = match l
+      Some(x) => match x.origin
+        Archive(_) => blake3Of(x.hash.get orelse "")
+        _ => ""
+      None => ""
+    let from = match l
+      Some(x) => locationOf(x)
+      None => ""
+    if p.own then ownAt = parts.size
+    parts .= push(Part(idOf(parts.size, p.name), p.name,
+      if p.root == "" then "" else versionAt(p.root), p.license, from, hash,
+      if p.own then "APPLICATION" else "LIBRARY", p.link.get orelse ""))
+  let t = o.target
+  if t.os == "Linux" and t.libc == link.Musl and not t.system then
+    let (_, version) = link.muslNotice(t.arch.lower, home)
+    parts .= push(Part(idOf(parts.size, "musl"), "musl", version, "MIT",
+      "https://musl.libc.org/", "", "LIBRARY", "static"))
+  // a program of one file is in no package
+  if ownAt < 0 then
+    ownAt = parts.size
+    parts .= push(Part(idOf(parts.size, "program"), stemOf(o.input), "", "",
+      "", "", "APPLICATION", ""))
+  let own = parts[ownAt]
+  let name = own.name + (if own.version == "" then "" else "-" + own.version)
+  var rels = [relation("SPDXRef-DOCUMENT", "DESCRIBES", own.id)]
+  // the packages that the program's own manifest names
+  let direct = match manifestOf(o.input)
+    Some(m) => m.dependencies.keys
+    None => []
+  for (i, p) in parts.indexed
+    if i == ownAt then continue
+    let kind = if p.way == "static" then "STATIC_LINK"
+      else if p.way != "" then "DYNAMIC_LINK" else "DEPENDS_ON"
+    var users = usersOf(o, parts, p.name)
+    if users.isEmpty or direct.has(p.name) then users = [own.id] + users
+    for user in users
+      rels .= push(relation(user, kind, p.id))
+  let body = parts.map(p => partText(p)).join(",\n")
+  // a license name of the project's own is no name
+  // of the SPDX list: the document must describe it
+  var refs: List<Str> = []
+  for p in parts
+    for r in ownLicenses(p)
+      if not refs.has(r) then refs .= push(r)
+  var extracted: List<Str> = []
+  if not refs.isEmpty then
+    extracted = [
+      "  \"hasExtractedLicensingInfos\": [",
+      refs.sort.map(r => extractedText(r, parts)).join(",\n"),
+      "  ],",
+    ]
+  let seal = hex(crypto.blake3((body + "\n{created}\n" + o.tool).bytes))
+  let lines = [
+    "\{",
+    field(1, "spdxVersion", "SPDX-2.3") + ",",
+    field(1, "dataLicense", "CC0-1.0") + ",",
+    field(1, "SPDXID", "SPDXRef-DOCUMENT") + ",",
+    field(1, "name", name) + ",",
+    field(1, "documentNamespace", "https://spdx.org/spdxdocs/"
+      + idText(name) + "-" + seal[0..32]) + ",",
+    "  \"creationInfo\": \{",
+    field(2, "created", isoSecond(created)) + ",",
+    "    \"creators\": [" + quoted("Tool: sndl-" + o.tool) + "]",
+    "  },",
+    "  \"packages\": [",
+    body,
+    "  ],",
+  ] + extracted + [
+    "  \"relationships\": [",
+    rels.join(",\n"),
+    "  ]",
+    "}",
+  ]
+  lines.map(l => l + "\n").join("")
+
+// The packages of the lockfile that use `name`
+// and are parts; none when only the program does.
+fn usersOf(o: Options, parts: List<Part>, name: Str): List<Str> =
+  var out: List<Str> = []
+  for l in o.locked
+    if not l.uses.has(name) then continue
+    for p in parts
+      if p.name == l.name and p.purpose != "APPLICATION"
+          and not out.has(p.id) then
+        out .= push(p.id)
+  out
+
+// Whether a license is an expression that the
+// document can hold.
+fn readable(license: Str): Bool =
+  license != ""
+    and manifest.licenseVerdict(license, []) != manifest.Unreadable
+
+// The license names of a part that start with
+// `LicenseRef-`.
+fn ownLicenses(p: Part): List<Str> =
+  if not readable(p.license) then return []
+  var out: List<Str> = []
+  for w in oneLine(p.license).replace("(", " ").replace(")", " ").split(" ")
+    if w.startsWith("LicenseRef-") and not out.has(w) then out .= push(w)
+  out
+
+// What the document says of a license name of the
+// project's own: the packages that name it.
+fn extractedText(ref: Str, parts: List<Part>): Str =
+  let users = parts.filter(p => ownLicenses(p).has(ref)).map(p => p.name)
+  "    \{\n" + field(3, "licenseId", ref) + ",\n"
+    + field(3, "name", ref["LicenseRef-".byteSize..]) + ",\n"
+    + field(3, "extractedText", "The text of this license is in the "
+      + "package that names it: " + users.join(", ") + ".") + "\n    }"
+
+fn partText(p: Part): Str =
+  var lines = [
+    field(3, "SPDXID", p.id),
+    field(3, "name", p.name),
+  ]
+  if p.version != "" then lines .= push(field(3, "versionInfo", p.version))
+  lines .= push(field(3, "downloadLocation",
+    if p.from == "" then "NOASSERTION" else p.from))
+  lines .= push("      \"filesAnalyzed\": false")
+  if p.hash != "" then
+    lines .= push("      \"checksums\": [\{\"algorithm\": \"BLAKE3\", "
+      + "\"checksumValue\": " + quoted(p.hash) + "}]")
+  // a license that is no expression is said in words
+  let known = readable(p.license)
+  lines .= push(field(3, "licenseConcluded", "NOASSERTION"))
+  lines .= push(field(3, "licenseDeclared",
+    if known then oneLine(p.license) else "NOASSERTION"))
+  if p.license != "" and not known then
+    lines .= push(field(3, "licenseComments",
+      "The manifest says: " + oneLine(p.license)))
+  lines .= push(field(3, "copyrightText", "NOASSERTION"))
+  lines .= push(field(3, "primaryPackagePurpose", p.purpose))
+  "    \{\n" + lines.join(",\n") + "\n    }"
+
+fn relation(a: Str, kind: Str, b: Str): Str =
+  "    \{" + quoted("spdxElementId") + ": " + quoted(a) + ", "
+    + quoted("relationshipType") + ": " + quoted(kind) + ", "
+    + quoted("relatedSpdxElement") + ": " + quoted(b) + "}"
+
+// Where a package of the lockfile comes from, as
+// SPDX writes it, or "": an address of the web or
+// of a git server. The name and the password in an
+// address are left out, and so is what follows a
+// `?`: the document is given away.
+fn locationOf(l: Locked): Str =
+  match l.origin
+    Repo(url, commit, _) =>
+      let at = publicAddress(url, true)
+      if at == "" then "" else "git+" + at + "@" + commit
+    Archive(url) => publicAddress(url, false)
+    _ => ""
+
+// An address without its user part and its query,
+// or "" for one of this machine. `user@host:path`
+// of git is written `ssh://host/path`.
+fn publicAddress(url: Str, git: Bool): Str =
+  let cut = url.split("?")[0].split("#")[0]
+  let schemes = if git then ["https://", "http://", "ssh://", "git://"]
+    else ["https://", "http://"]
+  for s in schemes
+    if not cut.startsWith(s) then continue
+    let rest = cut[s.byteSize..]
+    let host = rest.split("/")[0]
+    let users = host.split("@")
+    let bare = users[users.size - 1]
+    if bare == "" then return ""
+    return s + bare + rest[host.byteSize..]
+  if not git or cut.contains("://") or cut.startsWith("/")
+      or cut.startsWith(".") then
+    return ""
+  // user@host:path
+  let sides = cut.split("@")
+  if sides.size != 2 then return ""
+  let parts = sides[1].split(":")
+  if parts.size != 2 or parts[0] == "" or parts[0].contains("/") then
+    return ""
+  "ssh://" + parts[0] + "/" + parts[1]
+
+// The digits of a hash `blake3:` and 64 digits.
+fn blake3Of(hash: Str): Str =
+  if hash.startsWith("blake3:") and hash.byteSize == 71 then hash[7..] else ""
+
+// An id: letters, digits, `.` and `-`.
+fn idText(name: Str): Str =
+  name.chars.map(c => if asciiLetter(c) or c.isDigit or c == '.' then "{c}"
+    else "-").join("")
+
+fn idOf(n: Int, name: Str): Str = "SPDXRef-Package-{n + 1}-" + idText(name)
+
+// The name of a file without its folder and
+// ending.
+fn stemOf(file: Str): Str =
+  let last = file.split("/").filter(p => p != "" and p != ".")
+  if last.isEmpty then return "program"
+  let n = last[last.size - 1]
+  if n.endsWith(".sndl") then n[0..n.byteSize - 5] else n
+
+fn field(depth: Int, key: Str, value: Str): Str =
+  "  ".repeat(depth) + quoted(key) + ": " + quoted(value)
+
+// A text as JSON writes it.
+fn quoted(s: Str): Str =
+  var out = "\""
+  for c in s.chars
+    let n = c.code.toInt
+    if c == '"' then out = out + "\\\""
+    else if c == '\\' then out = out + "\\\\"
+    else if c == '\n' then out = out + "\\n"
+    else if c == '\t' then out = out + "\\t"
+    else if c == '\r' then out = out + "\\r"
+    else if n < 32 then out = out + "\\u00" + hex(Bytes([n.toU8]))
+    else out = out + "{c}"
+  out + "\""
+
+fn two(n: Int): Str = if n < 10 then "0{n}" else "{n}"
+
+/// A second since 1970 as `2027-01-02T03:04:05Z`.
+pub fn isoSecond(unix: Int): Str =
+  let days = unix / 86400
+  let rest = unix % 86400
+  // the day as a date of the calendar
+  let z = days + 719468
+  let era = z / 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = if mp < 10 then mp + 3 else mp - 9
+  let y = yoe + era * 400 + (if m <= 2 then 1 else 0)
+  "{y}-{two(m)}-{two(d)}T{two(rest / 3600)}:{two(rest % 3600 / 60)}:"
+    + "{two(rest % 60)}Z"
+
+fn asciiLetter(c: Char): Bool =
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+
+/// The second that a bill of materials is made at:
+/// `SOURCE_DATE_EPOCH` when the environment has it,
+/// so that a build gives the same file again.
+pub fn spdxSecond(): Int needs Env, Clock =
+  let now = Clock.now().unixMs / 1000
+  let t = env("SOURCE_DATE_EPOCH") on none => return now
+  t.trim.parseInt orelse now
+
+// Whether the manifest of the program asks for the
+// bill of materials beside it: `spdx = true` under
+// `[build]`.
+fn wantsSpdx(o: Options): Bool needs Fs =
+  let m = manifestOf(o.input).get orelse return false
+  manifest.buildFor(m, o.target.os.lower, o.target.arch.lower).spdx
+    == Some(true)
+
+// The report of a build after the bill of materials
+// is written beside the program; "" writes none.
+fn withSpdx(o: Options, rep: Report, text: Str): Report
+    | bad: Failure needs Fs =
+  if text == "" then return rep
+  let file = o.output + ".spdx.json"
+  fs.writeText(path(file), text)
+    on io(e) => exit bad(Failure([], "{file}: the file cannot be written"))
+  rep with (spdx: file)

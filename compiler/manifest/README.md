@@ -100,6 +100,12 @@ pub fn parseSize(text: Str): Int
 - `buildFor` gives what a manifest says for a target, as `buildFor(m, "linux", "arm64")`. Each key comes from the longest name that has it: `linux-arm64`, then `linux`, then `[build]`. A key that no section has is `None`.
 - `parseSize` reads a size, as `"2 GB"`, `"500MiB"` or a bare number of bytes. The units are `KB`, `MB` and `GB` in thousands, and `KiB`, `MiB` and `GiB` in 1024s.
 
+## Licenses and the list of a program
+
+`Manifest.licenses` is the section `[licenses]`: the allowed licenses and the packages that pass. `licenseVerdict(expression, allow)` says whether an SPDX expression passes a list: `Allowed`, `Outside` with the licenses that are missing, or `Unreadable` (`licenses.sndl`).
+
+`ProgramList` is the list of packages that a program holds, and `Listed` one package of it. `writeList` gives its text, with the packages in the order of their names, and `parseList` reads one (`list.sndl`).
+
 ## workspace.toml
 
 ```

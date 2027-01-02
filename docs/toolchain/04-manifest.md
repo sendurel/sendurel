@@ -51,6 +51,7 @@ exports = [
 [library]           what a library brings
 [library.TARGET]    the same, for a target
 [publish]           what the archive holds
+[licenses]          the licenses allowed
 ```
 
 Only `[package]` is required. A section with no keys is the same as no section.
@@ -560,6 +561,7 @@ signReturns = false
 | `shadowStack` | `true`, `false` | Whether the program asks the system for a shadow stack |
 | `symbols` | `true`, `false` | Whether the program's file holds the names of its functions and the data for a debugger |
 | `maxStack` | a size, as `"256 MB"` | How much the stack may hold |
+| `spdx` | `true`, `false` | Whether a release build writes the bill of materials beside the program |
 
 `self-contained` is the default. Builds and targets, "Executables and the system interface", has what each means.
 
@@ -575,6 +577,8 @@ signReturns = false
 **`maxStack`** is how much all segments of the stack may hold together, 1 GiB when absent. Past it is the bug "the stack is full". It bounds the stacks that run, and those of tasks and generators that wait. A kept continuation that waits is memory of the program, as an object is: when many wait, the oldest are put away, and they do not count. It is a text: a whole number and a unit, `KB`, `MB` and `GB` in thousands, or `KiB`, `MiB` and `GiB` in 1024s. The least is `"1 MB"`.
 
 - The variable `SNDL_STACK_MB`, in megabytes, wins over the manifest when the program runs, since who runs a program knows the machine.
+
+**`spdx`** is `false` when absent. With `true` a release build writes `<program>.spdx.json` beside each program: the document of `sndl audit --spdx`. [Packages](03-packages.md), "What a program says of itself", has what it holds.
 
 **Where a key stands.** A key under a target where it would do nothing is an error, since such a line misleads: `signReturns` under a name that is only x64 or macOS, and `shadowStack` under one that is only ARM64 or macOS. `[build]` may hold any of them; it says something only for the targets that have the thing.
 
@@ -708,6 +712,26 @@ Two more keys stand in the manifest of an archive. `pack` writes them, and an au
 They tell a reader what to write into `allow` and `grant`. No build trusts them: the checker finds the uses in the code.
 
 [Packages](03-packages.md), "Published form", has the archive.
+
+## [licenses]
+
+The licenses that a package of the program may have. `sndl build` and `sndl check` stop at a package with another one.
+
+```
+[licenses]
+allow = ["MIT", "Apache-2.0"]
+"acme/yaml" = "checked"
+```
+
+| Key | Type | Says |
+| --- | --- | --- |
+| `allow` | list of texts | The allowed licenses, each an SPDX name, or a name with its exception as `A WITH X` |
+| a package's name | `"checked"` | The package passes, whatever its manifest says |
+
+- `allow` is required when the section is there.
+- Only the manifest of the program counts. The section in the manifest of a dependency does nothing.
+- A program file takes it in its `//:` lines.
+- [Packages](03-packages.md), "What a program says of itself", has how an expression is read and what the toolchain's own packages need.
 
 ## Files beside the manifest
 
