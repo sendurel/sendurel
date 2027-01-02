@@ -141,6 +141,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-907 | `inout_library_item.sndl` | An item of a library type as an in-out argument `f(!m[k])` for a type with givens of `Index` and `IndexStore`: the item is read, passed, and stored back, also when the call ends in a bug |
 | T-106 | `json_codec.sndl` | A record encoded to JSON and decoded again |
 | T-1247 | `key_path_through.sndl` | A key path through a list and a map, printed and joined |
+| T-3448 | `key_path_tuple.sndl` | A key path and a dot function over the items of a tuple |
 | T-105 | `key_paths.sndl` | A key path read, written and composed |
 | T-960 | `larger_of_pairs.sndl` | `larger` and `smaller` of a value of two words give both its words |
 | T-250 | `map_lookup.sndl` | `m[k]` against `m.get(k)`, and the bug on a key that is not there |
@@ -1247,6 +1248,7 @@ Each breaks one rule, which its text names.
 | T-1192 | `kept_resume_lends.sndl` | A handled block lends an object of outside, and its clause keeps `resume` |
 | T-1193 | `kept_resume_var.sndl` | A block reads a `var` of outside, and its clause keeps `resume` |
 | T-1194 | `key_path_join.sndl` | Two key paths whose types do not chain |
+| T-3449 | `key_path_tuple_item.sndl` | A dot function names an item that the tuple does not have |
 | T-1195 | `lambda_count.sndl` | A lambda with one parameter too many |
 | T-865 | `lambda_uses_lent.sndl` | A lambda of a call uses the object that the call is lent |
 | T-2715 | `law_in_out.sndl` | A law with an in-out parameter |

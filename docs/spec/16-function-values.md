@@ -48,7 +48,7 @@ data Price = | InCents(Int)
 let ps = prices.map(InCents)
 ```
 
-An expression that starts with a dot is a function of one argument. `.age >= 18` means `u => u.age >= 18`. A bare path such as `.name` is also a key path.
+An expression that starts with a dot is a function of one argument. `.age >= 18` means `u => u.age >= 18`. A bare path such as `.name` is also a key path. A position names an item of a tuple: `pairs.map(.1)`.
 
 **Blocks in braces.** Braces after a call pass a suspended block as the last argument. When it is the only argument, the parentheses are omitted. It goes past a parameter with a default, where a function after that one is still to be given: `times { 5 }` for `fn times(n: Int = 2, body: {Int})`.
 
