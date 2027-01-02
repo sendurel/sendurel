@@ -10,7 +10,7 @@ sndl doc --check [input]
 sndl doc <group/name>
 ```
 
-The input is a package's folder or a file, and the working folder by default. A folder with a `workspace.toml` and no package stands for its members.
+The input is a package's folder or a file, and the working folder by default. A folder with a `workspace.toml` and no package stands for its members. A folder with neither is refused.
 
 The command checks the declarations and no body. A public function writes its exits and its needs, so every part of a signature is known without the bodies. A dependency is read by its surface.
 
@@ -28,16 +28,17 @@ out/doc/
     shop.rates.html
     docs/guide.html
     search-index.js
+    .written
 ```
 
 - **The page of the package** is `index.html`. It has the description of the manifest, the text of `README.md`, the modules with the first sentence of each, the pages of `docs/` and the dependencies.
-- **A module has one page,** with the text of its `//!` comment and its public declarations. They stand by kind: types, effects, functions, values, givens, annotations, foreign functions, and the names it passes on with `pub import`. In a kind they are sorted by name.
+- **A module has one page,** named after it: `shop.rates.html`, and `_index.html` for a module named `index`. It comes with the text of its `//!` comment and its public declarations. They stand by kind: types, effects, functions, values, givens, annotations, foreign functions, and the names it passes on with `pub import`. In a kind they are sorted by name.
 - **A declaration** shows its signature as written, its text, its parameters, what it returns, its exits with the text of each `@exit`, its effects with the text of each `@needs`, and its examples. A documented field, case or operation has its own part below its type.
-- **A page of `docs/`** is each Markdown file under the package's `docs/` folder, at the same path.
+- **A page of `docs/`** is each Markdown file under the package's `docs/` folder, at the same path. A symbolic link there is not followed.
 
 The pages of every package stand under one `out/doc`, each under the name of its package. So a link from one package to another is the same wherever the two are built. The members of a workspace are written into the `out/doc` of the workspace.
 
-The folder of a package is removed and written anew by each run. The same source gives the same bytes: a page has no time and no name of the machine.
+`.written` lists the files that a run wrote for the package. The next run removes those and nothing else, so a page of a module that is gone goes too, and a file of another hand stays. The pages of a file alone stand under the name of the file. The same source gives the same bytes: a page has no time and no name of the machine.
 
 A page is read on a narrow screen and a wide one, in light and in dark colors, after the setting of the system. The headings are in order, every link has a text, and the search field has a label. The pages load no script, font or picture from another place.
 
@@ -58,7 +59,7 @@ pub fn total(o: Order): Money = ..
 - `[Order]` links to a declaration, `[Order.lines]` to a field, a case or an operation, and `[rates]` to a module.
 - A name of a dependency links into the pages of that package, which stand beside these once they are built.
 - Every type in a signature is a link too.
-- In `README.md` and in a page of `docs/`, a name in brackets is a link when it starts with a module of the package: `[shop.total]`. Links between the Markdown files lead to their pages.
+- In `README.md` and in a page of `docs/`, a name in brackets is a link when it starts with a module of the package: `[shop.total]`. A link to `README.md` or to a Markdown file under `docs/` leads to its page, and any other address stays as written. Each heading of these pages has an `id`, as `#the-end` for "The end", so a link can lead to it.
 
 A text of a comment or a page is Markdown. HTML in it is shown as text, and a link that would run a script is left out. A picture becomes a link to it.
 
@@ -147,6 +148,6 @@ $ sndl doc acme/yaml
 doc: out/doc/acme/yaml/index.html
 ```
 
-The pages are made from the source that the cache has for the package, and are written beside the package's own, so the links between the two work. A package of the standard library is named the same way, as `sndl doc std/json`.
+The pages are made from the source that the cache has for the package, and are written beside the package's own, so the links between the two work. A package of the standard library is named the same way, as `sndl doc std/json`, in any folder: its pages are written under `out/doc` of the working folder.
 
 An archive without source gives no pages: the command says so and ends with 1.
