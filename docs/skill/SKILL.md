@@ -215,6 +215,7 @@ A test file imports what it tests. A test of a library imports it by the package
 - The extended packages are the folders of `ext/`: cbor, collections, color, diff, emoji, glob, graphs, image, jsonschema, layout, libsqlite3, locale, markdown, math, msgpack, qr, sqlite3, svg, template, text, translate, tui, xlsx and zones. A program names one in `[dependencies]`, as `"ext/sqlite3" = "0.1"`. The database is `ext/sqlite3`, whose README has the `grant` and the `allow` of its line.
 - A dependency uses no effect of the machine unless its line allows it: `allow = ["Fs"]`. `docs/toolchain/04-manifest.md` has the rule.
 - Do not import a case alone. `NotFound` comes with `import std/io { IoError }`, and `open` with `import std/fs { Fs }`.
+- Do not write your own words for an `IoError`. `io.describe(e)` of `std/io` gives them, as `no such file or directory`.
 - Do not write `note "..."` after a call. It is a warning: its text is never shown.
 - Do not trust a long example from memory. Check it with `sndl check`.
 
