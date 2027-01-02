@@ -144,7 +144,7 @@ cd sendurel-0.1.0
 
 `cli/scripts/check-examples.sh` checks the examples of doc comments that `sndl test` runs.
 
-`cli/scripts/check-doc.sh` checks `sndl doc` on the package under `compiler/doc/data/shop`: the model and the pages against the kept texts of `compiler/doc/data/kept`, the same bytes from two runs, the links, `--check` with a broken link and a failing example, the pages of a dependency, and the script of the search, when node is there. `--accept` writes the kept texts anew.
+`cli/scripts/check-doc.sh` checks `sndl doc` on the package under `compiler/doc/data/shop`: the model and the pages against the kept texts of `compiler/doc/data/kept`, the same bytes from two runs, the links, `--check` with a broken link and a failing example, the pages of a dependency and of a package of the standard library, that a run removes only the pages of an earlier one, a folder that is no package, a module named `index`, and the script of the search, when node is there. `--accept` writes the kept texts anew.
 
 `cli/scripts/check-modes.sh` checks the debug and the release build: where each writes, what `build.debug` says, and the signs of a debug program.
 
