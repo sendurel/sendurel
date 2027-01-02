@@ -35,7 +35,7 @@ given Fs =
   .open(path) => ...
 ```
 
-A file marked `@file:when(...)` is compiled only for matching targets. It is the same `@when` annotation that tests use, applied to a whole file. Its condition compares `build.target.os` or `build.target.arch` with `==` or `!=`, and `and`, `or` and `not` join such comparisons. Another condition is a compile error. Both files belong to module `fs`, the module that declares the effect `Fs`, and each target gets exactly one `given Fs`.
+A file marked `@file:when(...)` is compiled only for matching targets. It is the same `@when` annotation that tests use, applied to a whole file, with a narrower condition: which files a module has depends on the target alone. Its condition compares `build.target.os` or `build.target.arch` with `==` or `!=`, and `and`, `or` and `not` join such comparisons. Another condition is a compile error. Both files belong to module `fs`, the module that declares the effect `Fs`, and each target gets exactly one `given Fs`.
 
 The example shows the form for an effect with a default provider. `Fs` itself has none: `main` is given `Env` and `Console` only, and installs `Fs` with `with`, as Packages says. The host's provider is the value `fs.hostFs`, marked `@builtin`, so the compiler supplies it for each target.
 
