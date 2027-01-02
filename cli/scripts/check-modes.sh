@@ -178,6 +178,13 @@ expect "build: a file named .old and one named .new stay" minemine \
   "$(cat out/bin/r.old out/bin/r.new 2>&1 | tr -d '\n')"
 expect "build: a link as the output stays a link" two \
   "$(test -L lnk && "$tmp/real/r" 2>&1)"
+# a place that is no plain file is written into
+mkfifo "$tmp/r/pipe"
+cat "$tmp/r/pipe" > "$tmp/r/piped" &
+"$S" build -o pipe > /dev/null 2>&1
+wait $!
+expect "build: a pipe as the output stays a pipe" 0 \
+  "$(test -p pipe && cmp -s piped out/bin/r; echo $?)"
 kill $running 2>/dev/null
 
 [ $bad = 0 ] && echo "check-modes: all passed"
