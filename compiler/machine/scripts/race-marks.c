@@ -14,7 +14,8 @@
 #include <valgrind/helgrind.h>
 #include <valgrind/valgrind.h>
 
-enum { BEFORE = 0x535101, AFTER = 0x535102, FORGET = 0x535103 };
+enum { BEFORE = 0x535101, AFTER = 0x535102, FORGET = 0x535103,
+  FRESH = 0x535104 };
 // the low half of the header of a cell with weak
 // references: kCell() and weakCase() of mem.sndl
 enum { CELL_WITH_WEAK = 6 * 4096 + 4094 };
@@ -45,6 +46,8 @@ int mprotect(void *a, size_t n, int prot) {
     ANNOTATE_HAPPENS_BEFORE_FORGET_ALL(a);
     return 0;
   }
+  // a word that only this thread has from here on
+  if (n == 0 && prot == FRESH) { VALGRIND_HG_ENABLE_CHECKING(a, 8); return 0; }
   long r = syscall(SYS_mprotect, a, n, prot);
   // helgrind looks away from pages that were
   // mapped with no access, as the region of small

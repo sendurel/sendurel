@@ -221,11 +221,17 @@ Under `threadPool` a started task stays on its thread, so a thread that started 
 
 A task that gets a message from another thread is made ready on its own thread.
 
-- Only a thread that sleeps is woken. One that is awake looks at its ready tasks before it sleeps.
-- The call of the system that wakes a thread comes after the lock of the schedulers is given back, so no other thread waits for it.
+- Each channel has a lock of its own, which is taken only when the channel is shared between threads. Messages over different channels don't wait for each other.
+- A `select` takes the locks of all its channels, in the order of their addresses, and gives them back together. So its arms are all seen at one moment, and two of them can't block each other.
+- A task that waits has one word that says so. Whoever makes it ready, a message, a timer, a cancel or the end of another task, changes this word in one atomic step. One of them wins, and the others leave the task alone. The task takes its places out of the other channels before it goes on.
+- Each thread has a post box for the tasks that others make ready. To put one in takes no lock. The thread empties it in one step.
+- Only a thread that sleeps is woken. One that is awake looks at its post box before it sleeps.
+- The call of the system that wakes a thread comes after all locks are given back, so no other thread waits for it.
 - A thread that was woken by another looks for its next task for about 30 microseconds before it sleeps again. When none came, it sleeps at once the next time. So two tasks of two threads that ask and answer in turn don't sleep at each message, and a thread with nothing to do uses no processor.
 
-One lock guards the schedulers and the channels of all threads. Tasks that only pass messages are fastest on one thread.
+One lock of all threads is left. It guards what happens once in the life of a task: its start, its end, its group, its cancel, and the move of a new task to another thread. A thread never holds it together with the lock of a channel.
+
+Tasks that only pass messages and do little else are still fastest on one thread.
 
 ## The runtime
 

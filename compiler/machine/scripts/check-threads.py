@@ -310,6 +310,9 @@ fn raceAfter(a: Int) =
 fn raceLast(a: Int) =
   let _ = mprotect(a, 0, 5460227)
 
+fn raceFresh(a: Int) =
+  let _ = mprotect(a, 0, 5460228)
+
 """
 
 
@@ -369,6 +372,13 @@ def markedRuntime(dir):
         # lock: a plain store, which x64 keeps in order
         s = s.replace("pub fn rtTell(p: Int, v: Int) = sndl_store(p, v)\n",
             "pub fn rtTell(p: Int, v: Int) = race_store(p, v)\n")
+        # the last step of another thread at a scheduler
+        # lowers this count: helgrind takes it for a read
+        # with no order, when the memory is used again
+        head = "fn untilUnused(s: Int) =\n"
+        if head in s:
+            at = s.index("\n\n", s.index(head))
+            s = s[:at] + "\n  raceFresh(s + sUsers())" + s[at:]
         open(f, "w").write(s)
     text = marks()
     for op, more in (("load", ""), ("store", ", v: Int"), ("add", ", d: Int"),
