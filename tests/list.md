@@ -153,6 +153,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-603 | `nested_pairs.sndl` | A generic record of two parts, one of them of two parts itself, in a tuple that a generic function gives, and `with` on such a record |
 | T-628 | `one_field_records.sndl` | A generic record of one field, used by generic code with a number, a text, a pair and a list in it; nested, in a list, a map, a case, a closure, a generator and a task |
 | T-941 | `place_key_made_in_call.sndl` | A key made in the call that changes the item lives until the call read it |
+| T-3490 | `records_of_one_field_as_items.sndl` | A record of one field, and a tuple with a vector, keep their values in a list, an array and a map Each kind of item is stored by its index, with `with`, by `swapAt`, by a sort and by a map, in code that knows the type and in generic code |
 | T-942 | `set_has_by_order.sndl` | `has` of a set asks its `Ord`, never `Eq` |
 | T-3442 | `small_records_in_arrays.sndl` | An array of small records of numbers gives the same values as one of boxes: items, fields, slices, and an item lent to generic code |
 | T-2002 | `small_records_in_line.sndl` | A list of small records of numbers is the same value, whether it holds their words in line or their boxes |
