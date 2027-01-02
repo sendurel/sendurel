@@ -142,6 +142,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-3480 | `items_by_every_borrow.sndl` | An item of an array or a list is the same value however it is read Every kind of item that is a few numbers, such as a record, a vector or an option of one, is read and stored through every kind of borrow |
 | T-106 | `json_codec.sndl` | A record encoded to JSON and decoded again |
 | T-1247 | `key_path_through.sndl` | A key path through a list and a map, printed and joined |
+| T-3454 | `key_path_tuple.sndl` | A key path and a dot function over the items of a tuple |
 | T-105 | `key_paths.sndl` | A key path read, written and composed |
 | T-960 | `larger_of_pairs.sndl` | `larger` and `smaller` of a value of two words give both its words |
 | T-3443 | `long_record.sndl` | A record made from more than a thousand values |
@@ -1266,6 +1267,7 @@ Each breaks one rule, which its text names.
 | T-1192 | `kept_resume_lends.sndl` | A handled block lends an object of outside, and its clause keeps `resume` |
 | T-1193 | `kept_resume_var.sndl` | A block reads a `var` of outside, and its clause keeps `resume` |
 | T-1194 | `key_path_join.sndl` | Two key paths whose types do not chain |
+| T-3455 | `key_path_tuple_item.sndl` | A dot function names an item that the tuple does not have |
 | T-1195 | `lambda_count.sndl` | A lambda with one parameter too many |
 | T-865 | `lambda_uses_lent.sndl` | A lambda of a call uses the object that the call is lent |
 | T-2715 | `law_in_out.sndl` | A law with an in-out parameter |
