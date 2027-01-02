@@ -160,6 +160,7 @@ billing.tax       a module of this package
 
 - The standard library is the group `std`. The core library is `std/core`.
 - A path with no group always means a module of the package the file belongs to.
+- **A `-` in the name of a package is written `_` in an import.** The package `acme/time-zones` is `import acme/time_zones`. Its root module is the folder `src/time_zones/`, and its prefix is `time_zones`. No name of a package has a `_` of its own, so each import means one package.
 - Every published package has a group. A company, an organization or a project registers its own.
 - More first-party groups can follow, for example for a web framework or a user-interface toolkit.
 - The slash appears only in an `import` line. In code the group is never written, so it cannot be read as a division.

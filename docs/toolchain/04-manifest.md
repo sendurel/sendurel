@@ -93,7 +93,7 @@ toolchain = "1.4"
 | `toolchain` | text | no | The toolchain version to build with |
 | `entry` | text | no | Under `[app]`, not here |
 
-**`name`** is a group and a name, joined by `/`: `acme/billing`. Each is lower case letters `a` to `z`, digits and `-`. The manifest does not say who may use a group: a registry does. The project's own groups are `std`, `sndl` and `ext`, as [Levels and distributions](01-levels-and-distributions.md) lists.
+**`name`** is a group and a name, joined by `/`: `acme/billing`. Each is lower case letters `a` to `z`, digits and `-`. In an `import` and in the names of the source folders a `-` is written `_`: the package `acme/time-zones` has `src/time_zones/`, and is imported as `acme/time_zones`. The manifest does not say who may use a group: a registry does. The project's own groups are `std`, `sndl` and `ext`, as [Levels and distributions](01-levels-and-distributions.md) lists.
 
 **`version`** is a version of [Semantic Versioning 2.0.0](https://semver.org): three numbers, major, minor and patch, then a pre-release after `-` and a build after `+`, if it has them. The author writes it, and the compiler checks it against the exported surface: if the surface changed incompatibly and only the patch number was raised, the build fails. Until 1.0 a raised minor number may break.
 
