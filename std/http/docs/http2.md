@@ -1,6 +1,6 @@
 # HTTP/2 as bytes
 
-The parts of HTTP/2 that are pure functions over bytes: the coding of headers by RFC 7541. The client and the server do not speak HTTP/2 yet; these parts are what they will be built on.
+The parts of HTTP/2 that are pure functions over bytes: the coding of headers by RFC 7541, and the frames of RFC 9113. The client and the server do not speak HTTP/2 yet; these parts are what they will be built on.
 
 ## The coding of headers
 
@@ -99,3 +99,124 @@ The code is fixed by the standard. `huffmanEncode` takes the size that `huffmanS
 ### The tables of the standard
 
 `src/http/hpack/tables.sndl` holds the static table and the Huffman code. `scripts/hpack_tables.py` writes it, and the tests of the standard's examples, from the text of RFC 7541. `scripts/hpack_compare.py` compares this coding with the `hpack` package of Python.
+
+## Frames
+
+```
+import std/http.h2 { * }
+```
+
+Everything on a connection of HTTP/2 is a frame: nine bytes of start, then a payload. The start holds the length of the payload, the kind, the flags and the number of the stream, which is 0 for the connection itself.
+
+```
+pub data Frame =
+  | Data(stream: Int, data: Bytes,
+         end: Bool, pad: Int = 0)
+  | Headers(stream: Int, fragment: Bytes,
+      end: Bool, endHeaders: Bool,
+      dependency: Option<Dependency> = None)
+  | Priority(stream: Int,
+             dependency: Dependency)
+  | Reset(stream: Int, code: ErrorCode)
+  | SettingsFrame(ack: Bool,
+      values: List<(Int, Int)>)
+  | PushPromise(stream: Int,
+      promised: Int, fragment: Bytes,
+      endHeaders: Bool)
+  | Ping(ack: Bool, data: Bytes)
+  | GoAway(last: Int, code: ErrorCode,
+           debug: Bytes = b"")
+  | WindowUpdate(stream: Int, by: Int)
+  | Continuation(stream: Int,
+      fragment: Bytes, endHeaders: Bool)
+  | Unknown(kind: Int, flags: Int,
+      stream: Int, payload: Bytes)
+```
+
+- **`pad` of `Data`** counts the bytes of the payload that are no data: 0, or the byte that holds the length of the filling and the filling. The whole payload counts for flow control, so a connection needs it.
+- **`Dependency`** is the old way to order streams. It is read and not used.
+- **`Unknown`** is a kind that the standard does not have. An end passes it over.
+
+### Reading
+
+```
+pub fn firstFrame(b: Bytes,
+    most: Int = smallestFrameLimit)
+    : (Frame, Int) | none | bad: H2Error
+
+pub fn frameHead(b: Bytes): FrameHead
+pub fn checkSize(h: FrameHead, most: Int)
+    | bad: H2Error
+pub fn readFrame(h: FrameHead, p: Bytes)
+    : Frame | bad: H2Error
+```
+
+`firstFrame` reads the frame at the start of some bytes, and says how many bytes it took. It ends with `none` while the bytes do not hold a whole frame. A connection reads in three steps instead: `frameHead` of nine bytes, `checkSize` before it waits for the payload, then `readFrame`.
+
+```
+pub data H2Error =
+  | ConnectionError(code: ErrorCode,
+                    message: Str)
+  | StreamError(stream: Int,
+      code: ErrorCode, message: Str)
+```
+
+A fault is the whole connection's, or one stream's, which the connection outlives. `ErrorCode` has the fourteen codes of the standard, and `OtherError(code)` for any other number.
+
+### What is refused
+
+A frame is read as strictly as the standard allows. What the standard leaves open is refused too.
+
+| The frame | The error |
+|---|---|
+| a payload over the limit, of any kind | connection, `FrameSizeError` |
+| `DATA`, `HEADERS`, `PRIORITY`, `RST_STREAM`, `PUSH_PROMISE` or `CONTINUATION` on stream 0 | connection, `ProtocolError` |
+| `SETTINGS`, `PING` or `GOAWAY` on a stream | connection, `ProtocolError` |
+| filling as long as the payload or longer | connection, `ProtocolError` |
+| filling with a byte that is not zero | connection, `ProtocolError` |
+| a frame too small for what its flags say it holds | connection, `FrameSizeError` |
+| `PRIORITY` that is not five bytes | stream, `FrameSizeError` |
+| a stream that depends on itself | stream, `ProtocolError` |
+| `RST_STREAM` or `WINDOW_UPDATE` that is not four bytes, `PING` that is not eight, `GOAWAY` under eight | connection, `FrameSizeError` |
+| `SETTINGS` whose size is no multiple of six, or an answer with values | connection, `FrameSizeError` |
+| the push setting with another value than 0 and 1, a frame limit under 16,384 or over 16,777,215 | connection, `ProtocolError` |
+| a first window over 2,147,483,647 | connection, `FlowControlError` |
+| `PUSH_PROMISE` of stream 0 or of an odd stream | connection, `ProtocolError` |
+| `WINDOW_UPDATE` by 0 | stream, `ProtocolError`; on stream 0 the connection's |
+
+Flags that a kind does not have are passed over, and so is the bit before a number of a stream.
+
+### Writing
+
+```
+pub fn frameBytes(f: Frame): Bytes
+pub fn headerFrames(stream: Int,
+    block: Bytes, end: Bool, most: Int)
+    : List<Frame>
+```
+
+`frameBytes` gives the bytes of a frame. A frame that may not be sent is a bug: a stream where none belongs, a number out of its range. `headerFrames` cuts a header block into `HEADERS` and as many `CONTINUATION` frames as the other end's limit needs.
+
+### Settings
+
+```
+pub data Settings = (
+  tableSize: Int = 4096,
+  push: Bool = true,
+  streams: Int = -1,
+  window: Int = 65535,
+  frameSize: Int = 16384,
+  listSize: Int = -1)
+
+pub fn changed(s: Settings,
+    values: List<(Int, Int)>)
+    : Settings | bad: H2Error
+pub fn values(s: Settings)
+    : List<(Int, Int)>
+```
+
+`Settings()` has the values each end starts with; -1 is no limit. `changed` applies the values of a `SETTINGS` frame in their order, and passes over a setting that the standard does not have. `values` gives what differs from the start, for a frame to send.
+
+`clientPreface` holds the 24 bytes a client starts with.
+
+`src/http/h2/numbers.sndl` holds the numbers of the kinds, flags, settings and error codes. `scripts/h2_numbers.py` writes it from the text of RFC 9113. `scripts/h2_frames_compare.py` compares the frames with the `hyperframe` package of Python.

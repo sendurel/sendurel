@@ -1,0 +1,499 @@
+// std/http/src/http/h2/frames.sndl
+// The frames of HTTP/2 (RFC 9113, sections 4 and
+// 6): each kind as a value, read from bytes and
+// written to bytes. Nothing here knows of a
+// connection or the state of a stream.
+
+/// What is wrong with a frame, or with what an end
+/// does: an error of the whole connection, or of
+/// one stream, which the connection outlives.
+pub data H2Error =
+  | ConnectionError(code: ErrorCode, message: Str)
+  | StreamError(stream: Int, code: ErrorCode,
+                message: Str)
+  derives Eq
+
+/// The old way to order streams, which is read
+/// and not used.
+pub data Dependency =
+  (on: Int, exclusive: Bool, weight: Int)
+  derives Eq
+
+/// One frame.
+pub data Frame =
+  // `pad` counts the bytes of the payload that
+  // are no data: 0, or the byte of the length
+  // and the filling
+  | Data(stream: Int, data: Bytes, end: Bool,
+         pad: Int = 0)
+  | Headers(stream: Int, fragment: Bytes,
+            end: Bool, endHeaders: Bool,
+            dependency: Option<Dependency> = None)
+  | Priority(stream: Int, dependency: Dependency)
+  | Reset(stream: Int, code: ErrorCode)
+  | SettingsFrame(ack: Bool,
+                  values: List<(Int, Int)>)
+  | PushPromise(stream: Int, promised: Int,
+                fragment: Bytes, endHeaders: Bool)
+  | Ping(ack: Bool, data: Bytes)
+  | GoAway(last: Int, code: ErrorCode,
+           debug: Bytes = b"")
+  | WindowUpdate(stream: Int, by: Int)
+  | Continuation(stream: Int, fragment: Bytes,
+                 endHeaders: Bool)
+  // a kind that the standard does not have: an
+  // end ignores it
+  | Unknown(kind: Int, flags: Int, stream: Int,
+            payload: Bytes)
+  derives Eq
+
+/// The nine bytes a frame starts with.
+pub data FrameHead =
+  (length: Int, kind: Int, flags: Int, stream: Int)
+  derives Eq
+
+/// The size of the start of a frame.
+pub let headSize: Int = 9
+
+/// The size of a payload that every end takes,
+/// and the largest one that an end can allow.
+pub let smallestFrameLimit: Int = 16384
+
+pub let largestFrameLimit: Int = 16777215
+
+/// The window of a stream and of a connection at
+/// the start, and the most a window may be.
+pub let firstWindow: Int = 65535
+
+pub let largestWindow: Int = 2147483647
+
+/// The largest number of a stream.
+pub let largestStream: Int = 2147483647
+
+/// What an end says of itself. Each value is the
+/// one the standard starts with; -1 is no limit.
+pub data Settings =
+  (tableSize: Int = 4096, push: Bool = true,
+   streams: Int = -1, window: Int = 65535,
+   frameSize: Int = 16384, listSize: Int = -1)
+  derives Eq
+
+fn number(b: Bytes, at: Int, bytes: Int): Int =
+  var n = 0
+  for k in 0..bytes
+    n = (n << 8) | b[at + k].toInt
+  n
+
+fn put(out: !Array<U8>, at: Int, bytes: Int, n: Int) =
+  for k in 0..bytes
+    out[at + k] = ((n >> (8 * (bytes - 1 - k)))
+      & 0xFF).wrapU8
+
+fn connection(code: ErrorCode, message: Str): H2Error =
+  ConnectionError(code, message)
+
+/// Reads the start of a frame.
+///
+/// @param(b) Bytes, at least nine.
+/// @returns The start. The bit before the number
+///   of the stream is left out.
+pub fn frameHead(b: Bytes): FrameHead =
+  if b.size < headSize then
+    bug("the start of a frame is nine bytes")
+  FrameHead(number(b, 0, 3), b[3].toInt,
+    b[4].toInt, number(b, 5, 4) & 0x7FFF_FFFF)
+
+/// Whether a payload of this size may come, before
+/// it is read.
+///
+/// @param(h) The start of the frame.
+/// @param(most) The largest payload this end
+///   allows.
+/// @exit(bad) The frame is too large.
+pub fn checkSize(h: FrameHead, most: Int)
+    | bad: H2Error =
+  if h.length > most then
+    exit bad(connection(FrameSizeError,
+      "a frame of {h.length} bytes, over {most}"))
+
+/// Reads a frame from its start and its payload.
+///
+/// @param(h) The start.
+/// @param(p) The payload, `h.length` bytes.
+/// @returns The frame.
+/// @exit(bad) The frame is not what the standard
+///   allows for its kind.
+pub fn readFrame(h: FrameHead, p: Bytes): Frame
+    | bad: H2Error =
+  if p.size != h.length then
+    bug("the payload is not as long as its start says")
+  let s = h.stream
+  let f = h.flags
+  if h.kind == kindData then
+    needsStream(h, "DATA")
+    let (from, to) = padded(h, p, 0)
+    return Data(s, p[from..to], f & flagEndStream != 0,
+      p.size - (to - from))
+  if h.kind == kindHeaders then
+    needsStream(h, "HEADERS")
+    let prior = f & flagPriority != 0
+    let (from, to) = padded(h, p,
+      if prior then 5 else 0)
+    let d = if prior
+      then Some(dependency(s, p, from)) else None
+    let start = if prior then from + 5 else from
+    return Headers(s, p[start..to],
+      f & flagEndStream != 0, f & flagEndHeaders != 0, d)
+  if h.kind == kindPriority then
+    needsStream(h, "PRIORITY")
+    if p.size != 5 then
+      exit bad(StreamError(s, FrameSizeError,
+        "PRIORITY of {p.size} bytes"))
+    return Priority(s, dependency(s, p, 0))
+  if h.kind == kindRstStream then
+    needsStream(h, "RST_STREAM")
+    if p.size != 4 then
+      exit bad(connection(FrameSizeError,
+        "RST_STREAM of {p.size} bytes"))
+    return Reset(s, code(p, 0))
+  if h.kind == kindSettings then
+    noStream(h, "SETTINGS")
+    let ack = f & flagAck != 0
+    if ack and p.size != 0 then
+      exit bad(connection(FrameSizeError,
+        "a SETTINGS answer with values"))
+    if p.size % 6 != 0 then
+      exit bad(connection(FrameSizeError,
+        "SETTINGS of {p.size} bytes"))
+    var values: List<(Int, Int)> = []
+    for k in 0..p.size / 6
+      values .= push((number(p, 6 * k, 2),
+        number(p, 6 * k + 2, 4)))
+    let _ = Settings().changed(values)
+    return SettingsFrame(ack, values)
+  if h.kind == kindPushPromise then
+    needsStream(h, "PUSH_PROMISE")
+    let (from, to) = padded(h, p, 4)
+    let promised = number(p, from, 4) & 0x7FFF_FFFF
+    // a server's streams have even numbers
+    if promised == 0 or promised % 2 != 0 then
+      exit bad(connection(ProtocolError,
+        "the promise of the stream {promised}"))
+    return PushPromise(s, promised,
+      p[(from + 4)..to], f & flagEndHeaders != 0)
+  if h.kind == kindPing then
+    noStream(h, "PING")
+    if p.size != 8 then
+      exit bad(connection(FrameSizeError,
+        "PING of {p.size} bytes"))
+    return Ping(f & flagAck != 0, p)
+  if h.kind == kindGoaway then
+    noStream(h, "GOAWAY")
+    if p.size < 8 then
+      exit bad(connection(FrameSizeError,
+        "GOAWAY of {p.size} bytes"))
+    return GoAway(number(p, 0, 4) & 0x7FFF_FFFF,
+      code(p, 4), p[8..])
+  if h.kind == kindWindowUpdate then
+    if p.size != 4 then
+      exit bad(connection(FrameSizeError,
+        "WINDOW_UPDATE of {p.size} bytes"))
+    let by = number(p, 0, 4) & 0x7FFF_FFFF
+    if by == 0 then
+      exit bad(if s == 0
+        then connection(ProtocolError,
+          "a window made larger by nothing")
+        else StreamError(s, ProtocolError,
+          "a window made larger by nothing"))
+    return WindowUpdate(s, by)
+  if h.kind == kindContinuation then
+    needsStream(h, "CONTINUATION")
+    return Continuation(s, p, f & flagEndHeaders != 0)
+  Unknown(h.kind, f, s, p)
+
+fn needsStream(h: FrameHead, name: Str)
+    | bad: H2Error =
+  if h.stream == 0 then
+    exit bad(connection(ProtocolError,
+      "{name} on no stream"))
+
+fn noStream(h: FrameHead, name: Str)
+    | bad: H2Error =
+  if h.stream != 0 then
+    exit bad(connection(ProtocolError,
+      "{name} on a stream"))
+
+// where the part between the length of the
+// filling and the filling lies; `least` is what
+// the frame holds before its fragment
+fn padded(h: FrameHead, p: Bytes, least: Int)
+    : (Int, Int) | bad: H2Error =
+  var from = 0
+  var to = p.size
+  if h.flags & flagPadded != 0 then
+    if p.size < 1 then
+      exit bad(connection(FrameSizeError,
+        "a frame too small for its filling"))
+    let fill = p[0].toInt
+    // the filling may not take the whole frame
+    if fill >= p.size then
+      exit bad(connection(ProtocolError,
+        "more filling than the frame holds"))
+    from = 1
+    to = p.size - fill
+    for k in to..p.size
+      if p[k].toInt != 0 then
+        exit bad(connection(ProtocolError,
+          "filling that is not zero"))
+  if to - from < least then
+    exit bad(connection(FrameSizeError,
+      "a frame too small for what it must hold"))
+  (from, to)
+
+fn dependency(stream: Int, p: Bytes, at: Int)
+    : Dependency | bad: H2Error =
+  let word = number(p, at, 4)
+  let on = word & 0x7FFF_FFFF
+  if on == stream then
+    exit bad(StreamError(stream, ProtocolError,
+      "a stream that depends on itself"))
+  Dependency(on, word >> 31 != 0, p[at + 4].toInt + 1)
+
+fn code(p: Bytes, at: Int): ErrorCode =
+  ErrorCode.from(number(p, at, 4).toU32)
+
+/// Settings after the values of a SETTINGS frame,
+/// in their order. A setting that the standard
+/// does not have is passed over.
+///
+/// @param(s) The settings before.
+/// @param(values) The number and the value of
+///   each.
+/// @returns The settings after.
+/// @exit(bad) A value that its setting may not
+///   have.
+pub fn changed(s: Settings, values: List<(Int, Int)>)
+    : Settings | bad: H2Error =
+  var out = s
+  for (id, v) in values
+    if id == settingHeaderTableSize then
+      out = out with (tableSize: v)
+    else if id == settingEnablePush then
+      if v > 1 then
+        exit bad(connection(ProtocolError,
+          "the push setting is {v}"))
+      out = out with (push: v == 1)
+    else if id == settingMaxConcurrentStreams then
+      out = out with (streams: v)
+    else if id == settingInitialWindowSize then
+      if v > largestWindow then
+        exit bad(connection(FlowControlError,
+          "a first window of {v}"))
+      out = out with (window: v)
+    else if id == settingMaxFrameSize then
+      if v < smallestFrameLimit
+          or v > largestFrameLimit then
+        exit bad(connection(ProtocolError,
+          "a frame limit of {v}"))
+      out = out with (frameSize: v)
+    else if id == settingMaxHeaderListSize then
+      out = out with (listSize: v)
+  out
+
+/// The values that say these settings to one that
+/// has those of the start: each that differs.
+pub fn values(s: Settings): List<(Int, Int)> =
+  let first = Settings()
+  var out: List<(Int, Int)> = []
+  if s.tableSize != first.tableSize then
+    out .= push((settingHeaderTableSize, s.tableSize))
+  if s.push != first.push then
+    out .= push((settingEnablePush,
+      if s.push then 1 else 0))
+  if s.streams != first.streams then
+    out .= push((settingMaxConcurrentStreams, s.streams))
+  if s.window != first.window then
+    out .= push((settingInitialWindowSize, s.window))
+  if s.frameSize != first.frameSize then
+    out .= push((settingMaxFrameSize, s.frameSize))
+  if s.listSize != first.listSize then
+    out .= push((settingMaxHeaderListSize, s.listSize))
+  out
+
+/// Reads the first frame of some bytes.
+///
+/// @param(b) The bytes.
+/// @param(most) The largest payload this end
+///   allows.
+/// @returns The frame and how many bytes it took.
+/// @exit(none) The bytes do not hold a whole frame
+///   yet.
+/// @exit(bad) The frame is too large, or not what
+///   the standard allows.
+pub fn firstFrame(b: Bytes,
+                  most: Int = smallestFrameLimit)
+    : (Frame, Int) | none | bad: H2Error =
+  if b.size < headSize then exit none
+  let h = frameHead(b)
+  checkSize(h, most)
+  if b.size < headSize + h.length then exit none
+  (readFrame(h, b[headSize..(headSize + h.length)]),
+    headSize + h.length)
+
+/// The bytes of a frame.
+///
+/// @param(f) The frame. It is a bug when it is one
+///   that may not be sent: a stream where none
+///   belongs, a number out of its range, a size
+///   that its kind does not have.
+/// @returns The bytes.
+pub fn frameBytes(f: Frame): Bytes =
+  match f
+    Data(s, data, end, pad) =>
+      stream(s)
+      if pad < 0 or pad > 256 then
+        bug("filling of {pad} bytes")
+      let flags = (if end then flagEndStream else 0)
+        | (if pad > 0 then flagPadded else 0)
+      var out = start(data.size + pad, kindData, flags, s)
+      var at = headSize
+      if pad > 0 then
+        out[at] = (pad - 1).wrapU8
+        at += 1
+      copy(!out, at, data)
+      out.toBytes
+    Headers(s, fragment, end, endHeaders, d) =>
+      stream(s)
+      let flags = (if end then flagEndStream else 0)
+        | (if endHeaders then flagEndHeaders else 0)
+        | (if d is Some(_) then flagPriority else 0)
+      let extra = if d is Some(_) then 5 else 0
+      var out = start(fragment.size + extra,
+        kindHeaders, flags, s)
+      if d is Some(x) then
+        putDependency(!out, headSize, x)
+      copy(!out, headSize + extra, fragment)
+      out.toBytes
+    Priority(s, d) =>
+      stream(s)
+      var out = start(5, kindPriority, 0, s)
+      putDependency(!out, headSize, d)
+      out.toBytes
+    Reset(s, code) =>
+      stream(s)
+      var out = start(4, kindRstStream, 0, s)
+      put(!out, headSize, 4, code.value.toInt)
+      out.toBytes
+    SettingsFrame(ack, values) =>
+      if ack and not values.isEmpty then
+        bug("a SETTINGS answer has no values")
+      var out = start(6 * values.size, kindSettings,
+        if ack then flagAck else 0, 0)
+      for (k, (id, v)) in values.indexed
+        if id < 0 or id > 0xFFFF or v < 0
+            or v > 0xFFFF_FFFF then
+          bug("the setting {id} with {v}")
+        put(!out, headSize + 6 * k, 2, id)
+        put(!out, headSize + 6 * k + 2, 4, v)
+      out.toBytes
+    PushPromise(s, promised, fragment, endHeaders) =>
+      stream(s)
+      stream(promised)
+      if promised % 2 != 0 then
+        bug("the promise of the stream {promised}")
+      var out = start(4 + fragment.size,
+        kindPushPromise,
+        if endHeaders then flagEndHeaders else 0, s)
+      put(!out, headSize, 4, promised)
+      copy(!out, headSize + 4, fragment)
+      out.toBytes
+    Ping(ack, data) =>
+      if data.size != 8 then
+        bug("a PING holds eight bytes")
+      var out = start(8, kindPing,
+        if ack then flagAck else 0, 0)
+      copy(!out, headSize, data)
+      out.toBytes
+    GoAway(last, code, debug) =>
+      if last < 0 or last > largestStream then
+        bug("the stream {last}")
+      var out = start(8 + debug.size, kindGoaway, 0, 0)
+      put(!out, headSize, 4, last)
+      put(!out, headSize + 4, 4, code.value.toInt)
+      copy(!out, headSize + 8, debug)
+      out.toBytes
+    WindowUpdate(s, by) =>
+      if s < 0 or s > largestStream then
+        bug("the stream {s}")
+      if by < 1 or by > largestWindow then
+        bug("a window made larger by {by}")
+      var out = start(4, kindWindowUpdate, 0, s)
+      put(!out, headSize, 4, by)
+      out.toBytes
+    Continuation(s, fragment, endHeaders) =>
+      stream(s)
+      var out = start(fragment.size, kindContinuation,
+        if endHeaders then flagEndHeaders else 0, s)
+      copy(!out, headSize, fragment)
+      out.toBytes
+    Unknown(kind, flags, s, payload) =>
+      if kind < 0 or kind > 255 or flags < 0
+          or flags > 255 or s < 0
+          or s > largestStream then
+        bug("a frame of the kind {kind}")
+      var out = start(payload.size, kind, flags, s)
+      copy(!out, headSize, payload)
+      out.toBytes
+
+// a frame belongs to a stream
+fn stream(s: Int) =
+  if s < 1 or s > largestStream then
+    bug("the stream {s}")
+
+// the bytes of a frame with its start filled in
+fn start(length: Int, kind: Int, flags: Int,
+         stream: Int): Array<U8> =
+  if length > largestFrameLimit then
+    bug("a frame of {length} bytes")
+  var out = Array<U8>(headSize + length)
+  put(!out, 0, 3, length)
+  out[3] = kind.wrapU8
+  out[4] = flags.wrapU8
+  put(!out, 5, 4, stream)
+  out
+
+fn copy(out: !Array<U8>, at: Int, data: Bytes) =
+  for k in 0..data.size
+    out[at + k] = data[k]
+
+fn putDependency(out: !Array<U8>, at: Int,
+                 d: Dependency) =
+  if d.on < 0 or d.on > largestStream
+      or d.weight < 1 or d.weight > 256 then
+    bug("a dependency on {d.on} of weight {d.weight}")
+  put(!out, at, 4,
+    d.on | (if d.exclusive then 0x8000_0000 else 0))
+  out[at + 4] = (d.weight - 1).wrapU8
+
+/// The frames of one header block: HEADERS, and
+/// CONTINUATION frames for what does not fit.
+///
+/// @param(stream) The stream.
+/// @param(block) The block.
+/// @param(end) Whether the stream ends with it.
+/// @param(most) The largest payload the other end
+///   allows.
+/// @returns The frames, in their order.
+pub fn headerFrames(stream: Int, block: Bytes,
+                    end: Bool, most: Int)
+    : List<Frame> =
+  if block.size <= most then
+    return [Headers(stream, block, end, true)]
+  var out = [Headers(stream, block[..most], end, false)]
+  var at = most
+  while at < block.size
+    let to = smaller(at + most, block.size)
+    out .= push(Continuation(stream, block[at..to],
+      to == block.size))
+    at = to
+  out
