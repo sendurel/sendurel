@@ -83,7 +83,6 @@ What the compiler is known to get wrong or not to build, with the program that s
 | A `close` that needs an effect, where a bug or a cancel leaves a function that only gives the value on, or where an object of `resource Db` captured the value | The function needs no effect, and with no provider around it the `close` ends with a bug | A compile error (X02), as at the end of a `use` |
 | A type argument that is a list of functions with fewer exits, as a `List<keep Int -> Int>` where the functions of the list may leave by the exit `bad` | It is accepted, and runs right | The types differ, so it is refused |
 | Parentheses on a dot call where the types do not show what it does, as a call on a channel, a `Shared` or a value with a function in it, or of a function whose module has a module value with state or a function of C | Both spellings are accepted: `ch.close` for a call that changes shared state, and `cell.get()` for a function that only reads it | The form that Calling functions gives, or a warning |
-| A provider with a `var` of its own, used by its name after the `with` that took it, where the function does not show the object: it is a parameter, a field, or the result of a local function or of a function value, or a second name or a lambda reaches it | It is accepted, and both reach one state | It has moved, so it is a compile error |
 | A map literal with one key twice, as `["a": 1, "a": 2]` | The last one counts, with no word | The reference does not say. In an update it is a compile error |
 | An effect with a rest variable, as `effect Twice<T, ..E>` | It can be declared, and `with Twice = doubled<Int ..Console>()` is refused with R02 and B01 | It is installed, as a codata type with a rest is used |
 | More than 8,192 kept continuations at one time, on Windows | The program stops with the bug "the stack is full", since each keeps 128 KB of address space. On Linux and macOS the oldest are put away, and the memory is the limit | They take the memory that they use, as on the other systems |
@@ -95,22 +94,7 @@ What the compiler is known to get wrong or not to build, with the program that s
 | An item read from a list that is a module value, in a loop | Twice as slow as from a local list | About the same time |
 | A number literal through a generic function or as an operand of a further operator, as `f(id(1))` for a `U8` parameter, or `(1 << n) - 1` for a `U64` | The literal is an `Int`, so it is refused with B01 or B03 | It takes the type asked for |
 | `sndl run --copies` where the copy is made in a map whose keys have a written `Ord` | It names the line of the comparison | It names the line that changes the map |
+| A value that is not plain, such as an array, held in a generic function while it calls a function it was given, as `fn hold<..R>(f: () -> Int ..R)` does, and `f` performs a `@multishot` operation | It is accepted, and the runs of the block change the one array | A compile error (X20), as for a pending `use` there |
+| An array held in a generator, where the body of the `for` that walks the generator performs a `@multishot` operation | It is accepted, and the runs of the block change the one array | A compile error (X20), as for a pending `use` there |
+| An array held in the block of a `handle`, where a clause performs a `@multishot` operation before it resumes | It is accepted, and the runs of the block change the one array | A compile error (X20), as for a pending `use` there |
 | A clause that ends with its `resume`, in a handler where another clause may resume more than once or keeps `resume` | The clause keeps memory until its `handle` ends, about 180 bytes an operation. The result is right, and no object is left at the end. The way around is a handler of its own for each of the two effects | The memory is freed at each operation |
-
-## No test
-
-**A generator hidden in a stored function, held across a `choose`.** The checker refuses a local whose type holds a generator given to `pull`. It does not see one that a stored function captured. Such a generator is copied with the branch, and its cleanup runs once for each branch, in compiled programs and on the interpreter.
-
-```
-fn hide(g0: Pull<Int>)
-    : unique keep () -> Int =
-  var g = g0
-  () => g.next().get orelse 0
-
-let xs = search.all {
-  let f = hide(pull { gen() })
-  let x = f()
-  let a = choose([1, 2])
-  a * 10 + f() + x
-}
-```

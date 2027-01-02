@@ -61,7 +61,7 @@ if [ "${1:-}" = --self-test ]; then
   expect docs docs/images/logo.svg
   expect ext ext/glob/src/glob/glob.sndl
   expect ext ext/glob/README.md ext/glob/package.toml
-  expect ext ext/markdown/data/spec.md docs/libraries.md
+  expect ext ext/glob/data/spec.md docs/libraries.md
   expect ext ext/glob/tests/page.sndl
   expect full std/log/src/log/log.sndl
   expect full ext/glob/src/glob/glob.sndl cli/package.toml

@@ -27,6 +27,7 @@ import std/json
 | [io](../std/io/README.md) | Readers and writers of bytes |
 | [json](../std/json/README.md) | Reading and writing JSON |
 | [log](../std/log/README.md) | Logging with levels, fields and named loggers; files that rotate |
+| [markdown](../std/markdown/README.md) | Markdown as a tree, as HTML and as Markdown |
 | [math](../std/math/README.md) | Functions on numbers |
 | [net](../std/net/README.md) | Connections, listeners and datagrams, socket files, IP addresses and ranges, URIs |
 | [numerics](../std/numerics/README.md) | Number types: integers of 128 bits, integers, floats and decimals of any size, fractions, complex numbers, 16-bit floats |
@@ -52,7 +53,7 @@ The group `ext`: official packages that are useful to many programs but not to m
 
 ```
 [dependencies]
-"ext/markdown" = "0.1"
+"ext/glob" = "0.1"
 ```
 
 | Package | What it has |
@@ -69,7 +70,6 @@ The group `ext`: official packages that are useful to many programs but not to m
 | [layout](../ext/layout/README.md) | Wrapped text, tables, short sizes and times |
 | [libsqlite3](../ext/libsqlite3/README.md) | The library under `sqlite3`: SQLite |
 | [locale](../ext/locale/README.md) | Numbers, money, dates, plurals, lists, sorting and names in 107 languages |
-| [markdown](../ext/markdown/README.md) | Markdown as a tree, and as HTML |
 | [math](../ext/math/README.md) | Special functions such as `erf`, gamma and Bessel, matrices over any number type, 3D math, least squares, eigenvalues, singular values, derivatives, primes, polynomials, integrals, distributions |
 | [msgpack](../ext/msgpack/README.md) | MessagePack, a binary data format |
 | [qr](../ext/qr/README.md) | QR codes as text or as a picture |

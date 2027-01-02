@@ -324,10 +324,103 @@ fn isValueStmt(s: Stmt): Bool =
 
 fn sout(s: Stmt, k: CStmtKind, t: Ty): SOut = SOut(CStmt(s.range, k), t)
 
+// Whether a statement is a call of core's `debugPrint`
+// whose value nothing takes: on a line that is not the
+// value of its block, or where the block gives nothing.
+fn isLookLine(bx: BX, ev: Env, e: Expr, want: Want): Bool =
+  let named = match e.kind
+    ECall(callee, _, _, _) =>
+      match callee.kind
+        EName(n) => n.text == "debugPrint"
+        _ => false
+    _ => false
+  if not named or findLocal(ev, "debugPrint") is Some(_) then return false
+  let alone = match want
+    Discard(_) => true
+    Checked(t) => isUnitTy(ev, t)
+    Found => false
+  if not alone then return false
+  let ids = scopeFns(bx, ev, "debugPrint")
+  ids.size == 1 and isCoreDebug(bx, ids[0])
+
+fn isCoreDebug(bx: BX, id: Int): Bool =
+  if id < 0 then return false
+  let d = bx.db.entries[id]
+  d.name == "debugPrint" and d.what == WFn and d.file >= 0
+    and bx.db.files[d.file].path.startsWith("std/core/")
+
+// A `debugPrint` on a line of its own. A release build
+// leaves the line out with its argument, so the argument
+// may only look (B162): no variable from before the line
+// is assigned, changed or taken over, no effect is
+// needed and no exit leaves it. The frame around it has
+// what it needs and where it exits, for the pass of exits
+// and effects. What it gives is the line under
+// `if debugLines()`, a function of core that says the
+// mode of the build.
+fn lookLine(bx: BX, ev: !Env, s: Stmt, e: Expr): SOut =
+  let n0 = uCount(ev)
+  let e0 = uEvMark(ev)
+  let xf = xOpen(!ev, 16, e.range.start)
+  ev.lastCall = -1
+  let c = exprB(bx, !ev, e, Discard(""))
+  xClose(!ev, xf)
+  let flag = fnsIn(bx, 0, "debugLines", 0)
+  if not isCoreDebug(bx, c.ref) or flag.size != 1 then
+    return sout(s, SKExpr(c), YUnit)
+  xSet(!ev, xf, xFrame(ev, xf) with (flag: 1))
+  looksOnly(bx, !ev, e0, n0, e.range.start)
+  let r = s.range
+  let cond = node(r, coreTy(bx, "Bool"), KCall(None, [], []))
+    with (ref: flag[0])
+  let yes = CBlock(r, [CStmt(r, SKExpr(c))], YUnit)
+  sout(s, SKExpr(node(r, YUnit, KIf(cond, yes, None))), YUnit)
+
+// The events of the argument of a `debugPrint` that
+// stands alone, from `e0` on: B162 for the first that
+// does more than look at a local bound before it, one
+// of the first `n0`.
+fn looksOnly(bx: BX, ev: !Env, e0: Int, n0: Int, at: Int) =
+  var lams = 0
+  var i = e0
+  while i < ev.ur.evs.size
+    let x = ev.ur.evs[i]
+    i += 1
+    if x.k == 30 then lams += 1
+    else if x.k == 31 and lams > 0 then lams -= 1
+    let old = x.a >= 0 and x.a < n0
+    let name = if old then q(ev.ur.locals[x.a].name) else ""
+    var why = ""
+    if x.k == 3 and old then why = "assigns {name}"
+    else if x.k == 72 and old then why = "changes {name}"
+    else if x.k == 2 and old and x.b == 0
+        and uKindOf(bx, ev, ev.ur.locals[x.a].ty) != 0 then
+      why = "takes {name} over"
+    else if x.k == 77 then
+      for l in x.lent
+        if l.out > 0 and l.root >= 0 and l.root < n0 and why == "" then
+          why = "changes {q(ev.ur.locals[l.root].name)}"
+    else if x.k == 40 and lams == 0 then
+      why = if x.b == 1 then "leaves with `break`"
+        else if x.b == 2 then "leaves with `continue`"
+        else "leaves the function"
+    if why != "" then
+      bmsg(!ev, at, "B162", lookText(why))
+      return
+
+/// The message of B162: a `debugPrint` that stands
+/// alone and does `why`.
+pub fn lookText(why: Str): Str =
+  "this `debugPrint` stands on a line of its own, which a release build "
+    + "leaves out with its argument, and the argument {why}: it may only "
+    + "look. Do that on a line before, or take the value, as "
+    + "`let v = debugPrint(...)`"
+
 /// A statement.
 pub fn stmtB(bx: BX, ev: !Env, s: Stmt, want: Want): SOut =
   match s.kind
     SExpr(e) =>
+      if isLookLine(bx, ev, e, want) then return lookLine(bx, !ev, s, e)
       match want
         Discard(rule) =>
           ev.lastCall = -1
@@ -450,12 +543,10 @@ pub fn stmtB(bx: BX, ev: !Env, s: Stmt, want: Want): SOut =
       let owned = ownedOf(bx, ev, pc.ty)
       if owned is Some(oe) then
         providerFits(bx, !ev, oe, et, provider.range.start)
-        uWhat(!ev, provider, intoWith())
+        uWhat(!ev, provider, "into the `with`")
         xCloses(!ev, pc.ty, s.range.start)
         uPend(!ev, ev.depth, "use")
-      else
-        providerFits(bx, !ev, pc.ty, et, provider.range.start)
-        if uIsName(provider) then uWhat(!ev, provider, intoWith())
+      else providerFits(bx, !ev, pc.ty, et, provider.range.start)
       if byVar then
         // which effect it is, `Effect<A>` says while the
         // program runs
@@ -600,14 +691,17 @@ fn letB(bx: BX, ev: !Env, r: Range, pat: Pat, type: Option<Type>,
     ev.xr.letFail = false
     t = c.ty
   // the value moves into the binding
-  if pat.kind is PName(name) and isEffectTy(bx.db, expand(bx.db,
-      headOfTy(ev, t))) then
-    ev.xr.provs .= push((name.range.start, c))
-  match pat.kind
-    PName(name) => uWhat(!ev, value, "into {q(name.text)}")
-    _ => uWhat(!ev, value, "into the pattern")
+  // `let c = cs[1]`: an index lends its item, so the
+  // name is one for a borrow, as with an `&`
+  let item = pat.kind is PName(_)
+    and (type is None or isBorrowTy(headOfTy(ev, t)))
+    and uNamesItem(bx, ev, value)
+  if not item then
+    match pat.kind
+      PName(name) => uWhat(!ev, value, "into {q(name.text)}")
+      _ => uWhat(!ev, value, "into the pattern")
   // a name for a borrow of a resource owns nothing
-  let lent = headOfTy(ev, t) is YBorrow(_)
+  let lent = item or headOfTy(ev, t) is YBorrow(_)
     or value.kind is EUnary("&", _) and uHasRoot(ev, value)
   if not lent then
     uResourceBound(bx, !ev, t, "`let`", value.range.start)
@@ -623,7 +717,8 @@ fn letB(bx: BX, ev: !Env, r: Range, pat: Pat, type: Option<Type>,
       bind(!ev, name.text, t, 0, name.range.start)
       // `let c = &s.child`: a name for a borrow of a place
       let stores = c.kind is KOp("&!", _)
-      if (stores or value.kind is EUnary("&", _)) and uHasRoot(ev, value) then
+      if item or (stores or value.kind is EUnary("&", _))
+          and uHasRoot(ev, value) then
         uViews(!ev, value)
         uKeep(!ev, value, 1)
         namesCall(!ev, name.text, value)
@@ -712,7 +807,7 @@ fn stmtCallB(bx: BX, ev: !Env, r: Range, name: Ident, arg: Expr): CExpr =
   var pt = inst.params[0].ty
   match expand(bx.db, pt)
     YNamed(ref, args, arrow, row) =>
-      if bx.db.entries[ref].name == "Code" and args.size == 1 then
+      if isCoreNamed(bx.db, ref, "Code") and args.size == 1 then
         pt = args[0]
     _ => ()
   let c = exprB(bx, !ev, arg, Checked(pt))
@@ -1098,6 +1193,7 @@ fn memberGap(bx: BX, ev: !Env, f: Int, fargs: List<Ty>, w: Int,
     let a = fe.tvars[i]
     let b = we.tvars[i]
     if a.rest != b.rest or a.unique != b.unique or a.pinned != b.pinned
+        or a.resource != b.resource
         or a.isConst != b.isConst or a.rest and a.name != b.name then
       return other
   // the inner one's own type variables by the names of

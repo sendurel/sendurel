@@ -180,7 +180,7 @@ let next = settings
   with ["theme": "dark"]
 ```
 
-**Compound assignment.** `+=` and its relatives take a `var` on the left, or a field path of one. `order.total += 5` means `order = order with (total: order.total + 5)`. The root is a `var` of the current function and values are never aliased, so nothing else can observe the change.
+**Compound assignment.** `+=` and its relatives take a place on the left: a `var` or an in-out parameter, followed by any fields and indexes. `order.total += 5` means `order = order with (total: order.total + 5)`. The root is a `var` of the current function and values are never aliased, so nothing else can observe the change.
 
 **Update through a dot call.** `x .= f(a)` means `x = x.f(a)`. It is the dot-call form of `+=`.
 
@@ -195,7 +195,7 @@ order.lines .= push(line)
 // rebuilds order, as `with` does
 ```
 
-- The left side is a `var`, or a field path of one.
+- The left side is a place, as for `+=`.
 - A function that takes nothing more is written without parentheses: `name .= trim` means `name = name.trim`.
 - The function is an ordinary one that returns a new value. Nothing about it is special.
 - The change is marked where it happens, and the reuse rule makes it happen in place when the value is not shared.
@@ -214,6 +214,16 @@ input(model, .address.city)
 ```
 
 - A path can pass through collections: `.lines[0].qty`, `.settings["theme"]`.
+- An item of a tuple is named by its position: `.0` is the first item, and `.at.1` the second item of the field `at`.
+
+```
+let pairs = [(1, "a"), (2, "b")]
+let first: KeyPath<(Int, Str), Int> = .0
+
+pairs.map(.1)       // ["a", "b"]
+first.set((1, "a"), 9)  // (9, "a")
+```
+
 - Two paths join with `+`, as two lists do: `address + .city`. The types must chain: a `KeyPath<A, B>` and a `KeyPath<B, C>` give a `KeyPath<A, C>`. A path that is known when the code is written needs no join: `.address.city`.
 - A path is data. It can be compared and printed, so a validation error can name the field it concerns.
 - Paths give a control both read and write access to one field, which is what two-way binding needs.

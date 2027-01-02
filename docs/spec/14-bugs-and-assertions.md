@@ -1,8 +1,8 @@
 # Bugs and assertions
 
-A bug is a defect in the program, such as an index out of range or a failed assertion, as opposed to an error that a caller handles. This page covers the `bug` exit, `supervise` and `assert`.
+A bug is a defect in the program, such as an index out of range or a failed assertion, as opposed to an error that a caller handles. This page covers bugs, `supervise` and `assert`.
 
-**Bugs are separate from errors.** Index out of range, failed assertions and similar defects use an implicit `bug` exit that every function has. It cannot be handled with `on`, only at a task boundary:
+**Bugs are separate from errors.** Index out of range, failed assertions and similar defects leave by `bug`, a way out that every function has. It is not an exit: no `on` or `orelse` of a call takes it, only a task boundary does:
 
 ```
 supervise
@@ -76,6 +76,34 @@ fn fold(op: Op): Value =
 - A test expects it with `expectBug`, and a tool can list every use by its name.
 - It takes an optional text, which is added to the message.
 - A `pub` function of a published package that still holds one is a warning.
+
+**`debugPrint` shows a value while a fault is hunted.** It is a function of core. It writes the file and the line of the call, then the value in its literal form, to the error stream, and gives the value back.
+
+```
+fn step(s: State): State =
+  debugPrint(s.count)
+  let t = debugPrint(advance(s))
+  t
+// src/app.sndl:2: 3
+// src/app.sndl:3: State(count: 4)
+```
+
+- **It needs no effect.** There is no `needs Console` above it. So it works deep in a chain of calls and in a public function, with no change to a signature. It writes past any provider of `Console`.
+- **In a dependency it counts as `Console`.** A package that another one depends on, and that calls `debugPrint`, builds only when its line in the manifest has `allow = ["Console"]`. Your own package needs nothing for it.
+- **A release build prints nothing.** Where the value is used, as in the second line above, the argument still runs and the value is given back.
+- **On a line of its own it is left out of a release build, with its argument.** `debugPrint(s.count)` above does not run there. A line of its own is one whose value nothing takes: a line that is not the last of its block, or the last line of a block that gives no value.
+- **A line of its own may only look.** Its argument changes no variable from before the line, needs no effect, takes no resource over, and no exit leaves it. Otherwise it is a compile error, in both modes, so the two builds do the same.
+- **Two changes are not seen.** An argument that changes a `Shared` cell, as `debugPrint(s.update(x => x + 1))`, and one that calls a local function or a lambda from before the line which changes a variable it captured, are accepted. A release build leaves the change out with the line. The warning at each use is the reminder: such a call takes its value, as `let v = debugPrint(...)`.
+- **Every use is a warning,** so none stays in finished code. The setting `warn.debugPrint = false` of the tool turns the warning off.
+
+```
+debugPrint(queue.pop())    // error: changes
+debugPrint(now())          // error: Clock
+debugPrint(parse(text))    // error: an exit
+let x = debugPrint(queue.pop())   // fine
+```
+
+A bug in the argument of a line of its own, as an index past the end, ends a debug build and not a release build. This, what is printed, and the two changes that are not seen are the only things in which the two modes differ; Builds and targets has the modes.
 
 **`assert` states what must hold.** It is a core function, usable anywhere and not only in tests. A failed assertion is a `bug`, and it reports the expression and its values. Assertions stay on in release builds. The values are written in the literal form of `Show`, so a failed `assert name == "Bob"` reports `name = "Ann"`: text in quotes.
 

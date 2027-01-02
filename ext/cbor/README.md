@@ -57,7 +57,7 @@ let r = cbor.decode<Reading>(b)
 ## Options
 
 ```
-pub data Options =
+pub open data Options =
   (codec: CodecOptions,
    keys: Keys,
    order: KeyOrder)
