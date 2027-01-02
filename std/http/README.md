@@ -25,6 +25,7 @@ fn main() =
 | [Bodies in pieces](docs/pieces.md) | `open`, `begin` and `done` for a client, `servePieces` and `Reply` for a server |
 | [The server](docs/server.md) | `HttpServer`, `listen`, `serve` and its limits, routes, layers, `loopback` |
 | [Cookies](docs/cookies.md) | `cookie` and `cookies` of a request, `Cookie` and `withCookie` for an answer, with safe attributes |
+| [Files](docs/files.md) | `files` for a folder and `embedded` for the files of the program: types, `ETag`, ranges, and nothing outside the folder |
 | [Messages as bytes](docs/wire.md) | `Request`, `Response`, `Method`, and how HTTP/1.1 is read and written |
 | [Headers](docs/headers.md) | `Headers`: names and values that are safe to send |
 | [HTTP/2](docs/http2.md) | the coding of headers of HTTP/2, `std/http.hpack`, and its frames and a connection with streams, `std/http.h2`; the server speaks it to a client that starts with HTTP/2, and the client when it is told to |
@@ -55,7 +56,7 @@ pub effect HttpServer =
 - **HTTP/2 over TLS,** WebSocket and server-sent events.
 - **The proxy that Windows and macOS are set to.** The client reads the variables of the environment.
 - **A route with a handler of pieces,** and gzip for an answer that is read in pieces.
-- **Signed cookies,** and the layers for compression, CORS and the files of a folder.
+- **Signed cookies,** and the layers for compression and CORS.
 - A server does not cancel a handler when its client of HTTP/1.1 leaves.
 
 ## Text from outside

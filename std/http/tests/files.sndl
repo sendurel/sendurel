@@ -1,0 +1,157 @@
+// std/http/tests/files.sndl
+// The handlers for the files of a folder and for files in the program:
+// types, what is not found, tags, ranges, and that nothing outside the
+// folder is read.
+
+import std/fs as fs
+import std/fs { Fs, Path, join, path }
+import std/http { * }
+import std/http { contentType, embedded, files, router }
+import std/net.uri { * }
+
+fn u(text: Str): Uri = uri(text) orelse bug("an address: {text}")
+
+fn site(): Map<Str, Bytes> =
+  ["index.html": b"<p>home</p>", "css/site.css": b"p \{ color: red }",
+    "data/index.html": b"<p>data</p>", "data/numbers.bin": b"0123456789",
+    ".secret": b"key"]
+
+fn asked(path: Str, more: List<(Str, Str)> = [], m: Method = Get): Request =
+  request(m, u("http://x{path}")) with (headers: headers(more) orelse bug("headers"))
+
+fn value(r: Response, name: Str): Str = r.headers.get(name) orelse "-"
+
+// the status, the type and the body
+fn short(r: Response): Str =
+  "{r.status} {r.value("Content-Type")} {r.body.decodeLossy}"
+
+fn fromProgram(req: Request): Response =
+  let h = embedded(site(), maxAge: Some(1.hours))
+  h(req) on refuse(x) => x
+
+test "files of the program by their paths" {
+  assert short(fromProgram(asked("/"))) == "200 text/html; charset=utf-8 <p>home</p>"
+  assert short(fromProgram(asked("/index.html")))
+    == "200 text/html; charset=utf-8 <p>home</p>"
+  assert short(fromProgram(asked("/css/site.css")))
+    == "200 text/css; charset=utf-8 p \{ color: red }"
+  assert short(fromProgram(asked("/data/"))) == "200 text/html; charset=utf-8 <p>data</p>"
+  assert short(fromProgram(asked("/data"))) == "200 text/html; charset=utf-8 <p>data</p>"
+  assert short(fromProgram(asked("/data/numbers.bin")))
+    == "200 application/octet-stream 0123456789"
+  assert short(fromProgram(asked("/a/../css/site.css"))).startsWith("200 text/css")
+  let r = fromProgram(asked("/index.html"))
+  assert r.value("Cache-Control") == "max-age=3600"
+  assert r.value("X-Content-Type-Options") == "nosniff"
+  assert r.value("Accept-Ranges") == "bytes"
+  assert r.value("Last-Modified") == "-"
+}
+
+test "what a file handler does not answer with a file" {
+  assert fromProgram(asked("/missing")).status == 404
+  assert fromProgram(asked("/css")).status == 404
+  assert fromProgram(asked("/.secret")).status == 404
+  assert fromProgram(asked("/%2esecret")).status == 404
+  assert fromProgram(asked("/css%2fsite.css")).status == 404
+  assert fromProgram(asked("/css//site.css")).status == 404
+  assert fromProgram(asked("/index.html%00")).status == 404
+  let post = fromProgram(asked("/index.html", m: Post))
+  assert post.status == 405 and post.value("Allow") == "GET, HEAD"
+  assert fromProgram(asked("/index.html", m: Head)).status == 200
+}
+
+test "a tag, and a client that has the file" {
+  let first = fromProgram(asked("/index.html"))
+  let tag = first.value("ETag")
+  assert tag.startsWith("\"") and tag.byteSize == 18
+  assert fromProgram(asked("/css/site.css")).value("ETag") != tag
+  let again = fromProgram(asked("/index.html", [("If-None-Match", tag)]))
+  assert again.status == 304 and again.body.size == 0 and again.value("ETag") == tag
+  assert fromProgram(asked("/index.html", [("If-None-Match", "\"x\", W/{tag}")])).status
+    == 304
+  assert fromProgram(asked("/index.html", [("If-None-Match", "*")])).status == 304
+  assert fromProgram(asked("/index.html", [("If-None-Match", "\"other\"")])).status == 200
+}
+
+fn part(range: Str, more: List<(Str, Str)> = []): Str =
+  let r = fromProgram(asked("/data/numbers.bin", [("Range", range)] + more))
+  "{r.status} {r.value("Content-Range")} {r.body.decodeLossy}"
+
+test "a part of a file" {
+  assert part("bytes=0-3") == "206 bytes 0-3/10 0123"
+  assert part("bytes=4-") == "206 bytes 4-9/10 456789"
+  assert part("bytes=-3") == "206 bytes 7-9/10 789"
+  assert part("bytes=8-100") == "206 bytes 8-9/10 89"
+  assert part("bytes=-100") == "206 bytes 0-9/10 0123456789"
+  assert part("bytes=10-") == "416 bytes */10 "
+  assert part("bytes=-0") == "416 bytes */10 "
+  // what the handler does not cut
+  assert part("bytes=0-1,4-5") == "200 - 0123456789"
+  assert part("lines=0-1") == "200 - 0123456789"
+  assert part("bytes=5-2") == "200 - 0123456789"
+  assert part("bytes=a-b") == "200 - 0123456789"
+  assert part("bytes=99999999999999999999-") == "200 - 0123456789"
+  // only the same content is cut
+  let tag = fromProgram(asked("/data/numbers.bin")).value("ETag")
+  assert part("bytes=0-3", [("If-Range", tag)]) == "206 bytes 0-3/10 0123"
+  assert part("bytes=0-3", [("If-Range", "\"old\"")]) == "200 - 0123456789"
+  let head = fromProgram(asked("/data/numbers.bin", [("Range", "bytes=0-3")], Head))
+  assert head.status == 200
+}
+
+fn fromFolder(dir: Path, req: Request): Response needs Fs =
+  let h = files(dir)
+  h(req) on refuse(x) => x
+
+test "files of a folder, and nothing outside it" {
+  with Fs = fs.memoryFs([
+    path("/www/outside.txt"): b"outside",
+    path("/www/site/index.html"): b"<p>home</p>",
+    path("/www/site/sub/a.txt"): b"a text",
+    path("/www/site/.env"): b"key"])
+  let dir = path("/www/site")
+  Fs.makeLink(path("/www/outside.txt"), dir.join("out.txt")) orelse bug("link")
+  Fs.makeLink(path("/www/site/sub/a.txt"), dir.join("in.txt")) orelse bug("link")
+
+  assert short(fromFolder(dir, asked("/"))) == "200 text/html; charset=utf-8 <p>home</p>"
+  assert short(fromFolder(dir, asked("/sub/a.txt"))) == "200 text/plain; charset=utf-8 a text"
+  assert short(fromFolder(dir, asked("/in.txt"))) == "200 text/plain; charset=utf-8 a text"
+  assert fromFolder(dir, asked("/sub")).status == 404
+  assert fromFolder(dir, asked("/sub/")).status == 404
+  assert fromFolder(dir, asked("/missing.txt")).status == 404
+  assert fromFolder(dir, asked("/.env")).status == 404
+  // no way out of the folder
+  assert fromFolder(dir, asked("/out.txt")).status == 404
+  assert fromFolder(dir, asked("/../outside.txt")).status == 404
+  assert fromFolder(dir, asked("/sub/../../outside.txt")).status == 404
+  assert fromFolder(dir, asked("/..%2foutside.txt")).status == 404
+  assert fromFolder(dir, asked("/%2e%2e/outside.txt")).status == 404
+  assert fromFolder(dir, asked("/sub%5c..%5c..%5coutside.txt")).status == 404
+
+  let r = fromFolder(dir, asked("/sub/a.txt"))
+  let when = r.value("Last-Modified")
+  assert when.endsWith(" GMT")
+  assert fromFolder(dir, asked("/sub/a.txt", [("If-Modified-Since", when)])).status == 304
+  assert fromFolder(dir, asked("/sub/a.txt", [("If-None-Match", r.value("ETag"))])).status
+    == 304
+  let cut = fromFolder(dir, asked("/sub/a.txt", [("Range", "bytes=2-"), ("If-Range", when)]))
+  assert cut.status == 206 and cut.body == b"text"
+}
+
+fn time(r: Request): Response = ok("now")
+
+test "a table of routes with files for the rest" {
+  let h = router([get("/api/time", time)], otherwise: Some(embedded(site())))
+  let ask = (path: Str) => short(h(asked(path)) on refuse(x) => x)
+  assert ask("/api/time").endsWith("now")
+  assert ask("/css/site.css") == "200 text/css; charset=utf-8 p \{ color: red }"
+  assert ask("/nothing").startsWith("404")
+}
+
+test "the type of a file by its ending" {
+  assert contentType("a/b/photo.JPG") == "image/jpeg"
+  assert contentType("app.min.js") == "text/javascript; charset=utf-8"
+  assert contentType("font.woff2") == "font/woff2"
+  assert contentType("README") == "application/octet-stream"
+  assert contentType("archive.tar.xz") == "application/octet-stream"
+}

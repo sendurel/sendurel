@@ -151,7 +151,10 @@ pub fn route<..E>(m: Method, pattern: Str,
 pub fn router<..E>(
     routes: List<Route<..E>>,
     headAsGet: Bool = true,
-    plainPath: Bool = true)
+    plainPath: Bool = true,
+    otherwise: Option<keep (Request
+      -> Response | refuse: Response
+      needs ..E)> = None)
     : (keep (Request -> Response
       | refuse: Response
       needs ..E))
@@ -170,6 +173,7 @@ pub fn intArg(r: Request, name: Str): Int
 - Two routes with one method that fit the same paths are a `bug` when `router` is called.
 - A path that only routes of other methods fit is answered 405, with `Allow`. A path that none fits is answered 404.
 - `HEAD` goes to the route of `GET` when it has none of its own. With `headAsGet: false` it does not, and is answered 405.
+- With `otherwise: Some(handler)`, a path that no route fits goes to that handler in place of the 404. [Files](files.md) uses it.
 - The parts are those of the normal path, so `/a/../notes/7` is `/notes/7`. With `plainPath: false`, a path with a `.` or `..` part, written or as `%2e`, fits no route and is answered 404. A part may hold a `/` after it is decoded: check it before it becomes part of a file's path.
 - `routes.under("/api")` puts a table under a path.
 
