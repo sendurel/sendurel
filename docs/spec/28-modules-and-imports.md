@@ -319,6 +319,7 @@ log.field("disk", d) { ... }
 ```
 
 - A module with no entry has no prelude, and `*` on it from another package is a compile error.
+- The text `"all"` in place of a list is every public name of the module, as for a package of bindings. Each public name the module adds later is then a breaking change.
 - Each package of the standard library lists its prelude on its page in the library sketch, and `*` brings the names listed there. Until a page has a list, `*` brings nothing from that package.
 - A prelude needs no module or directory of its own.
 - A function that is mostly called with a dot does not need to be in a prelude, because a call finds it through the type. It can still be imported by name.
