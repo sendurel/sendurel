@@ -146,6 +146,13 @@ pub fn rtListWithRoom(n: Int, d: Int): Int =
 
 fn itemsAreObjects(xs: Int): Bool = rtMask(xs) % 2 == 1
 
+// Whether the caller alone holds a list. One of
+// objects keeps its mark, so that nobody has to look
+// at all its items again. One of numbers loses it, as
+// it costs nothing to mark again.
+fn aloneIn(xs: Int): Bool =
+  if itemsAreObjects(xs) then rtAlone(xs) else rtOwn(xs)
+
 // Adds a count to each of n items from an address,
 // when they are objects.
 fn shareItems(xs: Int, at: Int, n: Int) =
@@ -188,16 +195,19 @@ pub fn rtListIndexLent(xs: Int, i: Int): Int =
   sndl_load(xs + 24 + 8 * i)
 
 // `xs[i]` taken out of a list that only its slot and
-// this read hold (a count of 2): the place holds 0
+// this read hold (a count of 2, or of -2): the place holds 0
 // until the store into it (`zTakeIndex`). Otherwise
 // `rtListIndex`.
 pub fn rtListTake(xs: Int, i: Int): Int =
   let n = sndl_load(xs + 8)
-  if i < 0 or i >= n or sndl_count(xs) != 2 or not itemsAreObjects(xs) then
+  if i < 0 or i >= n or not heldTwice(xs) or not itemsAreObjects(xs) then
     return rtListIndex(xs, i)
   let x = sndl_load(xs + 24 + 8 * i)
   sndl_store(xs + 24 + 8 * i, 0)
   x
+
+fn heldTwice(xs: Int): Bool =
+  sndl_count(xs) == 2 or sndl_atomic_load32(xs + 4) == 4294967294
 
 // `a + b`, which keeps both. A list with a count of
 // one is changed in place: it grows to twice its
@@ -221,6 +231,16 @@ pub fn rtListConcat(a: Int, b: Int): Int =
     return rtListConcat(a,
       if rtInLine(b) then rtPlainOwn(b) else rtInLineOwn(b, rtItemWords(a)))
   let w = rtItemWords(a)
+  if rtMask(a) / 2 == 0 and rtMarkedAlone(a) then
+    rtUnmark(a)
+    let r = rtListConcat(a, b)
+    if itemsAreObjects(r) then
+      var i = na
+      while i < na + nb
+        rtCross(sndl_load(r + 24 + 8 * i))
+        i += 1
+      rtMarkAlone(r)
+    return r
   // `x :: xs` of a list that nothing else holds: the
   // items go before those of xs, but for a first list
   // that has room for both
@@ -312,6 +332,13 @@ pub fn rtListPush(xs: Int, x: Int, f: Int): Int =
       sndl_store(xs + 8, n + 1)
       return xs
     return pushGrown(xs, x, n)
+  if ((h >> 17) & 32767) == 0 and rtMarkedAlone(xs) then
+    rtUnmark(xs)
+    let r = rtListPush(xs, x, f)
+    if itemsAreObjects(r) then
+      if f != 0 then rtCross(x)
+      rtMarkAlone(r)
+    return r
   let r = rtAlloc(2 + roomFor(n + 1), header(kList(), 0)
     + 65536 * (((h >> 16) & 1) | f))
   sndl_store(r + 8, n + 1)
@@ -329,7 +356,7 @@ pub fn rtListPush(xs: Int, x: Int, f: Int): Int =
 fn inLineEnd(xs: Int, w: Int): Int =
   let n = sndl_load(xs + 8)
   var r = xs
-  if sndl_count(xs) == 1 then
+  if rtOwn(xs) then
     if n >= roomOf(xs) then r = withRoom(xs, if n < 2 then 4 else 2 * n)
   else
     r = rtListNewOf(if n < 3 then 4 else n + 1, w)
@@ -425,7 +452,7 @@ pub fn rtSliceFromProbe(xs: Int, a: Int) =
 pub fn rtListSliceOwn(xs: Int, a: Int, b: Int): Int =
   let n = sndl_load(xs + 8)
   if a == 0 and b == n then return xs
-  if sndl_count(xs) != 1 or rtMask(xs) / 2 != 0 or a < 0 or b > n or a > b then
+  if not aloneIn(xs) or rtMask(xs) / 2 != 0 or a < 0 or b > n or a > b then
     let r = rtListSlice(xs, a, b)
     sndl_dec_c(xs)
     return r
@@ -533,9 +560,11 @@ pub fn rtListWithOwn(xs: Int, i: Int, v: Int): Int =
     sndl_dec_c(xs)
     let _ = rtBugIndex(i)
   if sndl_count(xs) != 1 then
-    let r = rtListWith(xs, i, v)
-    sndl_dec_c(xs)
-    return r
+    if not rtMarkedAlone(xs) then
+      let r = rtListWith(xs, i, v)
+      sndl_dec_c(xs)
+      return r
+    if itemsAreObjects(xs) then rtCross(v) else rtUnmark(xs)
   putItem(xs, i, v)
   xs
 
@@ -547,6 +576,19 @@ fn putItem(xs: Int, i: Int, v: Int) =
   if itemsAreObjects(xs) then sndl_dec_c(sndl_load(xs + 24 + 8 * i))
   sndl_store(xs + 24 + 8 * i, v)
 
+// Whether the place alone holds the list, for an
+// address of item i. One of objects that threads share
+// loses its mark, since what is stored at the address
+// has none. With `put` the line is a store or a take,
+// and rtOpenedEnd puts it back. Without, the
+// next rtCross reads the counts of all the items.
+fn ownedByPlace(xs: Int, i: Int, put: Int): Bool =
+  if ownedBySlot(xs) then return true
+  if xs < 4096 or not rtMarkedAlone(xs) then return false
+  rtUnmark(xs)
+  if put == 1 and itemsAreObjects(xs) then rtOpened(xs, i)
+  true
+
 // The place of item i of the list at the
 // address `at` (a slot or a field), for a
 // place with an index (`!xs[i]`, `xs[i].f =
@@ -556,34 +598,34 @@ fn putItem(xs: Int, i: Int, v: Int) =
 // copy made before); the address of the item.
 // The place is one word: a list that has its items
 // in line becomes one of boxes.
-pub fn rtListPlace(at: Int, i: Int): Int =
+pub fn rtListPlace(at: Int, i: Int, put: Int): Int =
   let xs = sndl_load(at)
   let n = sndl_load(xs + 8)
   if i < 0 or i >= n then
     let _ = rtBugIndex(i)
   if rtInLine(xs) then sndl_store(at, rtPlainOwn(xs))
-  rtListPlaceIn(at, i)
+  rtListPlaceIn(at, i, put)
 
 /// The same for a list whose type says that it is not
 /// in line: one of numbers, or of objects.
-pub fn rtListPlaceWord(at: Int, i: Int): Int =
+pub fn rtListPlaceWord(at: Int, i: Int, put: Int): Int =
   let xs = sndl_load(at)
   let n = sndl_load(xs + 8)
   if i < 0 or i >= n then
     let _ = rtBugIndex(i)
-  if ownedBySlot(xs) then return xs + 24 + 8 * i
-  rtListPlaceIn(at, i)
+  if ownedByPlace(xs, i, put) then return xs + 24 + 8 * i
+  rtListPlaceIn(at, i, put)
 
 /// The same for a record of numbers: the address of
 /// its words in the list, or of its box in a list of
 /// boxes.
-pub fn rtListPlaceIn(at: Int, i: Int): Int =
+pub fn rtListPlaceIn(at: Int, i: Int, put: Int): Int =
   let xs = sndl_load(at)
   let n = sndl_load(xs + 8)
   if i < 0 or i >= n then
     let _ = rtBugIndex(i)
   let w = rtItemWords(xs)
-  if ownedBySlot(xs) then return xs + 24 + 8 * w * i
+  if ownedByPlace(xs, i, put) then return xs + 24 + 8 * w * i
   let r = rtListSlice(xs, 0, n)
   sndl_store(at, r)
   // the place held a count of the list it had
@@ -595,7 +637,15 @@ pub fn rtListPlaceIn(at: Int, i: Int): Int =
 /// With `drop` nothing reads the item: it is dropped
 /// here, and the result is 0.
 pub fn rtListTakeOut(at: Int, i: Int, drop: Int): Int =
-  let p = rtListPlaceIn(at, i)
+  // one that threads share keeps its mark
+  let p0 = markedItem(at, i)
+  if p0 != 0 then
+    let x = sndl_load(p0)
+    sndl_store(p0, 0)
+    if drop == 0 then return x
+    sndl_dec_c(x)
+    return 0
+  let p = rtListPlaceIn(at, i, 0)
   let xs = sndl_load(at)
   if rtInLine(xs) then return if drop == 1 then 0 else rtInLineItem(xs, i)
   let x = sndl_load(p)
@@ -610,10 +660,25 @@ pub fn rtListTakeOut(at: Int, i: Int, drop: Int): Int =
 /// Puts v, one word that the list keeps, in the place
 /// of item i, which `rtListTakeOut` emptied.
 pub fn rtListPut(at: Int, i: Int, v: Int) =
-  let p = rtListPlaceIn(at, i)
+  let p0 = markedItem(at, i)
+  if p0 != 0 then
+    rtCross(v)
+    sndl_store(p0, v)
+    return
+  let p = rtListPlaceIn(at, i, 0)
   let w = rtItemWords(sndl_load(at))
   if w > 1 then return rtUnboxTo(p, v, w)
   sndl_store(p, v)
+
+// The address of item i of the list at the address
+// `at`, when threads share the list, the place alone
+// holds it and its items are objects, else 0.
+fn markedItem(at: Int, i: Int): Int =
+  let xs = sndl_load(at)
+  if i < 0 or i >= sndl_load(xs + 8) or not itemsAreObjects(xs)
+      or not rtMarkedAlone(xs) then
+    return 0
+  xs + 24 + 8 * i
 
 // The list at the address `at`, for a slice that
 // stores into it: the place holds a list of its own
@@ -621,7 +686,7 @@ pub fn rtListPut(at: Int, i: Int, v: Int) =
 // slice's count comes on top.
 pub fn rtListLent(at: Int): Int =
   var xs = sndl_load(at)
-  if not ownedBySlot(xs) then
+  if not rtOwn(xs) then
     let r = rtListSlice(xs, 0, sndl_load(xs + 8))
     sndl_store(at, r)
     sndl_dec_c(xs)
@@ -656,7 +721,7 @@ pub fn rtBytesSliceFrom(b: Int, a: Int): Int =
 // fill less than half of the old one.
 pub fn rtStrSliceFromOwn(s: Int, a: Int): Int =
   if a == 0 then return s
-  if sndl_count(s) == 1 then
+  if rtOwn(s) then
     rtStrFromProbe(s, a)
     if cutFront(s, a) then return s
   let r = rtStrSliceFrom(s, a)
@@ -666,7 +731,7 @@ pub fn rtStrSliceFromOwn(s: Int, a: Int): Int =
 /// The same for `b[a..]` of Bytes.
 pub fn rtBytesSliceFromOwn(b: Int, a: Int): Int =
   if a == 0 then return b
-  if sndl_count(b) == 1 then
+  if rtOwn(b) then
     rtBytesFromProbe(b, a)
     if cutFront(b, a) then return b
   let r = rtBytesSliceFrom(b, a)
@@ -729,7 +794,7 @@ pub fn bListWithRoom(xs: Int, n: Int): Int =
   let size = sndl_load(xs + 8)
   // odd, so the block is a multiple of 16 bytes
   let c = (size + n) | 1
-  if sndl_count(xs) == 1 then
+  if aloneIn(xs) then
     return if roomOf(xs) >= size + n then xs else withRoom(xs, c)
   let w = rtItemWords(xs)
   let r = rtListNewOf(c, w)

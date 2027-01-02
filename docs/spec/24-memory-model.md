@@ -118,7 +118,7 @@ let p = parent.get
 - While an `update` runs, any other use of the contents of the same cell is a bug: a `value`, a `read` or a second `update`. The function gets the value as its parameter, so it has no need to ask the cell. An `update` inside a `read` is allowed, and the `read` keeps the value it was given.
 - An exit that leaves the function of an `update` leaves the cell with the value before.
 - A caught bug in an `update` breaks the cell: every later `value`, `read` and `update` of it is a bug. So does a clause that ends the block with no `resume`, and a cancel. The function may have changed the value in place by then, so there is none to give back.
-- An `update` changes a list or a map in place when its function is written at the call and takes no exit. Otherwise the function gets a copy when it changes the value. So it does in a cell that tasks on several threads use.
+- An `update` changes a list or a map in place when its function is written at the call and takes no exit. Otherwise the function gets a copy when it changes the value. It is the same on one thread and on several. So is a `var` of a provider that tasks on several threads call: a change costs no copy while the state alone holds the value.
 
 ```
 let log = Shared([1, 2])

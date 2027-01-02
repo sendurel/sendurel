@@ -81,6 +81,10 @@ header  pos.x  pos.y  mass
 - An object starts with a header word. The count is in the high half, the kind and the case below it.
 - A count of 2^31 or more sticks, so it never wraps.
 - A list, a text, a set or a map with one holder is changed in place.
+- An object that threads share is marked: its count n is kept as -n, and changes in one atomic step. What a marked object holds is marked too, so a value is marked with all its parts when it crosses to another thread, or is stored in a cell that threads share.
+- A marked object with a count of -1 has one holder as well, and that holder may change it in place. The look at the count is a load that acquires, and a holder that lets go of its count releases. So what the other holder read is over when the count says -1. Nobody can become a second holder meanwhile, since only a holder gives a count to another.
+- A list of objects keeps its mark while its one holder changes it, and what is put into it is marked. So no change looks at the other items. An address of an item that is lent to a call (`f(!xs[i])`) takes the mark off the list, and the next crossing reads the counts of all items.
+- A value that is read with no count is safe beside that: what it was read from is held by a count for that time, or is state that only the holder of its lock changes.
 - An object of at most 1,024 bytes is a block of the runtime's own region, by its size. A larger one comes from `malloc`.
 - Generic code has one copy. A function takes the words of its arguments in the order core declares them, then the givens, then the descriptors of its type variables.
 - A function marked `@specialize` has a copy for each set of types besides, with no descriptor, and with a hidden given only where the caller was passed one itself. A copy is a module of its own in the program, so it has its own object, named by the function and the types.

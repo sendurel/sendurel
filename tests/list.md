@@ -90,6 +90,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-385 | `select.sndl` | `select` does exactly one of several channel operations |
 | T-089 | `shield.sndl` | A shield block finishes although its task is canceled |
 | T-1432 | `start.sndl` | `start` gives a task as a resource, which `use` stops in order |
+| T-3506 | `state_in_place.sndl` | State that threads share is changed in place by its one holder, and what leaves the lock stays as it was |
 | T-090 | `timeout.sndl` | Timeout leaves by late |
 | T-824 | `var_and_tasks.sndl` | The ways in which a `var`, and an object that keeps state, may be used beside other tasks |
 | T-268 | `virtual_time.sndl` | `sleep` and `timeout` under the deterministic scheduler, with its clock |
