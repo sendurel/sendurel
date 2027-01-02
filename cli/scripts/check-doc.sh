@@ -23,6 +23,14 @@ has() {
   if grep -qF -- "$2" $D/log; then echo "pass  $1"
   else bad=1; echo "FAIL  $1"; echo "  not found: $2"; cat $D/log; fi
 }
+there() {
+  if [ -e "$2" ]; then echo "pass  $1"
+  else bad=1; echo "FAIL  $1: $2 is not there"; fi
+}
+gone() {
+  if [ -e "$2" ]; then bad=1; echo "FAIL  $1: $2 is there"
+  else echo "pass  $1"; fi
+}
 run() { "$SNDL" "$@" > $D/log 2>&1; code=$?; }
 
 cp -r compiler/doc/data/shop $D/shop
@@ -118,7 +126,65 @@ run doc
 expect "the pages of the app" 0 $code
 grep -q 'href="../../acme/shop/index.html"' out/doc/acme/app/index.html
 expect "which link to the dependency" 0 $?
+run doc std/json
+expect "a package of the standard library, from a package" 0 $code
+there "its pages" out/doc/std/json/index.html
+# only what a run wrote is removed by the next
+echo mine > out/doc/acme/app/mine.txt
+echo old > out/doc/acme/app/old.html
+echo old.html >> out/doc/acme/app/.written
+run doc
+there "a file of another stays" out/doc/acme/app/mine.txt
+gone "a page of an earlier run goes" out/doc/acme/app/old.html
 cd $D || exit 1
+
+# a folder that is no package is refused, and
+# nothing beside the pages is removed
+mkdir -p w/sub w/out/bin w/out/doc/other
+cd w || exit 1
+echo 'fn main() = print(1)' > a.sndl
+echo b > out/bin/app; echo o > out/doc/other/o
+run doc .
+expect "a folder with no manifest" 2 $code
+has "is said" "has no package.toml"
+cd sub || exit 1
+run doc ..
+expect "the folder above with no manifest" 2 $code
+cd .. || exit 1
+there "a program in out/ stays" out/bin/app
+there "the pages of another stay" out/doc/other/o
+run doc a.sndl
+expect "a file alone" 0 $code
+there "its pages" out/doc/a/index.html
+there "the pages of another still stay" out/doc/other/o
+cp a.sndl ..sndl
+run doc ..sndl
+expect "a file whose name is no folder" 1 $code
+has "is said" "cannot name the folder of the pages"
+there "a program in out/ still stays" out/bin/app
+cd $D || exit 1
+
+# a module named index, and a folder of docs/ that
+# links to itself
+mkdir -p ix/src/p ix/src/index ix/docs
+cat > ix/package.toml <<'X'
+[package]
+name    = "acme/ix"
+version = "0.1.0"
+kind    = "library"
+exports = ["p", "index"]
+X
+echo 'pub fn one(): Int = 1' > ix/src/p/p.sndl
+echo 'pub fn two(): Int = 2' > ix/src/index/index.sndl
+printf '# Notes\n\nSee [the end](#the-end).\n\n## The end\n' > ix/docs/notes.md
+ln -s . ix/docs/a
+timeout 60 "$SNDL" doc ix > $D/log 2>&1
+expect "a package with a module named index" 0 $?
+grep -q "Modules" ix/out/doc/acme/ix/index.html
+expect "keeps the page of the package" 0 $?
+there "and the module has its own page" ix/out/doc/acme/ix/_index.html
+grep -q 'id="the-end"' ix/out/doc/acme/ix/docs/notes.html
+expect "a heading of a page has an id" 0 $?
 
 # the search
 if command -v node > /dev/null 2>&1; then
