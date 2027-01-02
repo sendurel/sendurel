@@ -1175,11 +1175,12 @@ holds a pinned one is pinned too (`pinnedTy`,
 kinds.sndl).
 
 - U14: a pinned value does not leave its task. It
-  is not captured by `spawn`, not used in a branch
-  of `par` or `race` when it was bound before, not
-  a type argument that a call or a type puts in a
-  `Channel`, and not stored in a `Shared`. The
-  message names the pinned type.
+  does not fill a type variable marked `resource`, as
+  that of `spawn`. It is not captured by `spawn`, not
+  used in a branch of `par` or `race` when it was bound
+  before, not a type argument that a call or a type
+  puts in a `Channel`, and not stored in a `Shared`.
+  The message names the pinned type.
   A kept function captures none, and an object only
   when its type is pinned (`lamEnd`, ucheck.sndl).
 - U15: only a type variable marked `pinned` takes
@@ -1203,12 +1204,13 @@ let v = hold(Window(2))     // U15
 `List`, `Map`, `Set`, `Option` and `Result` mark
 their variables `pinned`.
 
-A variable marked `pinned` takes a resource too,
-pinned or not.
+A variable marked `resource` or `pinned` takes a
+resource too (`takesResource`, urec.sndl), and only
+one marked `pinned` a pinned one.
 
 - R09 and U11: a variable marked `unique` takes no
   resource, in a type and at a call.
-- In the body of a `<pinned T>` function, `T` is a
+- In the body of a function with either mark, `T` is a
   resource (`uResVars`, urec.sndl): U08 refuses a
   `T` bound with `let` or `var`, U09 one dropped,
   U07 one captured. The message names the
@@ -1219,13 +1221,12 @@ pinned or not.
   `spawnWith` of core (`withHandOver`,
   blookup.sndl), since a function is found by its
   name and first argument alone. The message says
-  `spawn`. It takes over a resource, and refuses a
-  pinned value (U14) and a borrow (U11). The block
-  in its body runs once, so there it owns the value
-  (`UCtx.hands`).
+  `spawn`. Its `T` is marked `resource`, and a call has
+  no rule of its own. The block in its body runs once,
+  so there it owns the value (`UCtx.hands`).
 
 ```
-fn forget<pinned T>(x: T) = ()   // U09
+fn forget<resource T>(x: T) = () // U09
 ```
 
 What a block may use from outside, and what a call
@@ -1308,7 +1309,7 @@ A type marked `@finish` has rules of its own
 (`finishTy`, kinds.sndl). The walk that finds a
 dropped parameter looks at the names of a `use` too
 when their type must be finished, also a `T` marked
-`pinned`. The bodies of std/sync are left out: the
+`resource` or `pinned`. The bodies of std/sync are left out: the
 end of a scope closes what a channel holds.
 
 U19 is for a `use` of a value that holds no

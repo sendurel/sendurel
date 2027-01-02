@@ -516,7 +516,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-3487 | `index_names_borrow.sndl` | `let d = cs[1]` names a borrow of the item, for every collection |
 | T-3427 | `item_in_its_place.sndl` | An item that is not plain is named, exchanged or taken out |
 | T-368 | `kept_var.sndl` | A kept function takes the `var` it captures; a later assignment to the name makes a new variable, so a function stored in its own `var` forms no cycle |
-| T-1625 | `match_of_use.sndl` | A pattern on a name of a `use`: the part that an arm takes is closed once, and a pattern on `&x` only reads |
+| T-1625 | `match_of_use.sndl` | A pattern on a name of a `use`: the part that an arm takes is closed once, and a pattern on `&o` only reads, so the `use` closes the whole |
 | T-1624 | `moved_in_block.sndl` | A resource of a `use` that moves inside a branch of `par` or `race`, or inside the block of `supervise` or `scope`, is closed once |
 | T-1622 | `moved_operand.sndl` | A resource that is moved into a call, a tuple, a list, a map, a field or a change is closed when a later part leaves by an exit, a bug or a cancel |
 | T-077 | `object_var.sndl` | A counter object that captures a var |
@@ -526,6 +526,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1273 | `pinned_variable.sndl` | A type variable marked `pinned` takes any type, also a resource |
 | T-610 | `program_writer.sndl` | A writer that the program made is lent what is written to it, as one of the system is, and gives back nothing it was not given |
 | T-1274 | `provider_state.sndl` | A provider that keeps state: a block that may only exit, and turns |
+| T-3484 | `resource_variable.sndl` | A type variable marked `resource` takes a plain, a unique and a resource type, and its value may go to another task |
 | T-075 | `return_resource.sndl` | A function hands an open resource to its caller |
 | T-082 | `shared_weak.sndl` | A Shared cell, same on two handles, and a Weak reference that goes empty |
 | T-1429 | `slice_holds_array.sndl` | A slice with a name holds its array until its last use: what stays free meanwhile, and after it |
@@ -588,7 +589,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-817 | `choose_after_cleanup.sndl` | A `choose` in a `for` over a generator whose cleanups are all over, or not begun, at its `yield` |
 | T-092 | `choose_require.sndl` | Choose and require find a pair of numbers |
 | T-940 | `collected.sndl` | A block that collects inside a search: each branch has its own list |
-| T-1276 | `either.sndl` | `either` with more than two blocks, `either` as a name, and an object that a branch makes |
+| T-1276 | `either.sndl` | `either` with more than two blocks, `either` as a name, and an object that a branch owns |
 | T-795 | `fail_in_a_for.sndl` | A `for` over a generator whose body ends with `fail()` ends the generator once |
 | T-093 | `first_all.sndl` | Search.first against search.all on one problem |
 | T-645 | `in_tasks.sndl` | Searches in tasks that take turns in the middle of their branches, a search whose branches run tasks, and one ended by a task's exit |
@@ -1465,6 +1466,7 @@ Each breaks one rule, which its text names.
 | T-1628 | `resource_only_lent.sndl` | A resource with no name that is only lent: nothing closes it |
 | T-1108 | `resource_open_on_exit.sndl` | An exit leaves a function before it closes its resource |
 | T-378 | `resource_unique_var.sndl` | A resource fills a type variable marked `unique` |
+| T-3485 | `resource_variable.sndl` | What a type variable marked `resource` does not take, and what the body does not do with its value |
 | T-1209 | `rest_by_name.sndl` | A rest parameter is not passed by name |
 | T-991 | `rest_dropped.sndl` | A public function that calls a parameter with `..R` and writes no `..R` after its result |
 | T-1137 | `rest_in_out.sndl` | A rest parameter that is in-out |

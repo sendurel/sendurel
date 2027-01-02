@@ -167,7 +167,33 @@ c.next()
 - A `Route` with a plain `Handler` type is plain for every value, and `routes.find(...)` may copy one out. A handler that counts its calls keeps the count in a `Shared` cell.
 - A `Route` whose handler type is marked unique is unique, and so is the table that holds it.
 
-**A type variable stands for a plain type, unless its declaration marks it.** `fn pair<T>(x: T): (T, T)` may copy a `T`, since no unique type can fill it. A marked variable may be filled with a unique type, and the body then only moves and lends its values. The core collections mark theirs, so a list of counters exists, and so do `Option` and `Result`: `Option<Counter>` is unique, and `Option<Int>` stays plain. A variable marked `unique` is never a resource. One marked `pinned` may be, as the next paragraph shows.
+**A type variable stands for a plain type, unless its declaration marks it.** `fn pair<T>(x: T): (T, T)` may copy a `T`, since no unique type can fill it. A marked variable may be filled with a unique type, and the body then only moves and lends its values. The core collections mark theirs, so a list of counters exists, and so do `Option` and `Result`: `Option<Counter>` is unique, and `Option<Int>` stays plain. A variable marked `unique` is never a resource. Two more marks take one, and each takes what the one above it takes:
+
+| Mark | What may fill `T` | What the body does with a `T` |
+| --- | --- | --- |
+| none | A plain type | Copies it |
+| `unique T` | A unique type too | Moves and lends it |
+| `resource T` | A resource too | Passes it on, also to another task |
+| `pinned T` | A pinned type too, so any | Passes it on, in its own task |
+
+- The body of a function with `<resource T>` or `<pinned T>` treats a `T` as a resource. It binds none with `let` or `var`, and moves each one it owns: into the result, a call that takes it, or a value it builds.
+- Since the `T` may be a value that must be finished, a `use` of one does not end it at a normal end: it is passed on there too.
+- `spawn`, `channel` and `send` say `resource T`, so a function with the same mark may call them with its `T`.
+- The core collections, `Option` and `Result` say `pinned T`. So `List<Window>` and `Option<File>` exist, and each is a resource when its item is one, as Resources says of a type that holds one.
+
+```
+fn swap<pinned T>(p: (T, T)): (T, T) =
+  match p
+    (a, b) => (b, a)
+
+fn serve<resource T>(x: T,
+    f: keep T -> ()) needs Async =
+  scope s
+    s.spawn(x) { y => f(y) }
+
+fn forget<resource T>(x: T) = ()
+// error: x may be a resource, dropped
+```
 
 **A value tied to its thread is pinned.** Some handles of a system work only on the thread that made them, as a window of a GUI toolkit. Their type is marked `@pinned`, an annotation of core. A pinned type is unique, and a value that holds a pinned one is pinned too.
 
@@ -179,18 +205,7 @@ pub resource opaque data Window =
 
 - A pinned value does not leave its task. It is not captured by `spawn`, not moved or lent into a branch of `par` or `race`, not sent on a channel, and not stored in a `Shared`. Each is a compile error that names the pinned type.
 - A kept function captures no pinned value, also not one marked `unique`: its type does not say that it stays in its task. An object holds one when its type is marked `@pinned`.
-- A type variable marked `pinned` may be filled with a pinned type, as well as a unique or a plain one, and its body keeps the value in its task. The core collections, `Option` and `Result` mark theirs so: `fn first<pinned T>(xs: &List<T>)`. A variable marked `unique` refuses a pinned type.
-- A type variable marked `pinned` also takes a resource, pinned or not. So `List<Window>` and `Option<File>` exist, and each is a resource, as Resources says of a type that holds one.
-- The body of a function with `<pinned T>` treats a `T` as a resource. It binds none with `let` or `var`, and moves each one it owns: into the result, a call that takes it, or a value it builds. A variable marked `unique` or not marked refuses a resource. Since the `T` may be a value that must be finished, a `use` of one does not end it at a normal end: it is passed on there too.
-
-```
-fn swap<pinned T>(p: (T, T)): (T, T) =
-  match p
-    (a, b) => (b, a)
-
-fn forget<pinned T>(x: T) = ()
-// error: x may be a resource, dropped
-```
+- A type variable takes a pinned type when it is marked `pinned`, and its body keeps the value in its task.
 - Concurrency says which thread such a task runs on.
 
 **Library values that are meant to be shared are plain.** A `Channel`, the `deterministic` scheduler, a `Mock` and the in-memory providers of the library are plain handles to a shared cell inside. They can be copied and given to several tasks.
