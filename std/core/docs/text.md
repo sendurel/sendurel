@@ -191,6 +191,7 @@ pub alias Template = TemplateOf<Shown>
 
 - `parts` has the text between the insertions, so it has one more item than `values`.
 - `V` is the type of the values. A function that takes a `TemplateOf<Value>` gets each insertion as a `Value`.
+- `Template` names the type in a signature. A value made by hand, and a pattern, is written `TemplateOf(parts, values)`, since an alias makes no value.
 - `Shown` is a value of an insertion of a `Template`. It holds the text the value's `Show` writes, and `"{v}"` gives that text. A function that escapes or quotes its values reads them so.
 
 ```

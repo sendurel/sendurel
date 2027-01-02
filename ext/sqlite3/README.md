@@ -245,7 +245,7 @@ let rows = db.querySql(sql"""
 | A value inside a comment | `-- {x}` |
 | A name or a digit right after a value | `{x}0` |
 | A `?` | `id = ?` |
-| A parameter with a name | `id = :id`, `@id`, `$id` |
+| A parameter with a name or a number | `id = :id`, `@id`, `$id`, `$1` |
 | More than one statement | `select 1; select 2` |
 | No statement | An empty text, or a comment only |
 | Quotes or a `/*` comment that do not end | `name = 'ann` |
