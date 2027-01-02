@@ -15,6 +15,7 @@ import std/json
 | [core](../std/core/README.md) | Numbers, text, lists, maps, options, sequences, tasks |
 | [archive](../std/archive/README.md) | Zip and tar, safe unpacking, an archive as a provider of `Fs`, office packages |
 | [cli](../std/cli/README.md) | Flags, options, subcommands, the help text and completion in a shell |
+| [code](../std/code/README.md) | The tree of quoted code: what a `Code<F>` argument says, node by node |
 | [collections](../std/collections/README.md) | A hashing table, a heap, a deque, a set of bits |
 | [compress](../std/compress/README.md) | Deflate, zlib and gzip, and reading Zstandard, at once and as streams |
 | [configuration](../std/configuration/README.md) | Settings joined from files, the environment and the arguments |

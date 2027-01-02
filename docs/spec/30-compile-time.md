@@ -565,12 +565,75 @@ first(empty)
 
 ## Quoted code
 
-A parameter of type `Code<F>` receives its argument as written, not as a compiled function. Two functions of core take one in version 0.1, and the compiler supplies both:
+A parameter of type `Code<F>` receives its argument as written: the compiled function, and beside it the source, the place and the tree of the code.
+
+```
+fn find(p: Code<User -> Bool>): Str =
+  "where {p.text}"
+
+let min = 18
+find(u => u.age >= min)
+// "where u => u.age >= min"
+```
+
+The caller writes the argument as for a parameter of type `F`. The call looks like any other.
+
+**What the argument is.** One of five forms:
+
+- a lambda, `u => u.age >= min`;
+- a block, for a block type: `measure { work() }`;
+- a dot function, `.age >= 18`;
+- a function by its name, `isAdult`;
+- quoted code that the function around took, passed on as it is.
+
+Any other value is a compile error. Quoted code is written where it is given.
+
+```
+let f = (u: User) => u.age >= 18
+find(f)               // compile error
+find(u => f(u))       // fine
+```
+
+**How it is checked.** The argument is checked as a value of type `F`, with the exits and the effects that `F` allows. A lambda that is wrong for `F` is wrong here, with the same message.
+
+**The type.** `Code<F>` is the one type whose variable takes a function type with no `keep`. Such a value holds a borrowed function, so it is a borrow itself:
+
+- It is the type of a parameter only. A field and a result of the type are compile errors.
+- In the body it is read and passed on. It is not stored in a list or a record, and not returned.
+
+`Code<keep F>` has no such limit, and holds a function that is kept.
+
+**What core gives.**
+
+```
+pub fn call<F>(c: Code<F>): F
+pub fn text<F>(c: Code<F>): Str
+pub fn site<F>(c: Code<F>): Site
+```
+
+- `c.call` is the function. `let f = c.call` and then `f(user)` runs it. It runs as the lambda would, with the names of the function around it.
+- `c.text` is the source as written, from the first character of the argument to its last.
+- `c.site` is where the argument is written. Its `id` differs for each place in a program, so it is a key of a cache.
+
+**The tree.** The package [`std/code`](../../std/code/README.md) reads the tree of the code: each node with its case, its type, its place and its source. The compiler writes the tree into the program as constant data where the call stands. No function of a library runs in the compiler.
+
+**A name of the function around.** The tree says what each name in the code is:
+
+| Case | The name is | The tree has |
+| --- | --- | --- |
+| `Local` | bound in the quoted code | its variable |
+| `Outside` | a `let`, a parameter or a pattern name of the function around, of a type with a `Codec` | its value at the call, as `Plain` |
+| `Held` | any other name of the function around: a `var`, an in-out parameter, a function, a borrow, a unique value | its variable only |
+| `Global` | a name of a module | its full name |
+
+**A cost only where it is asked.** A lambda given to a parameter of type `F` is compiled as before. Only an argument for a `Code<F>` carries its source and its tree.
+
+`assert` and `nameOf` of core take quoted code too, and the compiler supplies both:
 
 - `assert` shows the value of each part of its condition when it fails.
 - `nameOf(x)` gives the name of what is written there, as text.
 
-A function of a program with a parameter of type `Code<F>`, and a library that reads the tree of the code, are planned, not in version 0.1. [The roadmap](../roadmap.md) says when.
+Not in this version: quoted code made by compile-time code, quoted code as a `let`, and the code of a function by an annotation. [The roadmap](../roadmap.md) says when.
 
 ## Call-site information
 

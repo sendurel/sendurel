@@ -1,0 +1,810 @@
+// compiler/core/src/core/lquote.sndl
+// Quoted code: the value of a `Code<F>`, made where
+// the call stands. It holds the compiled function, the
+// source, the place, the tree and the values of the
+// outside names.
+//
+// The tree is written from the checked tree, with the
+// sugar that has one plain meaning removed: an operator
+// is a call of its operation, an argument stands at the
+// place of its parameter, `x += 1` assigns a call. It is
+// a text of lines, which std/code reads: its file
+// read.sndl has the form. The text is a constant of the
+// program.
+
+import sndl/check
+import sndl/check {
+  CBlock, CExpr, CKind, CParam, CPat, CPatKind, CStmt, CStmtKind, Ty,
+  What, YRow,
+}
+import sndl/source { Range }
+
+// The state of one tree.
+data QW = (
+  // the source of the file, and where the quoted code
+  // stands in it
+  src: Str,
+  from: Int,
+  to: Int,
+  // where each read of a local stands, with where the
+  // local is bound; the places of binding, each once
+  uses: Map<Int, Int> = [:],
+  bounds: List<Int> = [],
+  // the number of each variable, by where it is bound
+  ids: Map<Int, Int> = [:],
+  next: Int = 0,
+  // the outside names whose value the call takes: where
+  // each is bound, with its place among the values
+  outs: Map<Int, Int> = [:],
+  // the last binding of each name, for a read that the
+  // checker did not note
+  names: Map<Str, Int> = [:],
+  strays: List<Str> = [],
+  // the lines of the types, each once
+  types: List<Str> = [],
+  typeIx: Map<Str, Int> = [:],
+)
+
+/// The form `quoted` of the checker: the
+/// argument, the reads of its locals, and the
+/// outside names whose value is data.
+pub fn quotedL(lx: !LX, c: CExpr, parts: List<CExpr>): Expr =
+  let at = c.range.start
+  var qid = -1
+  for (k, e) in lx.db.entries.indexed
+    if e.what == WCase and e.name == "Quoted" and e.module == 0 then qid = k
+  let vid = coreFn(lx, "codeValue")
+  if parts.size < 2 or qid < 0 or vid < 0 then
+    return unsupported(!lx, "quoted code", at, c.ty)
+  let q = lx.db.entries[qid]
+  let targs = match check.expand(lx.db, check.stripMarks(c.ty))
+    YNamed(_, args, _, _) => args
+    _ => []
+  let run = exprL(!lx, parts[0])
+  let src = lx.db.files[lx.fi].src.text
+  var w = QW(src, c.range.start, c.range.end)
+  match parts[1].kind
+    KText(pieces, _, _, _) =>
+      if not pieces.isEmpty then readUses(!w, pieces[0])
+    _ => ()
+  let lt = q.fields[4].ty
+  let pt = match check.expand(lx.db, lt)
+    YNamed(_, args, _, _) => if args.isEmpty then YHole else args[0]
+    _ => YHole
+  var values: List<Expr> = []
+  for o in parts.drop(2)
+    match o.kind
+      KLocal(n) =>
+        w.outs[o.range.start] = values.size
+        let x = Expr(at, o.ty, ELocal(localRead(lx, n), false))
+        values .= push(Expr(at, pt, ECall(FEntry(vid, "codeValue", [o.ty]),
+          [Arg(RParam(0), x)] + hiddenArgs(!lx, vid, o.givens, [o.ty], at),
+          [], false)))
+      _ => ()
+  let tree = (["0"] + qexpr(lx, !w, parts[0])).join("\n")
+  let text = (["{w.types.size}"] + w.types).join("\n") + tree[1..]
+  let args = [
+    Arg(RParam(0), run),
+    Arg(RParam(1), Expr(at, lx.strTy, EStr(src[c.range.start..c.range.end]))),
+    Arg(RParam(2), siteE(lx, at, pathId(lx.db.files[lx.fi].path, at))),
+    Arg(RParam(3), Expr(at, lx.strTy, EStr(text))),
+    Arg(RParam(4), Expr(at, lt, EList(values)))]
+  Expr(at, c.ty, ECall(FEntry(qid, entryName(lx, qid), targs), args, [],
+    false))
+
+// The id of a place that differs between two files: a
+// number made of the path, then the offset.
+fn pathId(path: Str, at: Int): Int =
+  var h = 7
+  for b in path.bytes
+    h = (h * 31 + b.toInt) % 2147483647
+  h * 4294967296 + at
+
+fn readUses(w: !QW, table: Str) =
+  if table == "" then return
+  for pair in table.split(",")
+    let (a, b) = pair.splitOnce("=") orelse continue
+    let read = parseInt(a) orelse continue
+    let bound = parseInt(b) orelse continue
+    w.uses[read] = bound
+    if not w.bounds.has(bound) then w.bounds .= push(bound)
+
+// ---- the lines
+
+fn esc(s: Str): Str =
+  if not (s.contains("\\") or s.contains("\n") or s.contains("\t")) then
+    return s
+  s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+
+// A node: its kind, the counts, where it stands from the
+// start of the quoted code, its type, its other numbers,
+// its texts, and then the lines of its parts.
+fn qn(w: QW, kind: Str, r: Range, ty: Int, nums: List<Int>, texts: List<Str>,
+      parts: List<List<Str>>): List<Str> =
+  var head = [kind, "{parts.size}", "{3 + nums.size}", "{r.start - w.from}",
+    "{r.end - w.from}", "{ty}"]
+  for n in nums
+    head .= push("{n}")
+  for t in texts
+    head .= push(esc(t))
+  var out = [head.join("\t")]
+  for p in parts
+    out = out + p
+  out
+
+// ---- types
+
+fn qintern(w: !QW, line: Str): Int =
+  let known = w.typeIx.get(line) orelse -1
+  if known >= 0 then return known
+  let i = w.types.size
+  w.types .= push(line)
+  w.typeIx[line] = i
+  i
+
+// The name of an entry in full: the path of its module,
+// a dot, the name. A name of core has no path, and
+// neither has one of a module with no name.
+fn fullName(lx: LX, id: Int): Str =
+  if id < 0 or id >= lx.db.entries.size then return "?"
+  let e = lx.db.entries[id]
+  if e.module == 0 then return e.name
+  let m = lx.db.mods[e.module]
+  // a program of one file and a test file have no name
+  if m.name == "" or m.name.endsWith(".sndl")
+      or m.display.endsWith(".sndl") then
+    return e.name
+  let path = if m.display != "" then m.display else m.name
+  path + "." + e.name
+
+// An alias is what it stands for. The three number
+// types that core names twice have the name a program
+// writes.
+fn coreName(module: Int, name: Str): Str =
+  if module != 0 then name
+  else if name == "I64" then "Int"
+  else if name == "F64" then "Float"
+  else if name == "U8" then "Byte"
+  else name
+
+fn qty(lx: LX, w: !QW, t0: Ty): Int =
+  let t = check.expand(lx.db, check.stripMarks(t0))
+  var fs: List<Str> = []
+  match t
+    YNamed(ref, args, _, _) =>
+      let e = lx.db.entries[ref]
+      if e.module == 0 and e.name == "Never" then fs = ["X"]
+      else
+        fs = ["N", esc(coreName(e.module, fullName(lx, ref)))]
+        for a in args
+          fs .= push("{qty(lx, !w, a)}")
+    YVar(n, _) => fs = ["V", n]
+    YTuple(items) =>
+      fs = ["P"]
+      for a in items
+        fs .= push("{qty(lx, !w, a)}")
+    YUnit => fs = ["U"]
+    YFn(ps, r, row, keep, u) => fs = qsig(lx, !w, "F", ps, r, row, keep, u)
+    YBlock(r, row, keep, u) => fs = qsig(lx, !w, "B", [], r, row, keep, u)
+    YBorrow(i) => fs = ["R", "{qty(lx, !w, i)}"]
+    YSlice(i, _) => fs = ["R", "{qty(lx, !w, i)}"]
+    YInOut(i) => return qty(lx, !w, i)
+    YBy(i, _) => return qty(lx, !w, i)
+    YValue(text) =>
+      fs = ["C", if text == "true" or text == "false" then "bool" else "int",
+        text]
+    _ => fs = ["H"]
+  qintern(!w, fs.join("\t"))
+
+fn qsig(lx: LX, w: !QW, word: Str, ps: List<Ty>, r: Ty, row: YRow,
+        keep: Bool, u: Bool): List<Str> =
+  let rest = if row.rests.isEmpty then "" else row.rests[0]
+  var fs = [word, if keep then "1" else "0", if u then "1" else "0", rest,
+    "{qty(lx, !w, r)}", "{ps.size}"]
+  for p in ps
+    fs .= push("{qty(lx, !w, p)}")
+  fs .= push("{row.exits.size}")
+  for x in row.exits
+    fs .= push(x.name)
+    fs .= push(match x.ty
+      Some(xt) => "{qty(lx, !w, xt)}"
+      None => "-1")
+  fs .= push("{row.needs.size}")
+  for n in row.needs
+    fs .= push("{qty(lx, !w, n)}")
+  fs
+
+// ---- variables
+
+fn qid(w: !QW, bound: Int): Int =
+  let known = w.ids.get(bound) orelse -1
+  if known >= 0 then return known
+  let i = w.next
+  w.next += 1
+  w.ids[bound] = i
+  i
+
+// The number of a name that is bound in the node at `r`:
+// the first place in it where a read found the name
+// bound. A name that nothing reads has a number of its
+// own.
+fn qbinder(w: !QW, name: Str, r: Range): Int =
+  var best = -1
+  let n = name.byteSize
+  for b in w.bounds
+    if b < r.start or b >= r.end or (best >= 0 and b >= best) then continue
+    if b + n <= w.src.byteSize and w.src[b..b + n] == name then best = b
+  if best < 0 then best = -2 - r.start
+  w.names[name] = best
+  qid(!w, best)
+
+// A variable where it is bound.
+fn qvar(lx: LX, w: !QW, kind: Str, name: Str, r: Range, t: Ty,
+        parts: List<List<Str>> = []): List<Str> =
+  let id = qbinder(!w, name, r)
+  qn(w, kind, r, qty(lx, !w, t), [id], [name], parts)
+
+// A read of a local: one of the quoted code, one of the
+// function around whose value the call takes, or one
+// that is held.
+fn qlocal(lx: LX, w: !QW, c: CExpr, name0: Str, kind: Str = ""): List<Str> =
+  let name = if name0 == "." then "it" else name0
+  let ty = qty(lx, !w, c.ty)
+  var b = w.uses.get(c.range.start) orelse -1
+  var inside = b >= w.from and b < w.to
+  if b < 0 then
+    if w.names.has(name) then
+      b = w.names.get(name) orelse -1
+      inside = true
+    else
+      if not w.strays.has(name) then w.strays .= push(name)
+      b = -1000000000 - (w.strays.indexOf(name) orelse 0)
+  let id = qid(!w, b)
+  if kind != "" then return qn(w, kind, c.range, ty, [id], [name], [])
+  if inside then return qn(w, "Local", c.range, ty, [id], [name], [])
+  let o = w.outs.get(b) orelse -1
+  if o >= 0 then return qn(w, "Outside", c.range, ty, [id, o], [name], [])
+  qn(w, "Held", c.range, ty, [id], [name], [])
+
+// ---- expressions
+
+fn opName(op: Str): Str =
+  match op
+    "+" => "add"
+    "-" => "sub"
+    "*" => "mul"
+    "/" => "div"
+    "%" => "rem"
+    "**" => "pow"
+    "&" => "bitAnd"
+    "|" => "bitOr"
+    "^" => "bitXor"
+    "<<" => "shl"
+    ">>" => "shr"
+    "+%" => "wrapAdd"
+    "-%" => "wrapSub"
+    "*%" => "wrapMul"
+    "==" => "eq"
+    "!=" => "ne"
+    "<" => "lt"
+    "<=" => "le"
+    ">" => "gt"
+    ">=" => "ge"
+    "::" => "cons"
+    _ => op
+
+// The name core fixes for a range.
+fn rangeName(op: Str, lo: Bool, hi: Bool): Str =
+  if lo and hi then (if op == "..=" then "rangeClosed" else "range")
+  else if lo then "rangeFrom"
+  else if hi then (if op == "..=" then "rangeToClosed" else "rangeTo")
+  else "rangeAll"
+
+// A literal: its kind and its text, as the reader takes
+// them.
+fn qlit(lx: LX, w: !QW, c: CExpr, text: Str): List<Str> =
+  let ty = qty(lx, !w, c.ty)
+  var kind = "int"
+  var v = text.replace("_", "")
+  if text == "true" or text == "false" then
+    kind = "bool"
+    v = text
+  else if text.startsWith("'") then
+    kind = "char"
+    v = charText(text)
+  else if text.startsWith("b'") then
+    let cs = charText(text[1..]).chars.toList
+    v = "{if cs.isEmpty then 0 else cs[0].code.toInt}"
+  else if text.startsWith("b\"") or text.startsWith("x\"") then
+    kind = "bytes"
+    v = text
+  else
+    let n = tyName(lx, c.ty)
+    if n == "F64" or n == "F32" or n == "Decimal" or (not v.startsWith("0x")
+        and (v.contains(".") or v.contains("e"))) then
+      kind = "float"
+  qn(w, "Lit", c.range, ty, [], [kind, v], [])
+
+fn qlist(lx: LX, w: !QW, xs: List<CExpr>): List<List<Str>> =
+  var out: List<List<Str>> = []
+  for x in xs
+    out .= push(qexpr(lx, !w, x))
+  out
+
+// A form that has no case yet: `Other` with its word,
+// and every expression and block under it.
+fn qother(lx: LX, w: !QW, c: CExpr, word: Str): List<Str> =
+  let ps = check.exprParts(c)
+  var parts = qlist(lx, !w, ps.exprs)
+  for b in ps.blocks
+    parts .= push(qblock(lx, !w, b))
+  qn(w, "Other", c.range, qty(lx, !w, c.ty), [], [word], parts)
+
+fn qexpr(lx: LX, w: !QW, c: CExpr): List<Str> =
+  let r = c.range
+  match c.kind
+    KLit(text) => qlit(lx, !w, c, text)
+    KText(pieces, inserts, _, _) =>
+      let ty = qty(lx, !w, c.ty)
+      if inserts.isEmpty then
+        return qn(w, "Lit", r, ty, [],
+          ["str", if pieces.isEmpty then "" else pieces[0]], [])
+      var parts: List<List<Str>> = []
+      for (i, x) in inserts.indexed
+        if i < pieces.size and pieces[i] != "" then
+          parts .= push(qn(w, "Lit", Range(x.range.start, x.range.start), ty,
+            [], ["str", pieces[i]], []))
+        parts .= push(qexpr(lx, !w, x))
+      if pieces.size > inserts.size and pieces[inserts.size] != "" then
+        parts .= push(qn(w, "Lit", Range(r.end, r.end), ty, [],
+          ["str", pieces[inserts.size]], []))
+      qn(w, "Text", r, ty, [], [], parts)
+    KUnit => qn(w, "Lit", r, qty(lx, !w, c.ty), [], ["unit", ""], [])
+    KTuple(items) =>
+      qn(w, "TupleOf", r, qty(lx, !w, c.ty), [], [], qlist(lx, !w, items))
+    KList(items) =>
+      qn(w, "ListOf", r, qty(lx, !w, c.ty), [], [], qlist(lx, !w, items))
+    KMap(pairs) =>
+      var parts: List<List<Str>> = []
+      for p in pairs
+        match p.kind
+          KPair(k, v) =>
+            parts .= push(qn(w, "pair", p.range, -1, [], [],
+              [qexpr(lx, !w, k), qexpr(lx, !w, v)]))
+          _ => parts .= push(qexpr(lx, !w, p))
+      qn(w, "MapOf", r, qty(lx, !w, c.ty), [], [], parts)
+    KPair(k, v) =>
+      qn(w, "TupleOf", r, qty(lx, !w, c.ty), [], [],
+        [qexpr(lx, !w, k), qexpr(lx, !w, v)])
+    KLocal(name) => qlocal(lx, !w, c, name)
+    KEntry(name) => qentry(lx, !w, c)
+    KCall(callee, args, places) => qcall(lx, !w, c, callee, args, places)
+    KField(recv, name) =>
+      qn(w, "Field", r, qty(lx, !w, c.ty), [], [name], [qexpr(lx, !w, recv)])
+    KIndex(recv, index) =>
+      qn(w, "Call", r, qty(lx, !w, c.ty), [], ["index"],
+        [qexpr(lx, !w, recv), qexpr(lx, !w, index)])
+    KOp(op, operands) => qop(lx, !w, c, op, operands)
+    KLambda(params, body, _) => qlambda(lx, !w, c, params, body)
+    KIf(cond, yes, els) =>
+      var parts = [qexpr(lx, !w, cond), qblock(lx, !w, yes)]
+      if els is Some(e) then parts .= push(qexpr(lx, !w, e))
+      qn(w, "If", r, qty(lx, !w, c.ty), [], [], parts)
+    KMatch(subject, arms) =>
+      var parts = [qexpr(lx, !w, subject)]
+      for a in arms
+        var ps = [qpat(lx, !w, a.pat)]
+        if a.guard is Some(g) then ps .= push(qexpr(lx, !w, g))
+        ps .= push(qblock(lx, !w, a.body))
+        parts .= push(qn(w, "arm", a.range, -1, [], [], ps))
+      qn(w, "Match", r, qty(lx, !w, c.ty), [], [], parts)
+    KFor(pat, iter, body) =>
+      let it = qexpr(lx, !w, iter)
+      let p = qpat(lx, !w, pat)
+      qn(w, "For", r, qty(lx, !w, c.ty), [], [], [p, it, qblock(lx, !w, body)])
+    KWhile(cond, body) =>
+      qn(w, "While", r, qty(lx, !w, c.ty), [], [],
+        [qexpr(lx, !w, cond), qblock(lx, !w, body)])
+    KLoop(body) =>
+      qn(w, "Loop", r, qty(lx, !w, c.ty), [], [], [qblock(lx, !w, body)])
+    KJump(word, value) =>
+      let parts = match value
+        Some(v) => [qexpr(lx, !w, v)]
+        None => []
+      let ty = qty(lx, !w, c.ty)
+      if word == "break" then qn(w, "Break", r, ty, [], [], [])
+      else if word == "continue" then qn(w, "Continue", r, ty, [], [], [])
+      else if word == "return" then qn(w, "Return", r, ty, [], [], parts)
+      else if word == "become" then qn(w, "Become", r, ty, [], [], parts)
+      else if word.startsWith("exit ") then
+        qn(w, "Exit", r, ty, [], [word[5..]], parts)
+      else qn(w, "Jump", r, ty, [], [word], parts)
+    KBlock(b) => qblock(lx, !w, b)
+    KIs(subject, pat) =>
+      let s = qexpr(lx, !w, subject)
+      qn(w, "Is", r, qty(lx, !w, c.ty), [], [], [s, qpat(lx, !w, pat)])
+    KOrElse(subject, fallback) =>
+      qn(w, "OrElse", r, qty(lx, !w, c.ty), [], [],
+        [qexpr(lx, !w, subject), qexpr(lx, !w, fallback)])
+    KOn(subject, clauses) =>
+      var parts = [qexpr(lx, !w, subject)]
+      for cl in clauses
+        var ps: List<List<Str>> = []
+        if cl.pat is Some(p) then ps .= push(qpat(lx, !w, p))
+        ps .= push(qblock(lx, !w, cl.body))
+        parts .= push(qn(w, "exitArm", cl.range, -1, [], [cl.name], ps))
+      qn(w, "OnExit", r, qty(lx, !w, c.ty), [], [], parts)
+    KUpdate(recv, names, values) =>
+      qupdate(lx, !w, c, qexpr(lx, !w, recv), names, values)
+    KForm(word, parts, blocks) =>
+      if word == "quoted" and not parts.isEmpty then
+        return qexpr(lx, !w, parts[0])
+      if word == ".." and parts.size == 1 then
+        return qn(w, "Spread", r, qty(lx, !w, c.ty), [], [],
+          [qexpr(lx, !w, parts[0])])
+      if word == "note" and parts.size == 2 then
+        return qn(w, "Note", r, qty(lx, !w, c.ty), [], [],
+          qlist(lx, !w, parts))
+      if word == "capture" and parts.size == 1 then
+        return qn(w, "Call", r, qty(lx, !w, c.ty), [], ["capture"],
+          qlist(lx, !w, parts))
+      qother(lx, !w, c, word)
+    KHandle(_, _, _, _) => qother(lx, !w, c, "handle")
+    KSelect(_) => qother(lx, !w, c, "select")
+    KHole => qn(w, "Hole", r, qty(lx, !w, c.ty), [], [], [])
+
+// A name of a module as a value: a case with no fields
+// makes its value, and any other is a global.
+fn qentry(lx: LX, w: !QW, c: CExpr): List<Str> =
+  let ty = qty(lx, !w, c.ty)
+  if c.ref < 0 then return qn(w, "Hole", c.range, ty, [], [], [])
+  let e = lx.db.entries[c.ref]
+  if e.what == WCase then
+    return qn(w, "Make", c.range, ty, [],
+      [fullName(lx, e.parent), e.name], [])
+  qn(w, "Global", c.range, ty, [], [fullName(lx, c.ref)], [])
+
+fn qop(lx: LX, w: !QW, c: CExpr, op: Str, operands: List<CExpr>)
+    : List<Str> =
+  let r = c.range
+  let ty = qty(lx, !w, c.ty)
+  if op == "and" or op == "or" then
+    return qn(w, if op == "and" then "And" else "Or", r, ty, [], [],
+      qlist(lx, !w, operands))
+  if op == "not" then return qn(w, "Call", r, ty, [], ["not"],
+    qlist(lx, !w, operands))
+  if operands.size == 1 then
+    if op == "&" or op == "&!" then
+      return qn(w, "Lend", r, ty, [], [], qlist(lx, !w, operands))
+    if op == "!" then
+      return qn(w, "InOut", r, ty, [], [], [qplace(lx, !w, operands[0])])
+    if op == ".." then
+      return qn(w, "Spread", r, ty, [], [], qlist(lx, !w, operands))
+  match rangeParts(op)
+    Some(rp) =>
+      let (rop, hasLo, hasHi) = rp
+      return qn(w, "Call", r, ty, [], [rangeName(rop, hasLo, hasHi)],
+        qlist(lx, !w, operands))
+    None => ()
+  if op.contains(" ") then
+    // `a < b < c`: the comparisons, joined with `and`.
+    // An operand in the middle stands in two of them.
+    let ops = op.split(" ")
+    var acc: List<Str> = []
+    for (i, o) in ops.indexed
+      if i + 1 >= operands.size then break
+      let cmp = qn(w, "Call", Range(operands[i].range.start,
+        operands[i + 1].range.end), ty, [], [opName(o)],
+        [qexpr(lx, !w, operands[i]), qexpr(lx, !w, operands[i + 1])])
+      acc = if i == 0 then cmp else qn(w, "And", r, ty, [], [], [acc, cmp])
+    return acc
+  if operands.size == 1 then
+    return qn(w, "Call", r, ty, [], [if op == "-" then "neg" else "bitNot"],
+      qlist(lx, !w, operands))
+  qn(w, "Call", r, ty, [], [opName(op)], qlist(lx, !w, operands))
+
+// A call. The arguments stand in the order of the
+// declaration, one for each parameter: those of a rest
+// parameter as one list, and one that the call leaves
+// out as the node `Default`, with the name of its
+// parameter.
+fn qcall(lx: LX, w: !QW, c: CExpr, callee: Option<CExpr>, args: List<CExpr>,
+         places: List<Int>): List<Str> =
+  let r = c.range
+  let ty = qty(lx, !w, c.ty)
+  if callee is Some(f) then
+    return qn(w, "Apply", r, ty, [], [],
+      [qexpr(lx, !w, f)] + qlist(lx, !w, args))
+  if c.ref < 0 then return qother(lx, !w, c, "call")
+  let e = lx.db.entries[c.ref]
+  let ps = paramsOf(lx, c.ref)
+  // the lines of the arguments, in the order written
+  var lines = qlist(lx, !w, args)
+  var first: List<List<Str>> = []
+  var slots: List<List<List<Str>>> = []
+  for p in ps
+    slots .= push([])
+  var more: List<List<Str>> = []
+  for (i, a) in lines.indexed
+    let k = if i < places.size then places[i] else -1
+    if k == -2 or k == -3 then first .= push(a)
+    else if k >= 0 and k < ps.size then slots = slots with [k: slots[k].push(a)]
+    else more .= push(a)
+  var parts = first
+  for (k, p) in ps.indexed
+    if p.rest then
+      parts .= push(qn(w, "ListOf", Range(r.end, r.end), -1, [], [],
+        slots[k]))
+    else if slots[k].isEmpty then
+      parts .= push(qn(w, "Default", Range(r.end, r.end), qty(lx, !w, p.ty),
+        [], [p.name], []))
+    else parts = parts + slots[k]
+  parts = parts + more
+  var tys: List<Int> = []
+  for t in c.tys
+    tys .= push(qty(lx, !w, t))
+  if e.what == WCase then
+    return qn(w, "Make", r, ty, tys, [fullName(lx, e.parent), e.name], parts)
+  if e.what == WData then
+    return qn(w, "Make", r, ty, tys, [fullName(lx, c.ref), e.name], parts)
+  if e.what == WMember and not check.isIfaceOp(lx.db, e) then
+    return qn(w, "Observe", r, ty, tys, [e.name], parts)
+  if e.what == WOp and e.parent >= 0 then
+    // an operation of an effect: the effect, a dot, its name
+    return qn(w, "Call", r, ty, tys,
+      [fullName(lx, e.parent) + "." + e.name], parts)
+  if e.module == 0 and e.name == "assert" and parts.size >= 1 then
+    return qn(w, "Assert", r, ty, [], [], parts)
+  qn(w, "Call", r, ty, tys, [fullName(lx, c.ref)], parts)
+
+// `u with (age: 32)`, and `xs with [2: 99]`. A change
+// inside a field is an update of that field, read from
+// what is updated.
+fn qupdate(lx: LX, w: !QW, c: CExpr, of: List<Str>, names: List<Str>,
+           values: List<CExpr>): List<Str> =
+  var parts = [of]
+  for (i, v) in values.indexed
+    if names.isEmpty then
+      match v.kind
+        KPair(k, x) =>
+          parts .= push(qn(w, "setKey", v.range, -1, [], [],
+            [qexpr(lx, !w, k), qexpr(lx, !w, x)]))
+        _ => parts .= push(qn(w, "setKey", v.range, -1, [], [],
+          [qexpr(lx, !w, v)]))
+      continue
+    let name = if i < names.size then names[i] else "?"
+    let inner = match v.kind
+      KUpdate(recv, ns, vs) =>
+        if recv.kind is KHole then
+          let field = qn(w, "Field", Range(v.range.start, v.range.start),
+            qty(lx, !w, v.ty), [], [name], [of])
+          qupdate(lx, !w, v, field, ns, vs)
+        else qexpr(lx, !w, v)
+      _ => qexpr(lx, !w, v)
+    parts .= push(qn(w, "setField", v.range, -1, [], [name], [inner]))
+  qn(w, "Update", c.range, qty(lx, !w, c.ty), [], [], parts)
+
+// A lambda: its parameters as patterns, then its body.
+// The parameter of a dot function is named `it`.
+fn qlambda(lx: LX, w: !QW, c: CExpr, params: List<CParam>, body: CBlock)
+    : List<Str> =
+  let saved = w.names
+  let ps = qparams(lx, !w, c.range, params)
+  let b = qblock(lx, !w, body)
+  w.names = saved
+  qn(w, "Lambda", c.range, qty(lx, !w, c.ty), [], [], [ps, b])
+
+fn qparams(lx: LX, w: !QW, r: Range, params: List<CParam>): List<Str> =
+  var ps: List<List<Str>> = []
+  for p in params
+    if p.pat is Some(pt) then ps .= push(qpat(lx, !w, pt))
+    else
+      let name = if p.name == "." then "it" else p.name
+      let pr = if p.name == "." then Range(p.at, p.at)
+        else Range(p.at, p.at + name.byteSize + 1)
+      if p.name == "." then
+        w.names["it"] = -2 - p.at
+        ps .= push(qn(w, "pBind", pr, qty(lx, !w, p.ty),
+          [qid(!w, -2 - p.at)], ["it"], []))
+      else ps .= push(qvar(lx, !w, "pBind", name, pr, p.ty))
+  qn(w, "params", Range(r.start, r.start), -1, [], [], ps)
+
+// ---- blocks and statements
+
+// A block: one expression is that expression, and more
+// steps are a `Block`. A `with` that has no block of its
+// own takes the steps after it as its body.
+fn qblock(lx: LX, w: !QW, b: CBlock): List<Str> =
+  let steps = qsteps(lx, !w, b.stmts, 0, b)
+  if steps.size == 1 and b.stmts.size == 1 then
+    if b.stmts[0].kind is SKExpr(_) then return steps[0]
+  qn(w, "Block", b.range, qty(lx, !w, b.ty), [], [], steps)
+
+fn qsteps(lx: LX, w: !QW, stmts: List<CStmt>, from: Int, b: CBlock)
+    : List<List<Str>> =
+  var out: List<List<Str>> = []
+  let unit = qty(lx, !w, YUnit)
+  for (i, s) in stmts.indexed
+    if i < from then continue
+    let r = s.range
+    match s.kind
+      SKExpr(v) => out .= push(qexpr(lx, !w, v))
+      SKLet(pat, value) =>
+        let v = qexpr(lx, !w, value)
+        out .= push(qn(w, "Let", r, unit, [], [], [qpat(lx, !w, pat), v]))
+      SKVar(name, t, value) =>
+        let v = qexpr(lx, !w, value)
+        out .= push(qn(w, "Declare", r, unit, [], [],
+          [qvar(lx, !w, "var", name, r, t), v]))
+      SKAssign(_, target, value) =>
+        out .= push(qn(w, "Assign", r, unit, [], [],
+          [qplace(lx, !w, target), qexpr(lx, !w, value)]))
+      SKFn(name, params, body, _, _) =>
+        let v = qvar(lx, !w, "var", name, r, YHole)
+        let saved = w.names
+        let ps = qparams(lx, !w, r, params)
+        let fb = qblock(lx, !w, body)
+        w.names = saved
+        w.names[name] = -2 - r.start
+        out .= push(qn(w, "LocalFn", r, unit, [], [],
+          [v, qn(w, "Lambda", r, -1, [], [], [ps, fb])]))
+      SKUse(pat, value) =>
+        let v = qexpr(lx, !w, value)
+        out .= push(qn(w, "Use", r, unit, [], [], [qpat(lx, !w, pat), v]))
+      SKWith(effect, provider, body) =>
+        let p = qexpr(lx, !w, provider)
+        let name = match check.expand(lx.db, effect)
+          YNamed(ref, _, _, _) => fullName(lx, ref)
+          YVar(n, _) => n
+          _ => "?"
+        match body
+          Some(wb) =>
+            out .= push(qn(w, "With", r, qty(lx, !w, wb.ty), [], [name],
+              [p, qblock(lx, !w, wb)]))
+          None =>
+            // the rest of the block is its body
+            let rest = qsteps(lx, !w, stmts, i + 1, b)
+            let rr = Range(r.start, b.range.end)
+            let inner = if rest.size == 1 then rest[0]
+              else qn(w, "Block", rr, qty(lx, !w, b.ty), [], [], rest)
+            out .= push(qn(w, "With", rr, qty(lx, !w, b.ty), [], [name],
+              [p, inner]))
+            return out
+      SKForm(word, parts, blocks) =>
+        var ps = qlist(lx, !w, parts)
+        for fb in blocks
+          ps .= push(qblock(lx, !w, fb))
+        out .= push(qn(w, "Other", r, unit, [], [word], ps))
+      SKClause(cl) =>
+        out .= push(qn(w, "Clause", r, unit, [], [cl.name],
+          [qblock(lx, !w, cl.body)]))
+      SKOn(cl) =>
+        out .= push(qn(w, "OnBug", r, unit, [], [cl.name],
+          [qblock(lx, !w, cl.body)]))
+      SKHole => out .= push(qn(w, "Hole", r, unit, [], [], []))
+  out
+
+// What an assignment changes, or `!x` lends.
+fn qplace(lx: LX, w: !QW, c: CExpr): List<Str> =
+  match c.kind
+    KLocal(name) => qlocal(lx, !w, c, name, "varAt")
+    KField(recv, name) =>
+      qn(w, "fieldAt", c.range, qty(lx, !w, c.ty), [], [name],
+        [qplace(lx, !w, recv)])
+    KIndex(recv, index) =>
+      qn(w, "indexAt", c.range, qty(lx, !w, c.ty), [], [],
+        [qplace(lx, !w, recv), qexpr(lx, !w, index)])
+    _ => qn(w, "otherAt", c.range, qty(lx, !w, c.ty), [], [],
+      [qexpr(lx, !w, c)])
+
+// ---- patterns
+
+fn qpats(lx: LX, w: !QW, ps: List<CPat>): List<List<Str>> =
+  var out: List<List<Str>> = []
+  for p in ps
+    out .= push(qpat(lx, !w, p))
+  out
+
+fn qpatLit(lx: LX, p: CPat, text: Str): List<Str> =
+  if text.startsWith("\"") then return ["str", text[1..]]
+  if text == "true" or text == "false" then return ["bool", text]
+  if text.startsWith("'") then return ["char", charText(text)]
+  if text.startsWith("b'") then
+    let cs = charText(text[1..]).chars.toList
+    return ["int", "{if cs.isEmpty then 0 else cs[0].code.toInt}"]
+  let v = text.replace("_", "")
+  let n = tyName(lx, p.ty)
+  if n == "F64" or n == "F32" or n == "Decimal" then return ["float", v]
+  ["int", v]
+
+fn qpat(lx: LX, w: !QW, p: CPat): List<Str> =
+  let r = p.range
+  let ty = qty(lx, !w, p.ty)
+  match p.kind
+    PKWild => qn(w, "pAny", r, ty, [], [], [])
+    PKName(n) => qvar(lx, !w, "pBind", n, Range(r.start, r.start + 1), p.ty)
+    PKLit(text) => qn(w, "pLit", r, ty, [], qpatLit(lx, p, text), [])
+    PKCase(args) =>
+      if p.ref < 0 then return qn(w, "pHole", r, ty, [], [], [])
+      let e = lx.db.entries[p.ref]
+      // in the order of the declaration: a field that
+      // the pattern does not name is `pAny`
+      var slots: List<List<Str>> = []
+      for f in e.fields
+        slots .= push(qn(w, "pAny", Range(r.end, r.end), qty(lx, !w, f.ty),
+          [], [], []))
+      var at = 0
+      for a in args
+        match a.kind
+          PKField(name, x) =>
+            for (k, f) in e.fields.indexed
+              if f.name == name then slots = slots with [k: qpat(lx, !w, x)]
+          PKOther(word, _) =>
+            if word.startsWith("..") then continue
+            if at < slots.size then slots = slots with [at: qpat(lx, !w, a)]
+            at += 1
+          _ =>
+            if at < slots.size then slots = slots with [at: qpat(lx, !w, a)]
+            else slots .= push(qpat(lx, !w, a))
+            at += 1
+      qn(w, "pCase", r, ty, [], [fullName(lx, e.parent), e.name], slots)
+    PKTuple(items) => qn(w, "pTuple", r, ty, [], [], qpats(lx, !w, items))
+    PKList(items) =>
+      var ps: List<List<Str>> = []
+      var rest: List<List<Str>> = []
+      var restAt = -1
+      for it in items
+        match it.kind
+          PKOther(word, parts) =>
+            if word.startsWith("..") and parts.isEmpty then
+              restAt = ps.size
+              let rn = word[2..]
+              rest = [if rn == "" then qn(w, "pAny", it.range,
+                qty(lx, !w, it.ty), [], [], [])
+                else qvar(lx, !w, "pBind", rn, it.range, it.ty)]
+            else ps .= push(qpat(lx, !w, it))
+          _ => ps .= push(qpat(lx, !w, it))
+      qn(w, "pList", r, ty, [if rest.isEmpty then 0 else 1, restAt], [],
+        ps + rest)
+    PKField(name, x) =>
+      qn(w, "pRecord", r, ty, [], [name], [qpat(lx, !w, x)])
+    PKCall(call, x) =>
+      qn(w, "pThrough", r, ty, [], ["call"],
+        [qexpr(lx, !w, call), qpat(lx, !w, x)])
+    PKOther(word, parts) =>
+      if (word == ".." or word == "..=") and parts.size == 2 then
+        let lo = match parts[0].kind
+          PKLit(t) => qpatLit(lx, parts[0], t)
+          _ => ["unit", ""]
+        let hi = match parts[1].kind
+          PKLit(t) => qpatLit(lx, parts[1], t)
+          _ => ["unit", ""]
+        return qn(w, "pRange", r, ty, [if word == "..=" then 1 else 0],
+          [lo[0], lo[1], hi[1]], [])
+      if word == "record" then
+        var names: List<Str> = []
+        var ps: List<List<Str>> = []
+        for f in parts
+          match f.kind
+            PKField(name, x) =>
+              names .= push(name)
+              ps .= push(qpat(lx, !w, x))
+            PKOther(rw, _) =>
+              if rw.startsWith("..") then continue
+              names .= push("")
+              ps .= push(qpat(lx, !w, f))
+            _ =>
+              names .= push("")
+              ps .= push(qpat(lx, !w, f))
+        return qn(w, "pRecord", r, ty, [], names, ps)
+      if word == "|" then
+        return qn(w, "pEither", r, ty, [], [], qpats(lx, !w, parts))
+      if word == "::" and parts.size == 2 then
+        return qn(w, "pCons", r, ty, [], [], qpats(lx, !w, parts))
+      if word.startsWith("as ") and parts.size == 1 then
+        let inner = qpat(lx, !w, parts[0])
+        return qvar(lx, !w, "pAs", word[3..], r, p.ty, [inner])
+      if word == "view" and parts.size == 1 then
+        return qn(w, "pThrough", r, ty, [], ["view"],
+          [qpat(lx, !w, parts[0])])
+      qn(w, "pOther", r, ty, [], [word], qpats(lx, !w, parts))

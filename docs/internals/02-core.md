@@ -233,6 +233,7 @@ Each form on the left is gone from core. It becomes the form on the right.
 | `..xs` among the elements of a rest | the lists joined with `lcat` |
 | `e note "text"` | `e` |
 | `nameOf(x)` | the text `"x"` |
+| An argument for a `Code<F>` | a call of the case `Quoted` of core: the function, its source, its `Site`, the tree as one text, and the values of the outside names |
 | A parameter left out | `EDefault` |
 | `callSite()` as a default left out | the `Site` of the call |
 | A module value with no expression | `DBuiltin` |
