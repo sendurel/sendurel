@@ -277,6 +277,7 @@ with Async = deterministic(seed: 42)
 
 - A task that its maker turns to at once runs beside the maker, on the same thread. A pair of tasks that only pass items to each other pays for no second thread.
 - A task whose maker goes on working is taken over by another thread a moment later. Tasks of two threads run at the same time, so they share only what may be shared: values that do not change, channels, `Shared` and the types of `std/sync`. When every thread waits and no timer is set, the program ends with a `bug`, as it does on one thread.
+- A task that uses up its 10 ms shows that the work is long. So the first time it does, its thread starts no new task for at least 50 ms while it has a started one to run. Until then a new task is there for a thread that becomes free. No new task waits for good: each long one causes one such wait at most. When the thread then starts one, every busy thread of the pool with no more started tasks gets one too.
 
 **`background { }` gives one piece of work a thread of its own,** whichever scheduler is in force. The caller waits for the block as for a task, and the other tasks of its thread go on.
 
