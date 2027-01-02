@@ -72,9 +72,17 @@ pub data Options = (
 - `release` is the mode of the build, release or else debug. `build.debug` says it to the program, and nothing else differs.
 - `ext` is the folder of the extras, as `extPlace` gives it, or `""` for none. A program names a file of one from there.
 
-`targetFor(target, input)` gives a target with what the manifest of the input's package says for it under `[build]`: `signReturns`, `shadowStack`, `symbols` and `maxStack`. `build` does not read them itself.
+`targetFor(target, input)` gives a target with what the manifest of the input's package says for it under `[build]`: `signReturns`, `shadowStack`, `symbols` and `maxStack`. `build` does not read them itself. It reads `spdx`.
 
 `build` gives a `Report`: the number of modules, how many objects it made and how many it took from the cache, how many forms of modules it lowered and read, the warnings, the blocks refused, and the file of notices when there is one. It stops with a `Failure`: the checker's messages, or another reason.
+
+## What a program says of itself
+
+`programListText(o, db, clibs)` gives the list of packages that the linker puts into the program, as `Job.packages`: each package with a module in the checked program, and each native package whose library it links, with what the lockfile of `Options.locked` pins, allows and grants. `Options.tool` is the version it names. The text has no time and no path, and the index of a build keeps it. A runner of tests has none. `listed.sndl` has the rule.
+
+`licenseStops` gives the messages for the packages whose license `[licenses]` of the program's manifest does not allow, and `build` stops at them. `licenseMessages` is the same for a program that was only checked. `auditOf` gives what `sndl audit` prints, and `packagesIn` reads the list of a built program.
+
+`spdxText` writes the bill of materials, an SPDX 2.3 document in JSON (`spdx.sndl`). A release build writes it as `<output>.spdx.json` when `[build]` says `spdx = true`, and `Report.spdx` names the file. `spdxSecond` is the time in it: `SOURCE_DATE_EPOCH` when it is set.
 
 ## Notices
 

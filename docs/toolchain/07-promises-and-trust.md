@@ -43,6 +43,7 @@ A passing compile is only as strong as these parts.
 - **The operating system** and the host's file and process calls.
 - **The kept compiler.** The compiler is built by an archive of an earlier commit, whose sha256 is in `dist/release/KEPT`. The first archive holds the bytes that stage 2, a compiler built by `gcc` from a kept assembly text, gave. Each later compiler is built by the one before it, so a fault of a compiler can be passed on. The fixed point shows that the compiler builds itself to the same bytes. It does not show that the bytes are right.
 - **The interpreter** runs compile-time code, and must agree with native code.
+- **The manifests, for licenses.** The check of `[licenses]` and the bill of materials read the `license` that each manifest says. No file of a package is read for it, so a wrong `license` passes.
 - **`unsafe` and foreign code.** The compiler cannot check them. `unsafe` needs a grant in the manifest, and the grants show where foreign code enters the tree. The declaration of a C function is believed: a wrong one can break anything.
 
 ## Hardening of a built program
@@ -82,8 +83,8 @@ The goal is that a program the compiler builds has the security features of a mo
 
 **Every system**
 
-- Built: `Entropy` for secrets, `Secret<T>` with a wipe, `fs.rooted(dir)`, a keyed hash with a seed per run for `Table`, and rule X17 that a dependency with no `allow` line uses no effect.
-- Planned: the list of packages inside a program, with the effects and grants of `main`, and a sandbox from the effects of `main` in 0.2, fuzz tests and a checked run mode in 0.2 or later and a rule that keeps operations on a `Secret` constant in time.
+- Built: `Entropy` for secrets, `Secret<T>` with a wipe, `fs.rooted(dir)`, a keyed hash with a seed per run for `Table`, rule X17 that a dependency with no `allow` line uses no effect, and the list of packages inside every program, with the effects and grants of the program, which `sndl audit` prints.
+- Planned: a sandbox from the effects of `main` in 0.2, fuzz tests and a checked run mode in 0.2 or later and a rule that keeps operations on a `Secret` constant in time.
 
 ## Known holes
 
