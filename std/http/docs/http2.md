@@ -374,7 +374,7 @@ pub data H2Limits = (
 | `streams` | More streams than this end serves. A stream that the other end reset counts until this end let it go. | The stream is refused with `REFUSED_STREAM`. |
 | `blockSize` | A header block with no end. | The connection ends with `ENHANCE_YOUR_CALM`. |
 | `listSize` | A block that unpacks to far more. | The list is cut, and `over` is true. |
-| `controls`, `controlsPerSecond` | Floods of `SETTINGS`, `PING`, `PRIORITY`, empty `DATA`, empty `CONTINUATION`, unknown frames and stream faults. | The connection ends with `ENHANCE_YOUR_CALM`. |
+| `controls`, `controlsPerSecond` | Floods of `SETTINGS`, `PING`, `PRIORITY`, empty `DATA`, empty `CONTINUATION`, `WINDOW_UPDATE` of less than 1,024 bytes, unknown frames and stream faults. | The connection ends with `ENHANCE_YOUR_CALM`. |
 | `resets`, `resetsPerSecond` | Streams that are opened and reset again and again. | The connection ends with `ENHANCE_YOUR_CALM`. |
 | `settingsTime` | Settings that get no answer. | The connection ends with `SETTINGS_TIMEOUT`. |
 | `stallTime` | A window held at zero. | The stream is reset with `CANCEL`. |
@@ -393,6 +393,7 @@ The connection ends with `GOAWAY` and the error code of the standard when the ot
 - sends a block that the header coding refuses;
 - sends more data than the window of the connection, or makes a window larger than 2^31 - 1;
 - answers settings that were not sent;
+- sends a header list with a priority that depends on its own stream;
 - sends `PUSH_PROMISE`. This end turns push off as a client and never pushes as a server.
 
 A fault of one stream resets that stream, and the connection goes on: more data than the stream's window, data after its last frame, a second header list of a request that does not end it.
