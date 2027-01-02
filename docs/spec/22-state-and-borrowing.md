@@ -537,6 +537,14 @@ let x = pop(!todo)
 - Two different fields of one record are two places. A call may change one and be lent the other, as in `up(!s.order, &s.act[0..])`, also where a name stands for the slice: `let act = &s.act[0..]` and then `up(!s.order, act)`. A lambda of the call may use the other fields too. Two items of one list, and two slices of one array, do not count so.
 - The function that is called may not use the place by its own name, as a local function could: it would have two names for one variable. It may use the other fields. A number, a `Bool` or a `Char` may be used there.
 - A clause of a `handle` around the call may read the variable while it runs. It sees it as the last finished change left it.
+- The body of a `for` may use a variable of which its generator has a part in-out, and so may a clause of a `handle` around such a call. When the part is an item of a list or an entry of a map, the list keeps its number of items and the map its keys while the generator waits. A body that adds or removes one is a `bug` when the generator goes on, or when the loop is left. Change the list after the loop, or lend the generator the whole list.
+
+```
+for x in walk(!xs[1])
+  xs[0] = x        // fine
+  xs .= push(x)    // bug
+```
+
 - A change that does not finish leaves the variable as it was. In `a .= push(100 / i)`, a bug in the division leaves `a` with the items it had. So does a clause that does not resume.
 
 ```

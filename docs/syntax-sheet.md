@@ -799,6 +799,7 @@ let q = sql"""
 
 let city: KeyPath<User, Str> =
   .address.city
+let seconds = pairs.map(.1)
 let config = lazy { parse(read(path)) }
 ```
 

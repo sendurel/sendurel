@@ -103,7 +103,7 @@ fn offsetOfBad(s: Str): Int =
   let _ = parse%s(s)
     on bad(e) => return (match e
       Invalid(_, at) => at
-      Empty => -2)
+      _ => -2)
   -1
 
 """ % (low, T, T, T, T, T))

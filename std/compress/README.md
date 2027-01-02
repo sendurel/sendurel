@@ -97,7 +97,7 @@ let fast = gzip.pack(data, Level(1))
 Packed data that a program did not make itself may be broken, or made to do harm. Unpacking it takes the exit `bad` and never a `bug`.
 
 ```
-pub data CompressError =
+pub open data CompressError =
   | Corrupt(message: Str)
   | Truncated
   | TooLarge(limit: Int)

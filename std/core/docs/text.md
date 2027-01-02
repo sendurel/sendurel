@@ -167,7 +167,7 @@ pub fn isWhitespace(c: Char): Bool
 What the exit `bad` carries.
 
 ```
-pub data ParseError =
+pub open data ParseError =
   | Empty
   | Invalid(message: Str, at: Int)
   derives Show
@@ -180,12 +180,38 @@ pub fn describe(e: ParseError): Str
 
 ## Template
 
-What a prefixed text literal passes to its function.
+What a prefixed text literal passes to its function. [Templates](../../../docs/spec/03-literals.md#templates) has the rules.
 
 ```
-pub data Template =
-  (parts: List<Str>, values: List<Shown>)
+pub data TemplateOf<V> =
+  (parts: List<Str>, values: List<V>)
+
+pub alias Template = TemplateOf<Shown>
 ```
 
 - `parts` has the text between the insertions, so it has one more item than `values`.
-- `Shown` is a value of an insertion. It holds the text the value's `Show` writes, and `"{v}"` gives that text. A function that escapes or quotes its values reads them so.
+- `V` is the type of the values. A function that takes a `TemplateOf<Value>` gets each insertion as a `Value`.
+- `Template` names the type in a signature. A value made by hand, and a pattern, is written `TemplateOf(parts, values)`, since an alias makes no value.
+- `Shown` is a value of an insertion of a `Template`. It holds the text the value's `Show` writes, and `"{v}"` gives that text. A function that escapes or quotes its values reads them so.
+
+```
+pub codata TemplateValue<T, V> =
+  .templateValue(x: T): V
+```
+
+- A given of `TemplateValue<T, V>` makes a `T` a value of the templates with values of `V`. The compiler calls `templateValue` at each insertion of a `T`.
+- A `V` itself needs no given.
+
+```
+given TemplateValue<Int, Value> =
+  .templateValue(x) => Integer(x)
+```
+
+```
+pub annotation checked(by: TemplateCheck)
+  on fn
+```
+
+- `@checked(f)` on a template function names the check of its fixed parts: a function of the same module that takes a `List<Str>`, gives nothing and needs no effect.
+- The compiler runs `f` at each literal of the template function when the program is built. An exit or a `bug` of `f` is a compile error at the literal.
+- `TemplateCheck` is the type of such a name. A program writes no value of it.
