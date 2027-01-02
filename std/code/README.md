@@ -1,0 +1,264 @@
+# code
+
+The tree of quoted code: what an argument of type `Code<F>` says, node by node.
+
+```
+import std/code { * }
+```
+
+A function takes quoted code as a parameter of type `Code<F>`, and the caller writes a lambda as usual. `expr` gives its tree, and a `match` reads a node by its case.
+
+```
+// src/shop/query.sndl
+import std/code { * }
+
+fn column(p: Code<User -> Bool>): Str =
+  match p.expr
+    Lambda(_, Call("ge", [Field(_, f), _]))
+      => f
+    _ => "?"
+
+column(u => u.age >= 18)   // "age"
+```
+
+[Compile-time programming](../../docs/spec/30-compile-time.md) has the rule of `Code<F>`: what the argument may be, and `call`, `text` and `site` of core.
+
+## A node
+
+```
+pub opaque data Expr
+
+pub fn expr<F>(c: Code<F>): Expr
+pub fn at(e: Expr): Site
+pub fn type(e: Expr): Type
+pub fn source(e: Expr): Str
+```
+
+- `expr` gives the node of the whole code. For a lambda it is a `Lambda`.
+- `e.at` is where the node is written, and `e.source` its text as written.
+- `e.type` is the type the checker found, as data.
+- An `Expr` shows as a text, for a test or a message: `"{e}"` gives `Call(add, Local(x#0), Lit(1))`. The number after `#` is that of the variable.
+
+## The cases
+
+A `match` on an `Expr` uses the cases of `Node`. The type is `open data`, so a `match` has a fallback, and a later case breaks no library.
+
+The tree is what the code means, with the sugar taken off:
+
+- An operator is a call of its operation: `a + b` is `Call("add", [a, b])`, and `xs[i]` is `Call("index", [xs, i])`.
+- `x.f(a)` and `f(x, a)` are the same `Call`. Its arguments stand in the order of the declaration.
+- `x += 1` is an `Assign` of `Call("add", ..)`.
+- `a < b < c` is an `And` of two calls.
+- A dot function `.age` is a `Lambda` whose parameter is named `it`.
+- A block of one expression is that expression.
+
+A name of a module is written in full: the path of its module, a dot, the name. A name of core has no path.
+
+**Values.**
+
+```
+Lit(value: Plain)
+Local(v: Var)
+Outside(v: Var, value: Plain)
+Held(v: Var)
+Global(name: Str)
+Make(type: Str, name: Str,
+     args: List<Expr>)
+TupleOf(items: List<Expr>)
+ListOf(items: List<Expr>)
+MapOf(pairs: List<(Expr, Expr)>)
+Text(parts: List<Expr>)
+Lambda(params: List<Pattern>,
+       body: Expr)
+```
+
+- `Local` is a name bound in the quoted code.
+- `Outside` is a `let`, a parameter or a pattern name of the function around, whose type has a `Codec`. It carries the value at the call, as `Plain`.
+- `Held` is any other name of the function around: a `var`, an in-out parameter, a function, a borrow, a unique value. The tree has its variable only.
+- `Make` is a value of a data type: the type, the case, and a value for each field.
+- `Text` is a text with insertions: its pieces and the values, in order.
+
+**Reading.**
+
+```
+Field(of: Expr, name: Str)
+Call(name: Str, args: List<Expr>)
+Apply(target: Expr, args: List<Expr>)
+InOut(place: Place)
+Spread(value: Expr)
+Update(of: Expr, changes: List<Change>)
+Lend(of: Expr)
+```
+
+- `Call` is a call of a function by its name, and `Apply` a call of a value that is a function.
+- An operation of an effect is named with its effect: `Call("Log.say", ..)`.
+- `Update` is `u with (age: 3)`. A `Change` is `SetField(name, value)` or `SetKey(key, value)`.
+
+The operations of the operators:
+
+```
++  add     -  sub     *  mul     /  div
+%  rem     ** pow     -x neg
+== eq      != ne      <  lt      <= le
+>  gt      >= ge      not not
+&  bitAnd  |  bitOr   ^  bitXor
+<< shl     >> shr     ~  bitNot
++% wrapAdd -% wrapSub *% wrapMul
+:: cons    [] index
+a..b   range          a..=b  rangeClosed
+a..    rangeFrom      ..b    rangeTo
+..=b   rangeToClosed  ..     rangeAll
+```
+
+**Logic.**
+
+```
+And(left: Expr, right: Expr)
+Or(left: Expr, right: Expr)
+Is(value: Expr, pattern: Pattern)
+```
+
+**Binding.**
+
+```
+Block(steps: List<Expr>)
+Let(pattern: Pattern, value: Expr)
+Declare(v: Var, value: Expr)
+Assign(to: Place, value: Expr)
+LocalFn(v: Var, value: Expr)
+```
+
+- `Declare` is a `var`.
+- A `Place` is `VarAt(v)`, `FieldAt(of, name)` or `IndexAt(of, key)`.
+
+**Choice, loops and ways out.**
+
+```
+If(cond: Expr, yes: Expr,
+   no: Option<Expr>)
+Match(value: Expr, arms: List<Arm>)
+For(pattern: Pattern, source: Expr,
+    body: Expr)
+While(cond: Expr, body: Expr)
+Loop(body: Expr)
+Break
+Continue
+Return(value: Option<Expr>)
+Exit(name: Str, value: Option<Expr>)
+Assert(cond: Expr)
+OrElse(of: Expr, otherwise: Expr)
+```
+
+- An `Arm` has its `pattern`, its `guard` and its `body`.
+
+**A form with no case yet** is `Other(form)`, with the word of the form. `parts` still gives what is under it. These are `Other` in this version: a `handle`, a `with`, `use`, an `on` clause, a `select`, a task form, `comptime`, and an argument that the call leaves to its default, `Other("Default")`.
+
+## A variable
+
+```
+pub data Var = (
+  name: Str,
+  id: Int,
+  type: Type,
+)
+```
+
+Two bindings of one name have two numbers. A read has the number of its binding, so `v.id == w.id` says that two names are one variable.
+
+## A pattern
+
+```
+Any
+Bind(v: Var)
+LitIs(value: Plain)
+RangeIs(low: Plain, high: Plain,
+        closed: Bool)
+CaseIs(type: Str, name: Str,
+       parts: List<Pattern>)
+TupleIs(parts: List<Pattern>)
+ListIs(parts: List<Pattern>,
+       rest: Option<Pattern>)
+RecordIs(fields: List<(Str, Pattern)>)
+Either(options: List<Pattern>)
+As(v: Var, inner: Pattern)
+ConsIs(head: Pattern, tail: Pattern)
+OtherIs(form: Str)
+```
+
+- `CaseIs` has a pattern for each field of the case, in the order of the declaration. A field that the pattern does not name is `Any`.
+
+## A type
+
+```
+pub open data Type =
+  | Named(name: Str, args: List<Type>)
+  | Product(parts: List<Type>)
+  | Unit
+  | Function(sig: Signature)
+  | BlockOf(sig: Signature)
+  | Borrowed(of: Type)
+  | Variable(name: Str)
+  | NoReturn
+  | Constant(value: Plain)
+  | Unchecked
+```
+
+- An alias is what it stands for. `Int`, `Float` and `Byte` keep the name a program writes.
+- A `Signature` has `params`, `result`, `exits`, `needs`, `rest`, `kept` and `unique`.
+- A node that a library made has `Unchecked`.
+- A `Type` has `Eq`, and shows as it is written: `List<Int>`.
+
+## Walking and rewriting
+
+```
+pub fn parts(e: Expr): List<Expr>
+pub fn withParts(e: Expr,
+    ps: List<Expr>): Expr
+pub fn node(n: Node,
+    at: Site = callSite()): Expr
+```
+
+- `parts` gives the nodes directly under a node, in the order of the source. It does so for every case, also `Other`.
+- `withParts` gives the same node over other parts. A list of another length is a `bug`.
+- `node` makes a node of a case.
+
+A walk that names no case reaches every node:
+
+```
+fn count(e: Expr,
+         hit: Expr -> Bool): Int =
+  var n = if hit(e) then 1 else 0
+  for p in e.parts
+    n += count(p, hit)
+  n
+```
+
+A rewrite changes the nodes it names and keeps the rest:
+
+```
+fn doubled(e: Expr): Expr =
+  match e
+    Lit(PWhole(n)) =>
+      node(Lit(PWhole(n * 2)))
+    _ => e.withParts(
+      e.parts.map(doubled))
+```
+
+## Refusing
+
+```
+pub data CodeError = (
+  at: Site,
+  source: Str,
+  why: Str,
+)
+
+pub fn refuse(e: Expr, why: Str): Never
+    | refused: CodeError
+```
+
+A library that cannot translate a node refuses it. The error has the place and the source of the node, so the message points at what the caller wrote.
+
+```
+_ => refuse(e, "SQL has no such test")
+```

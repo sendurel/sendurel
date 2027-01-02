@@ -1021,6 +1021,11 @@ fn info(msg: Str, at: Site = callSite()) =
   ...
 let label = nameOf(retryCount)
 
+// quoted code: the argument with its source
+fn find(p: Code<User -> Bool>): Str =
+  "where {p.text}"
+find(u => u.age >= 18)
+
 @file:when(build.target.os == Linux)
 
 // a foreign function, and a call of it

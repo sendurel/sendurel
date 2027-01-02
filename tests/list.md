@@ -60,6 +60,8 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1129 | `names_as_text.sndl` | The name of a function, and the place of a call in a test |
 | T-624 | `pack_calls.sndl` | A pack of types over functions of any number of parameters, with exits and effects |
 | T-1244 | `package_position.sndl` | What `package` tells about a function and a test |
+| T-3449 | `quoted_code.sndl` | Quoted code: a parameter of the type `Code<F>` takes a lambda with its source, and the function still runs |
+| T-122 | `quoted_rules.sndl` | A rule that rewrites a quoted expression |
 | T-480 | `refinement_constants.sndl` | Computed constants of a refinement, checked when compiling |
 | T-460 | `shape_block.sndl` | `shape<T>` in a comptime block, on its own and in a table |
 | T-1130 | `shape_hidden.sndl` | The shape of a primitive and of codata is `Hidden` |
@@ -761,12 +763,6 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 | T-696 | `fixture_modules/` | A test uses a fixture of another module, whose effect it does not import |
 | T-774 | `kept_owned/` | A kept fixture that owns a resource is closed after the last test of its module or of the run, once, and only when it was made |
 
-### `waiting/comptime`
-
-| Id | File | What it shows |
-| --- | --- | --- |
-| T-122 | `quoted_code.sndl` | A rule that rewrites a quoted expression |
-
 ## Whole programs
 
 Algorithms, programs carried over from other languages, larger workloads, and parts of a compiler.
@@ -1239,6 +1235,7 @@ Each breaks one rule, which its text names.
 | T-1181 | `function_name_capital.sndl` | A function whose name starts with a capital |
 | T-350 | `function_named_like_op.sndl` | A function for a borrowed list named like an operation of `Seq` |
 | T-727 | `function_no_parentheses.sndl` | A function with no parentheses |
+| T-3454 | `function_type_argument.sndl` | A function type with no `keep` fills a type variable of `Code` only |
 | T-1182 | `functions_later_parameter.sndl` | Two functions of one name differ in the second parameter only |
 | T-1183 | `generic_calls_one_type.sndl` | Generic code calls a function declared for one type |
 | T-1326 | `given_clause_twice.sndl` | Two clauses for one operation in a given |
@@ -1447,6 +1444,9 @@ Each breaks one rule, which its text names.
 | T-1204 | `ptr_plus.sndl` | There are no operators on a `Ptr` |
 | T-1205 | `pub_given.sndl` | A given is always public |
 | T-815 | `pull_in_search.sndl` | A generator given to `pull` and held across a `choose` |
+| T-3451 | `quoted_code_field.sndl` | Quoted code is not the type of a field |
+| T-3452 | `quoted_code_result.sndl` | Quoted code is not the type of a result |
+| T-3450 | `quoted_code_value.sndl` | Quoted code is written where it is given |
 | T-793 | `race_changes_var.sndl` | A branch of `race` changes a `var` from outside |
 | T-830 | `race_two_branches_object.sndl` | Two branches of `race` use one object that keeps state |
 | T-1206 | `range_assigned.sndl` | A range is no index to store at |

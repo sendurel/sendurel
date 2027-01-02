@@ -148,4 +148,25 @@ The compiler reads these marks. Each is an annotation of core.
 
 The marks for foreign code, such as `@lastError`, are in [foreign](foreign.md). The tags of a doc comment, from `@param` to `@example`, are annotations of core too: [Comments](../../../docs/spec/02-comments.md) has them.
 
+## Quoted code
+
+```
+pub opaque data Code<F>
+
+pub fn call<F>(c: Code<F>): F
+pub fn text<F>(c: Code<F>): Str
+pub fn site<F>(c: Code<F>): Site
+```
+
+- A parameter of type `Code<F>` takes a lambda, a block, a dot function or a function by its name, and gets it with its source.
+- `c.call` is the function, `c.text` the source as written, and `c.site` the place, with an `id` of its own.
+- `std/code` reads the tree of the code.
+
+```
+fn timed(work: Code<{Int}>): Int =
+  let f = work.call
+  print("running {work.text}")
+  f()
+```
+
 Compile-time programming has `shape<T>`, `Code<F>`, `comptime { }` and `derive`.
