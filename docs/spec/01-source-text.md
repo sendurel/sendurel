@@ -38,7 +38,7 @@ annotation derive extern export
     start a declaration
 pub opaque open durable unique
 resource
-    before a declaration
+    before a declaration or a type parameter
 law
     a law in an interface
 lib late blocking
