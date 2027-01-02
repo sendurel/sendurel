@@ -875,6 +875,34 @@ cd $D || exit 1
 run test slash/
 expect "a target with a slash at its end" 0 $code
 grep -q "1 passed" $D/log; expect "and its test passes" 0 $?
+# the examples of a doc comment are a text that the
+# checker makes: the second run asks for no file of
+# that name, and takes the result from the cache
+mkdir -p $D/ex/src/ex
+cat > $D/ex/package.toml <<'X'
+[package]
+name    = "app/ex"
+version = "0.1.0"
+kind    = "library"
+exports = ["ex"]
+X
+cat > $D/ex/src/ex/ex.sndl <<'X'
+//! Numbers.
+
+/// Twice a number.
+///
+/// @param(x) The number.
+/// @returns Twice `x`.
+/// @example
+///   assert twice(2) == 4
+pub fn twice(x: Int): Int = x * 2
+X
+(cd $D/ex && $SNDL test --times . > $D/log 2>&1)
+expect "a package with an example is built" "0 1" \
+  "$? $(grep -c '^link ' $D/log)"
+(cd $D/ex && $SNDL test --times . > $D/log 2>&1)
+expect "and its second run builds nothing" "0 0 1" \
+  "$? $(grep -c '^link ' $D/log) $(grep -c '^pass ' $D/log)"
 cd /
 rm -rf $D
 exit $bad
