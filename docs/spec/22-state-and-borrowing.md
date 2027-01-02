@@ -83,7 +83,7 @@ for x in cs
 
 **The kind is read from the type.** A codata type and a `keep` type are plain unless they are marked unique. An effect is never marked: a provider is installed and not passed around as a value, so `Random` carries no mark. An object of a plain type may capture no `var` and nothing unique: that is a compile error that names the mark. So a signature says everything about a value's kind, and a value never changes kind with what it captured.
 
-**A provider may keep state.** An object of an effect type is the one exception: it may capture a `var` or a unique value, and it is then unique. It moves into the `with`, and its state is reached only through the effect. Its clauses may not suspend: a clause of such an object may not need `Async`. So a clause runs whole, also when tasks reach the provider from several threads, where its calls take turns behind a lock as a `Shared` does.
+**A provider may keep state.** An object of an effect type is the one exception: it may capture a `var` or a unique value. It is a plain value all the same. Whoever holds it reaches the same state, as with a `Shared`, and it can be installed in more than one place. A clause may change or lend what the object captured, and may not give it away. Its clauses may not suspend: a clause of such an object may not need `Async`. So a clause runs whole, also when tasks reach the provider from several threads, where its calls take turns behind a lock as a `Shared` does.
 
 ```
 fn counting(): Lines =

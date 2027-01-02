@@ -271,7 +271,7 @@ The first letter of a file says its subject.
 | `notetype` | the record type of an annotation |
 | `cases`, `fixtures`, `examples`, `laws` | what a run of tests adds |
 | `u*` | uniqueness (U): `urec` writes the record, `ucheck` walks it, `ureach`, `ulocal`, `uleave` and `uwrite` say what a local reaches, uses, leaves and changes |
-| `x*`, `passon` | exits and effects (X): `xrec`, `xhook` and `xheld` write the record, `xsets` and `xsolve` work out the sets, `xcheck` checks them, `xfar`, `xgives`, `xpinned`, `xtask` and `xtemps` follow calls |
+| `x*`, `passon` | exits and effects (X): `xrec`, `xhook` and `xheld` write the record, `xsets` and `xsolve` work out the sets, `xcheck` checks them, `xfar`, `xpinned`, `xtask` and `xtemps` follow calls |
 | `xallow`, `xgrant` | what a dependency may reach (X17, X22), and R32 and R34 |
 | `total`, `tround` | `@total` (B40) |
 
