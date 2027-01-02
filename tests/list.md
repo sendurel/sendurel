@@ -706,6 +706,7 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 
 | Id | File | What it shows |
 | --- | --- | --- |
+| T-3457 | `dash_package/` | A package whose name has a dash is imported with an underscore |
 | T-3455 | `debug_print_allow/` | A dependency that calls `debugPrint` is allowed `Console` |
 | T-965 | `default_effect/` | The effects of a default are the caller's, also from another module |
 | T-2101 | `function_named_as_field/` | A public function with the name of a field of its opaque type |
