@@ -48,12 +48,13 @@ pub fn slotsModule(m: FModule): FModule =
   for (n, u) in m.units.indexed
     if u.blocks.isEmpty or u.slots.isEmpty then continue
     let kinds = slotKinds(m, u)
+    let su = shapeOf(m, u)
     var x = u
     var did = false
     var s = 0
     while s < u.slots.size
       if kinds[s] == SkLocal then
-        match promote(m, x, s)
+        match promote(m, x, s, su)
           Some(u2) =>
             x = u2
             did = true
@@ -76,6 +77,76 @@ data SX = (
   // body's block
   bodyOf: List<Int>,
 )
+
+// What the pass reads of a unit for all its
+// slots. A slot made values changes no label of
+// a line and adds no slot to one, so it is read
+// once: reading the unit again for each slot took
+// a time that grew with the square of a long
+// function.
+data Shape = (
+  x: SX,
+  // the blocks that go on to each block
+  pred: List<List<Int>>,
+  // the blocks with a line that names a label of
+  // each block
+  ins: List<List<Int>>,
+  // the body and the end of each `for`, as
+  // blocks, in the order of the bodies' labels
+  fors: List<(Int, Int)>,
+  // the blocks a pad or a unit inside jumps to
+  pad: List<Bool>,
+  // the blocks with a line that names each slot
+  named: List<List<Int>>,
+)
+
+fn shapeOf(m: FModule, u: FUnit): Shape =
+  let nb = u.blocks.size
+  var lb: List<Int> = List.repeat(-1, u.labels.size)
+  for (i, l) in u.labels.indexed
+    match l.kind
+      LkBlock(b) => lb[i] = b
+      _ => ()
+  var forEnd: List<Int> = List.repeat(-1, u.labels.size)
+  var bodyOf: List<Int> = List.repeat(-1, nb)
+  for (b, blk) in u.blocks.indexed
+    for l in blk.lines
+      match l
+        LFor(body, _, end, _, _, _) =>
+          if body >= 0 and body < forEnd.size then
+            forEnd[body] = end
+            if lb[body] >= 0 then bodyOf[lb[body]] = b
+        LLoop(body, _, _) =>
+          if body >= 0 and body < lb.size and lb[body] >= 0 then
+            bodyOf[lb[body]] = b
+        _ => ()
+  let x = SX(lb, forEnd, bodyOf)
+  var pred: List<List<Int>> = List.repeat([], nb)
+  var ins: List<List<Int>> = List.repeat([], nb)
+  var named: List<List<Int>> = List.repeat([], u.slots.size)
+  for (b, blk) in u.blocks.indexed
+    for t in succs(u, x, b)
+      if not pred[t].has(b) then pred[t] = pred[t] + [b]
+    for l in blk.lines
+      var js = form.lineLabels(l)
+      match l
+        LFor(_, _, _, _, xs, _) => js = js + form.exitsLabels(xs)
+        _ => ()
+      for j in js
+        if j < 0 or j >= lb.size or lb[j] < 0 then continue
+        if not ins[lb[j]].has(b) then ins[lb[j]] = ins[lb[j]] + [b]
+      for t in lineSlots(m, l)
+        if t < 0 or t >= named.size then continue
+        let bs = named[t]
+        if bs.isEmpty or bs[bs.size - 1] != b then named[t] = bs + [b]
+  var fors: List<(Int, Int)> = []
+  for (j, e) in forEnd.indexed
+    if e < 0 or lb[j] < 0 or lb[e] < 0 then continue
+    fors .= push((lb[j], lb[e]))
+  var pad: List<Bool> = List.repeat(false, nb)
+  for (j, p) in padLabels(m, u).indexed
+    if p and lb[j] >= 0 then pad[lb[j]] = true
+  Shape(x, pred, ins, fors, pad, named)
 
 // The blocks a block goes on to: by its lines,
 // a next round of a `for` with its end too.
@@ -105,36 +176,19 @@ fn slotUse(m: FModule, l: FLine, s: Int): Int =
     _ => ()
   if lineSlots(m, l).has(s) then -1 else 0
 
-fn promote(m: FModule, u: FUnit, s: Int): Option<FUnit> =
+fn promote(m: FModule, u: FUnit, s: Int, su: Shape): Option<FUnit> =
   let sv = u.slots[s]
   // a value with a count: the counts, run
   // before, kept it in the slot (left)
   if form.isCounted(sv.cls) then return None
   let nb = u.blocks.size
-  var lb: List<Int> = List.repeat(-1, u.labels.size)
-  for (i, l) in u.labels.indexed
-    match l.kind
-      LkBlock(b) => lb[i] = b
-      _ => ()
-  var forEnd: List<Int> = List.repeat(-1, u.labels.size)
-  var bodyOf: List<Int> = List.repeat(-1, nb)
-  for (b, blk) in u.blocks.indexed
-    for l in blk.lines
-      match l
-        LFor(body, _, end, _, _, _) =>
-          if body >= 0 and body < forEnd.size then
-            forEnd[body] = end
-            if lb[body] >= 0 then bodyOf[lb[body]] = b
-        LLoop(body, _, _) =>
-          if body >= 0 and body < lb.size and lb[body] >= 0 then
-            bodyOf[lb[body]] = b
-        _ => ()
-  let x = SX(lb, forEnd, bodyOf)
+  let x = su.x
+  let own = su.named[s]
   // what each block does: reads first, writes
   var gen: List<Bool> = List.repeat(false, nb)
   var kill: List<Bool> = List.repeat(false, nb)
-  for (b, blk) in u.blocks.indexed
-    for l in blk.lines
+  for b in own
+    for l in u.blocks[b].lines
       let k = slotUse(m, l, s)
       if k < 0 then return None
       if k == 1 and not kill[b] then gen[b] = true
@@ -147,47 +201,59 @@ fn promote(m: FModule, u: FUnit, s: Int): Option<FUnit> =
           LPut(_, a0, _) => a0
           _ => ALit(form.Lit("unit", "()"))
         if not sameClass(u, a, sv.cls) then return None
-  // live into each block
+  // live into each block: from the blocks that
+  // read it, back to those that write it
   var live: List<Bool> = gen
-  var changed = true
-  while changed
-    changed = false
-    var b = nb - 1
-    while b >= 0
-      if not live[b] and not kill[b] then
-        for t in succs(u, x, b)
-          if live[t] then
-            live[b] = true
-            changed = true
-            break
-      b -= 1
+  var work: List<Int> = []
+  for b in own
+    if gen[b] then work .= push(b)
+  var i = 0
+  while i < work.size
+    for p in su.pred[work[i]]
+      if not live[p] and not kill[p] then
+        live[p] = true
+        work .= push(p)
+    i += 1
   if live[0] then return None
   // the blocks that take the value: those it is
   // live into; a `for`'s body and end both, as
   // the end gets what the body carries
   var need = live
-  for (j, e) in forEnd.indexed
-    if e < 0 or lb[j] < 0 or lb[e] < 0 then continue
-    if need[lb[j]] or need[lb[e]] then
-      need[lb[j]] = true
-      need[lb[e]] = true
+  for (jb, eb) in su.fors
+    if need[jb] or need[eb] then
+      if not need[jb] then work .= push(jb)
+      need[jb] = true
+      if not need[eb] then work .= push(eb)
+      need[eb] = true
   // every way into such a block must be one
   // that can give it
-  for (b, blk) in u.blocks.indexed
-    for l in blk.lines
+  var redo: List<Bool> = List.repeat(false, nb)
+  var todo: List<Int> = []
+  for t in work
+    if su.pad[t] then return None
+    for p in su.ins[t]
+      if not redo[p] then
+        redo[p] = true
+        todo .= push(p)
+  for p in todo
+    for l in u.blocks[p].lines
       if not edgesOk(u, x, need, l) then return None
-  let pads = padLabels(m, u)
-  for (j, p) in pads.indexed
-    if p and lb[j] >= 0 and need[lb[j]] then return None
+  for b in own + work
+    if not redo[b] then
+      redo[b] = true
+      todo .= push(b)
   // the new parameters
   var uu = u
   var param: List<Int> = List.repeat(-1, nb)
   for b in 0..nb
     if need[b] then
       param[b] = form.addVal(!uu, sv.name + "$p{uu.vals.size}", sv.ty, sv.cls)
-  // each block walked with the value it holds
-  var blocks: List<FBlock> = []
-  for (b, blk) in u.blocks.indexed
+  // each block that names the slot, takes its
+  // value or leads to one that does, walked with
+  // the value it holds
+  var blocks = u.blocks
+  for b in todo
+    let blk = u.blocks[b]
     var cur: Option<Atom> = if param[b] >= 0 then Some(AVal(param[b])) else None
     var lines: List<FLine> = []
     for l in blk.lines
@@ -212,7 +278,7 @@ fn promote(m: FModule, u: FUnit, s: Int): Option<FUnit> =
         None => return None
     var ps = blk.params
     if param[b] >= 0 then ps .= push(BParam(form.BTemp, param[b]))
-    blocks .= push(FBlock(blk.label, ps, lines))
+    blocks[b] = FBlock(blk.label, ps, lines)
   Some(uu with (blocks: blocks))
 
 fn sameClass(u: FUnit, a: Atom, c: form.FClass): Bool =
