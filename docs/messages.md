@@ -165,21 +165,22 @@ If the function must own the value, it takes `cs: List<Counter>` and removes the
 
 A borrow may have a name, as `let d = &c`, and the name is lent on in the same way. It is not moved, stored or returned either.
 
-An index lends its item, since the list, the array or the map keeps it. So `let c = cs[0]` is refused when the items are not plain:
+An index lends its item, since the list, the array or the map keeps it. So an item that is not plain does not go into a call that takes it over:
 
 ```
+fn use(c: Counter): Int = c.next()
+
 fn first(cs: List<Counter>): Int =
-  let c = cs[0]
-  c.next()
+  use(cs[0])
 
 fn main() = print(first([counter(0)]))
 ```
 
-Name the item in its place:
+Lend it, or name it in its place. The name is one for a borrow:
 
 ```
 fn first(cs: List<Counter>): Int =
-  let c = &cs[0]
+  let c = cs[0]
   c.next()
 
 fn main() = print(first([counter(0)]))
