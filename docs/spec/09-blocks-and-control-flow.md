@@ -185,7 +185,7 @@ for i in (0..n).reverse     // n-1 down to 0
 ```
 
 - `indexed` pairs each item with its position, counted from zero.
-- `by` takes a positive step. Zero or a negative step is a `bug`, and a compile error when the step is a constant.
+- `by` takes a positive step. Zero or a negative step is a `bug`, and a compile error when the step is a constant, as for a [parameter with a condition](06-data-and-codata.md).
 - `reverse` gives the same values in the opposite order. There is no `by(-1)`.
 - The two combine, and the order matters. Each one works on the values the one before it produced.
 - A range whose end is below its start is empty. It never counts down on its own, which avoids a loop that silently runs the wrong way.
