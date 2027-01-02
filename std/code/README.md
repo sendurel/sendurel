@@ -34,7 +34,7 @@ pub fn type(e: Expr): Type
 pub fn source(e: Expr): Str
 ```
 
-- `expr` gives the node of the whole code. For a lambda it is a `Lambda`.
+- `expr` gives the node of the whole code. For a lambda it is a `Lambda`. A function given by its name is a `Lambda` that calls it.
 - `e.at` is where the node is written, and `e.source` its text as written.
 - `e.type` is the type the checker found, as data.
 - An `Expr` shows as a text, for a test or a message: `"{e}"` gives `Call(add, Local(x#0), Lit(1))`. The number after `#` is that of the variable.
@@ -48,7 +48,7 @@ The tree is what the code means, with the sugar taken off:
 - An operator is a call of its operation: `a + b` is `Call("add", [a, b])`, and `xs[i]` is `Call("index", [xs, i])`.
 - `x.f(a)` and `f(x, a)` are the same `Call`. Its arguments stand in the order of the declaration.
 - `x += 1` is an `Assign` of `Call("add", ..)`.
-- `a < b < c` is an `And` of two calls.
+- `a < b < c` is an `And` of two calls. A middle operand that is not a name or a literal is bound first, with a `Let`, so it stands once.
 - A dot function `.age` is a `Lambda` whose parameter is named `it`.
 - A block of one expression is that expression.
 
@@ -82,6 +82,8 @@ Lambda(params: List<Pattern>,
 
 ```
 Field(of: Expr, name: Str)
+Observe(of: Expr, name: Str,
+        args: List<Expr>)
 Call(name: Str, args: List<Expr>)
 Apply(target: Expr, args: List<Expr>)
 InOut(place: Place)
@@ -90,7 +92,8 @@ Update(of: Expr, changes: List<Change>)
 Lend(of: Expr)
 ```
 
-- `Call` is a call of a function by its name, and `Apply` a call of a value that is a function.
+- `Call` is a call of a function by its name, and `Apply` a call of a value that is a function. `Observe` is an observation of a codata value.
+- An argument that the call leaves to its default is `Default(param)`, with the name of the parameter. The tree does not hold the expression of the default.
 - An operation of an effect is named with its effect: `Call("Log.say", ..)`.
 - `Update` is `u with (age: 3)`. A `Change` is `SetField(name, value)` or `SetKey(key, value)`.
 
@@ -125,6 +128,8 @@ Block(steps: List<Expr>)
 Let(pattern: Pattern, value: Expr)
 Declare(v: Var, value: Expr)
 Assign(to: Place, value: Expr)
+Use(v: Var, value: Expr)
+Defer(body: Expr)
 LocalFn(v: Var, value: Expr)
 ```
 
@@ -145,13 +150,49 @@ Break
 Continue
 Return(value: Option<Expr>)
 Exit(name: Str, value: Option<Expr>)
+Become(call: Expr)
 Assert(cond: Expr)
-OrElse(of: Expr, otherwise: Expr)
 ```
 
 - An `Arm` has its `pattern`, its `guard` and its `body`.
 
-**A form with no case yet** is `Other(form)`, with the word of the form. `parts` still gives what is under it. These are `Other` in this version: a `handle`, a `with`, `use`, an `on` clause, a `select`, a task form, `comptime`, and an argument that the call leaves to its default, `Other("Default")`.
+**At a call.**
+
+```
+OnExit(of: Expr,
+       clauses: List<ExitArm>)
+OrElse(of: Expr, otherwise: Expr)
+Note(of: Expr, text: Expr)
+Default(param: Str)
+```
+
+- An `ExitArm` has the `name` of the exit, the `pattern` of its value and its `body`.
+
+**Effects.**
+
+```
+With(effect: Str, provider: Expr,
+     body: Expr)
+Handle(body: Expr,
+       clauses: List<OpArm>,
+       end: Option<Arm>,
+       exits: List<ExitArm>)
+Resume(value: Option<Expr>)
+```
+
+- A `with X = p` that has no block of its own covers the rest of its block. It arrives with that rest as `body`.
+- An `OpArm` has the `effect` and the `name` of its operation, its `params` and its `body`. `end` is the `done` clause.
+
+**Tasks.**
+
+```
+Par(branches: List<Branch>)
+Race(branches: List<Expr>)
+```
+
+- A `Branch` has its `body`, and the variable `v` when the branch names its value.
+
+**A form with no case yet** is `Other(form)`, with the word of the form. `parts` still gives what is under it. These are `Other` in this version: `select`, `scope`, `supervise`, `comptime`, a key path, an object written by its members, and `let` with `orelse`.
 
 ## A variable
 
