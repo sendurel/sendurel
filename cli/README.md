@@ -37,12 +37,14 @@ sndl config [key]
 sndl config set <key> <value>
 sndl config unset <key>
 sndl config path
+sndl lsp
 sndl version
 sndl help
 ```
 
 - An input is a package's folder or a file. The default is the working folder. A folder with a `workspace.toml` and no package stands for its members in `check`, `build`, `test` and `clean`; `run` and `eval` take one package.
 - An input that is not there is an error with exit code 1. One word more than a command takes, an option it does not have and an option with no value are errors with exit code 2, and nothing is done.
+- `lsp` is the language server, which an editor starts: [Editors](../docs/toolchain/10-editors.md) says what it does. It reads the protocol on the standard input and ends with 0 after `shutdown` and `exit`, and with 1 when the input ends without them.
 - `config` shows each setting with its value and where the value comes from, changes the settings file, or prints its path. The keys and the file are on the Tooling page, under "The settings file".
 - `new` makes a folder with an app: its manifest, `src/<name>/main.sndl`, a test under `tests/`, a README and a `.gitignore`. `init` does the same in the working folder; with no name the name is the folder's. A name with no group takes the group `new.group` sets; `init` takes `local` when none is set, and `new` then refuses it. A license set in `new.license` goes into the manifest.
 - `check` prints the checker's messages and builds nothing. For a package it reads `src/`. `sndl test`, or `check` with a file, checks a file of `tests/`.
@@ -108,6 +110,7 @@ cd sendurel-0.1.0
 ## Source
 
 `src/cli/` holds the commands. `src/cli/testparts.sndl` runs the blocks of a runner in several processes: its head says how. `SNDL_TEST_PAUSE` is the time in milliseconds after which a run counts as long, 200 when it is not set, for checks. `src/settings/` reads and changes the settings, and `src/approve/` keeps the approved results of tests. `tests/settings.sndl` and `tests/approve.sndl` check them.
+ `src/cli/lsp.sndl` is the language server: it holds the texts of the editor and checks nothing itself. Each check is a process of its own, `sndl lsp worker` (`src/cli/lspwork.sndl`), which answers from its table until a newer text ends it. What an answer says comes from [`sndl/lsp`](../compiler/lsp/README.md).
 
 ## Checks
 
@@ -150,3 +153,5 @@ cd sendurel-0.1.0
 `cli/scripts/check-arm64.sh` runs test blocks for Linux on ARM64 under `qemu-aarch64`, through `SNDL_RUNNER`: three packages of `std/` when none is named, against the kept outcomes. It is one of the checks before a merge, since only a runner shows some faults of the ARM64 back end.
 
 `cli/scripts/check-fmt.sh` checks `sndl fmt` on a small package: what it prints, its exit codes, the imports it leaves out and the files it passes over.
+
+`cli/scripts/check-lsp.sh` plays a recorded session of an editor to `sndl lsp` and compares the answers with `cli/data/lsp/session.txt`: open, a mistake and its repair, a message with two places, hover, go to a definition, completion in unfinished lines, the hints and formatting. It plays a session on a file of `std/json` and one of `compiler/check` too, and prints their times. `--accept` keeps new answers.

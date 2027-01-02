@@ -1,0 +1,67 @@
+#!/bin/sh
+# cli/scripts/check-lsp.sh
+# `sndl lsp` with a recorded session of an editor on
+# the package cli/data/lsp/shop: open, an edit with a
+# mistake, its repair, a message with two places,
+# hover, go to a definition, completion in unfinished
+# lines, the hints, formatting. What the server
+# answers is compared with cli/data/lsp/session.txt.
+# Then one session each on a file of std/json and of
+# compiler/check, whose times are printed and not
+# compared. SNDL is the tool. Run from the root.
+#
+#   check-lsp.sh           compare
+#   check-lsp.sh --accept  keep what the server answers
+SNDL=$(realpath "${SNDL:-out/p9/fp/gen2}")
+export SNDL_HOME=$(pwd)
+D=$(mktemp -d)
+export SNDL_CACHE_DIR=$D/cache
+HERE=cli/data/lsp
+bad=0
+cp -r $HERE/shop $D/shop
+python3 cli/scripts/lsp-session.py "$SNDL" $HERE/session.jsonl $D/shop \
+  > $D/session.txt 2>&1
+if [ "$1" = "--accept" ]; then
+  cp $D/session.txt $HERE/session.txt
+  echo "kept  $HERE/session.txt"
+elif cmp -s $D/session.txt $HERE/session.txt; then
+  echo "pass  the session on shop"
+else
+  bad=1
+  echo "FAIL  the session on shop"
+  diff $HERE/session.txt $D/session.txt | head -40
+fi
+# the same session again, on the cache the first filled
+python3 cli/scripts/lsp-session.py "$SNDL" $HERE/session.jsonl $D/shop \
+  > $D/again.txt 2>&1
+if cmp -s $D/session.txt $D/again.txt; then
+  echo "pass  the session again, on a filled cache"
+else
+  bad=1
+  echo "FAIL  the session again, on a filled cache"
+  diff $D/session.txt $D/again.txt | head -40
+fi
+# a server that writes nothing beside the cache
+if [ -z "$(cd $D/shop && find . -newer $D/session.txt -type f)" ] \
+    && [ "$(cd $D/shop && find . -type f | wc -l)" = 3 ]; then
+  echo "pass  the package has the files it had"
+else
+  bad=1
+  echo "FAIL  the package has the files it had"
+  (cd $D/shop && find . -type f)
+fi
+for s in in-std:std/json in-check:compiler/check; do
+  python3 cli/scripts/lsp-session.py "$SNDL" $HERE/${s%%:*}.jsonl ${s#*:} \
+    --times > $D/times.txt 2>&1
+  if tail -1 $D/times.txt | grep -q 'ended with 0' \
+      && ! grep -q '^false$' $D/times.txt; then
+    echo "pass  a session on ${s#*:}"
+  else
+    bad=1
+    echo "FAIL  a session on ${s#*:}"
+  fi
+  grep -A1 '^== ' $D/times.txt | grep -v '^--$' | paste - - \
+    | sed 's/^== /        /; s/\t[{ ]*/  /'
+done
+rm -rf $D
+exit $bad

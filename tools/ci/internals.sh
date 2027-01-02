@@ -127,6 +127,7 @@ if in_part tool; then
   run eval bash cli/scripts/check-eval.sh
   run examples bash cli/scripts/check-examples.sh
   run modes bash cli/scripts/check-modes.sh
+  run lsp sh cli/scripts/check-lsp.sh
   run options bash compiler/build/scripts/check-options.sh
   run threads bash compiler/build/scripts/check-threads.sh
   run files bash compiler/build/scripts/check-files.sh
