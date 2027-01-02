@@ -191,10 +191,15 @@ A database may keep its texts in UTF-16. They come as UTF-8 all the same, from `
 ## A statement with its values in braces
 
 ```
-pub data Sql =
-  (text: Str, values: List<Value>)
+pub opaque data Sql
+pub fn text(q: Sql): Str
+pub fn values(q: Sql): List<Value>
 
-pub fn sql(t: TemplateOf<Value>): Sql
+pub data SqlValue =
+  | Bound(Value)
+  | Piece(Sql)
+
+pub fn sql(t: TemplateOf<SqlValue>): Sql
 
 pub fn runSql(db: &Database, q: Sql): Int
     | db: SqliteError needs Async
@@ -219,8 +224,45 @@ let rows = db.querySql(sql"""
 // the values: Integer(10), Text("ann")
 ```
 
-- `runSql`, `querySql` and `prepareSql` do what `run`, `query` and `prepare` do. `prepareSql` gives the statement with its values bound.
-- `q.text` and `q.values` are there for a program that keeps a statement or writes it to a log.
+- `runSql`, `querySql` and `prepareSql` do what `run`, `query` and `prepare` do.
+- `q.text` and `q.values` are there for a program that writes a statement to a log.
+- Only `sql"..."` makes a `Sql`. So the text of one is text that the program itself wrote, and never text from outside.
+
+**The connection keeps the statement.** `runSql` and `querySql` make a statement ready at its first use, and the connection keeps it until it closes. The next call with the same text binds the new values and runs.
+
+```
+for id in ids
+  let rows = db.querySql(sql"""
+    select name from users
+    where id = {id}
+    """)
+```
+
+- The statement is made ready once, not once for each `id`. A short query by its key takes about half the time.
+- A connection keeps 64 statements. A text past those is made ready each time.
+- `prepareSql` gives a statement of the caller's own, with its values bound. The connection does not keep it.
+
+**A piece of SQL in braces.** A `Sql` in braces is no value: its text goes into the text, and its values among the values.
+
+```
+let columns = comptime { sql"id, name" }
+
+fn older(than: Int): Sql =
+  sql"age > {than}"
+
+let q = sql"""
+  select {columns} from users
+  where {older(30)} and city = {city}
+  """
+// select id, name from users
+// where age > ? and city = ?
+// the values: Integer(30), Text(city)
+```
+
+- A piece is checked as every `sql"..."` is, so it is text of the program too. A `Str` in braces is always a value, and never a piece.
+- A piece that is always the same is a module constant in a `comptime` block. Source that a program generates writes its pieces as `sql"..."` as well.
+- A piece may hold pieces.
+- An empty piece, `sql""`, is refused, since the check takes it for a statement with nothing in it.
 
 **A value is bound by its type.**
 
@@ -233,9 +275,10 @@ let rows = db.querySql(sql"""
 | A `Bool` | `Integer`, 1 or 0 |
 | An `Option` of one of these | The value, and `Null` for `None` |
 | A `Value` | Itself |
+| A `Sql` | No value: a piece of the text |
 
 - A value of another type is a compile error at its brace. An `I32`, a `Decimal` or a date is converted in the braces, as `{n.toInt}`, or bound by hand as a `Value`.
-- A program makes a type of its own a value with a given of `TemplateValue<T, Value>`. [Templates](../../docs/spec/03-literals.md#templates) has the rule.
+- A program makes a type of its own a value with a given of `TemplateValue<T, SqlValue>` that gives a `Bound`. [Templates](../../docs/spec/03-literals.md#templates) has the rule.
 
 **The compiler checks the fixed text** of each `sql"..."` when the program is built. The check does not read SQL. It refuses what makes a value go astray:
 

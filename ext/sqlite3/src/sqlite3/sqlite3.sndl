@@ -227,9 +227,15 @@ pub fn prepare(db: &Database, sql: Str): Statement
 /// @exit(db) The statement failed.
 pub fn run(db: &Database, sql: Str, ..values: Value): Int
     | db: SqliteError needs Async =
-  let Link(p, _, _) = db.link
   use s = db.prepare(sql)
   s.bind(..values)
+  changedBy(db, &s)
+
+// Runs a statement that has its values to its end, and
+// gives how many rows it changed.
+fn changedBy(db: &Database, s: &Statement): Int
+    | db: SqliteError needs Async =
+  let Link(p, _, _) = db.link
   // a statement that changes no row leaves the count of
   // the one before it
   let before = unsafe sqlite3_total_changes64(p)
@@ -237,6 +243,55 @@ pub fn run(db: &Database, sql: Str, ..values: Value): Int
     ()
   if unsafe sqlite3_total_changes64(p) == before then 0
   else changes(db)
+
+// The most statements of `sql"..."` that a connection
+// keeps. A program that builds texts without end gets
+// the later ones made ready each time.
+let keptMost = 64
+
+// What stands before the text of a kept statement, so
+// that no statement of `prepare` is taken for one.
+let keptMark = "/*sql*/ "
+
+// The text of a statement, as it was made ready.
+fn textOf(st: Ptr<CStmt>): Str =
+  let text = unsafe sqlite3_sql(st)
+  if text.isNull then "" else unsafe Str.fromCStr(text)
+
+// The statement of a `sql"..."` text, which the
+// connection keeps ready from its first use to its
+// close. SQLite has the list: each statement of the
+// connection, with its text.
+fn keptStatement(db: &Database, sql: Str): Statement
+    | db: SqliteError needs Async =
+  let h = db.link
+  let Link(p, _, _) = h
+  let marked = keptMark + sql
+  var count = 0
+  var st = unsafe sqlite3_next_stmt(p, nullPtr<CStmt>())
+  while not st.isNull
+    let text = textOf(st)
+    if text.startsWith(keptMark) then
+      count += 1
+      if text == marked
+          and (unsafe sqlite3_stmt_busy(st)).toInt == 0 then
+        return statementOf(h, st, true)
+    st = unsafe sqlite3_next_stmt(p, st)
+  let bytes = sqlBytes(marked)
+  let base = unsafe bytes.ptr
+  let (made, used) = prepareAt(h, base, bytes.size - 1, 0)
+  if made.isNull then
+    exit db(ours(Misuse, "there is no statement in the text"))
+  let (more, _) = prepareAt(h, base, bytes.size - 1, used)
+    on db(e) =>
+      let _ = unsafe sqlite3_finalize(made)
+      exit db(e)
+  if not more.isNull then
+    let _ = unsafe sqlite3_finalize(more)
+    let _ = unsafe sqlite3_finalize(made)
+    exit db(ours(Misuse,
+      "there is more than one statement in the text"))
+  statementOf(h, made, count < keptMost)
 
 /// The rows of one query.
 ///
@@ -406,6 +461,16 @@ fn hold(h: Link) =
 fn release(h: Link) =
   if held(h, -1) == 0 then
     let Link(p, state, _) = h
+    // the statements that the connection kept for
+    // `sql"..."`. A table of an extension, as FTS5, has
+    // statements of its own in the list, which it lets
+    // go itself
+    var st = unsafe sqlite3_next_stmt(p, nullPtr<CStmt>())
+    while not st.isNull
+      let next = unsafe sqlite3_next_stmt(p, st)
+      if textOf(st).startsWith(keptMark) then
+        let _ = unsafe sqlite3_finalize(st)
+      st = next
     let _ = unsafe sqlite3_close_v2(p)
     unsafe sqlite3_free(unsafe state.cast<U8>())
 
@@ -485,7 +550,10 @@ fn rollbackOf(p: Ptr<CDb>): Ptr<CStmt> =
   let _ = unsafe sqlite3_prepare_v2(p, text.ptr, -1, !st, !rest)
   st
 
-fn statementOf(h: Link, st: Ptr<CStmt>): Statement =
+// `keep` is for a statement that the connection keeps:
+// its close puts it at its start and lets its values go.
+fn statementOf(h: Link, st: Ptr<CStmt>, keep: Bool = false)
+    : Statement =
   let Link(p, state, _) = h
   hold(h)
   var open = true
@@ -539,7 +607,11 @@ fn statementOf(h: Link, st: Ptr<CStmt>): Statement =
   .close() =>
     if open then
       open = false
-      let _ = unsafe sqlite3_finalize(st)
+      if keep then
+        let _ = unsafe sqlite3_reset(st)
+        let _ = unsafe sqlite3_clear_bindings(st)
+      else
+        let _ = unsafe sqlite3_finalize(st)
       release(h)
 
 // The column as C counts it. To read where no row is, or
