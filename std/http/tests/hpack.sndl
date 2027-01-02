@@ -1,0 +1,251 @@
+// std/http/tests/hpack.sndl
+// The header coding of HTTP/2 beyond the examples of the standard: the
+// numbers, the table and its size, what is refused, and random lists
+// there and back.
+
+import std/http.hpack { * }
+import std/http.hpack { huffmanDecode, huffmanEncode, huffmanSize }
+
+fn hex(text: Str): Bytes =
+  var out: List<U8> = []
+  var k = 0
+  while k + 1 < text.byteSize
+    out .= push((digit(text.bytes[k]) * 16 + digit(text.bytes[k + 1])).toU8)
+    k += 2
+  Bytes(out)
+
+fn digit(c: U8): Int =
+  let n = c.toInt
+  if n >= 97 then n - 87 else n - 48
+
+fn field(name: Str, value: Str): HeaderField =
+  HeaderField(name.bytes, value.bytes)
+
+fn refused(d: Decoder, block: Bytes): Str =
+  let r = capture { d.decode(block) }
+  match r
+    Bad(Broken(m)) => m
+    Done(_)        => "read"
+
+fn next(seed: !Int): Int =
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  seed / 65536
+
+test "a number with a prefix, as the standard's examples write it" {
+  // 10 and 1337 with a prefix of five bits: the change of a table's size
+  let (a, ten) = encoder(4096).sized(10).encode([])
+  assert ten == hex("2a")
+  let (_, more) = a.sized(1337).encode([])
+  assert more == hex("3f9a0a")
+  let d = decoder(4096).decode(hex("3f9a0a")) orelse bug("decode")
+  assert d.fields.isEmpty and not d.over
+  // a length of 127 and of 300 with a prefix of seven bits
+  let long = Bytes.repeat(b'a', 300)
+  let (_, block) = encoder(0).encode([HeaderField(b"n", long)], Never)
+  assert block.take(6) == hex("00016e7fad01")
+  let got = decoder().decode(block) orelse bug("decode")
+  assert got.fields == [HeaderField(b"n", long)]
+}
+
+test "a number that is cut off or too large is refused" {
+  let d = decoder()
+  assert refused(d, hex("ff")) == "a number that is cut off"
+  assert refused(d, hex("ff80")) == "a number that is cut off"
+  assert refused(d, hex("ffffffffffff7f")) == "a number too large"
+  assert refused(d, hex("ffffffffff0f")) == "a number too large"
+  // the largest one allowed is no index
+  assert refused(d, hex("ff80ffffff07")) == "an index past the table"
+}
+
+test "an index of nothing is refused" {
+  let d = decoder()
+  assert refused(d, hex("80")) == "the index 0"
+  assert refused(d, hex("be")) == "an index past the table"
+  assert refused(d, hex("7e0161")) == "an index past the table"
+  // the last of the static table is there
+  let got = d.decode(hex("bd")) orelse bug("decode")
+  assert got.fields == [field("www-authenticate", "")]
+  // and the first of the other table once it has one
+  let one = d.decode(hex("400161016282be")) orelse bug("decode")
+  assert one.fields == [field("a", "b"), field(":method", "GET"),
+    field("a", "b")]
+}
+
+test "a text that is cut off is refused" {
+  let d = decoder()
+  assert refused(d, hex("40")) == "a field that is cut off"
+  assert refused(d, hex("4001")) == "a text that is cut off"
+  assert refused(d, hex("400161")) == "a field that is cut off"
+  assert refused(d, hex("4001610262")) == "a text that is cut off"
+  assert refused(d, hex("0f")) == "a number that is cut off"
+}
+
+test "the Huffman code: every byte there and back" {
+  var all = b""
+  for k in 0..256
+    all .= push(k.toU8)
+  let n = huffmanSize(all)
+  let coded = huffmanEncode(all, n)
+  assert coded.size == n
+  assert (huffmanDecode(coded) orelse bug("decode")) == all
+  for k in 0..256
+    let one = Bytes.repeat(k.toU8, 3)
+    let c = huffmanEncode(one, huffmanSize(one))
+    assert (huffmanDecode(c) orelse bug("decode")) == one
+  assert huffmanEncode(b"", 0) == b""
+  assert (huffmanDecode(b"") orelse bug("decode")) == b""
+}
+
+test "Huffman filling that the standard forbids is refused" {
+  let d = decoder()
+  // `a` is 00011: filled with ones it reads, with zeros not
+  assert (huffmanDecode(hex("1f")) orelse bug("decode")) == b"a"
+  assert refused(d, hex("40818100")) != "read"
+  assert capture { huffmanDecode(hex("18")) } is Bad(_)
+  // a whole byte of filling
+  assert capture { huffmanDecode(hex("1fff")) } is Bad(_)
+  // the sign of the end, which is thirty ones
+  assert capture { huffmanDecode(hex("ffffffff")) } is Bad(_)
+  assert capture { huffmanDecode(hex("1fffffffff")) } is Bad(_)
+  // a sign that is cut off
+  assert capture { huffmanDecode(hex("fe")) } is Bad(_)
+}
+
+test "the table drops its oldest, and a field too large empties it" {
+  // each field counts 1 + 1 + 32
+  var d = decoder(100)
+  var e = encoder(100)
+  for name in ["a", "b", "c"]
+    let (e2, block) = e.encode([field(name, "1")])
+    e = e2
+    d = (d.decode(block) orelse bug("decode")).next
+  assert d.entries == [(b"c", b"1"), (b"b", b"1")]
+  assert d.size == 68 and e.size == 68
+  assert e.entries == d.entries
+  // the encoder does not put in what cannot fit; another one may
+  let big = Bytes.repeat(b'x', 80)
+  let (e3, block) = e.encode([HeaderField(b"d", big)], Never)
+  assert block.take(4) == hex("00016450")
+  assert e3.entries == e.entries
+  let kept = d.decode(block) orelse bug("decode")
+  assert kept.next.entries == d.entries
+  let got = d.decode(hex("40016450") + big) orelse bug("decode")
+  assert got.fields == [HeaderField(b"d", big)]
+  assert got.next.entries.isEmpty and got.next.size == 0
+}
+
+test "a change of the table's size" {
+  var d = decoder(4096)
+  var e = encoder(4096)
+  let (e1, first) = e.encode([field("a", "1"), field("b", "2")])
+  d = (d.decode(first) orelse bug("decode")).next
+  assert d.size == 68
+  // smaller, then larger again before the next block: both are said
+  let (e2, second) = e1.sized(40).sized(200).encode([field("a", "1")])
+  assert second.take(5) == hex("3f093fa901")
+  let got = d.decode(second) orelse bug("decode")
+  assert got.fields == [field("a", "1")]
+  assert got.next.entries == [(b"a", b"1"), (b"b", b"2")]
+  assert e2.entries == got.next.entries
+  // to nothing: the table is empty, and stays so
+  let (e3, third) = e2.sized(0).encode([field("c", "3")])
+  let none = got.next.decode(third) orelse bug("decode")
+  assert none.next.entries.isEmpty and e3.entries.isEmpty
+  assert none.fields == [field("c", "3")]
+}
+
+test "a change of the size that is refused" {
+  let d = decoder(100)
+  assert refused(d, hex("3f46")) == "a table larger than allowed"
+  assert refused(d, hex("8220")) == "a table size after a field"
+  // two changes at the start are allowed
+  assert refused(d, hex("203f4582")) == "read"
+  // after this end asked for less, the block must start with the change
+  let less = d.allowing(50)
+  assert refused(less, hex("82")) == "the table was not made smaller"
+  assert refused(less, b"") == "the table was not made smaller"
+  assert refused(less, hex("3f2482")) == "a table larger than allowed"
+  assert refused(less, hex("3f1482")) == "a table larger than allowed"
+  let ok = less.decode(hex("3f1382")) orelse bug("decode")
+  assert ok.fields == [field(":method", "GET")]
+  assert refused(ok.next, hex("82")) == "read"
+  // asking for more needs no change
+  assert refused(d.allowing(4096), hex("82")) == "read"
+}
+
+test "a secret field goes into no table" {
+  let secret = HeaderField(b"authorization", b"Basic abc", secret: true)
+  let (e, block) = encoder().encode([secret, secret])
+  assert e.entries.isEmpty
+  // the name is the static table's, the form the one never kept
+  assert block[0] == 0x1F.toU8 and block[1] == 0x08.toU8
+  let got = decoder().decode(block) orelse bug("decode")
+  assert got.fields == [secret, secret]
+  assert got.next.entries.isEmpty
+}
+
+test "a list over the limit is cut, and the table stays right" {
+  let e = encoder()
+  let d = decoder(4096, listMost: 100)
+  let (e1, block) = e.encode([field("a", "1"), field("b", "2"), field("c", "3"),
+    field("d", "4")])
+  let got = d.decode(block) orelse bug("decode")
+  assert got.over
+  assert got.fields == [field("a", "1"), field("b", "2")]
+  assert got.next.entries == e1.entries
+  // a small block can name a large field many times
+  let wide = HeaderField(b"w", Bytes.repeat(b'w', 3000))
+  let (e2, start) = e1.encode([wide], Never)
+  let d2 = (got.next.decode(start) orelse bug("decode")).next
+  let many = Bytes.repeat(0xBE.toU8, 5000)
+  let flood = decoder(4096, listMost: 65536)
+  let filled = (flood.decode(start) orelse bug("decode")).next
+  let r = filled.decode(many) orelse bug("decode")
+  assert r.over and r.fields.size == 21
+  assert e2.size == d2.size
+}
+
+test "random lists there and back, with every way to write them" {
+  let names = ["a", ":path", "accept", "cookie", "x-long-name-of-a-field", ""]
+  var seed = 3
+  var e = encoder(300)
+  var d = decoder(300)
+  for round in 0..400
+    var list: List<HeaderField> = []
+    for _ in 0..next(!seed) % 6
+      var value = b""
+      for _ in 0..next(!seed) % 40
+        value .= push((next(!seed) % 256).toU8)
+      let name = if next(!seed) % 5 == 0 then value.take(3)
+        else names[next(!seed) % names.size].bytes
+      let v = if next(!seed) % 3 == 0 then b"same" else value
+      list .= push(HeaderField(name, v, secret: next(!seed) % 7 == 0))
+    if round % 50 == 49 then
+      let most = next(!seed) % 300
+      e = e.sized(most)
+    let how = [Never, Shorter, Always][next(!seed) % 3]
+    let (e2, block) = e.encode(list, how)
+    e = e2
+    let got = d.decode(block) orelse bug("round {round}")
+    assert got.fields == list
+    assert not got.over
+    d = got.next
+    assert d.entries == e.entries
+    assert d.size == e.size
+}
+
+test "random bytes are read or refused, and never a bug" {
+  var seed = 5
+  var d = decoder(200)
+  var read = 0
+  for _ in 0..3000
+    var block = b""
+    for _ in 0..1 + next(!seed) % 12
+      block .= push((next(!seed) % 256).toU8)
+    let r = capture { d.decode(block) }
+    if r is Done(got) then
+      read += 1
+      d = got.next
+      assert d.size <= 200
+  assert read > 100
+}

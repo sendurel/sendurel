@@ -26,6 +26,7 @@ fn main() =
 | [The server](docs/server.md) | `HttpServer`, `listen`, `serve` and its limits, routes, layers, `loopback` |
 | [Messages as bytes](docs/wire.md) | `Request`, `Response`, `Method`, and how HTTP/1.1 is read and written |
 | [Headers](docs/headers.md) | `Headers`: names and values that are safe to send |
+| [HTTP/2 as bytes](docs/http2.md) | the coding of headers of HTTP/2, `std/http.hpack`; the client and the server do not speak HTTP/2 yet |
 
 ## Two rights
 
