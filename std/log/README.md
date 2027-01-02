@@ -261,6 +261,61 @@ The name of a logger stands before the message: `WARN db: slow at=shop.sndl:12`.
 
 An entry of a logger has `"logger":"db"` after the level. It is on one line. `textLog` puts the time in front, and `jsonLog` puts `"time"` first in the object, both in the form `2026-01-07T09:30:00Z`, in UTC. A clock with a part of a second writes it too: `2026-01-07T09:30:00.25Z`.
 
+## Typed values
+
+```
+pub data FieldValue =
+  | Whole(number: Int)
+  | Real(real: Float)
+  | Truth(truth: Bool)
+
+info("sold", values: ["count": Whole(3)])
+```
+
+Each log call takes `values` beside `fields`. The JSON log writes them as numbers and truth values, not as strings. A `Real` that is no number, or infinite, is a string.
+
+## Messages built on demand
+
+```
+pub fn wanted(level: Level,
+    logger: Str = ""): Bool needs Log
+pub fn lazily(level: Level,
+    message: {Str}, logger: Str = "",
+    at: Site = callSite()) needs Log
+
+lazily(Debug, { "state \{dump(s)}" })
+```
+
+`lazily` runs the block only when the log would keep the entry. `wanted` asks the same, for other work that only an entry needs. It rests on the operation `wanted` of `Log`, which a provider may leave out: it then keeps every entry.
+
+## A writer in the background
+
+```
+pub fn inBackground<T>(
+    body: keep {T needs Log},
+    capacity: NonNegInt = 1024): T
+    needs Log, Async
+
+inBackground({ serve() })
+```
+
+The entries of the block go to another task, which writes them to the log around the call. At most `capacity` wait, and then the block waits: none is dropped. All are written before the call returns, also when the block ends by a bug or is canceled.
+
+## A rotating file that programs share
+
+`sharedRotating(file, max, keep)` is `rotating` for a file that several programs write. It needs `Fs` and `Clock`. The program that turns the files holds `app.log.lock` while it does, so no file is renamed over another. A lock older than a minute is removed.
+
+## A file by day
+
+```
+pub fn daily(file: Path,
+    keep: NonNegInt = 7): Writer
+    | io: IoError
+    needs Fs, Clock
+```
+
+`daily`, of `std/log.files`, writes `app.log.2027-01-31` for `app.log`, by the date in UTC. When a new day begins, the oldest files are removed until `keep` of earlier days are left.
+
 ## Prelude
 
 `import std/log { * }` brings these names:
@@ -269,4 +324,4 @@ An entry of a logger has `"logger":"db"` after the level. It is on one line. `te
 info  warn  debug  error
 ```
 
-`import std/log.files { * }` brings `rotating`.
+`import std/log.files { * }` brings `rotating`, `sharedRotating` and `daily`.

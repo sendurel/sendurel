@@ -110,7 +110,11 @@ pub fn evalVal(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, v: Val,
     VTakeField(recv, name) => takeField(ux, !s, !out, !data, recv, name)
     VUpdate(recv, name, x) => update(ux, !s, !out, !data, recv, name, x, false)
     VCall(f, args) => callFn(ux, !s, !out, !data, f, args, xs)
-    VDot(recv, name, args) => callDot(ux, !s, !out, !data, recv, name, args, xs)
+    VDot(recv, name, args) =>
+      let op = recordCompare(ux.p, ux.mi, ux.u, v)
+      if op != "" then
+        return compareRecords(ux, !s, !out, !data, op, args[0].a, args[1].a)
+      callDot(ux, !s, !out, !data, recv, name, args, xs)
     VOp(w, t, args) => opVal(ux, !s, !out, !data, w, t, args, xs)
 
 /// Reads a whole number of a class at
@@ -522,11 +526,22 @@ pub fn callFn(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
           return callUnit(ux, !s, !out, !data, cu, args, xs)
         TgBuiltin(k) => return callBuiltin(ux, !s, !out, !data, k, args, xs)
         TgExtern(n, sig) =>
+          if n == form.asmBlockName and sig == form.asmBlockOn then
+            return asmBlock(ux, !s, !out, !data, args)
           return callExtern(ux, !s, !out, !data, n, sig, args)
+        TgAsm(n, conv, sig) =>
+          let abi = if conv == "sysv64" then SysV else cAbi(s.g)
+          return callForeign(ux, !s, !out, !data, n, sig, args.map(a => a.a),
+            Some(abi))
         TgGiven(cu) =>
           if isDerived(unitAt(ux.p, cu)) then
             return makeDerivedGiven(ux, !s, !out, !data, codeName(ux.p, cu),
               args)
+          let fixed = fixedUnit(ux, !s, !data, cu, args)
+          if fixed != "" then
+            ins(s, !out, Lea, [reg(0), rip(fixed)])
+            s.makes = fixed
+            return CPtr
           return callUnit(ux, !s, !out, !data, cu, args, xs)
         TgHostGiven(k) => return makeHostGiven(ux, !s, !out, !data, k, args)
         TgOp(e, o) => return perform(ux, !s, !out, !data, e, o, args, xs)
@@ -756,6 +771,8 @@ pub fn callDot(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
   let takes = countsOn and (effectAtom(ux.p, ux.mi, ux.u, recv)
     or hostObjectAtom(ux.p, ux.mi, ux.u, recv))
   var held: List<WSrc> = []
+  // the slices among them, each in a temporary
+  var views: List<Int> = []
   // an operation of more than four arguments,
   // called on a provider: the clause reads those
   // after the third from an object, as when the
@@ -763,7 +780,13 @@ pub fn callDot(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
   let packed = args.size > 4 and args.size <= 3 + opPackMost
     and effectAtom(ux.p, ux.mi, ux.u, recv)
   for a in (if packed then args.take(3) else args)
-    let aw = argWords(ux, !s, !out, !data, a.a, 1)
+    var aw = argWords(ux, !s, !out, !data, a.a, 1)
+    if takes and mayBeSlice(ux, a.a) then
+      let v = newTemp(!s)
+      loadSrc(ux, !s, !out, !data, aw[0].x, aw[0].w, 0)
+      ins(s, !out, Mov, [tmp(v), reg(0)])
+      aw = [WSrc(SLoc(LT(v), CPtr), 0)]
+      views .= push(v)
     if dropAll then boxes = boxes + madeBoxes(ux, a.a, aw)
     else if countsOn and either and isOrd(ux, recv) then
       lentBoxes = lentBoxes + madeBoxes(ux, a.a, aw)
@@ -787,6 +810,8 @@ pub fn callDot(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
     for w in held
       loadSrc(ux, !s, !out, !data, w.x, w.w, 11)
       callSym(s, !out, "sndl_inc")
+    for v in views
+      keepSlice(s, !out, v)
     label(!out, skip)
   let t = newTemp(!s)
   loadSrc(ux, !s, !out, !data, ox, 0, 11)
@@ -1097,6 +1122,8 @@ pub fn callBuiltin(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
     let nm = strLit(!s.g, !data, "")
     ins(s, !out, Lea, [reg(0), rip(nm)])
     return CWord
+  if k == "std/core:Cpu.has" and cpuHas(ux, !s, !out, !data, args) then
+    return form.boolClass()
   let bc = bitsBuiltin(ux, !s, !out, !data, k, args)
   match bc
     CUnit => ()
@@ -1151,6 +1178,11 @@ pub fn callBuiltin(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
   else atoms = args.map(a => a.a)
   if quickCall(ux, !s, !out, !data, rf, atoms, xs) then
     return unitAt(ux.p, ru).cls
+  if rf == "rtArrPtr" then
+    let held = heldAs(ux, atoms[0])
+    if held >= 0 then
+      return rtCall(ux, !s, !out, !data, "rtArrPtrAs",
+        [atoms[0], intLit(held)], xs)
   var ws: List<WSrc> = []
   let rfu = unitAt(ux.p, ru)
   // a pair boxed for an argument the function only
@@ -1244,11 +1276,15 @@ pub fn callExtern(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
 // Data by value comes as its parts, a value each, and
 // is put together on the stack: where C takes it
 // there, or above the arguments, to be loaded from.
+// A function that is an `asm(...)` has the convention
+// `own`; it checks no stack and needs no other.
+//
 // For data that C gives the first argument is the
 // address of the room for it, which has 32 bytes or
 // its size.
 fn callForeign(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
-               n: Str, sig: Str, given: List<Atom>): FClass =
+               n: Str, sig: Str, given: List<Atom>,
+               own: Option<CAbi> = None): FClass =
   let (ps, res) = form.foreignTypes(sig)
   // through a pointer: it, and the text of the bug
   // when it is null, are before the arguments
@@ -1263,8 +1299,9 @@ fn callForeign(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
     ins(s, !out, Test, [reg(0), reg(0)])
     bugUnless(ux, !s, !out, !data, x64.CNE, why)
     ins(s, !out, Mov, [tmp(to), reg(0)])
+  let inAsm = own is Some(_)
   let dots = form.isVariadic(sig)
-  let abi = cAbi(s.g)
+  let abi = own.get orelse cAbi(s.g)
   let wordRegs = cWordRegs(abi)
   let back = cBack(abi, res)
   var next = 0
@@ -1401,7 +1438,10 @@ fn callForeign(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
     else ins(s, !out, Mov, [reg(r), tmp(roomAt)])
   // a variadic function counts its vector registers
   if abi == SysV then ins(s, !out, Mov, [regAt(0, x64.B4), imm(nf)])
-  callOnSystem(!s, !out, n, to, room)
+  if inAsm then
+    ins(s, !out, Call, [sym(n)])
+    out .= push(MSite(SkPlain))
+  else callOnSystem(!s, !out, n, to, room)
   match back
     BackParts(qs) =>
       ins(s, !out, Mov, [reg(11), tmp(roomAt)])
@@ -1642,6 +1682,9 @@ fn intrinsic(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, n: Str,
       true
     "sndl_max_stack" =>
       ins(s, !out, Mov, [reg(0), rip("sndl_max_stack")])
+      true
+    "sndl_files" =>
+      ins(s, !out, Mov, [reg(0), rip("sndl_files")])
       true
     "sndl_obuf_addr" =>
       ins(s, !out, Lea, [reg(0), rip("sndl_obuf")])
@@ -1889,15 +1932,16 @@ fn dotIntrinsic(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
   let _ = callDot(ux, !s, !out, !data, atoms[0], name, args, form.noExits())
   true
 
-// The mask of a given that holds these words. One
-// that is fixed data is not held: nothing frees it,
-// so the end of the given has nothing to look at.
-fn givenMask(ux: Ux, s: S, srcs: List<Src>): Int =
-  if not countsOn then return 0
-  var m = heldMask(srcs.size)
+// The words of a given that it holds, of `srcs` after
+// its table. One that is fixed data is not held: nothing
+// frees it, so the end of the given has nothing to look
+// at.
+fn givenPlaces(ux: Ux, s: S, srcs: List<Src>): List<Int> =
+  var out: List<Int> = []
+  if not countsOn then return out
   for (i, x) in srcs.indexed
-    if i < 14 and fixedWord(ux, s, x) != "" then m -= 1 << (i + 1)
-  m
+    if fixedWord(ux, s, x) == "" then out .= push(i + 1)
+  out
 
 /// The symbol of the fixed data that a word is the
 /// address of (loadAtom, bindVal), or "".
@@ -1921,7 +1965,7 @@ pub fn fixedWord(ux: Ux, s: S, x: Src): Str =
 
 // The number a word is written as, when it is a
 // whole number of up to 18 digits, not below 0.
-fn wordLit(x: Src): Option<Int> =
+pub fn wordLit(x: Src): Option<Int> =
   match x
     SAtom(a) =>
       match a
@@ -1977,8 +2021,10 @@ pub fn makeHostGiven(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
     s.makes = fixed
     return CPtr
   ins(s, !out, Mov, [reg(7), imm(1 + srcs.size)])
-  ins(s, !out, Mov, [reg(6), imm(header(1, kObj, 0, givenMask(ux, s, srcs)))])
+  let marked = givenPlaces(ux, s, srcs)
+  ins(s, !out, Mov, [reg(6), imm(header(1, kObj, 0, headMask(marked)))])
   callSym(s, !out, rtName("rtObj"))
+  orWide(s, !out, marked)
   let t = newTemp(!s)
   ins(s, !out, Mov, [tmp(t), reg(0)])
   ins(s, !out, Lea, [reg(11), rip("HGT{srcs.size}:" + k)])
@@ -2036,6 +2082,24 @@ fn capturedEq(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
   ins(s, !out, Mov, [reg(0), tmp(t)])
   CPtr
 
+// The same for a given with a unit of its own, made
+// from its needs and its descriptors: the words of
+// its parameters, in their order (givenMaker).
+fn fixedUnit(ux: Ux, s: !S, data: !List<DItem>, cu: Int,
+             args: List<FArg>): Str =
+  let u = unitAt(ux.p, cu)
+  if u.parent >= 0 or objWords(ux.p, cu) != u.params.size then return ""
+  var srcs: List<Src> = []
+  for (k, a) in orderArgs(u, args).indexed
+    if paramWords(u, u.params[k]) != 1 then return ""
+    let x = a.get orelse return ""
+    // looked at before anything is written
+    if fixedWord(ux, s, SAtom(x)) == "" then return ""
+    srcs .= push(SAtom(x))
+  if srcs.isEmpty then return ""
+  want(!s.g, "table " + codeName(ux.p, cu))
+  fixedGiven(ux, !s, !data, "T:" + codeName(ux.p, cu), srcs)
+
 /// A derived given of a generic type, made
 /// from the givens of its variables (the
 /// arguments `$g`): an object of its table,
@@ -2055,8 +2119,10 @@ fn makeDerivedGiven(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
     s.makes = fixed
     return CPtr
   ins(s, !out, Mov, [reg(7), imm(1 + srcs.size)])
-  ins(s, !out, Mov, [reg(6), imm(header(1, kObj, 0, givenMask(ux, s, srcs)))])
+  let marked = givenPlaces(ux, s, srcs)
+  ins(s, !out, Mov, [reg(6), imm(header(1, kObj, 0, headMask(marked)))])
   callSym(s, !out, rtName("rtObj"))
+  orWide(s, !out, marked)
   let t = newTemp(!s)
   ins(s, !out, Mov, [tmp(t), reg(0)])
   ins(s, !out, Lea, [reg(11), rip("T:" + nm)])
@@ -2127,7 +2193,7 @@ pub fn packOpArgs(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
     if words(c) == 0 then
       ws .= push(WSrc(SAtom(ALit(Lit("int", "0"))), 0))
       continue
-    let aw = if owned then keptWords(ux, !s, !out, !data, a.a)
+    let aw = if owned then opWords(ux, !s, !out, !data, a.a)
       else argWords(ux, !s, !out, !data, a.a, 1)
     if owned and not a.name.startsWith("$") then
       if c == CPtr or words(c) >= 2 then mask = mask | (1 << ws.size)
@@ -2153,6 +2219,29 @@ pub fn packOpArgs(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
     ins(s, !out, Mov, [reg(0), tmp(t)])
     ins(s, !out, Mov, [mem(0, 8 + 8 * j), reg(1)])
   t
+
+// Whether an atom may be a slice in a frame
+// (slices.sndl): its clause may run after that frame
+// is done.
+fn mayBeSlice(ux: Ux, a: Atom): Bool =
+  countsOn and isLent(ux, a) and tyName(ux, a) == "Array"
+
+// The words of an argument that an operation keeps.
+fn opWords(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, a: Atom)
+    : List<WSrc> =
+  let aw = keptWords(ux, !s, !out, !data, a)
+  if not mayBeSlice(ux, a) then return aw
+  let t = newTemp(!s)
+  loadSrc(ux, !s, !out, !data, aw[0].x, aw[0].w, 0)
+  ins(s, !out, Mov, [tmp(t), reg(0)])
+  keepSlice(s, !out, t)
+  [WSrc(SLoc(LT(t), CPtr), 0)]
+
+// The slice in temporary `t` as one on the heap.
+fn keepSlice(s: S, out: !List<MItem>, t: Int) =
+  ins(s, !out, Mov, [reg(7), tmp(t)])
+  callSym(s, !out, rtName("rtArrKeep"))
+  ins(s, !out, Mov, [tmp(t), reg(0)])
 
 /// An operation of an effect: the console's
 /// go to the runtime; the others to the
@@ -2193,7 +2282,7 @@ pub fn perform(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
       if words(atomCls(ux, a.a)) == 0 then
         ws .= push(WSrc(SAtom(ALit(Lit("int", "0"))), 0))
       else
-        let aw = keptWords(ux, !s, !out, !data, a.a)
+        let aw = opWords(ux, !s, !out, !data, a.a)
         if not a.name.startsWith("$") and (atomCls(ux, a.a) == CPtr
             or words(atomCls(ux, a.a)) >= 2) then
           mask = mask | (1 << (ws.size - 2))
@@ -2250,6 +2339,14 @@ pub fn perform(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
 
 // ---- data ----
 
+/// The most cases of a type of which one is an object: the
+/// header has 12 bits for the case, and the runtime keeps
+/// the last three numbers (`weakRefCase` of mem.sndl).
+pub let mostCases: Int = 4093
+
+let tooManyCases: Str =
+  "a type of more than {mostCases} cases of which one has fields"
+
 /// A case built from its fields.
 pub fn makeCase(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, sy: Int,
                 args: List<Atom>): FClass =
@@ -2301,23 +2398,36 @@ pub fn makeCase(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, sy: Int,
           if args.isEmpty then
             ins(s, !out, Mov, [reg(0), imm(tag)])
             return CPtr
+          if pd.d.cases.size > mostCases then
+            noteNotBuilt(!s.g, tooManyCases)
           var ws: List<WSrc> = []
-          for a in args
-            ws = ws + keptWords(ux, !s, !out, !data, a)
-          var mask = 0
-          for (j, f) in fields.indexed
-            if j < 15 and form.isCounted(heldClass(f.cls)) then
-              mask = mask | (1 << j)
-          if countsOn then mask = atomMask(ux, args, 0)
+          var loose: List<Atom> = []
+          // an atom for each word, for the mask
+          var each: List<Atom> = []
+          for (j, a) in args.indexed
+            let k = if j < fields.size then fieldWords(ux.p, pd, fields[j])
+              else 1
+            if k == 1 then
+              ws = ws + keptWords(ux, !s, !out, !data, a)
+              each .= push(a)
+            else
+              // a box that holds them is dropped after
+              let boxed = words(atomCls(ux, a)) == 1
+              ws = ws + argWords(ux, !s, !out, !data, a, k)
+              if boxed then loose .= push(a)
+              each = each + List.repeat(ALit(form.Lit("int", "0")), k)
+          let mask = atomMask(ux, each, 0)
           ins(s, !out, Mov, [reg(7), imm(ws.size)])
           ins(s, !out, Mov, [reg(6), imm(header(1, kData, tag, mask))])
           callSym(s, !out, rtName("rtObj"))
           if countsOn then
-            orDescBits(ux, !s, !out, !data, args, 0)
-            if ws.size > 15 then wideMask(ux, !s, !out, args, 0)
+            orDescBits(ux, !s, !out, !data, each, 0)
+            if ws.size > 15 then wideMask(ux, !s, !out, each, 0)
           for (j, w) in ws.indexed
             loadSrc(ux, !s, !out, !data, w.x, w.w, 1)
             ins(s, !out, Mov, [mem(0, 8 + 8 * j), reg(1)])
+          for a in loose
+            dropBox(ux, !s, !out, !data, a)
           return CPtr
     _ =>
       noteNotBuilt(!s.g, "a case of this kind")
@@ -2382,6 +2492,36 @@ pub fn declOfType(p: Prog, mi: Int, ty: FType): Option<PDecl> =
     TInOut(t) => declOfType(p, mi, t)
     _ => None
 
+// The address of item `ix` of the list at the
+// address in `ta`, found in place: into rax, and on
+// to `done`. The list must be held by its place alone
+// (a count of 1), and one compare without sign finds
+// an index below 0 too. Else the code goes on to the
+// call of rtListPlace. Only for an item that is one
+// word of a known kind (wordItem).
+fn quickPlace(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+              ta: Int, ix: Src, done: Int) =
+  let bad = newLabel(!s)
+  loadSrc(ux, !s, !out, !data, ix, 0, 0)
+  ins(s, !out, Mov, [reg(11), tmp(ta)])
+  ins(s, !out, Mov, [reg(11), mem(11, 0)])
+  ins(s, !out, Cmp, [memAt(11, 4, x64.B4), imm(1)])
+  ins(s, !out, Jcc(x64.CNE), [lbl(bad)])
+  ins(s, !out, Cmp, [reg(0), mem(11, 8)])
+  ins(s, !out, Jcc(x64.CAE), [lbl(bad)])
+  ins(s, !out, Lea, [reg(0), MX(x64.OMem(x64.Mem(11, 0, 8, 24), x64.B8))])
+  ins(s, !out, Jmp, [lbl(done)])
+  label(!out, bad)
+
+/// Whether an item of a list of this class is one word
+/// in any list: a number or an object.
+pub fn wordItem(c: FClass): Bool =
+  match c
+    CInt(_, _) => true
+    CFloat(_) => true
+    CPtr => true
+    _ => false
+
 /// The address of the words of a place with a
 /// path (`!o.lines` as an argument), in rax.
 /// Each object on the way is copied first, so
@@ -2418,7 +2558,7 @@ pub fn placeAddrCls(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
     match st
       PField("$box") =>
         // the call may have a `twin`, which ends with it
-        s.lent = true
+        if lends then s.lent = true
         closed = 0
         cls = CPtr
       PField("$open") =>
@@ -2432,6 +2572,8 @@ pub fn placeAddrCls(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
         var next = placeTy(form.TUnknown, mi, Map.empty)
         var nf = 0
         var flat = false
+        // the words of a field that lies in line
+        var own = 1
         match declOfType(ux.p, mi, ty)
           Some(pd) =>
             if pd.d.cases.isEmpty then
@@ -2444,7 +2586,9 @@ pub fn placeAddrCls(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
             if j >= 0 then
               next = placeTy(cs.fields[j].ty, pd.mod, varsOf(at, pd.d))
               fc = placeTyCls(ux, next, cs.fields[j].ty, cs.fields[j].cls)
-            nf = cs.fields.size
+              own = fieldWords(ux.p, pd, cs.fields[j])
+            nf = caseWords(ux.p, pd, cs)
+            let first = if j >= 0 then fieldAt(ux.p, pd, cs, j) else -1
             match heldAs(pd.d, cls)
               HField =>
                 // the record is the field: the same place
@@ -2452,7 +2596,7 @@ pub fn placeAddrCls(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
                 continue
               HPair => flat = true
               HWide => flat = true
-              _ => ()
+              _ => j = first
           None =>
             let items = match ty
               TTuple(xs) => xs
@@ -2477,7 +2621,7 @@ pub fn placeAddrCls(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
         else
           if lends then pathNote(!s, !out, "rtPathRec", ta, nf)
           unshareAt(!s, !out, ta, nf, 8 + 8 * j)
-        closed = if words(fc) >= 2 then words(fc) else 0
+        closed = if words(fc) >= 2 and own == 1 then words(fc) else 0
         at = next
         cls = fc
       PIndex(ia) =>
@@ -2501,6 +2645,12 @@ pub fn placeAddrCls(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
           raiseText(ux, !s, !out, !data,
             "not built: a place with an index into this type")
           return CWord
+        let it = placeTy(items[items.size - 1], mi, at.vars)
+        let ic = typeClsIn(ux, it.mi, it.ty)
+        // the words of a record of numbers may be in
+        // line; for one word the runtime boxes them
+        let inWords = not onMap and not arr and not asWord
+          and words(ic) >= 2 and mayBeInLine(ic)
         // no such place is a bug, and the walk then
         // drops what the line was to take
         let si = s.last
@@ -2515,10 +2665,19 @@ pub fn placeAddrCls(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
             sym(rtName("rtMapPlace")), false, madeBoxes(ux, ia, kw))
         else
           let ix = prep(ux, !s, !out, !data, ia)
+          let done = newLabel(!s)
+          let t0 = placeTy(items[0], mi, at.vars)
+          let quick = not onMap and not arr
+            and wordItem(typeClsIn(ux, t0.mi, t0.ty))
+          if quick then quickPlace(ux, !s, !out, !data, ta, ix, done)
           loadSrc(ux, !s, !out, !data, ix, 0, 6)
           ins(s, !out, Mov, [reg(7), tmp(ta)])
           callSym(s, !out, rtName(if onMap then "rtMapPlace"
-            else if arr then "rtArrPlace" else "rtListPlace"))
+            else if arr then "rtArrPlace"
+            else if inWords then "rtListPlaceIn"
+            else if mayBeInLine(ic) then "rtListPlace"
+            else "rtListPlaceWord"))
+          if quick then label(!out, done)
         markSites(!s, !out, si)
         if lends and onMap then
           let skip = newLabel(!s)
@@ -2529,8 +2688,6 @@ pub fn placeAddrCls(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
           ins(s, !out, Mov, [reg(2), reg(5)])
           callSym(s, !out, rtName("rtPathEntry"))
           label(!out, skip)
-        let it = placeTy(items[items.size - 1], mi, at.vars)
-        let ic = typeClsIn(ux, it.mi, it.ty)
         if arr and countsOn and (ic == CPtr or ic == CWord or isWide(ic)
             or asWord and words(ic) == 2) then
           // the item of an array that threads share:
@@ -2546,8 +2703,20 @@ pub fn placeAddrCls(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
           callSym(s, !out, rtName("rtLentItem"))
           label(!out, own)
           s.lent = true
+        else if inWords then
+          // in a box, the place goes on into that now
+          let k = words(ic)
+          let flat = newLabel(!s)
+          ins(s, !out, Mov, [reg(11), tmp(ta)])
+          ins(s, !out, Mov, [reg(11), mem(11, 0)])
+          ins(s, !out, Mov, [tmp(ta), reg(0)])
+          testInLine(s, !out, 11)
+          ins(s, !out, Jcc(x64.CNE), [lbl(flat)])
+          if lends then pathNote(!s, !out, "rtPathRec", ta, k)
+          unshareAt(!s, !out, ta, k, 8)
+          label(!out, flat)
         else ins(s, !out, Mov, [tmp(ta), reg(0)])
-        closed = if words(ic) >= 2 then words(ic) else 0
+        closed = if words(ic) >= 2 and not inWords then words(ic) else 0
         at = it
         cls = ic
   if closed > 0 then
@@ -2614,6 +2783,14 @@ pub fn unshareAt(s: !S, out: !List<MItem>, ta: Int, n: Int, off: Int) =
   ins(s, !out, Add, [reg(0), imm(off)])
   ins(s, !out, Mov, [tmp(ta), reg(0)])
 
+// Drops the box of a small record whose words were
+// copied out. rax is kept.
+fn dropBox(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>, a: Atom) =
+  if not countsOn then return
+  let x = prep(ux, !s, !out, !data, a)
+  loadSrc(ux, !s, !out, !data, x, 0, 11)
+  callSym(s, !out, "sndl_dec")
+
 /// A field of a record, `.0` of a tuple.
 pub fn field(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
              recv: Atom, name: Str): FClass =
@@ -2644,7 +2821,13 @@ pub fn field(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
           return partCls(c, j)
         _ =>
           loadSrc(ux, !s, !out, !data, x, 0, 11)
-          ins(s, !out, Mov, [reg(0), mem(11, 8 + 8 * j)])
+          let at = fieldAt(ux.p, pd, cs, j)
+          let k = fieldWords(ux.p, pd, cs.fields[j])
+          if k > 1 then
+            for w in 0..k
+              ins(s, !out, Mov, [reg(resReg(w)), mem(11, 8 + 8 * (at + w))])
+            return fc
+          ins(s, !out, Mov, [reg(0), mem(11, 8 + 8 * at)])
           return heldClass(fc)
     None => ()
   // a tuple: `.0`, `.1`
@@ -2699,15 +2882,16 @@ pub fn takeField(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
                 // a field of the type `T` is one word: the
                 // pointer, since the value taken is one
                 if cs.fields[j].cls == CPtr or cs.fields[j].cls == CWord then
+                  let at = fieldAt(ux.p, pd, cs, j)
                   let held = newLabel(!s)
                   let done = newLabel(!s)
                   loadSrc(ux, !s, !out, !data, x, 0, 11)
-                  ins(s, !out, Mov, [reg(0), mem(11, 8 + 8 * j)])
+                  ins(s, !out, Mov, [reg(0), mem(11, 8 + 8 * at)])
                   ins(s, !out, Mov, [reg(1), mem(11, 0)])
                   ins(s, !out, Shr, [reg(1), imm(32)])
                   ins(s, !out, Cmp, [reg(1), imm(1)])
                   ins(s, !out, Jcc(x64.CNE), [lbl(held)])
-                  ins(s, !out, Mov, [mem(11, 8 + 8 * j), imm(0)])
+                  ins(s, !out, Mov, [mem(11, 8 + 8 * at), imm(0)])
                   ins(s, !out, Jmp, [lbl(done)])
                   label(!out, held)
                   ins(s, !out, Mov, [reg(11), reg(0)])
@@ -2779,19 +2963,32 @@ pub fn update(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
             w -= 1
           return c
         _ =>
-          let ws = keptWords(ux, !s, !out, !data, v)
+          let at = fieldAt(ux.p, pd, cs, j)
+          let k = fieldWords(ux.p, pd, cs.fields[j])
+          let ws = if k > 1 then argWords(ux, !s, !out, !data, v, k)
+            else keptWords(ux, !s, !out, !data, v)
           let t = newTemp(!s)
           loadSrc(ux, !s, !out, !data, x, 0, 7)
-          ins(s, !out, Mov, [reg(6), imm(cs.fields.size)])
+          ins(s, !out, Mov, [reg(6), imm(caseWords(ux.p, pd, cs))])
           callSym(s, !out, rtName(if own then "rtCopyUnlessOwned" else "rtCopy"))
           ins(s, !out, Mov, [tmp(t), reg(0)])
+          if k > 1 then
+            // numbers in line: none to drop
+            for (w, q) in ws.indexed
+              loadSrc(ux, !s, !out, !data, q.x, q.w, 1)
+              ins(s, !out, Mov, [reg(0), tmp(t)])
+              ins(s, !out, Mov, [mem(0, 8 + 8 * (at + w)), reg(1)])
+            if words(atomCls(ux, v)) == 1 then
+              dropBox(ux, !s, !out, !data, v)
+              ins(s, !out, Mov, [reg(0), tmp(t)])
+            return CPtr
           if countsOn then
             ins(s, !out, Mov, [reg(7), tmp(t)])
-            ins(s, !out, Mov, [reg(6), imm(j)])
+            ins(s, !out, Mov, [reg(6), imm(at)])
             callSym(s, !out, rtName("rtDropField"))
           loadSrc(ux, !s, !out, !data, ws[0].x, ws[0].w, 1)
           ins(s, !out, Mov, [reg(0), tmp(t)])
-          ins(s, !out, Mov, [mem(0, 8 + 8 * j), reg(1)])
+          ins(s, !out, Mov, [mem(0, 8 + 8 * at), reg(1)])
           return CPtr
     None =>
       noteNotBuilt(!s.g, "`with` on a value of this type")
@@ -2847,6 +3044,36 @@ fn inlineClass(k: Str): FClass =
       else CInt(8, true)
     _ => c
 
+// The place among its cases of a case with no fields
+// that is written there; -1 for another atom.
+pub fn bareCase(ux: Ux, s: S, a: Atom): Int =
+  match a
+    AVal(v) => s.bare.get(v) orelse -1
+    ASym(sy) =>
+      match target(ux.p, ux.mi, sy)
+        TgCase(_, tag, _) => tag
+        _ => -1
+    _ => -1
+
+// `cpu.has(F)` of a feature that is written there: a
+// bit of the runtime's word, which is asked for at the
+// first question (cpu.sndl of the runtime). False
+// where the feature is worked out.
+fn cpuHas(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+          args: List<FArg>): Bool =
+  if args.size != 2 then return false
+  let tag = bareCase(ux, s, args[1].a)
+  if tag < 0 then return false
+  let asked = newLabel(!s)
+  ins(s, !out, Mov, [reg(0), rip("sndl_cpu")])
+  ins(s, !out, Test, [reg(0), reg(0)])
+  ins(s, !out, Jcc(CNE), [lbl(asked)])
+  callRtWs(ux, !s, !out, !data, "rtCpu", [])
+  out .= push(MLabel(asked))
+  ins(s, !out, Shr, [reg(0), imm(tag + 1)])
+  ins(s, !out, And, [reg(0), imm(1)])
+  true
+
 // The bits of an integer: countOnes,
 // leadingZeros, trailingZeros, rotateLeft and
 // rotateRight, as instructions in place, and
@@ -2869,6 +3096,8 @@ fn bitsBuiltin(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
   if not k.startsWith("std/core:") or args.isEmpty then return CUnit
   let n = bareName(k)
   if n == "hashMix" then return hashMix(ux, !s, !out, !data, args)
+  if n.startsWith("simd") then
+    return simdWords(ux, !s, !out, !data, n, args[0].a)
   if n == "wideMul" or n == "carryAdd" or n == "borrowSub" then
     return wideBuiltin(ux, !s, !out, !data, n, args)
   if not ["countOnes", "leadingZeros", "trailingZeros", "rotateLeft",
@@ -3080,6 +3309,29 @@ fn wideBuiltin(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
   ins(s, !out, Setcc(x64.CB), [regAt(1, B1)])
   ins(s, !out, Movzx, [regAt(1, B4), regAt(1, B1)])
   CPair(u64, form.boolClass())
+
+// `simdOf2` and the others of core: a vector from
+// its words, or the words of one. A vector is its
+// words: in registers up to four, and else an
+// object, which has a count more then.
+fn simdWords(ux: Ux, s: !S, out: !List<MItem>, data: !List<DItem>,
+             n: Str, a: Atom): FClass =
+  let u64 = CInt(8, false)
+  let count = if n.endsWith("2") then 2 else if n.endsWith("4") then 4
+    else if n.endsWith("8") then 1 else 0
+  if count == 0 then return CUnit
+  if count == 1 then
+    holdAtom(ux, !s, !out, !data, a)
+    let x = prep(ux, !s, !out, !data, a)
+    loadSrc(ux, !s, !out, !data, x, 0, 0)
+    return CPtr
+  let ws = argWords(ux, !s, !out, !data, a, count)
+  var w = count - 1
+  while w >= 0
+    loadSrc(ux, !s, !out, !data, ws[w].x, ws[w].w, resReg(w))
+    w -= 1
+  if count == 2 then CPair(u64, u64)
+  else form.wideClass(List.repeat(u64, 4)).get orelse CPtr
 
 // `hashMix` of core, a step of a derived
 // `hash`: the runtime's rtHashMix, the keyed

@@ -48,12 +48,36 @@ machine mach [--fn name] app.sndl
 
 A value is a word: a number, or the address of an object. A value of two words is a pair.
 
+A place that holds one word, as an item of a list or an argument of a function value, holds a pair in a box. Code that takes a pair out of such a place, and only reads its fields or hands it on to another such place, keeps the box and makes no new one.
+
+A list of records of 2, 3 or 4 plain numbers, as `List<(Int, Float)>`, may have them in line: the words of each item lie in the list, one item after another, with no box.
+
+- The header of the list says which it is. Its case is 0 for one word an item, and 8, 9 or 10 for 2, 3 or 4 words in line. The type does not say it, so code that reads an item looks at the header.
+- A list is in line from its first item on, when code that knows the type makes it or pushes into it. Code of a type variable makes boxes. It reads an item in line as a box that is made for it.
+- A list that is joined to another takes the form of the first, unless the first is empty. A place in a list that is lent as one word turns the list into boxes.
+- A set and a map have their items in boxes, and so has an array.
+
+A field of a record or of a case is one word too, but for a small record of 2, 3 or 4 plain numbers. Its words lie in the object of the larger one, with no box:
+
+```
+data V2 = (x: Float, y: Float)
+data Body = (pos: V2, mass: Float)
+
+header  pos.x  pos.y  mass
+```
+
+- The type that the field is declared with decides, so every code that reads the object knows it. A field of a type variable is one word, whatever it holds.
+- A tuple, a closure and a pair have boxes. So have a case of more than 20 fields, a record of `std/fs` and of `std/os`, which the runtime makes or reads, and a call of an effect as data.
+- To copy the larger object copies these words, with no count to change. Generic code gets a box that is made for it. A descriptor of a derived given says the word where each field begins.
+- A field that is lent with `!` as one word, to generic code or a function value, goes into a tuple for the call and back after it, as a variable of two words does.
+
+- A vector of 16 bytes is two words as well. It stays in one vector register where the scan has one to give.
 - An object starts with a header word. The count is in the high half, the kind and the case below it.
 - A count of 2^31 or more sticks, so it never wraps.
 - A list, a text, a set or a map with one holder is changed in place.
 - An object of at most 1,024 bytes is a block of the runtime's own region, by its size. A larger one comes from `malloc`.
 - Generic code has one copy. A function takes the words of its arguments in the order core declares them, then the givens, then the descriptors of its type variables.
-- A function marked `@specialize` has a copy for each set of types besides, with no hidden given and no descriptor. A copy is a module of its own in the program, so it has its own object, named by the function and the types.
+- A function marked `@specialize` has a copy for each set of types besides, with no descriptor, and with a hidden given only where the caller was passed one itself. A copy is a module of its own in the program, so it has its own object, named by the function and the types.
 - A descriptor says whether the values of its type are counted objects. A record of one field is held as that field, so the descriptor of `Box<T>` follows the one of `T`.
 
 ## Who holds a value
@@ -65,6 +89,7 @@ The caller of a function gives it each argument with a count, or lends it: the c
 - A function called as a value owns what its type says. A stub in front of it drops the arguments that the function only read.
 - A part of a lent value, as `b.xs`, has no count of its own while it is only read.
 - A store into an array that lives on, `a[i] = v`, reads the array and counts nothing.
+- A slice that is only lent, as in `sum(&a[1..])`, is four words in the frame, with no object on the heap and no count. One that something may keep, as a lambda does, is an object.
 
 ## A `match` over numbers
 
@@ -143,6 +168,7 @@ The stack is a chain of segments. The first is the process stack.
 - A function with a frame checks the stack on entry. Short of room, it calls itself again on the next segment, through `sndl_grow`, and comes back to the segment before when it returns.
 - A segment is at least 64 KB, mapped with a guard page below it. Some are kept for the next generator.
 - All segments together hold at most 1 GiB, or what `maxStack` in the manifest of the program says. The variable `SNDL_STACK_MB`, in megabytes, wins over both when the program runs. Past the bound is the bug "the stack is full".
+- A kept continuation waits on the segment of its block, and holds a page of it or more. When those that wait hold more than 16 MB together, the older half is put away: the bytes of each stack go to the heap, the pages go back to the system, and the addresses stay the block's, so it never moves. A use of the continuation brings them back. What was put away does not count towards the bound. Only a block that is alone on one segment is put away, and none on Windows. `SNDL_PARK_MB` sets the amount for a run, and `SNDL_PARK=1` puts each away at once, for tests.
 - **A function of C runs on the system stack of its thread:** the process stack for the first thread, and for another the stack the system gave it. C checks no stack, and a segment may be small. A call from a segment copies its stack arguments over, switches to the system stack where it was left, and switches back after. A call that is already there is a plain call. The runtime's own calls into the C library stay on the segment, which keeps room for them.
 - **A function that C calls back** starts on that stack. Its entry finds the thread's block by a key of the C library, since C may have used the thread's register.
 
@@ -184,6 +210,7 @@ The runtime is Sendurel source, lowered with the program. A call of the runtime 
 
 - It stands on the C library, and calls it through `extern "C"` declarations.
 - The routines that must be machine code are written by the machine level and named `sndl_...`: the entry, `sndl_find`, `sndl_bug`, `sndl_try`, the switches of stacks, and `sndl_perform`.
+- The other routines in machine code are functions in assembly of the runtime itself: the hashes, the checksums, AES-GCM and the loops of `std/math` over floats. Their texts are in the `_x64` and `_arm64` files of `compiler/runtime`.
 - No runtime function calls program code.
 
 ## The marks of the program

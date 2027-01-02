@@ -52,7 +52,7 @@ import billing.tax { * }
 ```
 
 - The module always comes first. An editor can then complete the names that follow.
-- An import with no braces brings in the module. Its prefix is the path as written, without the group: `random`, `billing.tax`.
+- An import brings in the module. Its prefix is the path as written, without the group: `random`, `billing.tax`. An import with braces gives the prefix too, unless the module has a function or a value of that name, which gets a warning.
 - An import brings in one module. `import billing` gives the directory `billing` and not its child `billing.tax`, which needs a line of its own.
 - `as` after the path gives the module another prefix.
 - A type and its cases are reached through the prefix too, in a value and in a pattern. The type may be left out before a case.
@@ -67,7 +67,7 @@ match l
   _              => "other"
 ```
 
-- Braces import items by name, and they are then used without a prefix. `as` inside the braces gives one item another name.
+- Braces import items by name, and they can then be used without a prefix. `as` inside the braces gives one item another name.
 - A long list is written over several lines.
 
 ```
@@ -79,7 +79,7 @@ import std/time.calendar {
 ```
 
 - An import is required before a module can be used, even with its full prefix. Module names such as `text`, `time` and `log` are also natural names for variables, and the import line says which of them are modules in this file. It also means that adding a dependency cannot change the meaning of a file nobody touched.
-- A parameter or a local binding may hide the prefix of an imported module, in its own scope. After `import std/time`, `let time = now()` is allowed, and `time.` then means the local value until the end of its block.
+- A parameter or a local binding may hide the prefix of an imported module, in its own scope. After `import std/time`, `let time = now()` is allowed, and `time.` then means the local value until the end of its block. The name gets a warning. Rename it, or give the import another prefix with `as`.
 - A top-level declaration with the name of a prefix is a compile error, such as `fn math()` beside `import std/math`. Rename one, or import with `as`.
 - The core library is imported into every file without being written.
 - The formatter sorts imports and removes one when it is certain that the file does not use it. The Tooling page has the order.
@@ -88,6 +88,33 @@ import std/time.calendar {
 - Braces name a module's own declarations: types, aliases, effects, functions and values. A case comes with its data type and an operation with its effect, and neither is imported alone. `import std/search { choose }` is a compile error, and `{ Search }` brings `choose`.
 - A name in braces that the module does not declare is a compile error, and so is one that is private to the module.
 - A package does not export a function with the package's own name. The rule is about functions: an annotation is written with `@`, so an annotation with the name of its package cannot be mistaken for the prefix. The prefix `log` and a bare function `log` could otherwise meet in one file. The logging functions are `info`, `warn`, `debug` and `error`.
+
+**`pub import` passes names on.** A module that is split into inner modules can offer their names as its own.
+
+```
+// src/billing/billing.sndl
+
+pub import billing.tax {
+  Rate,
+  rate as taxRate,
+}
+```
+
+```
+// src/app/app.sndl
+
+import billing { Rate, taxRate }
+// also: billing.Rate, billing.taxRate(c)
+```
+
+- The name is the same declaration by another path. A `billing.Rate` is a `billing.tax.Rate`, and a call finds the functions of the module that declares the type.
+- The file of the `pub import` can use the names too, as after any import.
+- A type passes its cases on with it, and an effect its operations.
+- A name can be passed on again, by a third module.
+- `*` covers the names that a module passes on. From another package, the prelude may list them.
+- A library can pass on names of a module that its manifest does not list under `exports`. The names are then public, and the module is not.
+- The names stand in braces. A `pub import` with no braces, or with `*`, is a compile error: a name added to the inner module would be public without a line that says so.
+- A name that the module declares itself, or that two files pass on from two modules, is a compile error. Rename one with `as`.
 
 The name on a `derives` line and the name of an annotation are names like any other. A `derive` or an annotation of another module is imported before it is used, by name or through the prefix. Core's are in scope everywhere, as the rest of the prelude is.
 
@@ -197,7 +224,7 @@ tag(Circle(1))      // "shape"
 - An operation of an effect is found the same way, by its name and the type of its first argument. Effects and providers has the rule.
 - When two interfaces of one type each offer the name at step 5, the call is a compile error until one function is imported by name.
 - **A function may not have the name of a field of its first parameter's type.** `fn name(i: Item)` beside a field `name` on `Item` is a compile error at the function. So `item.name` is always the field, and no rule has to rank the two.
-- The rule looks only at fields that the function's module can see.
+- The rule is for fields that the callers can see. An opaque type hides its fields, so a public function of its module may have the name of one. Outside the module `g.shape` is then the function, and inside it the field.
 - It covers only a function whose first parameter is that type. For `fn name<T>(x: T)`, `x.name` is the field and `name(x)` is the function.
 - A field that only some cases have is read through a pattern, so it does not count.
 - An operation of an interface counts when the type has a given of it. Calling functions has that rule.
@@ -249,6 +276,8 @@ toList { walk(t) }   // the block's own
 
 - From a module of the same package, `*` is everything the module exports.
 - From a module of another package, `*` is that module's prelude: the names its package lists for use without a prefix.
+- A file may import a module of its own package by the package's whole name, as `import acme/shop.rules { * }` in a file of `acme/shop`. It is the same module as `import shop.rules`, so `*` is everything it exports.
+- A name that `*` brings may be one of core's, as a value called `capture`. The imported one wins, and the import line gets a warning that names it. Import the names one by one then, and rename with `as`. A module's own declaration that hides one of core gets no warning.
 
 The list is in the manifest of the package, one entry for each module that has a prelude.
 
@@ -271,10 +300,9 @@ import std/log { *, minLevel }
 
 - A plain import never adds a bare name to the scope. Every bare name in a file's scope traces back to braces.
 - A call found through the type is a second step, apart from the scope. `total(invoice)` works after a plain import, because a call also looks in the module of its first argument's type.
-- Naming items does not bring in the module. To use bare names and the prefix together, write both lines.
+- Naming items brings the prefix of the module too, with `*` as with names. One line gives both.
 
 ```
-import std/log
 import std/log { *, minLevel }
 
 error("disk full")

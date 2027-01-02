@@ -2,8 +2,8 @@
 # dist/release/stage.py <folder>
 # Copies into the folder of an archive what is the
 # same for each target: std/, ext/, runtime/, musl for
-# both processors, the licenses, and
-# THIRD-PARTY-NOTICES, which it writes from the
+# both processors, the names of the DLLs of Windows,
+# the licenses, and THIRD-PARTY-NOTICES, which it writes from the
 # notices in the tree. Run from the root.
 #
 # dist/release/stage.py --notices [--check]
@@ -68,6 +68,8 @@ def stage(to):
                         copy_function=shutil.copyfile)
     for f in ("COPYRIGHT", "PIN"):
         shutil.copyfile("vendor/musl/" + f, "%s/vendor/musl/%s" % (to, f))
+    os.makedirs(to + "/vendor/windows", exist_ok=True)
+    shutil.copyfile("vendor/windows/names.txt", to + "/vendor/windows/names.txt")
     # the second is for the pages of the packages
     for f in ("LICENSE", "LICENSE-docs"):
         if os.path.isfile(f):

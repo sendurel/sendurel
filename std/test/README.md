@@ -69,6 +69,7 @@ pub fn forAll<..R>(
 ```
 
 - `arbitrary<T>()` makes a value of a type. It has a given for `Bool`, `Char`, `Str`, `Bytes`, `Int` and the sized integers, `Float`, `F32`, `Duration`, `Instant`, `()`, `Decimal`, `Range<Int>`, `Array<T>`, tuples of two to six parts, `Option`, `Result`, `List`, `Set` and `Map`. A record or a type with cases takes one with `derives Arbitrary`. The floats are whole numbers, quarters and tenths, with a NaN, an infinity or a large number now and then; sums of tenths round.
+- `arbitraryWhere<T>(rule)` gives a value that the rule takes, as `arbitraryWhere<Int>(n => n > 0)`. When the rule takes none of 50 values, the case is given up and is not counted.
 - `sndl test` runs a test that calls `arbitrary` under `forAll`, with the numbers of `--values` and `--seed`. A test that calls `forAll` itself is left as it is.
 - `draw(n)` gives a whole number from 0 to `n - 1`. `size()` says how large a value should be: it grows from 1 to 30 over the values of a run.
 - `noValue()` gives up a value that does not fit, and the runner makes another.
@@ -216,7 +217,7 @@ pub fn step<..R>(name: Str,
 ```
 
 - A scenario with an order is one test with steps. Tests do not depend on each other.
-- A failure inside a step ends the test. Its trace has the line of the step, and the report does not have the name of the step yet.
+- A failure inside a step ends the test, and the report names the step: the innermost one the `bug` was in.
 
 ```
 test "checkout" {

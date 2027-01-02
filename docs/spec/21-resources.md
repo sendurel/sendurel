@@ -58,6 +58,8 @@ fn fileOf(fd: I32): File =
 ```
 
 - Resources close in reverse order of their `use` bindings.
+- A parameter, and a name that a pattern binds, may have no `use` yet when a `bug` or a cancel comes. What it holds is closed then, too.
+- A value that is moved into a call, a tuple, a list, a map, a field or a `with` stays the caller's until the last part is there. When a later part leaves by an exit, a `bug`, a cancel or a jump, the value is closed. That holds for a value with no name too, as `open(a)` in `pair(open(a), open(b))`.
 - Cleanup code may call an effect operation, for example to write a log line. The operation must be resumed exactly once. A handler that does not resume it, or resumes it twice, raises a `bug` in that cleanup.
 - When a handler aborts a block by not resuming, it stays installed while the block's cleanups run. An operation of that effect in a cleanup reaches the same clause, and if the clause does not resume it once, it is a `bug`. So a `yield` in the `defer` of a generator that a `for` left by `break` is a `bug`. Handlers and generators has the example.
 - Where a clause calls `resume` inside a lambda, "exactly once" is checked at run time.
@@ -133,9 +135,11 @@ A resource value must end up in exactly one of five places:
 
 - A `use` binding, which closes it on every path out of the scope.
 - The result of the function, which hands the duty to the caller.
-- An argument to a parameter that takes ownership, written without `&`. The function, the lambda or the clause with that parameter owns the value then, and the same rule holds there.
+- An argument to a parameter that takes ownership, written without `&`. The function, the lambda or the clause with that parameter owns the value then, and the same rule holds there. A task gets one so, as `s.spawn(conn) { c => ... }`.
 - A field of another resource, whose `close` then closes it. An object of a resource type that captures a resource holds it the same way: the resource moves in, and the object's `close` closes it. An object of any other type, and a kept function, may not capture one.
 - A `with` line, for a provider that owns a resource. It closes the provider at the end of the lines it covers.
+
+To lend a resource is none of them. So one that an expression makes and that is only lent there, as `open(path).read()`, is an error: bind it with `use` first. What a `race`, a `handle` or a `with` of fields gives is such a value too. So is a pattern on it that takes nothing out, as `find(a) is Some(_)`. So is a pattern that leaves a case with a resource to nobody, as `way() is One(c)` where `Two` holds one too.
 
 **A provider that owns a resource.** An object of an effect captures no resource. `resource Db`, for an effect `Db`, is the type of a provider that does. It is a resource like any other: not copied, not dropped, and closed once.
 
@@ -187,9 +191,68 @@ use conns = [open(a), open(b)]
 // closed on every path: b, then a
 ```
 
+`consume` hands each item of a list over to a block, the first one first. A `for` only lends them. Where the block leaves early, by an exit, a bug or a cancel, the items that are left are closed.
+
+```
+conns.consume { c =>
+  s.spawn(c) { own => serve(own) }
+}
+```
+
+A resource that a pattern takes out of a value is owned by its name: the block of the arm closes it, returns it or passes it on. In an arm for `None`, for another case with no fields or for `[]`, the value that was matched has nothing left to close. The same holds for a name or `_` where the arms above take every value with a resource, as `_` below `Some(x)`.
+
+```
+match conn
+  Some(c) => c.close()
+  None => ()
+```
+
+Where the value has a name of a `use`, an arm may also take nothing and only read. The `use` then still closes the whole value. An arm that takes one part takes them all: it is an error to leave another resource.
+
+```
+use conn = find(a)
+match conn
+  Some(c) => print(c.id())
+  None => ()
+// conn is closed here
+```
+
+A part that has no name in the pattern counts too, as `_` or a field behind `..`, and so does the field beside one that moves. Nothing would close it. Only the pattern of a `use` line closes what its `_` stands for.
+
+```
+resource data Two = (a: Conn, b: Conn)
+
+match open2()
+  Two(a, _) => serve(a)   // error
+
+use t = open2()
+serve(t.a)   // error: `t.b` is left
+```
+
+With `p as x`, the name `x` and the names in `p` hold one value. It moves by one of them: `x`, or each part. On one way it may be `x`, and on another the parts. A `match` on `x` gives the parts new names, and its arms then move these. The other names of the value are not used after such a `match`, nor after an `is` that takes a part.
+
+The guard of an arm only reads. When it is false, the arms below still match the value, so a guard that moves one is a compile error.
+
+```
+match conn
+  Some(c) if serve(c) > 0 => 1   // error
+  Some(c) if c.id() > 0 => serve(c)
+  Some(c) => serve(c)
+  None => 0
+```
+
 A `resource data` has no `close` of its own. A resource that needs its own cleanup, as one over a pointer of C, is a `resource codata` with a `.close()`.
 
 `use` closes the value only on the paths where it is still owned, so a function can open, prepare and return a resource safely.
+
+The value may move inside a block too: in a branch of `par` or `race`, and in the block of `supervise` or `scope`. The `use` then has nothing left to close.
+
+```
+use conn = open(a)
+par
+  n = serve(conn)   // moves, and is closed there
+  m = count()
+```
 
 **A resource inside a tuple.** `use` takes a tuple pattern. Each part that is a resource is a `use` binding of its own.
 
@@ -207,13 +270,64 @@ fn openLog(dir: Path): File | io: IoError =
   f   // returned: the caller owns it
 ```
 
+**A `close` that needs an effect.** The end of a `use` counts as a call of `close`. So a function that closes a value needs what the `close` of its type needs.
+
+```
+// src/shop/entry.sndl
+resource codata Entry =
+  .id(): Int
+  .close() needs Ledger
+
+pub fn read(e: Entry): Int needs Ledger =
+  use own = e
+  own.id()
+
+// gives it on, and never closes it
+pub fn make(n: Int): Entry = entry(n)
+```
+
+- The same holds for a `with` that owns its provider, and for a `race`, which closes the values of the branches that lose.
+- A list, an `Option`, a tuple or a `resource data` needs what the values in it need.
+- A call of a function with a type variable marked `pinned` needs it where the function takes the value over and does not give it back, as `consume`, `send` and `spawn` do. `s.channel<Entry>(n)` needs it too, since the scope closes what is left in the channel.
+- As for a call, a private function with no written effect has the need worked out, and a public one names it (X02).
+- The provider is the one around the `use`, and not one that a later `with` installs.
+
+**A value that must be finished.** For a file, `close` is the right end on every path. For a transaction it means to roll back, so a forgotten `commit` would lose the work in silence. A resource type marked `@finish`, an annotation of core, has one more rule: a value of it may not be still owned where its block ends normally.
+
+```
+@finish
+pub resource codata Tx =
+  .insert(u: User) | db: DbError
+  .close()   // rolls back
+
+pub fn commit(tx: Tx) | db: DbError
+pub fn rollback(tx: Tx)
+
+fn save(db: &Db, u: User)
+    | db: DbError =
+  use tx = db.begin()
+  tx.insert(u)
+// error: `tx` is not finished: a `Tx` is
+// finished by `commit` or `rollback`
+```
+
+- **It is bound with `use`,** as any resource. A normal end is the end of the block, and a `return`, a `break` or a `continue` that leaves it. Each path is checked.
+- **A function that takes the value over finishes it,** as `tx.commit()`. So does a `return` of the value, a task or a channel that gets it, and a value that holds it. An observation and a `&Tx` only lend it.
+- **On a named exit, a bug and a cancel** the `use` closes the value. So `tx.insert(u)`, which may take an exit, needs no word of its own.
+- **`close` by name is for the module of the type.** A function of that module ends the value with it. Any other module has to say which way it means, and the message names the public functions of the type's module that take the value.
+- A `resource data` with such a value in a field is marked `@finish` too, and so is the type of an object that captures one. A collection of them must be finished as well: `txs.consume(tx => tx.commit())`.
+- A type variable marked `pinned` may stand for such a value. So the body of the function passes each `T` on, on every normal way.
+- Only a resource type takes the mark.
+
 There are three kinds of value:
 
 | Kind | Can be copied | Can be dropped | Examples |
 | --- | --- | --- | --- |
 | Plain data | Yes | Yes | `User`, `List<Int>` |
 | Unique | No, moved only | Yes | An object that captured a `var` |
-| Resource | No, moved only | No, must be closed | `File`, `Subscription`, a transaction |
+| Resource | No, moved only | No, must be closed | `File`, `Subscription` |
+
+A type marked `@finish`, as a transaction, is a resource whose `close` is not enough at a normal end.
 
 - A type with a resource field must itself be declared `resource`.
 - Calling an observation on a `use` binding borrows the resource.

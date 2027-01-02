@@ -1,10 +1,10 @@
 #!/bin/sh
 # cli/scripts/check-packages.sh
 # Dependencies by git, `package.lock`,
-# `workspace.toml` and `sndl add`, on small
-# repositories made in a temporary folder and read
-# through `file://`. SNDL is the tool. Run from the
-# root. It needs git.
+# `workspace.toml`, `sndl add` and `sndl remove`,
+# on small repositories made in a temporary folder
+# and read through `file://`. SNDL is the tool. Run
+# from the root. It needs git.
 SNDL=$(realpath "${SNDL:-out/p9/fp/gen2}")
 export SNDL_HOME=$(pwd)
 D=$(mktemp -d)
@@ -380,5 +380,170 @@ cd "$D/alone" || exit 1
 "$SNDL" check > "$D/log" 2>&1
 expect "the version of no workspace: refused" 1 $?
 has "and says so" "$(cat "$D/log")" 'gives a `version` under [package]'
+
+# ---- sndl remove ----
+# uses: an app with two packages by a path, one by
+# git, and one for the tests
+package "$D/one" acme/one library 0.1.0
+mkdir -p "$D/one/src/one"
+echo 'pub fn one(): Str = "one"' > "$D/one/src/one/one.sndl"
+package "$D/two" acme/two library 0.1.0
+mkdir -p "$D/two/src/two"
+echo 'pub fn two(): Str = "two"' > "$D/two/src/two/two.sndl"
+uses() {
+  rm -rf "$D/uses"
+  package "$D/uses" acme/uses app 0.1.0
+  cat >> "$D/uses/package.toml" <<X
+description = "kept"   # a note
+
+# what it is made of
+[dependencies]
+"acme/one" = { path = "../one" }
+# the others
+
+# the second
+"acme/two" = { path = "../two" }   # beside
+"acme/table" = { git = "$U/mono", tag = "v0.2.0" }
+
+[dev-dependencies]
+# for the tests
+"acme/csv" = { git = "$U/csv", tag = "v1.10.0" }
+X
+  mkdir -p "$D/uses/src/uses" "$D/uses/tests"
+  printf 'import acme/one\n\nfn main() =\n  print(one.one())\n' \
+    > "$D/uses/src/uses/main.sndl"
+  cd "$D/uses" || exit 1
+  "$SNDL" check > log 2>&1
+}
+locked() { sed -n 's/^name = "\(.*\)"/\1/p' package.lock | tr '\n' ' '; }
+uses
+expect "the lockfile before" \
+  "acme/cell acme/csv acme/one acme/table acme/two " "$(locked)"
+expect "remove says what went" "removed acme/two" \
+  "$("$SNDL" remove acme/two 2> log)"
+expect "remove takes the line and the comment above it, and keeps the rest" \
+  'description = "kept"   # a note
+
+# what it is made of
+[dependencies]
+"acme/one" = { path = "../one" }
+# the others
+
+"acme/table" = { git = "'"$U"'/mono", tag = "v0.2.0" }
+
+[dev-dependencies]
+# for the tests
+"acme/csv" = { git = "'"$U"'/csv", tag = "v1.10.0" }' \
+  "$(sed 1,4d package.toml)"
+expect "the lockfile has it no more" \
+  "acme/cell acme/csv acme/one acme/table " "$(locked)"
+has "and the command says so" "$(cat log)" \
+  "package.lock: acme/two is no longer in it"
+expect "the program still runs" "one" "$("$SNDL" run 2> log)"
+"$SNDL" check --locked --offline > log 2>&1
+expect "and the lockfile fits" 0 $?
+
+expect "several names, of both tables" "removed acme/table
+removed acme/csv" "$("$SNDL" remove acme/table acme/csv acme/table 2> log)"
+expect "what came with one goes with it" "acme/one " "$(locked)"
+has "the table of the tests stays, empty" "$(cat package.toml)" \
+  "[dev-dependencies]"
+expect "no line is left of them" "" "$(grep -e csv -e table package.toml)"
+
+# what remove refuses changes nothing
+uses
+cp package.toml before.toml
+cp package.lock before.lock
+nor() {
+  name=$1; code=$2; part=$3; shift 3
+  "$SNDL" remove "$@" > log 2>&1
+  expect "$name: refused" "$code" $?
+  has "$name: says why" "$(cat log)" "$part"
+  cmp -s package.toml before.toml || { bad=1; echo "FAIL  $name wrote"; }
+  cmp -s package.lock before.lock ||
+    { bad=1; echo "FAIL  $name wrote the lockfile"; }
+}
+nor "no name" 2 "usage: sndl remove"
+nor "a name with no line" 1 \
+  '`acme/x` has no line under [dependencies], [dev-dependencies] or [include-dependencies]' acme/x
+nor "it names the lines there are" 1 \
+  'it names `acme/csv`, `acme/one`, `acme/table`, `acme/two`' acme/x
+nor "one name of two with no line" 1 '`acme/x` has no line' acme/two acme/x
+nor "two names with no line" 1 '`acme/x`, `acme/y` have no line' \
+  acme/x acme/two acme/y
+nor "an option it does not have" 2 'no option `--dev`' acme/two --dev
+nor "--file with no file" 2 "usage: sndl remove" acme/two --file
+nor "a file that is no program file" 1 "is no program file" acme/two \
+  --file src/uses/main.sndl
+cat >> package.toml <<'X'
+[dependencies."acme/own"]
+path = "../one"
+X
+cp package.toml before.toml
+nor "a line written as a table of its own" 1 \
+  'is written in a form this command does not change' acme/own
+
+# a package the code still imports
+uses
+printf 'import acme/two.more { x }\n' > tests/t.sndl
+expect "a package that is imported goes all the same" "removed acme/one" \
+  "$("$SNDL" remove acme/one 2> log)"
+has "and the file is named" "$(cat log)" \
+  'remove: src/uses/main.sndl:1: `acme/one` is still imported'
+expect "only that one" 1 "$(grep -c "still imported" log)"
+"$SNDL" check > log 2>&1
+expect "the check then fails" 1 $?
+has "and names the import" "$(cat log)" \
+  'src/uses/main.sndl:1:8: no module `acme/one` is found'
+printf '[imports]\nall = ["acme/table { all }"]\n' >> package.toml
+expect "--json names the file, the packages and the imports" \
+  '{"file":"package.toml","imported":[{"file":"package.toml","package":"acme/table"},{"file":"tests/t.sndl","line":1,"package":"acme/two"}],"removed":["acme/two","acme/table"]}' \
+  "$("$SNDL" remove --json acme/two acme/table 2> log)"
+expect "and the lockfile's lines are apart from it" \
+  "package.lock: acme/cell is no longer in it
+package.lock: acme/table is no longer in it
+package.lock: acme/two is no longer in it" "$(cat log)"
+
+# a program file
+mkdir "$D/script"
+cd "$D/script" || exit 1
+printf '#!/usr/bin/env sndl\n//: [dependencies]\n' > p.sndl
+printf '//: # the first\n//: "acme/one" = { path = "../one" }\n' >> p.sndl
+printf '//: "acme/two" = { path = "../two" }\n\nimport acme/two\n' >> p.sndl
+printf '\nprint(two.two())\n' >> p.sndl
+expect "remove --file" "removed acme/one" \
+  "$("$SNDL" remove acme/one --file p.sndl 2> log)"
+expect "the lines of the file" '#!/usr/bin/env sndl
+//: [dependencies]
+//: "acme/two" = { path = "../two" }
+
+import acme/two
+
+print(two.two())' "$(cat p.sndl)"
+expect "the file runs" "two" "$("$SNDL" run p.sndl 2> log)"
+"$SNDL" remove acme/two --file p.sndl > log 2>&1
+has "a program file that imports it is named" "$(cat log)" \
+  'remove: p.sndl:4: `acme/two` is still imported'
+
+# a workspace: the lockfile keeps what a member uses
+mkdir -p "$D/space"
+printf 'members = ["a", "b"]\n' > "$D/space/workspace.toml"
+for n in a b; do
+  package "$D/space/$n" acme/$n library 0.1.0
+  printf '[dependencies]\n"acme/csv" = { git = "%s", tag = "v1.0.0" }\n' \
+    "$U/csv" >> "$D/space/$n/package.toml"
+  printf '"acme/one" = { path = "../../one" }\n' >> "$D/space/$n/package.toml"
+done
+cd "$D/space/a" || exit 1
+"$SNDL" check > log 2>&1
+"$SNDL" remove acme/csv acme/one > log 2>&1
+expect "remove in a member" 0 $?
+has "the lockfile of the workspace keeps what the other uses" \
+  "$(sed -n 's/^name = "\(.*\)"/\1/p' ../package.lock | tr '\n' ' ')" \
+  "acme/csv acme/one"
+cd ../b || exit 1
+"$SNDL" remove acme/csv > log 2>&1
+has "and lets it go with the last line" "$(cat log)" \
+  "package.lock: acme/csv is no longer in it"
 
 exit $bad

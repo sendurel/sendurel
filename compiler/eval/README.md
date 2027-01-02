@@ -182,9 +182,11 @@ and the run. The checker needs no value of a
 `comptime` block, only its type, so the blocks
 run after checking, on the form.
 
-- `@when`: of the declarations of one name
-  under `@when`, the one whose condition holds
-  for the build is kept. The build is for the
+- `@when`: of the declarations of one name, the
+  one whose condition holds for the build is
+  kept, or else the one with no condition. The
+  interpreter and the blocks keep that one where
+  there is one. The build is for the
   system the unit was checked for, a console app,
   debug or release as `debug` says, and a test
   run when `testing`. The others lose their
@@ -245,6 +247,13 @@ value: `a` (t.sndl:5) reads `b`
   `package.toml`, or the file's own folder for a
   file the checker reads alone.
 
+`runInclude` (`ctinclude.sndl`) runs the block of an
+`include`, which the checker gives as a unit of its
+own. It is the `maker` of `check.loadUnit` for a
+caller with no cache. `Compiled` has the value of the
+block in `included`, and in `embeds` the files that
+the blocks of a run read.
+
 ### Known calls of a derive
 
 ```
@@ -269,9 +278,24 @@ question that fails is a message at the
 
 With `core`, the surface of the core library,
 the unit is checked with core read from it.
-When a derive has a question, or a rule asks
-for a body of core, it is checked again from
-the files.
+`checkKnownOf` checks a unit that
+`check.loadUnit` loaded, with any module read by
+its surface. When a derive has a question, every
+module is read from its files, since the question
+runs on the whole program. When a rule asks for a
+body that was cut, that module is.
+
+## The part a run reaches
+
+`shaken` (`shake.sndl`) gives a program with the
+code of the units that a run of its `main` can
+reach, for a caller that keeps the program for its
+next start. A unit reaches what its lines name and
+the units inside it. The machine finds some givens
+by a key it makes while the program runs, so `Eq`,
+`Hash` and `Add` of every type stay, and so do all
+givens of a type once one of them is reached. A
+unit that goes keeps its number.
 
 ## Host functions
 
@@ -339,7 +363,9 @@ a failure.
   on Windows and macOS the facts the system
   gives only by a call, as the memory of the
   machine and the groups of the user.
-- Files: `makeHardLink`, `owner` and `setOwner`.
+- Files: `makeHardLink`, `owner`, `setOwner`, `modify`,
+  `setModified`, `writeAt`, `setSize`, and `lock`,
+  `tryLock` and `unlock` of a file.
 - Memory: the address of an array, and a read or
   a write through a pointer.
 - `std/terminal` on the real screen.
@@ -407,10 +433,12 @@ sndl build -o out/p3/eval \
   lines `// run: <fn> [args] => <text>`.
   `scripts/check-cases.sh` runs them with the
   tool.
-- `scripts/comptime/*.sndl`: programs that
-  compile time refuses, each with lines
+- `scripts/comptime/*.sndl`: what compile time
+  says inside `test`, with lines
   `// error: <text>` the tool must write.
-  `scripts/check-comptime.sh` runs them.
+  `scripts/check-comptime.sh` runs them. The
+  programs that compile time refuses stand in
+  `tests/reject/`.
 - `tests/check-suite.sh --eval`, at the root, runs
   every test block of `std/*` and `tests/` with
   the tool, and compares the outcomes with the

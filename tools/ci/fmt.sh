@@ -16,7 +16,8 @@ grep -q $'\r' $W/source_crlf.sndl || {
   echo "fmt: $W/source_crlf.sndl has lost its carriage returns"; bad=1; }
 left=$({ ls -d std/*/ ext/*/ compiler/*/ cli/ tests/*/ 2>/dev/null || true; } \
   | sed 's|/$||' | xargs -P 4 -n 1 "$SNDL" fmt --check 2>&1 \
-  | grep -v "^$W/source_\(bom\|crlf\)\.sndl$")
+  | awk -v left="^$W/source_(bom|crlf)[.]sndl$" \
+    '/^[^-+@ ]/ { skip = $0 ~ left } !skip')
 [ -z "$left" ] || { echo "$left"; echo "fmt: run \`sndl fmt\` on these"; bad=1; }
 [ $bad = 0 ] && echo "fmt: all in the layout"
 exit $bad

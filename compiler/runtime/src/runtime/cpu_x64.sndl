@@ -4,42 +4,97 @@
 
 @file:when(build.target.arch != Arm64)
 
-extern "C"
-  fn sndl_cpuid(leaf: Int, part: Int, out: Int): Int
-  fn sndl_xgetbv(): Int
-  fn sndl_sha512_plain(state: Int, p: Int, n: Int, w: Int): Int
+extern "sysv64"
+  // what `cpuid` gives for a leaf and its part, as
+  // four words at `out`: eax, ebx, ecx, edx
+  fn cpuId(leaf: Int, part: Int, out: Int): Int =
+    asm(r"""
+      push rbx
+      mov r8, rdx
+      mov eax, edi
+      mov ecx, esi
+      cpuid
+      mov [r8], rax
+      mov [r8 + 8], rbx
+      mov [r8 + 16], rcx
+      mov [r8 + 24], rdx
+      pop rbx
+      ret
+      """)
+
+  // the registers that the system keeps
+  fn xgetbv(): Int =
+    asm(r"""
+      xor ecx, ecx
+      xgetbv
+      shl rdx, 32
+      or rax, rdx
+      ret
+      """)
 
 // Bit k of the word at p.
 fn bitAt(p: Int, k: Int): Bool = (sndl_load(p) >> k) & 1 != 0
 
 // Leaf 1 gives in ecx the carry-less product
-// (bit 1), the shuffle of bytes (9), SSE4.1
-// (19), SSE4.2 with `crc32` (20), AES (25),
-// and whether the system keeps the wide
-// registers (27, 28: then `xgetbv` says which).
-// Leaf 7 gives in ebx AVX2 (5) and the steps
-// of SHA (29). The routines of SHA also use
-// the shuffle and SSE4.1, and those of AES-GCM
-// the shuffle.
+// (bit 1), the shuffle of bytes (9), the fused
+// product (12), SSE4.1 (19), SSE4.2 with `crc32`
+// (20), `popcnt` (23), AES (25), and whether the
+// system keeps the wide registers (27, 28: then
+// `xgetbv` says which). Leaf 7 gives in ebx BMI1
+// (3), AVX2 (5), BMI2 (8), the four parts of
+// AVX-512 (16, 17, 30, 31) and the steps of SHA
+// (29), and in ecx the wide AES (9) and product
+// (10). `lzcnt` is bit 5 of ecx of a leaf by
+// itself. A feature that holds others is there
+// only with them (`CpuFeature` of core).
 fn cpuFind(): Int =
   let w = malloc(32)
-  let _ = sndl_cpuid(0, 0, w)
+  let _ = cpuId(0, 0, w)
   let top = sndl_load(w)
   var f = 0
   if top >= 1 then
-    let _ = sndl_cpuid(1, 0, w)
+    let _ = cpuId(1, 0, w)
     let c = w + 16
-    let shuffle = bitAt(c, 9) and bitAt(c, 19)
-    let wide = bitAt(c, 27) and bitAt(c, 28) and sndl_xgetbv() & 6 == 6
+    let sse4 = bitAt(c, 9) and bitAt(c, 19) and bitAt(c, 20) and bitAt(c, 23)
+    let kept = if bitAt(c, 27) and bitAt(c, 28) then xgetbv() else 0
+    let wide = kept & 6 == 6
+    let fma = sse4 and wide and bitAt(c, 12)
+    let aes = sse4 and bitAt(c, 25)
+    let clmul = sse4 and bitAt(c, 1)
+    if sse4 then f = f | cpuSse4()
     if bitAt(c, 20) then f = f | cpuCrc32c()
-    if bitAt(c, 25) and shuffle then f = f | cpuAes()
-    if bitAt(c, 1) and shuffle then f = f | cpuClmul()
-    if top >= 7 then
-      let _ = sndl_cpuid(7, 0, w)
-      if bitAt(w + 8, 29) and shuffle then f = f | cpuSha1() | cpuSha256()
-      if bitAt(w + 8, 5) and wide then f = f | cpuAvx2()
+    if fma then f = f | cpuFma()
+    if aes then f = f | cpuAes()
+    if clmul then f = f | cpuClmul()
+    if top >= 7 then f = f | wideFind(w, f, kept)
   free(w)
   f
+
+// The bits of leaf 7, with those of leaf 1 in `f`
+// and what the system keeps in `kept`.
+fn wideFind(w: Int, f: Int, kept: Int): Int =
+  let _ = cpuId(0x80000000, 0, w)
+  let more = sndl_load(w)
+  var lzcnt = false
+  if more >= 0x80000001 then
+    let _ = cpuId(0x80000001, 0, w)
+    lzcnt = bitAt(w + 16, 5)
+  let _ = cpuId(7, 0, w)
+  let b = w + 8
+  let c = w + 16
+  let sse4 = f & cpuSse4() != 0
+  let avx2 = sse4 and kept & 6 == 6 and bitAt(b, 5)
+  var out = 0
+  if sse4 and bitAt(b, 29) then out = out | cpuSha1() | cpuSha256()
+  if avx2 then out = out | cpuAvx2()
+  if lzcnt and bitAt(b, 3) and bitAt(b, 8) then out = out | cpuBmi()
+  if avx2 and f & cpuFma() != 0 and kept & 230 == 230 and bitAt(b, 16)
+      and bitAt(b, 17) and bitAt(b, 30) and bitAt(b, 31) then
+    out = out | cpuAvx512()
+  if avx2 and f & cpuAes() != 0 and f & cpuClmul() != 0 and bitAt(c, 9)
+      and bitAt(c, 10) then
+    out = out | cpuWideAes()
+  out
 
 fn shaCan(kind: Int): Bool =
   if kind == 1 then has(cpuSha1())
@@ -50,18 +105,18 @@ fn shaCan(kind: Int): Bool =
 
 fn shaRun(kind: Int, state: Int, p: Int, n: Int) =
   if kind == 1 then
-    let _ = sndl_sha1_blocks(state, p, n)
+    let _ = sha1Blocks(state, p, n)
   else if kind == 256 then
-    let _ = sndl_sha256_blocks(state, p, n)
+    let _ = sha256Blocks(state, p, n)
   else
     // 16 words for the routine to work in
     let w = malloc(128)
-    let _ = sndl_sha512_plain(state, p, n, w)
+    let _ = sha512Plain(state, p, n, w)
     free(w)
 
 // The register of a CRC by the processor, or -1
 // where it has no instruction for the kind.
 // `crc32` of x86-64 is CRC-32C only.
 fn crcRun(kind: Int, crc: Int, p: Int, n: Int): Int =
-  if kind == 1 and has(cpuCrc32c()) then sndl_crc32c_bytes(crc, p, n)
+  if kind == 1 and has(cpuCrc32c()) then crc32cBytes(crc, p, n)
   else -1

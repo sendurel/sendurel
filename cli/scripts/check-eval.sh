@@ -46,16 +46,23 @@ expect "a message of the checker" 1 $code
 echo "$out" | grep -q 'no name `nope`'; expect "which names it" 0 $?
 run -e
 expect "-e with no expression" 2 $code
-# the core library, kept ready by the first run
+# the core library and the program, kept ready by the
+# first run
 C=$D/cache
 first=$(SNDL_CACHE_DIR=$C "$SNDL" eval --times $D/app -- x 2>&1)
 expect "a first run reads core's files" 0 \
   "$(echo "$first" | grep -c 'core, read ready')"
-expect "and keeps core ready" 1 "$(ls $C/start/*/* | wc -l)"
+expect "and keeps core and the program" 2 "$(ls $C/start/*/* | wc -l)"
+next=$(SNDL_CACHE_DIR=$C "$SNDL" eval --times $D/app -- x y 2>&1)
+expect "the next run reads the program" 1 \
+  "$(echo "$next" | grep -c 'the program, read ready')"
+expect "and takes other arguments" "args 2" "$(echo "$next" | grep args)"
+sed -i 's/args {/now {/' $D/app/src/app/main.sndl
 next=$(SNDL_CACHE_DIR=$C "$SNDL" eval --times $D/app -- x 2>&1)
-expect "the next run reads it" 1 \
+expect "a changed program reads core" 1 \
   "$(echo "$next" | grep -c 'core, read ready')"
-expect "and prints the same" "args 1" "$(echo "$next" | grep args)"
+expect "and prints what it says now" "now 1" "$(echo "$next" | grep now)"
+sed -i 's/now {/args {/' $D/app/src/app/main.sndl
 out=$(SNDL_CACHE_DIR=$C "$SNDL" eval $D/bug.sndl 2>&1); code=$?
 expect "a bug with core ready" \
   "bug: index out of range: 3 / 101" "$out / $code"

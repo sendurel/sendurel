@@ -171,6 +171,7 @@ modifier = "pub" | "opaque" | "open"
 annot  = "@" [name "."] word [args]
 decl   = import | fn | data | codata
        | given | alias | derive
+       | include
        | annotation | test | extern
        | let | var
 ```
@@ -214,7 +215,8 @@ The text is that of the `///` or `//!` lines, each without its mark and one blan
 **Imports.**
 
 ```grammar
-import = "import" path ["as" name]
+import = ["pub"] "import" path
+         ["as" name]
          ["{" list(import1) "}"]
 path   = name {("/" | ".") name}
 import1 = "*" | word ["as" word]
@@ -224,6 +226,7 @@ import1 = "*" | word ["as" word]
 import std/time.calendar as cal
 import billing { Invoice, total as sum }
 import std/log { *, minLevel }
+pub import billing.tax { Rate }
 ```
 
 ## Functions
@@ -330,6 +333,8 @@ alias Block = {Int | none needs Log}
 alias Bytes2 = &[U8]
 alias Window = ![U8]
 alias Percent = Int where 0 <= it <= 100
+alias Positive<T> = T where it > 0
+    needs Real<T>
 ```
 
 ## Data and codata
@@ -411,19 +416,23 @@ effect Coin =
 
 ```grammar
 given   = "given" [tparams] named
-          ["as" name] [needs] "="
-          (BLOCK of {clause} | clause
-           | expr | "...")
+          ["as" name] [needs]
+          ["=" (BLOCK of {clause}
+           | clause | expr | "...")]
 clause  = "." name ["(" list(cparam) ")"]
           "=>" body
 cparam  = name ":" type | pattern
 derive  = "derive" Cap "<" Cap ">"
           "=" (BLOCK | statement)
+include = "include" "comptime"
+          "{" BLOCK "}"
 ```
 
 - `given` takes no `pub`.
+- `include` and `comptime` are names elsewhere. Before a block they stand on one line.
 - The form with an `expr` names the default provider of an effect.
-- Below `@builtin` a `given` may end after its type.
+- A `given` with no `=` ends with its line. It writes nothing: each operation has a default, or `@builtin` stands above it.
+- In the `needs` of an alias `_` may stand after `=>`, for a type that is not named.
 
 ```
 given<T> Show<List<T>> needs Show<T> =
@@ -431,6 +440,8 @@ given<T> Show<List<T>> needs Show<T> =
 
 given Eq<Str> as noCase =
   .eq(a, b) => a.lower == b.lower
+
+given Number<Money>
 
 given Trace = noTrace
 
@@ -442,7 +453,8 @@ derive Named<T> =
 
 ```grammar
 alias   = "alias" Cap [tparams]
-          "=" typeby ["where" expr]
+          "=" typeby
+          ["where" expr [needs]]
 annotation = "annotation" word
           ["(" list(param) ")"]
           ["as" Cap]

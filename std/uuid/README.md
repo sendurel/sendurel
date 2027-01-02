@@ -188,6 +188,44 @@ test "an order keeps its time" {
 
 - The UUIDs of `seeded` and of `counting` can be guessed. They are for tests.
 
+## From a name
+
+```
+pub fn v5(namespace: Uuid,
+          name: Str): Uuid
+
+pub let dns: Uuid
+pub let url: Uuid
+pub let oid: Uuid
+pub let x500: Uuid
+```
+
+- `v5` gives the UUID of version 5 of a name in a namespace. The same two give the same UUID in every program and every language.
+- `dns`, `url`, `oid` and `x500` are the namespaces of RFC 9562, for a domain name, a URL, an ISO OID and an X.500 name. A program may use a UUID of its own as a namespace.
+- The name is taken as its UTF-8 bytes, as it stands. `Example.com` and `example.com` give two UUIDs.
+- It draws nothing and reads no clock, so it needs no `Uuids`.
+- It is made with SHA-1, which is broken: the name is not hidden, and two names with one UUID can be made on purpose.
+
+```
+uuid.v5(uuid.dns, "python.org")
+// 886313e1-3b8a-5372-9b90-0c9aee199e5d
+```
+
+## Generated values
+
+`Uuid` has a given of `Arbitrary` of `std/test`, so a property test makes UUIDs and the laws of givens are tried on them. A generated one is often `nil`, `max` or a small number, and else any 128 bits, of any version.
+
+```
+import std/test { Arbitrary }
+
+test "a UUID reads back" {
+  let u = arbitrary<Uuid>()
+  let back = uuid.parse("{u}")
+    orelse uuid.nil
+  assert back == u
+}
+```
+
 ## ULID
 
 A ULID is 128 bits too, written as 26 characters of Crockford's Base32. Here it is another text form of a `Uuid`.

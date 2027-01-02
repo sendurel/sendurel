@@ -36,6 +36,7 @@ sndl run --copies src/app/main.sndl
 
 - A list written in the source, as `[1, 2, 3]`, is part of the program file. The first change of one copies it.
 - A line is one of the program or of a package it depends on. A copy inside the standard library counts for the line that called it.
+- With several threads a second list follows: the ten lines that changed the most counts of values that threads share. Each such change is one step that the threads take in turn, so many of them make a program slower on more threads.
 - A program that ends by a bug, by `quit` or by a signal writes no list.
 - The program is built apart from the one without `--copies`, and runs a little slower.
 
@@ -57,7 +58,7 @@ sndl eval src/app/main.sndl -- in.txt
 sndl eval -e '[1, 2].map(x => x * 2)'
 ```
 
-The first `sndl eval` on a machine keeps the core library ready in the cache: its surface, and its form after compile time. A later one reads them, and neither reads the bodies of core nor lowers it. `--times` writes on stderr how long each part of the start took.
+The first `sndl eval` on a machine keeps the core library ready in the cache: its surface, and its form after compile time. A later one reads them, and neither reads the bodies of core nor lowers it. A program that did not change since its last `sndl eval` is read ready as a whole, and nothing of it is checked again. `--times` writes on stderr how long each part of the start took.
 
 **The debugger** is planned. `sndl debug` runs the program in the interpreter of the sequent form and speaks the Debug Adapter Protocol to the editor. This is the first debugger: the interpreter knows every type, handler and task. Debug data for native code comes after it: DWARF on Linux, and on Windows CodeView records in the objects, from which the linker writes a `.pdb` file beside the program.
 
@@ -68,7 +69,9 @@ The first `sndl eval` on a machine keeps the core library ready in the cache: it
 **Shared behavior**
 
 - `check`, `build`, `test` and `clean` work on one package or on a whole workspace. `run` and `eval` take one package, and `add` works on the package of the working folder.
-- The exit codes are the same for every command, for build pipelines and for agents. An option `--json` on every command is planned.
+- The exit codes are the same for every command, for build pipelines and for agents.
+- `check`, `build`, `fmt`, `pack`, `remove`, `config` and `version` take `--json`. "Results as JSON" says what they write.
+- `check` of a package reads its `tests/` too, as `test` does.
 - An option that a command does not take, one with no value, and one word more than it takes are wrong use, and nothing is done. For an option it does not have, the message names the one that is close to it, or lists those it takes.
 - A message has the form `file:line:col: text [code]`. A line below it that starts with two spaces belongs to it. It gives another place, as `first declared here  file:line:col`, or a step of a chain of calls.
 - `sndl help` prints the commands and the options, and so does `--help` after a command.
@@ -93,14 +96,43 @@ toolchain = "1.4"
 
 Else `run` and `eval` end with the exit code of the program.
 
+**Results as JSON**
+
+With `--json` a command writes its result to standard output as one object on one line. Exit codes do not change. What stops a command before it has a result, such as a package that is not found, is still words on standard error.
+
+```
+$ sndl check --json
+{"errors":1,"messages":[...],
+  "ok":false,"target":".","warnings":0}
+```
+
+| Command | Fields |
+| --- | --- |
+| `check` | `target`, `ok`, `errors`, `warnings`, `messages` |
+| `build` | `target`, `ok`, `messages`, and `program` and `notices` when they are made |
+| `fmt` | `changed`, `failed`: lists of files |
+| `pack` | `archive`, `hash`, `effects`, `grants` |
+| `remove` | `file`, `removed`, and `imported`: each import that is left, with `package`, `file` and `line` |
+| `config` | a field for each key, with `value` and `source` |
+| `version` | `version`, `commit`, `target` |
+
+- A message has `severity` and `text`, and `rule`, `file`, `line` and `column` when it has them.
+- A workspace gives one line for each package.
+- The format may change with any release until version 1.0.
+
 **The layout**
 
-`sndl fmt` puts the source files of a package, or the files it is given, in the one layout, and prints the name of each file it changed. `sndl fmt --check` changes nothing: it prints the files that would change and exits with 1 when there is one.
+`sndl fmt` puts the source files of a package, or the files it is given, in the one layout, and prints the name of each file it changed.
+
+`sndl fmt --check` changes nothing. It prints each file that would change, then the lines that would, as a unified diff, and exits with 1 when there is one.
+
+`sndl fmt -` reads the standard input and writes the text in the layout to standard output, for an editor. It takes the text for a file of the working folder. With `--check` it shows the diff.
 
 ```
 sndl fmt
 sndl fmt src/app/main.sndl
 sndl fmt --check
+sndl fmt - < main.sndl
 ```
 
 It enforces no line width and does not rewrap lines: where a long line breaks is the author's choice. It decides how far in each line starts, and the blanks inside a line.
@@ -125,7 +157,7 @@ fn send(to: List<Str>,
 - Arrows, `=` and end-of-line comments that are lined up on neighboring lines stay lined up.
 - There is one empty line at most, and none at the start of a block. A file ends with one line feed.
 - Imports are sorted: `std/` first, then other groups, then the package's own modules. An empty line between imports keeps them apart. The names in braces are sorted too.
-- An import nothing in the file uses is removed. A type stays when one of its cases or operations is used, and an import stays when its module is not found.
+- An import nothing in the file uses is removed. A type stays when one of its cases or operations is used, and an import stays when its module is not found. When a file uses the prefix of an import and none of its names, the names stay too, since the prefix would go with them.
 - In a doc comment, the lines that go on with a tag stand two further in than the tag. The lines of one tag move together.
 - The words of a comment and the value of a text are never changed.
 - A file with a syntax mistake is left as it is, with its messages.
@@ -155,6 +187,7 @@ group = "acme"
 | --- | --- | --- | --- |
 | `cache.dir` | a path | by system | The folder of the shared cache |
 | `cache.max-size` | a size, or `0` | `"2 GB"` | The size the cache is pruned to. `0` is no limit |
+| `build.threads` | `auto`, or a number from 1 | `auto` | How many modules a build makes into machine code at once. `auto` is the processors the tool may use, at most 16. The program is the same for every number |
 | `term.color` | `auto`, `always`, `never` | `auto` | Color in messages. `auto` is color on a terminal. The tool reads the setting, and its messages have no color yet |
 | `new.group` | a group | none | The group `sndl new` and `sndl init` give a bare name. With none, `init` takes `local` and `new` wants a group |
 | `new.license` | a license | none | The `license` key `sndl new` writes |
@@ -217,10 +250,11 @@ out/
 src/geo/area.sndl:7:3: in the package
 `acme/geo`: expected `Int`, found `Str` [B01]
 build: the checker gives 1 message in
-dependencies
+imported modules
 ```
 
 - The packages of `std/` are dependencies too, and `std/core` is one of every program. An error in one stops the build in the same way.
+- A module of the package's own that only a file of `tests/` imports is checked in the same way, and its errors stop `test`.
 - Warnings of a dependency are not shown. They are for the people who write it.
 - A module of a dependency is checked when a build first reads it. The cache keeps a mark for each module that has no error, so the next build checks only a module whose files changed.
 
@@ -232,7 +266,7 @@ dependencies
 - A package comes from a git tag or commit, from the file of an archive, or from a local path. The registry is planned, with private registries and mirrors.
 - Package names carry their owner, as in `acme/billing`, which limits name squatting and look-alike names.
 - A published version will never change. `yank` hides a release from new resolutions without removing it.
-- The cache is addressed by content and shared between projects. It is one folder per user: the one the setting `cache.dir` names, else `$XDG_CACHE_HOME/sndl` or `~/.cache/sndl` on Linux, `~/Library/Caches/sndl` on macOS and `%LOCALAPPDATA%\sndl\cache` on Windows. It holds a native object for each module, keyed by the compiler, the target, the surfaces the module reads and its own code, so a change inside a body builds one object again. It also holds the form of each module, so a build lowers again only the modules whose source, or the source of a module they read, changed; a mark for each module of a dependency that the checker found right; and an index of each build, so a build with no change links the last one's objects and checks nothing; and the core library ready for `sndl eval`. Past the size `cache.max-size` gives, 2 GB unless set, a build removes the entries used longest ago. `--no-cache` builds without it. A registry or a team cache that serves compiled objects, keyed by compiler version, target and flags, is planned.
+- The cache is addressed by content and shared between projects. It is one folder per user: the one the setting `cache.dir` names, else `$XDG_CACHE_HOME/sndl` or `~/.cache/sndl` on Linux, `~/Library/Caches/sndl` on macOS and `%LOCALAPPDATA%\sndl\cache` on Windows. It holds a native object for each module, keyed by the compiler, the target, the surfaces the module reads and its own code, so a change inside a body builds one object again. It also holds the form of each module, so a build lowers again only the modules whose source, or the surface of a module they read, changed; the surface of each module, which the checker reads in place of the module's files; a mark for each module of a dependency that the checker found right, with the same key as its form; and an index of each build, so a build with no change links the last one's objects and checks nothing; and the core library ready for `sndl eval`. Past the size `cache.max-size` gives, 2 GB unless set, a build removes the entries used longest ago. `--no-cache` builds without it. A registry or a team cache that serves compiled objects, keyed by compiler version, target and flags, is planned.
 
 **Adding a dependency**
 
@@ -252,13 +286,39 @@ sndl add ext/events
 - `--url` takes the path of an archive, relative to the working folder. It pins the hash of the archive, also when another was pinned before. An address of the web is not supported yet.
 - A name of the group `ext` with neither is an extended package that came with the toolchain. Its line is a version alone, the first two numbers of the one that is there.
 - With no name, the name is the one of the package found there. A repository with several needs the name.
-- `--allow` and `--grant` take names joined by commas. `--version` writes a `version` beside the rest. `--dev` writes under `[dev-dependencies]`.
+- `--allow` and `--grant` take names joined by commas. `--version` writes a `version` beside the rest. `--dev` writes under `[dev-dependencies]`, and `--include` under `[include-dependencies]`, where a line has no `allow` and no `grant`.
 - For a package that has a line, it changes what the command names and keeps the rest.
 - It allows no effect by itself. A build names the effects a package needs and the line does not allow.
+
+**Removing a dependency**
+
+```
+sndl remove acme/csv
+sndl remove acme/csv acme/money
+sndl remove acme/csv --file count.sndl
+```
+
+`sndl remove` takes the line of a package out of the `package.toml` of the working folder, under `[dependencies]`, `[dev-dependencies]` or `[include-dependencies]`, and prints `removed` with its name. It finds the packages that are left and updates the lockfile.
+
+- It takes several names. Each must have a line, or nothing changes: the message names the lines the file has.
+- The comments directly above the line go with it. A comment above an empty line stays, since it is the title of a group. The rest of the file stays as it is, and so does a table that is left empty.
+- The lockfile loses the package, and each package that only it asked for. A package that another line or another member of the workspace still asks for stays.
+- A file that still imports the package is named on standard error, as `src/app/main.sndl:3`, and so is an entry of `[imports]`. The line is taken out all the same, and the next check says what is missing.
+- A line written as a table of its own, `[dependencies."acme/csv"]`, is not changed: the command says so, and the file is edited by hand.
+- `--file` takes the line out of the `//:` lines of a program file. `--offline` fetches no package.
 
 **Sources from git** are in the cache, under `git/`: a folder for each repository, and in it one for each commit. They are not counted in `cache.max-size` and not removed by a build. `--no-cache` still uses them.
 
 **Sources from archives** are in the cache too. `archives/` has each archive that a build read, under its hash, and `packages/` the files of each, in a folder named after the package, its version and the hash. They are not counted in `cache.max-size` and not removed by a build, and `--no-cache` still uses them.
+
+**Showing included source**
+
+```
+$ sndl expand
+pub data Customer = (id: Int, name: Str)
+```
+
+`sndl expand` prints the source that each `include` of a package, a folder or a file gives. Nothing is checked and no file is written, so source with a mistake is shown too. With more than one, a comment with the name of the file stands above each.
 
 **Packing a package**
 

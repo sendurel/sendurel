@@ -2,6 +2,8 @@
 
 The workflow is `.github/workflows/ci.yml`. Here are the scripts it calls. A guard on its jobs keeps it to `sendurel/sendurel`, so a fork runs nothing.
 
+A second workflow, `libraries.yml`, builds and publishes the libraries of the native packages. [The built libraries of native packages](../../docs/toolchain/09-built-libraries.md) has its rule, and `libraries.py` fetches the files.
+
 ## The jobs
 
 | Job | Where | What |
@@ -9,7 +11,7 @@ The workflow is `.github/workflows/ci.yml`. Here are the scripts it calls. A gua
 | `quick` | Linux x64 | The linters of the workflow, the scripts and the pages, and for a pull request the `Signed-off-by` line of each commit. Nothing else starts when it fails |
 | `changes` | Linux x64 | Plans the run: its level, and the reach of its change |
 | `tool` | each target of the level but macOS | Fetches the kept compiler, builds the tool from it, and builds the tool with itself to the same bytes |
-| `suite` | each target but macOS, in two parts | Each test block of `std/`, `ext/`, `tests/`, `compiler/` and `cli/`, the programs that must not compile, and the checker's messages. On `linux-x64-glibc` it runs with `SNDL_POISON=1`, which stops a program that uses freed memory |
+| `suite` | each target but macOS, in two parts | Each test block of `std/`, `ext/`, `tests/`, `compiler/` and `cli/`, the programs that must not compile, and the checker's messages. A full run builds and runs the native cases of `compiler/machine` in the first part, but on the targets of glibc (`native.sh`), and on `linux-x64-musl` each of them keeps the memory it frees and fills it. On Windows and macOS it then runs programs with a library that a native package carries. On `linux-x64-glibc` it runs with `SNDL_POISON=1`, which stops a program that uses freed memory |
 | `archive` | each target but macOS | Makes the release archive, then uses it as a new user does |
 | `mac`, `mac-2`, `mac-3` | macOS, at level `all` | What `tool`, `suite` and `archive` do, on one machine. The second and the third start only when the one before got no machine |
 | `mac-free-1`, `mac-free-2` | Linux x64 | Whether the try before got a machine |

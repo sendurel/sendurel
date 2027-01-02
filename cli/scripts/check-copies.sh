@@ -8,7 +8,8 @@
 #    output and code stay as they are.
 # 2. A program that copies nothing says so.
 # 3. Without the flag nothing is listed.
-# 4. Threads count into one list.
+# 4. Threads count into one list, and the changes of
+#    counts that they share are listed too.
 # SNDL=path names the tool (default
 # out/p9/sndl). Run from the root.
 S=$(realpath "${SNDL:-out/p9/sndl}")
@@ -68,7 +69,10 @@ expect "a program with no copy" "copies: none" "$(cat err)"
 expect "without the flag" "" "$(cat err)"
 "$S" run --copies threads.sndl > /dev/null 2> err
 expect "the copies of threads" "320000 40 threads.sndl:5" \
-  "$(grep 'threads.sndl:5' err | awk '{print $1, $2, $3}')"
+  "$(sed -n '/^copies:/,/^counts:/p' err | grep 'threads.sndl:5' \
+    | awk '{print $1, $2, $3}')"
+expect "the counts that threads share" yes \
+  "$(sed -n '/^counts:/,$p' err | grep -q 'threads.sndl:[0-9]' && echo yes)"
 mkdir empty
 SNDL_HOME=$tmp/empty "$S" run none.sndl > /dev/null 2> err
 expect "no standard library, the code" 2 $?

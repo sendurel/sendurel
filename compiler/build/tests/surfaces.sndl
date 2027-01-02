@@ -1,0 +1,298 @@
+// compiler/build/tests/surfaces.sndl
+// A program of two packages, checked and lowered
+// again and again with one cache: which modules are
+// read from their files after a change, and which are
+// lowered. Run from the root of the repository.
+
+import std/fs
+import std/fs { Fs, path }
+import std/os
+import std/os { Env, Process }
+import sndl/build
+import sndl/build { OnMachine, Options }
+import sndl/check
+import sndl/eval
+
+let low: Str = "/// Doubles.\n"
+  + "pub fn twice(x: Int): Int = x * 2\n"
+
+let middle: Str = "import acme/low\n"
+  + "pub fn four(x: Int): Int = low.twice(low.twice(x))\n"
+
+let app: Str = "import acme/middle\n"
+  + "fn main() =\n"
+  + "  print(middle.four(1))\n"
+
+fn manifest(name: Str, needs: List<Str>): Str =
+  "[package]\nname = \"acme/{name}\"\nversion = \"0.1.0\"\n"
+    + (if name == "app" then "kind = \"app\"\n"
+      else "exports = [\"{name}\"]\n")
+    + "\n[dependencies]\n"
+    + needs.map(n => "\"acme/{n}\" = \{ path = \"../{n}\" }\n").join("")
+
+fn write(dir: Str, name: Str, text: Str) needs Fs =
+  build.makeDirs("{dir}/{name}/src/{name}")
+  let file = if name == "app" then "main" else "{name}/{name}"
+  fs.writeText(path("{dir}/{name}/src/{file}.sndl"), text)
+    orelse bug("cannot write")
+
+let packages: List<(Str, List<Str>)> = [("low", []), ("middle", ["low"]),
+  ("app", ["middle", "low"])]
+
+fn project(dir: Str) needs Fs =
+  write(dir, "low", low)
+  write(dir, "middle", middle)
+  write(dir, "app", app)
+  for (n, needs) in packages
+    fs.writeText(path("{dir}/{n}/package.toml"), manifest(n, needs))
+      orelse bug("cannot write")
+
+fn optionsOf(dir: Str): Options =
+  Options("{dir}/app", "", cache: "{dir}/cache", compiler: "a test")
+
+fn run(dir: Str): OnMachine needs Fs, Env, Process, Console, Clock =
+  build.programOnMachine(optionsOf(dir), None)
+
+// The names of the modules read from their files.
+fn byFiles(p: OnMachine): List<Str> =
+  p.db.mods.filter(m => not m.surface).map(m => m.pkg + "|" + m.name).sort
+
+fn formsOf(p: OnMachine): List<Bytes> = p.forms.map(m => build.formBytes(m))
+
+test "a change inside a body reads and lowers its own module alone" {
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  use d = fs.tempDir("sndl-build-surfaces") on io(e) => bug("no folder")
+  let dir = d.path.show
+  project(dir)
+  let a = run(dir)
+  assert a.errors.isEmpty
+  assert a.whole == a.db.mods.size
+  assert a.lowered == Set(a.forms.map(f => f.pkg + "|" + f.module)).size
+  // nothing changed: the program itself is read, and no
+  // module is lowered
+  let b = run(dir)
+  assert byFiles(b) == ["|"]
+  assert b.lowered == 0
+  assert formsOf(b) == formsOf(a)
+  // a body of the lowest package
+  write(dir, "low", low.replace("x * 2", "x + x"))
+  let c = run(dir)
+  assert byFiles(c) == ["acme/low|low", "|"]
+  assert c.lowered == 1
+  // a comment and a blank line above it
+  write(dir, "low", "// the sum\n\n" + low)
+  let e = run(dir)
+  assert byFiles(e) == ["acme/low|low", "|"]
+  // a signature: what reads the module is checked again
+  write(dir, "low", low.replace("(x: Int)", "(x: Int, y: Int = 0)"))
+  let f = run(dir)
+  assert byFiles(f) == ["acme/low|low", "acme/middle|middle", "|"]
+  assert f.errors.isEmpty
+}
+
+test "an error in the body of a dependency is found and stays" {
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  use d = fs.tempDir("sndl-build-surfaces") on io(e) => bug("no folder")
+  let dir = d.path.show
+  project(dir)
+  assert run(dir).errors.isEmpty
+  write(dir, "low", low.replace("x * 2", "x + \"a\""))
+  let a = run(dir)
+  assert a.errors.size == 1
+  assert a.errors[0].contains("in the package `acme/low`")
+  assert run(dir).errors == a.errors
+  write(dir, "low", low)
+  assert run(dir).errors.isEmpty
+}
+
+test "what a dependency reaches is known without its bodies" {
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  use d = fs.tempDir("sndl-build-surfaces") on io(e) => bug("no folder")
+  let dir = d.path.show
+  project(dir)
+  assert run(dir).errors.isEmpty
+  write(dir, "low", "import std/fs\nimport std/fs \{ path }\n"
+    + "pub fn twice(x: Int): Int =\n"
+    + "  let _ = fs.hostFs.exists(path(\"a\"))\n"
+    + "  x * 2\n")
+  // once from the files, once from the kept facts
+  for i in 0..2
+    let p = run(dir)
+    let ds = check.buildMessages(p.db).filter(m =>
+      not m.message.rule.startsWith("W"))
+    assert ds.map(m => m.message.rule) == ["X17", "X17"]
+    assert ds[0].message.text.contains("`Fs`")
+}
+
+// Runs the target once as `sndl eval` does: the kept
+// program, or a new one that is then kept. True for a
+// kept one.
+fn start(dir: Str): Bool needs Fs, Env, Process, Console, Clock =
+  let o = optionsOf(dir)
+  if build.keptProgram(o) is Some(ct) then
+    assert eval.runForms(ct, "app", [], 0).0 == 0
+    return true
+  let core = build.keptStart(o)
+  let p = build.programOnMachine(o, core)
+  let ct = eval.compileTime(p.db, p.forms, false, ready: p.ready)
+  if core is None then build.keepStart(o, p.db, ct)
+  build.keepProgram(o, p, ct)
+  assert eval.runForms(ct, "app", [], 0).0 == 0
+  false
+
+test "a program that did not change is read ready as a whole" {
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  use d = fs.tempDir("sndl-build-surfaces") on io(e) => bug("no folder")
+  let dir = d.path.show
+  project(dir)
+  assert not start(dir)
+  assert start(dir)
+  // from here on core is read ready
+  write(dir, "low", low.replace("x * 2", "x + x"))
+  assert not start(dir)
+  assert start(dir)
+  // a new file in a folder of it
+  fs.writeText(path("{dir}/middle/src/middle/more.sndl"), "fn more() = ()\n")
+    orelse bug("cannot write")
+  assert not start(dir)
+}
+
+test "a run of laws has the laws of core after a build without them" {
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  use d = fs.tempDir("sndl-build-surfaces") on io(e) => bug("no folder")
+  let dir = d.path.show
+  project(dir)
+  write(dir, "low", low + "/// A size.\npub data Size = (n: Int) derives Eq\n"
+    + "/// The least.\npub fn least(): Size = Size(0)\n")
+  write(dir, "app", "import acme/low\n"
+    + "fn main() =\n  assert low.least() == low.least()\n")
+  assert run(dir).errors.isEmpty
+  let o = optionsOf(dir) with (input: "{dir}/low", testing: true,
+    run: check.TestRun(laws: check.PackageLaws))
+  let kept = build.programOnMachine(o, None)
+  let fresh = build.programOnMachine(o with (cache: ""), None)
+  assert kept.errors.isEmpty
+  assert formsOf(kept) == formsOf(fresh)
+}
+
+// Private functions that pass on a function: what its
+// call lets out goes through three of them.
+let passing: Str = "fn inner<..E>(f: keep Int -> Int needs ..E): Int\n"
+  + "    needs ..E = f(1)\n"
+  + "fn outer<..E>(f: keep Int -> Int needs ..E): Int\n"
+  + "    needs ..E = inner(f)\n"
+  + "fn most<..E>(f: keep Int -> Int needs ..E): Int\n"
+  + "    needs ..E = outer(f)\n"
+  + "/// Doubles.\npub fn twice<..E>(x: Int,\n"
+  + "    f: keep Int -> Int needs ..E = y => y): Int\n"
+  + "    needs ..E = most(f) * x * 2\n"
+
+test "a module is lowered the same when its check is known" {
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  use d = fs.tempDir("sndl-build-surfaces") on io(e) => bug("no folder")
+  let dir = d.path.show
+  project(dir)
+  write(dir, "low", passing)
+  let a = run(dir)
+  assert a.errors.isEmpty
+  // the marks are there, and no form is
+  fs.removeAll(path("{dir}/cache/forms")) orelse bug("cannot remove")
+  let b = run(dir)
+  assert b.lowered == a.lowered
+  assert formsOf(b) == formsOf(a)
+}
+
+// ---- the modules of the unit itself ----
+
+let pair: List<(Str, Str)> = [
+  ("one", "/// One more.\npub fn more(x: Int): Int = x + 1\n"),
+  ("two", "import one\n/// Two more.\n"
+    + "pub fn twoMore(x: Int): Int = one.more(one.more(x))\n"),
+  ("three", "/// A size.\npub data Size = (n: Int)\n"
+    + "/// Three.\npub fn three(): Size = Size(3)\n"),
+]
+
+fn put(dir: Str, name: Str, text: Str) needs Fs =
+  build.makeDirs("{dir}/app/src/{name}")
+  fs.writeText(path("{dir}/app/src/{name}/{name}.sndl"), text)
+    orelse bug("cannot write")
+
+fn textOf(name: Str): Str =
+  for (n, t) in pair
+    if n == name then return t
+  ""
+
+// A program of four modules.
+fn four(dir: Str) needs Fs =
+  project(dir)
+  for (n, t) in pair
+    put(dir, n, t)
+  write(dir, "app", "import acme/middle\nimport two\nimport three\n"
+    + "fn main() =\n  print(two.twoMore(three.three().n))\n"
+    + "  print(middle.four(1))\n")
+
+fn rulesOf(p: OnMachine): List<Str> =
+  check.buildMessages(p.db).map(d => d.message.rule)
+
+test "a change inside a body of the unit reads that module alone" {
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  use d = fs.tempDir("sndl-build-surfaces") on io(e) => bug("no folder")
+  let dir = d.path.show
+  four(dir)
+  let a = run(dir)
+  assert rulesOf(a).isEmpty
+  assert byFiles(a).filter(n => n.startsWith("|")).size == 4
+  let b = run(dir)
+  assert byFiles(b) == ["|"]
+  assert b.lowered == 0
+  assert formsOf(b) == formsOf(a)
+  put(dir, "one", textOf("one").replace("x + 1", "1 + x"))
+  let c = run(dir)
+  assert byFiles(c) == ["|", "|one"]
+  assert c.lowered == 1
+  // the same as with no cache
+  let fresh = build.programOnMachine(optionsOf(dir) with (cache: ""), None)
+  assert formsOf(c) == formsOf(fresh)
+  // a signature: every module of the package
+  put(dir, "one", textOf("one").replace("(x: Int)", "(x: Int, y: Int = 0)"))
+  assert byFiles(run(dir)).size == 4
+}
+
+test "a message of the unit is found and stays" {
+  with Fs = fs.hostFs
+  with Process = os.hostProcess
+  use d = fs.tempDir("sndl-build-surfaces") on io(e) => bug("no folder")
+  let dir = d.path.show
+  four(dir)
+  assert rulesOf(run(dir)).isEmpty
+  // an error in a body
+  put(dir, "one", textOf("one").replace("x + 1", "x + \"a\""))
+  let a = rulesOf(run(dir))
+  assert a.size == 1
+  assert rulesOf(run(dir)) == a
+  put(dir, "one", textOf("one"))
+  assert rulesOf(run(dir)).isEmpty
+  // a warning is shown each time
+  put(dir, "three", textOf("three")
+    .replace(" = Size(3)", " =\n  debugPrint(1)\n  Size(3)"))
+  let w = rulesOf(run(dir))
+  assert w == ["W05"]
+  assert rulesOf(run(dir)) == w
+  put(dir, "three", textOf("three"))
+  // a second given for a type of another module
+  put(dir, "three", textOf("three") + "given Show<Size> =\n"
+    + "  .show(s) => \"a\"\n")
+  assert rulesOf(run(dir)).isEmpty
+  put(dir, "one", textOf("one") + "import three\n"
+    + "given Show<three.Size> =\n  .show(s) => \"b\"\n")
+  let g = rulesOf(run(dir))
+  assert not g.isEmpty
+  assert rulesOf(run(dir)) == g
+}

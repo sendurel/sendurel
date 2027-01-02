@@ -156,6 +156,7 @@ fn fnEntry(db: !Db, fi: Int, f: FnDecl, what0: What, place: Str): Int =
     params: params, result: result, hasResult: f.result is Some(_),
     row: row, builtin: annotNames(f.head).has("builtin"),
     hasBody: f.body is Some(_), annots: annotNames(f.head),
+    cpu: cpuMarks(f.head.annotations),
     variadic: f.params.items.any(isDots)))
   if name != "" then addValueName(!db, module, name, id)
   id
@@ -328,7 +329,8 @@ fn fillAlias(db: !Db, fi: Int, k: Int, a: AliasDecl): Entry =
   let from = db.byUses.size
   let target = ty(!db, RC(fi, e.tvars), a.type)
   placeBy(!db, from, a.type, "alias", k)
-  e with (target: target, hasTarget: true,
+  let row = rowOf(!db, RC(fi, e.tvars), Exits(-1, []), a.needs)
+  e with (target: target, hasTarget: true, row: row,
     annots: annotNames(a.head), filled: true)
 
 // ---- the rest ----
@@ -449,11 +451,9 @@ fn externEntries(db: !Db, fi: Int, x: ExternDecl) =
         + "`extern` of {x.fns.size} functions, and names one: put it on "
         + "the function")
   let late = lateName(!db, fi, x)
+  let convention = textIn(x.convention)
   for f in x.fns
-    if f.body is Some(_) and isOwnFile(db, fi) then
-      addMessage(!db, fi, f.bodyAt, "R36", "`{f.name.text}` is a function of an "
-        + "`extern` and has a body: C has the body. A function of Sendurel "
-        + "that C may call is an `export \"C\" fn`")
+    if isOwnFile(db, fi) then asmHead(!db, fi, x, f, convention)
     let id = fnEntry(!db, fi, f, WExtern, "extern")
     let e = db.entries[id]
     var symbol = ""
@@ -461,8 +461,79 @@ fn externEntries(db: !Db, fi: Int, x: ExternDecl) =
       if a.name.text == "symbol" and a.prefix is None then
         symbol = obsoleteOf(a).0
     db.entries = db.entries with [id: e with (symbol: symbol,
-      blocking: x.blocking, late: late,
-      annots: e.annots + annotNames(x.head))]
+      blocking: x.blocking, late: late, convention: convention,
+      annots: e.annots + annotNames(x.head),
+      cpu: cpuMarks(f.head.annotations + x.head.annotations))]
+
+// R36 on a function of an `extern` whose body is an
+// `asm(...)`, and on the convention: `sysv64`, which
+// is that of Linux on every system of x86-64, stands
+// only before such a body.
+fn asmHead(db: !Db, fi: Int, x: ExternDecl, f: FnDecl, convention: Str) =
+  let say = (at: Int, t: Str) => addMessage(!db, fi, at, "R36", t)
+  let n = q(f.name.text)
+  if convention == "none" then
+    // a routine with no convention: only code that the
+    // compiler writes enters it, so nothing is known
+    // of how
+    let named = db.mods[db.files[fi].module].pkg
+    let pkg = if named == "" then db.unitName else named
+    if pkg != "sndl/runtime" then
+      say(x.convention.range.start, "`extern \"none\"` is for the routines "
+        + "of the runtime that follow no convention: here a function in "
+        + "assembly is an `extern \"C\"`")
+    else if f.body is None then
+      say(x.convention.range.start, "`extern \"none\"` stands before a "
+        + "function whose body is an `asm(...)`, and {n} has none")
+    else if not f.params.items.isEmpty or f.result is Some(_) then
+      say(f.name.range.start, "{n} is of an `extern \"none\"`: it takes no "
+        + "parameter and gives no result, since nothing says where they "
+        + "would be")
+  if f.body is None then
+    for a in x.head.annotations + f.head.annotations
+      if a.name.text == "when" and a.prefix is None then
+        say(a.range.start, "`@when` stands before functions in assembly, and "
+          + "{n} is one of C: declare it for every target, or in a file "
+          + "marked `@file:when`")
+    if convention == "sysv64" then
+      say(x.convention.range.start, "`extern \"sysv64\"` stands before a "
+        + "function whose body is an `asm(...)`, and {n} has none: a "
+        + "function of C is an `extern \"C\"`")
+    return
+  if asmCall(f) is None then
+    say(f.bodyAt, "{n} is a function of an `extern`, so its body is one "
+      + "`asm(...)` or C has it. A function of Sendurel that C may call is "
+      + "an `export \"C\" fn`")
+    return
+  if x.lib is Some(e) then
+    say(e.range.start, "{n} has its body here, so it takes no `lib`")
+  if x.late is Some(e) then
+    say(e.range.start, "{n} has its body here, so it takes no `late`")
+  if x.blocking then
+    say(x.range.start, "{n} has its body here, so it takes no `blocking`")
+  for a in x.head.annotations + f.head.annotations
+    if a.prefix is Some(_) then continue
+    if a.name.text == "symbol" then
+      say(a.range.start, "`@symbol` does not stand on a function whose body "
+        + "is an `asm(...)`: {n} is no symbol that C knows")
+
+/// The arguments of the `asm(...)` that is the whole
+/// body of a function, or None.
+pub fn asmCall(f: FnDecl): Option<List<Arg>> =
+  let b = f.body.get orelse return None
+  if b.stmts.size != 1 then return None
+  match b.stmts[0].kind
+    SExpr(e) =>
+      match e.kind
+        ECall(callee, args, true, blocks) =>
+          match callee.kind
+            EName(n) =>
+              if n.text == "asm" and blocks.isEmpty and not args.isEmpty then
+                Some(args)
+              else None
+            _ => None
+        _ => None
+    _ => None
 
 // The table of `extern "C" late "NAME"`, or "". The
 // name is part of the names of the object files, so
@@ -585,6 +656,24 @@ fn obsoleteOf(a: Annotation): (Str, Bool) =
           _ => ()
       _ => ()
   (text, error)
+
+/// The seconds of the `@timeLimit` of a test's
+/// head: none without one, and 0 when they are not
+/// `seconds:` with a number above 0 written out.
+pub fn timeLimit(h: Head): Int | none =
+  for a in h.annotations
+    if a.name.text != "timeLimit" then continue
+    // the unit is named, as in `@limit(steps: 10)`
+    for x in a.args
+      match x
+        Named(_, n, v) =>
+          if n.text != "seconds" then continue
+          match v.kind
+            EInt(t) => return t.replace("_", "").parseInt orelse 0
+            _ => return 0
+        _ => return 0
+    return 0
+  exit none
 
 /// The reason a test's head gives with `@skip` or
 /// `@failing`, or "".

@@ -52,14 +52,15 @@ let m2 = m with ["a": (x: 1)]
 let t  = p with (y: 5).x
 ```
 
-A document of `std/json` takes one key at a time. The value is a document too, so an inner part is taken out, updated and put back:
+A document of `std/json`, `std/yaml` or `std/toml` is updated the same way: an inner `[...]` goes into the part under the key, and the rest of that part stays.
 
 ```
-let user = doc["user"] orelse Fields([:])
 let doc2 = doc with [
-  "user": user with ["city": Text("Szeged")]
+  "user": ["city": Text("Szeged")]
 ]
 ```
+
+An inner update of a key that is not there is a `bug`, as for a map.
 
 **One element of a list, an array or a map** is updated the same way. The key is the index.
 

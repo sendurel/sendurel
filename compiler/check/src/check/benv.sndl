@@ -116,6 +116,9 @@ pub data Local = (
   tvars: List<TV> = [],
   // and what a use of it fills them with
   tys: List<Ty> = [],
+  // and those of its needs that are a type variable, as
+  // the use fills them
+  varNeeds: List<Ty> = [],
 )
 
 /// What is known of a slot: 0 a plain slot,
@@ -162,6 +165,14 @@ pub data Env = (
   // they changed was before, oldest first
   trying: Int = 0,
   slotLog: List<(Int, SlotInfo)> = [],
+  // by the slot of a literal: the given that makes it,
+  // where its type is no number type of core
+  lits: Map<Int, CGiven> = [:],
+  // the operators between two numbers whose type was
+  // open: each goal, with its place. At the end of
+  // the body it is the given, or `how` is empty where
+  // the type is a number type of core.
+  late: List<(CGiven, Int)> = [],
   // the receiver of a chain after `.=`, and the
   // parameter of a dot function
   dotSelf: List<Ty> = [],
@@ -217,6 +228,12 @@ pub data Env = (
   // the goals no need answers, by place: one B06
   // for each place
   missingNeeds: List<NeedMiss> = [],
+  // the calls of `notImplemented`, each with the type
+  // its place expects: one W71 for each
+  unwritten: List<(Int, Ty)> = [],
+  // the prefixes of the file's imports, each with the
+  // path: a local of that name gets W73
+  prefixed: Map<Str, Str> = [:],
   loops: Int = 0,
   // the loops open where the innermost local function
   // or clause of an object starts: `break` does not
@@ -251,6 +268,10 @@ pub data Env = (
   lastCall: Int = -1,
   // the element of each generator block around
   yields: List<Ty> = [],
+  // the type that the function or the clause around
+  // writes in `needs Yield<..>`, where a `yield` goes
+  // out to it
+  yieldNeed: Ty = YHole,
   // what the body yields and the exits it takes,
   // for the private functions worked out
   yieldOut: List<Ty> = [],
@@ -313,6 +334,15 @@ pub fn bind(ev: !Env, name: Str, t: Ty, kind: Int, at: Int) =
   if name == "" or name == "_" then return
   let uid = uBind(!ev, name, t, kind, at)
   ev.locals .= push(Local(name, t, kind, at, uid: uid))
+  let path = ev.prefixed.get(name) orelse return
+  if not hasMsg(ev, at, "W73") then
+    bmsg(!ev, at, "W73", hidesPrefix(name, path))
+
+/// The text of W73, for a local and for a function
+/// or a value of the file.
+pub fn hidesPrefix(name: Str, path: Str): Str =
+  "{q(name)} hides the prefix of {q("import " + path)}: rename it, or give "
+    + "the import another prefix with `as`"
 
 /// The innermost local of a name.
 pub fn findLocal(ev: Env, name: Str): Option<Local> =
@@ -351,10 +381,13 @@ pub fn newSlot(ev: !Env, at: Int, what: Str): Ty =
   ev.slots .= push(SlotInfo(0, at, what))
   slotTy(id)
 
+/// What the slot of a number literal is for.
+pub let literalSlot: Str = "a number literal"
+
 /// A new slot of a number literal.
 pub fn newNumSlot(ev: !Env, at: Int, float: Bool): Ty =
   let id = ev.slots.size
-  ev.slots .= push(SlotInfo(if float then 2 else 1, at, "a number literal"))
+  ev.slots .= push(SlotInfo(if float then 2 else 1, at, literalSlot))
   slotTy(id)
 
 /// The slot of a whole number literal. Its
@@ -362,7 +395,7 @@ pub fn newNumSlot(ev: !Env, at: Int, float: Bool): Ty =
 /// hold it (B15).
 pub fn newIntSlot(ev: !Env, at: Int, text: Str, neg: Bool): Ty =
   let id = ev.slots.size
-  ev.slots .= push(SlotInfo(1, at, "a number literal",
+  ev.slots .= push(SlotInfo(1, at, literalSlot,
     lit: if neg then "-" + text else text))
   slotTy(id)
 
@@ -544,6 +577,11 @@ pub fn unifyB(bx: BX, ev: !Env, a0: Ty, b0: Ty): Bool =
     _ => ()
   let ea = expand(bx.db, a)
   let eb = expand(bx.db, b)
+  // an alias of one of its types, `Positive<T>`
+  if a is YNamed(_, _, _, _) and ea is YVar(_, _) then
+    return unifyB(bx, !ev, ea, b)
+  if b is YNamed(_, _, _, _) and eb is YVar(_, _) then
+    return unifyB(bx, !ev, a, eb)
   if ea is YOp(_, _) or eb is YOp(_, _) then return unifyVal(bx, !ev, ea, eb)
   match (ea, eb)
     (YNamed(r1, as1, _, w1), YNamed(r2, as2, _, w2)) =>
@@ -658,7 +696,15 @@ fn unifyParams(bx: BX, ev: !Env, a: List<Ty>, b: List<Ty>): Bool =
   for (i, x) in a.indexed
     let fx = asValue(ev, x, b[i])
     if not unifyArgB(bx, !ev, fx, asValue(ev, b[i], x)) then return false
+    if takesLent(bx, ev, x, b[i]) then return false
   true
+
+// Whether the function found keeps an item that is not
+// plain where the one expected is only lent it.
+fn takesLent(bx: BX, ev: Env, found: Ty, want: Ty): Bool =
+  let YBorrow(t) = headOfTy(ev, want) orelse return false
+  if headOfTy(ev, found) is YBorrow(_) then return false
+  not hasFreeSlot(ev, t) and kindOfTy(bx.db, zonk(ev, t), false) > 0
 
 // A parameter beside the one of another function. One
 // that names a given takes a value like any other: a
@@ -761,9 +807,52 @@ fn unifySlice(bx: BX, ev: !Env, elem: Ty, b: Ty, store: Bool): Bool =
         and unifyB(bx, !ev, elem, args[0])
     _ => false
 
+/// `&` on a plain type only passes the value, so a slot
+/// takes the type itself: `xs.map(x => x)` of a
+/// `List<Int>` is a `List<Int>`.
+pub fn plainLent(bx: BX, ev: Env, t: Ty): Ty =
+  match t
+    YBorrow(i) =>
+      if hasFreeSlot(ev, i) or kindOfTy(bx.db, zonk(ev, i), false) > 0 then t
+      else headKeep(ev, i)
+    YTuple(items) =>
+      if holdsBorrow(t) then YTuple(items.map(x => plainLent(bx, ev, x)))
+      else t
+    YNamed(ref, args, arrow, row) =>
+      if holdsBorrow(t) then
+        YNamed(ref, args.map(x => plainLent(bx, ev, x)), arrow, row)
+      else t
+    _ => t
+
+/// The slots in a type that were bound to `&` on a type
+/// not known yet take the type itself, when that is
+/// plain.
+pub fn settleLent(bx: BX, ev: !Env, t: Ty) =
+  match t
+    YVar(n, _) =>
+      if not isSlotName(n) then return
+      let id = slotId(n)
+      let cur = ev.sub.get(id) orelse return
+      let p = plainLent(bx, ev, cur)
+      if cur is YBorrow(_) and not (p is YBorrow(_)) then bindSlot(!ev, id, p)
+      else settleLent(bx, !ev, cur)
+    YNamed(_, args, _, _) =>
+      for a in args
+        settleLent(bx, !ev, a)
+    YTuple(items) =>
+      for x in items
+        settleLent(bx, !ev, x)
+    _ => ()
+
 // A slot bound by a value: soft, unless it is
 // bound to another slot.
-fn bindSoft(bx: BX, ev: !Env, id: Int, t: Ty): Bool =
+fn bindSoft(bx: BX, ev: !Env, id: Int, t0: Ty): Bool =
+  // a value that is lent carries no name either
+  let t = match t0
+    YBorrow(_) =>
+      let p = plainLent(bx, ev, t0)
+      if p is YBorrow(_) then p else headOfTy(ev, p)
+    _ => t0
   if not bindTo(bx, !ev, id, t) then return false
   if not (headKeep(ev, t) is YVar(_, _)) and id < ev.slots.size then
     if ev.sub.has(id) then
@@ -772,7 +861,7 @@ fn bindSoft(bx: BX, ev: !Env, id: Int, t: Ty): Bool =
   true
 
 fn bindTo(bx: BX, ev: !Env, id: Int, t0: Ty): Bool =
-  let t = headKeep(ev, t0)
+  let t = plainLent(bx, ev, headKeep(ev, t0))
   if t is YVar(m, _) then
     if isSlotName(m) then
       let other = slotId(m)
@@ -791,10 +880,25 @@ fn bindTo(bx: BX, ev: !Env, id: Int, t0: Ty): Bool =
       return true
   if t is YHole then return true
   let k = slotInfo(ev, id).numeric
-  if k > 0 and not literalFits(bx, k, t) then return false
+  if k > 0 and not literalFits(bx, k, t) and not literalMade(bx, !ev, k, t)
+      then return false
   if freeSlots(ev, t).has(id) then return false
   bindSlot(!ev, id, t)
   true
+
+// Whether the given of `IntLiteral`, or of
+// `FloatLiteral` when `k` is 2, makes a literal of a
+// type: of a type variable of the function, or of a
+// type of a library. A need is not worked out here.
+fn literalMade(bx: BX, ev: !Env, k: Int, t: Ty): Bool =
+  if not (t is YVar(_, _) or isLibraryTy(bx, ev, t))
+      or refinedOf(bx, t) is Some(_) then return false
+  let work = ev.canWork
+  ev.canWork = false
+  let ok = literalNeed(bx, !ev, t,
+    if k == 2 then "FloatLiteral" else "IntLiteral", -1)
+  ev.canWork = work
+  ok
 
 /// Tries a unification, and undoes it when
 /// it fails. The slots are put back from a log of
@@ -892,9 +996,22 @@ pub fn noFnIn(bx: BX, ev: Env, t: Ty): Bool =
     YSlice(i, _) => noFnIn(bx, ev, i)
     _ => true
 
+/// What a value of a type that is not known yet takes
+/// from a place of the type `want`. A place written `&T`
+/// is lent the value, so the value has the type `T`. Only
+/// for a `T` that is known and not plain it is a borrow.
+pub fn lentWant(bx: BX, ev: Env, found: Ty, want: Ty): Ty =
+  let YBorrow(t) = headOfTy(ev, want) orelse return want
+  let YVar(n, _) = headOfTy(ev, found) orelse return want
+  if not isSlotName(n) then return want
+  if not hasFreeSlot(ev, t) and kindOfTy(bx.db, zonk(ev, t), false) > 0 then
+    return want
+  t
+
 /// Fits a found type to the one expected
 /// (B01).
-pub fn fitTo(bx: BX, ev: !Env, found: Ty, want: Ty, at: Int) =
+pub fn fitTo(bx: BX, ev: !Env, found: Ty, want0: Ty, at: Int) =
+  let want = lentWant(bx, ev, found, want0)
   let callee = ev.xr.fitLocal
   let named = ev.xr.fitNamed
   if callee is Some(_) then ev.xr.fitLocal = None
@@ -967,6 +1084,10 @@ pub fn fitW(bx: BX, ev: !Env, found: Ty, want: Want, at: Int): Ty =
 pub fn useEntry(bx: BX, ev: !Env, at: Int, ref: Int) =
   if ref < 0 then return
   let e = bx.db.entries[ref]
+  if e.what == WExtern and e.convention == "none" then
+    bmsg(!ev, at, "B151", "{q(e.name)} is a routine with no convention: "
+      + "only the code that the compiler writes, and a text in assembly, "
+      + "reach it")
   if ev.inUnsafe == 0 then needsUnsafe(bx, !ev, at, e)
   if bx.db.obsolete.has(ref) and e.module != ev.mod then
     let (text, error) = bx.db.obsolete.get(ref) orelse ("", false)
@@ -1008,7 +1129,7 @@ let unsafeFns: List<Str> = [
   "Array.ptr", "Ptr.load", "Ptr.store", "Ptr.offset", "Ptr.cast", "Ptr.at",
   "Ptr.field",
   "Bytes.fromPtr", "Str.fromCStr", "bindLate",
-  "Kept.at", "Kept.release",
+  "Kept.at", "Kept.release", "Simd.loadPtr",
 ]
 
 // B47: a function of C, and a function of core that
@@ -1019,7 +1140,8 @@ fn needsUnsafe(bx: BX, ev: !Env, at: Int, e: Entry) =
   if bx.db.mods[ev.mod].pkg == "sndl/runtime" or hasMsg(ev, at, "B47") then
     return
   if e.what == WExtern then
-    bmsg(!ev, at, "B47", "{q(e.name)} is a function of C, which the "
+    let kind = if e.hasBody then "written in assembly" else "a function of C"
+    bmsg(!ev, at, "B47", "{q(e.name)} is {kind}, which the "
       + "compiler can't check: call it as `unsafe {e.name}(...)`")
     return
   if e.what != WFn and e.what != WTypeFn then return

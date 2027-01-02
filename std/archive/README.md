@@ -118,7 +118,7 @@ pub resource codata Archive =
 - `ar.read(name)` gives the bytes of an entry, checked against its size and its CRC-32. Of two entries with one name it is the later one.
 - `methods` are the ways of packing the archive may use, each a `Method` of `std/compress`. Stored entries are always read. An entry packed another way takes `bad` with `Unsupported`.
 - An entry packed with Zstandard is read when the list has `zstd.method`, of `std/compress`. The writers do not pack with it.
-- An encrypted entry and an archive in several parts are `Unsupported`.
+- An entry encrypted the old way of zip (ZipCrypto) is read when `open` or `read` is given its `password`, as `zip.read(data, password: b"secret")`. A wrong password takes `bad` with `Corrupt`. That encryption is weak, and the writers do not make it. An entry encrypted with AES, an encrypted entry with no password, and an archive in several parts are `Unsupported`. `ar.fs()` reads with the password, and `zip.openFs` takes none.
 
 ```
 use ar = zip.open(lib,
@@ -187,6 +187,27 @@ pub fn pack(files: List<(Str, Bytes)>,
 let data = zip.pack([
   ("a.txt", b"alpha"),
   ("dir/b.txt", b"beta")])
+```
+
+## Adding to an archive
+
+```
+pub fn appending(data: Bytes, to: Writer,
+    level: Level = defaultLevel,
+    limits: Limits = defaultLimits)
+    : ZipWriter
+
+pub fn appending(data: Bytes, to: Writer,
+    limits: Limits = defaultLimits)
+    : TarWriter
+```
+
+`zip.appending` and `tar.appending` write the entries of the archive `data` to `to` as they are, and give a writer that goes on from there. `finish` ends the new archive. The old bytes are not changed. Of two entries with one name the later one counts.
+
+```
+let z = zip.appending(old, out)
+z.add("notes.txt", b"new")
+z.finish()
 ```
 
 ## Tar
@@ -268,6 +289,8 @@ t.finish()
 
 - A name of more than 100 bytes is written in two parts where it fits, and in an extended header of pax where it does not. So is a time before 1970.
 - The owner and the group of every entry are 0, with no names.
+
+**A tar as a file system.** `tar.files(data)` gives the archive in memory as a provider of `Fs` that only reads, as `ar.fs()` of a zip does.
 
 ## An archive from outside
 

@@ -46,6 +46,9 @@ pub fn update<K, V, ..R>(
 pub fn keys<K, V>(t: Table<K, V>): List<K>
 pub fn values<K, V>(t: Table<K, V>)
     : List<V>
+pub fn retain<K, V, ..R>(t: Table<K, V>,
+    keep: (K, V) -> Bool ..R)
+    : Table<K, V> ..R
 pub fn toTable<K, V>(pairs: List<(K, V)>)
     : Table<K, V>
     needs Hash<K>, Eq<K>
@@ -64,6 +67,7 @@ pub fn read<K, V, U, ..R>(
 - The hash of a key changes with every run, since core hashes under a key drawn at the start. A sender cannot pick keys that all fall in one place, so a table may hold keys from outside.
 - A table walks in the order its keys were first stored. A key stored again keeps its place. When the new key is equal and not the same, as with an `Eq` that ignores case, the first one stays and only the value changes. A `Map`, an `LruCache` and `DisjointSetsOf` do the same. So two runs of a program walk a table the same way.
 - `remove` of a key that is not there gives the same table.
+- `retain` gives the table with only the pairs that `keep` takes, in their order.
 - `update` stores `f(v)` when the key holds `v`, and `f(default)` when it is missing, as on a `Map`. `f` has the only hold on the old value, so `t .= update(k, [], xs => xs.push(x))` grows a list in place.
 - A table is a `Seq` of its pairs, so `size`, `isEmpty`, `map`, `filter` and a `for` loop work on it.
 - Two tables are equal when they hold the same pairs, in any order.
@@ -98,6 +102,9 @@ pub fn toHeap<T>(xs: List<T>): Heap<T>
 
 pub fn push<T>(h: Heap<T>, x: T): Heap<T>
 pub fn pop<T>(h: !Heap<T>): T | empty
+pub fn merge<T>(a: Heap<T>, b: Heap<T>)
+    : Heap<T>
+pub fn drain<T>(h: !Heap<T>): List<T>
 pub fn peek<T>(h: Heap<T>): T | empty
 pub fn size<T>(h: Heap<T>): Int
 pub fn isEmpty<T>(h: Heap<T>): Bool
@@ -124,6 +131,8 @@ best .= push(3)
 best .= push(7)
 best.peek() orelse 0   // 7
 ```
+
+`merge(a, b)` puts the items of `b` into `a`, in the order of `a`. `drain` empties a heap into a list, the first item first.
 
 ## Deque
 
@@ -181,6 +190,12 @@ pub fn capacity(b: BitSet): Int
 pub fn count(b: BitSet): Int
 pub fn any(b: BitSet): Bool
 pub fn all(b: BitSet): Bool
+pub fn nextOne(b: BitSet,
+    from: NonNegInt): Int | none
+pub fn shiftUp(b: BitSet, n: NonNegInt)
+    : BitSet
+pub fn shiftDown(b: BitSet, n: NonNegInt)
+    : BitSet
 pub fn ones(b: BitSet): List<Int>
 ```
 
@@ -203,6 +218,8 @@ let both = a & b
 let left = seen.count
 ```
 
+`nextOne(b, from)` is the first bit that is on at `from` or after it. `shiftUp(b, n)` moves bit `i` to `i + n`, and `shiftDown` to `i - n`. The set keeps its size, and the bits that leave it are gone.
+
 ## Pool
 
 A pool owns its values and hands out a handle for each. A handle names one value, and goes stale when the value is removed.
@@ -219,6 +236,9 @@ pub fn remove<T>(p: !Pool<T>,
 pub fn contains<T>(p: Pool<T>, h: Handle<T>): Bool
 pub fn get<T>(p: Pool<T>, h: Handle<T>): T
     | none
+pub fn update<T, ..R>(p: !Pool<T>,
+    h: Handle<T>, f: T -> T ..R)
+    : () ..R | none
 pub fn handles<T>(p: Pool<T>)
     : List<Handle<T>>
 pub fn values<T>(p: Pool<T>): List<T>
@@ -232,12 +252,13 @@ pub fn read<T, U, ..R>(p: &Pool<T>,
 - `p.get(h)` takes the exit `none` for a stale handle, as `get` of a `Map` does for a missing key.
 - `p[h] = v` and `p with [h: v]` change the value of a handle. A stale handle is a `bug`.
 - `p.read(h, f)` lends the value to a block, as a borrow. A stale handle is the exit `none`.
+- `p.update(h, f)` gives the value to `f` and puts what `f` gives in its place. `f` may change the value in place, so no copy of it is kept: when `f` leaves by an exit or a bug, the value is removed and `h` is stale.
 - `p.remove(h)` takes the value out and gives it. Every copy of `h` is stale from then on, and `remove` of it takes the exit `none`.
 - A slot that is freed is used again by the next `add`, the last freed first, with a new generation. A stale handle never finds the new value.
 - `p.contains(h)` is true for a handle that names a value now.
 - It has a `Seq` given of the pairs `(handle, value)` in slot order: `for (h, v) in p`. `p.size` is the number of values.
 - `Handle<T>` has `Eq`, `Hash` and `Show`, so it is a key of a `Table`. It shows as the slot and the generation, `3:1`.
-- A handle does not say which pool it came from. One of another pool with the same slot and generation names the value there.
+- A handle holds the number of its pool, so one of another pool is stale.
 
 ```
 var nodes: Pool<Node> = Pool.empty
@@ -246,6 +267,8 @@ let leaf = nodes.add(Node("leaf"))
 let _ = nodes.remove(leaf) orelse return
 nodes.get(leaf) orelse Node("gone")
 ```
+
+`update(p, h, f)` changes a value in its place: `f` has the only hold on the old value. It takes `none` for a stale handle.
 
 ## DisjointSets
 
@@ -288,7 +311,7 @@ add(!s)           // a new item, 4
 s.groups          // [[0, 1], [2], ...]
 ```
 
-**Over keys.** `DisjointSetsOf<K>` does the same over keys with `Hash` and `Eq`.
+**Over keys.** `DisjointSetsOf<K>` does the same over keys with `Hash` and `Eq`. `items` counts its keys, and `find` gives the key that stands for a set, or takes `none` for a key that was never added.
 
 ```
 pub opaque data DisjointSetsOf<K>

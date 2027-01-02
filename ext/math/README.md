@@ -22,6 +22,7 @@ The package is in the group `ext`. The module `math` itself holds nothing. Each 
 | [math.interpolate](docs/algorithms.md) | lines and splines through points |
 | [math.regression](docs/algorithms.md) | lines and polynomials by least squares |
 | [math.distributions](docs/algorithms.md) | distributions of chance |
+| [math.statistics](docs/statistics.md) | weighted, geometric and harmonic mean, and the mode |
 
 ```
 special.erf(0.5)    // 0.5204998778130465

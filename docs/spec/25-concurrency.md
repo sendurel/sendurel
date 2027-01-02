@@ -19,6 +19,7 @@ let r = race
 - `race` keeps the result of the first branch to end and aborts the rest. A branch ends by a value or by a named exit, and either one ends the race. `timeout` is a race of this kind.
 - The branches of a `race` that give a value give one type, as the branches of an `if` and a `match` do. Branches of different types are wrapped in a data type of the program's own. A branch that ends by an exit gives no value, so `timeout` needs no second type.
 - Like `par`, it is left only after the losing branches have ended and their cleanups have run, so a `shield` in a loser delays the result.
+- A branch may give a resource. When another branch of the `par` leaves after it, or when the branch loses the `race`, the resource is closed.
 - Canceling a task aborts its continuation, so its `use` cleanups run.
 
 **Network requests.** A request suspends its task while it waits, and the worker runs other tasks meanwhile. The code reads like blocking code.
@@ -62,14 +63,35 @@ fn serve(port: Int, routes: Routes)
     | io: IoError =
   use l = listen(port)
   scope s
-    for conn in l.accept()
-      s.spawn {
+    loop
+      s.spawn(l.accept()) { conn =>
         use c = conn
         respond(c, routes)
       }
 ```
 
 When `serve` exits, the scope cancels the open connections and each one's cleanup runs before the listener closes.
+
+**A task gets what it owns as an argument.** The block of `spawn` captures plain values only: no resource, no unique value, no `var` and no borrow. A value that stands before the block is handed over. It moves to the task, and the block gets it as its parameter.
+
+```
+s.spawn(conn) { c =>
+  use own = c
+  respond(own, routes)
+}
+s.spawn(conn, serveOne)
+s.spawn((conn, log)) { ((c, l)) =>
+  use a = c
+  use b = l
+  respond(a, b)
+}
+```
+
+- The value may be a resource, a unique value, a plain one, or a tuple of them. A pinned value and a borrow are refused.
+- The block owns the value. For a resource it binds it with `use`, gives it on, or closes it, as a function does with its parameter.
+- The value always reaches the block, since a task that is canceled before it has run still runs to its first suspension point. So a `use` at the start of the block closes it.
+- `s.start(conn) { c => ... }` and `background(conn) { c => ... }` have the same form.
+- A generic function cannot hand over a `T` marked `pinned`, since a pinned type may fill it. It takes a function that is called in the task, or names the type.
 
 Tests replace the network and the scheduler, with no change to the code under test:
 
@@ -120,7 +142,7 @@ fn main() =
 - `t.stop(within: 5.sec)` cancels the task and waits for its end for at most that time. It gives whether the task has ended.
 - `t.close()` can be called early, as for every resource. Neither `close` nor `stop` is a suspension point: a cancel that comes meanwhile lands at the next one.
 - A `Task` that is handed out of the block of its scope is not closed there, and the scope waits for the task to end.
-- The block is a kept function that captures what `spawn` may capture: no resource and no borrow. What several services use is a provider that owns the resource, as `Db` above, a channel or a `Shared`. An exit may not leave the block.
+- The block is a kept function that captures what `spawn` may capture: no resource and no borrow. A value of its own is handed over, as `s.start(conn) { c => ... }`. What several services use is a provider that owns the resource, as `Db` above, a channel or a `Shared`. An exit may not leave the block.
 
 The package `std/service` has services with a name, a timer that repeats, restarts, and a limit on the time their cleanups take.
 
@@ -151,9 +173,43 @@ scope s
 - `ch.close()` ends the channel. Items already sent can still be received.
 - `for x in ch.drain()` receives until the channel is closed and empty. `drain` is a generator.
 - Sending to a closed channel takes the exit `closed`. So does `receive` on a channel that is closed and empty.
+- **An item may be unique.** `send` moves it, so the sender cannot use it after, and `receive` gives it to one task. The channel stays plain, whatever it carries. A pinned item is refused, since it would leave its task.
+- `ch.trySend(x)` does not wait, and takes a plain item only: a unique one would be lost when it is not sent. A `select` with `sleep(0.sec)` as its last arm does the same and keeps the item.
 - There is no separate sender and receiver. The pair would say more in the types, and costs more to write.
 - A spawned block must handle its own exits. An exit that could leave it is a compile error.
 - A bug in a spawned task ends its scope. The other tasks are canceled, and the bug is raised in the body of the scope where it stands or waits, so it leaves the scope.
+
+```
+let ch = channel<Counter>(4)
+scope s
+  s.spawn { ch.send(counter()) orelse () }
+  let c = ch.receive() orelse return
+  c.next()
+```
+
+**A channel of resources is made by a scope.** Somebody has to close what nobody received. So `channel<Conn>(16)` is refused, and `s.channel<Conn>(16)` gives a channel that belongs to the scope `s`.
+
+```
+scope s
+  let ch = s.channel<Conn>(16)
+  for i in 1..=4
+    s.spawn {
+      loop
+        use c = ch.receive() orelse break
+        respond(c)
+    }
+  loop
+    ch.send(l.accept()) orelse break
+```
+
+- It is a plain `Channel<Conn>`, used as any other. Its item may be of any type that is not pinned.
+- When the scope is over, by any way, it closes the channel, and then each value that is still in it, the last sent first. A handle that is kept longer finds the channel closed.
+- `receive` gives a resource, so its result is bound with `use` or passed on.
+- `send` takes the resource over. When the channel is closed, or the task is canceled while it waits, the resource is closed in the sender's task.
+- In a `select`, a resource to send is a name. It is moved only in the arm that wins.
+- A value that must be finished, as [Resources](21-resources.md) describes, is closed too when it is left. Where the scope ended normally, that is a `bug`: nobody chose for the value. After an exit, a bug or a cancel there is no further bug.
+- Such a value sent to a closed channel is closed in the sender's task, and then that is a `bug` too, also in an arm of `select`. An `orelse` does not answer it. A cancel while the task waits only closes the value.
+- A function that is generic in the type of the item raises neither bug.
 
 **`select` waits for one of several channel operations** and does exactly one of them. The others never happen.
 
@@ -231,7 +287,7 @@ let thumb = background { shrink(photo) }
 ```
 
 - It is for a long computation with no suspension point, for a slow call of C, and for a library of C that wants all its calls on one thread.
-- The block is a kept function: it captures what `spawn` may capture. Its value, its exits and a bug come back to the caller.
+- The block is a kept function: it captures what `spawn` may capture, and a value is handed over as `background(conn) { c => ... }`. Its value, its exits and a bug come back to the caller.
 - A cancel of the caller lands at the block's next suspension point. The caller goes on when the block has ended.
 - A value tied to its thread that the block makes stays in the block. Work for it comes over a channel.
 

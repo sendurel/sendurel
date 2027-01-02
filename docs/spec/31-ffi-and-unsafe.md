@@ -37,7 +37,7 @@ let c = unsafe crc32(0, a.ptr, 16)
 - These need it: a call of a foreign function, a call through a `Ptr`, `bindLate`, `Kept.at`, `Kept.release`, `a.ptr`, the functions `load`, `store`, `offset`, `cast`, `field` and `Ptr.at`, `Bytes.fromPtr`, `Str.fromCStr`, and `Library.open` of `std/os`. Without it the call is an error.
 - One `unsafe` covers its whole operand: the call, its receiver and its arguments.
 - It is not a reserved word: it is the prefix only where an operand follows it on its line, and elsewhere it is a name.
-- `unsafe` needs a grant in the build manifest, and so does a function of an `extern`. The grants are the trace of foreign code through the tree of dependencies. [Packages](../toolchain/03-packages.md) has them.
+- `unsafe` needs a grant in the build manifest, and so does a function of an `extern`, in C or in assembly. The grants are the trace of foreign code through the tree of dependencies. [Packages](../toolchain/03-packages.md) has them.
 
 ## What a declaration holds
 
@@ -125,10 +125,21 @@ if p.isNull then ...
 | `nullPtr<T>()` | The zero pointer | no |
 
 - There are no operators on a `Ptr`. `offset` counts items, as C does, and takes a negative count.
-- `T` is a number, a `Bool`, a `Char`, a pointer or a data type with C's layout, each of its own width.
+- `T` is a number, a `Bool`, a `Char`, a pointer or a data type with C's layout, each of its own width. `load`, `store` and `offset` need it written out: a type parameter has no width.
 - **An array lives while its address is in use.** `unsafe a.ptr` gives the address of the first item of an array or a slice. The array then lives to the end of the scope of `a`, or until `a` gets another value, also when the code does not use `a` again. An array with no name lives to the end of the block. The address is not valid after that.
 - **C writes into a buffer through `a.ptr`.** There is no other way to lend an array to C.
-- **A list has no address.** `xs.ptr` of a list is an error, whatever it holds. Copy its items, as `let a: Array<T> = [..xs]`. A slice may be a part of a list, so a function that gives C the address of a `&[T]` lets C read there and not write.
+- **An array of C structs is an array of bytes.** `a.ptr` takes an array or a slice of numbers, `Bool`, `Char` or pointers, which lie in it as in C. An array holds any other item apart, also data marked `@layout(C)`, and its `ptr` is an error. Make the room in bytes, and write each item:
+
+```
+let n = points.size
+var room = Array<U8>(n * sizeOf<Point>())
+let p = unsafe room.ptr.cast<Point>()
+for (i, v) in points.indexed
+  unsafe p.offset(i).store(v)
+let rc = unsafe draw(p, n.toCInt)
+```
+
+- **A list has no address.** `xs.ptr` of a list is an error, whatever it holds. Copy its items, as `let a: Array<T> = [..xs]`. A slice may be a part of a list, so a function that gives C the address of a `&[T]` lets C read there and not write. A slice that generic code made of a list of small numbers has no address: `s.ptr` of it is a `bug`.
 - **A `Bytes` is not lent to C.** `b.toArray` copies it into an array, as one block, and the array is lent. It needs no `unsafe`.
 
 ```
@@ -390,6 +401,244 @@ unsafe onEvent(event, k.ptr)
 - While a value is kept, a program whose tasks all wait goes on waiting: C may call a function that wakes one.
 
 Where C passes no pointer back, the function has only what a module holds.
+
+## A function in assembly
+
+A function of an `extern` may have its body in assembly. The body is one `asm(...)`, and its text is the whole routine.
+
+```
+@when(build.target.arch == X64)
+extern "sysv64"
+  fn addOne(x: I64): I64 =
+    asm(r"""
+      lea rax, [rdi + 1]
+      ret
+      """)
+
+@when(build.target.arch == Arm64)
+extern "C"
+  fn addOne(x: I64): I64 =
+    asm(r"""
+      add x0, x0, 1
+      ret
+      """)
+
+let n = unsafe addOne(41)
+```
+
+- **The convention is the one after `extern`.** The arguments come in its registers, the result goes back in its register, and the text ends each way out with `ret`. `"C"` is the convention of the target. On x86-64 `"sysv64"` is that of Linux on every system, so that one text serves Windows too.
+- **Numbers, `Bool` and `Ptr<T>`** cross, each in a register. An `Int` does not, as in any `extern`: write `I64`. Those past the registers of the convention are on the stack, where it puts them.
+- **A call needs `unsafe`,** and a package that others depend on needs the grant `asm` for the function.
+- `lib`, `late` and `blocking` do not stand on such a block, nor `@symbol` or `@inline` on the function.
+- **`extern "none"` is the runtime's.** It stands before a routine that follows no convention, which only the code that the compiler writes enters. Anywhere else it is a compile error.
+- **Only native code runs it.** The interpreter and compile time stop at the call with a bug that names the function. A default in Sendurel serves both, as [Builds and targets](../toolchain/06-builds-and-targets.md) shows.
+
+**The text** is a literal with no insertion, an `embed("sum.s")`, or a `comptime` block that gives a `Str`. Any other expression is a compile error. It has the syntax of Intel on x86-64 and that of ARM on ARM64.
+
+```
+extern "sysv64"
+  // the sum of the n words at p
+  fn sum(p: Ptr<I64>, n: I64): I64 =
+    asm(r"""
+      xor eax, eax
+      1:
+      test rsi, rsi
+      je 2f
+      add rax, [rdi]
+      add rdi, 8
+      sub rsi, 1
+      jmp 1b
+      2:
+      ret
+      """)
+```
+
+A function builds the text in a `comptime` block, so that the call shows when it runs:
+
+```
+fn steps(n: Int): Str =
+  "add rdi, 1\n".repeat(n)
+    + "mov rax, rdi\nret"
+
+extern "sysv64"
+  fn addFour(x: I64): I64 =
+    asm(comptime { steps(4) })
+```
+
+- One instruction stands on a line, and `//` begins a comment.
+- A label is a number. `1b` is the last `1:` before, and `1f` the next one.
+- `.byte` puts bytes in place, for an instruction that the assembler does not know. `.balign n` goes on at a multiple of `n`.
+- An instruction the assembler does not know is a compile error with its line.
+
+**A table** is a named argument after the text. It is a `Bytes`, or a `List` of whole numbers of one type, and it starts at a multiple of 64 bytes. The text has its address as `{name}`. In a literal that is not raw, the brace is written `\{`.
+
+```
+let squares: List<U32> = [0, 1, 4, 9]
+
+extern "sysv64"
+  fn square(i: I64): U32 =
+    asm(r"""
+      lea rax, [rip + {t}]
+      mov eax, dword ptr [rax + rdi*4]
+      ret
+      """, t: table(squares))
+```
+
+On ARM64 two instructions read the address: `adrp x3, {t}`, then `add x3, x3, :lo12:{t}`.
+
+**What the compiler checks.** The assembler knows what each instruction changes, and the compiler follows every way through the jumps. These are compile errors:
+
+- a register that the convention keeps does not have its old value at some `ret`. The text may keep that value on the stack or in another register. On ARM64 `x18` is never changed;
+- the stack at some `ret` is not where it was, or two ways meet at a label with the stack pointer in different places. So a loop takes from the stack what it puts there in each round;
+- the stack pointer moves by an amount that the text does not write as a number. A text may align it with `and`, and put it back from another register;
+- the text uses more than 4,096 bytes of the stack;
+- memory below the stack pointer is used;
+- the text calls something, or jumps out of itself;
+- the text does not end at a `ret` or a jump;
+- an instruction that not every processor has, in a function without the mark for it.
+
+What the text does with memory is not checked. That is what the `unsafe` at the call says.
+
+## A block of assembly
+
+An `asm(...)` inside a function is a block: a few instructions in the middle of code in Sendurel. After the text come its operands, and the compiler puts each into a register.
+
+```
+@when(build.target.arch == X64)
+@cpu(Crc32cNi)
+fn step(c: U32, w: U64): U32 =
+  unsafe asm(r"crc32 {c:64}, {w}",
+    c: inout(reg, c),
+    w: input(reg, w))
+```
+
+- **A block stands behind `unsafe`,** and a package that others depend on needs the grant `asm` for it.
+- **The block has no convention.** Nothing comes in or goes out but the operands, and the text ends at its last line, with no `ret`.
+- `asm` is no reserved word. Where a function or a value of that name is in scope, `asm(...)` is a call of it, and no block.
+- **Only native code runs it.** The function stands under `@when` for its processor, and a default in Sendurel serves the interpreter and compile time, as for a function in assembly.
+
+**An operand** is a call of one of five words.
+
+| Operand | What it is |
+| --- | --- |
+| `x: input(reg, v)` | The value `v` goes in |
+| `x: output<T>(reg)` | A value of type `T` comes out |
+| `x: inout(reg, v)` | `v` goes in, and the register comes out with the type of `v` |
+| `x: inout<T>(reg, v)` | The same, and what comes out is a `T` |
+| `k: table(t)` | The address of the constant `t` goes in |
+| `n: number(16)` | A number known at compile time, written into the text |
+
+- **The first argument is the place:** `reg` for a general register that the compiler chooses, `vec` for a register of floats, or the name of a register, as in `output<U32>(eax)`.
+- **`{x}` in the text is the register of the operand `x`,** at the size of its type. `{x:32}` is the same register at another width, in bits. A number is written as it is. Braces around a name that is no operand are an error.
+- An operand in `reg` or `vec` has a name. One in a named register may have none, since the text names the register.
+- **Each operand has a register of its own.** The compiler takes none that the text names or that another operand has.
+- **The types are numbers, `Bool`, `Char` and `Ptr<T>`,** each in one register. `Int` and `Float` are allowed here. An `F32` takes `vec`. A literal that goes in has the type in `<>`, else it is an `Int` or a `Float`.
+- **The text may change a register that went in.** After the block the value of the program is as it was: the register was a copy.
+- A table and a number follow the rules of a table of a function in assembly, and so does the text: a literal, an `embed` or a `comptime` block.
+
+**The value of the block** is what comes out: nothing, the one value, or a tuple of the outputs in the order they are written.
+
+```
+// two values out of named registers
+@when(build.target.arch == X64)
+fn stamp(): (U32, U32) =
+  unsafe asm("rdtsc",
+    output<U32>(eax),
+    output<U32>(edx))
+```
+
+```
+let ks: List<U32> = [2, 3, 5, 7]
+
+// a table, a loop and a number
+@when(build.target.arch == X64)
+fn sum(n: I64): U32 =
+  unsafe asm(r"""
+    xor {s}, {s}
+    1:
+    add {s}, dword ptr [{k} + {n}*4 - 4]
+    sub {n}, {one}
+    jnz 1b
+    """,
+    k: table(ks),
+    n: input(reg, n),
+    s: output<U32>(reg),
+    one: number(1))
+```
+
+**What the compiler works out.** The assembler knows what each instruction changes, so a block lists no register that it changes and no flag. Around a block no value of the program is held in a register. These are compile errors:
+
+- the stack pointer is not where it was at the end of the block, the text uses more than 4,096 bytes of the stack, or it uses memory below the stack pointer;
+- the text changes the register of the frame or of the thread: `rbp` and `r15`, and on ARM64 `x29` and `x28`. On ARM64 `x18` is never changed, and `x19` to `x30` are stored before and loaded again;
+- the text has a `ret`, calls something, asks the system, or jumps out of itself, or it ends at a jump;
+- an instruction that not every processor has, in a function without the mark for it;
+- two operands name one register, or an operand names one that no operand may have: the stack pointer, those above, and on ARM64 `x15` and up.
+
+With `.byte` in the text the assembler knows nothing of those bytes. What they do to the stack and to the registers above is not checked.
+
+**`options: [wipe]`** puts 0 into every register that the block changed or got, but those that come out. A block that works on a key leaves none of it behind in a register.
+
+```
+@when(build.target.arch == X64)
+fn mix(key: U64, x: U64): U64 =
+  unsafe asm(r"""
+    mov rdx, {key}
+    xor rdx, {x}
+    mov {r}, rdx
+    """,
+    key: input(reg, key),
+    x: input(reg, x),
+    r: output<U64>(reg),
+    options: [wipe])
+```
+
+- A fault in a block ends the process, as one in any native code does.
+- A block leaves the direction flag, the rounding of floats and the x87 registers as they were. The compiler does not check that.
+
+## What the processor has
+
+Two processors of one architecture differ. `cpu.has(F)` asks for a feature as the program runs, and the mark `@cpu(F)` says that a function needs one.
+
+```
+@cpu(Crc32cNi)
+extern "sysv64"
+  fn step(crc: U32, w: U64): U32 =
+    asm(r"""
+      mov eax, edi
+      crc32 rax, rsi
+      ret
+      """)
+
+fn next(crc: U32, w: U64): U32 =
+  if cpu.has(Crc32cNi) then
+    unsafe step(crc, w)
+  else plainStep(crc, w)
+```
+
+- A text uses the instructions that every processor of the target has, and those of the features its function is marked with. A block in a function follows the same rule with the marks of its function.
+- `@cpu(Avx2, Fma)` names several. The mark stands on a function of an `extern`, before a whole `extern`, or on a function in Sendurel.
+- **A marked function is used only where the program knows of the feature:** in the block of an `if cpu.has(F)`, after an `if not cpu.has(F)` that leaves, or in a function with the same mark. `and`, `or` and `not` are followed, and so are the guard of an arm and the condition of a `while`. Any other use is a compile error.
+- What is known there is known in a lambda too, and a marked function may be a value there. The features do not change while the program runs, so the value stays right wherever it goes.
+- A feature may hold others: after `cpu.has(Avx2)` a function marked `@cpu(Sse4)` may be called.
+- `main` takes no mark, since nothing asks before it.
+- The program asks the processor once, at the first question. On the interpreter and at compile time each answer is `false`, and so it is for a program run with `SNDL_CPU=plain`. A test uses that to run the code in Sendurel.
+
+| Feature | On x86-64 | On ARM64 |
+| --- | --- | --- |
+| `Sse4` | SSSE3, SSE4.1, SSE4.2, `popcnt` | never |
+| `Avx2` | AVX2, and the system keeps the wide registers. Holds `Sse4` | never |
+| `Fma` | the product and sum in one step. Holds `Sse4` | always |
+| `Avx512` | AVX-512 F, BW, DQ and VL. Holds `Avx2` and `Fma` | never |
+| `Bmi` | BMI1, BMI2, `lzcnt` | never |
+| `AesNi` | AES-NI. Holds `Sse4` | FEAT_AES |
+| `ClMul` | PCLMULQDQ. Holds `Sse4` | FEAT_PMULL |
+| `WideAesNi` | VAES and VPCLMULQDQ. Holds `Avx2`, `AesNi` and `ClMul` | never |
+| `Sha1Ni`, `Sha256Ni` | SHA-NI. Hold `Sse4` | FEAT_SHA1, FEAT_SHA256 |
+| `Sha512Ni` | never | FEAT_SHA512 |
+| `Crc32cNi` | `crc32` of SSE4.2 | FEAT_CRC32 |
+| `Crc32Ni` | never: `ClMul` does it | FEAT_CRC32 |
+
+The assembler has no instruction yet for `Avx2`, `Fma`, `Avx512` and `WideAesNi`. A text writes those as `.byte`, which is not checked for a feature.
 
 ## Tasks and threads
 

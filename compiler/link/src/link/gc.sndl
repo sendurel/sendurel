@@ -19,23 +19,74 @@ import sndl/pe
 let startNames: List<Str> = ["crt1.o", "rcrt1.o",
   "crti.o", "crtn.o", "start.o"]
 
+// The tables of a static library that run code
+// when the program starts or ends. One is kept
+// only when code or data of its member is.
+fn isStartTable(name: Str): Bool =
+  for p in [".init_array", ".fini_array", ".preinit_array", ".ctors",
+      ".dtors"]
+    if name == p or name.startsWith(p + ".") then return true
+  false
+
+// The object and section that symbol `sy` of
+// object `oi` is in, or (-1, -1) when it is in
+// none that the link has.
+fn sectionOf(objs: List<Obj>, globs: List<Glob>, oi: Int,
+             sy: Int): (Int, Int) =
+  let o = objs[oi]
+  if sy <= 0 or sy >= o.syms.size then return (-1, -1)
+  var toO = oi
+  var toS = bits(o.syms[sy].section)
+  let gi = o.glob[sy]
+  if gi >= 0 then
+    let g = globs[gi]
+    if g.state != gDef then return (-1, -1)
+    toO = g.obj
+    toS = bits(objs[g.obj].syms[g.sym].section)
+  if toS <= 0 or toS >= objs[toO].file.sections.size
+      or (toS < objs[toO].drop.size and objs[toO].drop[toS]) then
+    return (-1, -1)
+  (toO, toS)
+
 /// Which sections of each object a link of ELF
 /// objects keeps, by object and section.
 /// `roots` are sections kept whatever they are,
 /// each an object and a section: the entry of
 /// a program that has no start files.
+///
+/// An entry of `.eh_frame` keeps nothing by
+/// itself: what it names besides its function is
+/// kept when the function is (frames.sndl).
 fn liveSections(objs: List<Obj>, globs: List<Glob>,
                 roots: List<(Int, Int)>): List<List<Bool>> =
   var live: List<List<Bool>> = []
+  // reached from the program: every kept section
+  // of an object that is no member of a static
+  // library, and what such a section names. A
+  // section of a member that is kept whatever
+  // names it, as one of a name of its own, is not
+  // reached by that
+  var real: List<List<Bool>> = []
   var queue: List<(Int, Int)> = []
   // for each object, its relocation sections
   // by the section they patch
   var relas: List<Map<Int, List<Int>>> = []
+  // the tables of frames, and for each object the
+  // start tables of a member that wait
+  var frames: List<(Int, Int)> = []
+  var late: List<List<Int>> = []
+  // what the frame of a section names, by the
+  // object and the section of the function
+  var more: List<Map<Int, List<(Int, Int)>>> = []
+  // the members with a start table that have a
+  // common symbol, by the name of the link
+  var commons: Map<Int, List<Int>> = [:]
   for (oi, o) in objs.indexed
     let n = o.file.sections.size
     let whole = startNames.has(o.name)
     var l = List.repeat(whole, n)
     var rm: Map<Int, List<Int>> = [:]
+    var wait: List<Int> = []
     for (si, s) in o.file.sections.indexed
       if s.kind == elf.shtRela then
         let t = bits(s.info)
@@ -44,39 +95,86 @@ fn liveSections(objs: List<Obj>, globs: List<Glob>,
       // code or data, is kept
       if bits(s.flags) & 2 == 0 or not isGcName(s.name) then
         l[si] = true
+      if o.lib and not whole and bits(s.flags) & 2 != 0
+          and isStartTable(s.name) then
+        l[si] = false
+        wait .= push(si)
     // the second copy of a group is not there
     for (si, no) in o.drop.indexed
       if no then l[si] = false
     for (si, k) in l.indexed
-      if k then queue .= push((oi, si))
+      let s = o.file.sections[si]
+      if k and s.name == ".eh_frame" and bits(s.flags) & 2 != 0 then
+        frames .= push((oi, si))
+      // what is not loaded of a static library, as
+      // its lines for a debugger, keeps nothing
+      else if k and o.lib and bits(s.flags) & 2 == 0 then ()
+      else if k then queue .= push((oi, si))
+    if not wait.isEmpty then
+      for (sy, y) in o.syms.indexed
+        if bits(y.section) == shnCommon and sy < o.glob.size
+            and o.glob[sy] >= 0 then
+          let gi = o.glob[sy]
+          commons = commons with [gi: (commons.get(gi) orelse []) + [oi]]
     live .= push(l)
+    real .= push(if o.lib and not whole then List.repeat(false, n) else l)
     relas .= push(rm)
+    late .= push(wait)
+    more .= push([:])
+  for (fo, fs) in frames
+    let parts = frameParts(objs, globs, fo, fs,
+      relas[fo].get(fs) orelse [])
+    if parts.isEmpty then
+      // not read: it keeps what it names
+      queue .= push((fo, fs))
+      continue
+    for p in parts
+      let (toO, toS) = p.code
+      if toO < 0 then continue
+      var all = more[toO].get(toS) orelse []
+      for t in p.names
+        all .= push(t)
+      more[toO] = more[toO] with [toS: all]
   for (ro, rs) in roots
-    if rs > 0 and rs < live[ro].size and not live[ro][rs] then
+    if rs > 0 and rs < live[ro].size and not real[ro][rs] then
       live[ro][rs] = true
+      real[ro][rs] = true
       queue .= push((ro, rs))
   var i = 0
   while i < queue.size
     let (oi, si) = queue[i]
     i += 1
     let o = objs[oi]
+    let from = real[oi][si]
+    // what this section names: a section, or with
+    // the section 0 a member alone
+    var to: List<(Int, Int)> = more[oi].get(si) orelse []
     for rsi in relas[oi].get(si) orelse []
       for r in elf.relocations(o.file, o.file.sections[rsi])
         let sy = bits(r.symbol)
-        if sy <= 0 or sy >= o.syms.size then continue
-        var to = (oi, bits(o.syms[sy].section))
-        let gi = o.glob[sy]
-        if gi >= 0 then
-          let g = globs[gi]
-          if g.state != gDef then continue
-          to = (g.obj, bits(objs[g.obj].syms[g.sym].section))
-        let (toO, toS) = to
-        if toS <= 0 or toS >= live[toO].size
-            or (toS < objs[toO].drop.size and objs[toO].drop[toS]) then
-          continue
-        if not live[toO][toS] then
-          live[toO][toS] = true
-          queue .= push((toO, toS))
+        let t = sectionOf(objs, globs, oi, sy)
+        let (tO, tS) = t
+        if tO >= 0 then to .= push(t)
+        if from and sy > 0 and sy < o.glob.size and o.glob[sy] >= 0 then
+          for m in commons.get(o.glob[sy]) orelse []
+            to .= push((m, 0))
+    for (toO, toS) in to
+      var again = false
+      if toS > 0 and not live[toO][toS] then
+        live[toO][toS] = true
+        again = true
+      if from and toS > 0 and not real[toO][toS] then
+        real[toO][toS] = true
+        again = true
+      if again then queue .= push((toO, toS))
+      // a member that the program reaches runs its
+      // start tables
+      if from and not late[toO].isEmpty then
+        for w in late[toO]
+          live[toO][w] = true
+          real[toO][w] = true
+          queue .= push((toO, w))
+        late[toO] = []
   live
 
 /// What a link for Windows keeps, with one
@@ -93,53 +191,122 @@ data Kept = (
   used: List<Bool>,
 )
 
-/// Finds what a link for Windows keeps. Only an
+// The sections of a COFF member of a static
+// library that a link may leave out: code, data
+// and the entries for unwinding, each with what
+// follows a `$` in its name.
+fn isCoffGc(name: Str): Bool =
+  for p in [".text", ".rdata", ".data", ".bss", ".xdata", ".pdata"]
+    if name == p or name.startsWith(p + "$") then return true
+  false
+
+// The tables of a COFF member that run code when
+// the program or a thread starts or ends.
+fn isCoffStart(name: Str): Bool =
+  name.startsWith(".CRT$") or name == ".ctors" or name == ".dtors"
+    or name.startsWith(".ctors.") or name.startsWith(".dtors.")
+
+/// Finds what a link for Windows keeps. An
 /// object that was ELF (`own`), which the
-/// compiler wrote, may lose sections; the
-/// section of the entry `ed` is kept. The
-/// entries of `.pdata` are kept with the
-/// function they are for, and do not keep it.
-fn keptCoff(objs: List<WObj>, own: List<Bool>, defs: Map<Str, WDef>,
-            ed: WDef): Kept =
+/// compiler wrote, may lose any section; the
+/// section of the entry `ed` is kept. An object
+/// from `members` on is a member of a static
+/// library: its code, its data and its entries
+/// for unwinding stay only when something names
+/// them, and its start tables only when the
+/// program reaches the member. The entries of
+/// `.pdata` are kept with the function they are
+/// for, and do not keep it. The table of thread
+/// variables, `_tls_used`, stays when a variable
+/// of a thread does.
+fn keptCoff(objs: List<WObj>, own: List<Bool>, members: Int,
+            defs: Map<Str, WDef>, ed: WDef): Kept =
   var secAt: List<Int> = []
   var symAt: List<Int> = []
   var live: List<Bool> = []
+  // reached from the program, as in `liveSections`
+  var real: List<Bool> = []
   var used: List<Bool> = []
   var queue: List<(Int, Int)> = []
+  var late: List<List<Int>> = []
   for (oi, o) in objs.indexed
     secAt .= push(live.size)
     symAt .= push(used.size)
-    let keep = not own[oi]
-    for si in 0..o.file.sections.size
+    let lib = oi >= members and not own[oi]
+    var wait: List<Int> = []
+    for (si, s) in o.file.sections.indexed
+      let fl = bits(s.characteristics)
+      let gone = fl & (scnRemove | scnInfo) != 0
+        or s.name.startsWith(".debug")
+      var keep = not own[oi]
+      if lib and isCoffGc(s.name) then keep = false
+      if lib and isCoffStart(s.name) and not gone then
+        keep = false
+        wait .= push(si)
       live .= push(keep)
-      if keep then queue .= push((oi, si))
+      real .= push(keep and not lib)
+      // what is not in the program keeps nothing
+      if keep and not (lib and gone) then queue .= push((oi, si))
     for _ in 0..o.syms.size
-      used .= push(keep)
-  if ed.obj >= 0 and own[ed.obj] then
+      used .= push(not own[oi] and not lib)
+    late .= push(wait)
+  if ed.obj >= 0 then
     let si = bits(objs[ed.obj].syms[ed.sym].section) - 1
     if si >= 0 then
       live[secAt[ed.obj] + si] = true
+      real[secAt[ed.obj] + si] = true
       queue .= push((ed.obj, si))
   // the sections of entries for each section of
   // code, both by their place in `live`
   var entries: Map<Int, List<Int>> = [:]
   for (oi, o) in objs.indexed
-    if not own[oi] then continue
+    if not own[oi] and oi < members then continue
     for (si, s) in o.file.sections.indexed
-      if s.name != ".pdata" or s.relocations.isEmpty then continue
-      let rec = bits(s.relocations[0].symbol)
-      if rec >= o.symOf.size or o.symOf[rec] < 0 then continue
-      let code = secAt[oi] + bits(o.syms[o.symOf[rec]].section) - 1
-      entries = entries with [code: (entries.get(code) orelse []) + [si]]
+      if not s.name.startsWith(".pdata") or s.relocations.isEmpty then
+        continue
+      // a member may have one table for several
+      // sections of code: each of them keeps it
+      var seen: Set<Int> = Set([])
+      for r in s.relocations
+        let rec = bits(r.symbol)
+        if rec >= o.symOf.size or o.symOf[rec] < 0 then continue
+        let at = bits(o.syms[o.symOf[rec]].section) - 1
+        if at < 0 or at >= o.file.sections.size or seen.has(at) then
+          continue
+        if bits(o.file.sections[at].characteristics) & 0x20 == 0 then
+          continue
+        seen .= add(at)
+        let code = secAt[oi] + at
+        entries = entries with [code: (entries.get(code) orelse []) + [si]]
+        if own[oi] then break
+  let tu = defs.get("_tls_used") orelse WDef(-1, 0)
+  var tuDone = tu.obj < 0
   var i = 0
-  while i < queue.size
+  while i < queue.size or not tuDone
+    if i >= queue.size then
+      // a variable of a thread that stays keeps
+      // the table of the start files
+      tuDone = true
+      var any = false
+      for (oi, o) in objs.indexed
+        for (si, s) in o.file.sections.indexed
+          if live[secAt[oi] + si] and oi != tu.obj
+              and (s.name == ".tls" or s.name.startsWith(".tls$")) then
+            any = true
+      let ts = bits(objs[tu.obj].syms[tu.sym].section) - 1
+      if any and ts >= 0 and not real[secAt[tu.obj] + ts] then
+        live[secAt[tu.obj] + ts] = true
+        real[secAt[tu.obj] + ts] = true
+        used[symAt[tu.obj] + tu.sym] = true
+        queue .= push((tu.obj, ts))
+      continue
     let (oi, si) = queue[i]
     i += 1
     let o = objs[oi]
+    let from = real[secAt[oi] + si]
+    var to: List<(Int, Int)> = []
     for pi in entries.get(secAt[oi] + si) orelse []
-      if not live[secAt[oi] + pi] then
-        live[secAt[oi] + pi] = true
-        queue .= push((oi, pi))
+      to .= push((oi, pi))
     for r in o.file.sections[si].relocations
       let rec = bits(r.symbol)
       if rec >= o.symOf.size or o.symOf[rec] < 0 then continue
@@ -149,18 +316,36 @@ fn keptCoff(objs: List<WObj>, own: List<Bool>, defs: Map<Str, WDef>,
       var toO = oi
       var toS = bits(s.section) - 1
       if s.storage == pe.classExternal and bits(s.section) == 0 then
-        let d = defs.get(s.name) orelse continue
+        // a name asked for by its slot is the name
+        let n = if defs.has(s.name) or not s.name.startsWith("__imp_")
+          then s.name else s.name[6..s.name.byteSize]
+        let d = defs.get(n) orelse continue
         toO = d.obj
         toS = bits(objs[d.obj].syms[d.sym].section) - 1
       if toS < 0 or toS >= objs[toO].file.sections.size then continue
-      if live[secAt[toO] + toS] then continue
-      live[secAt[toO] + toS] = true
-      queue .= push((toO, toS))
+      to .= push((toO, toS))
+    for (toO, toS) in to
+      var again = false
+      if not live[secAt[toO] + toS] then
+        live[secAt[toO] + toS] = true
+        again = true
+      if from and not real[secAt[toO] + toS] then
+        real[secAt[toO] + toS] = true
+        again = true
+      if again then queue .= push((toO, toS))
+      if from and not late[toO].isEmpty then
+        for w in late[toO]
+          live[secAt[toO] + w] = true
+          real[secAt[toO] + w] = true
+          queue .= push((toO, w))
+        late[toO] = []
   Kept(secAt, symAt, live, used)
 
-// The sections of code and data, which a link
-// may leave out.
+// The sections of code and data, and the tables
+// that a frame names for a function, which a
+// link may leave out.
 fn isGcName(name: Str): Bool =
-  for p in [".text", ".rodata", ".data.rel.ro", ".data", ".bss"]
+  for p in [".text", ".rodata", ".data.rel.ro", ".data", ".bss",
+      ".gcc_except_table"]
     if name == p or name.startsWith(p + ".") then return true
   false

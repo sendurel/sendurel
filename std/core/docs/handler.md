@@ -46,10 +46,13 @@ pub fn replyExit<E, T, ..X>(
     e: Captured<Never ..X>): Answer<E>
 pub fn send<E>(c: Call<E>, to: E): Answer<E>
     needs Effect<E>
+pub fn pass<E>(c: Call<E>): Answer<E>
+    needs E, Effect<E>
 ```
 
 - `reply` gives a value, `replyExit` takes an exit, as `capture` gives it. Both are checked against the operation when the program is compiled.
 - `send` hands the call to another provider and gives its value or exit.
+- `pass` makes the call again where it stands and gives its value or exit. In the function given to `answering` the call goes to what is around the place where the provider was made. In a clause of a `handle` it goes to what is around the `handle`.
 
 ```
 reply(Db.find, draft)
@@ -67,3 +70,13 @@ pub fn text<E>(c: Call<E>): Str
 
 - `c.isOf(Db.save)` tells whether the call is of that operation.
 - `c.text` writes the call in its data form, as `.find(42)`. A block argument is written `{...}`.
+
+## The clause call of a handle
+
+```
+pub effect Called<E> =
+  .called(c: Call<E>): Answer<E>
+```
+
+- `call(c: Call<E>) =>` in a `handle` is the clause for each operation of `E` that has no clause of its own. Handlers and generators has the rules.
+- `Called` is the effect behind that clause. The compiler writes its uses, and a program does not name it.

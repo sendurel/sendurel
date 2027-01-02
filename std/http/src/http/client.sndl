@@ -1,0 +1,887 @@
+// std/http/src/http/client.sndl
+// The right to call web services, the functions
+// of a program that has it, and the client of
+// HTTP/1.1 with its pool of connections.
+
+import std/compress { CompressError }
+import std/compress.gzip as gzip
+import std/encoding.text { base64, urlDecode }
+import std/net { ConnState, Connect, NetError, Place, PlainConn }
+import std/net.ip { Ip, at, holds, ip, ipRange, isV4, name }
+import std/net.uri { Uri, host, join, port, query, scheme, uri,
+  userInfo }
+import std/os { Env }
+
+/// The right to call web services.
+///
+/// `fetch` sends one request and gives its
+/// answer, whatever the status. It follows no
+/// redirect: `send` and the functions on it do.
+/// `most` is the largest body of an answer, in
+/// bytes after it is unpacked.
+///
+/// `begin` sends the first line and the headers
+/// of a request whose body is written in pieces,
+/// and whose answer is read in pieces. The
+/// functions `begin` and `open` say more. A
+/// provider that has whole requests only gives
+/// `buffered(req, ..)` there.
+pub effect Http =
+  .fetch(req: Request, most: Int = bodyLimit)
+      : Response
+      | net: NetError
+  .begin(req: Request, size: Option<Int> = None)
+      : Sending
+      | net: NetError
+
+/// The largest body of an answer unless a call
+/// names another: 32 MB.
+pub let bodyLimit: Int = 33554432
+
+// ---- what a program calls
+
+/// Sends a request and follows the redirects of
+/// its answers.
+///
+/// A redirect is an answer 301, 302, 303, 307 or
+/// 308 with a `Location`. Each step is a `fetch`
+/// of its own, so a layer sees it. A step from
+/// `https` to `http` is refused. A step to
+/// another scheme, host or port loses the
+/// headers `Authorization`, `Cookie` and
+/// `Proxy-Authorization`, and the user and
+/// password of the address. After 303, and after
+/// 301 and 302 for a `POST`, the next request is
+/// a `GET` with no body.
+///
+/// @param(req) The request.
+/// @param(most) The largest body of an answer.
+/// @param(redirects) How many redirects are
+///   followed. With 0 the redirect itself is the
+///   answer.
+/// @returns The last answer.
+/// @exit(net) No answer came, a redirect was
+///   refused, or there were more than
+///   `redirects` of them.
+/// @needs(Http) Sends the requests.
+pub fn send(req: Request, most: Int = bodyLimit,
+            redirects: NonNegInt = 10): Response
+    | net: NetError
+    needs Http =
+  var r = req
+  var steps = 0
+  loop
+    let a = Http.fetch(r, most)
+    if redirects == 0 then return a
+    let next = redirected(r, a)
+      on none => return a
+    steps += 1
+    if steps > redirects then exit net(Protocol(
+      "more than {redirects} redirects"))
+    r = next
+
+/// Asks for an address with `GET`.
+///
+/// @param(to) The address.
+/// @returns The answer, whatever its status.
+/// @exit(net) No answer came.
+/// @needs(Http) Sends the request.
+pub fn get(to: Uri): Response
+    | net: NetError
+    needs Http =
+  send(request(Get, to))
+
+/// Sends a body to an address with `POST`.
+///
+/// @param(to) The address.
+/// @param(body) The body.
+/// @param(type) The value of `Content-Type`.
+/// @returns The answer, whatever its status.
+/// @exit(net) No answer came.
+/// @exit(bad) The type may not go into a header.
+/// @needs(Http) Sends the request.
+pub fn post(to: Uri, body: Bytes,
+            type: Str = "application/octet-stream")
+    : Response
+    | net: NetError
+    | bad: ParseError
+    needs Http =
+  send(request(Post, to).withBody(body, type))
+
+/// Sends a body to an address with `PUT`.
+///
+/// @param(to) The address.
+/// @param(body) The body.
+/// @param(type) The value of `Content-Type`.
+/// @returns The answer, whatever its status.
+/// @exit(net) No answer came.
+/// @exit(bad) The type may not go into a header.
+/// @needs(Http) Sends the request.
+pub fn put(to: Uri, body: Bytes,
+           type: Str = "application/octet-stream")
+    : Response
+    | net: NetError
+    | bad: ParseError
+    needs Http =
+  send(request(Put, to).withBody(body, type))
+
+/// Asks with `DELETE` that an address be removed.
+///
+/// @param(to) The address.
+/// @returns The answer, whatever its status.
+/// @exit(net) No answer came.
+/// @needs(Http) Sends the request.
+pub fn delete(to: Uri): Response
+    | net: NetError
+    needs Http =
+  send(request(Delete, to))
+
+/// The answer itself when its status is from 200
+/// to 299.
+///
+/// @param(r) The answer.
+/// @returns The same answer.
+/// @exit(net) `Status` with any other status.
+pub fn ok(r: Response): Response
+    | net: NetError =
+  if r.status < 200 or r.status > 299 then
+    exit net(Status(r.status))
+  r
+
+// ---- redirects
+
+// The request that follows an answer, or `none`
+// when the answer is no redirect.
+fn redirected(req: Request, a: Response): Request
+    | none
+    | net: NetError =
+  let s = a.status
+  if s != 301 and s != 302 and s != 303
+      and s != 307 and s != 308 then
+    exit none
+  let where = a.headers.get("Location")
+    orelse exit none
+  let target = stepTo(req.target, where)
+  var next = req with (target: target)
+  let toGet = s == 303 and req.method != Head
+    or (s == 301 or s == 302) and req.method == Post
+  if toGet then
+    next = Request(Get, target,
+      withoutAll(req.headers, bodyHeaders), b"")
+  if not sameOrigin(req.target, target) then
+    next = next with (
+      headers: withoutAll(next.headers, secretHeaders))
+  next
+
+// Where a redirect leads, from the address that
+// was asked. An address that is not whole is one
+// that a layer fills in: it takes a whole
+// address or a path from the root.
+fn stepTo(from: Uri, where: Str): Uri
+    | net: NetError =
+  let to = uri(where) on bad(_) => exit net(
+    Protocol("a redirect to an address that cannot be read"))
+  let was = lowerScheme(from)
+  if was == "" then
+    if lowerScheme(to) == ""
+        and (not where.startsWith("/")
+          or where.startsWith("//")) then
+      exit net(Protocol(
+        "a redirect to a path, and the address asked is not whole"))
+    return checkedScheme(to, lowerScheme(to), was)
+  let target = from.join(to)
+  checkedScheme(target, lowerScheme(target), was)
+
+fn checkedScheme(target: Uri, now: Str, was: Str)
+    : Uri | net: NetError =
+  if was == "" and now == "" then return target
+  if now != "http" and now != "https" then
+    exit net(Protocol("a redirect to the scheme {now}"))
+  if was == "https" and now == "http" then
+    exit net(Protocol("a redirect from https to http"))
+  target
+
+let bodyHeaders = ["Content-Type", "Content-Length",
+  "Content-Encoding", "Content-Language",
+  "Content-Location"]
+
+let secretHeaders = ["Authorization", "Cookie",
+  "Proxy-Authorization"]
+
+fn withoutAll(h: Headers, names: List<Str>): Headers =
+  var out = h
+  for n in names
+    out = out.remove(n)
+  out
+
+fn lowerScheme(u: Uri): Str =
+  (u.scheme orelse "").lower
+
+// the port that a scheme has when none is named
+fn usualPort(scheme: Str): Int =
+  if scheme == "https" then 443 else 80
+
+fn portOf(u: Uri): Int =
+  u.port orelse usualPort(lowerScheme(u))
+
+fn sameOrigin(a: Uri, b: Uri): Bool =
+  lowerScheme(a) == lowerScheme(b)
+    and (a.host orelse "").lower
+    == (b.host orelse "").lower
+    and portOf(a) == portOf(b)
+
+// ---- layers
+
+/// A layer that lets requests through to some
+/// hosts only. Any other host is `net(Denied)`,
+/// and so is the step of a redirect to one.
+///
+/// A name in `hosts` stands for that host alone,
+/// without its case. `.example.org` stands for
+/// every host under `example.org`, and not for
+/// `example.org` itself.
+///
+/// @param(hosts) The hosts.
+/// @returns The narrowed right.
+/// @needs(Http) The right that it narrows.
+pub fn only(hosts: List<Str>): Http needs Http =
+  let outer = Http
+  let names = hosts.map(h => h.lower)
+  .fetch(req, most) =>
+    let h = (req.target.host orelse "").lower
+    if not names.any(n => covers(n, h)) then
+      exit net(Denied)
+    outer.fetch(req, most)
+  .begin(req, size) =>
+    let h = (req.target.host orelse "").lower
+    if not names.any(n => covers(n, h)) then
+      exit net(Denied)
+    outer.begin(req, size)
+
+fn covers(rule: Str, h: Str): Bool =
+  if rule.startsWith(".") then h.endsWith(rule)
+  else h == rule
+
+/// A layer for one service: an address that is
+/// not whole is joined to `base`, and `headers`
+/// go with each request to the scheme, host and
+/// port of `base`, and with no other. So a token
+/// among them stays with its service, also when
+/// an answer redirects elsewhere.
+///
+/// @param(base) The address of the service.
+/// @param(headers) What each request to it
+///   carries, as a token.
+/// @returns The right, for this service.
+/// @needs(Http) The right that it wraps.
+pub fn service(base: Uri, headers: Headers
+               = Headers.empty()): Http needs Http =
+  let outer = Http
+  .fetch(req, most) =>
+    let target = base.join(req.target)
+    wholeLocation(base, target, outer.fetch(
+      forService(base, headers, req, target), most))
+  .begin(req, size) =>
+    let target = base.join(req.target)
+    outer.begin(
+      forService(base, headers, req, target), size)
+
+// the request as it goes to the service: with
+// the whole address, and with the headers of the
+// service when it goes to its origin
+fn forService(base: Uri, headers: Headers,
+              req: Request, target: Uri): Request =
+  if not sameOrigin(base, target) then
+    return req with (target: target)
+  var hs = req.headers
+  for (k, v) in headers.entries
+    if not hs.has(k) then
+      hs = Headers(hs.items.push((k, v)))
+  Request(req.method, target, hs, req.body)
+
+// The answer with a `Location` that who follows
+// it can read without the address that the
+// layer asked: a path from the root when the
+// step stays at the service, so that it is the
+// same place to `send` as the request was, and
+// a whole address otherwise. The step is
+// checked here, as `send` checks it.
+fn wholeLocation(base: Uri, asked: Uri, r: Response)
+    : Response
+    | net: NetError =
+  let s = r.status
+  if s != 301 and s != 302 and s != 303
+      and s != 307 and s != 308 then
+    return r
+  let where = r.headers.get("Location")
+    on none => return r
+  let to = stepTo(asked, where)
+  let text = if sameOrigin(base, to) then pathOf(to)
+    else "{to}"
+  r with (headers: Headers(r.headers.items.map(
+    ((k, v)) => if same(k, "Location") then (k, text)
+      else (k, v))))
+
+// the path and the query of an address, as the
+// first line of a request names them
+fn pathOf(u: Uri): Str =
+  let pathText = if u.path == "" then "/" else u.path
+  match toOption { u.query }
+    Some(q) => "{pathText}?{q}"
+    None => pathText
+
+// ---- the proxy
+
+/// Which proxy a client uses: the one it finds,
+/// none, or one that the program names.
+///
+/// `Found` reads the variables `http_proxy`,
+/// `https_proxy`, `all_proxy` and `no_proxy` of
+/// the environment, and the same in capitals,
+/// when the client is made. A proxy with another
+/// scheme than `http` is not supported: each
+/// request that would go through it takes `net`.
+pub data Proxy =
+  | Found
+  | Direct
+  | Via(at: Uri)
+
+// the proxies for the two schemes, and the hosts
+// that need none
+data Proxies = (plain: Option<Uri>,
+                secure: Option<Uri>,
+                skip: List<Str>)
+
+fn proxiesOf(p: Proxy): Proxies needs Env =
+  match p
+    Direct => Proxies(None, None, [])
+    Via(u) => Proxies(Some(u), Some(u), [])
+    Found => found()
+
+fn found(): Proxies needs Env =
+  // a CGI program gets the header `Proxy` of
+  // its caller as HTTP_PROXY
+  let cgi = variable("REQUEST_METHOD") != ""
+  let plain = variable("http_proxy")
+  let plain2 = if plain != "" or cgi then plain
+    else variable("HTTP_PROXY")
+  let secure = variable("https_proxy")
+  let secure2 = if secure != "" then secure
+    else variable("HTTPS_PROXY")
+  let all = variable("all_proxy")
+  let all2 = if all != "" then all
+    else variable("ALL_PROXY")
+  let skip = variable("no_proxy")
+  let skip2 = if skip != "" then skip
+    else variable("NO_PROXY")
+  Proxies(
+    proxyAt(if plain2 != "" then plain2 else all2),
+    proxyAt(if secure2 != "" then secure2 else all2),
+    skip2.split(",").map(s => s.trim.lower)
+      .filter(s => s != ""))
+
+fn variable(name: Str): Str needs Env =
+  Env.env(name) orelse ""
+
+// `host:port` stands for `http://host:port`
+fn proxyAt(text: Str): Option<Uri> =
+  if text == "" then return None
+  let whole = if text.contains("://") then text
+    else "http://" + text
+  let u = uri(whole) orelse return None
+  Some(u)
+
+// Whether a host is in the list of those that
+// need no proxy: `*`, a name, a name with a dot
+// before it for what is under it, an address or
+// a range of addresses, each with or without a
+// port.
+fn skips(rules: List<Str>, h: Str, p: Int): Bool =
+  rules.any(r => skipsOne(r, h, p))
+
+fn skipsOne(rule: Str, h: Str, p: Int): Bool =
+  if rule == "*" then return true
+  if inRange(rule, h) then return true
+  var r = rule
+  let colon = r.lastIndexOf(":") orelse -1
+  let first = r.indexOf(":") orelse -1
+  if colon > 0 and not r.endsWith("]")
+      and first == colon then
+    if r[colon + 1..] != "{p}" then return false
+    r = r[..colon]
+  if r.startsWith("[") and r.endsWith("]") then
+    r = r[1..r.byteSize - 1]
+  if r.startsWith("*.") then r = r[1..]
+  if r.startsWith(".") then
+    return h.endsWith(r) or h == r[1..]
+  h == r or h.endsWith("." + r)
+
+fn inRange(rule: Str, h: Str): Bool =
+  let range = ipRange(rule) orelse return false
+  let i = ip(h) orelse return false
+  range.holds(i)
+
+// ---- the client
+
+/// How a connection is made safe for `https`:
+/// `over` gives the connection that speaks TLS
+/// over a plain one, to a host of that name.
+pub codata Secure =
+  .over(c: PlainConn, host: Str): PlainConn
+      | net: NetError
+
+/// No TLS: `https` is `net(Unsupported)`.
+///
+/// @returns The way that refuses.
+pub fn noSecure(): Secure =
+  .over(c, host) => exit net(Unsupported)
+
+// what names the connections that one request
+// may use after another
+data Key = (secure: Bool, host: Str, port: Int,
+            via: Str)
+  derives Eq, Ord, Hash
+
+// a connection that waits, with the times since
+// the start of the clock when it was opened and
+// when it was put back
+data Idle = (conn: PlainConn, born: Duration,
+             since: Duration)
+
+codata Pool =
+  .take(k: Key): Idle | none
+  .give(k: Key, c: PlainConn, born: Duration)
+  .close()
+
+// closes a pool where its `use` ends
+resource codata Guard =
+  .close()
+
+fn guard(p: Pool): Guard =
+  .close() => p.close()
+
+fn pool(idle: Duration, life: Duration,
+        perHost: Int, inAll: Int): Pool needs Clock =
+  let kept: Shared<Map<Key, List<Idle>>> =
+    Shared([:])
+  .take(k) =>
+    loop
+      var out: Option<Idle> = None
+      kept.update(m =>
+        match m.get(k) orelse []
+          [] => m
+          x :: rest =>
+            out = Some(x)
+            m with [k: rest])
+      let x = out.get orelse exit none
+      let now = Clock.elapsed()
+      if now - x.since < idle
+          and now - x.born < life then
+        return x
+      x.conn.close()
+  .give(k, c, born) =>
+    let now = Clock.elapsed()
+    var taken = false
+    if now - born < life then
+      kept.update(m =>
+        let xs = m.get(k) orelse []
+        if xs.size >= perHost then m
+        else
+          taken = true
+          m with [k: Idle(c, born, now) :: xs])
+    if not taken then c.close()
+    // the connections of hosts that are not
+    // asked again would wait for good
+    // and a program that asks many hosts would
+    // hold a connection to each: over `inAll`,
+    // those that waited longest go
+    var old: List<PlainConn> = []
+    kept.update(m =>
+      old = []
+      var count = 0
+      var out: Map<Key, List<Idle>> = [:]
+      for (key, xs) in m.entries
+        let live = xs.filter(x => now - x.since < idle
+          and now - x.born < life)
+        for x in xs
+          if not (now - x.since < idle
+              and now - x.born < life) then
+            old .= push(x.conn)
+        count += live.size
+        if not live.isEmpty then
+          out = out with [key: live]
+      while count > inAll
+        var first: Option<Key> = None
+        var least = now
+        for (key, xs) in out.entries
+          // the last of a list waited longest
+          let x = xs[xs.size - 1]
+          if first is None or x.since < least then
+            first = Some(key)
+            least = x.since
+        let key = first.get orelse break
+        let xs = out.get(key) orelse []
+        old .= push(xs[xs.size - 1].conn)
+        let rest = xs.take(xs.size - 1)
+        out = if rest.isEmpty then out.remove(key)
+          else out with [key: rest]
+        count -= 1
+      out)
+    for x in old
+      x.close()
+  .close() =>
+    let all = kept.exchange([:])
+    for (_, xs) in all.entries
+      for x in xs
+        x.conn.close()
+
+// A kept connection that is still good: one
+// that has nothing to read. An end, or bytes
+// that no request asked for, close it, and the
+// next is looked at.
+fn takeQuiet(kept: Pool, k: Key): Idle | none =
+  loop
+    let x = kept.take(k)
+    if x.conn.state() == Quiet then return x
+    x.conn.close()
+
+// a pool that keeps nothing
+fn noPool(): Pool =
+  .take(k) => exit none
+  .give(k, c, born) => c.close()
+  .close() => ()
+
+/// The client of HTTP/1.1: the provider of `Http`
+/// over `Connect`.
+///
+/// It keeps connections for each scheme, host
+/// and port, and the requests of all tasks share
+/// them. A connection that waited longer than
+/// `idle`, or was opened longer ago than `life`,
+/// is closed and not used again, so a changed
+/// address of a host is seen. At most `perHost`
+/// connections wait for one host, and at most
+/// `inAll` for all hosts: beyond that, the one
+/// that waited longest is closed.
+///
+/// A request is sent once. Only when a kept
+/// connection turns out to be closed is it sent
+/// again on a new one: always when it could not
+/// be written, and for the methods that are safe
+/// to repeat when no byte of an answer came.
+///
+/// @param(idle) How long a connection may wait.
+/// @param(life) How long a connection is used.
+/// @param(perHost) The most connections that
+///   wait for one host.
+/// @param(inAll) The most connections that wait,
+///   for all hosts together.
+/// @param(proxy) Which proxy is used.
+/// @param(through) A place that every
+///   connection goes to, as a socket file. The
+///   host of an address then fills the header
+///   `Host` only.
+/// @param(secure) How a connection is made safe
+///   for `https`.
+/// @param(limits) The most that the headers of
+///   an answer may have. Its `body` does not
+///   count: `most` of a call does.
+/// @returns The provider. Its `with` closes the
+///   connections that wait.
+/// @needs(Connect) Opens the connections.
+/// @needs(Clock) Tells how long a connection has
+///   waited.
+/// @needs(Env) Reads the variables of the proxy.
+pub fn client(idle: Duration = 60.sec,
+              life: Duration = 5.minutes,
+              perHost: PositiveInt = 32,
+              inAll: PositiveInt = 100,
+              proxy: Proxy = Found,
+              through: Option<Place> = None,
+              secure: Secure = noSecure(),
+              limits: Limits = defaultLimits)
+    : resource Http
+    needs Connect, Clock, Env =
+  let kept = pool(idle, life, perHost, inAll)
+  use g = guard(kept)
+  let proxies = proxiesOf(proxy)
+  let cfg = Setup(proxies, through, secure, limits)
+  .fetch(req, most) =>
+    let plan = planOf(cfg, req)
+    loop
+      return exchange(kept, cfg, plan, req, most)
+        on stale => continue
+  .begin(req, size) => sending(kept, cfg, req, size)
+
+data Setup = (proxies: Proxies,
+              through: Option<Place>,
+              secure: Secure, limits: Limits)
+
+// where one request goes: the key of its
+// connections, the proxy if it has one, the
+// host and port of the service, what the first
+// line names, and the value of `Host`
+data Plan = (key: Key, proxy: Option<Uri>,
+             host: Str, port: Int, target: Str,
+             hostHeader: Str)
+
+fn planOf(cfg: Setup, req: Request): Plan
+    | net: NetError =
+  let u = req.target
+  let s = lowerScheme(u)
+  if s != "http" and s != "https" then exit net(
+    Protocol("an address with the scheme http or https is expected"))
+  let secure = s == "https"
+  let h = (u.host orelse "").lower
+  if h == "" then exit net(
+    Protocol("an address with a host is expected"))
+  let p = portOf(u)
+  let bracketed = if h.contains(":") then "[{h}]"
+    else h
+  let hostHeader = if p == usualPort(s) then bracketed
+    else "{bracketed}:{p}"
+  let origin = pathOf(u)
+  let proxy = proxyFor(cfg, secure, h, p)
+  if proxy is Some(x) and lowerScheme(x) != "http" then
+    exit net(Protocol(
+      "a proxy with the scheme {lowerScheme(x)} is not supported"))
+  let via = match cfg.through
+    Some(place) => "{place}"
+    None => match proxy
+      Some(x) => "{x}"
+      None => ""
+  let target = if proxy is Some(_) and not secure then
+      "http://{hostHeader}{origin}"
+    else origin
+  Plan(Key(secure, h, p, via), proxy, h, p, target,
+    hostHeader)
+
+fn proxyFor(cfg: Setup, secure: Bool, h: Str,
+            p: Int): Option<Uri> =
+  if cfg.through is Some(_) then return None
+  if skips(cfg.proxies.skip, h, p) then return None
+  if secure then cfg.proxies.secure
+  else cfg.proxies.plain
+
+// One request on one connection. `stale` says
+// that a kept connection was closed, and that
+// the request may be sent again.
+fn exchange(kept: Pool, cfg: Setup, plan: Plan,
+            req: Request, most: Int): Response
+    | net: NetError
+    | stale
+    needs Connect, Clock =
+  var reused = true
+  var born = Clock.elapsed()
+  let c = match toOption { takeQuiet(kept, plan.key) }
+    Some(x) =>
+      born = x.born
+      x.conn
+    None =>
+      reused = false
+      dial(cfg, plan)
+  var done = false
+  defer
+    if not done then c.close()
+  let asked = not req.headers.has("Accept-Encoding")
+    and not req.headers.has("Range")
+    and req.method != Head
+  let headBytes = requestBytes(req.method, plan.target,
+    outHeaders(req, plan, asked), b"")
+    on bad(f) => exit net(Protocol(f.describe))
+  let safe = req.method.isSafeToRepeat
+  // A request whose head did not go out whole
+  // was not run, so it may be sent again. Once
+  // the head is out, only a method that is safe
+  // to repeat may.
+  var failed: Option<NetError> = None
+  var again = reused
+  if safe or req.body.size == 0 then
+    c.write(headBytes + req.body)
+      on net(e) => failed = Some(e)
+    if not safe and failed is None then again = false
+  else
+    c.write(headBytes) on net(e) => failed = Some(e)
+    if failed is None then
+      again = false
+      c.write(req.body) on net(e) => failed = Some(e)
+  // An answer may be there though the write
+  // failed: a server that refuses a body says so
+  // and closes.
+  let src = inbox(c)
+  let head = firstHead(&src, cfg.limits)
+    on end =>
+      if again then exit stale
+      exit net(failed.get orelse Closed)
+    on net(e) =>
+      if again and src.waiting() == 0 then exit stale
+      exit net(failed.get orelse e)
+  let f = framing(head, req.method)
+    on bad(x) => exit net(Protocol(x.describe))
+  let body = readBody(&src, f,
+    cfg.limits with (body: most))
+    on bad(x) => exit net(Protocol(x.describe))
+  let keeps = head.version == Http11
+    and f != UntilClose
+    and not closes(head.headers)
+    and src.waiting() == 0
+    and failed is None
+  if keeps then
+    done = true
+    kept.give(plan.key, c, born)
+  unpacked(Response(head.status, head.headers, body),
+    asked, most)
+
+// The head of the answer: those with a status
+// below 200 come before it and are passed over.
+fn firstHead(src: &Inbox, limits: Limits)
+    : ResponseHead
+    | end
+    | net: NetError =
+  for _ in 0..10
+    let bytes = src.head(limits.head)
+      on bad(f) => exit net(Protocol(f.describe))
+    let h = readResponseHead(bytes, limits)
+      on bad(f) => exit net(Protocol(f.describe))
+    if h.status == 101 then exit net(Protocol(
+      "the server changes to a protocol that was not asked for"))
+    if h.status >= 200 then return h
+  exit net(Protocol("too many answers before the answer"))
+
+// whether `Connection` says that this was the
+// last message
+fn closes(h: Headers): Bool =
+  h.all("Connection").any(v =>
+    v.split(",").any(t => t.trim.lower == "close"))
+
+// The headers as they are sent: `Host` first,
+// the length that the body has, and never those
+// that would say something else of the body or
+// of the connection.
+fn outHeaders(req: Request, plan: Plan,
+              askGzip: Bool): Headers =
+  var items = [("Host", plan.hostHeader)]
+  for (k, v) in withoutAll(req.headers, ownHeaders).entries
+    items .= push((k, v))
+  if not req.headers.has("User-Agent") then
+    items .= push(("User-Agent", "sendurel"))
+  if askGzip then
+    items .= push(("Accept-Encoding", "gzip"))
+  if req.body.size > 0 or req.method == Post
+      or req.method == Put or req.method == Patch then
+    items .= push(("Content-Length",
+      "{req.body.size}"))
+  if not req.headers.has("Authorization") then
+    if basic(req.target) is Some(b) then
+      items .= push(("Authorization", b))
+  if plan.proxy is Some(p)
+      and not plan.key.secure then
+    if basic(p) is Some(b) then
+      items .= push(("Proxy-Authorization", b))
+  Headers(items)
+
+let ownHeaders = ["Host", "Content-Length",
+  "Transfer-Encoding", "Connection",
+  "Proxy-Authorization", "Proxy-Connection",
+  "Keep-Alive", "Upgrade", "TE", "Trailer"]
+
+// `Basic` with the user and the password of an
+// address, when it has them
+fn basic(u: Uri): Option<Str> =
+  let info = u.userInfo orelse return None
+  let plain = urlDecode(info) orelse return None
+  if plain.bytes.any(c => c < 0x20 or c == 0x7F) then
+    return None
+  Some("Basic " + base64(plain.bytes))
+
+// Unpacks a body that came as gzip because the
+// client asked for it.
+fn unpacked(r: Response, asked: Bool, most: Int)
+    : Response | net: NetError =
+  if not asked or r.body.size == 0 then return r
+  let coding = (r.headers.get("Content-Encoding")
+    orelse "").lower
+  if coding != "gzip" and coding != "x-gzip" then
+    return r
+  let body = gzip.unpack(r.body, most)
+    on bad(e) =>
+      if e is TooLarge(_) then exit net(Protocol(
+        "the body is too large"))
+      exit net(Protocol("a body that is no gzip"))
+  Response(r.status,
+    r.headers.remove("Content-Encoding")
+      .remove("Content-Length"), body)
+
+// ---- opening a connection
+
+fn dial(cfg: Setup, plan: Plan): PlainConn
+    | net: NetError
+    needs Connect =
+  let c = match cfg.through
+    Some(place) => Connect.dial(place)
+    None => match plan.proxy
+      Some(p) => toProxy(p)
+      None => dialHost(plan.host, plan.port)
+  if not plan.key.secure then return c
+  var done = false
+  defer
+    if not done then c.close()
+  if plan.proxy is Some(p) then tunnel(c, p, plan, cfg)
+  let safe = cfg.secure.over(c, plan.host)
+  done = true
+  safe
+
+fn toProxy(p: Uri): PlainConn
+    | net: NetError
+    needs Connect =
+  let h = p.host orelse exit net(Protocol(
+    "a proxy without a host"))
+  dialHost(h.lower, p.port orelse 80)
+
+// A connection to a host by its name or its
+// address. The addresses of a name are tried in
+// turn, those of IPv6 first.
+fn dialHost(h: Str, p: Int): PlainConn
+    | net: NetError
+    needs Connect =
+  let found = addressOf(h) orelse Connect.lookup(h)
+  let order = found.filter(i => not i.isV4)
+    + found.filter(i => i.isV4)
+  var why = NetError.UnknownHost
+  for i in order
+    let c = Connect.dial(Remote(i.at(p)))
+      on net(e) =>
+        why = e
+        continue
+    return c
+  exit net(why)
+
+fn addressOf(h: Str): List<Ip> | none =
+  let i = ip(h) on bad(_) => exit none
+  [i]
+
+// Asks a proxy for a way through to the host,
+// by `CONNECT`.
+fn tunnel(c: PlainConn, p: Uri, plan: Plan,
+          cfg: Setup) | net: NetError =
+  let to = if plan.host.contains(":") then
+      "[{plan.host}]:{plan.port}"
+    else "{plan.host}:{plan.port}"
+  var items = [("Host", to)]
+  if basic(p) is Some(b) then
+    items .= push(("Proxy-Authorization", b))
+  let bytes = requestBytes(Other("CONNECT"), to,
+    Headers(items), b"")
+    on bad(f) => exit net(Protocol(f.describe))
+  c.write(bytes)
+  let src = inbox(c)
+  let head = src.head(cfg.limits.head)
+    on end => exit net(Closed)
+    on bad(f) => exit net(Protocol(f.describe))
+  let h = readResponseHead(head, cfg.limits)
+    on bad(f) => exit net(Protocol(f.describe))
+  if h.status < 200 or h.status > 299 then
+    exit net(Protocol(
+      "the proxy answered {h.status} to CONNECT"))
+  if src.waiting() != 0 then exit net(Protocol(
+    "the proxy sent bytes before the connection was safe"))

@@ -1,40 +1,74 @@
 // compiler/check/src/check/surface.sndl
 // The surface of a module: what another module
 // reads of it. It is the text of each of its
-// files with the body of every function cut and
+// files with the bodies of its functions cut and
 // every comment left out. What is kept stands on
 // the line and at the column it has in the file,
 // so a message about a declaration names the same
 // place.
 //
+// Some bodies stay, since the check of another
+// module reads them (`keptBodies`):
+// - that of a function marked `@specialize`, which
+//   a call copies for its types;
+// - that of a private function named in such a
+//   body, or in the default of a parameter that
+//   calls something: its effects and its exits are
+//   worked out from its body, and they are the
+//   caller's.
+//
 // A check that reads a module by its surface
 // parses a fraction of its text and fills the
-// table as it does from the files. The bodies are
-// not there: the module is marked, and a rule
-// that asks for its bodies sets `wantsFull` in
-// the table, for the caller to check again from
-// the files.
+// table as it does from the files. The module is
+// marked in the table, and a rule that asks for a
+// body that was cut puts the module in `wants`,
+// for the caller to check again with its files.
 
 import sndl/syntax
-import sndl/syntax { Decl, FileTree, TokenKind }
+import sndl/syntax { Decl, FileTree, FnDecl, Param, Params, TokenKind }
 
 /// A file of a surface: the path of the file it
 /// was made from, and its text.
 pub data SurfaceFile = (path: Str, text: Str)
   derives Eq
 
+/// A surface that is kept: the text of each file,
+/// in the order of the files, and the hash the
+/// caller knows it by.
+pub data KeptSurface = (texts: List<Str>, id: Str)
+
 /// What stands for a body that was cut.
 pub let surfaceBody: Str = "= ()"
 
-/// The surface of a file from its tree and its
-/// text.
-pub fn surfaceOfFile(tree: FileTree, text: Str): Str =
+/// The surfaces of the files of one module, from
+/// their texts; None when one does not parse.
+pub fn surfaceOfTexts(texts: List<Str>): Option<List<Str>> =
+  var files: List<(FileTree, Str)> = []
+  for t in texts
+    let p = syntax.parse(t)
+    if p.messages.any(m => m.isError) then return None
+    files .= push((syntax.typedTree(p, t), t))
+  Some(surfaceOfTrees(files))
+
+// The same, from the trees and the texts.
+fn surfaceOfTrees(files: List<(FileTree, Str)>): List<Str> =
+  let kept = keptBodies(files)
+  files.map(((tree, text)) => cutFile(tree, text, kept))
+
+/// The surface of a file that is a module alone.
+pub fn surfaceOfText(text: Str): Str =
+  surfaceOfTrees([(syntax.typedTree(syntax.parse(text), text), text)])[0]
+
+// A file with every body cut but those of the
+// functions named in `kept`.
+fn cutFile(tree: FileTree, text: Str, kept: Set<Str>): Str =
   // where a body may start, and where it ends
   var cuts: List<(Int, Int)> = []
   for d in tree.decls
     match d
       DFn(f) =>
-        if f.body is Some(_) then cuts .= push((f.bodyAt, f.range.end))
+        if f.body is Some(_) and not staysWhole(f, kept) then
+          cuts .= push((f.bodyAt, f.range.end))
       _ => ()
   let toks = syntax.lex(text).tokens
   var parts: List<Str> = []
@@ -57,33 +91,170 @@ pub fn surfaceOfFile(tree: FileTree, text: Str): Str =
     parts .= push(text[t.start..t.end])
   parts.join("")
 
-/// The surface of a file from its text alone.
-pub fn surfaceOfText(text: Str): Str =
-  surfaceOfFile(syntax.typedTree(syntax.parse(text), text), text)
+// ---- the bodies that stay ----
+
+fn isMarked(f: FnDecl): Bool =
+  f.head.annotations.any(a => a.name.text == "specialize")
+
+fn isPublic(f: FnDecl): Bool = f.head.modifiers.any(m => m.text == "pub")
+
+fn staysWhole(f: FnDecl, kept: Set<Str>): Bool =
+  isMarked(f) or not isPublic(f) and kept.has(lastName(f))
+
+// The name of a function with no type before it:
+// `repeat` for `List.repeat`.
+fn lastName(f: FnDecl): Str =
+  let parts = f.name.text.split(".")
+  parts[parts.size - 1]
+
+// The names of the private functions of a module
+// whose bodies stay: those named in a body that
+// stays, or in a default that calls something.
+fn keptBodies(files: List<(FileTree, Str)>): Set<Str> =
+  var kept: Set<Str> = Set([])
+  var todo: List<Str> = []
+  for (tree, text) in files
+    for d in tree.decls
+      match d
+        DFn(f) =>
+          if isMarked(f) then todo .= push(bodyText(f, text))
+          else todo = todo + callingDefaults(f.params, text)
+        DCodata(c) =>
+          for m in c.members
+            if m.params is Some(ps) then
+              todo = todo + callingDefaults(ps, text)
+        _ => ()
+  if todo.isEmpty then return kept
+  // the private functions by name, with their texts
+  var inner: Map<Str, List<Str>> = [:]
+  for (tree, text) in files
+    for d in tree.decls
+      match d
+        DFn(f) =>
+          if isPublic(f) or f.body is None then continue
+          let n = lastName(f)
+          inner = inner with [n: (inner.get(n) orelse [])
+            .push(bodyText(f, text))]
+        _ => ()
+  while not todo.isEmpty
+    let text = todo[todo.size - 1]
+    todo = todo.take(todo.size - 1)
+    for w in wordsOf(text)
+      if kept.has(w) or not inner.has(w) then continue
+      kept .= add(w)
+      todo = todo + (inner.get(w) orelse [])
+  kept
+
+fn bodyText(f: FnDecl, text: Str): Str = text[f.range.start..f.range.end]
+
+// The texts of the defaults that call something
+// with a small name: only such a one can have an
+// effect or an exit (`mayAct`).
+fn callingDefaults(ps: Params, text: Str): List<Str> =
+  var out: List<Str> = []
+  for p in ps.items
+    if p is PlainParam(_, _, _, _, _, Some(x), _)
+        and callsIn(text.bytes, x.range.start, x.range.end) then
+      out .= push(text[x.range.start..x.range.end])
+  out
+
+/// Whether the body of a function in the tree of a
+/// surface was cut. A body that is `= ()` in the
+/// file is told so too: it is read again for
+/// nothing, and that is all.
+fn isCut(f: FnDecl, text: Str): Bool =
+  f.body is Some(_) and text[f.bodyAt..f.range.end].trim == surfaceBody
+
+// The places of the functions of a file of a
+// surface whose bodies were cut.
+fn cutPlaces(f: CFile): Set<Int> =
+  var out: Set<Int> = Set([])
+  for d in f.tree.decls
+    match d
+      DFn(x) =>
+        if isCut(x, f.src.text) then out .= add(x.name.range.start)
+      _ => ()
+  out
+
+// ---- the surface of a module of a table ----
 
 /// The surface of a module of a table: a file for
 /// each file of it on disk, in their order. A file
 /// the checker made is left out; a check makes it
 /// again.
 pub fn moduleSurface(db: Db, m: Int): List<SurfaceFile> =
-  var out: List<SurfaceFile> = []
+  var paths: List<Str> = []
+  var files: List<(FileTree, Str)> = []
   for fi in db.mods[m].files
     let f = db.files[fi]
-    if f.path.startsWith("<") or f.path.contains("#") then continue
-    out .= push(SurfaceFile(f.path, surfaceOfFile(f.tree, f.src.text)))
-  out
+    if isMadeFile(f.path) then continue
+    paths .= push(f.path)
+    files .= push((f.tree, f.src.text))
+  paths.zip(surfaceOfTrees(files)).map(((p, t)) => SurfaceFile(p, t))
+
+/// The texts on disk of the files of a module that was
+/// read from its files. A caller of `loadUnit` was
+/// asked for the surface of these.
+pub fn moduleTexts(db: Db, m: Int): List<Str> =
+  if not db.mods[m].asked.isEmpty then return db.mods[m].asked
+  filesOnDisk(db, m).map(f => diskText(f))
+
+/// The surface of each of the `moduleTexts`; None when
+/// one does not parse. A file for another system is not
+/// in the table, and is parsed here.
+pub fn moduleSurfaces(db: Db, m: Int): Option<List<Str>> =
+  let have = filesOnDisk(db, m)
+  var trees: List<(FileTree, Str)> = []
+  var i = 0
+  for t in moduleTexts(db, m)
+    if i < have.size and diskText(have[i]) == t then
+      if have[i].parsed.any(x => x.isError) then return None
+      trees .= push((have[i].tree, t))
+      i += 1
+      continue
+    let p = syntax.parse(t)
+    if p.messages.any(x => x.isError) then return None
+    trees .= push((syntax.typedTree(p, t), t))
+  Some(surfaceOfTrees(trees))
+
+fn filesOnDisk(db: Db, m: Int): List<CFile> =
+  db.mods[m].files.map(fi => db.files[fi]).filter(f => not isMadeFile(f.path))
+
+/// The surface of core of a table that read core
+/// from its files or by its surface.
+pub fn surfaceOfCore(db: Db): List<SurfaceFile> =
+  if not db.mods[0].surface then return moduleSurface(db, 0)
+  db.files.filter(f => f.module == 0 and not isMadeFile(f.path))
+    .map(f => SurfaceFile(f.path, f.src.text))
+
+/// Whether the path of a file is one the checker
+/// gave to a text it made: core's `<builtin>`, or
+/// the code of a derive, `x.sndl#derived`. The text
+/// of an `include`, `x.sndl#included`, is none: it is
+/// a file of its module as those on disk are.
+pub fn isMadeFile(path: Str): Bool =
+  path.startsWith("<")
+    or path.contains("#") and not path.endsWith("#included")
+
+/// The text of a file as it is on disk, also of one
+/// that was read by its surface.
+pub fn diskText(f: CFile): Str = f.disk.get orelse f.src.text
 
 /// The text a surface is known by: the lines of
 /// its files with no blank line and no blank at
 /// the end of a line, so a line that moved leaves
-/// it as it was. A caller hashes it.
+/// it as it was. A body that stays has its places
+/// in the copies made of it, so a file with a
+/// function marked `@specialize` keeps its blank
+/// lines. A caller hashes it.
 pub fn surfaceText(files: List<SurfaceFile>): Str =
   var out: List<Str> = []
   for f in files
     if not out.isEmpty then out .= push("")
+    let places = f.text.contains("@specialize")
     for l in f.text.split("\n")
       let t = noEndBlanks(l)
-      if t != "" then out .= push(t)
+      if t != "" or places then out .= push(t)
   out.join("\n")
 
 // A line with no blank or tab at its end.

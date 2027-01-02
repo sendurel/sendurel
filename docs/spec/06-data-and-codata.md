@@ -217,6 +217,28 @@ xs.take(-1)           // error
 - It stands only as the whole type of a parameter that a function or an operation of a module declares. Elsewhere nothing would check it, so a field, a result, a `let`, a list's item, a rest parameter, a lambda, a local function, a function of C and another alias take none.
 - The type it names is a plain one: no borrow, function type, unique type or resource.
 
+A condition over a type parameter writes what it needs, after the condition:
+
+```
+alias Positive<T> = T where it > 0
+    needs Real<T>
+
+alias NonEmpty<C> = C
+    where not it.isEmpty
+    needs Seq<C => _>
+
+fn half(n: Positive<Int>): Int = n / 2
+
+pub fn first<C, T>(xs: NonEmpty<C>): T
+    needs Seq<C => T> = ...
+```
+
+- `needs` stands only after a condition. An alias with none needs nothing.
+- `_` after `=>` is a type that the condition does not name. The type of the call fixes it.
+- A type that the alias is used with must have the givens: `Positive<Str>` is a compile error.
+- A public function with a type variable there writes the need itself, as for any other need. In a private function it is worked out.
+- The two above are in core, with `Negative<T>`, `NonNegative<T>` and `NonZero<T>`.
+
 | | `data Port = Int where` | `alias NonNegInt = Int where` |
 | --- | --- | --- |
 | A type of its own | Yes | No |

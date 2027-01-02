@@ -103,6 +103,7 @@ if in_part passes; then
   run passes bash compiler/passes/scripts/check-passes.sh
   run passes-loops sh compiler/passes/scripts/check-loops.sh
   run passes-chains sh compiler/passes/scripts/check-chains.sh
+  run passes-left sh compiler/passes/scripts/check-left.sh
 fi
 
 if in_part run; then
@@ -127,6 +128,8 @@ if in_part tool; then
   run examples bash cli/scripts/check-examples.sh
   run modes bash cli/scripts/check-modes.sh
   run options bash compiler/build/scripts/check-options.sh
+  run threads bash compiler/build/scripts/check-threads.sh
+  run files bash compiler/build/scripts/check-files.sh
   run encode-x64 bash compiler/x64/scripts/check-encode.sh
   run encode-arm64 bash compiler/arm64/scripts/check-encode.sh
   # programs for Windows, not run: the file, and how

@@ -1,90 +1,72 @@
 # http
 
-The headers of HTTP: names and values that are safe to send, and their lines in a message of HTTP/1.1.
+HTTP/1.1: a client and a server, routes and layers, and the headers, requests and answers they carry.
 
 ```
+// src/app/main.sndl
+import std/http
 import std/http { * }
+import std/net
+import std/net { * }
+import std/net.uri { * }
 
-let h = headers([
-  ("Content-Type", "text/plain"),
-  ("X-Request", id)])
-h.get("content-type")   // text/plain
+fn main() =
+  with Connect = net.outgoing()
+  with Http = http.client()
+  let u = uri("http://example.org/")
+    orelse return
+  let r = get(u) orelse return
+  print("{r.status} {r.body.size}")
 ```
 
-There is no client and no server in it yet.
+| Page | What it holds |
+| --- | --- |
+| [The client](docs/client.md) | `Http`, `get`, `send`, redirects, `client` and its pool, the proxy, the layers `only`, `service` and `patient` |
+| [Bodies in pieces](docs/pieces.md) | `open`, `begin` and `done` for a client, `servePieces` and `Reply` for a server |
+| [The server](docs/server.md) | `HttpServer`, `listen`, `serve` and its limits, routes, layers, `loopback` |
+| [Messages as bytes](docs/wire.md) | `Request`, `Response`, `Method`, and how HTTP/1.1 is read and written |
+| [Headers](docs/headers.md) | `Headers`: names and values that are safe to send |
 
-## The type
-
-```
-pub opaque data Headers
-
-pub fn Headers.empty(): Headers
-pub fn headers(pairs: List<(Str, Str)>)
-    : Headers | bad: ParseError
-```
-
-- Names compare without case, and keep the letters they were given in.
-- The order is kept, and a name may come twice, as `Set-Cookie` does.
-- `==` compares the names without case, and the values and the order as they are.
-
-**Every name and value is checked when it goes in.** A line break in a value would end the line, and what follows would be a header of its own. So a text from outside cannot add one.
-
-- A name is one or more letters, digits and the signs of a token of RFC 9110, as `-` and `_`.
-- A value has no line break, no zero byte and no other control character but the tab.
-- Spaces and tabs around a value are left out.
-- Anything else is `bad`. Its place counts in the name or in the value, whichever is wrong.
-
-## Reading and changing
+## Two rights
 
 ```
-pub fn get(h: Headers, name: Str): Str
-    | none
-pub fn all(h: Headers, name: Str)
-    : List<Str>
-pub fn has(h: Headers, name: Str): Bool
-pub fn entries(h: Headers)
-    : List<(Str, Str)>
-pub fn size(h: Headers): Int
-pub fn isEmpty(h: Headers): Bool
-
-pub fn add(h: Headers, name: Str,
-           value: Str): Headers
-    | bad: ParseError
-pub fn set(h: Headers, name: Str,
-           value: Str): Headers
-    | bad: ParseError
-pub fn remove(h: Headers, name: Str)
-    : Headers
+pub effect Http =
+  .fetch(req: Request,
+         most: Int = bodyLimit): Response
+      | net: NetError
+  .begin(req: Request,
+         size: Option<Int> = None): Sending
+      | net: NetError
+pub effect HttpServer =
+  .serveAt(at: Place): PlainListener
+      | net: NetError
 ```
 
-- `get` gives the first value of a name, and `all` every one. Where two different values would be a mistake, as for `Content-Length`, look at `all`.
-- `add` puts one at the end and keeps those of the same name. `set` leaves one value for the name.
-- Each gives new headers, and `h` stays as it was.
+- A function that calls a web service needs `Http`. It can open no socket and serve nobody.
+- A function that serves needs `HttpServer`. It can call nobody.
+- `main` gives each right from the one below it: `http.client()` needs `Connect`, and `http.server()` needs `Listen`.
+- A right is narrowed by a layer, a provider that wraps the one in scope: `http.only(hosts)` lets requests through to some hosts only.
 
-```
-let h = Headers.empty()
-  .add("Set-Cookie", "a=1")
-  .add("Set-Cookie", "b=2")
-h.all("set-cookie")      // ["a=1", "b=2"]
-h.set("Set-Cookie", "c=3").size   // 1
-```
+## What is not there yet
 
-**A log does not show secrets.** `Show` writes `***` for the value of `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`. `entries` and `toBytes` give them.
+- **`https`.** The client takes the way to make a connection safe as a value, `secure`. Until `std/tls` provides it, an address with `https` is `net(Unsupported)`.
+- **HTTP/2,** WebSocket and server-sent events.
+- **The proxy that Windows and macOS are set to.** The client reads the variables of the environment.
+- **A route with a handler of pieces,** and gzip for an answer that is read in pieces.
+- **Cookies,** and the layers for compression, CORS and the files of a folder.
+- A server does not send `Date`, and does not cancel a handler when its client leaves.
 
-## The lines of HTTP/1.1
+## Text from outside
 
-```
-pub fn readHeaders(lines: Bytes,
-                   most: NonNegInt = 100)
-    : Headers | bad: ParseError
-pub fn toBytes(h: Headers): Bytes
-```
+Both ends read bytes that a stranger may have written.
 
-- `readHeaders` takes the lines between the first line of a message and the empty line, each with its CR LF. `toBytes` writes them so.
-- **It is strict,** because two programs that read one message in two ways are open to attack. A line that does not end with CR LF, a space before the colon, and a line that goes on in the next one are `bad`.
-- A value that is not UTF-8 is `bad`.
-- More than `most` lines are `bad`. The caller limits the bytes.
+- **A message is read strictly.** What two programs could read in two ways is refused, since that is how a request is smuggled past the first of them: two lengths, a length with `chunked`, a line that ends in another way than CR LF, a space before a colon. [Messages as bytes](docs/wire.md) has the list.
+- **Nothing from outside can start a header.** A name and a value are checked when they go into `Headers`, and the first line is written from a `Uri` and a method that is checked.
+- **Everything has a limit:** the headers, their number, the address, the body, the body after it is unpacked, the time of a request, and the connections at a time.
+- A message that is refused is an answer with its status on a server, and `net(Protocol(..))` in a client. No bytes are a `bug`.
+
+`scripts/compare.py` gives damaged requests to this package and to three other readers, and counts where two of them find a different end of one request. `scripts/interop.sh` tries the client and the server with other programs.
 
 ## Prelude
 
-`Headers` and `headers`. `readHeaders` is imported by its name.
+`Headers`, `headers`, `Method`, `Request`, `Response`, `Http`, `HttpServer`, `request`, `response`, `send`, `get`, `post`, `put`, `delete`, `ok`. Every other name is imported by its name, or read with the prefix: `http.client`.

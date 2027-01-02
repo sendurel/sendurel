@@ -96,10 +96,12 @@ fn frameWord(o: MOpnd): Int =
 // word to say take nothing.
 fn callReads(i: MInsn, kind: Int): Int =
   if kind == callPoll then return 0
+  if isRaw(i) then return rawReads(i)
   if kind == callInc or kind == callDec then return 1 << 11
   match i.args[0]
     MX(OSym(s)) =>
-      if kind == callFull and s.contains(":") and not s.startsWith("C:") then
+      if kind == callFull and s.contains(":")
+          and not s.startsWith("C:") and not s.startsWith("A:") then
         wordArgs
       else if s == "sndl_overflow" or s == "sndl_divzero" then 0
       else callBits | highArgs
@@ -118,15 +120,25 @@ data Known = (
   inFlo: List<Int>,
   offs: List<Int>,
   vals: List<Int>,
+  // the same for the 16 bytes of a register of floats
+  // and of a vector in the frame, by numbers of their
+  // own: a word and a vector are never one value
+  wide: List<Int>,
+  last: Int,
+  wideOffs: List<Int>,
+  wideVals: List<Int>,
 )
 
 fn forget(n: !Known) =
   var k = 0
   while k < regCount
     n.val[k] = -1
+    n.wide[k] = -1
     k += 1
   n.offs = []
   n.vals = []
+  n.wideOffs = []
+  n.wideVals = []
 
 // The number of the value in a register, a new
 // one when it is not known.
@@ -250,6 +262,7 @@ fn forward(n: !Known, i: MInsn, fixed: List<Bool>): Option<MInsn> =
       var r = 16
       while r < 50
         n.val[r] = -1
+        n.wide[r] = -1
         r += 1
     else n.val[11] = -1
     return Some(i)
@@ -257,6 +270,8 @@ fn forward(n: !Known, i: MInsn, fixed: List<Bool>): Option<MInsn> =
     dropWritten(!n, i)
     return Some(i)
   let u = firstUse(i.op)
+  if isVecMove(i.op) then return forwardVec(!n, i, fixed)
+  let packed = isPacked(i.op)
   if isMove(i.op) and i.args.size == 2 and whole(i.args[0])
       and whole(i.args[1]) then
     return forwardMove(!n, i, fixed)
@@ -268,7 +283,10 @@ fn forward(n: !Known, i: MInsn, fixed: List<Bool>): Option<MInsn> =
     // `xor r, r` names its register for no value
     if not (i.op == Xor and i.args.size == 2 and i.args[0] == i.args[1]) then
       for a in i.args
-        let b = if j > 0 or u == 1 then betterRead(n, a) else betterMem(n, a)
+        let b = if packed and a is MX(OXmm(_)) then
+            (if j > 0 then betterVec(n, a) else a)
+          else if j > 0 or u == 1 then betterRead(n, a)
+          else betterMem(n, a)
         if b != a then same = false
         args .= push(b)
         j += 1
@@ -277,8 +295,79 @@ fn forward(n: !Known, i: MInsn, fixed: List<Bool>): Option<MInsn> =
   if u != 1 and off < 0 then
     let w = knownAt(n, off)
     if w >= 0 then n.vals[w] = -1
+    dropWide(!n, off)
   dropWritten(!n, x)
   Some(x)
+
+// A vector register with the same 16 bytes as the
+// scratch register `o`, or `o`.
+fn betterVec(n: Known, o: MOpnd): MOpnd =
+  let k = regNum(o)
+  if k < 0 or not isScratchNum(k) or n.wide[k] < 0 then return o
+  var h = 24
+  while h < 48
+    if n.wide[h] == n.wide[k] then return floating(h)
+    h += 1
+  o
+
+// Forgets the vectors of the frame that the word at
+// `off` is part of.
+fn dropWide(n: !Known, off: Int) =
+  for (k, o) in n.wideOffs.indexed
+    if o == off or o == off - 8 then n.wideVals[k] = -1
+
+// A move of 16 bytes.
+fn forwardVec(n: !Known, i: MInsn, fixed: List<Bool>): Option<MInsn> =
+  let to = regNum(i.args[0])
+  let from = regNum(i.args[1])
+  var v = -1
+  let off = frameWord(i.args[if to >= 0 then 1 else 0])
+  let known = off < -8 and not isFixed(fixed, off)
+    and not isFixed(fixed, off + 8)
+  var at = -1
+  for (k, o) in n.wideOffs.indexed
+    if o == off then at = k
+  if from >= 0 then v = n.wide[from]
+  else if known and at >= 0 then v = n.wideVals[at]
+  let fresh = v < 0
+  if fresh then
+    n.last += 1
+    v = n.last
+    if from >= 0 then n.wide[from] = v
+  if to >= 0 then
+    if n.wide[to] == v then return None
+    var src = if from >= 0 then betterVec(n, i.args[1])
+      else betterMem(n, i.args[1])
+    if from < 0 and not fresh then
+      var h = 47
+      while h >= 16
+        if n.wide[h] == v then src = floating(h)
+        h -= 1
+    n.val[to] = -1
+    n.wide[to] = v
+    if from < 0 and known and fresh then noteWide(!n, off, v)
+    let op = if regNum(src) >= 0 then Movdqa else Movdqu
+    return Some(MInsn(op, [i.args[0], src]))
+  let src = betterVec(n, i.args[1])
+  let dst = betterMem(n, i.args[0])
+  let any = frameAny(i.args[0])
+  if any < 0 then
+    if known and at >= 0 and n.wideVals[at] == v then return None
+    for o in [any, any + 8]
+      let w = knownAt(n, o)
+      if w >= 0 then n.vals[w] = -1
+      dropWide(!n, o)
+    if known then noteWide(!n, off, v)
+  Some(MInsn(Movdqu, [dst, src]))
+
+fn noteWide(n: !Known, off: Int, v: Int) =
+  for (k, o) in n.wideOffs.indexed
+    if o == off then
+      n.wideVals[k] = v
+      return
+  if n.wideOffs.size < 24 then
+    n.wideOffs .= push(off)
+    n.wideVals .= push(v)
 
 // The offset of the word of the frame that an
 // operand of any size is in, or 1.
@@ -296,7 +385,9 @@ fn dropWritten(n: !Known, i: MInsn) =
   while m != 0
     let b = trailingZeros(m)
     m = m & (m - 1)
-    n.val[if b < 16 then b else if b < 18 then b + 32 else b - 2] = -1
+    let k = if b < 16 then b else if b < 18 then b + 32 else b - 2
+    n.val[k] = -1
+    n.wide[k] = -1
 
 // A move of a word.
 fn forwardMove(n: !Known, i: MInsn, fixed: List<Bool>): Option<MInsn> =
@@ -330,6 +421,7 @@ fn forwardMove(n: !Known, i: MInsn, fixed: List<Bool>): Option<MInsn> =
       else src = betterMem(n, src)
     if v < 0 then v = newValue(!n)
     n.val[to] = -1
+    n.wide[to] = -1
     setValue(!n, to, v)
     return Some(MInsn(moveOp(i.args[0], src), [i.args[0], src]))
   let dst = betterMem(n, i.args[0])
@@ -338,6 +430,7 @@ fn forwardMove(n: !Known, i: MInsn, fixed: List<Bool>): Option<MInsn> =
     let w = knownAt(n, toWord)
     if v >= 0 and w >= 0 and n.vals[w] == v then return None
     setWord(!n, toWord, v)
+    dropWide(!n, toWord)
   Some(MInsn(moveOp(dst, src), [dst, src]))
 
 fn isFixed(fixed: List<Bool>, off: Int): Bool =
@@ -389,7 +482,8 @@ fn onlyWrites(i: MInsn): Bool =
     Cmp => return true
     Test => return true
     Ucomisd => return true
-    _ => false
+    Ptest => return true
+    _ => isPacked(i.op)
   ok and regNum(i.args[0]) >= 0
 
 // Whether every use an instruction makes of
@@ -411,8 +505,8 @@ fn canName(i: MInsn, k: Int, d: Int): Bool =
     Imul => if i.args.size == 1 then return false
     Push => return false
     Pop => return false
-    _ => if not onlyWrites(i) and i.op != Mov and i.op != Movq then
-      return false
+    _ => if not onlyWrites(i) and i.op != Mov and i.op != Movq
+      and i.op != Movdqu then return false
   if d >= 4 and d < 8 then
     for a in i.args
       match a
@@ -442,6 +536,41 @@ fn turns(op: Op): Bool =
     Imul => true
     Addsd => true
     Mulsd => true
+    Paddb => true
+    Paddw => true
+    Paddd => true
+    Paddq => true
+    Pmullw => true
+    Pmuludq => true
+    Pmaddwd => true
+    Pand => true
+    Por => true
+    Pxor => true
+    Pcmpeqb => true
+    Pcmpeqw => true
+    Pcmpeqd => true
+    Pminub => true
+    Pmaxub => true
+    Pminsw => true
+    Pmaxsw => true
+    Pcmpeqq => true
+    Pminsb => true
+    Pminsd => true
+    Pminuw => true
+    Pminud => true
+    Pmaxsb => true
+    Pmaxsd => true
+    Pmaxuw => true
+    Pmaxud => true
+    Pmulld => true
+    Paddsb => true
+    Paddsw => true
+    Paddusb => true
+    Paddusw => true
+    Addps => true
+    Addpd => true
+    Mulps => true
+    Mulpd => true
     _ => false
 
 // How far back a run is followed.
@@ -494,7 +623,8 @@ fn workIn(w: !BackWalk, i: Int, s: Int, d: Int, from: Int, into: List<Int>): Int
               if regNum(x.args[0]) != s or wr & db != 0 then return -1
               if turn >= 0 then
                 // `mov s, x` and `op s, d`: `op d, x`
-                if not isMove(x.op) or not whole(x.args[1]) then return -1
+                if not isMove(x.op) and not isVecMove(x.op)
+                    or not whole(x.args[1]) then return -1
                 if rd & db != 0 then return -1
                 return if turned(!w, i, j, turn, s, d, x.args[1]) then turn
                   else -1
@@ -549,6 +679,9 @@ fn turned(w: !BackWalk, i: Int, j: Int, t: Int, s: Int, d: Int, x: MOpnd): Bool 
     k += 1
   match w.items[t]
     MI(o, at) =>
+      // such an operation reads memory only at a
+      // multiple of 16
+      if inMem and isPacked(o.op) then return false
       let (rd, wr) = effects(o)
       w.gone[j] = true
       let y = MInsn(o.op, [o.args[0], x])
@@ -598,7 +731,8 @@ pub fn tidy(items0: List<MItem>, fixed: List<Bool>, gives: Int): List<MItem> =
       _ => ()
   var gone: List<Bool> = List.repeat(false, n)
   var labelPos: List<Int> = List.repeat(-1, top + 1)
-  var known = Known(List.repeat(-1, regCount), [], [], [], [])
+  var known = Known(List.repeat(-1, regCount), [], [], [], [],
+    List.repeat(-1, regCount), 0, [], [])
   var rd: List<Int> = List.repeat(0, n)
   var wr: List<Int> = List.repeat(0, n)
   var kind: List<Int> = List.repeat(0, n)
@@ -679,7 +813,8 @@ pub fn tidy(items0: List<MItem>, fixed: List<Bool>, gives: Int): List<MItem> =
         match w.items[i]
           MI(x, _) =>
             if w.wr[i] & live == 0 and onlyWrites(x) then w.gone[i] = true
-            else if isMove(x.op) and x.args.size == 2 and whole(x.args[0])
+            else if (isMove(x.op) or isVecMove(x.op)) and x.args.size == 2
+                and whole(x.args[0])
                 and whole(x.args[1]) then
               let d = regNum(x.args[0])
               let s = regNum(x.args[1])

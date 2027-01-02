@@ -38,8 +38,9 @@ pub fn kindOfTy(db: Db, t: Ty, varsPlain: Bool,
     YNamed(ref, args, arrow, row) =>
       let d = db.entries[ref]
       var k = if d.kind < 0 then 0 else d.kind
-      // an address is plain, whatever is there
-      if isPtrEntry(d) then return k
+      // an address is plain, whatever is there, and so
+      // is a channel, whatever it carries
+      if isPtrEntry(d) or isChannelEntry(d) then return k
       let vars = d.tvars.filter(v => not v.rest and not v.isConst)
       for (i, a) in typeArgsOf(d, args).indexed
         if i < vars.size and vars[i].unique then
@@ -64,6 +65,11 @@ pub fn kindOfTy(db: Db, t: Ty, varsPlain: Bool,
 
 fn isPtrEntry(e: Entry): Bool = e.module == 0 and e.name == "Ptr"
 
+/// Whether an entry is `Channel` of std/sync: a
+/// handle that many may hold, whose items are in
+/// the channel and not in the handle.
+pub fn isChannelEntry(e: Entry): Bool = e.builtin and e.name == "Channel"
+
 /// Whether a type is pinned: a type marked
 /// `@pinned`, one that holds a pinned type,
 /// or a type variable of `pvars`, those
@@ -72,7 +78,8 @@ pub fn pinnedTy(db: Db, t: Ty, pvars: List<Str>): Bool =
   match t
     YNamed(ref, args, arrow, row) =>
       if db.entries[ref].pinned then return true
-      if isPtrEntry(db.entries[ref]) then return false
+      if isPtrEntry(db.entries[ref]) or isChannelEntry(db.entries[ref]) then
+        return false
       let vars = db.entries[ref].tvars.filter(v => not v.rest
         and not v.isConst)
       for (i, a) in typeArgsOf(db.entries[ref], args).indexed
@@ -86,6 +93,91 @@ pub fn pinnedTy(db: Db, t: Ty, pvars: List<Str>): Bool =
     YBy(i, _) => pinnedTy(db, i, pvars)
     _ => false
 
+/// Whether a value of a type must be finished: its
+/// type is marked `@finish`, or it is a collection, a
+/// tuple or another type that has such a value as its
+/// argument. A type variable of `pvars` may stand for
+/// one.
+pub fn finishTy(db: Db, t: Ty, pvars: List<Str>): Bool =
+  match t
+    YNamed(ref, args, arrow, row) =>
+      let d = db.entries[ref]
+      if d.annots.has("finish") then return true
+      if isPtrEntry(d) or isChannelEntry(d) then return false
+      let vars = d.tvars.filter(v => not v.rest and not v.isConst)
+      for (i, a) in typeArgsOf(d, args).indexed
+        if i < vars.size and vars[i].unique and finishTy(db, a, pvars) then
+          return true
+      (d.what == WAlias or d.what == WRefine) and d.kind == 2
+        and finishTy(db, d.target, [])
+    YVar(name, unique) => pvars.has(name)
+    YTuple(items) => items.any(x => finishTy(db, x, pvars))
+    YBy(i, _) => finishTy(db, i, pvars)
+    _ => false
+
+/// What the `close` of a value of the type `t` needs: of a
+/// resource, its operation `close`, and of a value that
+/// holds resources, the `close` of each. `seen` are the
+/// types around it.
+pub fn closeNeeds(db: Db, t: Ty, seen: List<Ty>): List<Ty> =
+  match expand(db, stripMarks(t))
+    YTuple(items) => items.flatMap(x => closeNeeds(db, x, seen)).toList()
+    YBy(i, _) => closeNeeds(db, i, seen)
+    YNamed(ref, args, arrow, row) =>
+      let own = YNamed(ref, args, arrow, row)
+      let e = db.entries[ref]
+      // a type that holds itself adds nothing
+      if kindOfTy(db, own, false) != 2 or seen.size > 20
+          or seen.any(s => tyEq(db, s, own)) then return []
+      let under = seen.push(own)
+      if e.what == WCodata then
+        return e.kids.flatMap(k => closeRow(db, e, k, args, row)).toList()
+      if e.kids.isEmpty then
+        return args.flatMap(x => closeNeeds(db, x, seen)).toList()
+      uFieldTys(db, own).flatMap(f => closeNeeds(db, f.1, under)).toList()
+    _ => []
+
+// What the operation `k` of a resource needs, if it is
+// its `close`.
+fn closeRow(db: Db, e: Entry, k: Int, args: List<Ty>, row: YRow): List<Ty> =
+  let op = db.entries[k]
+  if op.name != "close" then return []
+  let needs = op.row.needs.map(n => subst(n, varNames(e), args)).toList()
+  let rests = op.row.rests + op.row.needRests
+  let more = if e.tvars.any(v => v.rest and rests.has(v.name)) then row.needs
+    else []
+  effectsOf(db, needs + more)
+
+/// The entry of the type marked `@finish` that a type
+/// holds, or -1 when that is a type variable.
+pub fn finishRoot(db: Db, t: Ty): Int =
+  match t
+    YNamed(ref, args, arrow, row) =>
+      let d = db.entries[ref]
+      if d.annots.has("finish") then return ref
+      for a in typeArgsOf(d, args)
+        if finishTy(db, a, []) then return finishRoot(db, a)
+      if d.what == WAlias or d.what == WRefine then finishRoot(db, d.target)
+      else -1
+    YTuple(items) =>
+      for x in items
+        if finishTy(db, x, []) then return finishRoot(db, x)
+      -1
+    YBy(i, _) => finishRoot(db, i)
+    _ => -1
+
+/// The public functions that finish a value of the
+/// type of entry `ref`: those of its module that take
+/// one over. As a text for a message, or "".
+pub fn finishers(db: Db, ref: Int): Str =
+  var names: List<Str> = []
+  for e in db.entries
+    if e.what == WFn and e.isPub and e.module == db.entries[ref].module
+        and e.params.any(p => p.ty is YNamed(r, _, _, _) and r == ref) then
+      let n = q(e.name)
+      if not names.has(n) then names .= push(n)
+  names.join(" or ")
+
 /// Whether a value of a type may hold a kept
 /// continuation that runs only once: a `Resume`
 /// (entry `rr`) of effects with no `@multishot`
@@ -95,6 +187,7 @@ pub fn holdsKept(db: Db, rr: Int, t: Ty, seen: List<Int>): Bool =
   match t
     YNamed(ref, args, arrow, row) =>
       if ref == rr then return runsOnce(db, row)
+      if isChannelEntry(db.entries[ref]) then return false
       if args.any(a => holdsKept(db, rr, a, seen)) then return true
       if seen.has(ref) then return false
       let d = db.entries[ref]
@@ -119,7 +212,8 @@ pub fn holdsArray(db: Db, t: Ty, seen: List<Int>): Bool =
       if d.what != WData then return false
       if d.name == "Array" and d.module == 0 then return true
       // what a cell holds is shared by its rule
-      if d.name == "Shared" and d.module == 0 then return false
+      if d.name == "Shared" and d.module == 0 or isChannelEntry(d) then
+        return false
       if args.any(a => holdsArray(db, a, seen)) then return true
       if seen.has(ref) then return false
       d.kids.any(c => db.entries[c].fields.any(f =>
@@ -200,6 +294,8 @@ fn kindStep(db: Db, e: Entry): Int =
   var k = declaredKind(e)
   match e.what
     WData =>
+      // a view has one holder, which is lent to others
+      if e.view and k < 1 then k = 1
       if not e.mods.has("resource") then
         for c in e.kids
           for f in db.entries[c].fields

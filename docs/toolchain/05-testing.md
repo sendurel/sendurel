@@ -213,6 +213,7 @@ with Invoices = seeded()
 - The tests of a program run one after another.
 - A fixture that opens something gives a provider that owns it, and the test closes it. The next section has the rules.
 - Tests should not depend on each other. An ordered scenario is one test with `step("name") { }` blocks.
+- Under a test that ended in a `bug`, the report says where: `in the step "pay"`, the innermost one; `in the setup of its fixtures`; or `in the cleanup`, past the last line of a test with fixtures.
 
 ### A fixture that closes what it opens
 
@@ -260,6 +261,8 @@ fn prices(): Prices =
 
 ## Which tests run
 
+`sndl test` writes the line of each block as the block ends, into a file or a pipe too. So the results before a test that hangs are there.
+
 ```
 sndl test --name invoice
 sndl test --tag slow
@@ -270,7 +273,16 @@ sndl test --timeout 60
 - `--name` runs the tests with that text in their name.
 - `--tag slow` runs the tests marked with the tag, and `--tag -slow` those that are not. It takes the text in `Tag("slow")`. A test that runs fits each `--tag` and the `--name`.
 - A test that is left out is still checked. It has no line in the report and counts in no total. When no test is left at all, the run fails.
-- `--timeout` gives each test a limit in seconds, and none is the default. A test with `@cases` has it for all its cases together. The test that passes the limit fails, with its name, and the run ends there: no code can be stopped from outside, so what the test holds is not closed.
+- `--timeout` gives each test a limit in seconds, and none is the default. A test with `@cases` has it for all its cases together. The test that passes the limit fails, with its name, and the run goes on with the tests after it. No code can be stopped from outside, so the runner ends and is started again: what the test held is not closed by its `close`, and a fixture kept for a module or a run is made again.
+
+A test can have a limit of its own, with `@timeLimit` of `std/test`. It names the unit, and the number is written out: a bare `@timeLimit(5)` is refused. It wins over `--timeout`.
+
+```
+import std/test { timeLimit }
+
+@timeLimit(seconds: 5)
+test "answers in time" { ... }
+```
 
 ## Control
 
@@ -357,11 +369,18 @@ test "reverse twice is identity" {
 - `std/test` has a given for the plain types of core, and for tuples of up to four parts, `Option`, `Result`, `List`, `Set` and `Map` of types that have one. A data type gets one with `derives Arbitrary`, or has one written by hand.
 - A test tries 100 values, small ones first. `--values <n>` sets another number.
 - The values are the same in every run. `--seed <n>` picks others.
+- When a run with another seed than 0 fails on a value, `sndl test` keeps the seed under `out/` and the next run takes it again, until a whole run passes. `--seed` wins over it.
 - A failure says which value failed, the seed, and the message of the smallest failing case found.
 - `forAll(values: 1000) { ... }` runs a block on a number of values of its own.
 
 ```
 sndl test --values 1000 --seed 7
+```
+
+`arbitraryWhere<T>(rule)` gives only values that a rule of the test takes. When it takes none of 50, the case is given up.
+
+```
+let n = arbitraryWhere<Int>(n => n > 0)
 ```
 
 A generator is made of draws. `draw(n)` of the effect `Draws` gives a whole number from 0 to `n - 1`, and `arbitrary` of another type gives a value to build on. The runner shrinks a case by making its draws fewer and smaller, so a generator needs no code for it. It gives its simplest value for draws of 0.
@@ -396,7 +415,7 @@ fail       law irreflexive of Ord<Rank>
 - The runner tries a law as it tries a property test, and a failure shows the values: `false for a = Rank(0, "")`.
 - `sndl test` on a package tries all its givens. On one file it tries the givens of that file.
 - The values of a data type are made from its fields, and it needs no `derives Arbitrary` for its laws. A refinement gets the values of its base type that fit.
-- An opaque type may keep a rule that its fields do not show, so its values are not made from them. Its laws are tried once it has a given of `Arbitrary`.
+- An opaque type may keep a rule that its fields do not show, so its values are not made from them. Its laws are tried once it has a given of `Arbitrary`. When a law fails on values made from the fields of a public type, the message says so and names this remedy.
 - That given stands in the module of the type. A `.test.sndl` file is the place for it, since no other package reads that file and no program holds it.
 - A given with type variables is tried with `Int` for each of them.
 - The law `associative` of `Monoid` speaks of sums that fit. Values whose sum overflows are given up, and others are made. In any other law an overflow is a failure.

@@ -623,14 +623,20 @@ X
 run test --timeout 1 tests/b.sndl
 expect "a test that never ends" \
 "pass       before
-fail       never ends: it ran longer than 1 s, and the run ends here
+fail       never ends: it ran longer than 1 s
+pass       after
+tests: 3 blocks, 2 passed, 1 failed, 0 not built, \
+0 skipped, 0 failed as expected
 exit 1" "$(ran)"
 sed -i -e 's/^    n = if.*/    sleep(1.hours)/' -e '/^  var n/d' \
   -e '1i import std/time { sleep }' tests/b.sndl
 run test --timeout 1 tests/b.sndl
 expect "and one that sleeps" \
 "pass       before
-fail       never ends: it ran longer than 1 s, and the run ends here
+fail       never ends: it ran longer than 1 s
+pass       after
+tests: 3 blocks, 2 passed, 1 failed, 0 not built, \
+0 skipped, 0 failed as expected
 exit 1" "$(ran)"
 cat > tests/b.sndl <<'X'
 import std/test { cases }
@@ -662,6 +668,186 @@ fail       a case (5, 2): exit odd(5)
 tests: 5 blocks, 1 passed, 4 failed, 0 not built, \
 0 skipped, 0 failed as expected
 exit 1" "$(ran)"
+
+# a mistake in a declaration of a dependency is the
+# message, not what follows from it
+mkdir -p $D/geo/src/geo $D/user/tests
+cat > $D/geo/package.toml <<'X'
+[package]
+name    = "acme/geo"
+version = "0.1.0"
+license = "Apache-2.0"
+kind    = "library"
+exports = ["geo"]
+X
+cat > $D/geo/src/geo/geo.sndl <<'X'
+pub data P = (n: Strin)
+
+pub fn make(): P = P(1)
+X
+cat > $D/user/package.toml <<'X'
+[package]
+name    = "acme/user"
+version = "0.1.0"
+license = "Apache-2.0"
+kind    = "library"
+
+[dependencies]
+"acme/geo" = { path = "../geo" }
+X
+cat > $D/user/tests/a.sndl <<'X'
+import acme/geo
+
+test "the field" {
+  assert geo.make().n == 1
+}
+X
+cd $D/user || exit 1
+run test
+expect "the message of a dependency" \
+"../geo/src/geo/geo.sndl:1:18: in the package \`acme/geo\`: no type \
+\`Strin\` is known here: it is not declared in the module, imported, or \
+in core [R02]
+exit 1" "$(grep 'R02' $D/log; echo "exit $code")"
+# a law that fails on made values says where they
+# come from
+mkdir -p $D/law
+cat > $D/law/law.sndl <<'X'
+pub data P = (n: Int)
+
+given Eq<P> =
+  .eq(a, b) => a.n < b.n
+X
+cd $D/law || exit 1
+run test law.sndl
+grep -q 'these values are made from the fields of `P`' $D/log
+expect "a broken law names opaque" 0 $?
+# the report names the part of a test that failed
+mkdir -p $D/parts
+cat > $D/parts/parts.sndl <<'X'
+import std/test { step, fixture, uses }
+
+effect Db =
+  .get(): Int
+
+@fixture
+fn broken(): Db =
+  if 1 > 0 then bug("no database")
+  .get() => 1
+
+test "steps" {
+  step("add") { assert 1 == 1 }
+  step("pay {1 + 1}") {
+    step("card") { assert 1 == 1 }
+    assert 1 == 2
+  }
+}
+
+test "after a step" {
+  step("add") { assert 1 == 1 }
+  assert 1 == 2
+}
+
+@uses(broken)
+test "setup" { assert get() == 1 }
+X
+cd $D/parts || exit 1
+run test parts.sndl
+expect "the part that failed" \
+'  in the step "pay 2"
+  in the setup of its fixtures' "$(grep '^  in ' $D/log)"
+# a test with a limit of its own
+mkdir -p $D/own
+cat > $D/own/own.sndl <<'X'
+import std/test { timeLimit }
+
+@timeLimit(seconds: 1)
+test "loops" {
+  var n = 0
+  while true
+    n = if n > 5 then 0 else n + 1
+}
+
+test "after" { assert true }
+X
+cd $D/own || exit 1
+run test own.sndl
+expect "a limit that a test sets itself" \
+"fail       loops: it ran longer than 1 s
+pass       after
+tests: 2 blocks, 1 passed, 1 failed, 0 not built, \
+0 skipped, 0 failed as expected
+exit 1" "$(cat $D/log; echo "exit $code")"
+sed -i 's/seconds: 1/1/' own.sndl
+run test own.sndl
+grep -q 'is written `@timeLimit(seconds: 5)`' $D/log
+expect "a bare number is refused" "0 1" "$? $code"
+# a seed whose values failed is tried again
+mkdir -p $D/seed
+cat > $D/seed/seed.sndl <<'X'
+import std/test { Arbitrary }
+
+test "all small" {
+  let n = arbitrary<Int>()
+  assert n < 5 and n > -5
+}
+X
+cd $D/seed || exit 1
+run test --seed 7 seed.sndl
+run test seed.sndl
+grep -q 'trying the seed 7 again' $D/log && grep -q ', seed 7: ' $D/log
+expect "the failing seed is kept" 0 $?
+printf 'test "all small" { assert true }\n' > seed.sndl
+run test seed.sndl
+run test seed.sndl
+grep -q 'trying the seed' $D/log
+expect "and forgotten once the run passes" 1 $?
+# an error in a module of the package that only a
+# test file imports stops the run, as a build does
+mkdir -p $D/seen/src/seen/part $D/seen/tests
+cd $D/seen || exit 1
+printf '[package]\nname = "me/seen"\nversion = "0.1.0"\nkind = "app"\n' > package.toml
+printf 'fn main() = print(1)\n' > src/seen/main.sndl
+printf 'pub fn first(): Int = 1\npub fn wrong(): Int = "text"\n' \
+  > src/seen/part/part.sndl
+printf 'import seen.part as part\n\ntest "first" { assert part.first() == 1 }\n' \
+  > tests/part.sndl
+run test
+grep -q 'part.sndl:2:23: expected `Int`, found `Str`' $D/log
+expect "an error beside the tests is shown" "0 1" "$? $code"
+expect "and no block runs" 0 "$(grep -c '^tests: ' $D/log)"
+# the line by which a runner asks to be started
+# again is not one a test can print, and what one
+# run hands on does not reach a run inside it
+mkdir -p $D/mark
+cat > $D/mark/mark.sndl <<'X'
+test "one" { assert 1 == 2 }
+test "prints a mark" {
+  print("sndl-resume: 0 0 0 0 0 0 0")
+}
+X
+cd $D/mark || exit 1
+SNDL_TEST_RESUME="1 0 0 0 0 0 0" run test mark.sndl
+grep -q '^tests: 2 blocks, 1 passed, 1 failed' $D/log
+expect "a printed mark restarts nothing" "0 1" "$? $code"
+# the text of a failed assert ends with its
+# condition, also when a `"""` text is in it
+mkdir -p $D/long
+cat > $D/long/long.sndl <<'X'
+test "a long text" {
+  let s = "x"
+  assert s.startsWith("""
+    one (
+    """)
+  print("after")
+}
+X
+cd $D/long || exit 1
+run test long.sndl
+grep -c 'print\|after' $D/log > $D/n
+expect "a failed assert ends where its condition does" 0 "$(cat $D/n)"
+grep -q 'assert failed: s.startsWith(""" one ( """)' $D/log
+expect "and has the lines of its text" 0 $?
 cd /
 rm -rf $D
 exit $bad

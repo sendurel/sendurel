@@ -44,6 +44,13 @@ pub fn isUpper(n: Str): Bool =
   let c = n.bytes[0].toInt
   c >= 65 and c <= 90
 
+/// Whether a call is one of `notImplemented` of
+/// core.
+pub fn isUnwritten(bx: BX, c: CExpr): Bool =
+  if c.ref < 0 or not (c.kind is KCall(None, _, _)) then return false
+  let e = bx.db.entries[c.ref]
+  e.module == 0 and e.name == "notImplemented"
+
 /// Whether an expression is a lambda, a
 /// block in braces, a dot function or a key
 /// path.
@@ -147,8 +154,12 @@ pub fn resolveTy(bx: BX, ev: !Env, t: Type, ofC: Bool = false): Ty =
   var db = bx.db
   db.diags = []
   db.inCFn = ofC
+  db.simdTypes = []
   let from = db.byUses.size
   let r = ty(!db, RC(ev.fi, ev.tvs), t)
+  for (_, at, v) in db.simdTypes
+    let why = simdMisfit(db, v)
+    if why != "" then bmsg(!ev, at, "B160", why)
   for d in db.diags
     ev.msgs .= push(d)
   // R26 at once: the tables are built
@@ -344,6 +355,10 @@ fn firstAt(bx: BX, ev: !Env, cargs: List<CArg>, k: Int)
       if items.isEmpty then
         return (Some(YNamed(bx.mapRef, [YHole, YHole], -1, emptyRow())),
           cargs)
+    // `&[]`: a lent list of what the parameter says
+    EUnary(op, x) =>
+      if op == "&" and x.kind is EList([]) then
+        return (Some(listOf(bx, YHole)), cargs)
     _ => ()
   let c = if opFirstB(bx, !ev, a.e) is Some(o) then o
     else exprB(bx, !ev, a.e, Found)
@@ -419,14 +434,15 @@ fn namedParts(bx: BX, ev: Env, t: Ty): Option<(Int, List<Ty>, YRow)> =
 /// The steps of a call after its function is
 /// found. Gives the node, whose `ref` is the
 /// function.
-pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
+pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst0: Inst,
                cargs: List<CArg>, targs: List<Ty>, want: Want,
                r: Range, at: Int): CExpr =
   // the mark of a call on a provider value is this
   // call's, not one of the calls in its arguments
   let onValue = ev.xr.onValue
   ev.xr.onValue = false
-  yieldsOfCall(bx, !ev, sig, inst)
+  yieldsOfCall(bx, !ev, sig, inst0)
+  let inst = yieldLends(bx, !ev, sig, inst0, cargs, at)
   copyOneShot(bx, !ev, sig, cargs)
   let pends = ev.pend.size
   let said = ev.msgs.size
@@ -450,7 +466,7 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
         let isConst = i < vs.size and vs[i].isConst
         let _ = unifyArgB(bx, !ev, s, if isConst
           then typeAsCase(bx.db, targs[i]) else targs[i])
-  let ps = inst.params
+  let ps = inst.params.map(p => p with (ty: openAlias(bx.db, p.ty)))
   var target: List<Int> = []
   var taken: List<Bool> = []
   for p in ps
@@ -591,12 +607,22 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
       // is taken from, with no mark
       if not a.written and storeSlice(ev, pt) then
         if headOfTy(ev, pt) is YSlice(pi, _) then pw = YSlice(pi, false)
-        if storable(bx, ev, c) then
+        if storesList(bx, ev, c) then
+          nodes = nodes with [i: Some(listStore(bx, !ev, a.e, c, a.at))]
+        else if storable(bx, ev, c) then
           if not rootIsSlice(ev, a.e) then uChange(!ev, a.e, mark: true)
         else
           bmsg(!ev, a.at, "B61", "{q(sig.name)} stores through the slice "
             + "before the dot, and this one only reads")
-      fitTo(bx, !ev, c.ty, pw, a.at)
+      // `!xs` of a list, read before the function was found
+      var ct = c.ty
+      if a.written and storeSlice(ev, pt) then
+        if (c.kind, a.e.kind) is (KOp("!", [x]), EUnary(_, e)) then
+          if storesList(bx, ev, x) then
+            let s = listStore(bx, !ev, e, x, a.at, noted: true)
+            nodes = nodes with [i: Some(s)]
+            ct = s.ty
+      fitTo(bx, !ev, ct, pw, a.at)
       if ownedOf(bx, ev, pw) is Some(_) then
         nodes = nodes with [i: Some(ownPlain(bx, ev, c, pw))]
     else
@@ -617,6 +643,9 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
     // a lend or a move into the call
     if readsOnly(bx, ev, sig, ps[k].ty) then uKeep(!ev, a.e, 1)
     else uArg(!ev, ps[k].ty, a.e, sig.name)
+    let reads = isBorrowTy(ps[k].ty) or readsOnly(bx, ev, sig, ps[k].ty)
+    if reads and nodes[i] is Some(c) then
+      uOnlyLent(bx, !ev, c)
     uEs .= push(a.e)
     uPts .= push(ps[k].ty)
     // what an in-out parameter stores comes back
@@ -644,7 +673,7 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
       cEs .= push(a.e)
       cPts .= push(ps[target[i]].ty)
       cNodes .= push(nodes[i])
-  uCall(!ev, cEs, cPts, sig.name, r,
+  uCall(bx, !ev, cEs, cPts, sig.name, r,
     mark: if sig.entry >= 0 and bx.db.entries[sig.entry].annots.has("builtin")
       then "builtin" else "", cs: cNodes)
   if want is Checked(w) then
@@ -653,7 +682,7 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
     let later = headOfTy(ev, w) is YVar(_, _) and (holdsRest(inst.result)
       or sig.kind == 3 and restOf(bx, inst.result))
     if not later then
-      let _ = tryUnify(bx, !ev, inst.result, w)
+      let _ = tryUnify(bx, !ev, inst.result, lentWant(bx, ev, inst.result, w))
   settleVals(bx, !ev, pends, at, false)
   var done: List<Bool> = []
   var early: List<CGiven> = []
@@ -692,10 +721,12 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
     ev.xr.lastLam = -1
     // the lambda knows whose argument it is
     ev.ur.callee = sig.name
+    ev.ur.task = sig.entry >= 0 and startsTask(bx.db.entries[sig.entry])
     let cmark = ev.capExits.size
     nodes = nodes with [i: Some(exprB(bx, !ev, a.e, Checked(zonk(ev,
       pt))))]
     ev.ur.callee = ""
+    ev.ur.task = false
     if sig.kind == 2 then blockStays(bx, !ev, sig, k, nodes[i])
     // what the argument can leave by: a lambda's
     // exits, or a function's
@@ -737,6 +768,7 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
   settleVals(bx, !ev, pends, at, true)
   // an unmarked type variable takes a plain type
   uPlainVars(bx, !ev, sig, inst, at)
+  simdCall(bx, !ev, sig, inst, at)
   checkVals(bx, !ev, sig, inst, at)
   // a size left open by an argument that was
   // refused says nothing more
@@ -866,6 +898,20 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
   if not (needRow.exits.isEmpty and nNeeds.isEmpty) then
     xUse(!ev, XUse(5, 0, at, -1, exits: needRow.exits, needs: nNeeds,
       name: "given"))
+  // `c.pass()` makes the call again, so it needs the
+  // effect of `c`. The checker's own line for a
+  // clause `call` passes only to a clause of the
+  // same `handle`.
+  if sig.entry >= 0 and sig.name == "pass"
+      and bx.db.entries[sig.entry].module == 0 then
+    var own = false
+    if not nodes.isEmpty and nodes[0] is Some(first) then
+      match first.kind
+        KLocal(n) => own = n == "$call"
+        _ => ()
+    let again = effectsOf(bx.db, inst.needs.map(n => zonk(ev, n)))
+    if not own and not again.isEmpty then
+      xUse(!ev, XUse(5, 0, at, -1, needs: again, name: "pass"))
   let carry = xCarried(bx, sig, xargs)
   ev.xr.carry = -1
   if carry is Some(xa) then
@@ -884,7 +930,7 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
         args .= push(CExpr(c.range, c.ty, KForm("..", [c], [])))
       else args .= push(c)
       if target[i] >= 0 and target[i] < ps.size then
-        let why = condWhy(bx.db, ps[target[i]], c)
+        let why = condWhy(bx.db, inst.params[target[i]], c)
         if why != "" then bmsg(!ev, c.range.start, "B52", why)
       places .= push(target[i])
   // the exits of the call, for core: the callee's,
@@ -911,9 +957,63 @@ pub fn callSig(bx: BX, ev: !Env, sig: Sig, inst: Inst,
       result = YNamed(ref, targs2, arrow, row)
   // the message of the need says it all
   if refused then result = YHole
+  // the condition of a parameter that the call
+  // checks, as that of an operation
+  if not reported and sig.entry >= 0 and checkedAtCall(
+      bx.db.entries[sig.entry]) then
+    for (i, p) in inst.params.indexed
+      if not taken[i] then continue
+      dgivens = dgivens + condGivens(bx, !ev, i, p.ty, at)
+  // a borrow of what the call is lent
+  let given = headOfTy(ev, result)
+  if isNever(bx, ev, given) and not (ev.result is YUnit) then
+    ev.ur.nevers .= push(r.start)
+  if given is YBorrow(_) or given is YSlice(_, _) then
+    result = plainLent(bx, ev, zonk(ev, given))
+    let h = headOfTy(ev, result)
+    if h is YBorrow(_) or h is YSlice(_, _) then
+      uGives(bx, !ev, given, cEs, cPts, sig.name + "(..)", r)
   CExpr(r, result, KCall(None, args, places), ref: sig.entry,
     tys: inst.slots, givens: givens.take(own), defaults: dgivens,
     exits: YRow(callExits, [], rests))
+
+/// Whether the parameters of an entry are checked
+/// against their conditions at its call: those of an
+/// operation, whose provider may be anybody's, and of
+/// a function the compiler supplies. Any other
+/// function checks them where it starts.
+pub fn checkedAtCall(e: Entry): Bool =
+  match e.what
+    WOp => true
+    WMember => true
+    WFn => e.builtin or e.annots.has("builtin")
+    WTypeFn => e.builtin or e.annots.has("builtin")
+    _ => false
+
+/// What the condition of the alias `t` needs, for
+/// parameter `param`: a given for each of its needs,
+/// and its types, with those that a `_` leaves open.
+/// Empty when `t` is no alias with a condition that
+/// needs something.
+pub fn condGivens(bx: BX, ev: !Env, param: Int, t: Ty, at: Int)
+    : List<CDefault> =
+  let ref = condAliasOf(bx.db, t)
+  if ref < 0 then return []
+  let e = bx.db.entries[ref]
+  if e.row.needs.isEmpty then return []
+  var tys: List<Ty> = match t
+    YNamed(_, ts, _, _) => ts
+    _ => []
+  for v in e.tvars.drop(tys.size)
+    tys .= push(newSlot(!ev, at, v.name))
+  var gs: List<CGiven> = []
+  for n in e.row.needs
+    let goal = subst(n, varNames(e), tys)
+    var g = solveGoal(bx, !ev, goal, at, false, 0)
+    if g.given >= 0 then takeAfter(bx, !ev, goal, g.given, g.tys)
+    if not answeredAll(g) then g = solveGoal(bx, !ev, goal, at, true, 0)
+    gs .= push(g)
+  [CDefault(param, gs, tys: tys)]
 
 // An argument after the parameters of a function
 // of C with `...`: a number, a `Ptr`, or a `Str`
@@ -1263,7 +1363,7 @@ pub fn callValue(bx: BX, ev: !Env, callee: CExpr, cargs: List<CArg>,
           uArg(!ev, p, a.e, "the function value")
         else if a.pre is None then args .= push(exprB(bx, !ev, a.e, Found))
       uLentTwice(bx, !ev, uEs, uPs, "the function value")
-      uCall(!ev, uEs, uPs, "the function value", r, by: local)
+      uCall(bx, !ev, uEs, uPs, "the function value", r, by: local)
       ev.lastNeeds = row.needs
       if local is Some(l) then ev.lastNeeds = row.needs + l.needs
       yieldsOfNeeds(bx, !ev, row.needs)
@@ -1313,7 +1413,7 @@ fn callNamed(bx: BX, ev: !Env, r: Range, name: Str, nameAt: Int,
   let id = findFn(bx, !ev, name, first, nameAt)
   if id < 0 then
     return node(r, YHole, KCall(None, skipArgs(bx, !ev, cargs), []))
-  let sig = sigOf(bx, id)
+  let sig = sigOf(bx, withHandOver(bx, id, cargs.size))
   let inst = instSig(bx, !ev, sig, nameAt)
   let c = callSig(bx, !ev, sig, inst, cargs, targs, want, r, nameAt)
   c with (ty: fitW(bx, !ev, c.ty, want, r.start))
@@ -1678,6 +1778,9 @@ fn resumeAsFn(bx: BX, ev: Env, rt: Ty, want: Want): Option<Ty> =
 
 /// A type the file sees by name, or -1.
 pub fn typeNamed(bx: BX, ev: Env, name: Str): Int =
+  // a type that the checker itself names
+  let hidden = entryNamed(name, "$e")
+  if hidden >= 0 then return hidden
   let own = (bx.db.types.get(ev.mod) orelse [:]).get(name) orelse []
   if not own.isEmpty then return own[0]
   let sc = bx.db.scopes.get(ev.fi) orelse FileScope([:], [:], [:], [:],
@@ -1785,9 +1888,10 @@ pub fn fnAsValue(bx: BX, ev: !Env, r: Range, id: Int, want: Want)
     : CExpr =
   let sig = sigOf(bx, id)
   let fe = bx.db.entries[id]
-  if fe.what == WExtern and not fe.hasBody
+  if fe.what == WExtern
       and bx.db.mods[ev.mod].pkg != "sndl/runtime" then
-    bmsg(!ev, r.start, "B47", "{q(fe.name)} is a function of C, and is no "
+    let kind = if fe.hasBody then "written in assembly" else "a function of C"
+    bmsg(!ev, r.start, "B47", "{q(fe.name)} is {kind}, and is no "
       + "value: write a function that calls it, as "
       + "`x => unsafe {fe.name}(x)`")
     return holeNode(r)
@@ -2110,6 +2214,30 @@ fn yieldsOfCall(bx: BX, ev: !Env, sig: Sig, inst: Inst) =
       if not bx.noYields.has(sig.entry) and not (t is YHole) then
         let _ = tryUnify(bx, !ev, top, t)
 
+// `yield(c)` where a `Yield<&Counter>` is needed: its
+// parameter is lent the item. Where nothing says the
+// type yet, a written `yield(&c)` does.
+fn yieldLends(bx: BX, ev: !Env, sig: Sig, inst: Inst, cargs: List<CArg>,
+              at: Int): Inst =
+  if sig.kind != 2 or sig.name != "yield" or inst.slots.isEmpty
+      or inst.params.size != 1 or sig.entry < 0 then
+    return inst
+  let y = bx.ifaces.get("Yield") orelse -1
+  if bx.db.entries[sig.entry].parent != y then return inst
+  let lent = (t: Ty) => inst with (params: [inst.params[0] with (
+    ty: YBorrow(t))])
+  let want = headOfTy(ev, if ev.yields.isEmpty then ev.yieldNeed
+    else ev.yields[ev.yields.size - 1])
+  if want is YBorrow(t) then
+    let _ = tryUnify(bx, !ev, inst.slots[0], want)
+    return lent(t)
+  let open = want is YHole or want is YVar(_, _) and hasFreeSlot(ev, want)
+  if not open or cargs.size != 1 then return inst
+  if not (cargs[0].e.kind is EUnary("&", _)) then return inst
+  let t = newSlot(!ev, at, "the item that is yielded")
+  let _ = tryUnify(bx, !ev, inst.slots[0], YBorrow(t))
+  lent(t)
+
 // Whether a type expected leaves something open.
 fn wantsOpen(ev: Env, want: Want): Bool =
   match want
@@ -2206,7 +2334,8 @@ fn isLetEntry(bx: BX, id: Int): Bool =
   id >= 0 and bx.db.entries[id].what == WValue
 
 // Whether module `m` has a public value `name`.
-fn isLetOf(bx: BX, m: Int, name: Str): Bool =
+fn isLetOf(bx: BX, there: Int, written: Str): Bool =
+  let (m, name) = passedFrom(bx.db, there, written)
   for id in (bx.db.names.get(m) orelse [:]).get(name) orelse []
     if isLetEntry(bx, id) and bx.db.entries[id].isPub then return true
   false

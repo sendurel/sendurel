@@ -1,0 +1,270 @@
+// compiler/x64/src/x64/parse.sndl
+// Reading instructions from text, in the
+// Intel syntax that `insnText` writes. The
+// table of forms says which operands a name
+// takes, so a form that the encoder has can be
+// written.
+
+import sndl/asmtext
+import sndl/asmtext { Stmt, Tok }
+
+// An operand as read: a whole one, or memory
+// with the bytes its text names, or 0 for none.
+data Read =
+  | RArg(a: Operand)
+  | RMem(m: Mem, bytes: Int)
+  | RSym(sym: Str, addend: Int, bytes: Int)
+
+// The words of the text: each name with its
+// operations, and each register.
+data Words = (ops: Map<Str, List<Op>>, regs: Map<Str, Operand>)
+
+// The other names of a condition.
+fn condAliases(): List<(Str, Str)> =
+  [("z", "e"), ("nz", "ne"), ("c", "b"), ("nae", "b"),
+    ("nc", "ae"), ("nb", "ae"), ("na", "be"), ("nbe", "a"),
+    ("pe", "p"), ("po", "np"), ("nge", "l"), ("nl", "ge"),
+    ("ng", "le"), ("nle", "g")]
+
+fn words(): Words =
+  var ops: Map<Str, List<Op>> = [:]
+  for op in allOps()
+    // a load that another thread may write to is
+    // a `mov` here
+    if op == LoadAcq then continue
+    let n = mnemonic(op)
+    ops = ops with [n: (ops.get(n) orelse []) + [op]]
+  for (other, name) in condAliases()
+    for head in ["j", "set", "cmov"]
+      ops = ops with [head + other: ops.get(head + name) orelse []]
+  ops = ops with ["sal": [Shl]]
+  ops = ops with ["movabs": [Mov]]
+  var regs: Map<Str, Operand> = [:]
+  for n in 0..16
+    for s in [B1, B2, B4, B8]
+      regs = regs with [regName(n, s): OReg(Reg(n), s)]
+    regs = regs with ["xmm{n}": OXmm(XReg(n))]
+  Words(ops, regs)
+
+fn sizeOfName(w: Str): Int =
+  match w
+    "byte" => 1
+    "word" => 2
+    "dword" => 4
+    "qword" => 8
+    "xmmword" => 16
+    _ => 0
+
+fn wideReg(w: Words, name: Str): Int | bad: Str =
+  let a = w.regs.get(name.lower) orelse
+    exit bad("`{name}` is no register")
+  match a
+    OReg(r, B8) => r.n
+    _ => exit bad("`{name}` is no register of 8 bytes")
+
+// The place in the brackets, and the operand of
+// the block it names, or "".
+fn place(w: Words, names: Map<Str, Str>, ts: List<Tok>)
+    : (Mem, Str) | bad: Str =
+  var base = -1
+  var index = -1
+  var scale = 1
+  var disp = 0
+  var sym = ""
+  var sign = 1
+  var i = 0
+  // whether a term comes next
+  var term = true
+  while i < ts.size
+    if not term then
+      if ts[i] == TMark('+') then sign = 1
+      else if ts[i] == TMark('-') then sign = -1
+      else exit bad("`{asmtext.tokensText(ts)}` is no place in memory")
+      term = true
+      i += 1
+      continue
+    if i == 0 and ts[i] == TMark('-') then
+      sign = -1
+      i += 1
+      continue
+    let times = i + 2 < ts.size and ts[i + 1] == TMark('*')
+    var reg = ""
+    var by = 1
+    match ts[i]
+      TNum(v) =>
+        if times then
+          by = v
+          if ts[i + 2] is TWord(r) then reg = r
+          else exit bad("`{asmtext.tokensText(ts)}` is no place in memory")
+        else disp += sign * v
+      TWord(r) =>
+        reg = r
+        if times then
+          if ts[i + 2] is TNum(v) then by = v
+          else exit bad("`{asmtext.tokensText(ts)}` is no place in memory")
+      TName(n) =>
+        sym = names.get(n) orelse exit bad("the block has no operand `{n}`")
+      _ => exit bad("`{asmtext.tokensText(ts)}` is no place in memory")
+    if reg != "" then
+      if sign < 0 then exit bad("a register is not subtracted")
+      if reg.lower == "rip" then
+        if base >= 0 or index >= 0 then
+          exit bad("`rip` stands with no other register")
+        base = ripBase
+      else
+        let r = wideReg(w, reg)
+        if times then
+          if index >= 0 then exit bad("a place has two registers at most")
+          index = r
+          scale = by
+        else if base < 0 then base = r
+        else if index < 0 then index = r
+        else exit bad("a place has two registers at most")
+    i += if times then 3 else 1
+    term = false
+  if term then exit bad("`{asmtext.tokensText(ts)}` is no place in memory")
+  // rsp is never the index
+  if index == 4 and scale == 1 and base != 4 then
+    index = base
+    base = 4
+  let m = Mem(base, index, scale, disp)
+  if sym != "" and (base != ripBase or index >= 0) then
+    exit bad("a table is read at `rip`: `[rip + \{k}]`")
+  if not goodMem(m) then
+    exit bad("`[{asmtext.tokensText(ts)}]` is no place the processor takes")
+  (m, sym)
+
+fn operand(w: Words, names: Map<Str, Str>, all: List<Tok>): Read | bad: Str =
+  var ts = all
+  var bytes = 0
+  if ts.size >= 3 and ts[0] is TWord(s) and ts[1] is TWord(p) then
+    bytes = sizeOfName(s.lower)
+    if bytes == 0 or p.lower != "ptr" then
+      exit bad("`{s} {p}` is no size of memory")
+    ts = ts.drop(2)
+  if ts.size >= 2 and ts[0] == TMark('[') and ts[ts.size - 1] == TMark(']') then
+    let (m, sym) = place(w, names, ts[1..ts.size - 1].toList)
+    if sym != "" then return RSym(sym, m.disp, bytes)
+    return RMem(m, bytes)
+  if bytes != 0 then exit bad("a size stands before memory, in brackets")
+  match ts
+    [TNum(v)] => RArg(OImm(v))
+    [TMark(c), TNum(v)] =>
+      if c != '-' then exit bad("`{asmtext.tokensText(ts)}` is no operand")
+      RArg(OImm(asmtext.negated(v)))
+    [TLabel(n)] => RArg(OLabel(n))
+    [TWord(r)] =>
+      RArg(w.regs.get(r.lower) orelse exit bad("`{r}` is no register"))
+    [TName(n)] =>
+      // the symbol that a call or a jump goes to
+      RArg(OSym(names.get(n) orelse
+        exit bad("the block has no operand `{n}`")))
+    _ => exit bad("`{asmtext.tokensText(ts)}` is no operand")
+
+// The size of memory of `n` bytes; one of 16
+// takes any, and `lea` too.
+fn sizeOf(n: Int): Size =
+  if n == 1 then B1 else if n == 2 then B2 else if n == 4 then B4 else B8
+
+// The operand that kind `p` takes for what was
+// read, if the sizes agree.
+fn asKind(p: Pat, r: Read): Operand | none =
+  let n = patBytes(p)
+  let mem = match p
+    PRM(_) => true
+    PM(_) => true
+    PXM(_) => true
+    _ => false
+  match r
+    RArg(a) => a
+    RMem(m, bytes) =>
+      if not mem or (bytes != 0 and bytes != n) then exit none
+      OMem(m, sizeOf(n))
+    RSym(s, add, bytes) =>
+      if not mem or (bytes != 0 and bytes != n) then exit none
+      ORip(s, add, sizeOf(n))
+
+fn unsized(r: Read): Bool =
+  match r
+    RArg(_) => false
+    RMem(_, n) => n == 0
+    RSym(_, _, n) => n == 0
+
+// The operands for one form, or none.
+fn forForm(f: Form, rs: List<Read>): List<Operand> | none =
+  if f.pats.size != rs.size then exit none
+  var out: List<Operand> = []
+  for (k, p) in f.pats.indexed
+    let a = asKind(p, rs[k])
+    // a jump goes to a label of the text
+    if p == PRel8 then exit none
+    if p == PRel32 or a is OLabel(_) or a is OSym(_) then
+      if p != PRel32 or not (a is OLabel(_) or a is OSym(_)) then exit none
+    else if not fitsIn(f, p, a) then exit none
+    out .= push(a)
+  out
+
+fn insnOfText(w: Words, names: Map<Str, Str>, name0: Str, toks0: List<Tok>)
+    : Insn | bad: Str =
+  var name = name0
+  var toks = toks0
+  if name == "lock" and not toks.isEmpty then
+    if toks[0] is TWord(x) then
+      name = "lock " + x.lower
+      toks = toks.drop(1)
+  let ops = w.ops.get(name) orelse
+    exit bad("the assembler does not know `{name}`")
+  var rs: List<Read> = []
+  for o in asmtext.operands(toks)
+    if o.isEmpty then exit bad("an operand is missing")
+    rs .= push(operand(w, names, o))
+  // the register that this step always reads
+  if name == "sha256rnds2" and rs.size == 3 then
+    if rs[2] is RArg(OXmm(x)) and x.n == 0 then rs = rs.take(2)
+  var found: List<(Insn, Bool)> = []
+  for op in ops
+    for more in [false, true]
+      // a shift by 1 may leave the count out
+      let shift = op == Shl or op == Shr or op == Sar or op == Rol
+        or op == Ror
+      if more and (not shift or rs.size != 1) then continue
+      let given = if more then rs + [RArg(OImm(1))] else rs
+      for f in forms(op)
+        let args = forForm(f, given) on none => continue
+        found .= push((Insn(op, args), f.name == "movabs"))
+  if found.isEmpty then
+    for r in rs
+      if r is RArg(OSym(_)) then
+        exit bad("a table is read at `rip`: `[rip + \{k}]`")
+    exit bad("`{name}` does not take these operands: "
+      + "`{asmtext.tokensText(toks)}`")
+  let (i, abs) = found[0]
+  if rs.any(r => unsized(r)) and found.any(x => x.0.args != i.args) then
+    exit bad("the size of the memory is not said, as `qword ptr [...]`")
+  if name == "movabs" and not abs then
+    exit bad("`movabs` is for a number that `mov` does not take")
+  i
+
+/// The items of a text: instructions in Intel's
+/// syntax, labels, `.byte` and `.balign`. `names`
+/// has the operands of the block, each with the
+/// symbol of its data: `lea rax, [rip + \{k}]`
+/// gives the address of `k`. An instruction the
+/// table does not have is bad, with its line.
+///
+/// - Memory says its size where the registers do
+///   not: `add dword ptr [rdi], 1`.
+/// - The labels are numbered from 0 in the order
+///   of the text.
+pub fn parse(text: Str, names: Map<Str, Str> = [:]): List<Item> | bad: Str =
+  let w = words()
+  var out: List<Item> = []
+  for s in asmtext.statements(text)
+    match s
+      SLabel(_, n) => out .= push(ILabel(n))
+      SBytes(_, bs) => out .= push(IBytes(Bytes(bs.map(b => b.toU8))))
+      SAlign(_, n) => out .= push(IAlign(n))
+      SInsn(line, name, toks) =>
+        out .= push(IInsn(insnOfText(w, names, name, toks)
+          on bad(why) => exit bad(asmtext.atLine(line, why))))
+  out

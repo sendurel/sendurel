@@ -23,7 +23,7 @@ match shape
 | `(a, b)` | A tuple |
 | `(name: n, ..)` | A record, naming some of its fields or pure functions |
 | `[]`, `[a, b]`, `[first, ..]`, `[first, ..mid, last]` | A list by its shape, with one `..` at any place. `..mid` names the part it stands for |
-| `x :: rest` | A list's first element and the remainder |
+| `x :: rest` | A list's first element and the remainder. Of a slice the remainder is a slice |
 | `p as x` | What the pattern `p` matches, with the whole value bound to `x` as well |
 | `Html(src)` on a `Body` | A constructor of a view type, through a View given. See Patterns over opaque types, under Opaque types and views |
 

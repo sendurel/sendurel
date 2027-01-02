@@ -1,0 +1,130 @@
+// std/http/src/http/retry.sndl
+// The layer that sends a request again when that
+// does no harm and may help.
+
+import std/net { NetError }
+import std/random as random
+import std/random { Random }
+import std/time { sleep }
+import std/uuid as uuid
+import std/uuid { Uuids }
+
+// what one try gave
+data Tried =
+  | Answer(r: Response)
+  | Failed(e: NetError)
+
+// the store of tries that all requests of a layer
+// share: each further try takes `cost` from it,
+// and each answer that needs none gives one back
+let storeFull = 100
+let cost = 10
+
+/// A layer that sends a request again, up to
+/// `times` in all.
+///
+/// | What happened | Sent again |
+/// | --- | --- |
+/// | No connection was made | every method |
+/// | The answer 429 | every method |
+/// | Sent, and no answer came | safe methods |
+/// | The answer 408, 502, 503 or 504 | safe methods |
+/// | Anything else | never |
+///
+/// The safe methods are those that
+/// `isSafeToRepeat` names, and any request with
+/// the header `Idempotency-Key`, which `once`
+/// sets.
+///
+/// It waits before each further try: what
+/// `Retry-After` asks in seconds, or else 200 ms
+/// that double up to 5 seconds, half of it
+/// random. When `Retry-After` asks for more than
+/// 30 seconds, the answer comes back at once.
+/// After the last try an answer is an answer, as
+/// without the layer.
+///
+/// All requests of the layer share a store of
+/// further tries. While a service fails for
+/// long, the store runs dry and requests are
+/// sent once.
+///
+/// A request whose body comes in pieces, as
+/// `begin` and `open` send it, is sent once.
+///
+/// @param(times) The most tries of one request.
+/// @returns The right, with the tries.
+/// @needs(Http) The right that it wraps.
+/// @needs(Async) Waits between the tries.
+/// @needs(Random) The random part of a wait.
+pub fn patient(times: PositiveInt = 3): Http
+    needs Http, Async, Random =
+  let outer = Http
+  let store = Shared(storeFull)
+  .fetch(req, most) =>
+    let safe = req.method.isSafeToRepeat
+      or req.headers.has("Idempotency-Key")
+    var wait = 200
+    var tries = 1
+    loop
+      let got = tryOnce(outer, req, most)
+      let asked = pauseFor(got, safe)
+      if asked is None then
+        store.update(n =>
+          if n < storeFull then n + 1 else n)
+      if asked is None or tries >= times
+          or store.value < cost then
+        return match got
+          Answer(r) => r
+          Failed(e) => exit net(e)
+      store.update(n => n - cost)
+      tries += 1
+      let ms = match asked
+        Some(n) if n >= 0 => n
+        _ => wait / 2 + random.int(0..=wait / 2)
+      sleep(ms.ms)
+      wait = if wait < 2500 then wait * 2 else 5000
+  .begin(req, size) => outer.begin(req, size)
+
+fn tryOnce(outer: Http, req: Request, most: Int)
+    : Tried =
+  Answer(outer.fetch(req, most))
+    on net(e) => Failed(e)
+
+// How long to wait before the next try, in
+// milliseconds: -1 for the layer's own time, and
+// `None` when the request is not sent again.
+fn pauseFor(got: Tried, safe: Bool): Option<Int> =
+  match got
+    Failed(e) => match e
+      Refused | Unreachable | UnknownHost
+        | NoRoom => Some(-1)
+      Reset | Closed | TimedOut | Other(..) =>
+        if safe then Some(-1) else None
+      _ => None
+    Answer(r) =>
+      let s = r.status
+      let again = s == 429 or safe and (s == 408
+        or s == 502 or s == 503 or s == 504)
+      if not again then return None
+      let text = r.headers.get("Retry-After")
+        on none => return Some(-1)
+      let seconds = parseInt(text)
+        on bad(_) => return Some(-1)
+      if seconds < 0 then return Some(-1)
+      if seconds > 30 then return None
+      Some(seconds * 1000)
+
+/// The same request with an `Idempotency-Key`: a
+/// key made once, which every try carries. A
+/// service that knows the header does the work
+/// once, so `patient` may send the request again.
+///
+/// @param(r) The request.
+/// @returns The request with the key. One that
+///   has a key keeps it.
+/// @needs(Uuids) Makes the key.
+pub fn once(r: Request): Request needs Uuids =
+  if r.headers.has("Idempotency-Key") then return r
+  r with (headers: Headers(r.headers.items.push(
+    ("Idempotency-Key", "{uuid.v4()}"))))

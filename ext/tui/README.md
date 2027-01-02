@@ -147,11 +147,13 @@ A field of many lines. It is true when it changed the text. With `wrap` a long l
 | Ctrl+Z, Ctrl+Y | Undoes, does again |
 | Ctrl+Home, Ctrl+End | Go to the start and the end |
 | Ctrl+F | Finds a text |
+| Ctrl+R | Puts another text in its place |
 
 - Ctrl+C ends the program, as everywhere, so copying is Alt+C.
 - What the terminal pastes comes in as one step.
 - The line ends of the text stay as they are, also those of Windows, and new lines get the same.
 - While it finds, Enter and Down go to the next place, Up to the one before, and Escape ends it there with the place marked. Capitals of A to Z are found as small letters.
+- **Ctrl+R replaces.** It shows a second field below, for the new text, and each Ctrl+R after that changes between the two. Enter in the second one replaces the place that is marked and goes to the next. Alt+A replaces all, and one Ctrl+Z takes that back.
 - A text of 100,000 lines can be edited: a key takes some tens of milliseconds.
 - **`syntax` gives colors to code.** `syntaxFor` knows some languages by the end of a file name, and gives `None` for the others.
 
@@ -339,6 +341,7 @@ if copying then
 - When it closes, the focus is where it was.
 - A window whose title changes needs an `id`: `window(title, id: "editor")`.
 - **The user can move it,** with the mouse on its upper edge, or with Alt and the arrows.
+- **The user can change its size,** by dragging its lower right corner, or with Alt, Shift and the arrows. A widget that grows fills the new room.
 - **With `modal: false` the user can go back to the picture** while it is open. A click changes to a window or the picture, and so does F6.
 
 | Need | Use |

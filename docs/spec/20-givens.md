@@ -45,6 +45,23 @@ data LegacyOrder =
 - A function that is generic in the type lists the given in its `needs` clause, as `needs Show<T>`. The caller supplies it from the type, with nothing to write.
 - A call whose given does not exist is a compile error that names it: `show(x)` for a type with no `Show`, or `a == b` on a data type with no `Eq`.
 
+**A given with nothing to write ends after its interface.** This is so when every operation has a default, or when the interface has only laws and needs.
+
+```
+codata Number<T>
+    needs Add<T, T => T>,
+      Mul<T, T => T>,
+      IntLiteral<T> =
+  law unit(a: T) = a * 1 == a
+
+given Number<Int>
+```
+
+- The type must have each given that the interface needs.
+- What an interface needs comes with it. A function that `needs Number<T>` may use `+`, `*` and a literal on a `T`.
+- A need that two interfaces bring is one need: `needs Real<T>, Field<T>` has one `Number<T>`.
+- An interface may need another one more than once, for other types: `codata Scale<V, S> needs Mul<V, S => V>, Mul<S, V => V>`. A function that needs only `Scale<V, S>` has both. Interfaces of one name from two modules are two interfaces: `codata Both<T> needs a.Tag<T>, b.Tag<T>` brings each.
+
 **A value of an interface type.** An interface is a codata type, so a value of it can be written as a type, built as an object and returned. It is an ordinary value. It is passed as an argument and its operations are called with a dot. It is never installed, and the lookup of givens never finds it.
 
 ```
@@ -65,8 +82,8 @@ receipt(total, euros())
 **A type that the given fixes** is written after `=>`.
 
 ```
-codata Seq<C => T> =
-  .each(c: C) needs Yield<T>
+codata Seq<pinned C => pinned T> =
+  .each(c: &C) needs Yield<&T>
 
 codata Add<A, B => Out> =
   .add(a: A, b: B): Out
@@ -141,7 +158,9 @@ codata Ord<T> needs Eq<T> =
 
 - A law is a condition over the operations of the interface. It gives a `Bool`, and it has no effects and no exits.
 - It is not an operation. A given cannot replace it, and it is not in the program that ships.
-- It is checked for types like an operation with a default body.
+- It is checked for types like an operation with a default body. So it uses what the `needs` of the interface names: `a < b` takes `Ord<T>` there. Only `==` needs no such line. A type that has no `Eq` may still have a given, and `sndl test` lists a law that compares its values as not built.
+- Its name is no name of an operation of the same interface.
+- Its parameters are values that `sndl test` makes. None is in-out or has a default.
 - `sndl test` tries the laws of every given a package declares, on generated values. Testing has the rules.
 - A given is the one instance for the whole program, so a wrong `Ord<Money>` reaches every `Map` keyed by `Money`. The laws are what reports it.
 
@@ -152,7 +171,12 @@ The interfaces of core have these laws:
 - `Hash`: `equal`. Equal values have equal hashes.
 - `Seq`: `sized`. `isEmpty` is true just when `size` is 0.
 - `CodecKey`: `readBack`. The text of a key reads back as the key. It needs the `Eq` of the key.
-- `Monoid`: `neutral` and `associative`. Adding the neutral element, on either side, changes nothing. `(a + b) + c` is `a + (b + c)`, so a sum is the same however it is grouped.
+- `Monoid`: `unchanged` and `associative`. Adding the neutral element, on either side, changes nothing. `(a + b) + c` is `a + (b + c)`, so a sum is the same however it is grouped.
+
+- `Number`: `zero` and `unit`. Adding 0 and multiplying by 1 change nothing.
+- `Real`: `order`. `toFloat` keeps the order.
+- `Integer`: `parts` and `side`. `(a / b) * b + a % b` is `a`, and a rest has the sign of the divisor.
+- `Field`: `same` and `halves`. `a / 1` is `a`, and two halves are the whole.
 
 `Float` keeps them: floats have a total order, so a NaN equals itself. Its sums round, so two groupings may differ in the last digits, and `associative` allows for that.
 
@@ -174,13 +198,13 @@ given Monoid<Spot> =
 
 **What a clause of a given may use.** A given is not installed anywhere, so it has no scope to take effects from.
 
-- An operation may declare a `needs` of its own in the interface. The caller of the operation supplies it. `Seq` does this: `.each(c: C) needs Yield<T>`, and the `yield` reaches the `for` loop that walks the collection. A given in such a `needs`, as in `.render<U>(c: C, x: U): Str needs Show<U>`, is one more that the clause may use.
+- An operation may declare a `needs` of its own in the interface. The caller of the operation supplies it. `Seq` does this: `.each(c: &C) needs Yield<&T>`, and the `yield` reaches the `for` loop that walks the collection. A given in such a `needs`, as in `.render<U>(c: C, x: U): Str needs Show<U>`, is one more that the clause may use.
 - Apart from that, a clause may use only other givens, through the `needs` of its given.
 - A given cannot read the clock or the database on the quiet. A `Show` that calls `now()` is a compile error.
 
 ```
-codata Seq<C => T> =
-  .each(c: C) needs Yield<T>
+codata Seq<pinned C => pinned T> =
+  .each(c: &C) needs Yield<&T>
 
 given<T> Seq<Tree<T> => T> =
   .each(t) => walk(t)   // yields
@@ -329,14 +353,25 @@ smallest(tags)   // a Str
 **Every interface may take a name,** the operators and the interfaces behind syntax too.
 
 ```
-given Add<Int, Int => Int> as wrap =
-  .add(a, b) => a +% b
+given Add<Int, Int => Int> as clock =
+  .add(a, b) => (a + b) % 24
 
 fn twice<T>(a: T): T
     needs Add<T, T => T> =
   a + a
 
-twice<Int by wrap>(Int.max)   // -2
+twice<Int by clock>(15)   // 6
+```
+
+Core has two such names for the whole number types, `wrap` and `saturating`:
+
+```
+fn power<T>(x: T, n: Int): T
+    needs Number<T>
+
+power(3, 60)             // a bug
+power<Int by wrap>(3, 60)
+power<U8 by saturating>(3, 60)   // 255
 ```
 
 - A value carries no name. On a known type, `a + b`, `a < b`, `for`, `x[k]` and a literal use the default. In generic code they use the given that was passed, named or not.

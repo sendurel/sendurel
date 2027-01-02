@@ -2,6 +2,7 @@
 # The work of check-outcomes.sh. Its corpus, units(),
 # is also that of check_core.py and check_lower.py.
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -18,9 +19,16 @@ CASES = "compiler/check/tests/cases.d"
 KINDS = ("decls", "bodies", "exits", "unique")
 EXACT = re.compile(r"// expect: \[(\w+)\] (.*)$")
 LOOSE = re.compile(r"^// expect: (.*)$")
+# a line of a program that must not compile that has
+# a mistake of its own
+MARK = re.compile(r"// error\b")
 # the messages kept are those for one system, as a
 # file may be built for some systems alone
 SYSTEM = "linux-x64-musl"
+# a program that only a build refuses may have other
+# code for the machine of this run: its `// expect:`
+# lines are then checked there too
+ELSEWHERE = (platform.system(), platform.machine()) != ("Linux", "x86_64")
 MESSAGE = re.compile(r"^(.+?):(\d+):\d+: (?:warning: |note: )?(.*?)"
                      r"(?: \[([\w-]+)\])?$")
 
@@ -85,16 +93,23 @@ def units():
     return [(slashed(u), g) for u, g in out]
 
 
-def run(unit):
-    # the exit code and the messages, less the totals
-    # and those of `build` where a program says that
-    # the build finds its mistake, at compile time
-    cmd, tmp = [SNDL, "check", "--target", SYSTEM, unit], None
-    if unit.endswith(".sndl"):
-        with open(unit, encoding="utf-8") as f:
-            if "\n// build: fails\n" in f.read():
-                tmp = tempfile.mkdtemp()
-                cmd = [SNDL, "build", "-o", tmp + "/program", unit]
+def is_built(unit):
+    # a program that says that the build finds its
+    # mistake, at compile time
+    if not unit.endswith(".sndl"):
+        return False
+    with open(unit, encoding="utf-8") as f:
+        return "\n// build: fails\n" in f.read()
+
+
+def run(unit, here=False):
+    # the exit code and the messages, less the totals,
+    # for SYSTEM or for the machine of this run
+    target, tmp = [] if here else ["--target", SYSTEM], None
+    cmd = [SNDL, "check"] + target + [unit]
+    if is_built(unit):
+        tmp = tempfile.mkdtemp()
+        cmd = [SNDL, "build"] + target + ["-o", tmp + "/program", unit]
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=600)
     except subprocess.TimeoutExpired:
@@ -153,6 +168,22 @@ def exact_problems(unit, code, messages):
     return out
 
 
+def marked(unit):
+    # the lines marked `// error`; a mark in a comment
+    # of its own is about the next line of code
+    pending = None
+    for f, i, l in lines_of(unit):
+        alone = l.strip().startswith("//")
+        if pending and not alone:
+            yield (f, i)
+            pending = None
+        if MARK.search(l):
+            if l.strip().startswith("// error"):
+                pending = f
+            else:
+                yield (f, i)
+
+
 def loose_problems(unit, code, messages):
     wanted = [m.group(1).strip() for _, _, l in lines_of(unit)
               for m in [LOOSE.match(l)] if m]
@@ -160,6 +191,12 @@ def loose_problems(unit, code, messages):
            if not any(w in l for l in messages)]
     if not wanted:
         out.append("no `// expect:` line")
+    # one message would meet the line `// expect:`
+    # though the other mistakes are accepted
+    said = {(slashed(m.group(1)), int(m.group(2)))
+            for m in map(MESSAGE.match, messages) if m}
+    out += ["no message at %s:%d, marked `// error`" % at
+            for at in marked(unit) if at not in said]
     if code != 1:
         out.append("exit %d, not 1" % code)
     return out
@@ -222,6 +259,9 @@ def main(args):
             problems = exact_problems(unit, code, messages)
         elif group == "reject":
             problems = loose_problems(unit, code, messages)
+            if ELSEWHERE and not problems and is_built(unit):
+                problems = ["on this machine: " + p for p in
+                            loose_problems(unit, *run(unit, here=True))]
         if problems:
             t[2] += 1
             print("NOT MET %s" % unit)

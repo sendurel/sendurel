@@ -61,13 +61,16 @@ open = true
 ## Options
 
 ```
-pub data Options = (codec: CodecOptions)
+pub data Options =
+  (codec: CodecOptions,
+   multiline: Bool = false)
 
 pub let defaults: Options =
   Options(plainOptions)
 ```
 
 - `codec` is core's `CodecOptions`: a rule for every field name, how names are matched, what an unknown field does, and how `None` is written.
+- `multiline` writes a text with a line end as a string of several lines, in `encode` of a value and of a table. See below.
 - TOML has two kinds of number. A whole number reads into a `Float` field only when `wholeAsFloat` says so.
 
 ```
@@ -94,7 +97,8 @@ pub data Toml =
 
 pub fn parse(text: Str): Toml
     | bad: ParseError
-pub fn encode(doc: Toml): Str
+pub fn encode(doc: Toml,
+    options: Options = defaults): Str
 pub fn inline(t: Toml): Str
 pub let inlineWidth: Int = 80
 ```
@@ -111,6 +115,18 @@ pub let inlineWidth: Int = 80
 - Arrays and tables nest at most `toml.maxDepth` deep, which is 128. Each part of a dotted key and of the header above it counts as one: in `[a.b]`, the key `c.d` is four deep. Deeper is `bad`, also from `set`. `encode` stops with a bug on a deeper value made in code.
 - `encode` writes the plain keys of a table first, then each table under its header, then each array of tables. A table that holds only tables gets no header of its own. A table inside a table of the top that holds plain values is written inline when its line fits in `inlineWidth`, 80 columns: `"x/y" = { path = "../y" }`. `encode` of a value that is not a table is a `bug`.
 - `inline` writes one value as it stands after `=`, an array and a table on one line.
+- With `multiline`, a text with a line end that is the value of a key stands between `"""`, each of its lines on a line. A text in an array or in an inline table stays on one line. A table that holds such a text is not written inline. The text reads back the same.
+
+```
+let how = toml.defaults with (
+  multiline: true)
+toml.encode(Table([
+  "note": Text("one\ntwo\n")]), how)
+// note = """
+// one
+// two
+// """
+```
 
 ```
 let doc = toml.parse(text)
@@ -141,6 +157,7 @@ pub fn kind(t: Toml): Str
 - Each reader gives the value when it is of its kind, and takes the exit `none` when it is not. `float` reads a `Whole` too.
 - `doc["key"]` reads a field of a table, and `doc[2]` an item of a list. Both take `none` for a key or a place that is not there.
 - `doc with ["key": v]` stores a field, and is a `bug` on a value that is not a table.
+- `doc with ["a": ["b": v]]` goes into the part under `"a"` and keeps the rest of it. It is a `bug` when `"a"` is not there.
 - `kind` names the kind of a value, for a message.
 
 ```
@@ -182,7 +199,7 @@ pub fn remove(d: Document,
 - A line keeps how it was written: `text` is the header or the value, `head` is what stands before a value, as `name    = `, and `note` what follows it, as ` # its name`.
 - `render` gives the text back as it was read. The lines end as the first line of the text did, in LF or CR LF, and a mark of the byte order stays.
 - `set` changes the value of a key of a table and keeps the line's comments. A new key goes after the last key of its table, and a new table at the end. `table` is `[]` for the keys before the first header. A table is found by its header or by the dotted keys that make it, and in an array of tables the last row is meant. It is `bad` when the result would not be TOML, as for a key of an inline table, or would nest too deep.
-- `remove` takes a key away with its comments. It finds the table as `set` does.
+- `remove` takes a key away with the comments directly above it. A comment above an empty line stays. It finds the table as `set` does.
 - `tree` gives the value as a `Toml`.
 
 ```

@@ -244,6 +244,23 @@ fn run(s: State): Value | stuck: Str =
 retry(3) { become run(s) }  // error
 ```
 
+- A clause of a `handle` in the body of a named function may end with `become`. The clause, the `handle` and the function end, and the call takes their place. The block that the `handle` ran is left, and its cleanups run first, unless the clause gave `resume` away.
+
+```
+fn serve(job: Job): Int =
+  handle work(job)
+    .next(j) => become serve(j)
+    .park(j) => become later(j, resume)
+```
+
+- It is a compile error in a clause that calls `resume`: the block may still come back to this handler. Give `resume` to the call, or write `return`.
+
+```
+.next(j) =>
+  let v = resume(())
+  become serve(v)          // error
+```
+
 - An in-out parameter of the current function may be lent on: `become f(!x)`. A `var` of the current function may not, because it ends with the call that `become` replaces.
 - A `for` around it is left first. A generator the loop reads ends, with its `defer` blocks, before the call.
 - A borrow follows the same rule. `become f(&c)` is a compile error when `c` is a local or a `var` of the current function, because `c` ends with the frame. A borrow the function was given may be passed on. A local is every name the body binds: by a pattern, a `var` or a `use`, anywhere in the body, also inside a lambda. A local that shadows a parameter is a local.

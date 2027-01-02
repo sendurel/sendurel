@@ -74,6 +74,13 @@ pub fn placeLocations(f: MFn, regs: Bool, set: RegSet = x64Set,
   at = 0
   for (v, n) in f.valWords.indexed
     let b = ids.vbase[v]
+    if isVec(ids, v) then
+      // its words go up, as in memory
+      if framed(b) then
+        at = (at + 31) / 16 * 16
+        off[b] = 0 - at
+        off[b + 1] = 8 - at
+      continue
     var any = false
     var w = 0
     while w < n
@@ -186,7 +193,7 @@ fn pollOffset(fr: Frame, set: RegSet, l: Loc): Int =
   if not inRegOnly(fr, l) then return locOffset(fr, l)
   let rg = locReg(fr, l)
   for (k, x) in (set.general + set.spare + set.floats).indexed
-    if x == rg then return pollKept + 8 * k + 8
+    if x == rg then return pollKept + pollSlotAt(set, k)
   0
 
 // What the walk drops there, as `ESite.drops`, and
@@ -210,9 +217,14 @@ fn pollDrops(fr: Frame, set: RegSet, si: SiteInfo): (List<Int>, Int) =
 pub fn locOffset(fr: Frame, l: Loc): Int =
   if not fr.flat then
     let id = locId(fr.ids, l)
-    if id >= 0 then return fr.off[id]
+    if id >= 0 then
+      return match l
+        LV(v, w) if w > 0 and isVec(fr.ids, v) => fr.off[id] + 8 * w
+        _ => fr.off[id]
   match l
-    LV(v, w) => 0 - (fr.vals[v] + 8 * w + 8)
+    LV(v, w) =>
+      if isVec(fr.ids, v) then 8 * w - fr.vals[v] - 16
+      else 0 - (fr.vals[v] + 8 * w + 8)
     LS(v, w) => 0 - fr.slots[v] + 8 * w
     LT(n) => 0 - (fr.temps + 8 * n + 8)
 
@@ -388,7 +400,8 @@ fn xmmMove(i: Insn): Insn =
 /// Whether an instruction moves a register to
 /// itself.
 pub fn selfMove(i: Insn): Bool =
-  if i.op == Movapd and i.args.size == 2 then return i.args[0] == i.args[1]
+  if (i.op == Movapd or isVecMove(i.op)) and i.args.size == 2 then
+    return i.args[0] == i.args[1]
   if i.op != Mov or i.args.size != 2 then return false
   match i.args[0]
     OReg(a, sa) =>
@@ -474,6 +487,15 @@ fn placed(f: MFn, fr: Frame, sc: Scan): List<MItem> =
           for m in ms
             out .= push(MI(raised(m), at))
         var args = i.args.map(a => MX(operand(fr, a)))
+        if i.op == Mov and i.args[1] is ML(LV(v, w), _) then
+          if isVec(fr.ids, v) and args[1] is MX(OXmm(_)) then
+            // a word of a vector that is in a register
+            if w > 0 then
+              out .= push(MI(MInsn(Pshufd,
+                [spareVec(), args[1], MX(OImm(0xee))]), at))
+              args[1] = spareVec()
+            out .= push(MI(MInsn(Movq, args), at))
+            continue
         // a word to write to the home as well
         var to = 0
         if twice and args.size > 0 and firstUse(i.op) != 1 then
@@ -485,7 +507,9 @@ fn placed(f: MFn, fr: Frame, sc: Scan): List<MItem> =
             _ => ()
         let r = if to != 0 then args[0] else MX(OImm(0))
         out .= push(MI(floatMove(MInsn(i.op, args)), at))
-        if to != 0 then out .= push(MI(floatMove(MInsn(Mov, [homeAt(to), r])), at))
+        if to != 0 then
+          let op = if isVecMove(i.op) then Movdqu else Mov
+          out .= push(MI(floatMove(MInsn(op, [homeAt(to), r])), at))
       MI(i, at) =>
         // the registers that the walk reads, for
         // tidy.sndl
@@ -507,6 +531,11 @@ fn placed(f: MFn, fr: Frame, sc: Scan): List<MItem> =
 
 fn raised(i: Insn): MInsn = MInsn(i.op, i.args.map(a => MX(a)))
 
+// A register of floats that the lowering leaves
+// free: it uses those up to xmm5. An entry for C
+// keeps it on Windows (export.sndl).
+fn spareVec(): MOpnd = MX(OXmm(XReg(7)))
+
 fn homeAt(off: Int): MOpnd = MX(OMem(Mem(5, -1, 1, off), B8))
 
 fn floatMove(i: MInsn): MInsn =
@@ -516,6 +545,13 @@ fn floatMove(i: MInsn): MInsn =
   if i.args.all(a => a is MX(OXmm(_))) then MInsn(Movapd, i.args)
   else MInsn(Movq, i.args)
 
+// Whether a number is that of a vector.
+fn vecAt(ids: LocIds, id: Int): Bool =
+  if ids.vec.isEmpty then return false
+  for (v, x) in ids.vec.indexed
+    if x and ids.vbase[v] == id then return true
+  false
+
 fn readAgain(fr: Frame, sc: Scan, out: !List<MItem>, first: Int) =
   var k = first
   while k >= 0
@@ -523,7 +559,8 @@ fn readAgain(fr: Frame, sc: Scan, out: !List<MItem>, first: Int) =
     if r >= 0 then
       let to = if r >= 16 and r < 64 then OXmm(XReg(r - 16))
         else OReg(Reg(r), B8)
-      out .= push(MI(floatMove(MInsn(Mov,
+      let op = if vecAt(sc.ids, sc.loc[k]) then Movdqu else Mov
+      out .= push(MI(floatMove(MInsn(op,
         [MX(to), homeAt(fr.off[sc.loc[k]])])), Pos(0, 0)))
     k = sc.next[k]
 
@@ -533,7 +570,9 @@ fn fixedWords(fr: Frame, sc: Scan): List<Bool> =
   var out: List<Bool> = List.repeat(false, fr.size / 8 + 1)
   for (id, p) in sc.pinned.indexed
     let k = (0 - fr.off[id]) / 8
-    if p and k > 0 and k < out.size then out[k] = true
+    if p and k > 0 and k < out.size then
+      out[k] = true
+      if vecAt(sc.ids, id) then out[k - 1] = true
   out
 
 /// The same with the registers of `set`, and
@@ -597,6 +636,11 @@ pub fn emitFor(f0: MFn, regs: Bool, set: RegSet, stub: Bool): Emitted =
         let (ds, np) = if marked then pollDrops(fr, set, f.info[mark])
           else ([], 0)
         polls .= push((l, ESite(0, at, kind, land, ds, marked, None, np)))
+      MI(i, at) if isRaw(i) =>
+        // a block of assembly: its bytes in place
+        items .= push(IBytes(rawBytes(i)))
+        pos .= push(at)
+        run = 0
       MI(i, at) =>
         // the registers the walk of a bug reads
         var ds = drops

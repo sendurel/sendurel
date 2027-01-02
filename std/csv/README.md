@@ -24,7 +24,8 @@ csv.line(["Ann", "likes a, b"])
 pub fn rows(r: &Reader,
             separator: Char = ',',
             quotes: Bool = true,
-            limit: PositiveInt = maxRow)
+            limit: PositiveInt = maxRow,
+            comment: Option<Char> = None)
     | io: IoError
     | bad: ParseError
     needs Yield<List<Str>>
@@ -40,6 +41,7 @@ pub let maxRow: Int = 16_777_216
 - Nothing is trimmed, and nothing is a number: every field is text as it stands.
 - The first row is a row like the others. For a file with a header, `records` reads by name.
 - An empty line is a row of one empty field.
+- With `comment: Some('#')`, a line that starts with `#` is no row. Inside a quoted field it is text.
 - It takes `bad` for a quote in the middle of a plain field, for text after a closing quote, for a quote that is not closed, and for bytes that are not UTF-8. The error has the byte offset from the start of the text. The rows before the mistake have come by then.
 - A row of more than `limit` bytes, with its line end, is `bad` too. The default is `csv.maxRow`, 16 MiB. Without a limit, one quote that is never closed would take the rest of the file into memory.
 
@@ -54,7 +56,9 @@ pub data Row = (
 pub fn records(r: &Reader,
                separator: Char = ',',
                quotes: Bool = true,
-               limit: PositiveInt = maxRow)
+               limit: PositiveInt = maxRow,
+               comment: Option<Char> = None,
+               anyLength: Bool = false)
     | io: IoError
     | bad: ParseError
     needs Yield<Row>
@@ -77,7 +81,7 @@ for row in csv.records(r)
 - `row.get("name")` takes `none` for such a name instead.
 - `row.names` keeps the order of the header, and `row.fields` has the fields in that order.
 - A name is matched as written: case and spaces count.
-- Every row must have as many fields as the header. Another number takes `bad`.
+- Every row must have as many fields as the header. Another number takes `bad`. With `anyLength: true`, missing fields are empty and more fields stay at the end of `row.fields`.
 - Where there is more than one column, an empty line is skipped.
 - A name written twice takes `bad`. An empty name may stand more than once.
 - A byte order mark before the first name is dropped. Spreadsheets often write one.
@@ -90,6 +94,8 @@ pub data Options = (
   codec: CodecOptions,
   separator: Char,
   quotes: Bool,
+  comment: Option<Char> = None,
+  anyLength: Bool = false,
 )
 
 pub fn decode<T>(text: Str,
@@ -102,6 +108,12 @@ pub fn decode<T>(row: Row,
     needs Codec<T>
 pub fn encodeRows<T>(values: List<T>,
     options: Options = defaults): Str
+    needs Codec<T>
+pub unique codata RowWriter<T> =
+  .write(value: T) | io: IoError
+pub fn rowWriter<T>(to: Writer,
+    options: Options = defaults)
+    : RowWriter<T>
     needs Codec<T>
 ```
 
@@ -127,7 +139,9 @@ let back = csv.encodeRows(items)
 - `bad(e)` names the row and the column, as `[1].count`. The first row after the header is `[0]`. For a text that is not CSV the path is empty and the message names the line of the text, as `line 3: `.
 - `decode` of a `Row` reads one row, so a program can go through a large file with `records`.
 - `encodeRows` writes the header, then a row for each value. Each line ends with a carriage return and a line feed. An empty list gives an empty text.
-- A field that holds a list, a record or bytes is a `bug` in `encodeRows`, and `bad` in `decode`.
+- A field of bytes is written in base64, and read from it.
+- A field that holds a list or a record is a `bug` in `encodeRows`, and `bad` in `decode`.
+- `rowWriter` writes one value at a time, so a table of any size is written without holding it. The header comes from the first value. A later value with a column that the header does not have is a `bug`.
 - Core's annotations work as in every format: `@name`, `@omit`, `@alias`, `@flatten` and the others.
 
 `Options` sets the separator, the quotes and core's `CodecOptions`, such as a rule for every name.

@@ -28,10 +28,14 @@
 //   needs    <library of the system that a static
 //            library calls>
 //   bytes    <hash> <path>
+//   files    <library with files to copy> <its
+//            folder>
 
 import std/fs
 import std/fs { Fs, path }
+import sndl/check
 import sndl/check { Db }
+import sndl/eval
 import sndl/form
 import sndl/form { FModule }
 import sndl/link { Foreign }
@@ -50,6 +54,7 @@ pub data UnitRec = (
   archives: List<Str> = [],
   carried: List<Str> = [],
   needs: List<Str> = [],
+  files: List<(Str, Str)> = [],
 )
 
 /// The text of an index: the inputs, as lines
@@ -77,6 +82,8 @@ pub fn unitText(inputs: List<Str>, u: UnitRec): Str =
     lines .= push("carried\t" + esc(a))
   for a in u.needs
     lines .= push("needs\t" + esc(a))
+  for (name, dir) in u.files
+    lines .= push("files\t{esc(name)}\t{esc(dir)}")
   lines.join("\n") + "\n"
 
 /// The index in `text`, when every file and
@@ -97,6 +104,7 @@ pub fn readUnit(text: Str): Option<UnitRec> needs Fs =
   var archives: List<Str> = []
   var carried: List<Str> = []
   var needs: List<Str> = []
+  var files: List<(Str, Str)> = []
   for l in lines.drop(1)
     if l == "" then continue
     let xs = l.split("\t").map(unesc)
@@ -104,6 +112,7 @@ pub fn readUnit(text: Str): Option<UnitRec> needs Fs =
       "modules" => modules = parseInt(xs[1]) orelse return None
       "file" => if not inputHolds(xs) then return None
       "dir" => if not inputHolds(xs) then return None
+      "tree" => if not inputHolds(xs) then return None
       "bytes" => if not inputHolds(xs) then return None
       // a part of a file, which has its line too
       "manifest" => ()
@@ -127,10 +136,13 @@ pub fn readUnit(text: Str): Option<UnitRec> needs Fs =
       "archive" => archives .= push(xs[1])
       "carried" => carried .= push(xs[1])
       "needs" => needs .= push(xs[1])
+      "files" =>
+        if xs.size != 3 then return None
+        files .= push((xs[1], xs[2]))
       _ => return None
   if modules < 0 or rest == "" then return None
   Some(UnitRec(modules, objs, rest, warnings, nb, refused, notices,
-    foreign, archives, carried, needs))
+    foreign, archives, carried, needs, files))
 
 /// The lines `file` and `dir` of what the
 /// checker read for the units `dbs`: each
@@ -138,6 +150,7 @@ pub fn readUnit(text: Str): Option<UnitRec> needs Fs =
 /// each folder from a file up to the root of
 /// its package, by the hash of its names, so
 /// a file or a module that is added is seen.
+/// A file whose hash is `-` is not there.
 /// `std` is the folder of the standard
 /// library, or "".
 pub fn inputLines(dbs: List<Db>, std: Str): List<Str> needs Fs =
@@ -145,45 +158,99 @@ pub fn inputLines(dbs: List<Db>, std: Str): List<Str> needs Fs =
   var dirs: Set<Str> = Set([])
   var out: List<Str> = []
   for db in dbs
+    // what the texts of the `include` blocks are made
+    // from
+    for l in db.includeReads
+      if not out.has(l) then out .= push(l)
+    for i in db.includes
+      if i.kept != "" then
+        let p = onDisk(std, i.kept)
+        files = files with [p: fileHash(p)]
     for (fi, f) in db.files.indexed
       // a file the checker made, as the copies
       // of a derive, is no file on disk
       if f.path.startsWith("<") or f.path.contains("#") then continue
       let p = onDisk(std, f.path)
-      files = files with [p: hashText(f.src.text)]
+      files = files with [p: hashText(check.diskText(f))]
       if db.program is Some(prog) and prog.file == fi then
         // no folder adds a file to a program file; its
         // manifest has a line of its own, for the salt
         out .= push("manifest\t" + hashText(syntax.manifestLines(f.src.text)))
         continue
       var d = parentOf(p)
-      var n = 0
-      while n < 8
-        // "" is the working folder
-        let here = if d == "" then "." else d
-        dirs .= add(here)
-        let toml = if d == "" then "package.toml" else d + "/package.toml"
+      var above: List<Str> = []
+      var found = false
+      while above.size < 8
+        above .= push(d)
+        let toml = packageTomlIn(d)
         if exists(path(toml)) then
           if not files.has(toml) then
             files = files with [toml: fileHash(toml)]
+          found = true
           break
-        if d == "" then break
+        if d == "" or parentOf(d) == d then break
         d = parentOf(d)
-        n += 1
+      // a file in no package reads its own folder, and
+      // no folder above it has a manifest
+      if not found then
+        for a in above
+          files = files with [packageTomlIn(a): "-"]
+        above = above.take(1)
+      for a in above
+        // "" is the working folder
+        dirs .= add(if a == "" then "." else a)
+  let told = Set(out)
   for p in files.keys.sort
-    out .= push("file\t" + esc(files.get(p) orelse "") + "\t" + esc(p))
+    let l = "file\t" + esc(files.get(p) orelse "") + "\t" + esc(p)
+    if not told.has(l) then out .= push(l)
   for d in dirs.toList.sort
-    out .= push("dir\t" + listingHash(d) + "\t" + esc(d))
+    let l = "dir\t" + listingHash(d) + "\t" + esc(d)
+    if not told.has(l) then out .= push(l)
   out
+
+/// The lines of what blocks read with `embed`:
+/// `bytes` with the hash of a file, and `tree`
+/// with the hash of every path in a folder.
+pub fn embedLines(xs: List<eval.Embedded>): List<Str> needs Fs =
+  var out: List<Str> = []
+  for x in xs
+    let files = if x.dir then pathsBelow(x.path, "").map(f => x.path + "/" + f)
+      else [x.path]
+    if x.dir then
+      out .= push("tree\t" + treeHash(x.path) + "\t" + esc(x.path))
+    for f in files
+      let b = fs.readBytes(path(f)) on io(e) => continue
+      out .= push("bytes\t" + hashBytes(b) + "\t" + esc(f))
+  Set(out).toList.sort
+
+fn treeHash(d: Str): Str needs Fs = hashText(pathsBelow(d, "").join("\n"))
+
+// The files under a folder, by their path from it.
+fn pathsBelow(d: Str, pre: Str): List<Str> needs Fs =
+  let entries = list(path(d)) orelse return []
+  var out: List<Str> = []
+  for p in entries
+    let n = fs.name(p)
+    let i = fs.linkInfo(path(d + "/" + n)) orelse continue
+    if i.kind is Directory then out = out + pathsBelow(d + "/" + n, pre + n + "/")
+    else out .= push(pre + n)
+  out.sort
+
+// The manifest in a folder; "" is the working folder.
+fn packageTomlIn(d: Str): Str =
+  if d == "" then "package.toml" else d + "/package.toml"
 
 /// Whether a unit may be kept by an index: no
 /// file outside core calls `embed`, which
-/// reads files the index does not see.
+/// reads files the index does not see. One in the
+/// block of an `include` counts for nothing: the
+/// index has lines of what the block read.
 pub fn indexable(dbs: List<Db>): Bool =
   for db in dbs
     for f in db.files
       if f.path.startsWith("std/core/") then continue
-      if callsEmbed(f.src.text) then return false
+      let text = check.withoutIncludes(check.diskText(f))
+      if callsEmbed(text) then return false
   true
 
 /// Whether a text calls `embed`, `embedDir` or
@@ -240,9 +307,10 @@ fn fileHash(p: Str): Str needs Fs =
   let b = fs.readBytes(path(p)) on io(e) => return "-"
   hashText(b.decode orelse b.decodeLossy)
 
-/// Whether a line `file`, `bytes` or `dir` of an
-/// index still holds: the file has the same text
-/// or the same bytes, the folder the same names.
+/// Whether a line `file`, `bytes`, `dir` or `tree` of
+/// an index still holds: the file has the same text
+/// or the same bytes, the folder the same names, or
+/// the same paths under it.
 pub fn inputHolds(xs: List<Str>): Bool needs Fs =
   if xs.size != 3 then return false
   if xs[0] == "file" then fileHash(xs[2]) == xs[1]
@@ -250,6 +318,7 @@ pub fn inputHolds(xs: List<Str>): Bool needs Fs =
     let b = fs.readBytes(path(xs[2])) on io(e) => return false
     hashBytes(b) == xs[1]
   else if xs[0] == "dir" then listingHash(xs[2]) == xs[1]
+  else if xs[0] == "tree" then treeHash(xs[2]) == xs[1]
   else false
 
 /// The bytes of the index of a unit's forms:

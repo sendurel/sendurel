@@ -93,7 +93,7 @@ pub fn clamp<T>(x: T, low: T, high: T): T
     needs Ord<T>
 ```
 
-- `abs` exists for the integer types that have `divTrunc`, and for `Float`. On an unsigned type it gives the value. `abs` of the smallest value of a signed type is a `bug`, as any overflow is.
+- `abs` exists for every number type, and in generic code with `Real<T>`. On an unsigned type it gives the value. `abs` of the smallest value of a signed type is a `bug`, as any overflow is.
 - `abs(-0.0)` is `0.0`.
 - `clamp` with `low` above `high` is a `bug`.
 
@@ -245,7 +245,7 @@ pub fn isInfinite(x: Float): Bool
 - `round` gives the nearest whole number, and a tie goes away from zero: `round(2.5)` is `3.0` and `round(-2.5)` is `-3.0`. `fixed` rounds the same way.
 - `roundEven` sends a tie to the even neighbor, as the machine does: `roundEven(2.5)` is `2.0`.
 - `truncate` drops the fraction. It takes `overflow` when the whole part does not fit an `Int`, and for a NaN.
-- `isNaN` and `isInfinite` exist for `F32` too. The other functions take a `Float`: `x.toFloat.round`.
+- `isNaN`, `isInfinite`, `floor`, `ceil`, `round` and `roundEven` exist for `F32` too, and the last four give an `F32`. For `truncate` write `x.toFloat.truncate`.
 
 The bits of a float, by IEEE 754:
 
@@ -318,6 +318,8 @@ pub fn parseBin(s: Str): Int
     | bad: ParseError
 pub fn parseOct(s: Str): Int
     | bad: ParseError
+pub fn parseU64(s: Str, base: Int = 10): U64
+    | bad: ParseError
 pub fn parseFloat(s: Str): Float
     | bad: ParseError
 pub fn parseDecimal(s: Str): Decimal
@@ -328,6 +330,7 @@ pub fn parseDecimal(s: Str): Decimal
 - An empty text is `bad` with `Empty`.
 - `parseInt` reads base ten, with an optional `-` or `+`. A number that does not fit an `Int` is `bad`.
 - `parseHex`, `parseBin` and `parseOct` read base 16, 2 and 8, as `hex`, `bin` and `oct` write them, so with no `+`. The letters may be large or small. No prefix is read: `s.stripPrefix("0x")` takes one off.
+- `parseU64` reads a `U64` in a base from 2 to 16, with no sign: `parseU64("ff", base: 16)`. Another base is a `bug`.
 - `parseFloat` and `parseDecimal` read an optional `-` or `+`, digits with at most one point, and an optional exponent: `-1.5e-3`, `.5`, `5.`.
 - `parseFloat` gives the nearest `Float`, a tie to the even one. A number past the range is an infinity, not `bad`.
 - `parseFloat` also reads `nan`, `inf` and `infinity`, with an optional sign and in small letters. `parseDecimal` does not.
@@ -335,6 +338,131 @@ pub fn parseDecimal(s: Str): Decimal
 
 ```
 let n = parseInt(line.trim) orelse 0
+```
+
+## Interfaces
+
+Generic code over numbers asks for one of these.
+
+```
+pub codata Number<T>
+    needs Add<T, T => T>, Sub<T, T => T>,
+    Mul<T, T => T>, Eq<T>, Monoid<T>,
+    IntLiteral<T>
+pub codata Real<T>
+    needs Number<T>, Ord<T> =
+  .toFloat(x: T): Float
+  .ofFloat(x: Float): T
+  .toExact(x: T): Option<ExactNumber>
+      = None
+  .ofExact(x: ExactNumber): Option<T>
+      = None
+  .convert<U>(x: T): U needs Real<U>
+  .isNaN(x: T): Bool = false
+pub codata Integer<T>
+    needs Real<T>, Div<T, T => T>,
+    Rem<T, T => T>
+pub codata Field<T>
+    needs Number<T>, Div<T, T => T>,
+    Neg<T => T>
+```
+
+- `Number` has `+`, `-`, `*`, `==`, `sum` and whole literals. It has no order, so a complex number is one.
+- `Real` adds the order and the conversions. `Integer` adds `/` that rounds down, and `%`. `Field` adds the `/` of numbers with a fraction, and the minus sign.
+- Every whole number type is `Integer`, those of C too. `Float`, `F32` and `Decimal` are `Field` and `Real`. `Bool` is no number.
+- `Floating`, with the roots, the powers and the angles, is in `std/math`.
+
+```
+fn power<T>(x: T, n: Int): T
+    needs Number<T> =
+  var r: T = 1
+  for _ in 0..n
+    r = r * x
+  r
+
+fn mean<T>(xs: List<T>): T
+    needs Field<T> =
+  xs.sum / fromInt<T>(xs.size)
+```
+
+A new number type writes the givens of the operators, `Monoid` and `IntLiteral`, and then its interfaces. Those with no operation of their own have nothing to write:
+
+```
+given Number<Money>
+```
+
+`convert` goes from any `Real` type to any other, where both are type variables:
+
+```
+fn all<A, B>(xs: List<A>): List<B>
+    needs Real<A>, Real<B> =
+  xs.map(x => convert<A, B>(x))
+```
+
+- Between two exact types every digit is kept. The whole types and `Decimal` are exact, and so are `BigInt`, `I128`, `U128`, `Rational` and `BigDecimal` of `std/numerics`.
+- When one side is a float, the value goes through the nearest `Float`. A `Decimal` made of one has the digits that the float is written with.
+- A fraction is dropped on the way to a whole number. A whole number that does not fit is a `bug`, as for `toI32`.
+- A `Decimal` takes the nearest value of 34 digits when it cannot hold them all, as for 1/3.
+
+A new exact type writes `toExact` and `ofExact`, which give and take the number in digits. Without them its values go through a `Float`:
+
+```
+given Real<Money> =
+  .toFloat(m) => m.cents.toFloat / 100.0
+  .ofFloat(x) =>
+    Money(convert<Float, Int>(x * 100.0))
+  .toExact(m) =>
+    Some(ExactNumber("{m.cents}", scale: 2))
+  .ofExact(x) =>
+    let cents = ExactNumber(x.top, x.bottom,
+      x.scale - 2)
+    Some(Money(
+      ofExact<Int>(cents).get orelse 0))
+```
+
+- An `ExactNumber` is `top / bottom` over `10^scale`. The `bottom` is `1` and the `scale` 0 when they are left out.
+
+```
+pub fn abs<T>(x: T): T needs Real<T>
+pub fn sign<T>(x: T): Int needs Real<T>
+pub fn product<C, T>(xs: C): T
+    needs Seq<C => T>, Number<T>
+```
+
+- `sign` is -1, 0 or 1, and 0 for a NaN. `product` of nothing is 1.
+
+**Arithmetic by a name.** `wrap` and `saturating` are named givens of `Number`, so a generic function computes as `+%` or as `saturatingAdd` does:
+
+```
+power(3, 60)                // a bug
+power<Int by wrap>(3, 60)
+  // -3535985420588157519
+power<U8 by saturating>(3, 60)  // 255
+```
+
+- `wrap` is there for every whole number type, but those of C. `saturating` is there for those that have `saturatingAdd`.
+
+**Aliases with a condition,** for a parameter. Each call checks the value.
+
+```
+pub alias Positive<T> = T where it > 0
+    needs Real<T>
+pub alias Negative<T> = T where it < 0
+    needs Real<T>
+pub alias NonNegative<T> = T
+    where it >= 0
+    needs Real<T>
+pub alias NonZero<T> = T where it != 0
+    needs Number<T>
+pub alias NonEmpty<C> = C
+    where not it.isEmpty
+    needs Seq<C => _>
+```
+
+```
+fn average(xs: NonEmpty<List<Float>>)
+    : Float =
+  xs.sum / xs.size.toFloat
 ```
 
 ## Literals in generic code
@@ -348,7 +476,7 @@ pub codata FloatLiteral<T> =
   .fromFloat(x: Float): T
 ```
 
-- Every number type has a given of `IntLiteral`. Only `Float` and `F32` have one of `FloatLiteral`.
+- Every number type has a given of `IntLiteral`. In core only `Float` and `F32` have one of `FloatLiteral`.
 - A literal that does not fit `T` is a bug.
 
 ```

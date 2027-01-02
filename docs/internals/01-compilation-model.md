@@ -287,7 +287,9 @@ pub fn isSome<T>(o: Option<T>): Bool = ()
 
 A surface has one hash, over the files in order with their paths, less blank lines and blanks at the end of a line. A change inside a body, a comment or a blank line leaves the hash as it was. A change to a signature, a type, a given or a constant changes it. The declarations that are not `pub` are in it too.
 
-The checker reads the core library from its surface in place of its files. A module read so has no bodies to check and none to lower. A rule that needs a body of core says so, and the unit is then checked again from the files. A unit of the core library's own package always reads the files.
+Two kinds of body stay in a surface, because the check of another module reads them: that of a function marked `@specialize`, and that of a private function which such a body or the default of a parameter calls.
+
+The checker reads each module of a dependency from its surface in place of its files, once the module is known to be free of errors. A module read so has few bodies to check and none to lower. The key of what the cache keeps of a module holds the module's own text and the surfaces of the modules it reads, so an edit inside a body checks and lowers that module alone. A rule that needs a body that was cut says so, and the unit is then checked again with that module read from its files. The rules on what a dependency reaches (X17 and X22) read facts that the cache keeps from the module's own check. A module of the unit itself is read so too, once its check gave no message; the module with `main` is always read from its files, and so is every module of a run of tests.
 
 **Three kinds of continuation**
 
@@ -310,7 +312,7 @@ In the logic, these are restrictions on the structural rules for conclusions: se
 - Generated code is safe for a shadow stack on every platform: every `ret` returns to its own `call`, and no return address is changed. A jump past frames, as a caught bug, moves the shadow stack with it, and a stack segment has a shadow stack of its own.
 - On ARM64, for Linux and Windows, a return address on the stack is signed, and checked before the return.
 
-**The linked program** is position independent in every build, so the system loads it at a random address. Imported names are bound at start and are read-only after it, and the stack holds no code.
+**The linked program** is position independent in every build, so the system loads it at a random address. Imported names are bound at start and are read-only after it, and the stack holds no code. A program for Linux has a build id, a hash of its own bytes in the note `.note.gnu.build-id`.
 
 **The packages of a program are listed inside it.** Every built program holds the names and versions of its packages, from the lockfile, in one small section. A scanner reads it to say which programs hold a package with a known fault.
 
@@ -357,4 +359,8 @@ given Add<Int, Int => Int> =
 | Compile time | `shape<T>`, `callSite()`, `embed` |
 | Hints | Unreachable, likely, prefetch |
 
-**Vector types** and their intrinsics are planned, not in version 0.1. [The roadmap](../roadmap.md) says when.
+**A vector is its words.** A `Simd<T, N>` and a `Mask<T, N>` are 2, 4 or 8 words of 64 bits, with lane 0 in the low bits of the first. The compiler supplies six functions, which make a vector of its words and give them back, `simdOf2` to `simdIn8`. Every operation is code of `core.simd` over the words, and so is its meaning for every back end.
+
+- The back end knows most operations on 16 bytes by their names, and writes them as instructions in place of that code: of SSE2 on x86-64, and of NEON on ARM64.
+- 16 bytes are two words at a call, as a small record is, and one vector register inside a function. 32 bytes are four. 64 bytes are an object of 8 words.
+- Where the lane or the size is a type variable, the vector is an object, whatever its size.

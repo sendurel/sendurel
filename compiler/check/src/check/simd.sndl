@@ -1,0 +1,238 @@
+// compiler/check/src/check/simd.sndl
+// The vectors of core, `Simd<T, N>` and the masks
+// `Mask<T, N>`, whose types say how wide they are.
+// B160: the lanes are one of ten number types, and
+// 16, 32 or 64 bytes together. B161: what a load, a
+// store and a cast ask of the types they are given.
+
+import sndl/syntax { Expr, ExprKind }
+
+/// The bytes of a lane of a type, 0 for a type that
+/// is no lane, and -1 for one that is not known.
+pub fn laneBytes(db: Db, t: Ty): Int =
+  match expand(db, t)
+    YNamed(ref, _, _, _) =>
+      let e = db.entries[ref]
+      if e.module != 0 then return 0
+      match e.name
+        "I8" => 1
+        "U8" => 1
+        "I16" => 2
+        "U16" => 2
+        "I32" => 4
+        "U32" => 4
+        "F32" => 4
+        "I64" => 8
+        "U64" => 8
+        "F64" => 8
+        _ => 0
+    YVar(_, _) => -1
+    YHole => -1
+    _ => 0
+
+// The number a value in a type is, or -1.
+fn countOf(db: Db, t: Ty): Int =
+  match expand(db, t)
+    YValue(text) => text.parseInt orelse -1
+    _ => -1
+
+/// The bytes of a vector or a mask with these type
+/// arguments; 0 when a size is not known, or is not
+/// one that a vector has.
+pub fn simdBytes(db: Db, args: List<Ty>): Int =
+  if args.size != 2 then return 0
+  let b = laneBytes(db, args[0])
+  let n = countOf(db, args[1])
+  if b <= 0 or n <= 0 or n > 64 then return 0
+  let all = b * n
+  if all == 16 or all == 32 or all == 64 then all else 0
+
+/// Whether an entry is core's `Simd` or `Mask`.
+pub fn isSimdRef(db: Db, ref: Int): Bool =
+  if ref < 0 or ref >= db.entries.size then return false
+  let e = db.entries[ref]
+  e.module == 0 and e.builtin and (e.name == "Simd" or e.name == "Mask")
+
+/// The type arguments of a vector or a mask, and
+/// the exit `none` for another type.
+pub fn simdArgs(db: Db, t: Ty): List<Ty> | none =
+  match expand(db, stripMarks(t))
+    YNamed(ref, args, _, _) =>
+      if isSimdRef(db, ref) and args.size == 2 then args else exit none
+    _ => exit none
+
+/// Why a type is no vector there is, or "" (B160).
+/// A lane or a number that is not known yet is no
+/// mistake.
+pub fn simdMisfit(db: Db, t: Ty): Str =
+  let args = simdArgs(db, t) orelse return ""
+  let b = laneBytes(db, args[0])
+  let lane = tyText(db, args[0], false)
+  if b == 0 then
+    return "a lane is an `I8` to `I64`, a `U8` to `U64`, an `F32` or an "
+      + "`F64`, and {q(lane)} is none of them"
+  let n = countOf(db, args[1])
+  if b < 0 or (n < 0 and not isKnownVal(args[1])) then return ""
+  if simdBytes(db, args) > 0 then return ""
+  let (w1, w2, w3) = (16 / b, 32 / b, 64 / b)
+  "a vector has 16, 32 or 64 bytes, which is {w1}, {w2} or {w3} lanes of "
+    + "{q(lane)}, and not {n}"
+
+/// The first vector inside a type that there is
+/// not, or "".
+pub fn simdMisfitIn(db: Db, t: Ty): Str =
+  match t
+    YNamed(_, args, _, _) =>
+      let why = simdMisfit(db, t)
+      if why != "" then return why
+      for a in args
+        let w = simdMisfitIn(db, a)
+        if w != "" then return w
+      ""
+    YTuple(items) =>
+      for x in items
+        let w = simdMisfitIn(db, x)
+        if w != "" then return w
+      ""
+    YBorrow(i) => simdMisfitIn(db, i)
+    _ => ""
+
+/// B160, for the types written in declarations.
+pub fn b160(db: !Db) =
+  for (fi, at, t) in db.simdTypes
+    let why = simdMisfit(db, t)
+    if why != "" then addMessage(!db, fi, at, "B160", why)
+
+/// B160 and B161 at a call of a function.
+pub fn simdCall(bx: BX, ev: !Env, sig: Sig, inst: Inst, at: Int) =
+  if sig.entry >= 0 and bx.db.entries[sig.entry].module == 0 then
+    simdCore(bx, !ev, sig, inst, at)
+  if sig.result is YUnit then return
+  let why = simdMisfitIn(bx.db, zonk(ev, inst.result))
+  if why != "" then
+    bmsg(!ev, at, "B160", "{q(sig.name)} gives "
+      + "{q(showTy(bx, ev, inst.result))}: {why}")
+
+/// What to add to the message that a whole number is
+/// no `Field`, where an operator on vectors asked.
+pub fn wholeLanes(db: Db, t: Ty): Str =
+  if laneBytes(db, t) <= 0 or numberIs(db, t, "F32") or numberIs(db, t, "F64")
+      then
+    return ""
+  "; lanes of whole numbers have `+%`, `-%` and `*%`, which wrap, and "
+    + "`saturatingAdd` and `saturatingSub`"
+
+fn numberIs(db: Db, t: Ty, name: Str): Bool =
+  match expand(db, t)
+    YNamed(ref, _, _, _) => db.entries[ref].name == name
+    _ => false
+
+/// B161: a lane by a number that is written there,
+/// which the vector does not have.
+pub fn laneIndex(bx: BX, ev: !Env, ct: Ty, index: Expr) =
+  let (text, below) = match index.kind
+    EInt(n) => (n, false)
+    EUnary("-", x) =>
+      match x.kind
+        EInt(n) => (n, true)
+        _ => return
+    _ => return
+  let args = simdArgs(bx.db, zonk(ev, ct)) orelse return
+  let n = countOf(bx.db, zonk(ev, args[1]))
+  let i = litDigits(text).parseInt orelse return
+  if n < 0 or (i < n and not below) then return
+  let sign = if below then "-" else ""
+  bmsg(!ev, index.range.start, "B161", "the vector has the lanes 0 to "
+    + "{n - 1}, and not {sign}{text}")
+
+// What core's functions of vectors ask.
+fn simdCore(bx: BX, ev: !Env, sig: Sig, inst: Inst, at: Int) =
+  let e = bx.db.entries[sig.entry]
+  if inst.params.isEmpty then return
+  let n = e.name[lastDot(e.name) + 1..]
+  if n == "cast" then
+    let from = simdArgs(bx.db, zonk(ev, inst.params[0].ty)) orelse return
+    let to = simdArgs(bx.db, zonk(ev, inst.result)) orelse return
+    castLanes(bx, !ev, e, from, to, at)
+    return
+  if not ["load", "loadPadded", "loadStep", "store", "storePart"].has(n) then
+    return
+  let on = simdArgs(bx.db, zonk(ev, inst.params[0].ty))
+    orelse simdArgs(bx.db, zonk(ev, inst.result)) orelse return
+  // a mask lies as items of `Bool`, which a list may
+  // hold
+  for p in inst.params
+    if p.name == "from" or p.name == "into" then
+      let why = placeMisfit(bx, ev, on, sig, zonk(ev, p.ty))
+      if why != "" then bmsg(!ev, at, "B161", why)
+
+// Why lanes do not lie side by side in a container,
+// or "".
+fn placeMisfit(bx: BX, ev: Env, on: List<Ty>, sig: Sig, t: Ty): Str =
+  let what = if sig.name.contains("store") then "stores into" else "reads from"
+  match expand(bx.db, stripMarks(t))
+    YNamed(ref, _, _, _) =>
+      let c = bx.db.entries[ref]
+      if c.module == 0 and (c.name == "Bytes" or c.name == "Array") then
+        return ""
+      if c.module == 0 and c.name == "List" then
+        let mask = simdOfMask(bx, sig)
+        let b = laneBytes(bx.db, on[0])
+        if mask or b < 0 or b == 8 then return ""
+        let lane = tyText(bx.db, on[0], false)
+        return "an item of a `List` takes 8 bytes, so lanes of {q(lane)} do "
+          + "not lie side by side in one: use {q("Array<{lane}>")}, which is "
+          + "packed"
+      "a vector {what} `Bytes`, an array, a slice or a list, and "
+        + "{q(showTy(bx, ev, t))} is none of them"
+    _ => ""
+
+fn simdOfMask(bx: BX, sig: Sig): Bool =
+  let ts = [sig.result] + sig.params.map(p => p.ty)
+  for t in ts
+    match stripMarks(t)
+      YNamed(ref, _, _, _) =>
+        if isSimdRef(bx.db, ref) then return bx.db.entries[ref].name == "Mask"
+      _ => ()
+  false
+
+// `v.cast<U>()` has the bytes of `v`: the number of
+// its lanes follows. A mask is cast to lanes of the
+// same size.
+fn castLanes(bx: BX, ev: !Env, e: Entry, from: List<Ty>, to: List<Ty>,
+             at: Int) =
+  let a = laneBytes(bx.db, from[0])
+  let b = laneBytes(bx.db, to[0])
+  if a <= 0 or b <= 0 then return
+  if e.tvars.size == 3 then
+    if a != b then
+      bmsg(!ev, at, "B161", "a mask is cast to lanes of the same size, and "
+        + "{q(tyText(bx.db, from[0], false))} has {plural(a, "byte")} and "
+        + "{q(tyText(bx.db, to[0], false))} {b}")
+    return
+  let n = from[1]
+  let m = if a == b then n
+    else if a > b then mkOp("*", [n, YValue("{a / b}")])
+    else mkOp("/", [n, YValue("{b / a}")])
+  if not unifyArgB(bx, !ev, to[1], m) then
+    bmsg(!ev, at, "B161", "a cast keeps the bits of the vector: it has "
+      + "{q(showTy(bx, ev, m))} lanes of {q(tyText(bx.db, to[0], false))}")
+
+/// The function that a list literal calls where a
+/// vector is expected, `Simd.from`: -1 for another
+/// type.
+pub fn simdFrom(bx: BX, ev: !Env, w: Ty, n: Int, spread: Bool, at: Int)
+    : Int =
+  let YNamed(ref, args, _, _) = expand(bx.db, headOfTy(ev, w))
+    orelse return -1
+  if not isSimdRef(bx.db, ref) or bx.db.entries[ref].name != "Simd" then
+    return -1
+  let ids = (bx.db.names.get(0) orelse [:]).get("Simd.from") orelse []
+  if ids.isEmpty or args.size != 2 then return -1
+  if spread then
+    bmsg(!ev, at, "V05", "a list with a spread has no known length, and "
+      + "{q(showTy(bx, ev, w))} holds its size in its type")
+  else if not tryUnify(bx, !ev, args[1], YValue("{n}")) then
+    bmsg(!ev, at, "V05", "{q(showTy(bx, ev, w))} is expected, and "
+      + "the list has {plural(n, "item")}")
+  ids[0]

@@ -56,10 +56,11 @@ A line that starts with `//:` is a line of the manifest. After the mark and one 
 | --- | --- |
 | `[dependencies]` | As in a package, with `allow` and `grant` |
 | `[dev-dependencies]` | For the test blocks of the file |
+| `[include-dependencies]` | For the block of an `include` in the file |
 | `[build]`, `[build.TARGET]` | As in a package |
 | `[vars]`, `[imports]` | As in a package |
 | `[package]` | `name`, `version` and the describing keys |
-| `[app]` | `interface = "console"` alone |
+| `[app]` | `interface = "console"` and `files`, whose paths start at the folder of the file |
 
 `kind`, `exports`, `[preludes]`, `[native]` and `[publish]` are refused: they are for a package with a `package.toml`. The name may have no group, as `name = "count"`.
 
@@ -70,6 +71,12 @@ sndl add ext/glob --file count.sndl
 ```
 
 With `--file`, the path after `--path` or `--url` is still from the working folder, and the line has it from the folder of the file.
+
+`sndl remove` takes one out:
+
+```
+sndl remove ext/glob --file count.sndl
+```
 
 ## The lockfile
 

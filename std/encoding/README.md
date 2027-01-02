@@ -2,12 +2,12 @@
 
 The package has two modules, and the module `encoding` itself holds nothing.
 
-- `encoding.text`, on this page: bytes as text, and text made safe for a place. Hex, Base32, Base64, and the percent encoding of a URL.
+- `encoding.text`, on this page: bytes as text, and text made safe for a place. Hex, Base32, Base58, Base64, Base85, PEM, the percent encoding of a URL, the entities of HTML, and media types.
 - `encoding.binary`: numbers as bytes, [binary](docs/binary.md).
 
 A format of data, such as CSV or JSON, is a package of its own.
 
-Every function takes the whole text or the whole run of bytes, and gives its result whole. There is no coding in pieces. A `bad` of a decoder has the byte offset of the mistake; where the decoded bytes of a URL are not UTF-8, the offset is 0.
+A function takes the whole text or the whole run of bytes, and gives its result whole. Base64 is also coded in pieces, through a writer and a reader. A `bad` of a decoder has the byte offset of the mistake; where the decoded bytes of a URL are not UTF-8, the offset is 0.
 
 ```
 import std/encoding.text {
@@ -75,7 +75,7 @@ Both are from RFC 4648. Three bytes become four characters.
 | `=` at the end, read | required | with or without |
 | Where it is used | mail, PEM, data in JSON | a URL, a file name, a token |
 
-- Neither writes a line break, and neither reads one. A space or a line break takes `bad`.
+- Neither writes a line break, and neither reads one. A space or a line break takes `bad`. Lines have functions of their own.
 - Reading takes `bad` for a character of the other alphabet, and for bits left over in the last character. So each run of bytes has one text.
 
 ```
@@ -83,6 +83,84 @@ base64(b"fo")      // "Zm8="
 base64Url(b"fo")   // "Zm8"
 fromBase64("Zm8")  // takes bad
 ```
+
+## Base64 in lines
+
+```
+pub fn base64Lines(b: Bytes,
+    width: PositiveInt = 76,
+    lineEnd: Str = "\r\n"): Str
+pub fn fromBase64Lines(s: Str): Bytes
+    | bad: ParseError
+```
+
+- Each line has `width` characters but the last, and each ends with `lineEnd`. The defaults are those of mail.
+- `fromBase64Lines` passes over spaces, tabs and line breaks. The padding is required.
+
+## Base64 in pieces
+
+```
+pub unique codata Base64Writer =
+  .write(data: Bytes) | io: IoError
+  .flush() | io: IoError
+  .finish() | io: IoError
+
+pub fn base64Writer(to: Writer,
+    width: NonNegInt = 0,
+    lineEnd: Str = "\r\n"): Base64Writer
+pub fn base64Reader(src: Reader): Reader
+```
+
+- The writer holds up to two bytes until the next ones come. `finish` writes them and the padding. With a `width` the text has lines.
+- The reader passes over spaces and line breaks, and takes `io` with `Invalid` for a text that is not base64.
+
+## PEM
+
+```
+pub data PemBlock =
+  (label: Str, data: Bytes)
+
+pub fn pem(label: Str, data: Bytes): Str
+pub fn fromPem(s: Str): List<PemBlock>
+    | bad: ParseError
+```
+
+- `pem` writes a `BEGIN` line, the base64 in lines of 64, and an `END` line, each ended by a line feed.
+- `fromPem` gives every block, and passes over what stands outside them. The headers of the old encrypted keys are not read.
+
+## Base85 and Base58
+
+```
+pub fn base85(b: Bytes): Str
+pub fn fromBase85(s: Str): Bytes
+    | bad: ParseError
+pub fn base58(b: Bytes): Str
+pub fn fromBase58(s: Str): Bytes
+    | bad: ParseError
+```
+
+- `base85` has the alphabet of RFC 1924, as git writes it: five characters for four bytes.
+- `base58` has the alphabet of Bitcoin, with no `0`, `O`, `I` or `l`. Its work grows with the square of the size, so it is for keys and ids.
+
+## HTML
+
+```
+pub fn htmlEscape(s: Str): Str
+pub fn htmlUnescape(s: Str): Str
+```
+
+- `htmlEscape` writes `&`, `<`, `>`, `"` and `'` as entities.
+- `htmlUnescape` reads those, `&apos;`, `&nbsp;` and codes such as `&#65;`. Other entities stay as they are.
+
+## Media types
+
+```
+pub fn mimeType(ending: Str): Option<Str>
+pub fn endingOfType(mediaType: Str)
+    : Option<Str>
+```
+
+The list has the common endings. `mimeType(".png")` is `Some("image/png")`.
 
 ## The percent encoding
 
@@ -101,6 +179,14 @@ urlEncode("a b/c")  // "a%20b%2Fc"
 urlEncode("á")      // "%C3%A1"
 urlDecode("100%")   // takes bad
 ```
+
+## A float as Python writes it
+
+```
+pub fn pythonFloat(x: Float): Str
+```
+
+`pythonFloat`, of `std/encoding.text`, gives the shortest text of a float in the form of Python's `repr`: `2.0`, `1e+20`, `1.5e-07`, `inf`, `nan`. Use it for files that a Python program, or a test against one, compares byte for byte.
 
 ## Prelude
 

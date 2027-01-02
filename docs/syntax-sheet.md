@@ -97,7 +97,7 @@ let kept: Captured<Int | bad: ParseError> = r
 assert parts > 0            // a bug if false
 
 fn later(x: Int): Str =     // not written
-  notImplemented()          // a bug if run
+  notImplemented()          // a warning
 
 supervise
   on bug(b) =>
@@ -166,6 +166,13 @@ data Port = Int where 1 <= it <= 65535
 
 // for a parameter: an Int, checked per call
 alias NonNegInt = Int where it >= 0
+
+// with what the condition needs
+alias Positive<T> = T where it > 0
+    needs Real<T>
+alias NonEmpty<C> = C
+    where not it.isEmpty
+    needs Seq<C => _>
 
 data HttpStatus: U16 =  // cases as numbers
   | Ok = 200
@@ -342,7 +349,7 @@ xs.reverse        // pure: no parentheses
 counter.next()    // changes state
 
 xs.map(x => x * 2)
-pairs.map(((a, b)) => a + b)
+pairs.map((a, b) => a + b)     // each pair
 
 retry(3) { fetch(url) }
 
@@ -413,6 +420,11 @@ with Db = tx          // only the block
   save(order)
   audit(order.id)
 
+fn under<A, T>(a: A, body: {T needs A}): T
+    needs Effect<A> =
+  with A = a          // `A` stands for one
+  body()
+
 let t  = now()         // an operation
 let t2 = Clock.now()   // the full form
 
@@ -476,6 +488,14 @@ fn logged<E>(inner: E): E
   }
 
 let a = reply(Db.find, draft)
+
+// the clause for each operation of an
+// effect that has no clause of its own
+handle body()
+  .save(d) => resume(0)
+  call(c: Call<Db>) =>
+    log(c.text)
+    resume(c.pass())
 ```
 
 ## Resources and state
@@ -510,6 +530,21 @@ fn openDb(url: Str): resource Db =
 
 with Db = openDb(url)
 
+// a value that must be finished: `use`
+// closes it on an exit, a bug and a cancel
+@finish
+resource codata Tx =
+  .insert(u: User) | db: DbError
+  .close()
+
+fn save(db: &Db, u: User) | db: DbError =
+  use tx = db.begin()
+  tx.insert(u)
+  tx.commit()   // on each normal way
+
+// each item of a list is handed over
+txs.consume(tx => tx.commit())
+
 fn sum(xs: List<Int>): Int =
   var total = 0
   for x in xs
@@ -537,6 +572,14 @@ let ids = words.map(w => intern(!table, w))
 let xs = drain(&c, 3)   // lend
 let ch = &s.child       // a name for a borrow
 
+// a function gives back a borrow of
+// what it is lent
+fn leftOf(p: &Pair): &Counter = p.left
+let c = leftOf(&p)      // holds `p`
+// a generator that lends what it yields
+fn each(b: &Bag)
+    needs Yield<&Counter> = ...
+
 let buf = Array<U8>(64)  // zeros
 buf[0] = 7               // no var needed
 let names = Array<Str>(3, fill: "")
@@ -545,7 +588,20 @@ fn sort(xs: ![Int]) = ...
 let header = &buf[0..16]   // reads
 let body   = &buf[16..]
 let win    = !buf[16..]    // stores
+
+// a vector: 16, 32 or 64 bytes of lanes
+let v: F32x4 = [1.0, 2.0, 3.0, 4.0]
+let w = v * 2 + F32x4.splat(0.5)
+let m = w.gt(v)          // Mask<F32, 4>
+let most = m.select(w, v)
+let n = U32x4.splat(7) +% [1, 2, 3, 4]
 sort(!nums[..n])           // the call says so
+// a list too: `&xs`, and `!xs` of a `var`
+var xs = [3, 1, 2]
+sort(!xs[1..])             // [3, 1, 2]
+// a type with a slice in it is a borrow
+data Window = (items: &[Int], at: Int)
+let w = Window(&xs, 1)     // holds `xs`
 
 fn pop<T>(xs: !List<T>): T | empty = ...
 
@@ -569,8 +625,9 @@ let r = race
   fetch(mirrorB)
 
 scope s
-  for conn in l.accept()
-    s.spawn {
+  loop
+    // the task owns the connection
+    s.spawn(l.accept()) { conn =>
       use c = conn
       respond(c, routes)
     }
@@ -590,6 +647,17 @@ scope s
       for j in ch.drain()
         work(j)
     }
+
+// a channel of resources: the scope closes
+// what is left
+scope s
+  let ch = s.channel<Conn>(16)
+  s.spawn {
+    loop
+      use c = ch.receive() orelse break
+      respond(c, routes)
+  }
+  ch.send(l.accept()) orelse ()
 
 shield {
   charge(order)
@@ -770,6 +838,9 @@ given<T> Show<List<T>> needs Show<T> =
   .show(xs) =>
     "[" + xs.map(literal).join(", ") + "]"
 
+// a given with nothing to write
+given Number<Vec3>
+
 // an operator through a given
 given Add<Vec3, Vec3 => Vec3> =
   .add(a, b) =>
@@ -833,6 +904,10 @@ import billing.tax
 import billing { Invoice, total as sum }
 import billing.tax { * }
 import std/log { *, minLevel }
+// braces give the prefix too: `log.warn(x)`
+
+// passes the name on as this module's own
+pub import billing.rates { Rate }
 
 pub opaque data InvoiceId = InvoiceId(Int)
 pub alias Cents = Int
@@ -921,6 +996,12 @@ let crc = comptime { buildTable() }
 // more than 1 million steps
 @limit(steps: 50_000_000)
 let big = comptime { buildBigTable() }
+
+// source for the module, from a block
+include comptime {
+  proto.module(embed<Str>("data/a.proto"))
+}
+
 let schema: Str =
   embed("data/schema.sql")
 
@@ -997,6 +1078,44 @@ extern "C"
 
 // a function that C calls
 export "C" fn answer(): CInt = 42
+
+// a function in assembly, with a table
+@when(build.target.arch == X64)
+extern "sysv64"
+  fn at(i: I64): U32 =
+    asm(r"""
+      lea rax, [rip + {t}]
+      mov eax, dword ptr [rax + rdi*4]
+      ret
+      """, t: table(squares))
+
+// it needs a feature of the processor
+@cpu(Crc32cNi)
+extern "sysv64"
+  fn step(c: U32, w: U64): U32 =
+    asm(comptime { stepText() })
+
+let c2 = if cpu.has(Crc32cNi) then
+    unsafe step(c, w)
+  else plainStep(c, w)
+
+// a block of assembly with operands
+@when(build.target.arch == X64)
+fn stamp(seed: U64): (U64, U32) =
+  unsafe asm(r"""
+    rdtsc
+    xor {s}, rax
+    """,
+    s: inout(reg, seed),
+    output<U32>(edx),
+    k: table(squares),
+    n: number(16),
+    options: [wipe])
+
+// the default, and a version for a target
+fn turn(x: U32): U32 = plain(x)
+@when(build.target.arch == Arm64)
+fn turn(x: U32): U32 = unsafe rev(x)
 ```
 
 A value in a type:

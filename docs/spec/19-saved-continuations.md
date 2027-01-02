@@ -89,6 +89,16 @@ fn next<T>(
 - A copy is allowed only for the continuation of an operation that is marked `@multishot`. No cleanup is pending in a block under such an operation, since `use` and `defer` are refused there.
 - Inside the clause, where the operation is known, a copy of the `resume` of an operation that is not `@multishot` is a compile error. A kept continuation does not say its operation, so a copy of one elsewhere is checked when it runs, and is a `bug`.
 - A name that holds a continuation of effects with no `@multishot` operation, as a `Pull` does, is not held where a `@multishot` operation is performed. The rest of the block may run more than once, and the continuation only once. It is a compile error.
+- The same holds for a value with no name: a list that a `for` walks, and a value that a call lends with `&`.
+- A function whose type is marked `unique` runs once, and may hold such a continuation. Held where a `@multishot` operation is performed and used on a way after it, it is a compile error too. One that was called before and is not used again is fine, and so is one used only in another arm of the `if` or `match`. In a loop the next round counts, and so do the arms below a guard that performs the operation.
+
+```
+fn run(g: unique keep () -> Int)
+    : Int needs Ask =
+  let n = ask()            // error
+  n + g()
+```
+
 - An `Array`, on its own or in data, is not held there either, nor is a value whose type is a variable marked `unique`. Both runs would change the one array. This also counts for one with no name yet, as in `two(Array<Int>(2), ask())`: take the answer on a line before. Use a `List`, which each run has for itself. A name counts to the end of its block, also when nothing uses it again. An array made after the operation is fine. It is a compile error.
 - `@multishot` stands on an operation of an effect, and nowhere else. On a function, a type or an operation of an interface it is a compile error.
 - A copy takes the whole captured part.
@@ -113,15 +123,32 @@ Let `k` be `tally` stopped at its first `ask`, and `c` its copy. Answering 1 and
 
 - `k.copy()` borrows `k` and gives an owned continuation. So an object that holds a `Resume` can hand out a fresh copy at each observation and keep its own. `copy` is the one operation that takes a unique value by borrow and gives an owned one.
 
-**A jump between two continuations runs in constant space.** It is a goal for the version that builds `Resume` values, and is designed with them.
+**A jump between two continuations runs in constant space.** A clause takes the continuation of one side, and ends with `become` of a call that resumes the other.
 
 ```
-.swap(p, ys, that) =>
-  handle that.resume(next)
-    .swap(q, zs, k) => ...
+effect Turn =
+  .transfer(to: Side, n: Int): Msg
+
+fn run(body:
+    unique keep () -> Int needs Turn)
+    : Int =
+  handle body()
+    .transfer(to, n) =>
+      become run(() =>
+        to.resume(Msg(n, resume)))
 ```
 
-- A `handle` whose block is one `k.resume(v)`, in the last position of a clause of the same handler, replaces the installation of that clause and adds none.
-- `become k.resume(v)` ends the clause, and the answer of the continuation is the answer of the clause. No caller waits.
+- `become` in a clause ends the clause, the `handle` and the function around it. The new call of `run` takes their place, so one handler is installed at any time.
+- A block of a `handle` that is one call of a function value, as `body()`, is replaced by what it calls. When that ends with `to.resume(v)`, the block of `to` goes on as the block of the handle, and no frame waits for it.
+- At that call the handle gives up the function that is its block, when the call reads nothing of it. So a block may take a function from a list and its clause may put the new continuation into the same list: the list and the continuation do not hold each other, and both are freed.
+- Ten million jumps take the memory that a thousand take.
+- Without `become` the program gives the same answer. Each jump then leaves a call of `run` and its handler behind.
+- Blocks and control flow has the rule of `become` in a clause.
+
+**A kept continuation costs what its block uses.** While it waits it holds the frames of its block, from the operation up to the handler, and what they hold.
+
+- A block that is a few calls deep takes under a kilobyte. A scheduler may keep hundreds of thousands, and the memory of the machine is the limit.
+- `maxStack` of the manifest does not count those that wait. It is for the stacks that run.
+- On Windows each one keeps 128 KB of address space for now, and 8,192 can wait at one time.
 
 A kept continuation lives in its process. It has no stored form, and it cannot be resumed in another process.

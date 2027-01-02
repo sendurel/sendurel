@@ -21,6 +21,8 @@ All are in `src/runtime/`.
 | `abi_arm64.sndl` | the page size on ARM64 |
 | `abi_x64.sndl` | the page size on x64 |
 | `aes.sndl` | AES-GCM for std/crypto |
+| `aes_arm64.sndl` | its blocks in assembly on ARM64 |
+| `aes_x64.sndl` | the same on x64 |
 | `answer.sndl` | one handler over a whole effect, for mocks |
 | `arith.sndl` | number operators as functions |
 | `array.sndl` | arrays and slices |
@@ -33,6 +35,7 @@ All are in `src/runtime/`.
 | `cpu.sndl` | the check of the processor, SHA, CRC |
 | `cpu_arm64.sndl` | that check on ARM64 |
 | `cpu_x64.sndl` | that check on x64 |
+| `find_x64.sndl` | the search for a method of an object on x64, a routine with no convention |
 | `derived.sndl` | derived `Eq`, `Ord`, `Hash`, `Show` |
 | `digits.sndl` | hex, base32, base64, Adler-32, by words |
 | `entries.sndl` | the sorted list of a folder's entries |
@@ -41,6 +44,8 @@ All are in `src/runtime/`.
 | `format.sndl` | format specifiers |
 | `gen.sndl` | collectors of generators, float "near" |
 | `group.sndl` | groups of tasks: `par`, `race`, `scope` |
+| `hash_arm64.sndl` | SHA and CRC in assembly on ARM64 |
+| `hash_x64.sndl` | the same on x64 |
 | `heap.sndl` | blocks of small objects |
 | `host.sndl` | the system, but for files (not Windows) |
 | `host_windows.sndl` | the same on Windows |
@@ -50,11 +55,15 @@ All are in `src/runtime/`.
 | `interrupt.sndl` | Ctrl+C, the terminate signal, `quit` |
 | `io.sndl` | console, `bug`, arguments, test lines |
 | `kernels.sndl` | std/math's sums over `Float` lists |
+| `kernels_arm64.sndl` | their loops in assembly on ARM64 |
+| `kernels_x64.sndl` | the same on x64 |
 | `list.sndl` | lists and ranges |
 | `live.sndl` | objects left alive by a test |
 | `lock.sndl` | locks between threads, made-once values |
 | `map.sndl` | sets and maps |
 | `mem.sndl` | objects, counts, cells, copies |
+| `netwait.sndl` | the wait of std/net for a socket (not Windows) |
+| `netwait_windows.sndl` | the same on Windows |
 | `num.sndl` | `fixed` and `parseFloat` |
 | `pow.sndl` | `x ** y` of floats |
 | `procs_linux.sndl` | processors and machine facts on Linux |
@@ -63,6 +72,7 @@ All are in `src/runtime/`.
 | `search.sndl` | the search for a byte and for a text |
 | `seq.sndl` | `Seq`, `Eq`, `Ord`, `Show`, hashes |
 | `signals.sndl` | signals read from a list |
+| `tables.sndl` | the tables of numbers of the assembly |
 | `text.sndl` | text and how values are shown |
 | `thread.sndl` | threads, and probes used by tests |
 | `timer.sndl` | timers and `sleep` |
@@ -78,10 +88,14 @@ All are in `src/runtime/`.
 `unicode.sndl`, and `NOTICE` has the license of
 its data. A set or a map of up to 64 items is a
 sorted list, a larger one a tree of such lists;
-the head of `map.sndl` has the form. The
-routines behind `aes.sndl`, `cpu.sndl` and
-`kernels.sndl` are in files of the machine
-level.
+the head of `map.sndl` has the form.
+
+A routine in assembly is a function of an
+`extern` with an `asm(...)`, marked `@cpu` with
+what it needs. `has(bit)` of `cpu.sndl` guards
+it: the rule B110 of the checker leaves the
+runtime out. `cpu.has` of core reads the same
+word.
 
 ## Environment variables
 
@@ -92,6 +106,8 @@ place of `SNDL_`, and that name wins.
 | Variable | Meaning |
 | --- | --- |
 | `SNDL_STACK_MB` | megabytes of stack per thread; wins over `maxStack` |
+| `SNDL_PARK_MB` | megabytes that continuations may hold while they wait in place, 16 when not set |
+| `SNDL_PARK` | `1`: each continuation is put away as soon as it waits, for tests |
 | `SNDL_CPU` | `plain`: no routines by processor instructions |
 | `SNDL_HASH_SEED` | a number that fixes the hash key |
 | `SNDL_CGROUP` | folder read as the root of the Linux limit files, for tests |
@@ -262,6 +278,16 @@ handler that may wait, has a chain of its
 own, given back at its end. Up to 32 segments
 of the least size are kept for the next chain
 (`freeSegments`).
+
+A kept continuation waits on the segment of its
+block. When those that wait hold more than 16 MB,
+or `SNDL_PARK_MB`, the older half is put away
+(`putAway` of `cont.sndl`): the bytes of each stack
+go to the heap, and the pages go back to the system,
+which keeps their addresses. A use of the
+continuation brings them back. The segments that
+were put away do not count towards the bound. Not
+on Windows.
 
 Below a segment's limit is a margin for the
 routines and for C: 16 KB on Linux and macOS,

@@ -19,6 +19,7 @@ A message ends in its code, as `[U01]`, and the entry has the code as its headin
 | [U16](#u16) | A clause keeps `resume`, and the block is borrowed |
 | [U18](#u18) | A branch of `par` changes a variable |
 | [U20](#u20) | An `@inplace` variable would be copied |
+| [U22](#u22) | A function gives back a borrow of its own value |
 | [X01](#x01) | An exit the signature does not list |
 | [X03](#x03) | One exit name with two types |
 | [X04](#x04) | One clause for two types |
@@ -164,6 +165,28 @@ If the function must own the value, it takes `cs: List<Counter>` and removes the
 
 A borrow may have a name, as `let d = &c`, and the name is lent on in the same way. It is not moved, stored or returned either.
 
+An index lends its item, since the list, the array or the map keeps it. So `let c = cs[0]` is refused when the items are not plain:
+
+```
+fn first(cs: List<Counter>): Int =
+  let c = cs[0]
+  c.next()
+
+fn main() = print(first([counter(0)]))
+```
+
+Name the item in its place:
+
+```
+fn first(cs: List<Counter>): Int =
+  let c = &cs[0]
+  c.next()
+
+fn main() = print(first([counter(0)]))
+```
+
+To have the item itself, take it out with `pop`, or put another in its place: `let c = exchange(!cs[0], counter(9))`.
+
 ### U03
 
 > `c` is moved inside a loop, and the next round would find it moved: move it after the loop, or make it a `var` that gets a new value [U03]
@@ -207,6 +230,8 @@ fn main() =
   let xs = [1, 2].map(n => n + peek(&c))
   print("{xs}")
 ```
+
+U04 also refuses a move in the guard of an arm, as `Some(c) if take(c) > 3 => 1`. When the guard is false, the arms below still match the value.
 
 ### U05
 
@@ -331,7 +356,15 @@ fn main() =
   visit(&d, 2) orelse print("shut")
 ```
 
-U09 also says "is dropped at the end of" when no line closes the resource at all.
+U09 also says "is dropped at the end of" when no line closes the resource at all. It says "nothing closes" where a part of a value is taken, and another part that is a resource stays behind, as in `Two(a, _) => a.close()`.
+
+A resource with no name has nothing that closes it, unless it moves on at once. To call it, or to lend it, give it a name with `use`:
+
+```
+door().enter(1)      // error
+use d = door()
+d.enter(1)           // ok
+```
 
 ### U10
 
@@ -540,6 +573,56 @@ fn main() =
 ```
 
 If a copy is what you want, leave `@inplace` out. [Fast code with much state](fast-state.md) says where a copy matters.
+
+### U22
+
+> `fresh` gives back a borrow, and `c` belongs to this function, so it is gone when the caller gets it: give back a borrow of what a parameter lends, or the value itself [U22]
+
+The result `&Counter` says that the caller gets a look at an object that lives somewhere else. `c` lives in the function, and ends with it.
+
+```
+unique codata Counter =
+  .next(): Int
+
+unique data Pair =
+  (left: Counter, right: Counter)
+
+fn counter(): Counter =
+  var n = 0
+  .next() =>
+    n += 1
+    n
+
+fn fresh(p: &Pair): &Counter =
+  let c = counter()
+  c
+
+fn main() =
+  let p = Pair(counter(), counter())
+  print("{fresh(&p).next()}")
+```
+
+Give the value itself, with the result `Counter`:
+
+```
+unique codata Counter =
+  .next(): Int
+
+fn counter(): Counter =
+  var n = 0
+  .next() =>
+    n += 1
+    n
+
+fn fresh(): Counter =
+  let c = counter()
+  c
+
+fn main() =
+  print("{fresh().next()}")
+```
+
+A part of a parameter that is lent may be given back as a borrow: `fn leftOf(p: &Pair): &Counter = p.left`.
 
 ## Exits
 

@@ -39,7 +39,7 @@ A file marked `@file:when(...)` is compiled only for matching targets. It is the
 
 The example shows the form for an effect with a default provider. `Fs` itself has none: `main` is given `Env` and `Console` only, and installs `Fs` with `with`, as Packages says. The host's provider is the value `fs.hostFs`, marked `@builtin`, so the compiler supplies it for each target.
 
-**Any declaration can differ by target** the same way. Files marked `@file:when` may each declare the same name, a value, a function or a type. Each target compiles exactly one of them, and every one has the same type. The checker checks the set of each target: none or two for one target is a compile error.
+**Any declaration can differ by target** the same way. Files marked `@file:when` may each declare the same name, a value, a function or a type. Each target compiles exactly one of them, and every one has the same type. Two whose conditions hold for one target are a compile error, and so is none.
 
 ```
 // src/term/unix.sndl
@@ -52,6 +52,21 @@ pub let lineEnd: Str = "\n"
 
 pub let lineEnd: Str = "\r\n"
 ```
+
+**A declaration with no condition is the default** beside its versions. A target takes the version whose condition holds, and the default where none does.
+
+```
+fn turned(x: U32): U32 = plain(x)
+
+@when(build.target.arch == X64)
+fn turned(x: U32): U32 =
+  unsafe bswap(x)
+```
+
+- The interpreter and compile time always take the default. So a function in assembly has a twin in Sendurel that both can run.
+- The versions may stand beside the default or in files marked `@file:when` of its module.
+- They have one signature: the same parameters, result, exits, effects, `pub` and `@cpu`. A call may reach any of them.
+- It holds for functions of Sendurel, and for a value whose versions are in files of their own. A function of an `extern`, a given and a test have no default.
 
 - Application code uses `Fs` and never mentions the operating system.
 - A capability that exists on one platform only, such as the Windows registry, is an effect whose provider file exists only there. Using it elsewhere is a compile error unless a fallback provider is supplied.
@@ -165,7 +180,9 @@ package.toml [LIB]
 - A static library says which other libraries of the system it calls with `needs`. A program for glibc names them. One for Windows imports each function from the DLL that has it, and one for macOS loads each library.
 - A static library for Windows is built for the universal C runtime alone, as llvm-mingw and GCC of MinGW build. One that Visual C++ built with its usual switches asks for the static part of Microsoft's runtime, which the toolchain does not carry: the link names what is missing.
 - The code that C runs before `main` runs: `.init_array`, `.CRT$XC` and `.ctors` of Windows, `__mod_init_func` of macOS. The probe of the stack that a C compiler calls for a large frame is in the linker. Other helper functions of a compiler, as a division of 128 bits, are not: a library brings them in its own archive.
-- On Windows and macOS a static library has no variable of a thread and no code for the end of the program. The link says so by name.
+- A static library may have variables of a thread on every system. For Windows the archive brings the table that names them, `_tls_used`, as the start files of MinGW do.
+- An archive for Windows may hold the records of an import library. Each says which DLL has a name, so `needs` need not list that DLL.
+- Code of C for the end of the program does not run on Windows, where `.dtors` is left out, and stops the link for macOS.
 
 ```
 src/zlib/zlib.sndl:3:16: no package gives
@@ -253,12 +270,13 @@ With a musl target, a build on the system makes a program with no C library insi
 
 A single file that unpacks its shared libraries at first start is not offered.
 
-**Cross-compiling needs only a target setting.** The toolchain carries what each target needs as data: musl built for each Linux target, and the list of glibc's names. A call into a Windows system DLL needs only the names in its `extern` declaration, and a shared library of another system only the file's name in its package. One case does not cross: a `.lib` built with Microsoft's compiler that wants Microsoft's static runtime links only on Windows.
+**Cross-compiling needs only a target setting.** The toolchain carries what each target needs as data: musl built for each Linux target, the list of glibc's names, and the names that each DLL of Windows gives. A call into a Windows system DLL needs only the names in its `extern` declaration, and a shared library of another system only the file's name in its package. One case does not cross: a `.lib` built with Microsoft's compiler that wants Microsoft's static runtime links only on Windows.
 
 **The linker.** The toolchain has a linker of its own, written in Sendurel. It links every target, and signs a program for macOS itself.
 
 - The variable `SNDL_LINKER=lld` makes LLVM's lld link in its place.
 - lld is the program `SNDL_LLD` names, or `ld.lld`, `lld-link` or `ld64.lld` on the path.
 - musl for a static Linux program is carried under `vendor/`. `SNDL_MUSL` names another folder of it.
+- The names that the DLLs of Windows give are in `vendor/windows/names.txt`, a text file. The linker reads it when a static library goes into a program for Windows, to find the DLL of each function that the library calls.
 
 **macOS.** A program for macOS is linked by the tool and signed ad hoc, with the hardened runtime. It runs on the Mac that built it and on others, but it carries no name of a developer.

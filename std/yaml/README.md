@@ -35,7 +35,7 @@ pub fn encode<T>(value: T,
 - A field that is `None` is left out, unless the options say otherwise. A missing field and `null` both read as `None`.
 - A whole number reads into a `Float` field, since people write `rate: 1`.
 - A number never reads into a `Str` field: `version: 1.10` is `bad` there, and `version: "1.10"` is right.
-- A value of `Bytes` is not written yet, and `encode` of it is a `bug`.
+- A value of `Bytes` is a text in base64, with the padding, as in `std/json`: `3q0=`.
 
 ```
 data Port = (number: Int, open: Bool)
@@ -66,7 +66,9 @@ pub data Options =
   (codec: CodecOptions,
    tags: Tags,
    merge: Bool,
-   copies: Int)
+   copies: Int,
+   indent: Int = 2,
+   width: Int = 0)
 
 pub data Tags = | RefuseTags | PassOver
 
@@ -79,6 +81,7 @@ pub let defaults: Options =
 - `tags` says what a tag does that YAML's core does not have, as `!Ref`. It is `bad`, or passed over.
 - `merge` says whether `<<` merges another map.
 - `copies` limits what aliases may add. 0 refuses every alias.
+- `indent` and `width` lay out what is written. See [Indent and width](#indent-and-width).
 
 ```
 let loose =
@@ -109,8 +112,10 @@ pub fn parseAll(text: Str,
     options: Options = defaults)
     : List<Yaml>
     | bad: ParseError
-pub fn encode(doc: Yaml): Str
-pub fn encodeAll(docs: List<Yaml>): Str
+pub fn encode(doc: Yaml,
+    options: Options = defaults): Str
+pub fn encodeAll(docs: List<Yaml>,
+    options: Options = defaults): Str
 pub fn inline(y: Yaml): Str
 ```
 
@@ -150,6 +155,24 @@ yaml.encode(doc)
 //   - "no"
 ```
 
+## Indent and width
+
+```
+let how = yaml.defaults with (
+  indent: 4, width: 20)
+yaml.encode(Fields(["a": Fields([
+  "b": Text("one two three")])]), how)
+// a:
+//     b: >-
+//         one two
+//         three
+```
+
+- `indent` is the spaces of a level, 1 to 9. What follows a dash stands two columns in, whatever it is.
+- `width` 0, the default, folds nothing. Else a text of one line that would pass the width is written under `>-`, broken at its spaces.
+- A line may still pass the width: a long word is not cut, and a space beside another blank is no place to break. Keys, numbers, brackets and texts under `|` are not folded.
+- An indent out of range and a negative width are a `bug`.
+
 ## Walking a value
 
 ```
@@ -167,6 +190,7 @@ pub fn kind(y: Yaml): Str
 - Each reader gives the value when it is of its kind, and takes the exit `none` when it is not. `float` reads a whole number too.
 - `doc["key"]` reads a field of a map, and `doc[2]` an item of a list. Both take `none` for a key or a place that is not there.
 - `doc with ["key": v]` stores a field, and is a `bug` on a value that is not a map.
+- `doc with ["a": ["b": v]]` goes into the part under `"a"` and keeps the rest of it. It is a `bug` when `"a"` is not there.
 - `kind` names the kind of a value, for a message.
 
 ```
@@ -200,26 +224,31 @@ pub opaque data Document
 
 pub fn document(text: Str): Document
     | bad: ParseError
+pub fn documentAll(text: Str): Document
+    | bad: ParseError
 pub fn tree(d: Document): Yaml
+pub fn trees(d: Document): List<Yaml>
 pub fn render(d: Document): Str
 pub fn set(d: Document,
-    path: List<Str>,
-    value: Yaml): Document
+    path: List<Str>, value: Yaml,
+    at: Int = 0): Document
     | bad: ParseError
 pub fn remove(d: Document,
-    path: List<Str>): Document
+    path: List<Str>,
+    at: Int = 0): Document
     | bad: ParseError
-pub fn places(d: Document)
+pub fn places(d: Document, at: Int = 0)
     : List<(List<Str>, Int)>
 ```
 
 - `document` reads a text of one document to change it. An unknown tag is passed over, and stays in the text.
+- `documentAll` reads a text of any number of documents, as a file of Kubernetes has them. `at` says which one `set`, `remove` and `places` work on, from 0. One that is not there is a `bug`. No document is added or taken away.
 - `render` gives the text. What was not changed is byte for byte as it was read.
 - `set` changes the value at a path. A step is a key, or the place of an item, as `"0"`. The place after the last adds an item. A key that is not there goes after the last one of its map, with the maps on the way to it.
 - `remove` takes an entry away with the comments on the lines right above it. Nothing changes when the entry is not there.
 - Comments stay, but for those inside a list or a map that is replaced or taken away.
 - The changed text is read again. When it does not hold the change and nothing else, the call is `bad`: the value of an anchor that an alias uses cannot be changed, and neither can a tagged value to one that its tag does not fit.
-- `tree` gives the value as a `Yaml`.
+- `tree` gives the value of the first document as a `Yaml`, and `trees` that of each.
 
 - `places` gives the path of each entry and the byte offset of its key or its dash, in the order of the text. What an alias or a merge brings is not there again.
 
@@ -231,6 +260,16 @@ let d2 = yaml.set(d,
   Whole(8080))
   on bad(e) => return
 writeText(path, yaml.render(d2))
+```
+
+```
+let all = yaml.documentAll(
+    "a: 1\n---\nb: 2\n")
+  on bad(e) => return
+let next = yaml.set(all, ["b"],
+  Whole(3), at: 1)
+  on bad(e) => return
+yaml.render(next)  // a: 1, ---, b: 3
 ```
 
 ## Events

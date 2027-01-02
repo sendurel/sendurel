@@ -85,9 +85,13 @@ pub fn shuffle<T>(xs: List<T>): List<T>
     needs Random
 pub fn sample<T>(xs: List<T>, k: Int)
     : List<T> needs Random
+pub fn pickWeighted<T>(xs: List<T>,
+    weights: List<Float>): T | empty
+    needs Random
 ```
 
 - `pick` is one element. It takes `empty` for an empty list.
+- `pickWeighted` is one element, as likely as its weight says. One of weight 2 comes twice as often as one of weight 1, and one of weight 0 never. It takes `empty` for an empty list. Lists of two sizes are a `bug`, and so are a weight below zero, infinite or a NaN, and weights that are all zero.
 - `shuffle` gives the elements in a random order.
 - `sample(xs, k)` gives `k` elements from `k` different places, in a random order. A `k` below zero or above the size is a `bug`.
 
@@ -96,6 +100,9 @@ let first = random.pick(players) orelse
   return
 let order = random.shuffle(players)
 let jury = random.sample(players, 3)
+let prize = random.pickWeighted(
+  ["none", "cup", "car"],
+  [90.0, 9.0, 1.0]) orelse return
 ```
 
 ## What a seed fixes
@@ -142,6 +149,22 @@ let (out, next) = step(g)
 // out is what Random.next() gives next
 ```
 
+## A second stream
+
+```
+pub fn jump(g: RngState): RngState
+```
+
+`jump` gives the state 2^128 draws further on, without making them. So one seed gives streams that do not overlap, one for each part of a program, as each task or each player. It is the `jump` of the reference code of `xoshiro256**`. A call takes the time of 256 draws.
+
+```
+let first = RngState.seed(7)
+let second = random.jump(first)
+with Random = random.fromState(second)
+```
+
+## Check values
+
 Check values, for `seeded(0)` and `seeded(42)`: the state after filling, then the first three outputs.
 
 ```
@@ -175,6 +198,7 @@ How a draw is made from `next()`:
 | `normal(mean, sd)` | Box and Muller's way, one number from two draws: `u` is 1 minus `float()`, then `v` is `float()`. The result is `mean + sd * sqrt(-2.0 * ln(u)) * cos(2.0 * pi * v)`, with the functions of `math` |
 | `bytes(n)` | Eight bytes from each `next()`, the lowest first. The rest of the last draw is dropped |
 | `pick(xs)` | The element at `int(0..xs.size)` |
+| `pickWeighted(xs, w)` | Each weight is divided by the largest. `t` is their sum, added from the first, and `at` is `float()` times `t`. The result is the first element of a weight above 0 whose running sum is above `at`; when rounding leaves none, the last of a weight above 0 |
 | `shuffle(xs)` | From the last place `i` down to the second: swap it with the place `int(0..=i)` |
 | `sample(xs, k)` | From the first place `i` up to place `k`: swap it with the place `int(i..xs.size)`. Then the first `k` |
 

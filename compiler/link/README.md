@@ -49,8 +49,10 @@ It links what the compiler makes, the C library, and static libraries of C.
 - **musl.** A member of `libc.a` goes in only when a name needs it. `LibcFiles` holds the start file, `crti.o`, `crtn.o` and the archive as bytes; `libcFiles` reads them from the folder of musl.
 - **glibc and the DLLs.** A name that no object defines comes from `systemNames`. No stub or import library is written: the program's own tables name the library, the name and its version.
 - **Static libraries.** `Job.archives` names them, and `image` takes their bytes as `Library`; its members are objects of the target's own format. A member goes in when a name needs it, and the archives are searched in order, the C library last, until no member is added. On glibc a name that only such a member uses comes from `libc.so.6` or `libm.so.6`.
-- **Static libraries for Windows.** `windowsImage` takes the COFF members. A section that a second member defines again (COMDAT) is left out. A function asked for by its slot, `__imp_f`, gets a slot of the program's own. When a member has `.CRT$XC` or `.ctors`, the entry is a routine of the linker that calls those functions and goes on at the job's entry. The probe of the stack, `___chkstk_ms` and `__chkstk`, is the linker's. A name that nobody has is looked up in `winnames.sndl`, the names that each DLL of `windowsLibraries` gives: first in `ucrtbase.dll`, then in the DLLs of `Job.needs`.
-- **Static libraries for macOS.** A member is a Mach-O object, and the index is the one that macOS writes, `__.SYMDEF`. `elfOfMacho` (`machoelf.sndl`) makes the ELF object that it stands for, so it links as the compiler's own objects do; the tables for unwinding are left out. A name that nobody has comes from libSystem, or, with `Job.needs`, from any library that the program loads (a flat lookup).
+- **Static libraries for Windows.** `windowsImage` takes the COFF members. A section that a second member defines again (COMDAT) is left out. A function asked for by its slot, `__imp_f`, gets a slot of the program's own. When a member has `.CRT$XC` or `.ctors`, the entry is a routine of the linker that calls those functions and goes on at the job's entry. The probe of the stack, `___chkstk_ms` and `__chkstk`, is the linker's. A name that nobody has is looked up in the list of the names that each DLL of `windowsLibraries` gives: first in `ucrtbase.dll`, then in the DLLs of `Job.needs`. The list is a file of the toolchain, `vendor/windows/names.txt`, and no part of the program. `image` takes its text as `dllNames`; `link` reads the file when a static library goes into a program for Windows. A link that has to look a name up and has no list is an error that names the file.
+- **Import records and variables of a thread, for Windows.** A member that is the short record of an import library says which DLL has a name, and that DLL is imported for it; neither `Job.needs` nor the list is asked. The parts of a section, `name$suffix`, go in the order of their suffixes. `.tls` holds the first bytes of the variables of a thread, and `.CRT$XL` and `.CRT$XD` the functions that Windows calls for each thread. When a member defines `_tls_used`, as the start files of MinGW do, the program's table of thread variables names it. On ARM64 the offsets in a section and the branches on a condition or on a bit are linked. `.dtors`, the functions of C for the end of the program, are left out.
+- **Static libraries for macOS.** A member is a Mach-O object, and the index is the one that macOS writes, `__.SYMDEF`. `elfOfMacho` (`machoelf.sndl`) makes the ELF object that it stands for, so it links as the compiler's own objects do; the tables for unwinding are left out. A variable of a thread keeps its entry in `__thread_vars` and its first bytes in `__thread_data` or `__thread_bss`: dyld gives each entry its routine when the program starts, and code takes the address of an entry and does not load it. The entries are aligned at 8 at least, and the first bytes of the variables at the larger alignment of `__thread_data` and `__thread_bss`, since the place of a variable counts from there. A name that nobody has comes from libSystem, or, with `Job.needs`, from any library that the program loads (a flat lookup).
+- **What a program does not use of a static library is left out.** A section of code or data of a member stays only when something that stays names it. An entry for unwinding stays with its function and keeps nothing by itself: the entries of `.eh_frame` are taken out one by one, with a shared record that no entry goes by any more, and the entries of `.pdata` and `.xdata` go with the section of their function. The lines for a debugger keep nothing. A table that runs code at the start, `.init_array`, `.CRT$XC` or `.ctors`, runs when the program reaches its member in any way: by code, by data in a section of any name, by a variable of a thread or by a common symbol. A member that only code left out names runs none. The start files' table of thread variables for Windows, `_tls_used`, stays when a variable of a thread does.
 - **What gcc and clang write.** The largest common symbol of a name wins. The first group of a name is kept. `.init_array.N` runs by priority. A variable of a thread is reached from the thread's pointer: each longer way to one is made a plain sum. The `.debug_` sections of a static library are left out.
 - **Not linked.** An ifunc, `.ctors`, objects built with `-flto`, code that is not position independent in a program that is, and objects of another machine. Each stops the link with a message that names the member.
 
@@ -66,7 +68,8 @@ A Linux program has these parts, each kind of memory on pages of its own:
 - An imported function is called through a stub in `.plt`, which jumps through the name's slot in `.got`. The loader fills every slot at start. Nothing is bound later.
 - A position independent program lists each address the loader must move in `.rela.dyn`. One in read-only memory stops the link.
 - `.debug_*` sections are kept and relocated. A `.symtab` names the symbols, for a debugger, unless the job's `symbols` is false.
-- Sections are not merged by content. A section of the job's own objects or of musl that nothing reaches is left out.
+- `.note.gnu.build-id` has the build id: 16 bytes, a hash of the whole file as it is with zeros in their place. A debugger finds the file by it, and the `sndl` tool names itself by it.
+- Sections are not merged by content. A section of the job's own objects, of musl or of a static library that nothing reaches is left out.
 
 A program for Windows leaves out what nothing reaches from the entry, in the ELF objects it takes. A COFF object is kept whole.
 
@@ -77,7 +80,7 @@ A Windows program has `.text`, then the read-only sections and `.idata`, then `.
 - An ELF object becomes COFF section by section. `.rodata` and `.data.rel.ro` go to `.rdata`, `.data` to `.data`, `.bss` to `.bss`. `R_X86_64_64` becomes `ADDR64`; `PC32` and `PLT32` become `REL32`, the addend written into the field; `GOTPCREL` becomes `REL32` to the slot `__imp_name`.
 
 - The parts of a section named `name$suffix` go into `name`.
-- An object has at most 65,279 sections of code and data, which is what COFF counts. One with more is refused with a message. For Linux there is no such limit.
+- COFF counts up to 65,279 sections in its usual form. An object with more is made in the large form (`bigobj`), which the linker also reads.
 - A call of `name` goes through a stub at the end of `.text`; a use of `__imp_name` reads the slot.
 - The program loads at any address (`DYNAMIC_BASE`, `HIGH_ENTROPY_VA`) with its 64-bit addresses in `.reloc`, and no data runs (`NX_COMPAT`).
 - `.debug_*` sections are left out. The time stamp is zero.
@@ -158,7 +161,8 @@ link(job: Job) | bad: LinkError
     needs Fs, Process, Env
 image(job: Job, objects: List<Bytes>,
     files: LibcFiles,
-    libs: List<Library> = [])
+    libs: List<Library> = [],
+    dllNames: Str = "")
     : Bytes | bad: LinkError
 linuxImage(job: Job,
     objects: List<Bytes>,
@@ -167,7 +171,8 @@ linuxImage(job: Job,
     : Bytes | bad: LinkError
 windowsImage(job: Job,
     objects: List<Bytes>,
-    libs: List<Library> = [])
+    libs: List<Library> = [],
+    dllNames: Str = "")
     : Bytes | bad: LinkError
 macosImage(job: Job,
     objects: List<Bytes>,
@@ -187,6 +192,9 @@ muslKit(arch: Str = "x64",
 muslNotice(arch: Str, home: Str)
     : (Str, Str) needs Fs, Env
 carriedMusl(arch: Str): Str
+carriedDllNames: Str
+dllNames(home: Str = ""): Str
+    needs Fs, Env
 carriedPath(rel: Str): Str | none
     needs Fs
 variable(name: Str): Str | none
@@ -239,7 +247,7 @@ machoOf(b: Bytes)
 - `plan` works everything out for lld and touches nothing. lld takes only COFF objects for Windows: an ELF object stops `lld-link`.
 - `objectFile` reads an object for Windows: COFF as it is, ELF through `coffOf`.
 - `muslKit` reads the folder that the variable `SNDL_MUSL` names, or `vendor/musl/<arch>` of the toolchain (`home`, or `SNDL_HOME`) or of the repository. It holds musl's `libc.a`, `crt1.o`, `rcrt1.o`, `crti.o` and `crtn.o` for that processor.
-- `carriedPath` finds a path of the repository from the working folder or a folder above it. `carriedMusl` is the path of musl.
+- `carriedPath` finds a path of the repository from the working folder or a folder above it. `carriedMusl` is the path of musl, and `carriedDllNames` that of the names of the DLLs. `dllNames` reads that file, from the toolchain or the repository, and gives "" when it is not there.
 - `archiveIndex` reads only the index of an archive, of 4 or 8 bytes for an offset. An archive with no index, or a thin one, is an error.
 - `sharedNames` gives the names that a shared library defines for other files: from the `.dynsym` of a `.so`, the table of exports of a DLL, or the table of symbols of a `.dylib`, whose names come without their `_` (`given.sndl`). A file that is no shared library for the target's processor is an error, and so is a universal file of macOS.
 - `glibcLibraries` are the shared libraries that are glibc's own, and `windowsLibraries` the DLLs that every Windows has. A program that names one of them needs nothing installed.

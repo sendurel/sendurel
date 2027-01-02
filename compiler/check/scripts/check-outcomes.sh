@@ -20,9 +20,15 @@
 #   stands alone (in decls/, at any line). No other
 #   message may come;
 # - in tests/reject/data and compiler/check/tests/reject.d, a
-#   message holds the text, and the check fails. A
+#   message holds the text, and the check fails.
+#   Each line marked `// error` gets a message, so
+#   that no mistake of a program is let through
+#   unseen; a mark in a comment of its own is about
+#   the next line of code. A
 #   program with `// build: fails` is built, since its
-#   mistake is found at compile time.
+#   mistake is found at compile time. It is built for
+#   Linux x64, whose messages are kept, and on any
+#   other machine for that one as well.
 #
 # --accept writes the messages as the kept ones. An
 # `// expect:` line that is not met still fails.

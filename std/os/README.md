@@ -66,6 +66,31 @@ let page = fs.readText(dir.join("help.txt"))
   orelse "no help"
 ```
 
+## The copied files
+
+```
+pub fn filesDir(package: Str = ""): Path
+    | io: IoError needs Env
+```
+
+- `filesDir()` gives the folder of the files that the build copied for the program, as `files` under `[app]` of its manifest says: the folder of the program's own file.
+- With the name of a library it gives the folder of that library's files, where the app put them. A library names itself: `filesDir("acme/fonts")`.
+- It takes `io` where `programFile` does, and `NotFound` for a library whose files the program does not have: it has none to copy, or the app leaves them out.
+- In an app bundle of macOS the folder is `Contents/Resources`, beside `Contents/MacOS` with the program.
+- Nothing says that the folder or a file in it is there. Reading one is `Fs`'s.
+- On the interpreter a call ends the program with a message, as one of `programFile` does.
+
+```
+with Fs = fs.hostFs
+let dir = filesDir()
+  on io(_) => fail("where am I?")
+let level = fs.readText(
+  dir.join("levels", "1.txt"))
+  orelse "no level"
+```
+
+[Packages](../../docs/toolchain/03-packages.md), "Files beside the program", has the rules of the key.
+
 ## The PATH
 
 ```
@@ -158,23 +183,38 @@ match limits().memory
 pub effect Process =
   .run(program: Str, ..args: Str,
        input: Bytes = b"",
+       errors: Stdio = Piped,
        dir: Path = path("."),
        env: Map<Str, Str> = [:],
+       unset: List<Str> = [],
        limits: RunLimits = RunLimits(),
        priority: Priority = Normal): Output
       | io: IoError
   .runAttached(program: Str, ..args: Str,
                dir: Path = path("."),
                env: Map<Str, Str> = [:],
+               unset: List<Str> = [],
                limits: RunLimits = RunLimits(),
                priority: Priority = Normal): Int
       | io: IoError
   .start(program: Str, ..args: Str,
          dir: Path = path("."),
          env: Map<Str, Str> = [:],
+         unset: List<Str> = [],
          input: Stdio = Piped,
          output: Stdio = Piped,
          errors: Stdio = Inherited,
+         ownGroup: Bool = false,
+         limits: RunLimits = RunLimits(),
+         priority: Priority = Normal): Child
+      | io: IoError
+  .startInTerminal(program: Str,
+         ..args: Str,
+         rows: Int = 24,
+         columns: Int = 80,
+         dir: Path = path("."),
+         env: Map<Str, Str> = [:],
+         unset: List<Str> = [],
          limits: RunLimits = RunLimits(),
          priority: Priority = Normal): Child
       | io: IoError
@@ -182,7 +222,8 @@ pub effect Process =
   .quit(code: Int): Never
 
 pub data Output =
-  (code: Int, out: Bytes, err: Bytes)
+  (code: Int, out: Bytes, err: Bytes,
+   endedBy: Option<Int> = None)
 
 pub let hostProcess: Process
 ```
@@ -195,15 +236,19 @@ pub let hostProcess: Process
 - A program or an argument with a zero byte is `io` with `Invalid`.
 - The arguments are a rest parameter: `run("as", "-o", obj, asm)`, or `run("as", ..flags)` for a list. `input` follows it, so it is passed by name: `run("cat", input: data)`.
 - A program that ends with a code other than zero is no failure of `run`. The exit `io` means it could not be started: `NotFound` when there is no such program.
+- `errors: SameAsOutput` puts both outputs in `out`, in the order the program wrote them, and `err` is empty. `errors` may also be `Inherited`, where they go to this program's own error stream, or `Ignored`.
+- **A program that a signal ended** has the code 128 and the number of the signal, as in a shell. A program may also exit with such a code by itself. `endedBy` tells them apart: it has the number of the signal, 9 for one that was killed, and is `None` for a program that exited. On Windows it is always `None`. `runAttached` gives the code alone.
 - `runAttached` starts a program on this program's own standard streams: it reads this program's input and writes where this program writes, as it runs. It waits for the program to end and gives its exit code. Output this program has buffered is written first. The rest is as for `run`.
 - `dir` is the directory the program starts in. This program stays where it is. A directory that is not there takes `io`.
 - `env` has variables that are set for the program, on top of those of this program. This program's own do not change. On Windows a name in small letters stands for the one in capital letters. A name that is empty or has a `=` takes `io` with `Invalid`.
+- `unset` names variables of this program that the other one does not get. A name that is not set is no failure. `env` comes after it, so a name in both is set. With `unset: vars().keys.toList` the program gets only what `env` has.
 - The program is looked for from here: on the `PATH` of this program, and a path that is not absolute starts from this program's directory, whatever `dir` and `env` say.
 - `limits` is what the program may use, and `priority` its place among the others. See "Limits and priority" below.
 - `start` starts a program that runs beside this one. See "A program beside this one" below.
 - `signals` opens a list of signals to read. See "Signals" below.
 - A file that this program has open is not open in a program that it starts.
-- The interpreter runs programs without `dir`, `env`, `limits` and `priority` only, and has no `start` and no `signals`.
+- `startInTerminal` starts a program in a terminal that this one makes. See "A program in a terminal" below.
+- The interpreter runs programs without `errors`, `dir`, `env`, `unset`, `limits` and `priority` only, and has no `start`, no `startInTerminal` and no `signals`. `endedBy` of an `Output` is always `None` there.
 - `quit` ends this program with the code. Cleanup of the scopes that are open runs first.
 - A `quit` in a cleanup gives the code from then on. The rest of that cleanup does not run, and the cleanups that are left do.
 - A bug in a cleanup that runs because of `quit`, Ctrl+C or a terminate signal does not change the code. Its message goes to the error stream, and the cleanups that are left run. A `supervise` in the cleanup takes the bugs of its own block. This rule is not final.
@@ -222,6 +267,15 @@ let r = run("git", "status",
     dir: path("../site"),
     env: ["LC_ALL": "C"])
     orelse fail("git did not start")
+```
+
+```
+let r = run("make", "all",
+    errors: SameAsOutput,
+    unset: ["MAKEFLAGS"])
+    orelse fail("make did not start")
+if r.endedBy is Some(n) then
+  printError("make: signal {n}")
 ```
 
 ```
@@ -265,6 +319,7 @@ let r = run("convert", photo, "out.png",
 pub data Stdio =
   | Piped | Inherited | Ignored
   | SameAsOutput
+  | OutputOf(child: Int)
 
 pub resource codata Child =
   .id(): Int
@@ -273,22 +328,25 @@ pub resource codata Child =
   .output(): Reader
   .errors(): Reader
   .wait(): Int
+  .endedBy(): Int | none
   .stop()
   .kill()
+  .resize(rows: Int, columns: Int)
   .close()
 ```
 
 - `start` takes what `run` takes, and gives a `Child` as soon as the program runs. It is a resource, so `use` holds it.
 - `input`, `output` and `errors` say where each stream of the program leads. `Piped` is a pipe to this program. `Inherited` is this program's own stream. `Ignored` is nowhere: an input that is empty, and an output that is lost.
 - `errors: SameAsOutput` sends the errors where the output goes, as `2>&1` does in a shell. `child.output()` then reads both, in the order the program wrote them. It is a `bug` for `input` or `output`.
+- `input: OutputOf(a.id())` gives the program what the child `a` writes. See "A pipe between two children" below. It is a `bug` for `output` or `errors`.
 - `child.input()` writes to the program, and `closeInput` ends its input. `child.output()` and `child.errors()` read what it writes. Each is a `bug` when the stream is not `Piped`.
 - Read a stream that is `Piped`. A pipe holds little, 64 KB as a rule, and a program that writes more waits until somebody reads.
 - Other tasks run while one reads, writes or waits.
 - Writing to a program that has ended, or reads no more, is `io`. After the end of the block the writer and the readers take `io` with `Closed`.
 - `wait` waits until the program has ended, and gives its exit code. A cancel or a `timeout` ends the wait.
 - `stop` asks the program to end, with the terminate signal, and `kill` ends it at once. Neither waits. Both do nothing when it has ended. On Windows both end it at once.
-- The code of a program that a signal ended is 128 and the signal: 143 after `stop`, 137 after `kill`.
-- At the end of the block the input ends. A program that still runs is stopped, and killed when it runs 5 seconds later. The block waits for that. Programs that the child has started itself are not stopped.
+- The code of a program that a signal ended is 128 and the signal: 143 after `stop`, 137 after `kill`. `endedBy` gives the number of that signal. It takes `none` while the program runs, when the program exited by itself, and always on Windows.
+- At the end of the block the input ends. A program that still runs is stopped, and killed when it runs 5 seconds later. The block waits for that. Programs that the child has started itself are not stopped, unless it has a group of its own.
 - When this program is killed from outside, no block ends, and a program that it started goes on.
 - `id` is the number of the process.
 
@@ -301,6 +359,65 @@ print("it says {first.decodeLossy}")
 server.stop()
 print("it ended with {server.wait()}")
 ```
+
+## A group of its own
+
+`stop` reaches the child alone. When the child is a shell, what the shell started goes on. With `ownGroup` the child is the first of a group, and every program that it starts is in the group too:
+
+```
+use c = start("sh", "-c", line,
+    ownGroup: true)
+    orelse fail("no shell")
+let code = c.wait()
+```
+
+- `stop`, `kill` and the end of the block are then for the whole group. They reach what is left of it also when the child itself has ended.
+- **Ctrl+C at the terminal does not go to such a group.** It cancels this program, whose block ends and stops the group. So do a terminate signal and a `timeout`.
+- The group stands in the background of the terminal. A program in it that reads this program's own input from the terminal is stopped by the system. Give it `input: Ignored` or a pipe.
+- A program that makes a group for itself, as a daemon does, leaves this one.
+- On Windows the group is a job, and `stop` ends all of it at once.
+
+## A pipe between two children
+
+`OutputOf` leads the output of one child into the next, as `|` does in a shell. The bytes do not pass through this program:
+
+```
+use a = start("git", "log",
+    input: Ignored)
+    orelse fail("no git")
+use b = start("wc", "-l",
+    input: OutputOf(a.id()))
+    orelse fail("no wc")
+var from = b.output()
+let n = from.read(100) orelse b""
+```
+
+- It takes the `id` of a child that is open and whose output is `Piped`. Anything else is a `bug`.
+- The output of `a` then belongs to `b`. `a.output()` is a `bug`, and a reader from before takes `io` with `Closed`.
+- When `b` ends first, `a` is told at its next write, as in a shell. On Linux and macOS most programs end by the signal 13 then.
+- When `b` cannot be started, `a` keeps its output.
+
+## A program in a terminal
+
+Some programs write other things, or nothing at all, when their output is a pipe. `startInTerminal` makes a terminal and starts the program in it:
+
+```
+use c = startInTerminal("top",
+    rows: 30, columns: 100)
+    orelse fail("top did not start")
+var keys = c.input()
+keys.write(b"q") orelse ()
+var shown = c.output()
+let some = shown.read(4096) orelse b""
+```
+
+- The three streams of the program are the terminal. `output` reads all that it writes, with its escape codes, and `errors` is a `bug`. `Screen` of `std/terminal` makes a picture of it.
+- `input` types: the terminal shows what is written there, and `b"\x03"` is Ctrl+C. A line ends with `b"\n"` or `b"\r"`.
+- `closeInput` types Ctrl+D, which ends the input of a program that reads lines.
+- `resize` gives the terminal another size, and the program is told. It is a `bug` for a child with no terminal, and so is a size outside 1 to 65535.
+- The program has a group of its own, as with `ownGroup`.
+- What kind of terminal it is stands in the variable `TERM`, which is this program's unless `env` sets it.
+- It is not built for Windows: there it takes `io` with `Invalid`.
 
 ## Signals
 
@@ -404,7 +521,6 @@ let missing = unsafe bindLate("vulkan",
 ## Limits
 
 - `run` keeps all that a program writes in memory. For much output, or for output that is wanted as it comes, use `start`.
-- Nothing takes a variable away from a program that is started. An empty value is the nearest.
 - Linux finds users and groups in its two files only, not in a directory service.
 - This program cannot limit itself, change its own directory or its own variables, or become another program.
 

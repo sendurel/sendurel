@@ -112,7 +112,8 @@ pub fn readExactly(r: &Reader,
 pub fn readText(r: &Reader): Str
     | io: IoError
     | bad: ParseError
-pub fn lines(r: &Reader)
+pub fn lines(r: &Reader,
+    limit: NonNegInt = 0)
     | io: IoError
     | bad: ParseError
     needs Yield<Str>
@@ -123,6 +124,7 @@ pub fn lines(r: &Reader)
 - `readText` reads to the end and decodes UTF-8. It takes `bad` when the bytes are not UTF-8.
 - `lines` is a generator. It yields each line without its break, and accepts a carriage return before the line feed. A last line with no break is yielded too.
 - `lines` does not read everything first. It yields a line when it has one.
+- `lines(n)` takes `io` with `Invalid` for a line of more than `n` bytes, its break not counted. 0, the default, is no limit. Give a limit for input from a stranger: a line that never ends would take all the memory.
 
 ```
 for line in r.lines()
@@ -164,6 +166,41 @@ test "render writes the title" {
 ```
 
 These two are what a test uses in place of a file or a socket.
+
+## Joining and limiting
+
+```
+pub fn joined(first: Reader,
+              second: Reader): Reader
+pub fn limited(r: Reader,
+               n: NonNegInt): Reader
+```
+
+- `joined` reads `first` to its end, and then `second`.
+- `limited` gives at most `n` bytes of `r` and then ends. It asks `r` for no byte past those.
+
+## Seeking
+
+```
+pub unique codata SeekReader =
+  .read(max: PositiveInt): Bytes
+      | end
+      | io: IoError
+  .seek(offset: NonNegInt) | io: IoError
+  .position(): Int
+  .size(): Int | io: IoError
+
+pub fn seekReader(data: Bytes): SeekReader
+pub fn reader(s: SeekReader): Reader
+```
+
+- `seekReader(data)` reads from bytes, from any position.
+- `seek` past the end is allowed, and a read there ends.
+- For a file, `readAt` of `std/fs` reads at any offset.
+
+## Between tasks
+
+`channelReader` and `channelWriter` of `std/sync` make a reader and a writer over a channel of chunks, so that one task writes what another reads.
 
 ## Buffering
 
@@ -208,8 +245,8 @@ if r.peek(2) == b"PK" then
 ## Limits
 
 - `readAll`, `readText` and `collect` keep everything in memory. `lines` and `copy` do not.
-- A line has no length limit, so `lines` over input from a stranger may take much memory.
-- There is no seeking, no time limit and no pipe between tasks.
+- Without a limit a line has any length, so `lines` over input from a stranger may take much memory.
+- There is no time limit.
 
 ## Prelude
 
