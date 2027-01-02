@@ -477,6 +477,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-3444 | `text_walk.sndl` | A `for` over the characters of a text, alone and with their offsets, left early, joined with other walks, and with each item kept |
 | T-028 | `tuples.sndl` | Tuples built, destructured and compared |
 | T-1269 | `unsafe_operand.sndl` | `unsafe` is a name elsewhere, and one mark covers its operand |
+| T-3501 | `vector_arrays.sndl` | A new array of vectors or of masks starts with zeros in every lane |
 | T-3402 | `vector_floats.sndl` | Lanes of floats: arithmetic, NaN, rounding and conversions |
 | T-3502 | `vector_in_place.sndl` | A vector or a mask of an array used where it is read, with no name for it |
 | T-3403 | `vector_masks.sndl` | Masks: asked, joined, changed and stored |

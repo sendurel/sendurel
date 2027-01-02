@@ -59,7 +59,7 @@ let mid = &buf[1..3]
 assert mid.size == 2
 ```
 
-**A new array.** `Array<T>(n)` makes an array of `n` items, and `Array<T, N>()` one whose size is in its type. The items start as zero: `0`, `false` and the character `0`. `fill:` names another start.
+**A new array.** `Array<T>(n)` makes an array of `n` items, and `Array<T, N>()` one whose size is in its type. The items start as zero: `0`, `false`, the character `0`, and a vector with `0` in every lane. `fill:` names another start.
 
 ```
 let buf = Array<U8>(4096)      // zeros
