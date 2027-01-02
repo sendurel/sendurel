@@ -81,7 +81,7 @@ let far = Float.infinity
 ```
 
 - A literal with a decimal point or an exponent is a `Float` unless the context asks for `F32` or `Decimal`.
-- A digit is required on both sides of the point. `.5` would read as a key path, and `1.` as the start of a dot call.
+- A digit is required on both sides of the point. `.5` is the key path of a tuple's sixth item, and `1.` as the start of a dot call.
 - A dot followed by a letter is a dot call on the number: `2.sec`, `1.mb`.
 - Infinity and not-a-number have no literal. They are the named values `Float.infinity` and `Float.nan`.
 - Dividing a `Float` by zero is not a `bug`. It gives infinity or not-a-number, as IEEE 754 says. Only integer and `Decimal` division by zero is a `bug`.
