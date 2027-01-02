@@ -247,8 +247,8 @@ exit    = "|" name [":" type]
 needs   = "needs" need {"," need}
 need    = type | ".." Cap
 tparams = "<" list(tparam) ">"
-tparam  = ["unique" | "pinned"] Cap
-          [".." Cap]
+tparam  = ["unique" | "resource" | "pinned"]
+          Cap [".." Cap]
         | "const" Cap ":" type
         | ".." Cap
 ```
@@ -666,7 +666,7 @@ keypath = "." member {"." member}
 
 - Type arguments after a name are followed at once by `(`, `.` or a block.
 - What follows `become` is a call.
-- `.age >= 18` is a function of one argument. Inside it, an operand that starts with a dot is that argument again: `.a and .b`. A path alone, `.address.city`, is also a key path.
+- `.age >= 18` is a function of one argument. Inside it, an operand that starts with a dot is that argument again: `.a and .b`. A path alone, `.address.city`, is also a key path. A member that is a number names an item of a tuple: `.0`, `.at.1`.
 - `.find(42)` is also a call as data, for an operation `find`.
 - No lambda is read in the guard of a `match` or in the operation of a `select`, except inside brackets.
 - `...` stands for code that is left out.

@@ -125,7 +125,7 @@ pub data FileKind =
   | Renamed
   | Copied
 
-pub data BadPatch =
+pub open data BadPatch =
   (line: Int, message: Str)
 ```
 

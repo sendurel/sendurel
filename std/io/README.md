@@ -75,7 +75,7 @@ w.flush()
 What the exit `io` carries.
 
 ```
-pub data IoError =
+pub open data IoError =
   | NotFound | Denied | Exists | Closed
   | Other(code: Int, message: Str)
   | Invalid(message: Str)

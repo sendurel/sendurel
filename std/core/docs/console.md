@@ -24,19 +24,25 @@ pub fn printError<T>(x: T)
 ## debugPrint
 
 ```
+@discardable
 pub fn debugPrint<T>(x: T,
-    at: Site = callSite())
+    at: Site = callSite()): T
     needs Show<T>
 ```
 
-- `debugPrint` writes the file and the line of the call, then the value in its literal form, to the error stream.
+- `debugPrint` writes the file and the line of the call, then the value in its literal form, to the error stream, and gives the value back.
 - It needs no `Console`, so it works deep in a chain of calls and in a public function. It writes past any provider of `Console`.
-- Every use is a warning, so none stays in finished code.
+- A release build writes nothing. A `debugPrint` on a line of its own is left out of it, with its argument.
+- On a line of its own the argument may only look: it changes no variable, needs no effect, takes no resource over, and no exit leaves it.
+- Every use is a warning, so none stays in finished code. The setting `warn.debugPrint = false` of the tool turns it off.
 
 ```
 debugPrint(state)
 // src/app.sndl:12: State(n: 3)
+let next = debugPrint(advance(state))
 ```
+
+The rule is in the reference, Bugs and assertions.
 
 ## Console
 

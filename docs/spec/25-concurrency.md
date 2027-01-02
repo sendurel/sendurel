@@ -91,7 +91,7 @@ s.spawn((conn, log)) { ((c, l)) =>
 - The block owns the value. For a resource it binds it with `use`, gives it on, or closes it, as a function does with its parameter.
 - The value always reaches the block, since a task that is canceled before it has run still runs to its first suspension point. So a `use` at the start of the block closes it.
 - `s.start(conn) { c => ... }` and `background(conn) { c => ... }` have the same form.
-- A generic function cannot hand over a `T` marked `pinned`, since a pinned type may fill it. It takes a function that is called in the task, or names the type.
+- A generic function hands over a `T` that is marked `resource`, as in `fn serve<resource T>(x: T, f: keep T -> ())`. One marked `pinned` it cannot, since a pinned type may fill it.
 
 Tests replace the network and the scheduler, with no change to the code under test:
 

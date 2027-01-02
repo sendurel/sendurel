@@ -270,6 +270,7 @@ The first letter of a file says its subject.
 | `d*` | code added at compile time (D): `dgen` adds it, `dshape`, `dexpand` and `dblock` work it out, `dask` asks the interpreter, `dneeds` finds its needs |
 | `notetype` | the record type of an annotation |
 | `cases`, `fixtures`, `examples`, `laws` | what a run of tests adds |
+| `tcheck` | the `@checked` mark of a template function: what it names, and which function a literal's check is |
 | `u*` | uniqueness (U): `urec` writes the record, `ucheck` walks it, `ureach`, `ulocal`, `uleave` and `uwrite` say what a local reaches, uses, leaves and changes |
 | `x*`, `passon` | exits and effects (X): `xrec`, `xhook` and `xheld` write the record, `xsets` and `xsolve` work out the sets, `xcheck` checks them, `xfar`, `xgives`, `xpinned`, `xtask` and `xtemps` follow calls |
 | `xallow`, `xgrant` | what a dependency may reach (X17, X22), and R32 and R34 |
@@ -554,7 +555,7 @@ The page is that of the reference.
 | --- | --- | --- |
 | R01 | a name declared twice in a module, or a case, a field, a parameter or a type variable twice in one declaration | [Data and codata][data] |
 | R02 | a type that is not known or not public here, or one with the wrong type arguments | [Modules][mod] |
-| R03 | two imports that give one prefix, or a declaration with the name of a prefix | [Modules][mod] |
+| R03 | two imports that give one prefix | [Modules][mod] |
 | R04 | a data type no value of which can be built | [Data and codata][data] |
 | R05 | a field that every case has, with two types | [Data and codata][data] |
 | R06 | a backing type that is no integer type, or numbers of cases that do not fit it or repeat | [Data and codata][data] |
@@ -640,7 +641,7 @@ The page is that of the reference.
 | B12 | a field that the type, or one of its cases, does not have | [Data and codata][data] |
 | B13 | a clause for an operation that is not there | [Objects][obj] |
 | B14 | an object that lacks a clause, also one that `..` cannot forward because it takes the object over | [Objects][obj] |
-| B15 | a literal that does not fit its type | [Literals][lit] |
+| B15 | a literal that does not fit its type; an insertion of a template whose type is no value of the template; a `@checked` mark that does not name a check | [Literals][lit] |
 | B16 | a last line with a value, in a function that writes no result type | [Functions and exits][fn] |
 | B17 | a named argument that names no parameter or names one twice, or a positional one after it that is not allowed | [Calling functions][call] |
 | B18 | a parameter of a lambda whose type is not known | [Function values][fv] |
@@ -700,6 +701,7 @@ The page is that of the reference.
 | B151 | a use in Sendurel of a routine of an `extern "none"` | [FFI][ffi] |
 | B160 | a `Simd` or a `Mask` whose lane is no number type, or whose size is not 16, 32 or 64 bytes | [Primitive types][prim] |
 | B161 | a lane, a cast or a container that does not fit the vector | [Primitive types][prim] |
+| B162 | a `debugPrint` on a line of its own whose argument changes a variable, needs an effect, takes a resource over or can leave through an exit | [Bugs and assertions][bug] |
 
 ### Compile time: D
 
@@ -731,7 +733,7 @@ The page is that of the reference.
 | X17 | a host effect of a dependency that its line in the manifest does not allow | [Manifest][man] |
 | X18 | a provider that keeps state and waits | [Effects][eff] |
 | X19 | a law that needs an effect or takes an exit | [Givens][giv] |
-| X20 | a cleanup or a held array where a block may run more than once | [Resources][res] |
+| X20 | a cleanup, or a value that is not plain and is used afterwards, held where a block may run more than once | [Saved continuations][saved] |
 | X21 | an operation in a task whose handler is outside that task | [Concurrency][conc] |
 | X22 | a dependency that uses `unsafe`, foreign code or `@builtin` with no `grant` | [Manifest][man] |
 | X23 | a condition of a refinement or an alias that has an exit or needs an effect | [Data and codata][data] |
@@ -774,7 +776,7 @@ The page is that of the reference.
 | W02 | an exit a private function writes and never takes | [Functions and exits][fn] |
 | W03 | an effect a private function writes and never uses | [Effects][eff] |
 | W04 | a use of what is marked `@obsolete` | [API evolution][api] |
-| W05 | a `debugPrint` left in the code | [Effects][eff] |
+| W05 | a `debugPrint` left in the code | [Bugs and assertions][bug] |
 | W06 | one `orelse` for exits of different names from several calls | [Functions and exits][fn] |
 | W07 | an operator or a `for` that uses the default given, on a local whose type names another | [Givens][giv] |
 | W08 | a clause that only passes its operation on and yet stays as a level | [Handlers][hand] |
@@ -783,7 +785,7 @@ The page is that of the reference.
 | W11 | parentheses on a dot call that only gives a value | [Calling functions][call] |
 | W71 | a `notImplemented()`, with the type that is expected there | [Bugs and assertions][bug] |
 | W72 | a `*` that brings a name of core, which it hides | [Modules and imports][mod] |
-| W73 | a local with the name of the prefix of an import, or a function or a value of the module with that of an import with braces | [Modules and imports][mod] |
+| W73 | a name that hides one further away: a local, a function, a value or a type with the name of the prefix of an import; a name of the module over one that an import brings; a name in braces over one that `*` brings | [Modules and imports][mod] |
 
 ## More about declarations
 
@@ -866,6 +868,16 @@ unit depends on.
 /// @param(amount) The net.    // R30
 fn withTax(net: Int): Int = ...
 ```
+
+`docLinkTargets` gives what each link of the
+unit's own doc comments leads to, by the place of
+its comment: a declaration with the field, case
+or operation named after it, a module, or
+something that has no place of its own, such as a
+parameter. `typeByName` finds a type by a name
+written in a file, bare or behind a prefix, and
+reports nothing. The library `compiler/doc` asks
+both.
 
 In a run of tests each `@example` is a test block
 (`examples.sndl`). The blocks go in files of added
@@ -1036,10 +1048,15 @@ name. A host effect is one whose provider the
 toolchain supplies: a `@builtin` value or function
 of its type, a default provider in a package of
 std/ other than core, or `Console` and `Clock` of
-core. A package uses one when a declaration of its
+core. An effect that the list of the standard
+library names is none:
+`std/core/resources/no-allow.toml` has them by
+package, and the checker has no name of one. A
+package uses a host effect when a declaration of its
 loaded modules needs it, or when its code names a
 provider of it, itself or through functions of
-std/ it names. What its own dependencies use
+std/ it names. A call of core's `debugPrint` is a
+use of `Console`. What its own dependencies use
 counts too. A package of std/ is not checked. The
 code of a dependency is checked for this only
 where it can reach an effect that some line does
@@ -1110,7 +1127,12 @@ The function has the needs of the interface, and
 X20: no `use`, `defer`, `par` or `scope` may be
 pending where a `@multishot` operation is
 performed, in the block or in a function it calls.
-A second `resume` would run the cleanup twice.
+A second `resume` would run the cleanup twice. Nor is
+a local held there that is not plain and is used
+afterwards, or that is a resource: `waitStep`
+(ucheck.sndl) finds it in the walk of the body, and
+`heldTemps` (xtemps.sndl) a value with no name. What
+counts as used afterwards is in `heldAfter`.
 
 W08, a warning: a clause of a handler that only
 passes its operation on, and stays as a level
@@ -1153,11 +1175,12 @@ holds a pinned one is pinned too (`pinnedTy`,
 kinds.sndl).
 
 - U14: a pinned value does not leave its task. It
-  is not captured by `spawn`, not used in a branch
-  of `par` or `race` when it was bound before, not
-  a type argument that a call or a type puts in a
-  `Channel`, and not stored in a `Shared`. The
-  message names the pinned type.
+  does not fill a type variable marked `resource`, as
+  that of `spawn`. It is not captured by `spawn`, not
+  used in a branch of `par` or `race` when it was bound
+  before, not a type argument that a call or a type
+  puts in a `Channel`, and not stored in a `Shared`.
+  The message names the pinned type.
   A kept function captures none, and an object only
   when its type is pinned (`lamEnd`, ucheck.sndl).
 - U15: only a type variable marked `pinned` takes
@@ -1181,12 +1204,13 @@ let v = hold(Window(2))     // U15
 `List`, `Map`, `Set`, `Option` and `Result` mark
 their variables `pinned`.
 
-A variable marked `pinned` takes a resource too,
-pinned or not.
+A variable marked `resource` or `pinned` takes a
+resource too (`takesResource`, urec.sndl), and only
+one marked `pinned` a pinned one.
 
 - R09 and U11: a variable marked `unique` takes no
   resource, in a type and at a call.
-- In the body of a `<pinned T>` function, `T` is a
+- In the body of a function with either mark, `T` is a
   resource (`uResVars`, urec.sndl): U08 refuses a
   `T` bound with `let` or `var`, U09 one dropped,
   U07 one captured. The message names the
@@ -1197,13 +1221,12 @@ pinned or not.
   `spawnWith` of core (`withHandOver`,
   blookup.sndl), since a function is found by its
   name and first argument alone. The message says
-  `spawn`. It takes over a resource, and refuses a
-  pinned value (U14) and a borrow (U11). The block
-  in its body runs once, so there it owns the value
-  (`UCtx.hands`).
+  `spawn`. Its `T` is marked `resource`, and a call has
+  no rule of its own. The block in its body runs once,
+  so there it owns the value (`UCtx.hands`).
 
 ```
-fn forget<pinned T>(x: T) = ()   // U09
+fn forget<resource T>(x: T) = () // U09
 ```
 
 What a block may use from outside, and what a call
@@ -1286,7 +1309,7 @@ A type marked `@finish` has rules of its own
 (`finishTy`, kinds.sndl). The walk that finds a
 dropped parameter looks at the names of a `use` too
 when their type must be finished, also a `T` marked
-`pinned`. The bodies of std/sync are left out: the
+`resource` or `pinned`. The bodies of std/sync are left out: the
 end of a scope closes what a channel holds.
 
 U19 is for a `use` of a value that holds no
