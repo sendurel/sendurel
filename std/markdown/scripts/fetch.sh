@@ -1,5 +1,5 @@
 #!/bin/sh
-# ext/markdown/scripts/fetch.sh <folder>
+# std/markdown/scripts/fetch.sh <folder>
 # Downloads what the scripts beside this one read:
 # WHATWG's list of entities, for entities.py, and
 # the texts of CommonMark and of GitHub's Markdown,
