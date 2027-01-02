@@ -1,6 +1,6 @@
-# HTTP/2 as bytes
+# HTTP/2
 
-The parts of HTTP/2 that are pure functions over bytes: the coding of headers by RFC 7541, and the frames of RFC 9113. The client and the server do not speak HTTP/2 yet; these parts are what they will be built on.
+The parts of HTTP/2 under the client and the server: the coding of headers by RFC 7541, the frames of RFC 9113, and a connection with its streams over any `PlainConn`. The client and the server do not speak HTTP/2 yet; these parts are what they will be built on.
 
 ## The coding of headers
 
@@ -117,7 +117,7 @@ pub data Frame =
       dependency: Option<Dependency> = None)
   | Priority(stream: Int,
              dependency: Dependency)
-  | Reset(stream: Int, code: ErrorCode)
+  | ResetStream(stream: Int, code: ErrorCode)
   | SettingsFrame(ack: Bool,
       values: List<(Int, Int)>)
   | PushPromise(stream: Int,
@@ -220,3 +220,146 @@ pub fn values(s: Settings)
 `clientPreface` holds the 24 bytes a client starts with.
 
 `src/http/h2/numbers.sndl` holds the numbers of the kinds, flags, settings and error codes. `scripts/h2_numbers.py` writes it from the text of RFC 9113. `scripts/h2_frames_compare.py` compares the frames with the `hyperframe` package of Python.
+
+## A connection
+
+```
+// src/ask.sndl
+import std/http.h2 { * }
+import std/http.hpack { HeaderField }
+import std/net { PlainConn }
+
+fn ask(c: PlainConn): Bytes
+    needs Async, Clock =
+  let fields = [
+    HeaderField(b":method", b"GET"),
+    HeaderField(b":scheme", b"http"),
+    HeaderField(b":path", b"/"),
+    HeaderField(b":authority", b"test")]
+  let one = (conn: H2) =>
+    use st = conn.open(fields, end: true)
+      orelse return b""
+    var body = b""
+    loop
+      let e = st.next() orelse break
+      if e is Piece(d) then body = body + d
+    body
+  h2(c, Client, one) orelse b""
+```
+
+`h2` speaks HTTP/2 over any `PlainConn` while a block runs. It sends the start of its end, and one task reads the frames. When the block ends, this end says that it leaves. The caller closes the connection.
+
+```
+pub data Role = Client | Server
+
+pub fn h2<T, ..R>(c: PlainConn, role: Role,
+    body: H2 -> T ..R,
+    limits: H2Limits = H2Limits())
+    : T ..R | lost: Lost
+    needs Async, Clock
+
+pub codata H2 =
+  .open(fields: List<HeaderField>,
+        end: Bool = false)
+      : H2Stream | full | lost: Lost
+  .accept(): H2Stream | end
+  .ping(): Duration | lost: Lost
+  .leave(code: ErrorCode = NoError)
+  .theirs(): Settings
+  .streams(): Int
+  .ended(): Option<Lost>
+```
+
+- `open` starts a stream with a header list. It exits `full` when the other end allows no more streams, or has said that it leaves.
+- `accept` waits for a stream that the other end opened. It exits `end` when the connection is over.
+- `ping` gives the time until the answer came.
+- `leave` sends `GOAWAY`. Streams that are open go on, and no new one is taken.
+- `theirs` gives the settings of the other end, `streams` the number of open streams, and `ended` why the connection is over.
+
+Any task may use an `H2`.
+
+### A stream
+
+```
+pub resource codata H2Stream =
+  .id(): Int
+  .next(): StreamEvent
+      | end | lost: Lost
+  .head(fields: List<HeaderField>,
+        end: Bool = false) | lost: Lost
+  .write(data: Bytes, end: Bool = false)
+      | lost: Lost
+  .reset(code: ErrorCode)
+  .close()
+
+pub data StreamEvent =
+  | Fields(fields: List<HeaderField>,
+           over: Bool)
+  | Piece(data: Bytes)
+
+pub data Lost = (
+  code: ErrorCode, message: Str,
+  whole: Bool, untouched: Bool)
+```
+
+- `next` gives what came, in its order: a header list or a piece of the body. It exits `end` after the last frame of the other end. `over` says that the list was cut at `listSize`.
+- `head` sends a header list, and `write` a piece of the body. `end` marks the last frame of this end.
+- `write` waits while the other end's windows are full. After `stallTime` without room it resets the stream with `CANCEL`.
+- A stream that is closed before both ends have sent their last frame is reset.
+- `Lost` says why a stream or the connection is over. `whole` is true when the connection is over. `untouched` is true when the other end did nothing with the stream, so its request may be sent again.
+
+One task uses a stream. A stream checks no header names: the pseudo-headers and the rules of a request and an answer belong to the client and the server above it.
+
+### Windows
+
+What came and was not read yet is kept, at most `window` bytes a stream and `connectionWindow` bytes in all. A reader that takes pieces gives the window back, when half of it was taken. So a slow reader slows the sender, and no more is kept than the windows.
+
+### Limits
+
+```
+pub data H2Limits = (
+  streams: Int = 100,
+  window: Int = 262144,
+  connectionWindow: Int = 1048576,
+  frameSize: Int = 16384,
+  tableSize: Int = 4096,
+  listSize: Int = 65536,
+  blockSize: Int = 65536,
+  controls: Int = 500,
+  controlsPerSecond: Int = 50,
+  resets: Int = 200,
+  resetsPerSecond: Int = 20,
+  settingsTime: Duration = 10.sec,
+  stallTime: Duration = 30.sec)
+```
+
+| Limit | What it holds against | Over it |
+|---|---|---|
+| `streams` | More streams than this end serves. A stream that the other end reset counts until this end let it go. | The stream is refused with `REFUSED_STREAM`. |
+| `blockSize` | A header block with no end. | The connection ends with `ENHANCE_YOUR_CALM`. |
+| `listSize` | A block that unpacks to far more. | The list is cut, and `over` is true. |
+| `controls`, `controlsPerSecond` | Floods of `SETTINGS`, `PING`, `PRIORITY`, empty `DATA`, empty `CONTINUATION`, unknown frames and stream faults. | The connection ends with `ENHANCE_YOUR_CALM`. |
+| `resets`, `resetsPerSecond` | Streams that are opened and reset again and again. | The connection ends with `ENHANCE_YOUR_CALM`. |
+| `settingsTime` | Settings that get no answer. | The connection ends with `SETTINGS_TIMEOUT`. |
+| `stallTime` | A window held at zero. | The stream is reset with `CANCEL`. |
+
+`controls` frames may come at once, and `controlsPerSecond` more each second. `resets` counts the same way.
+
+### What ends a connection
+
+The connection ends with `GOAWAY` and the error code of the standard when the other end:
+
+- does not start with the preface and a `SETTINGS` frame;
+- sends a frame for a stream that was never opened, or a stream number lower than one before;
+- sends a frame on a stream that is closed for it, or that it reset itself;
+- cuts a header block with another frame or another stream;
+- sends a block that the header coding refuses;
+- sends more data than the window of the connection, or makes a window larger than 2^31 - 1;
+- answers settings that were not sent;
+- sends `PUSH_PROMISE`. This end turns push off as a client and never pushes as a server.
+
+A fault of one stream resets that stream, and the connection goes on: more data than the stream's window, data after its last frame, a second header list of a request that does not end it.
+
+Priorities are read and not used.
+
+`scripts/h2_serve.sndl` is a small server over a socket for tools that test from outside, such as h2spec and curl.

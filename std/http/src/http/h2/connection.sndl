@@ -1,0 +1,663 @@
+// std/http/src/http/h2/connection.sndl
+// A connection of HTTP/2 over any `PlainConn`
+// (RFC 9113, sections 3, 5 and 6): the start, the
+// settings, streams with their windows, PING,
+// GOAWAY and the reset of a stream. One task
+// reads the frames; each stream has a place
+// where its events wait for the task that uses
+// it. Nothing here knows what a request is.
+
+import std/http.hpack { Decoder, Encoder, HeaderField, allowing,
+  decode, decoder, encode, encoder, sized }
+import std/net { NetError, PlainConn }
+import std/sync { Channel, Latch, Lock, channel, hold, latch, lock,
+  set, wait }
+
+/// One stream of a connection, for the one task
+/// that uses it. Closing it before both ends
+/// have sent their last frame resets the stream.
+pub resource codata H2Stream =
+  .id(): Int
+  /// The next header list or piece of the body
+  /// from the other end. It waits for one.
+  ///
+  /// @exit(end) The other end sent its last
+  ///   frame.
+  /// @exit(lost) The stream or the connection
+  ///   is over.
+  .next(): StreamEvent
+      | end
+      | lost: Lost
+  /// Sends a header list: the answer's of a
+  /// server, or the last one of either end.
+  .head(fields: List<HeaderField>, end: Bool = false)
+      | lost: Lost
+  /// Sends a piece of the body. It waits while
+  /// the other end gives no window.
+  .write(data: Bytes, end: Bool = false)
+      | lost: Lost
+  /// Ends the stream at once, for a reason.
+  .reset(code: ErrorCode)
+  .close()
+
+/// A connection of HTTP/2, for every task that
+/// uses it.
+pub codata H2 =
+  /// Opens a stream with its first header list.
+  ///
+  /// @exit(full) The other end allows no more
+  ///   streams at once.
+  /// @exit(lost) The connection is over or is
+  ///   being left.
+  .open(fields: List<HeaderField>, end: Bool = false)
+      : H2Stream
+      | full
+      | lost: Lost
+  /// The next stream that the other end opened.
+  /// Its first event is its header list.
+  ///
+  /// @exit(end) The connection is over.
+  .accept(): H2Stream | end
+  /// Sends a PING and waits for its answer.
+  ///
+  /// @returns The time it took.
+  .ping(): Duration | lost: Lost
+  /// Says that this end leaves: it takes no new
+  /// stream. Those that are open go on.
+  .leave(code: ErrorCode = NoError)
+  /// The settings of the other end.
+  .theirs(): Settings
+  /// How many streams are open, of both ends.
+  .streams(): Int
+  /// Why the connection is over, if it is.
+  .ended(): Option<Lost>
+
+// what every task of a connection holds
+data Link =
+  (c: PlainConn, role: Role, limits: H2Limits,
+   core: Shared<Core>,
+   // held for each write, and for the encoder,
+   // whose blocks go out in the order they
+   // were made
+   out: Lock, enc: Shared<Encoder>,
+   // the streams the other end opened
+   incoming: Channel<Int>,
+   // when the settings went out
+   since: Duration)
+
+/// Speaks HTTP/2 over a connection while a block
+/// runs. The block gets the connection to open
+/// or to accept streams. When it ends, this end
+/// says that it leaves; the caller closes `c`.
+///
+/// @param(T) The type of the block's value.
+/// @param(c) The connection. Nothing else may
+///   read from it or write to it meanwhile.
+/// @param(role) Which end this is.
+/// @param(body) The block.
+/// @param(limits) What this end allows.
+/// @returns The value of the block.
+/// @exit(lost) The start could not be sent.
+/// @needs(Async) Runs the task that reads.
+/// @needs(Clock) Counts the time limits.
+pub fn h2<T, ..R>(c: PlainConn, role: Role,
+                  body: H2 -> T ..R,
+                  limits: H2Limits = H2Limits())
+    : T ..R
+    | lost: Lost
+    needs Async, Clock =
+  let k = Link(c, role, limits, Shared(firstCore(role)),
+    lock(), Shared(encoder(4096)),
+    channel<Int>(larger(limits.streams, 1)),
+    Clock.elapsed())
+  greet(k)
+  var out: Option<T> = None
+  scope s
+    use reader = s.start { reading(k) }
+    out = Some(body(connectionOf(k)))
+    goodbye(k)
+  out.get orelse bug("the block of h2 gave nothing")
+
+// the first bytes of this end
+fn greet(k: Link) | lost: Lost needs Async =
+  let l = k.limits
+  let mine = Settings(tableSize: l.tableSize, push: false,
+    streams: l.streams, window: l.window,
+    frameSize: l.frameSize, listSize: l.listSize)
+  // a server may not name the push setting
+  let said = if k.role == Client then mine.values
+    else mine.values.filter(((id, _)) =>
+      id != settingEnablePush)
+  var bytes = if k.role == Client then clientPreface
+    else b""
+  bytes = bytes + frameBytes(SettingsFrame(false, said))
+  let more = larger(l.connectionWindow, firstWindow)
+    - firstWindow
+  if more > 0 then
+    bytes = bytes + frameBytes(WindowUpdate(0, more))
+  k.core.update(c => c with (acks: 1,
+    taken: c.taken + more))
+  put(k, bytes) on lost(why) => exit lost(why)
+
+// this end leaves when its block is over
+fn goodbye(k: Link) needs Async =
+  if k.core.value.ended is Some(_) then return
+  leave(k, NoError)
+  over(k, Lost(NoError, "the connection was left", true,
+    false))
+
+fn leave(k: Link, code: ErrorCode) needs Async =
+  var last = 0
+  k.core.update(c =>
+    last = c.lastTheirs
+    c with (left: true))
+  put(k, frameBytes(GoAway(last, code))) orelse ()
+
+// writes bytes as one piece, in turn with the
+// other tasks
+fn put(k: Link, bytes: Bytes) | lost: Lost needs Async =
+  if k.core.value.ended is Some(why) then exit lost(why)
+  let r = capture { hold(k.out) { k.c.write(bytes) } }
+  if r is Net(e) then
+    let why = Lost(InternalError,
+      "the connection broke: {e}", true, false)
+    over(k, why)
+    exit lost(why)
+
+// the connection is over: everyone who waits
+// hears of it
+fn over(k: Link, why: Lost) =
+  var wake: List<Entry> = []
+  var pings: List<(Bytes, Latch)> = []
+  var first = false
+  k.core.update(c =>
+    first = c.ended is None
+    wake = c.streams.values
+    pings = c.pings
+    endedAll(c, why) with (pings: []))
+  if not first then return
+  for e in wake
+    nudge(e.news)
+    nudge(e.space)
+  for (_, l) in pings
+    l.set()
+  k.incoming.close()
+  k.c.shutdown()
+
+fn nudge(c: Channel<()>) =
+  c.trySend(()) orelse ()
+
+fn nudgeStream(k: Link, s: Int) =
+  let e = k.core.value.streams.get(s) orelse return
+  nudge(e.news)
+  nudge(e.space)
+
+fn nudgeAll(k: Link) =
+  for e in k.core.value.streams.values
+    nudge(e.news)
+    nudge(e.space)
+
+// ---- the task that reads
+
+// frames that cost work: so many at once, and so
+// many more each second
+data Bucket = (left: Int, most: Int, each: Int,
+               at: Duration)
+
+fn bucket(most: Int, each: Int, now: Duration): Bucket =
+  Bucket(most * 1000, most * 1000, each, now)
+
+// takes one; false when none is left
+fn spend(b: !Bucket, now: Duration): Bool =
+  let gained = (now - b.at).inMs * b.each
+  let left = smaller(b.most, b.left + gained)
+  b = Bucket(left - 1000, b.most, b.each, now)
+  if left < 1000 then
+    b = Bucket(left, b.most, b.each, now)
+    return false
+  true
+
+// a header block that is not whole yet
+data Block = (stream: Int, end: Bool, bytes: Bytes)
+
+// what the reading task alone knows
+data Reading =
+  (buffer: Bytes, at: Int, decoder: Decoder,
+   block: Option<Block>, first: Bool,
+   controls: Bucket, resets: Bucket)
+
+fn reading(k: Link) needs Async, Clock =
+  let r = capture { frames(k) }
+  match r
+    Done(_) | End =>
+      over(k, Lost(NoError, "the other end closed",
+        true, false))
+    Net(e) =>
+      over(k, Lost(InternalError,
+        "the connection broke: {e}", true, false))
+    Bad(e) =>
+      let (code, message) = match e
+        ConnectionError(c, m) => (c, m)
+        StreamError(_, c, m) => (c, m)
+      var last = 0
+      k.core.update(c =>
+        last = c.lastTheirs
+        c)
+      // the other end may be gone: the reason is
+      // sent if it can be
+      put(k, frameBytes(GoAway(last, code,
+        message.bytes))) orelse ()
+      over(k, Lost(code, message, true, false))
+
+// makes sure that `n` bytes wait in the buffer
+fn fill(k: Link, r: !Reading, n: Int)
+    | end
+    | net: NetError
+    | bad: H2Error
+    needs Async, Clock =
+  while r.buffer.size - r.at < n
+    let rest = r.buffer[r.at..]
+    let piece = if k.core.value.acks > 0 then
+        // the answer to the settings is due
+        let left = k.limits.settingsTime
+          - (Clock.elapsed() - k.since)
+        if left <= 0.ms then
+          exit bad(ConnectionError(SettingsTimeout,
+            "no answer to the settings"))
+        timeout(left) { k.c.read(65536) }
+          on late =>
+            exit bad(ConnectionError(SettingsTimeout,
+              "no answer to the settings"))
+      else k.c.read(65536)
+    r = r with (buffer: rest + piece, at: 0)
+
+fn frames(k: Link)
+    | end
+    | net: NetError
+    | bad: H2Error
+    needs Async, Clock =
+  let now = Clock.elapsed()
+  let l = k.limits
+  var r = Reading(b"", 0, decoder(4096, l.listSize), None,
+    true, bucket(l.controls, l.controlsPerSecond, now),
+    bucket(l.resets, l.resetsPerSecond, now))
+  if k.role == Server then
+    let n = clientPreface.size
+    fill(k, !r, n)
+    if r.buffer[r.at..(r.at + n)] != clientPreface then
+      exit bad(ConnectionError(ProtocolError,
+        "the client did not start with HTTP/2"))
+    r = r with (at: r.at + n)
+  loop
+    fill(k, !r, headSize)
+    let h = frameHead(r.buffer[r.at..(r.at + headSize)])
+    checkSize(h, l.frameSize)
+    fill(k, !r, headSize + h.length)
+    let from = r.at + headSize
+    let payload = r.buffer[from..(from + h.length)]
+    r = r with (at: from + h.length)
+    let read = capture { readFrame(h, payload) }
+    match read
+      Done(f) => frame(k, !r, f)
+      Bad(ConnectionError(c, m)) =>
+        exit bad(ConnectionError(c, m))
+      Bad(StreamError(s, c, m)) =>
+        // inside a header block nothing else may
+        // come, whatever it is
+        if r.first or r.block is Some(_) then
+          exit bad(ConnectionError(ProtocolError, m))
+        streamFault(k, !r, s, c, m)
+
+// one frame that is right by itself
+fn frame(k: Link, r: !Reading, f: Frame)
+    | bad: H2Error
+    needs Async, Clock =
+  if r.first then
+    if not f is SettingsFrame(false, _) then
+      exit bad(ConnectionError(ProtocolError,
+        "the first frame is no SETTINGS"))
+    r = r with (first: false)
+  if r.block is Some(b) then
+    let Continuation(s, fragment, endHeaders) = f
+      orelse exit bad(ConnectionError(ProtocolError,
+        "a header block that another frame cuts"))
+    if s != b.stream then
+      exit bad(ConnectionError(ProtocolError,
+        "a header block that another stream cuts"))
+    if fragment.size == 0 and not endHeaders then
+      control(k, !r)
+    block(k, !r, Block(s, b.end, b.bytes + fragment),
+      endHeaders)
+    return
+  match f
+    Data(s, data, end, pad) =>
+      var v = Fine
+      k.core.update(c =>
+        let (n, x) = dataIn(c, k.role, s, data, end, pad)
+        v = x
+        n)
+      if v is Empty then control(k, !r)
+      verdict(k, !r, s, v)
+      credits(k, s)
+    Headers(s, fragment, end, endHeaders, _) =>
+      if isOwn(k.role, s) == false and k.role == Client
+          and not k.core.value.streams.has(s) then
+        exit bad(ConnectionError(ProtocolError,
+          "a stream that the server opened"))
+      if k.role == Server and not isOwn(Client, s) then
+        exit bad(ConnectionError(ProtocolError,
+          "a client's stream with an even number"))
+      block(k, !r, Block(s, end, fragment), endHeaders)
+    Priority(_, _) => control(k, !r)
+    ResetStream(s, code) =>
+      if not spend(!r.resets, Clock.elapsed()) then
+        exit bad(ConnectionError(EnhanceYourCalm,
+          "too many streams were reset"))
+      var v = Fine
+      k.core.update(c =>
+        let (n, x) = resetIn(c, k.role, s, code)
+        v = x
+        n)
+      verdict(k, !r, s, v)
+    SettingsFrame(true, _) =>
+      var had = 0
+      k.core.update(c =>
+        had = c.acks
+        c with (acks: larger(c.acks - 1, 0)))
+      if had == 0 then
+        exit bad(ConnectionError(ProtocolError,
+          "an answer to no settings"))
+      // the other end now knows this end's table
+      if k.limits.tableSize != 4096 then
+        r = r with (decoder:
+          r.decoder.allowing(k.limits.tableSize))
+    SettingsFrame(false, values) =>
+      control(k, !r)
+      var v = Fine
+      k.core.update(c =>
+        let (n, x) = settingsIn(c, k.role, values)
+        v = x
+        n)
+      verdict(k, !r, 0, v)
+      let size = smaller(k.core.value.theirs.tableSize, 4096)
+      let _ = capture {
+        hold(k.out) {
+          let _ = k.enc.exchange(k.enc.value.sized(size))
+          k.c.write(frameBytes(SettingsFrame(true, [])))
+        }
+      }
+      nudgeAll(k)
+    PushPromise(_, _, _, _) =>
+      exit bad(ConnectionError(ProtocolError,
+        "a PUSH_PROMISE, and push is off"))
+    Ping(false, data) =>
+      control(k, !r)
+      put(k, frameBytes(Ping(true, data))) orelse ()
+    Ping(true, data) =>
+      var found: Option<Latch> = None
+      k.core.update(c =>
+        var rest: List<(Bytes, Latch)> = []
+        found = None
+        for (d, l) in c.pings
+          if d == data and found is None
+              then found = Some(l)
+          else rest .= push((d, l))
+        c with (pings: rest))
+      match found
+        Some(l) => l.set()
+        None    => control(k, !r)
+    GoAway(last, code, _) =>
+      var v = Fine
+      k.core.update(c =>
+        let (n, x) = farewellIn(c, k.role, last, code)
+        v = x
+        n)
+      verdict(k, !r, 0, v)
+      nudgeAll(k)
+    WindowUpdate(s, by) =>
+      var v = Fine
+      k.core.update(c =>
+        let (n, x) = windowIn(c, k.role, s, by)
+        v = x
+        n)
+      verdict(k, !r, s, v)
+      if s == 0 then nudgeAll(k) else nudgeStream(k, s)
+    Continuation(_, _, _) =>
+      exit bad(ConnectionError(ProtocolError,
+        "a CONTINUATION that continues nothing"))
+    Unknown(_, _, _, _) => control(k, !r)
+
+// a frame that costs work and brings nothing
+fn control(k: Link, r: !Reading)
+    | bad: H2Error
+    needs Clock =
+  if not spend(!r.controls, Clock.elapsed()) then
+    exit bad(ConnectionError(EnhanceYourCalm,
+      "too many frames that bring nothing"))
+
+// a part of a header block, and the whole one
+fn block(k: Link, r: !Reading, b: Block, whole: Bool)
+    | bad: H2Error
+    needs Async, Clock =
+  if b.bytes.size > k.limits.blockSize then
+    exit bad(ConnectionError(EnhanceYourCalm,
+      "a header block over {k.limits.blockSize} bytes"))
+  if not whole then
+    r = r with (block: Some(b))
+    return
+  let got = r.decoder.decode(b.bytes)
+    on bad(Broken(m)) =>
+      exit bad(ConnectionError(CompressionError, m))
+  r = r with (block: None, decoder: got.next)
+  var v = Fine
+  k.core.update(c =>
+    let (n, x) = fieldsIn(c, k.role, k.limits, b.stream,
+      got.fields, got.over, b.end)
+    v = x
+    n)
+  verdict(k, !r, b.stream, v)
+
+// what a change of the state asks of the reader
+fn verdict(k: Link, r: !Reading, s: Int, v: Verdict)
+    | bad: H2Error
+    needs Async, Clock =
+  match v
+    Fine | Empty => nudgeStream(k, s)
+    Ignore => ()
+    NewStream =>
+      k.incoming.trySend(s) orelse ()
+    Refused =>
+      control(k, !r)
+      put(k, frameBytes(ResetStream(s, RefusedStream))) orelse ()
+    OfStream(code, m) => streamFault(k, !r, s, code, m)
+    OfConnection(code, m) =>
+      exit bad(ConnectionError(code, m))
+
+// a stream is at fault: it is reset, and the
+// connection goes on
+fn streamFault(k: Link, r: !Reading, s: Int,
+               code: ErrorCode, message: Str)
+    | bad: H2Error
+    needs Async, Clock =
+  // a stream that was never opened cannot be
+  // reset
+  if isIdle(k.core.value, k.role, s) then
+    exit bad(ConnectionError(code, message))
+  control(k, !r)
+  k.core.update(c => faulted(c, s, code, message))
+  put(k, frameBytes(ResetStream(s, code))) orelse ()
+  nudgeStream(k, s)
+
+// gives windows back when enough was taken
+fn credits(k: Link, s: Int) needs Async =
+  var out: List<Frame> = []
+  k.core.update(c =>
+    let (n, fs) = due(c, k.limits, s)
+    out = fs
+    n)
+  if out.isEmpty then return
+  var bytes = b""
+  for f in out
+    bytes = bytes + frameBytes(f)
+  put(k, bytes) orelse ()
+
+// ---- what the other tasks use
+
+fn connectionOf(k: Link): H2 needs Async, Clock =
+  .open(fields, end) =>
+    if k.role == Server then
+      bug("a server opens no stream")
+    var got = Full
+    // the number, the block and the write are
+    // one step: streams start in their order
+    let r = capture {
+      hold(k.out) {
+        k.core.update(c =>
+          let (n, x) = opened(c, k.limits)
+          got = x
+          n)
+        if got is Stream(id) then
+          k.c.write(headBytes(k, id, fields, end))
+      }
+    }
+    match got
+      Full => exit full
+      NotOpened(why) => exit lost(why)
+      Stream(id) =>
+        if r is Net(e) then
+          let why = Lost(InternalError,
+            "the connection broke: {e}", true, false)
+          over(k, why)
+          exit lost(why)
+        if end then k.core.update(c => outEnded(c, id))
+        use st = streamOf(k, id)
+        st
+  .accept() =>
+    let id = k.incoming.receive() orelse exit end
+    use st = streamOf(k, id)
+    st
+  .ping() =>
+    let mark = latch()
+    var data = b""
+    k.core.update(c =>
+      data = eight(c.pingCount)
+      c with (pingCount: c.pingCount + 1,
+        pings: c.pings.push((data, mark))))
+    let from = Clock.elapsed()
+    put(k, frameBytes(Ping(false, data)))
+    timeout(k.limits.stallTime) { mark.wait() }
+      on late =>
+        exit lost(Lost(NoError, "no answer to a PING",
+          true, false))
+    if k.core.value.ended is Some(why) then exit lost(why)
+    Clock.elapsed() - from
+  .leave(code) => leave(k, code)
+  .theirs() => k.core.value.theirs
+  .streams() =>
+    let c = k.core.value
+    c.ownOpen + c.theirOpen
+  .ended() => k.core.value.ended
+
+// a number as eight bytes
+fn eight(n: Int): Bytes =
+  var out = b""
+  for k in 0..8
+    out .= push(((n >> (8 * (7 - k))) & 0xFF).wrapU8)
+  out
+
+// the frames of a header list as bytes; the
+// caller holds the lock of the writes
+fn headBytes(k: Link, s: Int, fields: List<HeaderField>,
+             end: Bool): Bytes =
+  let (next, block) = k.enc.value.encode(fields)
+  let _ = k.enc.exchange(next)
+  var bytes = b""
+  for f in headerFrames(s, block, end,
+      k.core.value.theirs.frameSize)
+    bytes = bytes + frameBytes(f)
+  bytes
+
+fn streamOf(k: Link, s: Int): H2Stream
+    needs Async =
+  .id() => s
+  .next() =>
+    loop
+      var got = AtEnd
+      k.core.update(c =>
+        let (n, x) = take(c, s)
+        got = x
+        n)
+      match got
+        Got(e) =>
+          if e is Piece(_) then credits(k, s)
+          return e
+        AtEnd => exit end
+        Gone(why) => exit lost(why)
+        Wait(news) => news.receive() orelse ()
+  .head(fields, end) =>
+    var state: Reserved = Room(0)
+    let r = capture {
+      hold(k.out) {
+        k.core.update(c =>
+          let (n, x) = reserve(c, s, 0)
+          state = x
+          n)
+        if state is Room(_) then
+          k.c.write(headBytes(k, s, fields, end))
+      }
+    }
+    if state is NoStream(why) then exit lost(why)
+    if r is Net(e) then
+      let why = Lost(InternalError,
+        "the connection broke: {e}", true, false)
+      over(k, why)
+      exit lost(why)
+    if end then k.core.update(c => outEnded(c, s))
+  .write(data, end) =>
+    var at = 0
+    loop
+      var state: Reserved = Room(0)
+      k.core.update(c =>
+        let (n, x) = reserve(c, s, data.size - at)
+        state = x
+        n)
+      match state
+        NoStream(why) => exit lost(why)
+        NoRoom(space) =>
+          timeout(k.limits.stallTime) {
+            space.receive() orelse ()
+          }
+            on late =>
+              let why = Lost(Cancel,
+                "the other end gave no window", false,
+                false)
+              k.core.update(c =>
+                faulted(c, s, Cancel, why.message))
+              put(k, frameBytes(ResetStream(s, Cancel)))
+                orelse ()
+              exit lost(why)
+        Room(n) =>
+          let last = end and at + n == data.size
+          put(k, frameBytes(Data(s, data[at..(at + n)],
+            last)))
+          at += n
+          if last then k.core.update(c => outEnded(c, s))
+          if at == data.size then return
+  .reset(code) =>
+    var had = false
+    k.core.update(c =>
+      had = c.streams.has(s)
+        and (c.streams.get(s) orelse bug("no stream"))
+        .lost is None
+      faulted(c, s, code, "this end reset the stream"))
+    if had then
+      put(k, frameBytes(ResetStream(s, code))) orelse ()
+  .close() =>
+    var last: Option<Frame> = None
+    k.core.update(c =>
+      let (n, f) = released(c, k.role, s)
+      last = f
+      n)
+    if last is Some(f) then
+      put(k, frameBytes(f)) orelse ()
+    credits(k, 0)

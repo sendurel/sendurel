@@ -1,0 +1,649 @@
+// std/http/tests/h2_connection.sndl
+// A connection of HTTP/2 over a pair of connections in memory: two ends of
+// this package with each other, and one end with frames written by hand:
+// each thing the standard forbids, and each flood.
+
+import std/http.h2 { * }
+import std/http.h2 { clientPreface, firstFrame, frameBytes }
+import std/http.hpack { HeaderField, Huffman, encode, encoder }
+import std/net { ConnState, NetError, PlainConn, local }
+import std/sync { Channel, channel, parMap }
+import std/time { sleep }
+
+// one end of a connection in memory
+fn end(from: Channel<Bytes>, to: Channel<Bytes>): PlainConn needs Async =
+  let rest = Shared(b"")
+  .peer() => local("there")
+  .local() => local("here")
+  .read(max) =>
+    var piece = rest.exchange(b"")
+    while piece.size == 0
+      piece = from.receive() orelse exit end
+    if piece.size > max then
+      let _ = rest.exchange(piece[max..])
+      piece = piece[..max]
+    piece
+  .write(data) =>
+    if data.size == 0 then return
+    to.send(data) orelse exit net(Closed)
+  .state() => Ready
+  .shutdown() => to.close()
+  .peerUser() => exit none
+  .close() =>
+    to.close()
+    from.close()
+
+fn pair(): (PlainConn, PlainConn) needs Async =
+  let up = channel<Bytes>(64)
+  let down = channel<Bytes>(64)
+  (end(up, down), end(down, up))
+
+fn field(name: Str, value: Str): HeaderField =
+  HeaderField(name.bytes, value.bytes)
+
+fn get(path: Str): List<HeaderField> =
+  [field(":method", "GET"), field(":scheme", "http"), field(":path", path),
+    field(":authority", "test")]
+
+fn valueOf(fs: List<HeaderField>, name: Str): Str =
+  for f in fs
+    if f.name == name.bytes then return f.value.decodeLossy
+  ""
+
+// what came on a stream: the header lists, and the body
+data Came = (lists: List<List<HeaderField>>, body: Bytes, lost: Option<Lost>)
+
+fn all(st: &H2Stream): Came =
+  var lists: List<List<HeaderField>> = []
+  var body = b""
+  var lost: Option<Lost> = None
+  loop
+    let e = st.next()
+      on end => break
+      on lost(why) =>
+        lost = Some(why)
+        break
+    match e
+      Fields(fs, _) => lists .= push(fs)
+      Piece(d)      => body = body + d
+  Came(lists, body, lost)
+
+// a server that answers each stream by its path
+fn serving(conn: H2) needs Async =
+  scope s
+    loop
+      s.spawn(conn.accept() orelse break) { x =>
+        use st = x
+        answer(&st)
+      }
+
+fn answer(st: &H2Stream) needs Async =
+  let first = st.next() orelse return
+  let Fields(asked, _) = first orelse return
+  let path = valueOf(asked, ":path")
+  if path == "/reset" then
+    st.reset(EnhanceYourCalm)
+    return
+  if path == "/hold" then
+    // it reads nothing for a long time
+    sleep(1000.sec)
+    return
+  if path == "/slow" then
+    // it answers before it reads
+    st.head([field(":status", "200")]) orelse return
+    let came = all(st)
+    st.write("{came.body.size}".bytes, end: true) orelse ()
+    return
+  let came = all(st)
+  if came.lost is Some(_) then return
+  st.head([field(":status", "200"), field("x-path", path)]) orelse return
+  if path == "/big" then
+    st.write(Bytes.repeat(b'b', 700000), end: true) orelse ()
+  else if path == "/trailers" then
+    st.write(b"body") orelse return
+    st.head([field("x-sum", "4")], end: true) orelse ()
+  else
+    st.write(came.body, end: true) orelse ()
+
+// runs a client against the server above
+fn against<T>(client: keep (H2 -> T needs Async, Clock),
+              limits: H2Limits = H2Limits()): T needs Async, Clock =
+  let (a, b) = pair()
+  par
+    _ = h2(a, Server, serving, limits) orelse ()
+    out = h2(b, Client, client) orelse bug("no start")
+  out
+
+fn asked(conn: H2, path: Str, body: Bytes = b""): Came =
+  use st = conn.open(get(path), end: body.size == 0) orelse bug("open")
+  if body.size > 0 then st.write(body, end: true) orelse bug("write")
+  all(&st)
+
+test "a request and its answer" {
+  let sched = deterministic(seed: 1)
+  with Async = sched
+  with Clock = sched.clock
+  let came = against(conn => asked(conn, "/hello"))
+  assert came.lost is None
+  assert came.lists.size == 1
+  assert valueOf(came.lists[0], ":status") == "200"
+  assert valueOf(came.lists[0], "x-path") == "/hello"
+  assert came.body == b""
+}
+
+test "a body there and back, and the settings of the other end" {
+  let sched = deterministic(seed: 2)
+  with Async = sched
+  with Clock = sched.clock
+  let (came, theirs) = against(conn =>
+    let c = asked(conn, "/echo", b"some bytes")
+    (c, conn.theirs()))
+  assert came.body == b"some bytes"
+  assert theirs.streams == 100 and theirs.window == 262144
+  assert theirs.listSize == 65536
+}
+
+test "a body larger than every window, both ways" {
+  let sched = deterministic(seed: 3)
+  with Async = sched
+  with Clock = sched.clock
+  let sent = Bytes.repeat(b'u', 900000)
+  let (up, down) = against(conn =>
+    (asked(conn, "/echo", sent), asked(conn, "/big")))
+  assert up.lost is None and up.body == sent
+  assert down.lost is None and down.body.size == 700000
+}
+
+test "a hundred streams at once" {
+  let sched = deterministic(seed: 4)
+  with Async = sched
+  with Clock = sched.clock
+  let sizes = against(conn =>
+    let bodies = parMap((0..100).toList, n =>
+      asked(conn, "/echo", Bytes.repeat((n % 256).toU8, 1 + 300 * n)))
+    bodies.map(c => if c.lost is None then c.body.size else -1))
+  assert sizes == (0..100).toList.map(n => 1 + 300 * n)
+}
+
+test "a header list after the body" {
+  let sched = deterministic(seed: 5)
+  with Async = sched
+  with Clock = sched.clock
+  let came = against(conn => asked(conn, "/trailers"))
+  assert came.body == b"body"
+  assert came.lists.size == 2
+  assert valueOf(came.lists[1], "x-sum") == "4"
+}
+
+test "a server that answers before it has read" {
+  let sched = deterministic(seed: 6)
+  with Async = sched
+  with Clock = sched.clock
+  let came = against(conn => asked(conn, "/slow", Bytes.repeat(b's', 500000)))
+  assert came.lost is None
+  assert came.body == b"500000"
+}
+
+test "a stream that one end resets" {
+  let sched = deterministic(seed: 7)
+  with Async = sched
+  with Clock = sched.clock
+  let (byServer, after, open) = against(conn =>
+    let a = asked(conn, "/reset")
+    // the connection goes on
+    let b = asked(conn, "/echo", b"still here")
+    (a, b, conn.streams()))
+  assert byServer.lost is Some(why) and why.code == EnhanceYourCalm
+    and not why.whole
+  assert after.body == b"still here"
+  assert open == 0
+}
+
+test "a client that lets a stream go before its answer" {
+  let sched = deterministic(seed: 8)
+  with Async = sched
+  with Clock = sched.clock
+  let after = against(conn =>
+    for _ in 0..20
+      // the body is never ended; closing resets the stream
+      use st = conn.open(get("/echo")) orelse bug("open")
+      st.write(b"part") orelse bug("write")
+    asked(conn, "/echo", b"after"))
+  assert after.body == b"after"
+}
+
+test "a ping, and the time it took" {
+  let sched = deterministic(seed: 9)
+  with Async = sched
+  with Clock = sched.clock
+  let took = against(conn =>
+    let a = conn.ping() orelse bug("ping")
+    let b = conn.ping() orelse bug("ping")
+    a + b)
+  assert took < 1.sec
+}
+
+fn threeStreams(conn: H2): (Bool, Bytes) =
+  // the settings of the server have to come first
+  let _ = conn.ping() orelse bug("ping")
+  use one = conn.open(get("/echo")) orelse bug("one")
+  use two = conn.open(get("/echo")) orelse bug("two")
+  let third = capture { conn.open(get("/echo")) }
+  let wasFull = third is Full
+  one.write(b"1", end: true) orelse bug("write")
+  let _ = all(&one)
+  one.close()
+  // room again
+  (wasFull, asked(conn, "/echo", b"third").body)
+
+test "no more streams than the other end allows" {
+  let sched = deterministic(seed: 10)
+  with Async = sched
+  with Clock = sched.clock
+  let (full, later) = against(threeStreams, H2Limits(streams: 2))
+  assert full
+  assert later == b"third"
+}
+
+fn leaving(conn: H2) needs Async =
+  conn.leave()
+  // the streams it knows of go on; here there is none
+  sleep(1.sec)
+
+fn lateOpen(conn: H2): Option<Lost> =
+  let _ = conn.ping() orelse bug("ping")
+  let r = capture { conn.open(get("/late")) }
+  match r
+    Lost(why) => Some(why)
+    _         => None
+
+test "an end that leaves" {
+  let sched = deterministic(seed: 11)
+  with Async = sched
+  with Clock = sched.clock
+  let (a, b) = pair()
+  par
+    _ = h2(a, Server, leaving) orelse ()
+    got = h2(b, Client, lateOpen) orelse bug("no start")
+  assert got is Some(why) and why.untouched and why.whole
+}
+
+test "the other end is gone" {
+  let sched = deterministic(seed: 12)
+  with Async = sched
+  with Clock = sched.clock
+  let (a, b) = pair()
+  let lost = race
+    h2(b, Client, conn =>
+      use st = conn.open(get("/never")) orelse bug("open")
+      a.close()
+      all(&st).lost) orelse bug("no start")
+  assert lost is Some(why) and why.whole
+}
+
+// ---- one end, and frames written by hand
+
+// a step of an end that is written by hand: it says frames, or it waits
+// for a frame of the other end
+data Step =
+  | Say(frames: List<Frame>)
+  | Pong
+  | Opened(stream: Int)
+  | Ended(stream: Int)
+  | WasReset(stream: Int)
+  | Leave
+
+fn reached(step: Step, f: Frame): Bool =
+  match step
+    Pong      => f is Ping(true, _)
+    Opened(s) => f is Headers(t, _, _, _, _) and t == s
+    Ended(s)  =>
+      (f is Data(t, _, true, _) and t == s)
+        or (f is Headers(u, _, true, _, _) and u == s)
+    WasReset(s) => f is ResetStream(t, _) and t == s
+    _           => false
+
+// plays the steps, and gives every frame the other end sent until it
+// closed. `skip` bytes come before the other end's first frame.
+fn played(c: PlainConn, start: Bytes, steps: List<Step>, skip: Int = 0)
+    : List<Frame> =
+  c.write(start) orelse ()
+  var out: List<Frame> = []
+  var buffer = b""
+  var open = true
+  while open and buffer.size < skip
+    let piece = c.read(65536) orelse break
+    buffer = buffer + piece
+  buffer = buffer[smaller(skip, buffer.size)..]
+  for step in steps
+    if step is Say(frames) then
+      say(c, frames)
+      continue
+    if step is Leave then
+      c.shutdown()
+      continue
+    var found = false
+    while open and not found
+      loop
+        let (f, n) = firstFrame(buffer, 16777215) orelse break
+        buffer = buffer[n..]
+        out .= push(f)
+        if reached(step, f) then
+          found = true
+          break
+      if found then break
+      let piece = c.read(65536) orelse bug("closed before the frame")
+      buffer = buffer + piece
+  loop
+    loop
+      let (f, n) = firstFrame(buffer, 16777215) orelse break
+      out .= push(f)
+      buffer = buffer[n..]
+    let piece = c.read(65536) orelse break
+    buffer = buffer + piece
+  out
+
+fn say(c: PlainConn, frames: List<Frame>) =
+  var bytes = b""
+  for f in frames
+    bytes = bytes + frameBytes(f)
+  c.write(bytes) orelse ()
+
+// the start of a client, with its answer to the server's settings
+fn hello(values: List<(Int, Int)> = []): Bytes =
+  clientPreface + frameBytes(SettingsFrame(false, values))
+    + frameBytes(SettingsFrame(true, []))
+
+// HEADERS of a request, whole
+fn request(s: Int, path: Str, end: Bool = false): Frame =
+  let (_, block) = encoder(0).encode(get(path))
+  Headers(s, block, end, true)
+
+// a server of this package against an end written by hand; gives the
+// frames the server sent until it closed
+fn toServer(start: Bytes, steps: List<Step>, limits: H2Limits = H2Limits())
+    : List<Frame> needs Async, Clock =
+  let (a, b) = pair()
+  par
+    _ = h2(a, Server, serving, limits) orelse ()
+    out = played(b, start, steps)
+  out
+
+// what a server answers to frames after a right start
+fn after(frames: List<Frame>, limits: H2Limits = H2Limits()): List<Frame>
+    needs Async, Clock =
+  toServer(hello(), [Say(frames)], limits)
+
+// the same, and the connection is there afterwards: a ping is answered
+fn alive(frames: List<Frame>, limits: H2Limits = H2Limits()): List<Frame>
+    needs Async, Clock =
+  toServer(hello(), [Say(frames.push(Ping(false, b"12345678"))), Pong, Leave],
+    limits)
+
+// a client of this package that asks for one path, against a server
+// written by hand; gives what the client saw and the frames it sent
+fn toClient(steps: List<Step>, paths: List<Str> = ["/one"],
+            limits: H2Limits = H2Limits())
+    : (List<Came>, List<Frame>) needs Async, Clock =
+  let (a, b) = pair()
+  let start = frameBytes(SettingsFrame(false, []))
+    + frameBytes(SettingsFrame(true, []))
+  par
+    came = asking(a, paths, limits)
+    out = played(b, start, steps, skip: clientPreface.size)
+  (came, out)
+
+fn asking(c: PlainConn, paths: List<Str>, limits: H2Limits): List<Came>
+    needs Async, Clock =
+  let ask = (conn: H2) => parMap(paths, p => askedOr(conn, p))
+  h2(c, Client, ask, limits) orelse []
+
+// the same as `asked`, for a stream that may not open
+fn askedOr(conn: H2, path: Str): Came =
+  let none: List<List<HeaderField>> = []
+  use st = conn.open(get(path), end: true)
+    on full => return Came(none, b"full", None)
+    on lost(why) => return Came(none, b"", Some(why))
+  all(&st)
+
+// the answer of a server written by hand
+fn answered(s: Int): Frame =
+  let (_, block) = encoder(0).encode([field(":status", "200")])
+  Headers(s, block, true, true)
+
+// the error a connection ended with
+fn ending(frames: List<Frame>): Option<ErrorCode> =
+  var out: Option<ErrorCode> = None
+  for f in frames
+    if f is GoAway(_, code, _) then out = Some(code)
+  out
+
+fn endsWith(frames: List<Frame>, code: ErrorCode): Bool =
+  ending(frames) is Some(c) and c == code
+
+// no error ended the connection
+fn calm(frames: List<Frame>): Bool =
+  not (ending(frames) is Some(c) and c != NoError)
+
+fn resets(frames: List<Frame>): List<(Int, ErrorCode)> =
+  var out: List<(Int, ErrorCode)> = []
+  for f in frames
+    if f is ResetStream(s, code) then out .= push((s, code))
+  out
+
+test "the start of a server, and its answers to SETTINGS and PING" {
+  let sched = deterministic(seed: 20)
+  with Async = sched
+  with Clock = sched.clock
+  let frames = alive([Unknown(200, 0, 0, b"what"),
+    Priority(9, Dependency(0, false, 16))])
+  assert frames[0] == SettingsFrame(false, [(3, 100), (4, 262144), (6, 65536)])
+  assert frames[1] == WindowUpdate(0, 1048576 - 65535)
+  assert frames[2] == SettingsFrame(true, [])
+  assert frames[3] == Ping(true, b"12345678")
+  assert calm(frames)
+}
+
+test "a client that does not start with HTTP/2" {
+  let sched = deterministic(seed: 21)
+  with Async = sched
+  with Clock = sched.clock
+  let frames = toServer(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n", [])
+  assert endsWith(frames, ProtocolError)
+  let other = toServer(clientPreface, [Say([Ping(false, b"12345678")])])
+  assert endsWith(other, ProtocolError)
+}
+
+test "frames that end the connection" {
+  let sched = deterministic(seed: 22)
+  with Async = sched
+  with Clock = sched.clock
+  let cut = Headers(1, b"", false, false)
+  assert endsWith(after([Data(1, b"x", false)]), ProtocolError)
+  assert endsWith(after([request(2, "/hold")]), ProtocolError)
+  assert endsWith(after([ResetStream(1, Cancel)]), ProtocolError)
+  assert endsWith(after([WindowUpdate(5, 10)]), ProtocolError)
+  assert endsWith(after([Continuation(1, b"", true)]), ProtocolError)
+  assert endsWith(after([cut, Ping(false, b"12345678")]), ProtocolError)
+  assert endsWith(after([cut, Continuation(3, b"", true)]), ProtocolError)
+  assert endsWith(after([cut, Unknown(99, 0, 1, b"")]), ProtocolError)
+  assert endsWith(after([SettingsFrame(true, [])]), ProtocolError)
+  assert endsWith(after([request(1, "/hold"), PushPromise(1, 2, b"", true)]),
+    ProtocolError)
+  // a stream with a lower number than one before
+  assert endsWith(after([request(3, "/hold"), request(1, "/hold")]),
+    ProtocolError)
+  // a block that the coding refuses
+  assert endsWith(after([Headers(1, Bytes([0x80.toU8]), true, true)]),
+    CompressionError)
+  // windows over their limit
+  assert endsWith(after([WindowUpdate(0, 2147483647)]), FlowControlError)
+  assert endsWith(after([request(1, "/hold"), WindowUpdate(1, 1000),
+    SettingsFrame(false, [(4, 2147483647)])]), FlowControlError)
+}
+
+test "a frame over the limit ends the connection" {
+  let sched = deterministic(seed: 23)
+  with Async = sched
+  with Clock = sched.clock
+  let frames = after([request(1, "/hold"),
+    Data(1, Bytes.repeat(b'x', 16385), false)])
+  assert endsWith(frames, FrameSizeError)
+}
+
+test "a header block with no end, and one that is too long" {
+  let sched = deterministic(seed: 24)
+  with Async = sched
+  with Clock = sched.clock
+  var many: List<Frame> = [Headers(1, Bytes.repeat(0x82.toU8, 100), false, false)]
+  for _ in 0..40
+    many .= push(Continuation(1, Bytes.repeat(0x82.toU8, 100), false))
+  let frames = after(many, H2Limits(blockSize: 2000))
+  assert endsWith(frames, EnhanceYourCalm)
+  // empty parts are counted as frames that bring nothing
+  var empty: List<Frame> = [Headers(1, b"", false, false)]
+  for _ in 0..40
+    empty .= push(Continuation(1, b"", false))
+  assert endsWith(after(empty, H2Limits(controls: 20)), EnhanceYourCalm)
+  // a list that unpacks to far more than its block: the stream gets the
+  // start of it, and the connection goes on
+  let (e, first) = encoder().encode([
+    HeaderField(b"big", Bytes.repeat(b'v', 3000))], Never)
+  let (_, again) = e.encode(get("/echo"))
+  let block = first + again + Bytes.repeat(0xBE.toU8, 400)
+  let wide = alive([Headers(1, block, true, true)], H2Limits(listSize: 10000))
+  assert resets(wide).isEmpty and calm(wide)
+}
+
+test "faults of one stream reset it, and the connection goes on" {
+  let sched = deterministic(seed: 25)
+  with Async = sched
+  with Clock = sched.clock
+  let limits = H2Limits(window: 1000, streams: 3)
+  let frames = alive([
+    // more than the stream's window
+    request(1, "/hold"), Data(1, Bytes.repeat(b'x', 1001), false),
+    // after its last frame
+    request(3, "/hold", end: true), Data(3, b"x", false),
+    // a window over its limit
+    request(5, "/hold"), WindowUpdate(5, 2147483647),
+    // more streams than allowed
+    request(7, "/hold")], limits)
+  assert resets(frames) == [(1, FlowControlError), (3, StreamClosed),
+    (5, FlowControlError), (7, RefusedStream)]
+  // a second header list of a request that does not end it
+  let twice = alive([request(1, "/hold"), request(1, "/hold")])
+  assert resets(twice) == [(1, ProtocolError)] and calm(twice)
+  assert calm(frames)
+}
+
+test "a frame for a stream that is over" {
+  let sched = deterministic(seed: 26)
+  with Async = sched
+  with Clock = sched.clock
+  // while the answer is on its way the stream is reset; afterwards the
+  // connection ends
+  let frames = toServer(hello(), [Say([request(1, "/echo", end: true)]),
+    Ended(1), Say([request(1, "/echo", end: true)])])
+  assert endsWith(frames, StreamClosed)
+  // the same for a stream that the sender itself reset, while the stream
+  // is held and after it
+  let own = after([request(1, "/hold"), ResetStream(1, Cancel),
+    Data(1, b"late", true)])
+  assert endsWith(own, StreamClosed)
+  let gone = toServer(hello(), [Say([request(1, "/echo"),
+    ResetStream(1, Cancel), Ping(false, b"12345678")]), Pong,
+    Say([request(1, "/echo", end: true)])])
+  assert endsWith(gone, StreamClosed)
+  // a stream that this end reset may still get frames
+  let fine = toServer(hello(), [Say([request(1, "/reset")]), WasReset(1),
+    Say([Data(1, b"late", true), Ping(false, b"12345678")]), Pong, Leave])
+  assert calm(fine)
+}
+
+test "more than the window of the connection" {
+  let sched = deterministic(seed: 27)
+  with Async = sched
+  with Clock = sched.clock
+  let limits = H2Limits(connectionWindow: 65535)
+  let piece = Data(1, Bytes.repeat(b'x', 16384), false)
+  let frames = after([request(1, "/hold"), piece, piece, piece, piece], limits)
+  assert endsWith(frames, FlowControlError)
+}
+
+test "floods end the connection" {
+  let sched = deterministic(seed: 28)
+  with Async = sched
+  with Clock = sched.clock
+  let limits = H2Limits(controls: 20, resets: 10)
+  let many = (f: Frame) => List.repeat(f, 30)
+  assert endsWith(after(many(Ping(false, b"12345678")), limits),
+    EnhanceYourCalm)
+  assert endsWith(after(many(SettingsFrame(false, [])), limits),
+    EnhanceYourCalm)
+  assert endsWith(after(many(Priority(3, Dependency(0, false, 1))), limits),
+    EnhanceYourCalm)
+  assert endsWith(after(many(Unknown(77, 0, 0, b"")), limits),
+    EnhanceYourCalm)
+  assert endsWith(after(many(Ping(true, b"nobody's")), limits),
+    EnhanceYourCalm)
+  assert endsWith(after([request(1, "/hold")] + many(Data(1, b"", false)),
+    limits), EnhanceYourCalm)
+  // streams that are opened and reset again and again
+  var again: List<Frame> = []
+  for i in 0..30
+    again .= push(request(2 * i + 1, "/hold"))
+    again .= push(ResetStream(2 * i + 1, Cancel))
+  assert endsWith(after(again, limits), EnhanceYourCalm)
+  // below the limits nothing happens
+  assert calm(alive(many(Ping(false, b"12345678")).take(10), limits))
+}
+
+test "settings that get no answer" {
+  let sched = deterministic(seed: 29)
+  with Async = sched
+  with Clock = sched.clock
+  let start = clientPreface + frameBytes(SettingsFrame(false, []))
+  let frames = toServer(start, [])
+  assert endsWith(frames, SettingsTimeout)
+  assert Clock.elapsed() >= 10.sec
+}
+
+test "a window held at zero" {
+  let sched = deterministic(seed: 30)
+  with Async = sched
+  with Clock = sched.clock
+  let limits = H2Limits(stallTime: 5.sec)
+  let frames = toServer(hello([(4, 0)]), [Say([request(1, "/big", end: true)]),
+    WasReset(1), Leave], limits)
+  assert resets(frames) == [(1, Cancel)]
+  assert Clock.elapsed() >= 5.sec
+}
+
+test "a server that leaves, and the streams it did not take" {
+  let sched = deterministic(seed: 31)
+  with Async = sched
+  with Clock = sched.clock
+  let (came, _) = toClient([Opened(5),
+    Say([GoAway(1, NoError), answered(1)]), Leave],
+    paths: ["/one", "/two", "/three"])
+  assert came.size == 3
+  assert came[0].lost is None and valueOf(came[0].lists[0], ":status") == "200"
+  assert came[1].lost is Some(why) and why.untouched
+  assert came[2].lost is Some(why) and why.untouched
+}
+
+test "what a client refuses of a server" {
+  let sched = deterministic(seed: 32)
+  with Async = sched
+  with Clock = sched.clock
+  let refused = (frames: List<Frame>) =>
+    let (came, sent) = toClient([Opened(1), Say(frames)])
+    came[0].lost is Some(_) and endsWith(sent, ProtocolError)
+  // a stream of its own, or one nobody opened
+  assert refused([answered(2)])
+  assert refused([answered(7)])
+  assert refused([PushPromise(1, 2, b"", true)])
+  assert refused([SettingsFrame(false, [(2, 1)])])
+  assert refused([Data(3, b"x", true)])
+}
