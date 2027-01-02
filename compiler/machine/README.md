@@ -420,6 +420,13 @@ register is chosen in it and no pass changes it.
 - Where compile time has not run, as for the
   runtime in this library's own tool, the text is
   read from the unit when it is a literal.
+- The text of such a routine names the numbers of
+  the compiler: `[r15 + {threadCount+8}]` is the
+  second of the words of counts in the thread's
+  block (`numbered` of `asmfn.sndl` has the names).
+- For Windows on x86-64 a call of C in a text goes
+  to its thunk, as in a routine of `rt.sndl`, and
+  on ARM64 to the name the DLL has.
 - A text of x86-64 has its unwind data read from
   its instructions, as a routine of `rt.sndl` has
   (`routineStretches` of `winunwind.sndl`).
