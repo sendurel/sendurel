@@ -29,6 +29,7 @@ machine run app.sndl [args]
 machine test std/csv
 machine mach [--fn name] app.sndl
 machine form [--fn name] app.sndl
+machine text [--fn name] app.sndl
 machine build --target windows-x64 \
   -o out/app.exe app.sndl
 machine test --target windows-x64 \
@@ -70,6 +71,14 @@ machine test --target windows-x64 \
   and start it, which works where `.exe` files
   start, as in WSL. `test --no-run` only builds
   the runner.
+- `text` prints each routine written by hand as
+  the text of its code for the target's
+  processor, which is how the text of a routine
+  is first made. Under each it says whether the
+  text reads back to the same bytes and, for
+  ARM64, whether the reader of a text finds in it
+  what the translation notes for the unwind
+  tables.
 
 `SNDL_RUNNER` names a program that runs the
 one built, in `run` and `test`:
@@ -411,6 +420,20 @@ register is chosen in it and no pass changes it.
 - Where compile time has not run, as for the
   runtime in this library's own tool, the text is
   read from the unit when it is a literal.
+- A text of x86-64 has its unwind data read from
+  its instructions, as a routine of `rt.sndl` has
+  (`routineStretches` of `winunwind.sndl`).
+- A text of ARM64 has too (`armheld.sndl`): from
+  `pacibsp`, the pairs pushed and read back, `sp`
+  moved by a number and `x29` set from `sp`, it
+  finds at each instruction where the return
+  address and `x29` are. It gives what the
+  translation of a routine notes for the same
+  code. A label has what the jumps to it have.
+  Where `sp` is set from another register, or two
+  ways to a place hold different things, the text
+  is not read: a function then has no unwind
+  data, and a routine of the runtime is refused.
 
 ## Blocks of assembly
 
