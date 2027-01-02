@@ -704,6 +704,7 @@ Programs of several modules, each run on its own. Those under `waiting/` need a 
 | T-2101 | `function_named_as_field/` | A public function with the name of a field of its opaque type |
 | T-1327 | `import_generic/` | An import of a generic function beside one of the same name for a particular type |
 | T-114 | `imports/` | A package of three modules that uses each import form and a module-level value |
+| T-3445 | `log_no_allow/` | A dependency that needs `Log` has no `allow` in its line |
 | T-277 | `module_files/` | A module is a directory: its files share one scope, and each file has its own imports |
 | T-1132 | `named_over_wildcard/` | A name listed in braces wins over one that `*` brings |
 | T-110 | `opaque_alias/` | An opaque data type with a checked constructor, and an alias |
