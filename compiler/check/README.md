@@ -671,6 +671,7 @@ The page is that of the reference.
 | B151 | a use in Sendurel of a routine of an `extern "none"` | [FFI][ffi] |
 | B160 | a `Simd` or a `Mask` whose lane is no number type, or whose size is not 16, 32 or 64 bytes | [Primitive types][prim] |
 | B161 | a lane, a cast or a container that does not fit the vector | [Primitive types][prim] |
+| B162 | a `debugPrint` on a line of its own whose argument changes a variable, needs an effect, takes a resource over or can leave through an exit | [Bugs and assertions][bug] |
 
 ### Compile time: D
 
@@ -745,7 +746,7 @@ The page is that of the reference.
 | W02 | an exit a private function writes and never takes | [Functions and exits][fn] |
 | W03 | an effect a private function writes and never uses | [Effects][eff] |
 | W04 | a use of what is marked `@obsolete` | [API evolution][api] |
-| W05 | a `debugPrint` left in the code | [Effects][eff] |
+| W05 | a `debugPrint` left in the code | [Bugs and assertions][bug] |
 | W06 | one `orelse` for exits of different names from several calls | [Functions and exits][fn] |
 | W07 | an operator or a `for` that uses the default given, on a local whose type names another | [Givens][giv] |
 | W08 | a clause that only passes its operation on and yet stays as a level | [Handlers][hand] |

@@ -77,6 +77,32 @@ fn fold(op: Op): Value =
 - It takes an optional text, which is added to the message.
 - A `pub` function of a published package that still holds one is a warning.
 
+**`debugPrint` shows a value while a fault is hunted.** It is a function of core. It writes the file and the line of the call, then the value in its literal form, to the error stream, and gives the value back.
+
+```
+fn step(s: State): State =
+  debugPrint(s.count)
+  let t = debugPrint(advance(s))
+  t
+// src/app.sndl:2: 3
+// src/app.sndl:3: State(count: 4)
+```
+
+- **It needs no effect.** There is no `needs Console` above it, and a package that uses it needs no `allow`. So it works deep in a chain of calls and in a public function, with no change to a signature. It writes past any provider of `Console`.
+- **A release build prints nothing.** Where the value is used, as in the second line above, the argument still runs and the value is given back.
+- **On a line of its own it is left out of a release build, with its argument.** `debugPrint(s.count)` above does not run there. A line of its own is one whose value nothing takes: a line that is not the last of its block, or the last line of a block that gives no value.
+- **A line of its own may only look.** Its argument changes no variable from before the line, needs no effect, takes no resource over, and no exit leaves it. Otherwise it is a compile error, in both modes, so the two builds do the same.
+- **Every use is a warning,** so none stays in finished code. The setting `warn.debugPrint = false` of the tool turns the warning off.
+
+```
+debugPrint(queue.pop())    // error: changes
+debugPrint(now())          // error: Clock
+debugPrint(parse(text))    // error: an exit
+let x = debugPrint(queue.pop())   // fine
+```
+
+A bug in the argument of a line of its own, as an index past the end, ends a debug build and not a release build. This and what is printed are the only things in which the two modes differ; Builds and targets has the modes.
+
 **`assert` states what must hold.** It is a core function, usable anywhere and not only in tests. A failed assertion is a `bug`, and it reports the expression and its values. Assertions stay on in release builds. The values are written in the literal form of `Show`, so a failed `assert name == "Bob"` reports `name = "Ann"`: text in quotes.
 
 ```

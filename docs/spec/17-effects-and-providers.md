@@ -410,7 +410,7 @@ match c
 
 **A block argument is kept in the call.** `send` hands the real block on. The text of a stored call writes it as `{...}`.
 
-**`debugPrint` needs nothing.** It is a function of core for hunting a fault. It writes a value in its literal form to the error stream, with the file and the line of the call, and gives nothing. It needs no `Console`, so it works deep in a chain of calls and in a public function, with no change to a type. Every use is a warning, so none stays in finished code.
+**`debugPrint` needs nothing.** It is a function of core for hunting a fault. It writes a value in its literal form to the error stream, with the file and the line of the call, and gives the value back. It needs no `Console`, so it works deep in a chain of calls and in a public function, with no change to a type. Every use is a warning, so none stays in finished code. Bugs and assertions has its rules, and what a release build does with it.
 
 ```
 debugPrint(state)

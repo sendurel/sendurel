@@ -190,6 +190,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-810 | `clause_to_outer_on.sndl` | An exit, a `return` or a `break` out of a clause of a `handle`, of `done` or of its `on`, to an `on`, an `orelse` or a loop around it in the same function |
 | T-445 | `clause_ways_out.sndl` | An exit or a bug of a clause leaves by the handle, once the cleanups of the block have run |
 | T-444 | `cleanup_served.sndl` | Operations in the cleanups of a block its clause left: served, not served, and the bug caught inside the block |
+| T-3454 | `debug_print.sndl` | DebugPrint gives its value back, needs no effect, and on a line of its own runs in a debug build only, with its argument |
 | T-650 | `dropped_cleanup.sndl` | The cleanups of a dropped continuation perform operations: the handlers around the code that drops it take them |
 | T-270 | `effect_operations.sndl` | An effect declared in the file, its operations called bare and in the full form |
 | T-2111 | `effect_with_rest.sndl` | An effect with a rest variable is installed |
@@ -1136,6 +1137,9 @@ Each breaks one rule, which its text names.
 | T-1165 | `const_default_of_field.sndl` | The default of a field does not see a `const` |
 | T-891 | `copy_in_list_no_handler.sndl` | A function gives back one of the kept continuations of a list, and it is resumed with no handler of its effect around |
 | T-890 | `copy_with_no_handler.sndl` | A copy of `resume` is resumed in a clause with no handler of its effect around |
+| T-3442 | `debug_print_changes.sndl` | A debugPrint on a line of its own may not change a variable |
+| T-3443 | `debug_print_effect.sndl` | A debugPrint on a line of its own may not need an effect, and no exit may leave its argument |
+| T-3444 | `debug_print_takes.sndl` | A debugPrint on a line of its own may not take a resource over |
 | T-964 | `default_effect_other_module/` | A default of a function of another module performs an operation at the call, which nothing handles |
 | T-1117 | `defer_break.sndl` | A `break` in a `defer` for the loop around it |
 | T-1166 | `defer_in_search.sndl` | A `defer` in a search block |
