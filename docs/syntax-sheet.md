@@ -428,7 +428,7 @@ fn under<A, T>(a: A, body: {T needs A}): T
 let t  = now()         // an operation
 let t2 = Clock.now()   // the full form
 
-effect Yield<unique T> =
+effect Yield<pinned T> =
   .yield(x: T)
 
 // an operation that may be resumed
@@ -550,8 +550,9 @@ fn save(db: &Db, u: User) | db: DbError =
   tx.insert(u)
   tx.commit()   // on each normal way
 
-// each item of a list is handed over
-txs.consume(tx => tx.commit())
+// a `for` that owns each item
+for tx in txs.taken
+  tx.commit()
 
 fn sum(xs: List<Int>): Int =
   var total = 0
