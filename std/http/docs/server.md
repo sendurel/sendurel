@@ -81,6 +81,7 @@ A client that starts with HTTP/2 on a connection without TLS is answered in HTTP
 - Each stream is a request, with a task of its own. So the requests of one connection are answered at the same time, at most `second.streams` of them.
 - The request is as in HTTP/1.1: the method, the whole address from `:scheme`, `:authority` and `:path`, and the headers. `Host` is there, with the value of `:authority`. Several `cookie` fields are one `Cookie`.
 - The names of the answer's headers are written in small letters. The headers of one connection of HTTP/1.1 are left out: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`.
+- **A handler is canceled when the client resets its stream,** or the connection ends. So a client that opens streams and resets them at once gets no work done for answers that nobody reads. A stream counts against `second.streams` until its handler has ended.
 - The limits of `message` hold as they do for HTTP/1.1, with the same statuses. `bodyTime` is the time for a body. A connection without a stream for `headTime` is closed.
 - `second` has the limits of the connection. They are on [HTTP/2](http2.md).
 
@@ -230,4 +231,3 @@ pub fn loopback(): Loopback
 - Whether a layer may give a handler an effect that the route then needs not name.
 - The numbers of the limits.
 - Whether `serve` may need `Clock`. It needs it to count the frames of a client of HTTP/2 by the second.
-- Whether a handler is canceled when its stream is reset. It runs to its end, and its answer is dropped.
