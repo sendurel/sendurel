@@ -183,7 +183,8 @@ pass   upload round-trips (1, true)
 
 - Each combination is a case, as a row of `@cases` is: it is reported as a test of its own, named with its values.
 - The combinations come in the order of the parameters, and the last parameter changes fastest.
-- A list is any expression that gives a `List` of the parameter's type. It is worked out when the test runs.
+- A list is any expression that gives a `List` of the parameter's type. It is worked out when the test runs, before the first combination. So a list does not see the parameters: a name in it is one of the module.
+- A test has one `@matrix` and one `@unless`, and `@matrix` names a parameter once.
 - Every parameter has a list, and every list names a parameter. A test takes its values from `@cases` or from `@matrix`, not from both.
 - `@unless` stands only with `@matrix`. When it leaves out every combination, the test fails, as with no row.
 

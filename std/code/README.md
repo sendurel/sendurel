@@ -73,7 +73,8 @@ Lambda(params: List<Pattern>,
 ```
 
 - `Local` is a name bound in the quoted code.
-- `Outside` is a `let`, a parameter or a pattern name of the function around, whose type has a `Codec`. It carries the value at the call, as `Plain`.
+- `Lit` is a literal. A whole number that an `Int` does not hold is a `PWide`, with its digits in base ten. A `Decimal` literal is a `PNumber`, so it keeps the digits that a `Float` holds. A bytes literal is a `PText` of its source, with the `b` and the quotes.
+- `Outside` is a `let`, a parameter or a pattern name of the function around, whose type has a `Codec`. It carries the value at the call, as `Plain`. The value is whole: of a record the library gets every field, also one that the quoted code does not read.
 - `Held` is any other name of the function around: a `var`, an in-out parameter, a function, a borrow, a unique value. The tree has its variable only.
 - `Make` is a value of a data type: the type, the case, and a value for each field.
 - `Text` is a text with insertions: its pieces and the values, in order.
@@ -93,7 +94,7 @@ Lend(of: Expr)
 ```
 
 - `Call` is a call of a function by its name, and `Apply` a call of a value that is a function. `Observe` is an observation of a codata value.
-- An argument that the call leaves to its default is `Default(param)`, with the name of the parameter. The tree does not hold the expression of the default.
+- An argument that the call leaves to its default is `Default(param)`, with the name of the parameter. The tree does not hold the expression of the default. A call of a local function has it too: `Apply(Local(f#1), .., Default(b))`.
 - An operation of an effect is named with its effect: `Call("Log.say", ..)`.
 - `Update` is `u with (age: 3)`. A `Change` is `SetField(name, value)` or `SetKey(key, value)`.
 
@@ -324,6 +325,7 @@ Call(_, args) =>
 
 - The `Lambda` has the parameters of the function as its patterns, and the body as its part. Its source is the function from `fn` on.
 - A marked function that the body calls has its body too: ask `bodyOf` of the `Call` in the body.
+- Of two functions of one name, `bodyOf` gives the one that the call means.
 - The exit is `none` for a function with no mark, for a node that is no `Call` or `Global`, and for a node that a library made with `node`.
 - The names of a body are its parameters and what it binds. A name of a module is a `Global`.
 
