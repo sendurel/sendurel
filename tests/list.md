@@ -1164,6 +1164,8 @@ Each breaks one rule, which its text names.
 | T-2708 | `comptime_steps.sndl` | A block that passes the steps of `@limit(steps:)` |
 | T-2709 | `comptime_system.sndl` | A `comptime` block that prints |
 | T-2711 | `comptime_two_when.sndl` | Two declarations under `@when` that both hold for the build |
+| T-3495 | `condition_constant.sndl` | A constant that does not hold for the condition of its parameter |
+| T-3496 | `condition_constant_default.sndl` | A constant default that does not hold for the condition of its parameter, and one of a `comptime` block |
 | T-1164 | `const_case_mixed.sndl` | A case in a type makes two types |
 | T-1165 | `const_default_of_field.sndl` | The default of a field does not see a `const` |
 | T-891 | `copy_in_list_no_handler.sndl` | A function gives back one of the kept continuations of a list, and it is resumed with no handler of its effect around |
@@ -1529,6 +1531,7 @@ Each breaks one rule, which its text names.
 | T-1435 | `start_pinned.sndl` | A pinned value captured by a started task |
 | T-1436 | `start_resource.sndl` | A resource captured by a started task |
 | T-1213 | `statement_function_result.sndl` | A statement function gives nothing |
+| T-3497 | `step_constant.sndl` | A range with a constant step that is not above zero |
 | T-1136 | `step_of_zero.sndl` | A range with a step of zero |
 | T-828 | `stored_lambda_var.sndl` | A lambda that changes a `var` is stored in a list, and a task takes the list |
 | T-1214 | `sum_of_refinement.sndl` | The sum of a refinement is not that type |
