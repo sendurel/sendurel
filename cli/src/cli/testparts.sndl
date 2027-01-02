@@ -1,0 +1,231 @@
+// cli/src/cli/testparts.sndl
+// One run of the test blocks of a runner, on one
+// process or on several. What is printed is the
+// same, line for line.
+//
+// The run starts on one process. When it lasts
+// longer than `longRun`, it pauses before its next
+// block, if enough blocks are left that reach nothing
+// outside. These run in parts, beside each other.
+// Then one process goes on with the others, alone and
+// in order, and where it passes over a block that a
+// part ran, the lines of that part stand.
+//
+// A part counts only when all of it is right: every
+// block passed, nothing on the standard error and no
+// object left. Else its blocks run again in the
+// process that goes on. So a test that fails is
+// always told by a run that had the machine alone.
+// A block that left objects for a while runs again
+// there too, for the end of the run may name it.
+// What the processes say to each other is in
+// testsplit.sndl and testlimit.sndl of sndl/runtime.
+
+import std/io { IoError }
+import std/os
+import std/os { Env, Process }
+import std/sync { parMap }
+import sndl/build
+
+// The milliseconds after which a run is long. A
+// shorter one is over before other processes help.
+let longRun: Int = 200
+
+/// What a run printed and how it ended.
+data TestRunEnd = (status: Int, text: Str)
+
+// What a process said for the next one: where a
+// limit ended it, and where it paused.
+data Said = (status: Int, text: Str, resume: Str, pause: Str)
+
+// What the parts gave: the lines of each block, by
+// its number, the parts that count, the blocks of them
+// that are to run again, and the six totals of the
+// others.
+data PartsRun = (lines: Map<Int, Str>, taken: List<Int>, again: List<Int>,
+                 sums: List<Int>)
+
+// What one part gave.
+data Part = (lines: List<(Int, Str)>, again: List<Int>, sums: List<Int>)
+
+/// Runs the runner `cmd` to its end, with the
+/// variables `env`, on up to `n` processes. What it
+/// prints is passed on.
+fn runBlocks(cmd: List<Str>, env: Map<Str, Str>, n: Int)
+    : TestRunEnd
+    | io: IoError
+    needs Process, Console, Clock, Env =
+  // the line a runner writes for the next one has
+  // a number of this run, which no test knows. The
+  // variables are always set: a `sndl test` that a
+  // test starts must not take those of this run
+  let mark = "{Clock.now().unixMs % 1000000000}"
+  let wait = (build.variable("TEST_PAUSE") orelse "").parseInt orelse longRun
+  var split = if n > 1 then "p{wait}" else ""
+  var done = ""
+  var text = ""
+  var held: Map<Int, Str> = [:]
+  loop
+    let own = env with ["SNDL_TEST_MARK": mark, "SNDL_TEST_RESUME": done,
+      "SNDL_TEST_SPLIT": split]
+    let s = shownRun(cmd, own, mark, held) on io(e) => exit io(e)
+    text = text + s.text
+    if s.resume != "" then
+      // a runner that ends at a block over its time
+      // is started again, for the blocks after it
+      done = s.resume
+      if split.startsWith("t") then split = "u" + split[1..]
+      continue
+    if s.pause == "" then return TestRunEnd(s.status, text)
+    let ws = s.pause.split(" ").map(w => w.parseInt orelse 0)
+    let many = smaller(ws[7], 4 * n)
+    let before = ws.take(7).map(w => "{w}").join(" ")
+    let r = runParts(cmd, own with ["SNDL_TEST_RESUME": before], mark,
+      many, n)
+    held = r.lines
+    split = "t{many} {r.taken.size} "
+      + (r.taken + r.again).map(k => "{k}").join(" ")
+    done = ([ws[0]] + plus(ws[1..7].toList, r.sums))
+      .map(w => "{w}").join(" ")
+
+// Runs the free blocks in `many` parts, `n` at once.
+fn runParts(cmd: List<Str>, env: Map<Str, Str>, mark: Str, many: Int,
+            n: Int): PartsRun needs Process =
+  let ran = partsOn(cmd, env, mark, many, n)
+  var out = PartsRun([:], [], [], List.repeat(0, 6))
+  for (k, p) in ran.indexed
+    if p is Some(x) then
+      out.taken .= push(k)
+      out.again = out.again + x.again
+      for (at, t) in x.lines
+        out.lines[at] = t
+      out.sums = plus(out.sums, x.sums)
+  out
+
+// Each part as `partOf` gives it, in their order.
+fn partsOn(cmd: List<Str>, env: Map<Str, Str>, mark: Str, many: Int, n: Int)
+    : List<Option<Part>> needs Process =
+  with Async = threadPool(smaller(n, many))
+  parMap((0..many).toList, limit: n, f: k =>
+    let r = Process.run(cmd[0], ..cmd.drop(1),
+      env: env with ["SNDL_TEST_SPLIT": "s{k} {many}"])
+      on io(_) => return None
+    if r.code != 0 or not r.err.isEmpty then return None
+    let text = r.out.decode orelse return None
+    toOption { partOf(text, mark) })
+
+// The lines of each block of a part and its totals,
+// from what it printed; `none` when it does not
+// count.
+fn partOf(text: Str, mark: Str): Part | none =
+  let (all, last) = cutAt(text, "sndl-part:{mark} ")
+  let sums = numbersIn(last.trim)
+  // after the totals stands what is still alive
+  if sums.size != 6 or sums.any(x => x < 0) or sums[1] != 0 then exit none
+  var out = Part([], [], List.repeat(0, 6))
+  // the block that ran last, and the totals before it;
+  // a part with no block has only the totals
+  var ran = -1
+  var before = List.repeat(0, 6)
+  var left = false
+  for (i, p) in (all.split("sndl-block:{mark} ") + [""]).indexed
+    if i == 0 then
+      if p != "" then exit none
+      continue
+    // the end of the last block is that of the part
+    var head = [-1] + sums
+    var lines = ""
+    if p != "" then
+      let (h, t) = cutAt(p, "\n")
+      head = numbersIn(h)
+      lines = t
+    if head.size != 7 then exit none
+    if left then
+      out.again .= push(ran)
+      out.sums = minus(out.sums, minus(head.drop(1), before))
+    // the totals begin at those of the run so far
+    if ran < 0 then out.sums = minus(sums, head.drop(1))
+    ran = head[0]
+    before = head.drop(1)
+    left = lines.contains("sndl-left:{mark} ")
+    if p != "" and not left then out.lines .= push((ran, lines))
+  out
+
+fn numbersIn(t: Str): List<Int> = t.split(" ").map(w => w.parseInt orelse -1)
+
+fn plus(a: List<Int>, b: List<Int>): List<Int> =
+  a.zip(b).map(((x, y)) => x + y)
+
+fn minus(a: List<Int>, b: List<Int>): List<Int> =
+  a.zip(b).map(((x, y)) => x - y)
+
+// A text before and after the first `at`.
+fn cutAt(text: Str, at: Str): (Str, Str) | none =
+  let i = text.indexOf(at)
+  (text[0..i], text[i + at.byteSize..])
+
+// Starts a runner and passes on what it prints as
+// it comes, in whole lines. Gives all of it too, and
+// what the runner said for the next one. `held` has
+// the lines of the blocks that it passes over.
+fn shownRun(cmd: List<Str>, env: Map<Str, Str>, mark: Str,
+            held: Map<Int, Str>): Said
+    | io: IoError
+    needs Process, Console =
+  use child = start(cmd[0], ..cmd.drop(1), env: env, input: os.Ignored)
+    on io(e) => exit io(e)
+  var from = child.output()
+  var out = Said(0, "", "", "")
+  var rest = b""
+  var more = true
+  while more
+    var chunk = b""
+    chunk = from.read(65536)
+      on end =>
+        more = false
+        b""
+      on io(e) => exit io(e)
+    rest = rest + chunk
+    let n = if more then wholeLines(rest) else rest.size
+    if n == 0 then continue
+    let part = rest[0..n].decode orelse rest[0..n].decodeLossy
+    rest = rest[n..]
+    let shown = if part.contains(":{mark} ") then
+        withoutMarks(part, mark, held, !out)
+      else part
+    out.text = out.text + shown
+    passOn(shown)
+  out.status = child.wait()
+  out
+
+// The lines without those that are for the tool: a
+// block that was passed over has its own lines there,
+// and what the next runner needs goes to `said`.
+fn withoutMarks(part: Str, mark: Str, held: Map<Int, Str>, said: !Said): Str =
+  var out: List<Str> = []
+  let past = "sndl-past:{mark} "
+  let resume = "sndl-resume:{mark} "
+  let pause = "sndl-pause:{mark} "
+  let lines = part.split("\n")
+  for (i, l) in lines.indexed
+    if l.startsWith(past) then
+      let at = l[past.byteSize..].parseInt orelse -1
+      out .= push(held.get(at) orelse "")
+    else if l.startsWith(resume) then said.resume = l[resume.byteSize..]
+    else if l.startsWith(pause) then said.pause = l[pause.byteSize..]
+    else out .= push(if i + 1 < lines.size then l + "\n" else l)
+  out.join("")
+
+// How many of the bytes are whole lines.
+fn wholeLines(b: Bytes): Int =
+  var i = b.size
+  while i > 0 and b[i - 1] != 10
+    i -= 1
+  i
+
+fn passOn(text: Str) needs Console =
+  Console.write(text)
+  var out = os.writer(os.Out)
+  // a failure to write comes again at the end of
+  // the tool
+  out.flush() on io(_) => ()

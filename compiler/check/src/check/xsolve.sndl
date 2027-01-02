@@ -311,12 +311,14 @@ pub fn varsLeft(st: XState, bi: Int): List<(Str, Str, Int, Int, Bool)> =
   let b = st.bodies[bi]
   var known = Installs([:], [])
   let leaving = varsLeaving(st, b, !known)
+  var ends = VarEnds([:], callersOf(b))
   var out: List<(Str, Str, Int, Int, Bool)> = []
   for u in b.uses
     let needs = if u.kind == 3
-      then (leaving.get(u.ref) orelse []).map(v => (u.name, v)).toList()
+      then (leaving.get(u.ref) orelse []).map(v => (u.name, v)).toList
       else varsOfUse(st, b, u)
     for (n, v) in needs
+      if endsInCall(st, b, u.frame, v, !known, !ends) then continue
       let k = keptOver(st, b, u.frame, v, !known)
       if k >= 0 then
         // its name says more than that of a value in it
@@ -386,11 +388,7 @@ fn varsLeaving(st: XState, b: XBody, known: !Installs): Map<Int, List<Str>> =
     for (_, v) in varsOfUse(st, b, u)
       todo .= push((u.frame, v))
   if todo.isEmpty then return out
-  var callers: Map<Int, List<Int>> = [:]
-  for u in b.uses
-    if u.kind == 3 and u.ref > 0 then
-      let have = callers.get(u.ref) orelse []
-      callers = callers with [u.ref: have.push(u.frame)]
+  let callers = callersOf(b)
   var i = 0
   while i < todo.size
     let (from, v) = todo[i]
@@ -407,7 +405,7 @@ fn varsLeaving(st: XState, b: XBody, known: !Installs): Map<Int, List<Str>> =
           todo .= push((c, v))
         // whoever calls it meets the need in its type
         if saysVar(st.db, b.frames[k], v) then break
-      if givesVar(st, b, k, v, !known) then break
+      if givesVar(st, b, k, v, !known) or endsAt(st, b, k) then break
       k = b.frames[k].parent
   out
 
@@ -444,6 +442,78 @@ fn keptOver(st: XState, b: XBody, from: Int, v: Str, known: !Installs): Int =
     k = f.parent
   -1
 
+// Whether a need of `v` ends at a function around it
+// that is given to a call, and that the call does not run
+// here: as `rr({ g() })` with `rr<..R>(f: keep {Int ..R}):
+// keep {Int ..R}`. The type of the result names it then.
+// What a local function needs ends where all its calls do.
+// Each frame is looked at once: `seen` has those that are
+// done, with no answer against it.
+fn endsInCall(st: XState, b: XBody, from: Int, v: Str, known: !Installs,
+              ends: !VarEnds): Bool =
+  if toOption { ends.says.get("{from} {v}") } is Some(x) then return x
+  var seen: Set<Int> = Set([])
+  let yes = endsFrom(st, b, from, v, !known, !ends, !seen)
+  // a frame met on the way to a `false` may have relied
+  // on one that is not done
+  if yes then
+    for k in seen.toList
+      ends.says = ends.says with ["{k} {v}": true]
+  yes
+
+// What `endsInCall` has worked out, by the frame and the
+// variable, and the frames that call each local function.
+data VarEnds = (says: Map<Str, Bool>, callers: Map<Int, List<Int>>)
+
+fn endsFrom(st: XState, b: XBody, from: Int, v: Str, known: !Installs,
+            ends: !VarEnds, seen: !Set<Int>): Bool =
+  let key = "{from} {v}"
+  if toOption { ends.says.get(key) } is Some(x) then return x
+  if seen.has(from) then return true
+  seen .= add(from)
+  let yes = if from <= 0 or givesVar(st, b, from, v, !known)
+    or saysVar(st.db, b.frames[from], v) then false
+    else if endsAt(st, b, from) then true
+    else
+      let calls = ends.callers.get(from) orelse []
+      if calls.isEmpty then
+        endsFrom(st, b, b.frames[from].parent, v, !known, !ends, !seen)
+      else
+        var all = true
+        for c in calls
+          if not endsFrom(st, b, c, v, !known, !ends, !seen) then
+            all = false
+            break
+        all
+  if not yes then ends.says = ends.says with [key: false]
+  yes
+
+// The frames that call each local function of a body, by
+// its frame.
+fn callersOf(b: XBody): Map<Int, List<Int>> =
+  var out: Map<Int, List<Int>> = [:]
+  for u in b.uses
+    if u.kind == 3 and u.ref > 0 then
+      let have = out.get(u.ref) orelse []
+      if not have.has(u.frame) then out = out with [u.ref: have.push(u.frame)]
+  out
+
+// Whether the frame `k` is that of a function given to a
+// call, which does not need here what the function needs.
+fn endsAt(st: XState, b: XBody, k: Int): Bool =
+  if b.frames[k].kind != 7 then return false
+  for u in b.uses
+    if u.kind != 0 then continue
+    for a in u.args
+      if a.frame != k then continue
+      if a.needsTo == 2 then return true
+      if a.needsTo != 3 then return false
+      // the callee has the rest when it runs the function
+      return match rootOf(st, u.ref)
+        Some(cs) => not hasRest(cs, a.param, false)
+        None => false
+  false
+
 /// The type variables among the needs of a row.
 pub fn needVars(row: YRow): List<Str> =
   var out: List<Str> = []
@@ -451,6 +521,53 @@ pub fn needVars(row: YRow): List<Str> =
     match n
       YVar(v, _) => out .= push(v)
       _ => ()
+  out
+
+/// Whether the needs of an operation have a rest or a type
+/// variable, whose effects no line can name.
+pub fn unnamedNeeds(row: YRow): Bool =
+  not row.needRests.isEmpty or not needVars(row).isEmpty
+
+/// The type variables whose effect a clause of an object
+/// needs of the place where the object is made, by the
+/// frame of the clause. The clause runs in that scope as a
+/// whole. One whose operation has a rest or a type
+/// variable among its needs gives the scope to the
+/// functions it reads instead, so there a variable that a
+/// `with A = p` inside a clause installs for some use is
+/// left out.
+pub fn clauseVars(st: XState, bi: Int): Map<Int, List<Str>> =
+  let b = st.bodies[bi]
+  var out: Map<Int, List<Str>> = [:]
+  if not b.frames.any(f => f.kind == 10) then return out
+  var known = Installs([:], [])
+  let leaving = varsLeaving(st, b, !known)
+  var given: List<Str> = []
+  for u in b.uses
+    let vs = if u.kind == 3 then leaving.get(u.ref) orelse []
+      else varsOfUse(st, b, u).map(x => x.1)
+    for v in vs
+      var k = u.frame
+      var inClause = true
+      while k > 0
+        let f = b.frames[k]
+        if f.kind == 10 then
+          inClause = false
+          if f.owns.has(v) or f.vars.has(v) then break
+          // an object inside a clause is made in its scope
+          let have = out.get(k) orelse []
+          if not have.has(v) then out = out with [k: have.push(v)]
+        else if givesVar(st, b, k, v, !known) or endsAt(st, b, k)
+            or saysVar(st.db, f, v) then
+          if inClause then given .= push(v)
+          break
+        k = f.parent
+  if given.isEmpty then return out
+  for k in out.keys
+    let op = b.frames[k].ref
+    if op < 0 or not unnamedNeeds(st.db.entries[op].row) then continue
+    let vs = (out.get(k) orelse []).filter(v => not given.has(v)).toList
+    out = out with [k: vs]
   out
 
 // What `installsVar` has worked out: its answers by the
@@ -476,7 +593,7 @@ fn installsVar(st: XState, id: Int, param: Int, v: Str,
     for k in known.order.drop(before)
       if known.says.get(k) orelse false then
         known.says = known.says.remove(k)
-    known.order = known.order.take(before).toList()
+    known.order = known.order.take(before).toList
     known.says = known.says with [key: false]
   yes
 

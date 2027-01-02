@@ -132,7 +132,8 @@ pub data SurfaceFile =
   (path: Str, text: Str)
 
 pub data KeptSurface =
-  (texts: List<Str>, id: Str)
+  (texts: List<Str>, id: Str,
+   key: Str = "")
 
 pub fn moduleSurface(
     db: Db, m: Int): List<SurfaceFile>
@@ -202,6 +203,12 @@ check.checkLoaded(!db, StopAll)
   of each module that is not the unit's own, by the
   texts of its files, and gives `None` for one to
   read from its files.
+- `tables` keeps what the checker worked out of a
+  surface, as bytes by a key: core's part of the
+  table, and the trees of each other surface. `key`
+  of a `KeptSurface` names the surface there. With
+  none of it, or in a compiler that makes no such
+  bytes, the same is worked out each time.
 - A module read by its surface is marked `surface`
   in the table, `surfaceId` has the hash that `kept`
   gave with it, and `diskText` gives the text of a
@@ -209,6 +216,7 @@ check.checkLoaded(!db, StopAll)
   are not checked, and the lowering leaves the
   module out.
 - `readWhole` reads the files of a module after all.
+  Core's part of the table is then taken back.
 - `readSettled` reads a module of the unit itself by
   its surface, when the caller knows that a check of
   it gives no message. The module is then `settled`
@@ -247,6 +255,8 @@ The first letter of a file says its subject.
 | --- | --- |
 | `check`, `load`, `manifest`, `builtin` | the entry; the files of a unit; what it reads of `package.toml`; what the compiler declares for core |
 | `surface` | the surface of a module |
+| `ready` | core's part of the table, worked out before the files of the unit are read |
+| `ahead` | texts parsed on several threads, and trees that are kept |
 | `include` | the text of an `include` as a file of its module, and the unit that runs the block |
 | `passes` | what a module passes on with `pub import`, and R116 |
 | `facts` | what X17 and X22 ask of the bodies of a module |
@@ -261,7 +271,7 @@ The first letter of a file says its subject.
 | `notetype` | the record type of an annotation |
 | `cases`, `fixtures`, `examples`, `laws` | what a run of tests adds |
 | `u*` | uniqueness (U): `urec` writes the record, `ucheck` walks it, `ureach`, `ulocal`, `uleave` and `uwrite` say what a local reaches, uses, leaves and changes |
-| `x*`, `passon` | exits and effects (X): `xrec`, `xhook` and `xheld` write the record, `xsets` and `xsolve` work out the sets, `xcheck` checks them, `xfar`, `xpinned`, `xtask` and `xtemps` follow calls |
+| `x*`, `passon` | exits and effects (X): `xrec`, `xhook` and `xheld` write the record, `xsets` and `xsolve` work out the sets, `xcheck` checks them, `xfar`, `xgives`, `xpinned`, `xtask` and `xtemps` follow calls |
 | `xallow`, `xgrant` | what a dependency may reach (X17, X22), and R32 and R34 |
 | `total`, `tround` | `@total` (B40) |
 
@@ -297,7 +307,24 @@ is.
 
 The loader reads the unit's files and follows
 their imports first, in this order: core, then
-each import, depth first.
+each import, depth first. Core's declarations and
+derives are worked out before the unit's files are
+read, when core is read by its surface
+(`ready.sndl`): they ask nothing of the unit.
+
+With `threads` of `loadUnit` above 1, several
+threads parse the files and check the bodies. Each
+round over the bodies reads a table that does not
+change, and its answers are joined in the order of
+the files. So the messages and the checked tree do
+not depend on the number. A large file is cut into
+parts of whole declarations. The rules on the whole
+unit, and the exits, run on one thread.
+
+`Db` may have no more than 79 fields, for the kept
+compiler counts the holders of a later one wrong. A
+new field goes into a record of its own, as those of
+`Reading`.
 
 ## The checked tree
 
@@ -559,7 +586,7 @@ The page is that of the reference.
 | R32 | an import of a package that the manifest does not list | [Manifest][man] |
 | R33 | a wrong `@fixture` or `@uses` | [Testing][test] |
 | R34 | an `extern` with a name that begins with `sndl_`, outside the runtime and `std` | [FFI][ffi] |
-| R35 | `resource` before a type that is no effect | [Resources][res] |
+| R35 | `resource` or `unique` before a type that is no effect | [Resources][res] |
 | R36 | a type that a function of an `extern` does not take or give, a body on one that is no `asm(...)`, a word or mark that does not go with one, or an `extern "none"` outside the runtime or with a parameter or a result | [FFI][ffi] |
 | R37 | an `export "C"` function that C cannot call | [FFI][ffi] |
 | R38 | a type marked `@layout(C)` or `@layout(CUnion)` that has no layout in C | [FFI][ffi] |
@@ -718,7 +745,7 @@ The page is that of the reference.
 | U03 | a value moved inside a loop, which the next round needs | [State and borrowing][bor] |
 | U04 | a value moved out of a block, a kept function or a clause that may run again | [State and borrowing][bor] |
 | U05 | a borrow captured by a kept function, an object or a task | [State and borrowing][bor] |
-| U06 | a kept function or an object that captures a `var` or a unique value, with a type that is not `unique` | [State and borrowing][bor] |
+| U06 | a kept function or an object that captures a `var` or a unique value, with a type that is not `unique`; for a provider the type is `unique E` | [State and borrowing][bor] |
 | U07 | a resource captured by a kept function or an object | [Resources][res] |
 | U08 | a resource bound with `let` or `var` | [Resources][res] |
 | U09 | a resource that is dropped | [Resources][res] |
@@ -753,6 +780,7 @@ The page is that of the reference.
 | W08 | a clause that only passes its operation on and yet stays as a level | [Handlers][hand] |
 | W09 | a `note`, whose text is never shown | [Diagnostics][diag] |
 | W10 | `pub` in a program file | [Modules and imports][mod] |
+| W11 | parentheses on a dot call that only gives a value | [Calling functions][call] |
 | W71 | a `notImplemented()`, with the type that is expected there | [Bugs and assertions][bug] |
 | W72 | a `*` that brings a name of core, which it hides | [Modules and imports][mod] |
 | W73 | a local with the name of the prefix of an import, or a function or a value of the module with that of an import with braces | [Modules and imports][mod] |
@@ -1057,7 +1085,7 @@ The function given to `read` or `update` of a
 function passes it on (`lockedCheck`).
 
 ```
-fn counting(): Lines =
+fn counting(): unique Lines =
   var n = 0
   .add(line) =>
     giveWay()   // X18

@@ -51,6 +51,7 @@ All are in `src/runtime/`.
 | `host_windows.sndl` | the same on Windows |
 | `hostfs.sndl` | files and processes (not Windows) |
 | `hostfs_windows.sndl` | the same on Windows |
+| `image.sndl` | a value as bytes, as it lies in memory |
 | `input.sndl` | standard input and the output writers |
 | `interrupt.sndl` | Ctrl+C, the terminate signal, `quit` |
 | `io.sndl` | console, `bug`, arguments, test lines |
@@ -73,6 +74,8 @@ All are in `src/runtime/`.
 | `seq.sndl` | `Seq`, `Eq`, `Ord`, `Show`, hashes |
 | `signals.sndl` | signals read from a list |
 | `tables.sndl` | the tables of numbers of the assembly |
+| `testlimit.sndl` | the time limit of a test |
+| `testsplit.sndl` | tests that several processes share |
 | `text.sndl` | text and how values are shown |
 | `thread.sndl` | threads, and probes used by tests |
 | `timer.sndl` | timers and `sleep` |
@@ -119,6 +122,7 @@ place of `SNDL_`, and that name wins.
 | `SNDL_POISON` | set: fill freed blocks, to catch late use |
 | `SNDL_LIVE` | set: print how many objects were not freed |
 | `SNDL_LIVE_BLOCKS` | set: name test blocks that left objects |
+| `SNDL_TEST_MARK`, `SNDL_TEST_RESUME`, `SNDL_TEST_SPLIT` | what `sndl test` says to a runner (`testlimit.sndl`, `testsplit.sndl`) |
 
 ## Windows
 
@@ -228,6 +232,11 @@ drops the module values made
 (`sndl_drop_globals`) and prints
 `live objects: N` on stderr: the objects
 not freed.
+
+`rtLasting` gives an object, and all it holds, a
+count that sticks. No thread writes the count
+again, and the object is never freed. The
+compiler uses it for what its threads read.
 
 With `SNDL_POISON` set, the bytes of a freed
 block are filled with 0x5A, so a use of a

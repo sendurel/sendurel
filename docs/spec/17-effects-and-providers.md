@@ -85,6 +85,30 @@ assert db.count(.save(any)) == 1
 - This works because a mock is a plain value: it keeps its log in a `Shared` cell.
 - A fake that holds its state in a plain `var` is unique. It moves into the `with`, and the test can then look at it only through the effect.
 
+**A provider that keeps state says so in its type.** The type is `unique Lines`, as the type of one that owns a resource is `resource Db`. `with` takes it over, and a use of its name after the `with` is a compile error. The rule holds through a parameter, a field and a result, since each of them writes the type.
+
+```
+fn counting(): unique Lines =
+  var n = 0
+  .add(line) => n += 1
+  .count() => n
+
+fn twice(p: unique Lines): Int =
+  with Lines = p
+  Lines.add("a")
+  with Lines = p   // error: `p` has moved
+  Lines.count()
+```
+
+- An object of an effect type that captures a `var` or a unique value, and whose type is the plain `Lines`, is a compile error that names the word.
+- A provider with no state fits where `unique Lines` is expected. A `unique Lines` does not fit where `Lines` is expected.
+- The word stands only where a type is written. `needs Lines` and `with Lines = p` name the effect alone.
+- It is lent as any unique value is: a parameter `p: &unique Lines` takes it for the call, and `p.add("a")` calls an operation on it.
+- A provider that owns a resource may keep state with no second word: `resource Db` moves into its `with` already.
+- `unique` before a type variable that stands for an effect is allowed: `fn under<A>(a: unique A, ...)` takes either kind.
+- A function generic in a provider, as `spy<E>(real: E)`, takes a plain one. A provider with state is installed with `with`, or keeps its state in a `Shared`.
+- State and borrowing has the rules of a unique value.
+
 **A provider may own a resource.** Its type is then `resource Db`, and the `with` closes it at the end of the lines it covers. Resources has the rules.
 
 ```
@@ -130,6 +154,7 @@ under<Clock, Bool>(fixed(noon)) {
 - The provider is in force for the rest of the scope, for every use of the effect that `A` stands for, as with an effect written by name.
 - A block that needs `A`, called where nothing installs `A`, is a compile error.
 - A function that installs no provider writes `needs A`. A call of it then needs the effect that it gives `A`.
+- An object keeps the provider of its place for `A` too: a clause that calls a function that needs `A` runs it under the `with A = a` around the object.
 
 **Bare names that meet.** An operation is found as a function is, by its name and the type of its first argument.
 

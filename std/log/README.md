@@ -165,16 +165,16 @@ pub fn consoleLog(level: Level = Info)
     : Log
     needs Console
 pub fn textLog(w: Writer, clock: Clock)
-    : Log
+    : unique Log
 pub fn jsonLog(w: Writer, clock: Clock)
-    : Log
+    : unique Log
 pub fn minLevel(level: Level, inner: Log)
     : Log
 pub fn noLog(): Log
 ```
 
 - `consoleLog()` writes text lines to the error stream, for `Info` and above, or from another level: `consoleLog(log.Debug)`. With `Info` it is the default provider: `main` gets it without asking.
-- `textLog` and `jsonLog` write a line for each entry to a writer, with the time of the clock in front. An entry is lost when the writer fails.
+- `textLog` and `jsonLog` write a line for each entry to a writer, with the time of the clock in front. An entry is lost when the writer fails. They hold the writer, so their type is `unique Log`, and a `with` takes one over.
 - `minLevel(level, inner)` passes on the entries of that level and above.
 - `noLog()` drops everything.
 

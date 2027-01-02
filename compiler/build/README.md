@@ -63,7 +63,7 @@ pub data Options = (
 - `notBuiltRun` makes what the program reaches and is not built a bug where it runs, instead of a reason to stop.
 - `keepObjects` leaves those objects beside the output, to look at them.
 - `specialize` makes a copy of a function marked `@specialize` for each set of types it is called with. Without it each call takes the function itself.
-- `threads` is how many modules are made into machine code at once, each on a thread of its own. Machine code is the one part of a build that runs on several threads. The program and the files of the cache are the same for every number, and so is the message when modules fail. The largest modules are begun first.
+- `threads` is how many threads parse and check files, and how many modules are made into machine code at once, each on a thread of its own. The program and the files of the cache are the same for every number, and so are the messages. The largest modules are begun first. The lowering and the passes over the whole program run on one thread.
 - `bound` is the size of the cache in bytes past which it is pruned; 0 is none. `sizeOf` reads a size as `"2 GB"`.
 - `times` prints how long each part of the build took.
 - `run` says which laws a runner of tests tries, and how it generates values.
@@ -262,6 +262,14 @@ The cache keeps the surface of each module (`compiler/check/README.md`), under a
 
 So a build checks and lowers only what changed. A module of the unit itself has a mark of its own, an empty file under `checked/`, once a check of the unit found no error and no message in that module. While its key holds, the module is read by its surface as well. These are always read from their files: the module with `main`, a module with a warning, one that calls `embed` outside an `include`, and every module of a run of tests. The key of a module holds the surfaces of all modules of its package, so the rules that look at several modules see each change of a declaration. When a derive of the unit has a known call, every module is.
 
+Beside the surfaces are the tables of the checker (`tablesIn`): core's part of a table, worked out, and the trees of each other surface.
+
+```
+<cache>/table/<k0k1>/<key>
+```
+
+An entry lies there as it lay in the memory of the compiler that made it (`imageOf` of `compiler/source`), so reading one costs no more than a copy. The hash of the compiler is in its key, since no other compiler may open it. An entry holds the sum of its words, and one with a wrong sum is not used.
+
 The cache also keeps the text that the block of each `include` gave (`include.sndl`):
 
 ```
@@ -409,7 +417,7 @@ Past the bound, at most once an hour, a build removes the entries used longest a
 
 `compiler/build/scripts/check-options.sh` checks the keys of `[build]` in a manifest on Linux x64: what each one changes in a program, that a target's section wins, and that a changed key builds again with the same cache.
 
-`compiler/build/scripts/check-threads.sh` checks `threads`: the same program and the same cache for 1, 2, 3 and 9 threads, the same message when an object cannot be written, and a build that is interrupted.
+`compiler/build/scripts/check-threads.sh` checks `threads`: the same program and the same cache for 1, 2, 3 and 9 threads, the same messages of the checker for 1 and 4 threads with a cache and with none, the same output of `sndl test` for 1 and 4, the same message when an object cannot be written, and a build that is interrupted.
 
 `compiler/build/scripts/check-files.sh` checks the key `files` on Linux x64: where an app's and a library's files land, that a program and a library find them, what a second build copies and removes, and what stops a build.
 

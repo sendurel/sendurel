@@ -142,6 +142,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1247 | `key_path_through.sndl` | A key path through a list and a map, printed and joined |
 | T-105 | `key_paths.sndl` | A key path read, written and composed |
 | T-960 | `larger_of_pairs.sndl` | `larger` and `smaller` of a value of two words give both its words |
+| T-3443 | `long_record.sndl` | A record made from more than a thousand values |
 | T-250 | `map_lookup.sndl` | `m[k]` against `m.get(k)`, and the bug on a key that is not there |
 | T-945 | `map_place_pair_key.sndl` | An item of a map whose key is held as two words is changed in place |
 | T-631 | `map_places.sndl` | An entry of a map as an in-out argument: a text, a list, a record and a field of it; another holder of the map keeps its values |
@@ -149,12 +150,14 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-628 | `one_field_records.sndl` | A generic record of one field, used by generic code with a number, a text, a pair and a list in it; nested, in a list, a map, a case, a closure, a generator and a task |
 | T-941 | `place_key_made_in_call.sndl` | A key made in the call that changes the item lives until the call read it |
 | T-942 | `set_has_by_order.sndl` | `has` of a set asks its `Ord`, never `Eq` |
+| T-3442 | `small_records_in_arrays.sndl` | An array of small records of numbers gives the same values as one of boxes: items, fields, slices, and an item lent to generic code |
 | T-2002 | `small_records_in_line.sndl` | A list of small records of numbers is the same value, whether it holds their words in line or their boxes |
 | T-2001 | `small_records_in_lists.sndl` | A pair or a small record read from a list, a field or a parameter, and handed on, keeps its value: no other place changes with it |
 | T-2006 | `small_records_in_records.sndl` | A small record of numbers in a field is the same value, whether its words lie in the larger record or in a box |
 | T-474 | `template_values.sndl` | The values of a template, a tag with an exit, and a triple-quoted one |
 | T-104 | `templates.sndl` | A string template passed to a function that sees its parts |
 | T-301 | `update_rules.sndl` | One rule for the parts of a with, places and the update forms |
+| T-3429 | `wide_objects.sndl` | A record, a tuple, a closure and an object that hold more values than one word of marks has bits for |
 | T-101 | `with_flat.sndl` | A with update of one field |
 | T-103 | `with_map.sndl` | A with update of a map entry |
 | T-102 | `with_nested.sndl` | A with update three levels down |
@@ -216,6 +219,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-677 | `multishot_same_name.sndl` | Of two effects with an operation of one name, a clause answers the one the block uses |
 | T-1354 | `need_fills_type.sndl` | A function value whose type says a need fills the type variable of the need of a parameter |
 | T-1252 | `needs_of_givens_only.sndl` | A private function that lists a given has its effects worked out |
+| T-3441 | `object_scope.sndl` | An object keeps the provider that a type variable stands for, whatever its clause does |
 | T-694 | `on_takes_all.sndl` | An `on` clause whose pattern takes every value apart takes the exit out of the function, also in the compiled form |
 | T-3006 | `once_function_before.sndl` | A function whose type is marked `unique`, called before a `@multishot` operation and not used after it: the rest of the block may run more than once |
 | T-1122 | `one_name_two_operations.sndl` | Two operations of one name, told apart by the first argument |
@@ -313,6 +317,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1418 | `specialize.sndl` | A function marked `@specialize` gives what the function without the mark gives: over numbers and a type of the program, with a list changed in place, a call of itself, a function value, a default, an exit, a call from generic code and the function as a value |
 | T-2000 | `specialize_const.sndl` | A function marked `@specialize` with a `const` parameter, and one that is given a given its caller was passed, give what the function without the mark gives |
 | T-2003 | `specialize_givens.sndl` | A copy of a function marked `@specialize` uses copies of the generic givens that it asks for, and gives what the function without the mark gives |
+| T-3431 | `specialize_marked_given.sndl` | `@specialize` on a given: a call with known types, also outside of a copy, gives the same as the given itself |
 | T-2004 | `specialize_named.sndl` | A copy of a function marked `@specialize` has the givens of its call: a named given beside the default, for the item's type and for a type inside it, by an alias, through a call in the copy and from generic code, with the `Eq` that a named `Ord` brings |
 | T-903 | `supervise_statement.sndl` | `supervise` as a statement, with a restart and with a last value |
 | T-266 | `supervise_value.sndl` | `supervise` as a value, the `Bug` it hands over, `restart`, and cleanup before the clause |
@@ -406,6 +411,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-562 | `array_functions.sndl` | The functions of core on arrays and slices |
 | T-819 | `array_known_index.sndl` | An index written as a number, into an array whose type holds its size The item is read and stored the same, with or without a look at the size |
 | T-559 | `array_new.sndl` | A new array starts as zero, or as a fill `Array<T>(n)`, `Array<T>(n, fill: x)`, and a new array whose size is in its type |
+| T-3446 | `array_of_objects.sndl` | An array of texts, of records and of arrays: each item that is read or stored in a loop keeps its value |
 | T-561 | `array_places.sndl` | Writing the items of an array in place Through an in-out parameter, through a slice, and into an array inside an array |
 | T-560 | `array_small_items.sndl` | Arrays of small numbers, `Bool` and `Char` Native code holds these items packed, as C does, and reading one gives the value written |
 | T-030 | `arrays_slices.sndl` | A fixed array, a slice of it, and open-ended slices |
@@ -421,10 +427,12 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-486 | `decimal_formats.sndl` | A Decimal takes the format specifiers of a number |
 | T-488 | `decimal_patterns.sndl` | A Decimal literal in a pattern fits every equal value |
 | T-018 | `div_by_zero.sndl` | Division by zero is a bug |
+| T-3430 | `f32_bits.sndl` | An `F32` is the nearest single number after each operation, in a variable, a record, an array, a list and a value made at compile time |
 | T-020 | `float_basics.sndl` | Exponent form, Float.infinity, and Float.nan in comparisons |
 | T-284 | `float_bits.sndl` | The bits of a float, a float as text with digits, `isInfinite` |
 | T-974 | `float_edges.sndl` | Floats at the edges: F32 literals, `%`, truncate, and the digits of texts |
 | T-1267 | `float_keys.sndl` | Floats as keys, in a set and in a derived order |
+| T-3445 | `float_order.sndl` | Each comparison of two floats, as a value and as a condition, with both zeros, the infinities and NaN, which stands first |
 | T-484 | `generic_literals.sndl` | A number literal in generic code takes the type of the caller |
 | T-016 | `int_literals.sndl` | Decimal, hexadecimal, binary and octal forms of one value |
 | T-017 | `int_overflow.sndl` | Adding past the range is a bug |
@@ -435,6 +443,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-1268 | `literal_beside.sndl` | A literal takes the type of what stands beside it |
 | T-900 | `literal_beside_two_givens.sndl` | A number literal beside an operator whose type has two givens A type that is multiplied by itself and by a number takes a literal as the number |
 | T-296 | `literal_text.sndl` | Escapes, insertions and the forms of a text over several lines |
+| T-3447 | `looked_at_only.sndl` | An item or a field that is only looked at keeps its value when what it was read from changes, is replaced or ends before it |
 | T-2801 | `mask_low_half.sndl` | The low 32 bits of a word, taken with `&` The mask gives the same bits for every value, and the value itself stays as it was |
 | T-299 | `number_forms.sndl` | How numbers are written, shown and converted |
 | T-1018 | `number_in_branch.sndl` | A number in a branch takes the type the place asks for |
@@ -450,6 +459,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-024 | `str_raw.sndl` | Raw and triple-quoted strings, with indentation removed |
 | T-025 | `str_views.sndl` | The size of one text in characters and in bytes |
 | T-260 | `text_offsets.sndl` | Text sliced by byte offset, walked with `offsets`, and rebuilt from characters |
+| T-3444 | `text_walk.sndl` | A `for` over the characters of a text, alone and with their offsets, left early, joined with other walks, and with each item kept |
 | T-028 | `tuples.sndl` | Tuples built, destructured and compared |
 | T-1269 | `unsafe_operand.sndl` | `unsafe` is a name elsewhere, and one mark covers its operand |
 | T-3402 | `vector_floats.sndl` | Lanes of floats: arithmetic, NaN, rounding and conversions |
@@ -627,6 +637,7 @@ One folder for each topic. `samples/` has one or more files for each part of the
 | T-690 | `literal_default_type.sndl` | A number literal in a generic argument is an `Int`, also in a given and in the default of a parameter |
 | T-1340 | `literal_in_case.sndl` | A number inside a case takes its type from the parameter |
 | T-1502 | `literal_in_generic_code.sndl` | A literal is an argument where the parameter's type is open |
+| T-3448 | `many_cases.sndl` | A long row of cases: each one is found, compared and ordered, with and without fields, and with an `Eq` of its own |
 | T-635 | `member_needs.sndl` | A clause uses a need that its member brings, `.text<U>(x: U): Str needs Show<U>`: of an object, of a given, with the needs around it |
 | T-634 | `member_type_vars.sndl` | A member with a type variable of its own |
 | T-1345 | `named_key_store.sndl` | `m[k] = v` on a map whose key type names a given |
@@ -1390,6 +1401,7 @@ Each breaks one rule, which its text names.
 | T-1358 | `program_gives_text.sndl` | A program whose last line is a text |
 | T-1359 | `program_manifest_late.sndl` | A line of the manifest below the first line of code |
 | T-1422 | `program_name_in_function.sndl` | A function beside the body of a program that reads a name of the body |
+| T-3440 | `provider_after_with.sndl` | A provider that keeps state is used by its name after the `with` that took it |
 | T-825 | `provider_keeps_inout.sndl` | A function returns a provider that changes its in-out parameter |
 | T-618 | `provider_state_block.sndl` | A provider that keeps state runs a function whose effects are open |
 | T-361 | `provider_state_waits.sndl` | A provider that keeps state waits in a clause |

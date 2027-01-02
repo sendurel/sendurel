@@ -363,7 +363,7 @@ pub data Lifetime =
 
 ```
 @fixture
-fn tempDb(): Db =
+fn tempDb(): unique Db =
   var rows = [42: 1250]
   .find(id) => rows.get(id) orelse 0
   .save(id, n) =>

@@ -201,7 +201,7 @@ pub fn parseSide(text: Str): Int | bad: Str =
     on bad(_) => exit bad("not a number")
 
 fn main(args: List<Str>) =
-  let first = args.first() orelse "3"
+  let first = args.first orelse "3"
   let side = parseSide(first)
     on bad(m) =>
       print(m)

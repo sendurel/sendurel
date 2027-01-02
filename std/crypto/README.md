@@ -25,7 +25,7 @@ Functions are called with the prefix, as `crypto.sha256(data)`. Types, effects a
 | Module | Has |
 | --- | --- |
 | `crypto` | Hashes, checksums, `Entropy` and `Secret`: this page |
-| [crypto.cipher](docs/cipher.md) | `seal` and `open`: AES-GCM and ChaCha20-Poly1305 |
+| [crypto.cipher](docs/cipher.md) | `seal` and `open`: AES-GCM and ChaCha20-Poly1305, and the encryption of zip archives |
 | [crypto.kdf](docs/kdf.md) | Keys from other secrets: HKDF, Argon2id and PBKDF2 |
 | [crypto.password](docs/password.md) | A password kept for a login |
 | [crypto.exchange](docs/exchange.md) | Two sides agree on a secret: X25519 |
@@ -162,7 +162,8 @@ pub effect Entropy =
 pub fn randomBytes(n: NonNegInt): Bytes
     needs Entropy
 pub fn systemEntropy(): Entropy
-pub fn fixedEntropy(seed: U64): Entropy
+pub fn fixedEntropy(seed: U64)
+    : unique Entropy
 ```
 
 - A function that makes a secret says `needs Entropy`. Its signature tells that the bytes must not be guessable, and `Random` does not: the default provider of `Random` can be guessed.

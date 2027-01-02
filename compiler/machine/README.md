@@ -730,7 +730,8 @@ and copied as nothing.
 - After them, two passes of the machine leave
   out what the counts showed to be idle:
   `reads.sndl` the counts around a value that is
-  read out of a variable and only looked at, and
+  read out of a variable, a list or an object that
+  lives on, and is only looked at, and
   `unmade.sndl` the givens of core made only to
   call a function that reads nothing of them.
   For x86-64 `vectors.sndl` runs before these two
@@ -756,6 +757,10 @@ and copied as nothing.
   stores the words of such an item in place, after a
   look at the header of the list. A record is kept in
   its box only for a use that needs one.
+- `cases.sndl` makes `==` one compare of two words,
+  where the type derives its `Eq` and has no case
+  with fields, or a case with none is written out.
+  It runs before the counts.
 - `compare.sndl` writes the compare of two pairs of
   numbers in place.
 - A given made from givens and types that are fixed
@@ -803,6 +808,16 @@ nothing changes or frees. A function in it is
 an object that names its code and holds the
 words it captured, so `passes.captureDescs` runs
 before compile time does.
+
+## Tests in several processes
+
+The object of a runner has a table of its free
+blocks: those that reach nothing outside, by the
+symbols that their code names, and the code of
+these (`blocks.sndl`). The runner then leaves some
+of them to other processes of itself, as
+`testsplit.sndl` of the runtime says. A block that
+is not built is not free.
 
 ## What is not built
 

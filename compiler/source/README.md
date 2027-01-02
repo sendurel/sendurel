@@ -93,6 +93,9 @@ error(range, text, rule): Message
 warning(range, text, rule): Message
 isError(m): Bool
 render(s, m): Str
+lasting(x): T
+imageOf(xs): Bytes
+openImage(b): List<T>
 ```
 
 - `size` is the size of the text in bytes,
@@ -101,6 +104,8 @@ render(s, m): Str
 - `offsetOf` is the inverse of `lineCol`. A column past the end of its line gives the end of the line, and a line past the last one the end of the text.
 - `error` and `warning` make a message, with no rule when `rule` is left out. A note is made with `Message(Note, ...)`.
 - `render` gives `file:line:col: text [rule]`. A warning has `warning: ` before its text, and a note `note: `.
+- `lasting` gives its argument back, marked as one that is never freed. Several threads then read it with no wait for each other. It is for values that live as long as the program.
+- `imageOf` gives the value in a list as bytes, as it lies in memory, and `openImage` gives the list again. Only the same program may open an image, and the type must be the one it was made of. The value lies in the bytes, so they open once, and it is never freed. A value with a function or a `Shared` in it has no image, and the bytes are then empty. So they are in code from a compiler that does not know the two: a caller always has another way.
 
 ## Words of a message
 
