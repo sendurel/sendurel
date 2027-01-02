@@ -268,6 +268,11 @@ pub codata H2 =
   .theirs(): Settings
   .streams(): Int
   .ended(): Option<Lost>
+  .start(fields: List<HeaderField>,
+         end: Bool = false)
+      : PlainStream | full | lost: Lost
+  .catchUp()
+  .end()
 ```
 
 - `open` starts a stream with a header list. It exits `full` when the other end allows no more streams, or has said that it leaves.
@@ -277,6 +282,25 @@ pub codata H2 =
 - `theirs` gives the settings of the other end, `streams` the number of open streams, and `ended` why the connection is over.
 
 Any task may use an `H2`.
+
+### A connection that is kept
+
+```
+pub fn h2Client(c: PlainConn,
+    limits: H2Limits = H2Limits())
+    : H2 | lost: Lost
+    needs Async, Clock
+```
+
+`h2Client` gives a client's end that lives as long as its owner keeps it, with no block around it. The pool of `http.client` keeps one for each host.
+
+- **No task reads it.** A task that waits for its stream, for room in a window or for the answer of a ping reads the frames, also those of the other streams. When its own event has come, the next task that waits reads on.
+- **Nothing is read while nobody waits.** `catchUp` reads what has come, without waiting for more. Call it before a stream is opened on a connection that was quiet, so that a `GOAWAY` which waited is seen.
+- **`start`** opens a stream as `open` does and gives a `PlainStream`. Its owner calls `close()` on it, which resets the stream unless both ends have ended it.
+- **`end`** says that this end leaves and ends the connection for all who wait. The owner closes the `PlainConn` after it.
+- A task that is canceled while it reads loses no byte: the next one goes on in the middle of the frame.
+- `accept` exits `end` at once: a client turns push off.
+- A write waits at most `stallTime` for the other end to take the bytes. Then the connection is over.
 
 ### A stream
 

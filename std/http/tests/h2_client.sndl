@@ -1,0 +1,221 @@
+// std/http/tests/h2_client.sndl
+// The client over HTTP/2 against the server of this package, over a
+// network in memory: many requests on one connection, bodies in pieces,
+// a cancel, and a server that leaves.
+
+import std/http
+import std/http { * }
+import std/http { Incoming, Proxy, Reply, Sending, ServerLimits,
+  defaultServerLimits }
+import std/http.h2 { H2Limits }
+import std/io { Reader, readAll }
+import std/log { Log, noLog }
+import std/net as sockets
+import std/net { * }
+import std/net.uri { * }
+import std/os { Env }
+import std/sync { parMap }
+import std/time { sleep }
+
+fn u(text: Str): Uri = uri(text) orelse bug("an address: {text}")
+
+fn page(req: Request): Response needs Async =
+  match req.target.path
+    "/hello" => ok("hello")
+    "/echo" => ok("{req.method} {req.body.size} {req.headers.get("X-Mine") orelse "-"}")
+    "/none" => response(204)
+    "/big" => Response(200, Headers.empty(), Bytes.repeat(b'b', 700000))
+    "/nap" =>
+      sleep(1.sec)
+      ok("nap")
+    "/slow" =>
+      sleep(100.sec)
+      ok("slow")
+    "/version" => ok("{req.headers.get("Host") orelse "-"}")
+    _ => response(404, "nothing")
+
+fn counted(body: Reader): Str =
+  var n = 0
+  loop
+    let piece = body.read(1000)
+      on end => break
+      on io(_) => return "cut after {n}"
+    n += piece.size
+  "{n} bytes"
+
+fn site(req: Request, body: Reader, to: Reply) | refuse: Response =
+  match req.target.path
+    "/count" => to.reply(ok(counted(body))) orelse ()
+    "/numbers" =>
+      use o = to.start(200, Headers.empty())
+        on net(_) => exit refuse(response(500))
+      for k in 0..3
+        o.writer().write("{k}\n".bytes) on io(_) => exit refuse(response(500))
+      o.done() orelse ()
+    _ => exit refuse(response(404))
+
+fn forever<T>(l: &Listener, limits: ServerLimits, pieces: Bool): Option<T>
+    needs Async, Clock, Log =
+  if pieces then http.servePieces(l, site, limits) orelse bug("serve")
+  else http.serve(l, page, limits) orelse bug("serve")
+  None
+
+// counts the connections that are opened
+fn counting(inner: Connect, n: Shared<Int>): Connect =
+  .dial(to) =>
+    n.update(k => k + 1)
+    inner.dial(to)
+  .lookup(host) => inner.lookup(host)
+
+fn text(path: Str): Str needs Http =
+  (get(u("http://localhost{path}")) orelse bug("get {path}")).text
+    orelse bug("text")
+
+fn post(path: Str, body: Bytes): Request =
+  request(Post, u("http://localhost{path}")).withBody(body, "text/plain")
+    orelse bug("a body")
+
+fn posted(path: Str, body: Bytes): Str needs Http =
+  (send(post(path, body)) orelse bug("post {path}")).text orelse bug("text")
+
+fn several(): List<Str> needs Http =
+  let mine = post("/echo", b"12345").withHeader("X-Mine", "yes")
+    orelse bug("header")
+  let sent = (send(mine) orelse bug("post")).text orelse ""
+  let head = send(request(Head, u("http://localhost/hello")))
+    orelse bug("head")
+  let none = get(u("http://localhost/none")) orelse bug("none")
+  let missing = get(u("http://localhost/missing")) orelse bug("missing")
+  [text("/hello"), sent, "{head.status} {head.body.size}", "{none.status}",
+    "{missing.status}", text("/version")]
+
+fn many(): List<Str> needs Http, Async =
+  let all = parMap((0..100).toList, n => posted("/echo", Bytes.repeat(b'x', n * 300)))
+  let big = get(u("http://localhost/big")) orelse bug("big")
+  all + ["{big.body.size}", posted("/echo", Bytes.repeat(b'x', 3000000))]
+
+fn canceled(): List<Str> needs Http, Async =
+  let late = timeout(2.sec) { text("/slow") } on late => "late"
+  [late, text("/hello")]
+
+fn waiting(): List<Str> needs Http, Async =
+  let first = text("/hello")
+  [first] + parMap(["/nap", "/nap", "/nap"], p => text(p))
+
+fn twice(): List<Str> needs Http, Async =
+  let first = text("/hello")
+  sleep(10.sec)
+  [first, text("/hello")]
+
+fn sentInPieces(): Str needs Http =
+  use s = begin(request(Post, u("http://localhost/count"))) orelse bug("begin")
+  for _ in 0..5
+    s.writer().write(Bytes.repeat(b'p', 700)) orelse bug("write")
+  use a = s.done() orelse bug("done")
+  (a.reader().readAll() orelse bug("read")).decodeLossy
+
+fn readInPieces(): Str needs Http =
+  use a = open(request(Get, u("http://localhost/numbers"))) orelse bug("open")
+  var out = ""
+  loop
+    let piece = a.read(2) on end => break
+      on net(_) => bug("read")
+    out = out + piece.decodeLossy
+  "{a.status()} {out}"
+
+data Job =
+  | Several
+  | Many
+  | Dropped
+  | Queued
+  | Twice
+  | InPieces
+
+fn done(job: Job): List<Str> needs Http, Async =
+  match job
+    Several => several()
+    Many => many()
+    Dropped => canceled()
+    Queued => waiting()
+    Twice => twice()
+    InPieces => [sentInPieces(), readInPieces()]
+
+// runs a client of HTTP/2 against the server; gives what the client
+// gives, and the number of connections it opened
+fn asking(job: Job, limits: ServerLimits = defaultServerLimits,
+          pieces: Bool = false): (List<Str>, Int)
+    needs Async, Clock, Log, Env =
+  let m = sockets.memoryNet()
+  let dials = Shared(0)
+  with Connect = counting(m.connect, dials)
+  with Listen = m.listen
+  with HttpServer = http.server()
+  use l = http.listen(80) orelse bug("listen")
+  with Http = http.client(proxy: Direct, priorKnowledge: true)
+  let got = race
+    forever<List<Str>>(&l, limits, pieces)
+    Some(done(job))
+  (got.get orelse bug("the server ended"), dials.value)
+
+test "requests over one connection of HTTP/2" {
+  let sched = deterministic(seed: 1)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let (got, dials) = asking(Several)
+  assert got == ["hello", "POST 5 yes", "200 0", "204", "404", "localhost"]
+  assert dials == 1
+}
+
+test "a hundred requests at once, and large bodies" {
+  let sched = deterministic(seed: 2)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let (got, dials) = asking(Many)
+  assert got == (0..100).toList.map(n => "POST {n * 300} -")
+    + ["700000", "POST 3000000 -"]
+  assert dials == 1
+}
+
+test "a request that is canceled leaves the connection to the others" {
+  let sched = deterministic(seed: 3)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let (got, dials) = asking(Dropped)
+  assert got == ["late", "hello"]
+  assert dials == 1
+}
+
+test "more requests than the server takes at once wait" {
+  let sched = deterministic(seed: 4)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let limits = defaultServerLimits with (second: H2Limits(streams: 1))
+  let (got, dials) = asking(Queued, limits)
+  assert got == ["hello", "nap", "nap", "nap"]
+  assert dials == 1
+}
+
+test "a server that leaves a quiet connection" {
+  let sched = deterministic(seed: 5)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let limits = defaultServerLimits with (headTime: 2.sec)
+  let (got, dials) = asking(Twice, limits)
+  assert got == ["hello", "hello"]
+  assert dials == 2
+}
+
+test "bodies in pieces over HTTP/2" {
+  let sched = deterministic(seed: 6)
+  with Async = sched
+  with Clock = sched.clock
+  with Log = noLog()
+  let (got, dials) = asking(InPieces, pieces: true)
+  assert got == ["3500 bytes", "200 0\n1\n2\n"]
+  assert dials == 1
+}

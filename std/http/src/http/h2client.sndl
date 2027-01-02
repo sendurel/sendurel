@@ -1,0 +1,413 @@
+// std/http/src/http/h2client.sndl
+// The client over HTTP/2: the connections it
+// keeps, one for a scheme, host and port, and a
+// request as a stream of one of them. No task
+// reads such a connection: a request that waits
+// for its answer reads.
+
+import std/http.h2 { ErrorCode, H2, Lost, PlainStream, StreamEvent,
+  h2Client }
+import std/http.hpack { HeaderField }
+import std/io { IoError, Reader, Writer }
+import std/net { ConnState, Connect, NetError, PlainConn }
+import std/sync { hold, lock }
+import std/time { sleep }
+
+// a connection of HTTP/2 that requests share
+data Live = (id: Int, conn: H2, c: PlainConn,
+             born: Duration, since: Shared<Duration>)
+
+codata Pool2 =
+  // The connection for a key: the one that is
+  // kept, or a new one.
+  .get(k: Key, cfg: Setup, plan: Plan): Live
+      | net: NetError
+  // No new request goes to this connection. It
+  // is closed when its last one has ended.
+  .retire(k: Key, x: Live)
+  // A request of this connection has ended.
+  .done(x: Live)
+  .close()
+
+fn pool2(idle: Duration, life: Duration): Pool2
+    needs Async, Clock, Connect =
+  let kept: Shared<Map<Key, Live>> = Shared([:])
+  let old: Shared<List<Live>> = Shared([])
+  let count: Shared<Int> = Shared(0)
+  let dialing = lock()
+  .get(k, cfg, plan) =>
+    loop
+      if toOption { kept.value.get(k) } is Some(x) then
+        x.conn.catchUp()
+        let now = Clock.elapsed()
+        let quiet = x.conn.streams() == 0
+        if x.conn.ended() is None
+            and x.c.state() != Gone
+            and now - x.born < life
+            and not (quiet and now - x.since.value >= idle) then
+          return x
+        shelve(kept, old, k, x)
+        continue
+      var made: Option<Live> = None
+      var why: Option<NetError> = None
+      hold(dialing) {
+        // another request may have dialed
+        // meanwhile
+        if not kept.value.has(k) then
+          let r = capture { fresh2(cfg, plan) }
+          match r
+            Done(pair) =>
+              let (c, conn) = pair
+              var id = 0
+              count.update(n =>
+                id = n + 1
+                n + 1)
+              let now = Clock.elapsed()
+              let x = Live(id, conn, c, now, Shared(now))
+              kept.update(m => m with [k: x])
+              made = Some(x)
+            Net(e) => why = Some(e)
+      }
+      if why is Some(e) then exit net(e)
+      if made is Some(x) then return x
+  .retire(k, x) => shelve(kept, old, k, x)
+  .done(x) =>
+    let _ = x.since.exchange(Clock.elapsed())
+    if not old.value.any(o => o.id == x.id) then return
+    if x.conn.streams() > 0 then return
+    old.update(os => os.filter(o => o.id != x.id))
+    shut(x)
+  .close() =>
+    let all = kept.exchange([:])
+    for x in all.values
+      shut(x)
+    for x in old.exchange([])
+      shut(x)
+
+// takes a connection out of those that new
+// requests get
+fn shelve(kept: Shared<Map<Key, Live>>,
+          old: Shared<List<Live>>, k: Key, x: Live) =
+  var mine = false
+  kept.update(m =>
+    mine = toOption { m.get(k) } is Some(y) and y.id == x.id
+    if mine then m.remove(k) else m)
+  if not mine then return
+  if x.conn.streams() == 0 then shut(x)
+  else old.update(os => os.push(x))
+
+fn shut(x: Live) =
+  x.conn.end()
+  x.c.close()
+
+fn fresh2(cfg: Setup, plan: Plan): (PlainConn, H2)
+    | net: NetError
+    needs Async, Clock, Connect =
+  let c = dial(cfg, plan)
+  let conn = h2Client(c, cfg.h2) on lost(_) =>
+    c.close()
+    exit net(Closed)
+  (c, conn)
+
+// whether a request goes over HTTP/2: to a
+// plain address, when the client was told that
+// the server speaks it, and not through a proxy
+fn speaksSecond(cfg: Setup, plan: Plan): Bool =
+  cfg.second and not plan.key.secure and plan.proxy is None
+
+// ---- a request
+
+// The header list of a request: the first line
+// as pseudo-headers, and the headers with small
+// names, without `Host`.
+fn requestFields(req: Request, plan: Plan,
+                 headers: Headers): List<HeaderField> =
+  var out = [
+    HeaderField(b":method", req.method.name.bytes),
+    HeaderField(b":scheme",
+      if plan.key.secure then b"https" else b"http"),
+    HeaderField(b":authority", plan.hostHeader.bytes),
+    HeaderField(b":path", pathOf(req.target).bytes)]
+  for (k, v) in headers.items
+    let name = k.lower
+    if name == "host" or name == "transfer-encoding" then
+      continue
+    out .= push(HeaderField(name.bytes, v.bytes,
+      isSecret(name)))
+  out
+
+// The status and the headers of an answer from
+// its header list, by RFC 9113, section 8.
+fn answerOf(fields: List<HeaderField>): (Int, Headers)
+    | bad: Str =
+  var status: Option<Int> = None
+  var regular = false
+  var h = Headers.empty()
+  for f in fields
+    let name = f.name.decode
+      orelse exit bad("a name that is no text")
+    let value = f.value.decode
+      orelse exit bad("a value that is no text")
+    if name.startsWith(":") then
+      if regular then
+        exit bad("a pseudo-header after a header")
+      if name != ":status" or status is Some(_) then
+        exit bad("the pseudo-header {name}")
+      if value.byteSize != 3
+          or not allOf(value.bytes, isDigitByte) then
+        exit bad("a status that is no status")
+      status = Some(parseInt(value)
+        orelse exit bad("a status that is no status"))
+      continue
+    regular = true
+    checkField(f.name, f.value)
+    if connectionHeaders.any(x => x == name) then
+      exit bad("the header {name}")
+    h = h.add(name, value)
+      on bad(_) => exit bad("a header that is not in the form")
+  (status.get orelse exit bad("no :status"), h)
+
+fn netOf(why: Lost): NetError =
+  if why.whole and why.code == InternalError then Closed
+  else if why.code == RefusedStream then Refused
+  else Protocol(why.message)
+
+// The head of the answer of a stream: the lists
+// with a status below 200 are passed over.
+fn answerHead(p: PlainStream): (Int, Headers)
+    | net: NetError
+    | again: Bool =
+  for _ in 0..10
+    let e = p.next()
+      on end => exit net(Protocol("a stream without an answer"))
+      on lost(why) =>
+        if why.untouched then exit again(why.whole)
+        exit net(netOf(why))
+    let Fields(fields, over) = e orelse
+      exit net(wrong(p, "a body before the answer"))
+    if over then
+      exit net(wrong(p, "the headers of the answer are too large"))
+    let (status, headers) = answerOf(fields)
+      on bad(what) => exit net(wrong(p, what))
+    if status == 101 then
+      exit net(wrong(p,
+        "the server changes to a protocol that was not asked for"))
+    if status >= 200 then return (status, headers)
+  exit net(wrong(p, "too many answers before the answer"))
+
+// resets a stream whose answer is not in the
+// form
+fn wrong(p: PlainStream, what: Str): NetError =
+  p.reset(ProtocolError)
+  Protocol(what)
+
+// what the length of an answer must be, when it
+// says one and has a body
+fn lengthOfAnswer(h: Headers, status: Int, m: Method)
+    : Option<Int> | bad: Str =
+  if m == Head or status == 204 or status == 304 then
+    return None
+  lengthOf(h)
+
+// One request as a stream of a connection.
+// `again` says that the server did nothing with
+// it, so it may be sent again, and whether the
+// connection is of no use any more. `full` says
+// that the server allows no more streams now.
+fn onStream(conn: H2, req: Request, plan: Plan,
+            asked: Bool, most: Int): Response
+    | net: NetError
+    | again: Bool
+    | full =
+  let fields = requestFields(req, plan,
+    outHeaders(req, plan, asked))
+  let p = conn.start(fields, end: req.body.size == 0)
+    on full => exit full
+    on lost(why) =>
+      if why.untouched then exit again(why.whole)
+      exit net(netOf(why))
+  defer { p.close() }
+  // a server may answer and end the stream
+  // before it has the body: the answer is read
+  // then
+  if req.body.size > 0 then
+    p.write(req.body, end: true) orelse ()
+  let (status, headers) = answerHead(p)
+  let length = lengthOfAnswer(headers, status, req.method)
+    on bad(what) => exit net(wrong(p, what))
+  var body = b""
+  loop
+    let e = p.next()
+      on end => break
+      on lost(why) => exit net(netOf(why))
+    match e
+      Piece(d) =>
+        if d.size > most - body.size then
+          p.reset(Cancel)
+          exit net(Protocol("the body is too large"))
+        body = body + d
+      Fields(fs, _) =>
+        checkTrailers(fs) on bad(what) =>
+          exit net(wrong(p, what))
+  if length is Some(n) and n != body.size then
+    exit net(Protocol(
+      "the body has {body.size} of {n} bytes"))
+  Response(status, headers, body)
+
+// A request over the connection of HTTP/2 of
+// its host. It is sent again, on a new
+// connection where the old one leaves, when the
+// server did nothing with it.
+fn exchange2(kept: Pool2, cfg: Setup, plan: Plan,
+             req: Request, most: Int): Response
+    | net: NetError
+    needs Async =
+  let asked = not req.headers.has("Accept-Encoding")
+    and not req.headers.has("Range")
+    and req.method != Head
+  var tries = 0
+  var wait = 2
+  loop
+    let x = kept.get(plan.key, cfg, plan)
+    let r = capture { onStream(x.conn, req, plan, asked, most) }
+    kept.done(x)
+    match r
+      Done(a) => return unpacked(a, asked, most)
+      Net(e) => exit net(e)
+      Again(whole) =>
+        if whole then kept.retire(plan.key, x)
+        tries += 1
+        if tries > 3 then exit net(Refused)
+      Full =>
+        // the streams of other requests end
+        sleep(wait.ms)
+        wait = smaller(wait * 2, 100)
+
+// ---- a request and an answer in pieces
+
+fn sending2(kept: Pool2, cfg: Setup, plan: Plan,
+            req: Request, size: Option<Int>): Sending
+    | net: NetError
+    needs Async =
+  if size is Some(n) and n < 0 then
+    bug("a body of {n} bytes")
+  let whole = match size
+    Some(n) => Some(n + req.body.size)
+    None => None
+  let bare = whole == Some(0)
+  let fields = requestFields(req, plan,
+    streamHeaders(req, plan, whole))
+  let (x, p) = started(kept, cfg, plan, fields, bare)
+  // 0 on its way, 1 the answer has it, 2 closed
+  var state = 0
+  let count: Shared<Int> = Shared(0)
+  let live: Shared<Bool> = Shared(true)
+  if req.body.size > 0 then
+    p.write(req.body) orelse ()
+  .writer() => streamBodyWriter(p, size, count, live)
+  .finish() =>
+    let _ = live.exchange(false)
+    if size is Some(n) and count.value != n then
+      exit net(Protocol(
+        "the body has {count.value} of {n} bytes"))
+    if not bare then p.write(b"", end: true) orelse ()
+    let (status, headers) = answerHead(p)
+      on again(_) => exit net(Refused)
+    let length = lengthOfAnswer(headers, status, req.method)
+      on bad(what) => exit net(wrong(p, what))
+    state = 1
+    incoming2(kept, x, p, status, headers, length)
+  .close() =>
+    let _ = live.exchange(false)
+    if state == 0 then
+      p.close()
+      kept.done(x)
+    state = 2
+
+// a stream with the head of a request sent
+fn started(kept: Pool2, cfg: Setup, plan: Plan,
+           fields: List<HeaderField>, bare: Bool)
+    : (Live, PlainStream)
+    | net: NetError
+    needs Async =
+  var tries = 0
+  var wait = 2
+  loop
+    let x = kept.get(plan.key, cfg, plan)
+    let r = capture { x.conn.start(fields, end: bare) }
+    match r
+      Done(p) => return (x, p)
+      Full =>
+        kept.done(x)
+        sleep(wait.ms)
+        wait = smaller(wait * 2, 100)
+      Lost(why) =>
+        kept.done(x)
+        if not why.untouched then exit net(netOf(why))
+        if why.whole then kept.retire(plan.key, x)
+        tries += 1
+        if tries > 3 then exit net(Refused)
+
+fn streamBodyWriter(p: PlainStream, size: Option<Int>,
+                    count: Shared<Int>,
+                    live: Shared<Bool>): Writer =
+  .write(data) =>
+    if not live.value then exit io(IoError.Closed)
+    if data.size == 0 then return
+    if size is Some(n) and count.value + data.size > n then
+      bug("a body of {n} bytes gets more")
+    p.write(data) on lost(why) => exit io(ioOfNet(netOf(why)))
+    count.update(k => k + data.size)
+  .flush() => ()
+
+// what an answer in pieces keeps between two
+// reads
+data Rest = (bytes: Bytes, size: Int, ended: Bool)
+
+fn incoming2(kept: Pool2, x: Live, p: PlainStream,
+             status: Int, headers: Headers,
+             length: Option<Int>): Incoming =
+  var open = true
+  let rest = Shared(Rest(b"", 0, false))
+  .status() => status
+  .headers() => headers
+  .read(max) => nextPiece(p, rest, length, max)
+  .reader() => incomingReader(p, rest, length)
+  .close() =>
+    if open then
+      open = false
+      p.close()
+      kept.done(x)
+
+fn nextPiece(p: PlainStream, rest: Shared<Rest>,
+             length: Option<Int>, max: Int): Bytes
+    | end
+    | net: NetError =
+  loop
+    let r = rest.exchange(Rest(b"", 0, true))
+    if r.bytes.size > 0 then
+      let n = smaller(max, r.bytes.size)
+      let _ = rest.exchange(r with (bytes: r.bytes[n..]))
+      return r.bytes[..n]
+    let _ = rest.exchange(r)
+    if r.ended then exit end
+    let e = p.next()
+      on lost(why) => exit net(netOf(why))
+      on end =>
+        let _ = rest.exchange(r with (ended: true))
+        if length is Some(n) and n != r.size then
+          exit net(Protocol(
+            "the body has {r.size} of {n} bytes"))
+        exit end
+    match e
+      Piece(d) =>
+        let _ = rest.exchange(Rest(d, r.size + d.size, false))
+      Fields(fs, _) =>
+        checkTrailers(fs) on bad(what) =>
+          exit net(wrong(p, what))
+
+fn incomingReader(p: PlainStream, rest: Shared<Rest>,
+                  length: Option<Int>): Reader =
+  .read(max) =>
+    nextPiece(p, rest, length, max)
+      on net(e) => exit io(ioOfNet(e))
